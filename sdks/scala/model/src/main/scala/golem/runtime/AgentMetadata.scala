@@ -84,5 +84,32 @@ final case class AgentMetadata(
   constructor: ConstructorMetadata,
   httpMount: Option[HttpMountDetails] = None,
   config: List[AgentConfigDeclaration] = Nil,
-  snapshotting: Snapshotting = Snapshotting.Disabled
+  snapshotting: Snapshotting = Snapshotting.Disabled,
+  a2a: Option[A2aDetails] = None
+)
+
+/**
+ * The A2A handler of an agent type (from `@agentDefinition(a2a = A2a(...))`).
+ *
+ * @param handler
+ *   Name of the method that handles A2A messages
+ * @param accepts
+ *   Media types the handler accepts; empty when not declared
+ * @param produces
+ *   Media types the handler produces; empty when not declared
+ */
+final case class A2aDetails(
+  handler: String,
+  accepts: List[String],
+  produces: List[String],
+  skills: List[A2aSkillDetails]
+)
+
+/** One skill listed on the agent type's A2A Agent Card. */
+final case class A2aSkillDetails(
+  id: String,
+  name: String,
+  description: Option[String],
+  tags: List[String],
+  examples: List[String]
 )

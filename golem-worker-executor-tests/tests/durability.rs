@@ -14,38 +14,54 @@
 
 use crate::Tracing;
 use crate::filesystem_snapshots::{InvocationShape, invocation_shape};
+use anyhow::anyhow;
 use axum::Router;
 use axum::extract::Query;
 use axum::routing::{any, get};
-use golem_api_grpc::proto::golem::worker::LogEvent;
+use futures::StreamExt as _;
+use golem_api_grpc::proto::golem::worker::{LogEvent, OplogEntryWithIndex};
+use golem_api_grpc::proto::golem::workerexecutor::v1::{GetOplogRequest, get_oplog_response};
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::AgentConfigEntryDto;
+use golem_common::model::agent::{AgentConfigEntryDto, ParsedAgentKey};
+use golem_common::model::caller::ClaimVisibility;
+use golem_common::model::component::ComponentDto;
+use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::{
-    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
-    PublicOplogPageEntry, PublicSnapshotData,
+    AgentError, DurableInvocationId, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
+    PublicOplogEntryWithIndex, PublicOplogPageEntry, PublicSnapshotData,
 };
-use golem_common::model::{AgentEvent, AgentStatus};
+use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_test_framework::dsl::{
+    AgentResult, CALL_TIMEOUT, SETTLE_TIMEOUT, TestDsl, WorkerLogEventStream, within,
+};
+use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::{Calls, OplogRules, OplogShape, OplogView};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, assert_snapshot_recovery_loaded, assert_worker_error, start,
     start_with_snapshot_policy,
 };
 use pretty_assertions::assert_eq;
+use prost::Message;
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::mpsc::UnboundedReceiver;
-use tracing::Instrument;
+use tokio::sync::{Notify, Semaphore};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(
+    #[tagged_as("snapshot_decline")]
+    PrecompiledComponent
+);
 inherit_test_dep!(
     #[tagged_as("host_api_tests")]
     PrecompiledComponent
@@ -64,6 +80,98 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
+/// How long a test waits for automatic snapshots and for snapshot recovery events.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a test waits for an agent to reach a status.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a test waits at a gate that a custom durable operation of the guest must reach.
+const CUSTOM_GATE_TIMEOUT: Duration = Duration::from_secs(20);
+
+const EVERY_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 1 };
+const EVERY_SECOND_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 2 };
+const SNAPSHOT_TEST_INVOCATIONS: usize = 10;
+/// The period of the periodic snapshot policy in the idle-period tests.
+const SHORT_SNAPSHOT_PERIOD: Duration = Duration::from_millis(500);
+/// A wait several snapshot periods long, after which no further periodic snapshot is due.
+const IDLE: Duration = Duration::from_secs(4);
+
+const HTTP_SEND: &str = "http::client::send";
+const CONSUME_BODY: &str = "http::types::response::consume-body";
+
+/// The query of the HTTP callbacks of the custom durability agent.
+#[derive(Deserialize)]
+struct Payload {
+    payload: String,
+}
+
+/// The payloads that the HTTP stub received, in arrival order.
+#[derive(Clone, Default)]
+struct CallbackHistory(Arc<Mutex<Vec<String>>>);
+
+impl CallbackHistory {
+    fn record(&self, entry: impl Into<String>) {
+        self.0.lock().unwrap().push(entry.into());
+    }
+
+    fn entries(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// A started `CustomDurability` agent of the host API test component.
+struct CustomDurabilityAgent {
+    component: ComponentDto,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+}
+
+/// Stores `host_api_tests` and starts the `CustomDurability` agent `name`, which calls `server`.
+async fn start_custom_durability_agent(
+    executor: &TestWorkerExecutor,
+    context: &TestContext,
+    host_api_tests: &PrecompiledComponent,
+    name: &str,
+    server: &LocalHttpServer,
+) -> anyhow::Result<CustomDurabilityAgent> {
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let agent_id = agent_key!("CustomDurability", name);
+    let worker_id = executor
+        .start_agent_with(&component.id, agent_id.clone(), server.env(), Vec::new())
+        .await?;
+    Ok(CustomDurabilityAgent {
+        component,
+        agent_id,
+        worker_id,
+    })
+}
+
+/// Whether `start` is a `Start` of `function_name` that has no durable invocation ID of its own.
+fn is_root_call(start: &PublicOplogEntryWithIndex, function_name: &str) -> bool {
+    matches!(
+        &start.entry,
+        PublicOplogEntry::Start(params)
+            if params.function_name == function_name && params.invocation_id.is_none()
+    )
+}
+
+/// Invokes `increment` on the agent `times` times, one after the other.
+async fn increment(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &ParsedAgentKey,
+    times: usize,
+) -> anyhow::Result<()> {
+    for _ in 0..times {
+        executor
+            .invoke_and_await_agent(component, agent_id, "increment", data_value!())
+            .await?;
+    }
+    Ok(())
+}
+
 fn total_memory_growth(entries: &[PublicOplogEntryWithIndex]) -> u64 {
     entries
         .iter()
@@ -74,47 +182,71 @@ fn total_memory_growth(entries: &[PublicOplogEntryWithIndex]) -> u64 {
         .sum()
 }
 
-/// Expects the snapshot to be loaded and kept during recovery. Must be called after the first
-/// invocation on the recovered worker completed: the events are read up to that invocation's
-/// `InvocationFinished`, so a snapshot that was loaded but abandoned afterwards because its replayed
-/// tail diverged fails the assertion too.
-pub(crate) async fn assert_snapshot_recovery_loaded(events: &mut UnboundedReceiver<LogEvent>) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let mut loaded = false;
+/// The snapshot entries in the oplog of `agent_id`.
+async fn snapshot_count(
+    executor: &TestWorkerExecutor,
+    agent_id: &OwnedAgentId,
+) -> anyhow::Result<usize> {
+    Ok(executor
+        .get_oplog(agent_id, OplogIndex::INITIAL)
+        .await?
+        .snapshot_indexes()
+        .len())
+}
+
+/// The number of `Snapshot` entries after the last `AgentInvocationFinished` entry of `oplog`.
+fn snapshots_after_last_finished(oplog: &[PublicOplogEntryWithIndex]) -> usize {
+    let last_finished = oplog
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .expect("the agent finished an invocation");
+    oplog
+        .snapshot_indexes()
+        .into_iter()
+        .filter(|index| *index > last_finished)
+        .count()
+}
+
+/// A recovery that rejected the snapshot at `rejected` and then loaded the one at `loaded`.
+#[derive(Debug, PartialEq)]
+struct SnapshotFallback {
+    rejected: OplogIndex,
+    loaded: OplogIndex,
+}
+
+/// Waits for the log event that says why a periodic save wrote no snapshot, and gives its message.
+/// The executor emits this message only for a failed save, which restarts the agent; a declined
+/// save emits no event and continues.
+pub(crate) async fn periodic_snapshot_save_failure(
+    events: &mut UnboundedReceiver<LogEvent>,
+) -> String {
+    let message = within(SNAPSHOT_TIMEOUT, "the periodic save failure", async {
         while let Some(event) = events.recv().await {
-            match AgentEvent::try_from(event) {
-                Ok(AgentEvent::SnapshotRecoverySucceeded { .. }) => loaded = true,
-                Ok(AgentEvent::SnapshotRecoveryFailed {
-                    snapshot_index,
-                    error,
-                    ..
-                }) => {
-                    panic!("Snapshot recovery from {snapshot_index} failed: {error}");
-                }
-                Ok(AgentEvent::InvocationFinished { .. }) => {
-                    assert!(
-                        loaded,
-                        "Invocation finished without a snapshot recovery event"
-                    );
-                    return;
-                }
-                _ => {}
+            if let Ok(AgentEvent::Log {
+                context, message, ..
+            }) = AgentEvent::try_from(event)
+                && context == "save-snapshot"
+            {
+                return message;
             }
         }
-        panic!("Worker event stream ended before snapshot recovery event");
+        panic!("Worker event stream ended before the periodic save failure");
     })
     .await
-    .expect("Timed out waiting for snapshot recovery event");
+    .expect("Timed out waiting for the periodic save failure");
+    assert!(
+        message.starts_with("Periodic snapshot save function failed: "),
+        "the save must fail and restart the agent, not decline: {message}"
+    );
+    message
 }
 
 /// Expects the recovery to reject the snapshot at one index with `expected_error` and then to
-/// load the snapshot at another index. Gives the rejected index and the loaded index.
+/// load the snapshot at another index.
 async fn snapshot_recovery_fell_back(
     events: &mut UnboundedReceiver<LogEvent>,
     expected_error: &str,
-) -> (OplogIndex, OplogIndex) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        use futures::StreamExt as _;
+) -> SnapshotFallback {
+    within(SNAPSHOT_TIMEOUT, "the snapshot recovery events", async {
         // The stream pulls one event at a time, and `next` stops at the first success, so it
         // consumes the events up to that success and no more.
         let fell_back = futures::stream::poll_fn(|context| events.poll_recv(context))
@@ -142,7 +274,10 @@ async fn snapshot_recovery_fell_back(
                                 "Snapshot recovery from {snapshot_index} succeeded before a failure"
                             )
                         });
-                        Some((rejected, snapshot_index))
+                        Some(SnapshotFallback {
+                            rejected,
+                            loaded: snapshot_index,
+                        })
                     }
                     _ => None,
                 };
@@ -158,32 +293,6 @@ async fn snapshot_recovery_fell_back(
     })
     .await
     .expect("Timed out waiting for the snapshot recovery events")
-}
-
-pub(crate) async fn assert_snapshot_recovery_failed(
-    events: &mut UnboundedReceiver<LogEvent>,
-    expected_error: &str,
-) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(event) = events.recv().await {
-            match AgentEvent::try_from(event) {
-                Ok(AgentEvent::SnapshotRecoveryFailed { error, .. }) => {
-                    assert!(
-                        error.contains(expected_error),
-                        "Snapshot recovery failed with unexpected error: {error}"
-                    );
-                    return;
-                }
-                Ok(AgentEvent::SnapshotRecoverySucceeded { snapshot_index, .. }) => {
-                    panic!("Snapshot recovery from {snapshot_index} unexpectedly succeeded");
-                }
-                _ => {}
-            }
-        }
-        panic!("Worker event stream ended before snapshot recovery event");
-    })
-    .await
-    .expect("Timed out waiting for snapshot recovery event");
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,6 +311,40 @@ struct SnapshotLoadProbeStatus {
     load_calls_now: u32,
 }
 
+/// An executor and the Rust SDK test component with a unique `SnapshotLoadProbe` config marker.
+struct SnapshotLoadProbeFixture {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    config_marker: String,
+}
+
+async fn start_snapshot_load_probe(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    agent_sdk_rust: &PrecompiledComponent,
+    snapshot_policy: SnapshotPolicy,
+) -> anyhow::Result<SnapshotLoadProbeFixture> {
+    let context = TestContext::new(last_unique_id);
+    let config_marker = format!("snapshot-config-{}", context.redis_prefix());
+    let executor = start_with_snapshot_policy(deps, &context, snapshot_policy).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .with_agent_config(
+            "SnapshotLoadProbe",
+            vec![AgentConfigEntryDto {
+                path: vec!["marker".to_string()],
+                value: serde_json::Value::String(config_marker.clone()).into(),
+            }],
+        )
+        .store()
+        .await?;
+    Ok(SnapshotLoadProbeFixture {
+        executor,
+        component,
+        config_marker,
+    })
+}
+
 #[test]
 #[tracing::instrument]
 async fn custom_durability_1(
@@ -214,98 +357,60 @@ async fn custom_durability_1(
     let executor = start(deps, &context).await?;
 
     let response = Arc::new(AtomicU32::new(0));
-    let response_clone = response.clone();
-    let request_history = Arc::new(Mutex::new(Vec::new()));
-    let request_history_in_server = request_history.clone();
-
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-
-    let host_http_port = listener.local_addr().unwrap().port();
-
-    #[derive(Deserialize)]
-    struct QueryParams {
-        payload: String,
-    }
-
-    let http_server = tokio::spawn(
-        async move {
-            let route = Router::new().route(
-                "/callback",
-                get(move |query: Query<QueryParams>| async move {
-                    request_history_in_server
-                        .lock()
-                        .unwrap()
-                        .push(query.payload.clone());
-                    let result = format!(
-                        "{}-{}",
-                        response_clone.fetch_add(1, Ordering::AcqRel),
-                        query.payload
-                    );
-                    tracing::info!("responding to callback: {result}");
-                    result
-                }),
+    let history = CallbackHistory::default();
+    let route_history = history.clone();
+    let route = Router::new().route(
+        "/callback",
+        get(move |query: Query<Payload>| async move {
+            route_history.record(query.payload.clone());
+            let result = format!(
+                "{}-{}",
+                response.fetch_add(1, Ordering::AcqRel),
+                query.payload
             );
-
-            axum::serve(listener, route).await.unwrap();
-        }
-        .in_current_span(),
+            tracing::info!("responding to callback: {result}");
+            result
+        }),
     );
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("CustomDurability", "custom-durability-1");
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), host_http_port.to_string());
-
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
+    let http_server = LocalHttpServer::serve(route).await?;
+    let CustomDurabilityAgent {
+        component,
+        agent_id,
+        worker_id,
+    } = start_custom_durability_agent(
+        &executor,
+        &context,
+        host_api_tests,
+        "custom-durability-1",
+        &http_server,
+    )
+    .await?;
 
     let result1 = executor
         .invoke_and_await_agent(&component, &agent_id, "callback", data_value!("a"))
         .await?;
 
+    // The live custom operation is one logical call, and its host calls are observational.
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let logical_starts: Vec<_> = oplog
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::Start(params) if params.function_name == "golem-it::test-callback")
-        })
-        .collect();
+    let logical_starts = oplog.starts_of("golem-it::test-callback");
     assert_eq!(
         logical_starts.len(),
         1,
         "one custom logical call is recorded"
     );
     let logical_start = logical_starts[0].oplog_index;
-    assert!(oplog.iter().any(
-        |entry| matches!(&entry.entry, PublicOplogEntry::End(params) if params.start_index == logical_start)
-    ));
-    let observational_starts: Vec<_> = oplog
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(params)
-                    if params.observational_owner == Some(logical_start)
-            )
-        })
-        .collect();
+    assert!(!oplog.call(logical_start).ends.is_empty());
+    let observational_starts = oplog.owned_starts(logical_start);
     assert!(
         !observational_starts.is_empty(),
         "host calls owned by the custom invocation are recorded as ordinary observational calls"
     );
     assert!(
-        oplog.iter().any(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(params)
-                    if params.function_name == "golem::api::get_self_metadata"
-                        && params.observational_owner == Some(logical_start)
-            )
-        }),
+        observational_starts.iter().any(|entry| matches!(
+            &entry.entry,
+            PublicOplogEntry::Start(params)
+                if params.function_name == "golem::api::get_self_metadata"
+        )),
         "every host effect initiated by the live custom invocation is observational; starts: {:#?}",
         oplog
             .iter()
@@ -321,21 +426,19 @@ async fn custom_durability_1(
     );
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-
+    // After a restart, replay keeps the completed call and the next call continues from it.
+    let executor = executor.restart(Teardown::Drop).await?;
     let result2 = executor
         .invoke_and_await_agent(&component, &agent_id, "callback", data_value!("b"))
         .await?;
-
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     drop(executor);
-    http_server.abort();
+    drop(http_server);
 
     assert_eq!(result1.into_typed::<String>()?, "0-a");
     assert_eq!(result2.into_typed::<String>()?, "1-b");
-    assert_eq!(&*request_history.lock().unwrap(), &["a", "b"]);
+    assert_eq!(history.entries(), ["a", "b"]);
     Ok(())
 }
 
@@ -351,93 +454,80 @@ async fn custom_durability_counter_ids_handle_nested_and_concurrent_no_input_cal
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let response = Arc::new(AtomicU32::new(0));
-    let history = Arc::new(Mutex::new(Vec::<String>::new()));
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
+    let history = CallbackHistory::default();
 
-    #[derive(Deserialize)]
-    struct Params {
-        payload: String,
-    }
-
-    let server_response = response.clone();
-    let server_history = history.clone();
-    let server = tokio::spawn(
-        async move {
-            let slow_recorded = Arc::new(tokio::sync::Notify::new());
-            let fast_counter_assigned = Arc::new(tokio::sync::Notify::new());
-            let route = Router::new().route(
-                "/callback",
-                any(move |Query(params): Query<Params>| {
-                    let response = server_response.clone();
-                    let history = server_history.clone();
-                    let slow_recorded = slow_recorded.clone();
-                    let fast_counter_assigned = fast_counter_assigned.clone();
-                    async move {
-                        // Record slow first, but assign fast's response counter before slow's.
-                        if params.payload == "fast" {
-                            slow_recorded.notified().await;
-                        }
-                        history.lock().unwrap().push(params.payload.clone());
-                        if params.payload == "slow" {
-                            slow_recorded.notify_one();
-                            fast_counter_assigned.notified().await;
-                        }
-                        let result = format!(
-                            "{}-{}",
-                            response.fetch_add(1, Ordering::AcqRel),
-                            params.payload
-                        );
-                        if params.payload == "fast" {
-                            fast_counter_assigned.notify_one();
-                        }
-                        result
-                    }
-                }),
-            );
-            axum::serve(listener, route).await.unwrap();
-        }
-        .in_current_span(),
+    let route_history = history.clone();
+    let slow_recorded = Arc::new(Notify::new());
+    let fast_counter_assigned = Arc::new(Notify::new());
+    let route = Router::new().route(
+        "/callback",
+        any(move |Query(params): Query<Payload>| {
+            let response = response.clone();
+            let history = route_history.clone();
+            let slow_recorded = slow_recorded.clone();
+            let fast_counter_assigned = fast_counter_assigned.clone();
+            async move {
+                // Record slow first, but assign fast's response counter before slow's.
+                if params.payload == "fast" {
+                    slow_recorded.notified().await;
+                }
+                history.record(params.payload.clone());
+                if params.payload == "slow" {
+                    slow_recorded.notify_one();
+                    fast_counter_assigned.notified().await;
+                }
+                let result = format!(
+                    "{}-{}",
+                    response.fetch_add(1, Ordering::AcqRel),
+                    params.payload
+                );
+                if params.payload == "fast" {
+                    fast_counter_assigned.notify_one();
+                }
+                result
+            }
+        }),
     );
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("CustomDurability", "counter-invocation-ids");
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), port.to_string());
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
+    let server = LocalHttpServer::serve(route).await?;
+    let CustomDurabilityAgent {
+        component,
+        agent_id,
+        worker_id,
+    } = start_custom_durability_agent(
+        &executor,
+        &context,
+        host_api_tests,
+        "counter-invocation-ids",
+        &server,
+    )
+    .await?;
 
     let nested = executor
-        .invoke_and_await_agent(&component, &agent_id, "nested_no_input", data_value!())
-        .await?
-        .into_typed::<Vec<String>>()?;
+        .invoke_and_await_typed::<Vec<String>>(
+            &component,
+            &agent_id,
+            "nested_no_input",
+            data_value!(),
+        )
+        .await?;
     assert_eq!(nested, vec!["0-nested", "1-root-sibling"]);
 
     let concurrent = executor
-        .invoke_and_await_agent(&component, &agent_id, "concurrent_no_input", data_value!())
-        .await?
-        .into_typed::<Vec<String>>()?;
+        .invoke_and_await_typed::<Vec<String>>(
+            &component,
+            &agent_id,
+            "concurrent_no_input",
+            data_value!(),
+        )
+        .await?;
 
+    // Concurrent siblings share the anchor of their agent invocation and own their effects.
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let concurrent_anchor = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(params)
-                if matches!(
-                    &params.invocation,
-                    PublicAgentInvocation::AgentMethodInvocation(invocation)
-                        if invocation.method_name == "concurrent_no_input"
-                ) =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .expect("concurrent agent invocation");
+        .method_starts("concurrent_no_input")
+        .first()
+        .expect("concurrent agent invocation")
+        .oplog_index;
     let mut concurrent_starts: Vec<_> = oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
@@ -464,14 +554,12 @@ async fn custom_durability_counter_ids_handle_nested_and_concurrent_no_input_cal
             "concurrent calls are siblings"
         );
         assert_eq!(params.invocation_id.unwrap().ordinal, ordinal as u64);
-        for function_name in ["http::client::send", "http::types::response::consume-body"] {
+        for function_name in [HTTP_SEND, CONSUME_BODY] {
             let effects: Vec<_> = oplog
-                .iter()
+                .owned_starts(*start_index)
+                .into_iter()
                 .filter_map(|entry| match &entry.entry {
-                    PublicOplogEntry::Start(effect)
-                        if effect.function_name == function_name
-                            && effect.observational_owner == Some(*start_index) =>
-                    {
+                    PublicOplogEntry::Start(effect) if effect.function_name == function_name => {
                         Some(effect)
                     }
                     _ => None,
@@ -490,6 +578,8 @@ async fn custom_durability_counter_ids_handle_nested_and_concurrent_no_input_cal
         vec!["3-slow", "2-fast"],
         "the slow call starts first but completes after its identical sibling"
     );
+
+    // Every custom Start has a unique invocation ID, and the nested one has its parent.
     let custom_starts: Vec<_> = oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
@@ -508,7 +598,7 @@ async fn custom_durability_counter_ids_handle_nested_and_concurrent_no_input_cal
         .collect();
     assert_eq!(custom_starts.len(), 5);
     assert!(custom_starts.iter().all(|(_, _, id)| id.is_some()));
-    let unique_ids: std::collections::HashSet<_> = custom_starts
+    let unique_ids: HashSet<_> = custom_starts
         .iter()
         .map(|(_, _, id)| id.expect("custom Start invocation ID"))
         .collect();
@@ -525,202 +615,198 @@ async fn custom_durability_counter_ids_handle_nested_and_concurrent_no_input_cal
         "the nested generator has the outer custom invocation as its call-tree parent"
     );
 
+    // Recovery replays the completed calls without repeating their effects.
     assert_eq!(
-        &*history.lock().unwrap(),
-        &["nested", "root-sibling", "slow", "fast"]
+        history.entries(),
+        ["nested", "root-sibling", "slow", "fast"]
     );
     executor.simulated_crash(&worker_id).await?;
     let after_recovery = executor
-        .invoke_and_await_agent(&component, &agent_id, "callback", data_value!("after"))
-        .await?
-        .into_typed::<String>()?;
+        .invoke_and_await_typed::<String>(&component, &agent_id, "callback", data_value!("after"))
+        .await?;
     assert_eq!(after_recovery, "4-after");
     assert_eq!(
-        &*history.lock().unwrap(),
-        &["nested", "root-sibling", "slow", "fast", "after"],
+        history.entries(),
+        ["nested", "root-sibling", "slow", "fast", "after"],
         "replay must not re-execute nested or concurrent generator effects"
     );
 
-    server.abort();
+    drop(server);
     Ok(())
 }
 
 #[test]
 #[tracing::instrument]
 #[timeout("2m")]
-async fn custom_durability_cancelled_finish_drops_result_in_its_scope(
+async fn custom_durability_cancelled_finish_drops_result_in_its_scope_when_the_finish_is_fallible(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use anyhow::Context as _;
-    for fallible in [true, false] {
-        let context = TestContext::new(last_unique_id);
-        let executor = start(deps, &context).await?;
-        let history = Arc::new(Mutex::new(Vec::<String>::new()));
-        let cancel = Arc::new(tokio::sync::Semaphore::new(0));
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-        let port = listener.local_addr()?.port();
-        #[derive(Deserialize)]
-        struct Params {
-            payload: String,
-        }
-        let route_history = history.clone();
-        let route_cancel = cancel.clone();
-        let routes = Router::new()
-            .route(
-                "/cancel",
-                any(move || {
-                    let cancel = route_cancel.clone();
-                    async move {
-                        cancel.acquire().await.unwrap().forget();
-                        "cancelled"
-                    }
-                }),
-            )
-            .route(
-                "/callback",
-                any(move |Query(params): Query<Params>| {
-                    let history = route_history.clone();
-                    async move {
-                        history.lock().unwrap().push(params.payload.clone());
-                        params.payload
-                    }
-                }),
-            );
-        let server = tokio::spawn(
-            async move { axum::serve(listener, routes).await.unwrap() }.in_current_span(),
-        );
-        let component = executor
-            .component_dep(&context.default_environment_id, host_api_tests)
-            .store()
-            .await?;
-        let agent_id = agent_key!("CustomDurability", format!("cancel-result-{fallible}"));
-        let worker_id = executor
-            .start_agent_with(
-                &component.id,
-                agent_id.clone(),
-                HashMap::from([("PORT".to_string(), port.to_string())]),
-                Vec::new(),
-            )
-            .await?;
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "warmup_environment", data_value!())
-            .await?;
-        let mut events = executor.capture_output(&worker_id).await?;
-        let (accepted, release) = executor.gate_next_oplog_function_end(
-            &worker_id.agent_id,
-            golem_common::model::oplog::host_functions::HostFunctionName::Custom(
-                "golem-it::cancel-result".to_string(),
-            ),
-            false,
-        );
-        let invocation = tokio::spawn({
-            let executor = executor.clone();
-            let component = component.clone();
-            let agent_id = agent_id.clone();
-            async move {
-                executor
-                    .invoke_and_await_agent(
-                        &component,
-                        &agent_id,
-                        "cancel_pending_result",
-                        data_value!(fallible),
-                    )
-                    .await
-            }
-            .in_current_span()
-        });
-        tokio::time::timeout(Duration::from_secs(20), accepted)
-            .await
-            .context("waiting for custom End acceptance")??;
-        // End is accepted, but finish cannot deliver before its receipt is released.
-        cancel.add_permits(1);
-        // Logging does not drain oplog appends. The destructor's HTTP call does, so its
-        // effect must wait until the accepted finish receipt is released below.
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while let Some(event) = events.recv().await {
-                if matches!(AgentEvent::try_from(event), Ok(AgentEvent::Log { message, .. })
-                    if message.ends_with("dropping undelivered custom result"))
-                {
-                    return;
-                }
-            }
-            panic!("event stream ended before result destruction");
-        })
-        .await
-        .context("waiting for undelivered result destruction")?;
-        release.send(()).unwrap();
-        invocation.await??;
-        let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        let custom_start = entries
-            .iter()
-            .find_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(params)
-                    if params.function_name == "golem-it::cancel-result" =>
-                {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            })
-            .expect("custom operation began");
-        assert_eq!(entries.iter().filter(|entry| matches!(&entry.entry,
-            PublicOplogEntry::Start(params) if params.function_name == "http::client::send"
-                && params.observational_owner == Some(custom_start) && params.invocation_id.is_none()
-        )).count(), 1, "undelivered result destructor retains its custom scope");
-        assert_eq!(
-            entries
-                .iter()
-                .filter(|entry| matches!(&entry.entry,
-                    PublicOplogEntry::End(params) if params.start_index == custom_start
-                ))
-                .count(),
-            1
-        );
-        assert!(entries.iter().any(|entry| matches!(&entry.entry,
-            PublicOplogEntry::CompletionDiscarded(params) if params.start_index == custom_start
-        )));
-        executor.simulated_crash(&worker_id).await?;
-        assert_eq!(
-            executor
-                .invoke_and_await_agent(&component, &agent_id, "callback", data_value!("fresh"))
-                .await?
-                .into_typed::<String>()?,
-            "fresh"
-        );
-        assert_eq!(
-            &*history.lock().unwrap(),
-            &["result-drop", "after-cancel", "fresh"],
-            "reconstruction neither repeats the destructor effect nor loses the later root call"
-        );
-        server.abort();
-    }
-    Ok(())
+    cancelled_finish_drops_result_in_its_scope(last_unique_id, deps, host_api_tests, true).await
 }
 
 #[test]
 #[tracing::instrument]
 #[timeout("2m")]
-async fn custom_durability_recovers_with_one_completed_and_one_suspended_sibling(
+async fn custom_durability_cancelled_finish_drops_result_in_its_scope_when_the_finish_is_infallible(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    cancelled_finish_drops_result_in_its_scope(last_unique_id, deps, host_api_tests, false).await
+}
+
+async fn cancelled_finish_drops_result_in_its_scope(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    fallible: bool,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
-    let history = Arc::new(Mutex::new(Vec::<String>::new()));
-    let second_arrived = Arc::new(tokio::sync::Notify::new());
-    let checkpoint = Arc::new(tokio::sync::Notify::new());
-    let resume = Arc::new(tokio::sync::Semaphore::new(0));
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
+    let history = CallbackHistory::default();
+    let cancel = Arc::new(Semaphore::new(0));
+    let route_history = history.clone();
+    let route_cancel = cancel.clone();
+    let routes = Router::new()
+        .route(
+            "/cancel",
+            any(move || {
+                let cancel = route_cancel.clone();
+                async move {
+                    cancel.acquire().await.unwrap().forget();
+                    "cancelled"
+                }
+            }),
+        )
+        .route(
+            "/callback",
+            any(move |Query(params): Query<Payload>| {
+                let history = route_history.clone();
+                async move {
+                    history.record(params.payload.clone());
+                    params.payload
+                }
+            }),
+        );
+    let server = LocalHttpServer::serve(routes).await?;
+    let CustomDurabilityAgent {
+        component,
+        agent_id,
+        worker_id,
+    } = start_custom_durability_agent(
+        &executor,
+        &context,
+        host_api_tests,
+        &format!("cancel-result-{fallible}"),
+        &server,
+    )
+    .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "warmup_environment", data_value!())
+        .await?;
 
-    #[derive(Deserialize)]
-    struct Params {
-        payload: String,
-    }
+    // Hold the delivery of the accepted custom End while the guest cancels the operation.
+    let mut events = executor.capture_output(&worker_id).await?;
+    let (accepted, release) = executor.gate_next_oplog_function_end(
+        &worker_id.agent_id,
+        HostFunctionName::Custom("golem-it::cancel-result".to_string()),
+        false,
+    );
+    let invocation = executor.spawn_invoke_and_await(
+        &component,
+        &agent_id,
+        "cancel_pending_result",
+        data_value!(fallible),
+    );
+    within(CUSTOM_GATE_TIMEOUT, "custom End acceptance", accepted).await??;
+    // End is accepted, but finish cannot deliver before its receipt is released.
+    cancel.add_permits(1);
+    // Logging does not drain oplog appends. The destructor's HTTP call does, so its
+    // effect must wait until the accepted finish receipt is released below.
+    within(CALL_TIMEOUT, "undelivered result destruction", async {
+        while let Some(event) = events.recv().await {
+            if matches!(AgentEvent::try_from(event), Ok(AgentEvent::Log { message, .. })
+                if message.ends_with("dropping undelivered custom result"))
+            {
+                return;
+            }
+        }
+        panic!("event stream ended before result destruction");
+    })
+    .await?;
+    release.send(()).unwrap();
+    invocation.await??;
+
+    // The undelivered result is dropped in the custom scope, and the completion is discarded.
+    let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let custom_start = entries
+        .starts_of("golem-it::cancel-result")
+        .first()
+        .expect("custom operation began")
+        .oplog_index;
+    assert_eq!(
+        entries
+            .owned_starts(custom_start)
+            .into_iter()
+            .filter(|entry| is_root_call(entry, HTTP_SEND))
+            .count(),
+        1,
+        "undelivered result destructor retains its custom scope"
+    );
+    let custom_call = entries.call(custom_start);
+    assert_eq!(custom_call.ends.len(), 1);
+    assert!(!custom_call.discards.is_empty());
+
+    // Reconstruction does not repeat the destructor effect.
+    executor.simulated_crash(&worker_id).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<String>(
+                &component,
+                &agent_id,
+                "callback",
+                data_value!("fresh")
+            )
+            .await?,
+        "fresh"
+    );
+    assert_eq!(
+        history.entries(),
+        ["result-drop", "after-cancel", "fresh"],
+        "reconstruction neither repeats the destructor effect nor loses the later root call"
+    );
+    drop(server);
+    Ok(())
+}
+
+/// The agent of the partial concurrent recovery test, with the gates of its HTTP stub.
+struct PartialRecovery {
+    executor: TestWorkerExecutor,
+    agent: CustomDurabilityAgent,
+    history: CallbackHistory,
+    /// Notified when the guest sends `/release`, after its first custom operation finished.
+    checkpoint: Arc<Notify>,
+    /// Holds the second callback and `/release` until it is closed.
+    resume: Arc<Semaphore>,
+    server: LocalHttpServer,
+}
+
+async fn start_partial_recovery(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<PartialRecovery> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let history = CallbackHistory::default();
+    let second_arrived = Arc::new(Notify::new());
+    let checkpoint = Arc::new(Notify::new());
+    let resume = Arc::new(Semaphore::new(0));
+
     let route_history = history.clone();
     let callback_resume = resume.clone();
     let release_resume = resume.clone();
@@ -728,12 +814,12 @@ async fn custom_durability_recovers_with_one_completed_and_one_suspended_sibling
     let route = Router::new()
         .route(
             "/callback",
-            any(move |Query(params): Query<Params>| {
+            any(move |Query(params): Query<Payload>| {
                 let history = route_history.clone();
                 let arrived = second_arrived.clone();
                 let resume = callback_resume.clone();
                 async move {
-                    history.lock().unwrap().push(params.payload.clone());
+                    history.record(params.payload.clone());
                     match params.payload.as_str() {
                         "first" => arrived.notified().await,
                         "second" => {
@@ -759,94 +845,100 @@ async fn custom_durability_recovers_with_one_completed_and_one_suspended_sibling
                 }
             }),
         );
-    let server =
-        tokio::spawn(async move { axum::serve(listener, route).await.unwrap() }.in_current_span());
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("CustomDurability", "partial-concurrent-recovery");
-    let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
-        )
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &agent_id, "warmup_environment", data_value!())
-        .await?;
-    let invocation = tokio::spawn({
-        let executor = executor.clone();
-        let component = component.clone();
-        let agent_id = agent_id.clone();
-        async move {
-            executor
-                .invoke_and_await_agent(
-                    &component,
-                    &agent_id,
-                    "concurrent_first_finishes",
-                    data_value!(),
-                )
-                .await
-        }
-        .in_current_span()
-    });
-    tokio::time::timeout(Duration::from_secs(20), checkpoint.notified()).await?;
-    executor.commit_oplog(&worker_id.agent_id).await?;
-    let before = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let anchor = before
+    let server = LocalHttpServer::serve(route).await?;
+    let agent = start_custom_durability_agent(
+        &executor,
+        &context,
+        host_api_tests,
+        "partial-concurrent-recovery",
+        &server,
+    )
+    .await?;
+    Ok(PartialRecovery {
+        executor,
+        agent,
+        history,
+        checkpoint,
+        resume,
+        server,
+    })
+}
+
+/// A root custom operation of an agent invocation.
+#[derive(Debug, PartialEq)]
+struct GeneratorRoot {
+    start: OplogIndex,
+    id: DurableInvocationId,
+}
+
+/// The root `golem-it::test-generator` operations of the agent invocation at `anchor`, in
+/// ordinal order. Each must have no call-tree parent.
+fn generator_roots(
+    entries: &[PublicOplogEntryWithIndex],
+    anchor: OplogIndex,
+) -> Vec<GeneratorRoot> {
+    let mut roots = entries
         .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(params)
-                if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
-                if call.method_name == "concurrent_first_finishes") =>
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(params)
+                if params.function_name == "golem-it::test-generator"
+                    && params.invocation_id.is_some_and(|id| id.anchor == anchor) =>
             {
-                Some(entry.oplog_index)
+                assert_eq!(params.parent_start_index, None);
+                Some(GeneratorRoot {
+                    start: entry.oplog_index,
+                    id: params.invocation_id.unwrap(),
+                })
             }
             _ => None,
         })
-        .expect("concurrent invocation anchor");
-    let roots = |entries: &[PublicOplogEntryWithIndex]| {
-        let mut roots = entries
-            .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(params)
-                    if params.function_name == "golem-it::test-generator"
-                        && params.invocation_id.is_some_and(|id| id.anchor == anchor) =>
-                {
-                    assert_eq!(params.parent_start_index, None);
-                    Some((entry.oplog_index, params.invocation_id.unwrap()))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        roots.sort_by_key(|(_, id)| id.ordinal);
-        roots
-    };
-    let siblings = roots(&before);
+        .collect::<Vec<_>>();
+    roots.sort_by_key(|root| root.id.ordinal);
+    roots
+}
+
+/// The oplog positions of `concurrent_first_finishes` when the crash comes.
+struct SiblingsBeforeCrash {
+    anchor: OplogIndex,
+    siblings: Vec<GeneratorRoot>,
+    release_send: OplogIndex,
+    release_send_invocation_id: Option<DurableInvocationId>,
+}
+
+/// Waits until the first sibling finished and the guest sent `/release`, then checks that the
+/// first sibling has its End and the second sibling and the release request have none.
+async fn siblings_after_first_finishes(
+    fixture: &PartialRecovery,
+) -> anyhow::Result<SiblingsBeforeCrash> {
+    let worker_id = &fixture.agent.worker_id;
+    within(
+        CUSTOM_GATE_TIMEOUT,
+        "the release request after the first custom operation",
+        fixture.checkpoint.notified(),
+    )
+    .await?;
+    fixture.executor.commit_oplog(&worker_id.agent_id).await?;
+    let before = fixture
+        .executor
+        .get_oplog(worker_id, OplogIndex::INITIAL)
+        .await?;
+    let anchor = before
+        .method_starts("concurrent_first_finishes")
+        .first()
+        .expect("concurrent invocation anchor")
+        .oplog_index;
+    let siblings = generator_roots(&before, anchor);
     assert_eq!(siblings.len(), 2);
-    assert_eq!(siblings[0].1.ordinal, 0);
-    assert_eq!(siblings[1].1.ordinal, 1);
-    let ends = |entries: &[PublicOplogEntryWithIndex], start| {
-        entries
-            .iter()
-            .filter(|entry| {
-                matches!(&entry.entry,
-                    PublicOplogEntry::End(params) if params.start_index == start
-                )
-            })
-            .count()
-    };
-    assert_eq!(ends(&before, siblings[0].0), 1);
-    assert_eq!(ends(&before, siblings[1].0), 0);
+    assert_eq!(siblings[0].id.ordinal, 0);
+    assert_eq!(siblings[1].id.ordinal, 1);
+    assert_eq!(before.call(siblings[0].start).ends.len(), 1);
+    assert_eq!(before.call(siblings[1].start).ends.len(), 0);
 
     let release_send = before
         .iter()
         .find_map(|entry| match &entry.entry {
             PublicOplogEntry::Start(params)
-                if params.function_name == "http::client::send"
+                if params.function_name == HTTP_SEND
                     && params.invocation_id.is_some_and(|id| id.anchor == anchor) =>
             {
                 Some((entry.oplog_index, params))
@@ -857,30 +949,43 @@ async fn custom_durability_recovers_with_one_completed_and_one_suspended_sibling
     assert_eq!(release_send.1.observational_owner, None);
     assert_eq!(release_send.1.invocation_id.unwrap().ordinal, 2);
     assert_eq!(release_send.1.parent_start_index, None);
-    assert_eq!(ends(&before, release_send.0), 0);
+    assert_eq!(before.call(release_send.0).ends.len(), 0);
 
-    executor.simulated_crash(&worker_id).await?;
-    // Closing the gate also releases requests from the discarded Store, if still connected.
-    resume.close();
-    assert_eq!(
-        invocation.await??.into_typed::<Vec<String>>()?,
-        vec!["first", "second"]
-    );
-    let effects = history.lock().unwrap().clone();
+    Ok(SiblingsBeforeCrash {
+        anchor,
+        siblings,
+        release_send: release_send.0,
+        release_send_invocation_id: release_send.1.invocation_id,
+    })
+}
+
+/// Checks that recovery re-ran only the suspended sibling, completed every call under its
+/// original Start and rolled nothing back.
+async fn check_recovered_siblings(
+    fixture: &PartialRecovery,
+    before: &SiblingsBeforeCrash,
+) -> anyhow::Result<()> {
+    let effects = fixture.history.entries();
     assert_eq!(effects.iter().filter(|p| *p == "first").count(), 1);
     assert_eq!(effects.iter().filter(|p| *p == "second").count(), 2);
-    let recovered = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+
+    let recovered = fixture
+        .executor
+        .get_oplog(&fixture.agent.worker_id, OplogIndex::INITIAL)
+        .await?;
     assert_eq!(
-        roots(&recovered),
-        siblings,
+        generator_roots(&recovered, before.anchor),
+        before.siblings,
         "recovery retains both logical identities"
     );
-    for (start, _) in &siblings {
-        assert_eq!(ends(&recovered, *start), 1);
-        assert!(recovered.iter().any(|entry| matches!(&entry.entry,
-            PublicOplogEntry::Start(params) if params.function_name == "http::client::send"
-                && params.observational_owner == Some(*start) && params.invocation_id.is_none()
-        )));
+    for sibling in &before.siblings {
+        assert_eq!(recovered.call(sibling.start).ends.len(), 1);
+        assert!(
+            recovered
+                .owned_starts(sibling.start)
+                .into_iter()
+                .any(|entry| is_root_call(entry, HTTP_SEND))
+        );
     }
     assert!(
         recovered
@@ -888,12 +993,15 @@ async fn custom_durability_recovers_with_one_completed_and_one_suspended_sibling
             .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Revert(_))),
         "call-local recovery must not roll back sibling history"
     );
+
     let root_sends: Vec<_> = recovered
         .iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::Start(params)
-                if params.function_name == "http::client::send"
-                    && params.invocation_id.is_some_and(|id| id.anchor == anchor) =>
+                if params.function_name == HTTP_SEND
+                    && params
+                        .invocation_id
+                        .is_some_and(|id| id.anchor == before.anchor) =>
             {
                 Some((entry.oplog_index, params))
             }
@@ -905,48 +1013,89 @@ async fn custom_durability_recovers_with_one_completed_and_one_suspended_sibling
         1,
         "the release request completes under its original Start"
     );
-    assert_eq!(root_sends[0].0, release_send.0);
+    assert_eq!(root_sends[0].0, before.release_send);
     assert_eq!(root_sends[0].1.observational_owner, None);
     assert_eq!(root_sends[0].1.parent_start_index, None);
-    assert_eq!(root_sends[0].1.invocation_id, release_send.1.invocation_id);
-    assert_eq!(ends(&recovered, root_sends[0].0), 1);
-    server.abort();
+    assert_eq!(
+        root_sends[0].1.invocation_id,
+        before.release_send_invocation_id
+    );
+    assert_eq!(recovered.call(root_sends[0].0).ends.len(), 1);
     Ok(())
 }
 
 #[test]
 #[tracing::instrument]
 #[timeout("2m")]
-async fn custom_durability_scopes_follow_poll_and_drop_execution(
+async fn custom_durability_recovers_with_one_completed_and_one_suspended_sibling(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    let fixture = start_partial_recovery(deps, last_unique_id, host_api_tests).await?;
+    let executor = &fixture.executor;
+    let CustomDurabilityAgent {
+        component,
+        agent_id,
+        worker_id,
+    } = &fixture.agent;
+    executor
+        .invoke_and_await_agent(component, agent_id, "warmup_environment", data_value!())
+        .await?;
+
+    // Crash while the first sibling has finished and the second is suspended in its callback.
+    let invocation = executor.spawn_invoke_and_await(
+        component,
+        agent_id,
+        "concurrent_first_finishes",
+        data_value!(),
+    );
+    let before_crash = siblings_after_first_finishes(&fixture).await?;
+    executor.simulated_crash(worker_id).await?;
+    // Closing the gate also releases requests from the discarded Store, if still connected.
+    fixture.resume.close();
+
+    assert_eq!(
+        invocation.await??.into_typed::<Vec<String>>()?,
+        vec!["first", "second"]
+    );
+    check_recovered_siblings(&fixture, &before_crash).await?;
+    drop(fixture.server);
+    Ok(())
+}
+
+/// The agent of the poll and drop scope test, with the history of its HTTP stub.
+struct PollAndDrop {
+    executor: TestWorkerExecutor,
+    agent: CustomDurabilityAgent,
+    history: CallbackHistory,
+    server: LocalHttpServer,
+}
+
+async fn start_poll_and_drop(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<PollAndDrop> {
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
-    let history = Arc::new(Mutex::new(Vec::<String>::new()));
-    let second_arrived = Arc::new(tokio::sync::Notify::new());
-    let release_second = Arc::new(tokio::sync::Notify::new());
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
+    let history = CallbackHistory::default();
+    let second_arrived = Arc::new(Notify::new());
+    let release_second = Arc::new(Notify::new());
 
-    #[derive(Deserialize)]
-    struct Params {
-        payload: String,
-    }
     let route_history = history.clone();
     let release_history = history.clone();
     let release = release_second.clone();
     let route = Router::new()
         .route(
             "/callback",
-            any(move |Query(params): Query<Params>| {
+            any(move |Query(params): Query<Payload>| {
                 let history = route_history.clone();
                 let arrived = second_arrived.clone();
                 let release = release_second.clone();
                 async move {
-                    history.lock().unwrap().push(params.payload.clone());
+                    history.record(params.payload.clone());
                     match params.payload.as_str() {
                         "first" => arrived.notified().await,
                         "second" => {
@@ -965,43 +1114,51 @@ async fn custom_durability_scopes_follow_poll_and_drop_execution(
                 let release = release.clone();
                 let history = release_history.clone();
                 async move {
-                    history.lock().unwrap().push("release".to_string());
+                    history.record("release");
                     release.notify_one();
                     "released"
                 }
             }),
         );
-    let server =
-        tokio::spawn(async move { axum::serve(listener, route).await.unwrap() }.in_current_span());
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("CustomDurability", "poll-and-drop-scopes");
-    let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
-        )
-        .await?;
-    // The standard library's first environment read is a root durable call, too.
-    executor
-        .invoke_and_await_agent(&component, &agent_id, "warmup_environment", data_value!())
-        .await?;
+    let server = LocalHttpServer::serve(route).await?;
+    let agent = start_custom_durability_agent(
+        &executor,
+        &context,
+        host_api_tests,
+        "poll-and-drop-scopes",
+        &server,
+    )
+    .await?;
+    Ok(PollAndDrop {
+        executor,
+        agent,
+        history,
+        server,
+    })
+}
+
+/// Runs the two concurrent invocations and gives the custom Starts they recorded.
+async fn run_concurrent_operations(fixture: &PollAndDrop) -> anyhow::Result<Vec<OplogIndex>> {
+    let CustomDurabilityAgent {
+        component,
+        agent_id,
+        worker_id,
+    } = &fixture.agent;
     for (method, expected) in [
         ("concurrent_first_finishes", vec!["first", "second"]),
         ("concurrent_nested", vec!["nested", "nested"]),
     ] {
-        let result = executor
-            .invoke_and_await_agent(&component, &agent_id, method, data_value!())
-            .await?
-            .into_typed::<Vec<String>>()?;
+        let result = fixture
+            .executor
+            .invoke_and_await_typed::<Vec<String>>(component, agent_id, method, data_value!())
+            .await?;
         assert_eq!(result, expected);
     }
-    let before = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let starts_before: Vec<_> = before
+    let before = fixture
+        .executor
+        .get_oplog(worker_id, OplogIndex::INITIAL)
+        .await?;
+    Ok(before
         .iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::Start(params) if params.function_name.starts_with("golem-it::") => {
@@ -1009,24 +1166,24 @@ async fn custom_durability_scopes_follow_poll_and_drop_execution(
             }
             _ => None,
         })
-        .collect();
-    executor.simulated_crash(&worker_id).await?;
-    let after = executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "callback",
-            data_value!("after-restart"),
-        )
-        .await?
-        .into_typed::<String>()?;
-    assert_eq!(after, "after-restart");
+        .collect())
+}
+
+/// Checks that the replay of the completed concurrent invocations performed no HTTP effects and
+/// appended no custom Starts.
+async fn check_completed_replay(
+    fixture: &PollAndDrop,
+    starts_before: &[OplogIndex],
+) -> anyhow::Result<()> {
     assert_eq!(
-        history.lock().unwrap().len(),
+        fixture.history.entries().len(),
         6,
         "completed replay performs no HTTP effects"
     );
-    let recovered = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let recovered = fixture
+        .executor
+        .get_oplog(&fixture.agent.worker_id, OplogIndex::INITIAL)
+        .await?;
     let recovered_starts: Vec<_> = recovered
         .iter()
         .filter_map(|entry| match &entry.entry {
@@ -1043,16 +1200,31 @@ async fn custom_durability_scopes_follow_poll_and_drop_execution(
         recovered_starts, starts_before,
         "completed replay appends no custom Starts"
     );
+    Ok(())
+}
 
-    let lifecycle = executor
-        .invoke_and_await_agent(&component, &agent_id, "scope_lifecycle", data_value!())
-        .await?
-        .into_typed::<Vec<String>>()?;
+/// Runs `scope_lifecycle`, then checks the call trees, the scopes of the effects and the
+/// terminals of every custom operation recorded so far.
+async fn check_scope_lifecycle(fixture: &PollAndDrop) -> anyhow::Result<()> {
+    let CustomDurabilityAgent {
+        component,
+        agent_id,
+        worker_id,
+    } = &fixture.agent;
+    let lifecycle = fixture
+        .executor
+        .invoke_and_await_typed::<Vec<String>>(
+            component,
+            agent_id,
+            "scope_lifecycle",
+            data_value!(),
+        )
+        .await?;
     assert_eq!(
         lifecycle,
         vec!["prepared", "sibling", "ready-drop", "fresh"]
     );
-    let mut effects = history.lock().unwrap().clone();
+    let mut effects = fixture.history.entries();
     effects.sort();
     assert_eq!(
         effects,
@@ -1069,20 +1241,17 @@ async fn custom_durability_scopes_follow_poll_and_drop_execution(
             "sibling"
         ]
     );
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+
+    let oplog = fixture
+        .executor
+        .get_oplog(worker_id, OplogIndex::INITIAL)
+        .await?;
     let anchor_for = |method: &str| {
         oplog
-            .iter()
-            .find_map(|entry| match &entry.entry {
-                PublicOplogEntry::AgentInvocationStarted(params)
-                    if matches!(&params.invocation,
-            PublicAgentInvocation::AgentMethodInvocation(call) if call.method_name == method) =>
-                {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            })
+            .method_starts(method)
+            .first()
             .expect("agent invocation anchor")
+            .oplog_index
     };
     let roots_for = |anchor| {
         let mut roots = oplog
@@ -1100,7 +1269,18 @@ async fn custom_durability_scopes_follow_poll_and_drop_execution(
         roots.sort_by_key(|(_, params)| params.invocation_id.unwrap().ordinal);
         roots
     };
-    let adverse = roots_for(anchor_for("concurrent_first_finishes"));
+    let end_of = |start| oplog.call(start).ends.first().map(|end| end.oplog_index);
+    let owned_root_calls = |owner: OplogIndex, function_name: &str| {
+        oplog
+            .owned_starts(owner)
+            .into_iter()
+            .filter(|entry| is_root_call(entry, function_name))
+            .count()
+    };
+
+    // The concurrent roots are siblings in Start order.
+    let adverse_anchor = anchor_for("concurrent_first_finishes");
+    let adverse = roots_for(adverse_anchor);
     let nested = roots_for(anchor_for("concurrent_nested"));
     for roots in [&adverse, &nested] {
         assert_eq!(roots.len(), 2);
@@ -1109,31 +1289,25 @@ async fn custom_durability_scopes_follow_poll_and_drop_execution(
             assert_eq!(params.invocation_id.unwrap().ordinal, ordinal as u64);
         }
     }
-    let end_of = |start| {
-        oplog.iter().find_map(|entry| match &entry.entry {
-            PublicOplogEntry::End(params) if params.start_index == start => Some(entry.oplog_index),
-            _ => None,
-        })
-    };
+
+    // The first-begun operation finishes first, and the release request comes between the two.
     assert!(
         end_of(adverse[0].0).unwrap() < end_of(adverse[1].0).unwrap(),
         "first-begun operation finishes while second is still held"
     );
     for (start, _) in &adverse {
-        for name in ["http::client::send", "http::types::response::consume-body"] {
-            assert_eq!(oplog.iter().filter(|entry| matches!(&entry.entry,
-                PublicOplogEntry::Start(params) if params.function_name == name && params.observational_owner == Some(*start) && params.invocation_id.is_none()
-            )).count(), 1);
+        for name in [HTTP_SEND, CONSUME_BODY] {
+            assert_eq!(owned_root_calls(*start, name), 1);
         }
     }
     let release_sends: Vec<_> = oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::Start(params)
-                if params.function_name == "http::client::send"
+                if params.function_name == HTTP_SEND
                     && params
                         .invocation_id
-                        .is_some_and(|id| id.anchor == anchor_for("concurrent_first_finishes")) =>
+                        .is_some_and(|id| id.anchor == adverse_anchor) =>
             {
                 Some((entry.oplog_index, params))
             }
@@ -1144,6 +1318,8 @@ async fn custom_durability_scopes_follow_poll_and_drop_execution(
     assert_eq!(release_sends[0].1.observational_owner, None);
     assert!(end_of(adverse[0].0).unwrap() < release_sends[0].0);
     assert!(release_sends[0].0 < end_of(adverse[1].0).unwrap());
+
+    // Each nested root has one child, which owns its own effects.
     for (root, _) in &nested {
         let children: Vec<_> = oplog
             .iter()
@@ -1160,12 +1336,12 @@ async fn custom_durability_scopes_follow_poll_and_drop_execution(
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].1.invocation_id.unwrap().anchor, *root);
         assert_eq!(children[0].1.invocation_id.unwrap().ordinal, 0);
-        for name in ["http::client::send", "http::types::response::consume-body"] {
-            assert_eq!(oplog.iter().filter(|entry| matches!(&entry.entry,
-                PublicOplogEntry::Start(params) if params.function_name == name && params.observational_owner == Some(children[0].0) && params.invocation_id.is_none()
-            )).count(), 1);
+        for name in [HTTP_SEND, CONSUME_BODY] {
+            assert_eq!(owned_root_calls(children[0].0, name), 1);
         }
     }
+
+    // The scope lifecycle roots, their children, and the terminals of finished and dropped scopes.
     let lifecycle_roots = roots_for(anchor_for("scope_lifecycle"));
     assert_eq!(
         lifecycle_roots
@@ -1205,38 +1381,61 @@ async fn custom_durability_scopes_follow_poll_and_drop_execution(
         assert_eq!(child.1.invocation_id.unwrap().ordinal, 0);
         assert_eq!(end_of(child.0).is_some(), finished);
         if name == "abandoned-child" {
-            assert_eq!(oplog.iter().filter(|entry| matches!(&entry.entry,
-                PublicOplogEntry::Start(params) if params.function_name == "http::client::send" && params.observational_owner == Some(child.0)
-            )).count(), 1, "cancelled body destructor executes in the child's scope");
+            assert_eq!(
+                oplog
+                    .owned_starts(child.0)
+                    .into_iter()
+                    .filter(|entry| matches!(
+                        &entry.entry,
+                        PublicOplogEntry::Start(params) if params.function_name == HTTP_SEND
+                    ))
+                    .count(),
+                1,
+                "cancelled body destructor executes in the child's scope"
+            );
         }
     }
     assert!(
         end_of(lifecycle_roots[1].0).is_none(),
         "unfinished drop writes no End"
     );
-    assert!(!oplog.iter().any(|entry| matches!(&entry.entry,
-        PublicOplogEntry::Start(params) if params.function_name == "golem-it::unpolled"
-    )));
+    assert!(oplog.starts_of("golem-it::unpolled").is_empty());
     let completed = lifecycle_roots[3].0;
     let destructor_effect = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params)
-                if params.function_name == "http::client::send"
-                    && params.observational_owner == Some(completed) =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
+        .owned_starts(completed)
+        .into_iter()
+        .find(|entry| {
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::Start(params) if params.function_name == HTTP_SEND
+            )
         })
-        .expect("completed body destructor retains its custom scope");
+        .expect("completed body destructor retains its custom scope")
+        .oplog_index;
     assert!(destructor_effect < end_of(completed).unwrap());
+    Ok(())
+}
+
+/// Installs an empty and a dropped invocation context snapshot, then checks the attribution of
+/// the effects made around them.
+async fn check_context_snapshots(fixture: &PollAndDrop) -> anyhow::Result<()> {
+    let CustomDurabilityAgent {
+        component,
+        agent_id,
+        worker_id,
+    } = &fixture.agent;
     for mode in ["empty", "drop"] {
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "context_probe", data_value!(mode))
+        fixture
+            .executor
+            .invoke_and_await_agent(component, agent_id, "context_probe", data_value!(mode))
             .await?;
     }
-    let probes = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let probes = fixture
+        .executor
+        .get_oplog(worker_id, OplogIndex::INITIAL)
+        .await?;
+
+    // Installing the empty context clears the attribution, and reinstalling restores it.
     let empty_start = probes
         .iter()
         .find_map(|entry| match &entry.entry {
@@ -1250,7 +1449,7 @@ async fn custom_durability_scopes_follow_poll_and_drop_execution(
         .iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::Start(params)
-                if params.function_name == "http::client::send"
+                if params.function_name == HTTP_SEND
                     && (params
                         .invocation_id
                         .is_some_and(|id| id.anchor == empty_start.1)
@@ -1271,24 +1470,32 @@ async fn custom_durability_scopes_follow_poll_and_drop_execution(
         Some(empty_start.0),
         "reinstalling the returned snapshot restores attribution"
     );
+
+    // Dropping a snapshot leaves the live invocation open.
     let probe_start = probes
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params) if params.function_name == "context-probe" => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .unwrap();
+        .starts_of("context-probe")
+        .first()
+        .unwrap()
+        .oplog_index;
     assert!(
-        probes.iter().any(|entry| matches!(&entry.entry,
-            PublicOplogEntry::End(params) if params.start_index == probe_start
-        )),
+        !probes.call(probe_start).ends.is_empty(),
         "dropping a snapshot does not close the live invocation"
     );
-    assert!(probes.iter().any(|entry| matches!(&entry.entry,
-        PublicOplogEntry::Start(params) if params.function_name == "http::client::send" && params.observational_owner == Some(probe_start)
-    )));
+    assert!(
+        probes
+            .owned_starts(probe_start)
+            .iter()
+            .any(|entry| matches!(
+                &entry.entry,
+                PublicOplogEntry::Start(params) if params.function_name == HTTP_SEND
+            ))
+    );
+    Ok(())
+}
+
+/// Checks that installing a stale, a stale ancestor or another invocation's context traps.
+async fn check_invalid_context_installations(fixture: &PollAndDrop) -> anyhow::Result<()> {
+    let component = &fixture.agent.component;
     for (name, mode, message) in [
         ("stale-context", "stale", "is no longer active"),
         ("stale-ancestor", "ancestor", "is no longer active"),
@@ -1299,7 +1506,8 @@ async fn custom_durability_scopes_follow_poll_and_drop_execution(
         ),
     ] {
         let probe_agent = agent_key!("CustomDurability", name);
-        executor
+        fixture
+            .executor
             .start_agent_with(
                 &component.id,
                 probe_agent.clone(),
@@ -1308,22 +1516,72 @@ async fn custom_durability_scopes_follow_poll_and_drop_execution(
             )
             .await?;
         if mode == "cross" {
-            executor
+            fixture
+                .executor
                 .invoke_and_await_agent(
-                    &component,
+                    component,
                     &probe_agent,
                     "context_probe",
                     data_value!("save"),
                 )
                 .await?;
         }
-        let error = executor
-            .invoke_and_await_agent(&component, &probe_agent, "context_probe", data_value!(mode))
+        let error = fixture
+            .executor
+            .invoke_and_await_agent(component, &probe_agent, "context_probe", data_value!(mode))
             .await
             .expect_err("invalid snapshot installation must trap");
-        assert!(format!("{error:?}").contains(message), "{error:?}");
+        assert_worker_error!(
+            error,
+            WorkerExecutorError::InvocationFailed {
+                error: AgentError::Unknown(details),
+                ..
+            } if details.contains(message),
+            "the {name} installation traps with {message:?}"
+        );
     }
-    server.abort();
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn custom_durability_scopes_follow_poll_and_drop_execution(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_poll_and_drop(deps, last_unique_id, host_api_tests).await?;
+    let executor = &fixture.executor;
+    let CustomDurabilityAgent {
+        component,
+        agent_id,
+        worker_id,
+    } = &fixture.agent;
+    // The standard library's first environment read is a root durable call, too.
+    executor
+        .invoke_and_await_agent(component, agent_id, "warmup_environment", data_value!())
+        .await?;
+
+    // Completed concurrent invocations, then a crash.
+    let starts_before = run_concurrent_operations(&fixture).await?;
+    executor.simulated_crash(worker_id).await?;
+    let after = executor
+        .invoke_and_await_typed::<String>(
+            component,
+            agent_id,
+            "callback",
+            data_value!("after-restart"),
+        )
+        .await?;
+    assert_eq!(after, "after-restart");
+    check_completed_replay(&fixture, &starts_before).await?;
+
+    check_scope_lifecycle(&fixture).await?;
+    check_context_snapshots(&fixture).await?;
+    check_invalid_context_installations(&fixture).await?;
+    drop(fixture.server);
     Ok(())
 }
 
@@ -1338,106 +1596,81 @@ async fn custom_durability_crash_mid_live_invocation_reexecutes_whole_body(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
-    let history = Arc::new(Mutex::new(Vec::<String>::new()));
+    let history = CallbackHistory::default();
     let hold_first_callback = Arc::new(AtomicBool::new(true));
-    let callback_arrived = Arc::new(tokio::sync::Notify::new());
-    let release_callback = Arc::new(tokio::sync::Notify::new());
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
-
-    #[derive(Deserialize)]
-    struct Params {
-        payload: String,
-    }
+    let callback_arrived = Arc::new(Notify::new());
+    let release_callback = Arc::new(Notify::new());
 
     let route_history = history.clone();
     let route_arrived = callback_arrived.clone();
     let route_release = release_callback.clone();
     let route_hold = hold_first_callback.clone();
-    let server = tokio::spawn(
-        async move {
-            let probe_history = route_history.clone();
-            let route = Router::new()
-                .route(
-                    "/probe",
-                    get(move |Query(params): Query<Params>| {
-                        probe_history
-                            .lock()
-                            .unwrap()
-                            .push(format!("probe:{}", params.payload));
-                        async { "probe" }
-                    }),
-                )
-                .route(
-                    "/callback",
-                    get(move |Query(params): Query<Params>| {
-                        let history = route_history.clone();
-                        let arrived = route_arrived.clone();
-                        let release = route_release.clone();
-                        let hold = route_hold.clone();
-                        async move {
-                            history
-                                .lock()
-                                .unwrap()
-                                .push(format!("callback:{}", params.payload));
-                            if hold.swap(false, Ordering::SeqCst) {
-                                arrived.notify_one();
-                                release.notified().await;
-                            }
-                            format!("done-{}", params.payload)
-                        }
-                    }),
-                );
-            axum::serve(listener, route).await.unwrap();
-        }
-        .in_current_span(),
-    );
+    let probe_history = route_history.clone();
+    let route = Router::new()
+        .route(
+            "/probe",
+            get(move |Query(params): Query<Payload>| {
+                probe_history.record(format!("probe:{}", params.payload));
+                async { "probe" }
+            }),
+        )
+        .route(
+            "/callback",
+            get(move |Query(params): Query<Payload>| {
+                let history = route_history.clone();
+                let arrived = route_arrived.clone();
+                let release = route_release.clone();
+                let hold = route_hold.clone();
+                async move {
+                    history.record(format!("callback:{}", params.payload));
+                    if hold.swap(false, Ordering::SeqCst) {
+                        arrived.notify_one();
+                        release.notified().await;
+                    }
+                    format!("done-{}", params.payload)
+                }
+            }),
+        );
+    let server = LocalHttpServer::serve(route).await?;
+    let CustomDurabilityAgent {
+        component,
+        agent_id,
+        worker_id,
+    } = start_custom_durability_agent(
+        &executor,
+        &context,
+        host_api_tests,
+        "custom-durability-mid-block",
+        &server,
+    )
+    .await?;
 
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("CustomDurability", "custom-durability-mid-block");
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), port.to_string());
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
-    let invocation = tokio::spawn(
-        {
-            let executor = executor.clone();
-            let component = component.clone();
-            let agent_id = agent_id.clone();
-            async move {
-                executor
-                    .invoke_and_await_agent(
-                        &component,
-                        &agent_id,
-                        "callback_after_probe",
-                        data_value!("x"),
-                    )
-                    .await
-            }
-        }
-        .in_current_span(),
+    // Crash while the first callback of the custom operation is held.
+    let invocation = executor.spawn_invoke_and_await(
+        &component,
+        &agent_id,
+        "callback_after_probe",
+        data_value!("x"),
     );
-    tokio::time::timeout(Duration::from_secs(20), callback_arrived.notified()).await?;
+    within(
+        CUSTOM_GATE_TIMEOUT,
+        "the first callback",
+        callback_arrived.notified(),
+    )
+    .await?;
     executor.simulated_crash(&worker_id).await?;
     release_callback.notify_waiters();
+
+    // Recovery re-executes the whole body of the live custom operation.
     let result = invocation.await??;
     assert_eq!(result.into_typed::<String>()?, "done-x");
     assert_eq!(
-        &*history.lock().unwrap(),
-        &["probe:x", "callback:x", "probe:x", "callback:x"]
+        history.entries(),
+        ["probe:x", "callback:x", "probe:x", "callback:x"]
     );
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let logical_starts: Vec<_> = oplog
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::Start(params) if params.function_name == "golem-it::test-callback")
-        })
-        .collect();
+    let logical_starts = oplog.starts_of("golem-it::test-callback");
     assert_eq!(
         logical_starts.len(),
         1,
@@ -1445,40 +1678,25 @@ async fn custom_durability_crash_mid_live_invocation_reexecutes_whole_body(
     );
     let logical_start = logical_starts[0].oplog_index;
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::End(params) if params.start_index == logical_start)
-            })
-            .count(),
+        oplog.call(logical_start).ends.len(),
         1,
         "the recovered custom invocation has one logical terminal"
     );
-    let observational_starts: Vec<_> = oplog
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(params)
-                    if params.observational_owner == Some(logical_start)
-            )
-        })
-        .collect();
     assert!(
-        observational_starts.len() >= 2,
+        oplog.owned_starts(logical_start).len() >= 2,
         "whole-block recovery keeps physical host calls observable as ordinary calls"
     );
 
-    let before_replay = history.lock().unwrap().len();
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    // Replay of the completed operation after a restart calls neither endpoint.
+    let before_replay = history.entries().len();
+    let executor = executor.restart(Teardown::Drop).await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
     assert_eq!(
-        history.lock().unwrap().len(),
+        history.entries().len(),
         before_replay,
         "completed replay touches neither endpoint"
     );
-    server.abort();
+    drop(server);
     Ok(())
 }
 
@@ -1491,16 +1709,16 @@ async fn immediate_recovery_does_not_duplicate_instantiation_memory_growth(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
     // A constructor of agent-counters grows the memory of this agent type by 16 pages. The
     // core initializer runs the constructors, so the growth happens while the component is
     // instantiated.
     const INSTANTIATION_GROWTH_BYTES: u64 = 16 * 65536;
+
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
     let control_id = agent_key!("Counter", "memory-growth-control");
     let control_worker_id = executor
         .start_agent(&component.id, control_id.clone())
@@ -1509,49 +1727,39 @@ async fn immediate_recovery_does_not_duplicate_instantiation_memory_growth(
         .invoke_and_await_agent(&component, &control_id, "increment", data_value!())
         .await?;
     let control_bytes = executor
-        .worker_memory_requirement(&control_worker_id.clone())
+        .worker_memory_requirement(&control_worker_id)
         .await?;
 
     let agent_id = agent_key!("InstantiationGrowthCounter", "memory-growth-recovery");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let owned_agent_id = worker_id.clone();
-
     executor
         .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
         .await?;
+
+    // The instantiation growth is recorded and counted in the memory requirement.
     let before = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let growth_before = total_memory_growth(&before);
     assert!(
         growth_before > 0,
         "fixture must produce instantiation-time memory growth"
     );
-    let canonical_bytes = executor.worker_memory_requirement(&owned_agent_id).await?;
+    let canonical_bytes = executor.worker_memory_requirement(&worker_id).await?;
     assert!(
         canonical_bytes >= control_bytes + INSTANTIATION_GROWTH_BYTES,
         "the memory requirement must include the instantiation growth: control={control_bytes}, canonical={canonical_bytes}"
     );
 
-    let executor_clone = executor.clone();
-    let component_clone = component.clone();
-    let agent_id_clone = agent_id.clone();
-    let invocation = tokio::spawn(
-        async move {
-            executor_clone
-                .invoke_and_await_agent(
-                    &component_clone,
-                    &agent_id_clone,
-                    "delayed_increment",
-                    data_value!(5_000u64),
-                )
-                .await
-        }
-        .in_current_span(),
+    // Crash during a running invocation, so the recovery re-instantiates the component at once.
+    let invocation = executor.spawn_invoke_and_await(
+        &component,
+        &agent_id,
+        "delayed_increment",
+        data_value!(5_000u64),
     );
-
     executor
-        .wait_for_status(&worker_id, AgentStatus::Running, Duration::from_secs(10))
+        .wait_for_status(&worker_id, AgentStatus::Running, STATUS_TIMEOUT)
         .await?;
     executor.simulated_crash(&worker_id).await?;
 
@@ -1562,14 +1770,14 @@ async fn immediate_recovery_does_not_duplicate_instantiation_memory_growth(
         "the interrupted invocation must complete after recovery without duplicating state"
     );
     let post_recovery_result = executor
-        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "increment", data_value!())
         .await?;
     assert_eq!(
-        post_recovery_result.into_typed::<u32>()?,
-        3,
+        post_recovery_result, 3,
         "the recovered worker must accept subsequent invocations"
     );
 
+    // The recovery records no growth again and keeps the memory requirement.
     let after = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let growth_after = total_memory_growth(&after);
     assert_eq!(
@@ -1577,15 +1785,13 @@ async fn immediate_recovery_does_not_duplicate_instantiation_memory_growth(
         "immediate recovery must not persist instantiation growth again"
     );
     assert_eq!(
-        executor.worker_memory_requirement(&owned_agent_id).await?,
+        executor.worker_memory_requirement(&worker_id).await?,
         canonical_bytes,
         "re-instantiation must preserve the canonical memory requirement"
     );
 
     Ok(())
 }
-
-const SNAPSHOT_TEST_INVOCATIONS: usize = 10;
 
 #[test]
 #[tracing::instrument]
@@ -1595,32 +1801,26 @@ async fn automatic_snapshot_disabled(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(deps, &context, SnapshotPolicy::Disabled).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_counters,
+        SnapshotPolicy::Disabled,
+    )
+    .await?;
     let agent_id = agent_key!("JsonSnapshotCounter", "disabled");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
 
-    for _ in 0..SNAPSHOT_TEST_INVOCATIONS {
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-    }
+    increment(&executor, &component, &agent_id, SNAPSHOT_TEST_INVOCATIONS).await?;
 
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let snapshot_count = oplog
-        .iter()
-        .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Snapshot(_)))
-        .count();
-
+    let snapshot_count = snapshot_count(&executor, &worker_id).await?;
     drop(executor);
-
     assert_eq!(
         snapshot_count, 0,
         "Expected no snapshots with disabled policy"
@@ -1636,18 +1836,17 @@ async fn automatic_snapshot_every_2nd_invocation(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
         deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 2 },
+        last_unique_id,
+        agent_counters,
+        EVERY_SECOND_INVOCATION,
     )
     .await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
     let agent_id = agent_key!("JsonSnapshotCounter", "every-2nd");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -1658,37 +1857,26 @@ async fn automatic_snapshot_every_2nd_invocation(
     // while the agent was created. The seed is recorded before the first snapshot, so recovery
     // from a snapshot must reproduce it by replaying the initializer's recorded host calls.
     let initializer_seed_hash = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<u64>(
             &component,
             &agent_id,
             "initializer_seed_hash",
             data_value!(),
         )
-        .await?
-        .into_typed::<u64>()?;
+        .await?;
 
-    for _ in 0..SNAPSHOT_TEST_INVOCATIONS {
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-    }
+    increment(&executor, &component, &agent_id, SNAPSHOT_TEST_INVOCATIONS).await?;
 
+    // A snapshot follows every second invocation, after the initializer's recorded calls.
     let expected_snapshot_count = 1 + SNAPSHOT_TEST_INVOCATIONS / 2;
-    let oplog = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-            let snapshot_count = oplog
-                .iter()
-                .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Snapshot(_)))
-                .count();
-            if snapshot_count >= expected_snapshot_count {
-                return Ok::<_, anyhow::Error>(oplog);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("automatic snapshots were not persisted in time"))??;
+    let oplog = executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the automatic snapshots to be persisted",
+            |oplog| oplog.snapshot_indexes().len() >= expected_snapshot_count,
+        )
+        .await?;
     assert!(
         oplog
             .iter()
@@ -1710,59 +1898,44 @@ async fn automatic_snapshot_every_2nd_invocation(
             )),
         "core initializer must record its random seed before the snapshot"
     );
-    let snapshot_count = oplog
-        .iter()
-        .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Snapshot(_)))
-        .count();
-
     assert_eq!(
-        snapshot_count, expected_snapshot_count,
+        oplog.snapshot_indexes().len(),
+        expected_snapshot_count,
         "Expected a snapshot every 2 invocations"
     );
 
+    // An odd invocation takes no snapshot.
     let tail = executor
-        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "increment", data_value!())
         .await?;
-    assert_eq!(tail.into_typed::<u32>()?, 11);
+    assert_eq!(tail, 11);
     let oplog_with_tail = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert_eq!(
-        oplog_with_tail
-            .iter()
-            .rposition(|entry| matches!(&entry.entry, PublicOplogEntry::Snapshot(_))),
-        oplog
-            .iter()
-            .rposition(|entry| matches!(&entry.entry, PublicOplogEntry::Snapshot(_))),
+        oplog_with_tail.snapshot_indexes().last().copied(),
+        oplog.snapshot_indexes().last().copied(),
         "The final increment must remain outside the last snapshot"
     );
 
-    drop(executor);
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 2 },
-    )
-    .await?;
+    // Recovery loads the last snapshot and replays the increment after it.
+    let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
-
     let result_after_restart = executor
         .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
         .await?;
     assert_snapshot_recovery_loaded(&mut events).await;
-
     assert_eq!(
         result_after_restart.into_typed::<u32>()?,
         11,
         "Counter should include the increment replayed after the automatic snapshot"
     );
     let initializer_seed_hash_after_restart = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<u64>(
             &component,
             &agent_id,
             "initializer_seed_hash",
             data_value!(),
         )
-        .await?
-        .into_typed::<u64>()?;
+        .await?;
     assert_eq!(
         initializer_seed_hash_after_restart, initializer_seed_hash,
         "snapshot recovery must replay the initializer's recorded random seed"
@@ -1786,12 +1959,7 @@ async fn a_periodic_snapshot_whose_bootstrap_block_holds_a_write_is_rejected(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
-    )
-    .await?;
+    let executor = start_with_snapshot_policy(deps, &context, EVERY_INVOCATION).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
         .with_env(
@@ -1809,47 +1977,52 @@ async fn a_periodic_snapshot_whose_bootstrap_block_holds_a_write_is_rejected(
         .await?;
 
     let initializer_seed_hash = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<u64>(
             &component,
             &agent_id,
             "initializer_seed_hash",
             data_value!(),
         )
-        .await?
-        .into_typed::<u64>()?;
+        .await?;
     for expected in 1..=2 {
         let count = executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?
-            .into_typed::<u32>()?;
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "increment", data_value!())
+            .await?;
         assert_eq!(count, expected);
     }
+
+    // The newest snapshot names a bootstrap block that holds the generated idempotency key.
     let last_finished = executor
         .get_oplog(&worker_id, OplogIndex::INITIAL)
         .await?
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .expect("the second increment has completed");
+    let oplog = executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the automatic snapshot of the second increment",
+            |oplog| {
+                oplog
+                    .snapshot_indexes()
+                    .last()
+                    .is_some_and(|index| *index > last_finished)
+            },
+        )
+        .await?;
+    let newest_snapshot = oplog
         .iter()
         .rev()
-        .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-        .expect("the second increment has completed")
-        .oplog_index;
-    let (oplog, newest, bootstrap) = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-            let newest = oplog.iter().rev().find_map(|entry| match &entry.entry {
-                PublicOplogEntry::Snapshot(params) if entry.oplog_index > last_finished => {
-                    Some((entry.oplog_index, params.bootstrap.clone()))
-                }
-                _ => None,
-            });
-            if let Some((newest, bootstrap)) = newest {
-                break Ok::<_, anyhow::Error>((oplog, newest, bootstrap));
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the second increment should commit its automatic snapshot")?;
-    let bootstrap = bootstrap.expect("the core initializer made durable calls");
+        .find(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
+        .expect("the second increment should commit its automatic snapshot");
+    let newest = newest_snapshot.oplog_index;
+    let PublicOplogEntry::Snapshot(newest_params) = &newest_snapshot.entry else {
+        unreachable!("the entry is a snapshot");
+    };
+    let bootstrap = newest_params
+        .bootstrap
+        .clone()
+        .expect("the core initializer made durable calls");
     assert!(
         oplog.iter().any(|entry| bootstrap.contains(entry.oplog_index)
             && matches!(
@@ -1859,30 +2032,23 @@ async fn a_periodic_snapshot_whose_bootstrap_block_holds_a_write_is_rejected(
         "the bootstrap block {bootstrap} must hold the idempotency key that the core initializer generated"
     );
 
-    drop(executor);
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
-    )
-    .await?;
+    // The restart rejects the newest snapshot and recovers the same state by full replay.
+    let executor = executor.restart(Teardown::Drop).await?;
     let count_after_restart = executor
-        .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
-        .await?
-        .into_typed::<u32>()?;
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+        .await?;
     // The start stores the rejected records before it publishes readiness.
     let rejected = executor
         .rejected_automatic_snapshots(&worker_id.agent_id)
         .await?;
     let initializer_seed_hash_after_restart = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<u64>(
             &component,
             &agent_id,
             "initializer_seed_hash",
             data_value!(),
         )
-        .await?
-        .into_typed::<u64>()?;
+        .await?;
 
     assert!(
         rejected.contains(&newest),
@@ -1906,20 +2072,21 @@ async fn automatic_snapshot_periodic(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(
+    const PERIOD: Duration = Duration::from_secs(2);
+    const INVOCATION_GAP: Duration = Duration::from_millis(500);
+    const FINAL_WAIT: Duration = Duration::from_secs(3);
+
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
         deps,
-        &context,
-        SnapshotPolicy::Periodic {
-            period: Duration::from_secs(2),
-        },
+        last_unique_id,
+        agent_counters,
+        SnapshotPolicy::Periodic { period: PERIOD },
     )
     .await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
     let agent_id = agent_key!("JsonSnapshotCounter", "periodic");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -1929,17 +2096,11 @@ async fn automatic_snapshot_periodic(
         executor
             .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
             .await?;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(INVOCATION_GAP).await;
     }
+    tokio::time::sleep(FINAL_WAIT).await;
 
-    tokio::time::sleep(Duration::from_secs(3)).await;
-
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let snapshot_count = oplog
-        .iter()
-        .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Snapshot(_)))
-        .count();
-
+    let snapshot_count = snapshot_count(&executor, &worker_id).await?;
     assert!(
         snapshot_count >= 1,
         "Expected at least 1 snapshot with periodic policy (every 2s over ~5s of invocations), got {snapshot_count}"
@@ -1949,22 +2110,12 @@ async fn automatic_snapshot_periodic(
         "Expected at most {SNAPSHOT_TEST_INVOCATIONS} snapshots, got {snapshot_count}"
     );
 
-    drop(executor);
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::Periodic {
-            period: Duration::from_secs(2),
-        },
-    )
-    .await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
-
     let result_after_restart = executor
         .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
         .await?;
     assert_snapshot_recovery_loaded(&mut events).await;
-
     assert_eq!(
         result_after_restart.into_typed::<u32>()?,
         SNAPSHOT_TEST_INVOCATIONS as u32,
@@ -1973,18 +2124,6 @@ async fn automatic_snapshot_periodic(
 
     drop(executor);
     Ok(())
-}
-
-/// The number of `Snapshot` entries after the last `AgentInvocationFinished` entry of `oplog`.
-fn snapshots_after_last_finished(oplog: &[PublicOplogEntryWithIndex]) -> usize {
-    let last_finished = oplog
-        .iter()
-        .rposition(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-        .expect("the agent finished an invocation");
-    oplog[last_finished + 1..]
-        .iter()
-        .filter(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
-        .count()
 }
 
 #[test]
@@ -1996,28 +2135,25 @@ async fn automatic_snapshot_periodic_skips_idle_and_read_only_periods(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    const PERIOD: Duration = Duration::from_millis(500);
-    const IDLE: Duration = Duration::from_secs(4);
-
-    let context = TestContext::new(last_unique_id);
-    let executor =
-        start_with_snapshot_policy(deps, &context, SnapshotPolicy::Periodic { period: PERIOD })
-            .await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_counters,
+        SnapshotPolicy::Periodic {
+            period: SHORT_SNAPSHOT_PERIOD,
+        },
+    )
+    .await?;
     let agent_id = agent_key!("JsonSnapshotCounter", "periodic-idle");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
 
-    for _ in 0..3 {
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-    }
+    increment(&executor, &component, &agent_id, 3).await?;
     tokio::time::sleep(IDLE).await;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert_eq!(
@@ -2028,9 +2164,9 @@ async fn automatic_snapshot_periodic_skips_idle_and_read_only_periods(
 
     for _ in 0..3 {
         let peeked = executor
-            .invoke_and_await_agent(&component, &agent_id, "peek", data_value!())
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "peek", data_value!())
             .await?;
-        assert_eq!(peeked.into_typed::<u32>()?, 3);
+        assert_eq!(peeked, 3);
     }
     tokio::time::sleep(IDLE).await;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -2064,46 +2200,46 @@ async fn automatic_snapshot_periodic_takes_pending_snapshot_after_restart(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    const PERIOD: Duration = Duration::from_millis(500);
-    const IDLE: Duration = Duration::from_secs(4);
-
-    let context = TestContext::new(last_unique_id);
     // The first executor takes no snapshot, so the restart comes before the snapshot of the
     // increments.
-    let executor = start_with_snapshot_policy(deps, &context, SnapshotPolicy::Disabled).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_counters,
+        SnapshotPolicy::Disabled,
+    )
+    .await?;
     let agent_id = agent_key!("JsonSnapshotCounter", "periodic-restart");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    for _ in 0..3 {
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-    }
-    drop(executor);
+    increment(&executor, &component, &agent_id, 3).await?;
 
-    let executor =
-        start_with_snapshot_policy(deps, &context, SnapshotPolicy::Periodic { period: PERIOD })
-            .await?;
+    // The restart changes the snapshot policy, so it starts the new executor explicitly.
+    drop(executor);
+    let executor = start_with_snapshot_policy(
+        deps,
+        &context,
+        SnapshotPolicy::Periodic {
+            period: SHORT_SNAPSHOT_PERIOD,
+        },
+    )
+    .await?;
     for _ in 0..3 {
         let peeked = executor
-            .invoke_and_await_agent(&component, &agent_id, "peek", data_value!())
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "peek", data_value!())
             .await?;
-        assert_eq!(peeked.into_typed::<u32>()?, 3);
+        assert_eq!(peeked, 3);
     }
     tokio::time::sleep(IDLE).await;
     // The period has passed when the agent starts again, so the snapshot can come between the
     // read-only invocations; only the first executor's increments can need it.
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
-            .count(),
+        snapshot_count(&executor, &worker_id).await?,
         1,
         "The increments replayed after the restart take one periodic snapshot, and no more"
     );
@@ -2120,69 +2256,49 @@ async fn snapshot_based_recovery(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
         deps,
-        &context,
+        last_unique_id,
+        agent_counters,
         SnapshotPolicy::EveryNInvocation { count: 3 },
     )
     .await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
     let agent_id = agent_key!("SnapshotCounter", "recovery");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
 
-    for _ in 0..105 {
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-    }
-
+    increment(&executor, &component, &agent_id, 105).await?;
     let result_before = executor
         .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
         .await?;
-
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let snapshot_count = oplog
-        .iter()
-        .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Snapshot(_)))
-        .count();
+    let snapshot_count = snapshot_count(&executor, &worker_id).await?;
     assert!(
         snapshot_count >= 1,
         "Expected at least one snapshot before restart, got {snapshot_count}"
     );
 
-    drop(executor);
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 3 },
-    )
-    .await?;
+    // Recovery from the snapshot restores the state, and the counter continues from it.
+    let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
-
     let result_after = executor
         .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
         .await?;
     assert_snapshot_recovery_loaded(&mut events).await;
-
     assert_eq!(
         result_before, result_after,
         "Worker state should be preserved across restart via snapshot recovery"
     );
 
     let increment_after = executor
-        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .invoke_and_await_typed::<u32>(&component, &agent_id, "increment", data_value!())
         .await?;
-
     assert_eq!(
-        increment_after.into_typed::<u32>()?,
-        106,
+        increment_after, 106,
         "Counter should continue from 106 after snapshot recovery"
     );
 
@@ -2202,17 +2318,17 @@ async fn oplog_returns_snapshots_larger_than_the_grpc_message_limit(
     // Larger than the 32 MiB gRPC message limit between the executor and its clients.
     const STATE_SIZE: u64 = 40 * 1024 * 1024;
 
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
         deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
+        last_unique_id,
+        agent_sdk_rust,
+        EVERY_INVOCATION,
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
     let agent_id = agent_key!("LargeOplogEntryAgent", "large-snapshot");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -2229,9 +2345,9 @@ async fn oplog_returns_snapshots_larger_than_the_grpc_message_limit(
     // The executor writes a snapshot after it publishes the result of an invocation, so the
     // snapshot of the first invocation is in the oplog once the second invocation completes.
     let state_size = executor
-        .invoke_and_await_agent(&component, &agent_id, "state_size", data_value!())
+        .invoke_and_await_typed::<u64>(&component, &agent_id, "state_size", data_value!())
         .await?;
-    assert_eq!(state_size.into_typed::<u64>()?, STATE_SIZE);
+    assert_eq!(state_size, STATE_SIZE);
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let latest_snapshot = oplog
@@ -2271,32 +2387,31 @@ async fn oplog_returns_host_call_entries_larger_than_the_page_entry_limit(
     // entry in an oplog page, and larger than one chunk of the oplog entry stream.
     const LENGTH: u64 = 1536 * 1024;
 
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
     let agent_id = agent_key!("LargeOplogEntryAgent", "large-host-call");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
 
     let length = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<u64>(
             &component,
             &agent_id,
             "read_random_bytes",
             data_value!(LENGTH),
         )
         .await?;
-    assert_eq!(length.into_typed::<u64>()?, LENGTH);
+    assert_eq!(length, LENGTH);
 
+    // The full oplog holds the whole host call response.
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let encoded_size_of = |entry: &PublicOplogEntryWithIndex| -> anyhow::Result<usize> {
-        Ok(prost::Message::encoded_len(
-            &golem_api_grpc::proto::golem::worker::OplogEntryWithIndex::try_from(entry.clone())
-                .map_err(|err| anyhow::anyhow!(err))?,
+        Ok(Message::encoded_len(
+            &OplogEntryWithIndex::try_from(entry.clone()).map_err(|err| anyhow!(err))?,
         ))
     };
     // The agent makes other, small random host calls too; the largest response is the one of
@@ -2326,25 +2441,20 @@ async fn oplog_returns_host_call_entries_larger_than_the_page_entry_limit(
     let page = executor
         .client
         .clone()
-        .get_oplog(
-            golem_api_grpc::proto::golem::workerexecutor::v1::GetOplogRequest {
-                agent_id: Some(worker_id.agent_id.into()),
-                from_oplog_index: random_bytes_end.oplog_index.into(),
-                cursor: None,
-                count: 1,
-                environment_id: Some(component.environment_id.into()),
-                auth_ctx: Some(executor.auth_ctx().into()),
-                claims: golem_common::model::caller::ClaimVisibility::Hidden.to_protobuf(),
-                to_oplog_index: None,
-                scan_allowance: None,
-            },
-        )
+        .get_oplog(GetOplogRequest {
+            agent_id: Some(worker_id.agent_id.into()),
+            from_oplog_index: Some(random_bytes_end.oplog_index.into()),
+            cursor: None,
+            count: 1,
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            claims: ClaimVisibility::Hidden.to_protobuf(),
+            to_oplog_index: None,
+            scan_allowance: None,
+        })
         .await?
         .into_inner();
-    let Some(
-        golem_api_grpc::proto::golem::workerexecutor::v1::get_oplog_response::Result::Success(page),
-    ) = page.result
-    else {
+    let Some(get_oplog_response::Result::Success(page)) = page.result else {
         panic!("the oplog page read should succeed");
     };
     let page_entries = page
@@ -2352,7 +2462,7 @@ async fn oplog_returns_host_call_entries_larger_than_the_page_entry_limit(
         .into_iter()
         .map(PublicOplogPageEntry::try_from)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| anyhow::anyhow!(err))?;
+        .map_err(|err| anyhow!(err))?;
     let [PublicOplogPageEntry::Omitted(omitted)] = page_entries.as_slice() else {
         let kinds: Vec<_> = page_entries
             .iter()
@@ -2398,12 +2508,11 @@ async fn a_caller_with_200_kib_of_claims_survives_blob_storage_and_a_crash(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
     let probe = agent_key!(
         "InvocationContextProbe",
         format!("claims-{}", context.redis_prefix())
@@ -2431,11 +2540,10 @@ async fn a_caller_with_200_kib_of_claims_survives_blob_storage_and_a_crash(
     );
 
     // A real restart: the agent is rebuilt from its oplog, which reads the recorded caller back.
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     executor.resume(&probe_id, false).await?;
     executor
-        .wait_for_status(&probe_id, AgentStatus::Idle, Duration::from_secs(10))
+        .wait_for_status(&probe_id, AgentStatus::Idle, STATUS_TIMEOUT)
         .await?;
     let digests: Vec<String> = executor
         .invoke_and_await_agent_as_caller(
@@ -2462,26 +2570,17 @@ async fn snapshot_load_restores_without_initialization_and_replays_only_the_suff
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let config_marker = format!("snapshot-config-{}", context.redis_prefix());
-    let executor = start_with_snapshot_policy(
+    let SnapshotLoadProbeFixture {
+        executor,
+        component,
+        config_marker,
+    } = start_snapshot_load_probe(
         deps,
-        &context,
+        last_unique_id,
+        agent_sdk_rust,
         SnapshotPolicy::EveryNInvocation { count: 4 },
     )
     .await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .with_agent_config(
-            "SnapshotLoadProbe",
-            vec![AgentConfigEntryDto {
-                path: vec!["marker".to_string()],
-                value: serde_json::Value::String(config_marker.clone()).into(),
-            }],
-        )
-        .store()
-        .await?;
     let agent_id = agent_key!("SnapshotLoadProbe", "read");
     let worker_id = executor.keyed_agent_id(component.environment_id, &agent_id)?;
     let account_id = AccountId::new();
@@ -2500,6 +2599,7 @@ async fn snapshot_load_restores_without_initialization_and_replays_only_the_suff
         assert_eq!(result.into_typed::<u64>()?, expected);
     }
 
+    // The latest snapshot holds the state after invocation three, without a caller.
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let latest_snapshot = oplog
         .iter()
@@ -2525,18 +2625,12 @@ async fn snapshot_load_restores_without_initialization_and_replays_only_the_suff
     );
     let oplog_before_recovery = executor.oplog_max_index(&worker_id).await?;
 
-    drop(executor);
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 4 },
-    )
-    .await?;
+    // Recovery loads the snapshot and replays the suffix without writing to the oplog.
+    let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
-
     executor.resume(&worker_id, false).await?;
     executor
-        .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(10))
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
         .await?;
     assert_eq!(
         executor.oplog_max_index(&worker_id).await?,
@@ -2544,6 +2638,7 @@ async fn snapshot_load_restores_without_initialization_and_replays_only_the_suff
         "snapshot loading and suffix replay must not write to the oplog"
     );
 
+    // The restored agent ran no constructor and loaded the snapshot once.
     let status = executor
         .invoke_and_await_agent_as_caller(&component, &agent_id, caller, "status", data_value!())
         .await?
@@ -2564,17 +2659,16 @@ async fn snapshot_load_restores_without_initialization_and_replays_only_the_suff
     assert_eq!(status.constructor_calls_now, 0);
     assert_eq!(status.load_calls_now, 1);
 
+    // The recovery recorded neither host calls nor a load invocation.
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let recovery_entries: Vec<_> = oplog
         .iter()
         .filter(|entry| entry.oplog_index > oplog_before_recovery)
         .collect();
-    assert!(
-        recovery_entries
-            .iter()
-            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Start(_))),
-        "snapshot loading and suffix replay must not add durable host-call entries"
-    );
+    OplogRules::of(&oplog)
+        .calls(Calls::all())
+        .each_before(oplog_before_recovery.next())
+        .check();
     assert!(
         recovery_entries.iter().all(|entry| !matches!(
             &entry.entry,
@@ -2591,159 +2685,275 @@ async fn snapshot_load_restores_without_initialization_and_replays_only_the_suff
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
-async fn snapshot_load_rejects_write_http_and_rpc_and_falls_back_to_the_older_snapshot(
+async fn snapshot_load_rejects_a_write_and_falls_back_to_the_older_snapshot(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let config_marker = format!("snapshot-config-{}", context.redis_prefix());
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .with_agent_config(
-            "SnapshotLoadProbe",
-            vec![AgentConfigEntryDto {
-                path: vec!["marker".to_string()],
-                value: serde_json::Value::String(config_marker.clone()).into(),
-            }],
-        )
-        .store()
-        .await?;
+    snapshot_load_rejects_and_falls_back(last_unique_id, deps, agent_sdk_rust, "write").await
+}
+
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn snapshot_load_rejects_http_and_falls_back_to_the_older_snapshot(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    snapshot_load_rejects_and_falls_back(last_unique_id, deps, agent_sdk_rust, "http").await
+}
+
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn snapshot_load_rejects_rpc_and_falls_back_to_the_older_snapshot(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    snapshot_load_rejects_and_falls_back(last_unique_id, deps, agent_sdk_rust, "rpc").await
+}
+
+/// The `SnapshotLoadProbe` agent of `mode` attempts a side effect while its latest snapshot
+/// loads. The restart rejects that snapshot, loads the older one and replays the suffix.
+async fn snapshot_load_rejects_and_falls_back(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    agent_sdk_rust: &PrecompiledComponent,
+    mode: &str,
+) -> anyhow::Result<()> {
+    let SnapshotLoadProbeFixture {
+        executor,
+        component,
+        config_marker,
+    } = start_snapshot_load_probe(deps, last_unique_id, agent_sdk_rust, EVERY_INVOCATION).await?;
     let caller = callers::account(AccountId::new());
-    let mut probes = Vec::new();
+    let agent_id = agent_key!("SnapshotLoadProbe", mode);
+    let worker_id = executor.keyed_agent_id(component.environment_id, &agent_id)?;
 
-    for mode in ["write", "http", "rpc"] {
-        let agent_id = agent_key!("SnapshotLoadProbe", mode);
-        let worker_id = executor.keyed_agent_id(component.environment_id, &agent_id)?;
-        for expected in 1..=2 {
-            let result = executor
-                .invoke_and_await_agent_as_caller(
-                    &component,
-                    &agent_id,
-                    caller.clone(),
-                    "increment",
-                    data_value!(),
-                )
-                .await?;
-            assert_eq!(result.into_typed::<u64>()?, expected);
-        }
-        let last_finished = executor
-            .get_oplog(&worker_id, OplogIndex::INITIAL)
-            .await?
-            .iter()
-            .rev()
-            .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-            .expect("the second increment has completed")
-            .oplog_index;
-        // Automatic snapshot creation follows publication of the invocation result.
-        let snapshots = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let snapshots = executor
-                    .get_oplog(&worker_id, OplogIndex::INITIAL)
-                    .await?
-                    .iter()
-                    .filter(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
-                    .map(|entry| entry.oplog_index)
-                    .collect::<Vec<_>>();
-                if snapshots.last().is_some_and(|index| *index > last_finished) {
-                    break Ok::<_, anyhow::Error>(snapshots);
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the second increment should commit its automatic snapshot")?;
-        let [.., older, newest] = snapshots[..] else {
-            panic!(
-                "{mode} probe should have an older loadable snapshot before the failing latest snapshot"
-            );
-        };
-        let oplog_before_recovery = executor.oplog_max_index(&worker_id).await?;
-        probes.push((
-            mode,
-            agent_id,
-            worker_id,
-            oplog_before_recovery,
-            (newest, older),
-        ));
-    }
-
-    drop(executor);
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
-    )
-    .await?;
-
-    for (mode, agent_id, worker_id, oplog_before_recovery, (newest, older)) in probes {
-        let mut events = executor.capture_output(&worker_id).await?;
-        executor.resume(&worker_id, false).await?;
-        let recovery = snapshot_recovery_fell_back(
-            &mut events,
-            "Read-only agent method attempted a side effect",
-        )
-        .await;
-        assert_eq!(
-            recovery,
-            (newest, older),
-            "{mode}: only the failing latest snapshot is rejected, and the start loads the older one"
-        );
-        executor
-            .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(10))
-            .await?;
-        assert_eq!(
-            executor.oplog_max_index(&worker_id).await?,
-            oplog_before_recovery,
-            "{mode}: the rejected snapshot and the replay after the older one must not write to the oplog"
-        );
-
-        let status = executor
+    for expected in 1..=2 {
+        let result = executor
             .invoke_and_await_agent_as_caller(
                 &component,
                 &agent_id,
                 caller.clone(),
-                "status",
+                "increment",
                 data_value!(),
             )
-            .await?
-            .into_typed::<String>()?;
-        let status: SnapshotLoadProbeStatus = serde_json::from_str(&status)?;
+            .await?;
+        assert_eq!(result.into_typed::<u64>()?, expected);
+    }
+    let last_finished = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .expect("the second increment has completed");
+    // Automatic snapshot creation follows publication of the invocation result.
+    let snapshots = executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the automatic snapshot of the second increment",
+            |oplog| {
+                oplog
+                    .snapshot_indexes()
+                    .last()
+                    .is_some_and(|index| *index > last_finished)
+            },
+        )
+        .await?
+        .snapshot_indexes();
+    let [.., older, newest] = snapshots[..] else {
+        panic!(
+            "{mode} probe should have an older loadable snapshot before the failing latest snapshot"
+        );
+    };
+    let oplog_before_recovery = executor.oplog_max_index(&worker_id).await?;
 
-        assert_eq!(
-            status.value, 2,
-            "{mode}: the older snapshot and the replay after it restore state"
+    // The restart rejects only the latest snapshot and loads the older one, without writing.
+    let executor = executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    executor.resume(&worker_id, false).await?;
+    let host_function = match mode {
+        "write" => "golem::api::create_promise",
+        "http" => "http::client::send",
+        _ => "golem::rpc::wasm-rpc::upsert",
+    };
+    let fallback = snapshot_recovery_fell_back(
+        &mut events,
+        &format!(
+            "Read-only agent method 'load-snapshot' attempted side effect via '{host_function}'"
+        ),
+    )
+    .await;
+    assert_eq!(
+        fallback,
+        SnapshotFallback {
+            rejected: newest,
+            loaded: older,
+        },
+        "{mode}: only the failing latest snapshot is rejected, and the start loads the older one"
+    );
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
+    assert_eq!(
+        executor.oplog_max_index(&worker_id).await?,
+        oplog_before_recovery,
+        "{mode}: the rejected snapshot and the replay after the older one must not write to the oplog"
+    );
+
+    // The older snapshot and the replay after it restore the state.
+    let status = executor
+        .invoke_and_await_agent_as_caller(
+            &component,
+            &agent_id,
+            caller.clone(),
+            "status",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<String>()?;
+    let status: SnapshotLoadProbeStatus = serde_json::from_str(&status)?;
+
+    assert_eq!(
+        status.value, 2,
+        "{mode}: the older snapshot and the replay after it restore state"
+    );
+    assert_eq!(
+        status.loaded_value,
+        Some(1),
+        "{mode}: the older snapshot was loaded"
+    );
+    assert_eq!(status.origin, "restored", "{mode}: snapshot restore");
+    assert_eq!(status.mode, mode);
+    assert_eq!(status.config_marker, config_marker);
+    assert_eq!(
+        status.read_bytes, 4,
+        "{mode}: the load of the older snapshot read its bytes"
+    );
+    assert_eq!(
+        status.constructor_calls_now, 0,
+        "{mode}: the start from the older snapshot ran no constructor"
+    );
+    assert_eq!(
+        status.load_calls_now, 1,
+        "{mode}: the failed load state was discarded, and the older snapshot loaded once"
+    );
+
+    drop(executor);
+    Ok(())
+}
+
+/// The periodic save hook runs read-only: a write, an HTTP request and an RPC call in it are
+/// refused with a read-only violation of `save-snapshot` before they reach their peer, and the
+/// save writes no snapshot.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn periodic_snapshot_save_refuses_write_http_and_rpc(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        EVERY_INVOCATION,
+    )
+    .await?;
+    let requests = Arc::new(AtomicU32::new(0));
+    let http_peer = LocalHttpServer::serve(Router::new().route(
+        "/",
+        get({
+            let requests = requests.clone();
+            move || {
+                requests.fetch_add(1, Ordering::SeqCst);
+                async { "ok" }
+            }
+        }),
+    ))
+    .await?;
+
+    for (mode, peer, host_function) in [
+        ("write", String::new(), "golem::api::create_promise"),
+        ("http", http_peer.url("/"), "http::client::send"),
+        (
+            "rpc",
+            "periodic-snapshot-save-rpc-peer".to_string(),
+            "golem::rpc::wasm-rpc::upsert",
+        ),
+    ] {
+        let agent_id = agent_key!("SnapshotSaveProbe", mode, peer.clone());
+        let worker_id = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+        let mut events = executor.capture_output(&worker_id).await?;
+        let incremented = executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?;
+        assert_eq!(incremented.into_typed::<u64>()?, 1);
+        let failure = periodic_snapshot_save_failure(&mut events).await;
+        assert!(
+            failure.contains(&format!(
+                "Read-only agent method 'save-snapshot' attempted side effect via '{host_function}'"
+            )),
+            "{mode}: {failure}"
         );
+        // The save after `increment` ends before the agent runs `get`.
+        let value = executor
+            .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
+            .await?;
         assert_eq!(
-            status.loaded_value,
-            Some(1),
-            "{mode}: the older snapshot was loaded"
+            value.into_typed::<u64>()?,
+            1,
+            "{mode}: the agent keeps its state"
         );
-        assert_eq!(status.origin, "restored", "{mode}: snapshot restore");
-        assert_eq!(status.mode, mode);
-        assert_eq!(status.config_marker, config_marker);
-        assert_eq!(
-            status.read_bytes, 4,
-            "{mode}: the load of the older snapshot read its bytes"
+        // The start loads the instance once; the restart after the refused save loads it again.
+        let loads = executor.instance_load_count(&worker_id.agent_id);
+        assert!(
+            loads >= 2,
+            "{mode}: the refused save restarts the agent before `get`, but it loaded {loads} times"
         );
+        let snapshots = executor
+            .get_oplog(&worker_id, OplogIndex::INITIAL)
+            .await?
+            .snapshot_indexes();
         assert_eq!(
-            status.constructor_calls_now, 0,
-            "{mode}: the start from the older snapshot ran no constructor"
-        );
-        assert_eq!(
-            status.load_calls_now, 1,
-            "{mode}: the failed load state was discarded, and the older snapshot loaded once"
+            snapshots,
+            Vec::<OplogIndex>::new(),
+            "{mode}: the refused save writes no snapshot"
         );
     }
 
-    drop(executor);
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        0,
+        "the HTTP request must not reach the peer"
+    );
+    let rpc_peer_count = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_key!("ReadonlyAgent", "periodic-snapshot-save-rpc-peer"),
+            "get_count",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(
+        rpc_peer_count.into_typed::<u64>()?,
+        0,
+        "the RPC call must not reach the peer"
+    );
     Ok(())
 }
 
@@ -2755,62 +2965,273 @@ async fn snapshot_based_recovery_preserves_state_across_multiple_restarts(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-
-    let executor = start_with_snapshot_policy(
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
         deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
+        last_unique_id,
+        agent_counters,
+        EVERY_INVOCATION,
     )
     .await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
     let agent_id = agent_key!("SnapshotCounter", "multi-restart");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
 
-    for _ in 0..105 {
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-    }
+    increment(&executor, &component, &agent_id, 105).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    increment(&executor, &component, &agent_id, 3).await?;
 
-    drop(executor);
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
-    )
-    .await?;
-
-    for _ in 0..3 {
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-    }
-
-    drop(executor);
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
-    )
-    .await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
-
     let result = executor
         .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
         .await?;
     assert_snapshot_recovery_loaded(&mut events).await;
-
     assert_eq!(
         result.into_typed::<u32>()?,
         108,
         "Counter should be 108 after 105 increments, restart, then 3 more increments"
+    );
+
+    drop(executor);
+    Ok(())
+}
+
+/// The counter agents that take the default JSON snapshot of their SDK.
+#[derive(Clone, Copy)]
+enum JsonCounter {
+    /// `SnapshotCounterAgent` of the TypeScript test component, started with the default
+    /// snapshot policy.
+    Ts,
+    /// `JsonSnapshotCounter` of the Rust test component, started with a snapshot after every
+    /// invocation.
+    Rust,
+}
+
+impl JsonCounter {
+    async fn start(
+        self,
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        component: &PrecompiledComponent,
+    ) -> anyhow::Result<ExecutorTest> {
+        match self {
+            JsonCounter::Ts => ExecutorTest::start(deps, last_unique_id, component).await,
+            JsonCounter::Rust => {
+                ExecutorTest::start_with_snapshot_policy(
+                    deps,
+                    last_unique_id,
+                    component,
+                    EVERY_INVOCATION,
+                )
+                .await
+            }
+        }
+    }
+
+    fn agent_key(self, scenario: &str) -> ParsedAgentKey {
+        match self {
+            JsonCounter::Ts => agent_key!("SnapshotCounterAgent", format!("ts-{scenario}")),
+            JsonCounter::Rust => agent_key!("JsonSnapshotCounter", format!("rust-{scenario}")),
+        }
+    }
+
+    /// The counter value of `result`: a number in TypeScript, a `u32` in Rust.
+    fn count(self, result: AgentResult) -> anyhow::Result<f64> {
+        match self {
+            JsonCounter::Ts => result.into_typed::<f64>(),
+            JsonCounter::Rust => Ok(f64::from(result.into_typed::<u32>()?)),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            JsonCounter::Ts => "TS",
+            JsonCounter::Rust => "Rust",
+        }
+    }
+
+    fn multiple_restarts_message(self) -> &'static str {
+        match self {
+            JsonCounter::Ts => {
+                "Counter should be 6 after two rounds of 3 increments across restarts"
+            }
+            JsonCounter::Rust => {
+                "Counter should be 6 after two rounds of 3 increments across restarts (rust)"
+            }
+        }
+    }
+}
+
+/// Asserts that every snapshot of `oplog` is a JSON snapshot whose `state.count` is between 0
+/// and `max`. TypeScript writes the count as a JSON number, Rust as an unsigned integer.
+fn assert_json_snapshot_counts(
+    oplog: &[PublicOplogEntryWithIndex],
+    counter: JsonCounter,
+    max: u32,
+) {
+    let snapshots = oplog.iter().filter_map(|entry| match &entry.entry {
+        PublicOplogEntry::Snapshot(params) => Some(params),
+        _ => None,
+    });
+    for (i, snapshot) in snapshots.enumerate() {
+        match &snapshot.data {
+            PublicSnapshotData::Json(json_data) => {
+                let state = json_data
+                    .data
+                    .get("state")
+                    .unwrap_or_else(|| panic!("Snapshot {i} JSON missing 'state' field"));
+                assert!(
+                    state.get("count").is_some(),
+                    "Snapshot {i} JSON state missing 'count' field"
+                );
+                match counter {
+                    JsonCounter::Ts => {
+                        let count = state["count"].as_f64().unwrap_or_else(|| {
+                            panic!("Snapshot {i} 'count' is not a number: {:?}", state["count"])
+                        });
+                        assert!(
+                            (0.0..=f64::from(max)).contains(&count),
+                            "Snapshot {i} count should be between 0 and {max}, got {count}"
+                        );
+                    }
+                    JsonCounter::Rust => {
+                        let count = state["count"].as_u64().unwrap_or_else(|| {
+                            panic!("Snapshot {i} 'count' is not a number: {:?}", state["count"])
+                        });
+                        assert!(
+                            (0..=u64::from(max)).contains(&count),
+                            "Snapshot {i} count should be between 0 and {max}, got {count}"
+                        );
+                    }
+                }
+            }
+            other => {
+                panic!(
+                    "Expected JSON snapshot but got {:?}",
+                    std::mem::discriminant(other)
+                );
+            }
+        }
+    }
+}
+
+/// Five increments take JSON snapshots, and a restart restores the counter from them.
+async fn json_snapshot_recovery(
+    counter: JsonCounter,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = counter.start(deps, last_unique_id, component).await?;
+    let agent_id = counter.agent_key("recovery");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+
+    increment(&executor, &component, &agent_id, 5).await?;
+    let result_before = executor
+        .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
+        .await?;
+    assert_eq!(
+        counter.count(result_before.clone())?,
+        5.0,
+        "Counter should be 5 after 5 increments"
+    );
+
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert!(
+        !oplog.snapshot_indexes().is_empty(),
+        "Expected at least one snapshot before restart, got 0"
+    );
+    assert_json_snapshot_counts(&oplog, counter, 5);
+
+    // The restart restores the state from the JSON snapshot, and the counter continues.
+    let executor = executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    let result_after = executor
+        .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
+        .await?;
+    assert_snapshot_recovery_loaded(&mut events).await;
+    assert_eq!(
+        result_before,
+        result_after,
+        "{} agent state should be preserved across restart via default JSON snapshot recovery",
+        counter.name()
+    );
+
+    let increment_after = executor
+        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+    assert_eq!(
+        counter.count(increment_after)?,
+        6.0,
+        "Counter should continue from 6 after snapshot recovery"
+    );
+
+    executor.check_oplog_is_queryable(&worker_id).await?;
+
+    drop(executor);
+    Ok(())
+}
+
+/// Two rounds of three increments across restarts take JSON snapshots, and a final restart
+/// restores the counter from them.
+async fn json_snapshot_recovery_across_restarts(
+    counter: JsonCounter,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = counter.start(deps, last_unique_id, component).await?;
+    let agent_id = counter.agent_key("multi-restart");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+
+    increment(&executor, &component, &agent_id, 3).await?;
+    let first_round_snapshots = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .snapshot_indexes()
+        .len();
+    assert!(
+        first_round_snapshots > 0,
+        "Expected at least one snapshot after first round of increments"
+    );
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    increment(&executor, &component, &agent_id, 3).await?;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert!(
+        oplog.snapshot_indexes().len() > first_round_snapshots,
+        "Expected more snapshots after second round of increments"
+    );
+    assert_json_snapshot_counts(&oplog, counter, 6);
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    let result = executor
+        .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
+        .await?;
+    assert_snapshot_recovery_loaded(&mut events).await;
+    assert_eq!(
+        counter.count(result)?,
+        6.0,
+        "{}",
+        counter.multiple_restarts_message()
     );
 
     drop(executor);
@@ -2825,103 +3246,13 @@ async fn ts_default_json_snapshot_recovery(
     #[tagged_as("constructor_parameter_echo")] constructor_parameter_echo: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, constructor_parameter_echo)
-        .store()
-        .await?;
-    let agent_id = agent_key!("SnapshotCounterAgent", "ts-recovery");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    for _ in 0..5 {
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-    }
-
-    let result_before = executor
-        .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
-        .await?;
-
-    assert_eq!(
-        result_before.clone().into_typed::<f64>()?,
-        5.0,
-        "Counter should be 5 after 5 increments"
-    );
-
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let snapshots: Vec<_> = oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Snapshot(params) => Some(params.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        !snapshots.is_empty(),
-        "Expected at least one snapshot before restart, got 0"
-    );
-
-    for (i, snapshot) in snapshots.iter().enumerate() {
-        match &snapshot.data {
-            PublicSnapshotData::Json(json_data) => {
-                let state = json_data
-                    .data
-                    .get("state")
-                    .unwrap_or_else(|| panic!("Snapshot {i} JSON missing 'state' field"));
-                assert!(
-                    state.get("count").is_some(),
-                    "Snapshot {i} JSON state missing 'count' field"
-                );
-                let count = state["count"].as_f64().unwrap_or_else(|| {
-                    panic!("Snapshot {i} 'count' is not a number: {:?}", state["count"])
-                });
-                assert!(
-                    (0.0..=5.0).contains(&count),
-                    "Snapshot {i} count should be between 0 and 5, got {count}"
-                );
-            }
-            other => {
-                panic!(
-                    "Expected JSON snapshot but got {:?}",
-                    std::mem::discriminant(other)
-                );
-            }
-        }
-    }
-
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let mut events = executor.capture_output(&worker_id).await?;
-
-    let result_after = executor
-        .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
-        .await?;
-    assert_snapshot_recovery_loaded(&mut events).await;
-
-    assert_eq!(
-        result_before, result_after,
-        "TS agent state should be preserved across restart via default JSON snapshot recovery"
-    );
-
-    let increment_after = executor
-        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-        .await?;
-
-    assert_eq!(
-        increment_after.into_typed::<f64>()?,
-        6.0,
-        "Counter should continue from 6 after snapshot recovery"
-    );
-
-    executor.check_oplog_is_queryable(&worker_id).await?;
-
-    drop(executor);
-    Ok(())
+    json_snapshot_recovery(
+        JsonCounter::Ts,
+        last_unique_id,
+        deps,
+        constructor_parameter_echo,
+    )
+    .await
 }
 
 #[test]
@@ -2932,105 +3263,13 @@ async fn ts_default_json_snapshot_recovery_across_multiple_restarts(
     #[tagged_as("constructor_parameter_echo")] constructor_parameter_echo: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, constructor_parameter_echo)
-        .store()
-        .await?;
-    let agent_id = agent_key!("SnapshotCounterAgent", "ts-multi-restart");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    for _ in 0..3 {
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-    }
-
-    let oplog1 = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let snapshots1: Vec<_> = oplog1
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Snapshot(params) => Some(params.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        !snapshots1.is_empty(),
-        "Expected at least one snapshot after first round of increments"
-    );
-
-    drop(executor);
-    let executor = start(deps, &context).await?;
-
-    for _ in 0..3 {
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-    }
-
-    let oplog2 = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let snapshots2: Vec<_> = oplog2
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Snapshot(params) => Some(params.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        snapshots2.len() > snapshots1.len(),
-        "Expected more snapshots after second round of increments"
-    );
-
-    for (i, snapshot) in snapshots2.iter().enumerate() {
-        match &snapshot.data {
-            PublicSnapshotData::Json(json_data) => {
-                let state = json_data
-                    .data
-                    .get("state")
-                    .unwrap_or_else(|| panic!("Snapshot {i} JSON missing 'state' field"));
-                assert!(
-                    state.get("count").is_some(),
-                    "Snapshot {i} JSON state missing 'count' field"
-                );
-                let count = state["count"].as_f64().unwrap_or_else(|| {
-                    panic!("Snapshot {i} 'count' is not a number: {:?}", state["count"])
-                });
-                assert!(
-                    (0.0..=6.0).contains(&count),
-                    "Snapshot {i} count should be between 0 and 6, got {count}"
-                );
-            }
-            other => {
-                panic!(
-                    "Expected JSON snapshot but got {:?}",
-                    std::mem::discriminant(other)
-                );
-            }
-        }
-    }
-
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let mut events = executor.capture_output(&worker_id).await?;
-
-    let result = executor
-        .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
-        .await?;
-    assert_snapshot_recovery_loaded(&mut events).await;
-
-    assert_eq!(
-        result.into_typed::<f64>()?,
-        6.0,
-        "Counter should be 6 after two rounds of 3 increments across restarts"
-    );
-
-    drop(executor);
-    Ok(())
+    json_snapshot_recovery_across_restarts(
+        JsonCounter::Ts,
+        last_unique_id,
+        deps,
+        constructor_parameter_echo,
+    )
+    .await
 }
 
 #[test]
@@ -3041,113 +3280,7 @@ async fn rust_default_json_snapshot_recovery(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
-    )
-    .await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
-    let agent_id = agent_key!("JsonSnapshotCounter", "rust-recovery");
-    let worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    for _ in 0..5 {
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-    }
-
-    let result_before = executor
-        .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
-        .await?;
-
-    assert_eq!(
-        result_before.clone().into_typed::<u32>()?,
-        5,
-        "Counter should be 5 after 5 increments"
-    );
-
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let snapshots: Vec<_> = oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Snapshot(params) => Some(params.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        !snapshots.is_empty(),
-        "Expected at least one snapshot before restart, got 0"
-    );
-
-    for (i, snapshot) in snapshots.iter().enumerate() {
-        match &snapshot.data {
-            PublicSnapshotData::Json(json_data) => {
-                let state = json_data
-                    .data
-                    .get("state")
-                    .unwrap_or_else(|| panic!("Snapshot {i} JSON missing 'state' field"));
-                assert!(
-                    state.get("count").is_some(),
-                    "Snapshot {i} JSON state missing 'count' field"
-                );
-                let count = state["count"].as_u64().unwrap_or_else(|| {
-                    panic!("Snapshot {i} 'count' is not a number: {:?}", state["count"])
-                });
-                assert!(
-                    (0..=5).contains(&count),
-                    "Snapshot {i} count should be between 0 and 5, got {count}"
-                );
-            }
-            other => {
-                panic!(
-                    "Expected JSON snapshot but got {:?}",
-                    std::mem::discriminant(other)
-                );
-            }
-        }
-    }
-
-    drop(executor);
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
-    )
-    .await?;
-    let mut events = executor.capture_output(&worker_id).await?;
-
-    let result_after = executor
-        .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
-        .await?;
-    assert_snapshot_recovery_loaded(&mut events).await;
-
-    assert_eq!(
-        result_before, result_after,
-        "Rust agent state should be preserved across restart via default JSON snapshot recovery"
-    );
-
-    let increment_after = executor
-        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-        .await?;
-
-    assert_eq!(
-        increment_after.into_typed::<u32>()?,
-        6,
-        "Counter should continue from 6 after snapshot recovery"
-    );
-
-    executor.check_oplog_is_queryable(&worker_id).await?;
-
-    drop(executor);
-    Ok(())
+    json_snapshot_recovery(JsonCounter::Rust, last_unique_id, deps, agent_counters).await
 }
 
 #[test]
@@ -3158,120 +3291,8 @@ async fn rust_default_json_snapshot_recovery_across_multiple_restarts(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
-    )
-    .await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
-    let agent_id = agent_key!("JsonSnapshotCounter", "rust-multi-restart");
-    let _worker_id = executor
-        .start_agent(&component.id, agent_id.clone())
-        .await?;
-
-    for _ in 0..3 {
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-    }
-
-    let oplog1 = executor.get_oplog(&_worker_id, OplogIndex::INITIAL).await?;
-    let snapshots1: Vec<_> = oplog1
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Snapshot(params) => Some(params.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        !snapshots1.is_empty(),
-        "Expected at least one snapshot after first round of increments"
-    );
-
-    drop(executor);
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
-    )
-    .await?;
-
-    for _ in 0..3 {
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-    }
-
-    let oplog2 = executor.get_oplog(&_worker_id, OplogIndex::INITIAL).await?;
-    let snapshots2: Vec<_> = oplog2
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Snapshot(params) => Some(params.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        snapshots2.len() > snapshots1.len(),
-        "Expected more snapshots after second round of increments"
-    );
-
-    for (i, snapshot) in snapshots2.iter().enumerate() {
-        match &snapshot.data {
-            PublicSnapshotData::Json(json_data) => {
-                let state = json_data
-                    .data
-                    .get("state")
-                    .unwrap_or_else(|| panic!("Snapshot {i} JSON missing 'state' field"));
-                assert!(
-                    state.get("count").is_some(),
-                    "Snapshot {i} JSON state missing 'count' field"
-                );
-                let count = state["count"].as_u64().unwrap_or_else(|| {
-                    panic!("Snapshot {i} 'count' is not a number: {:?}", state["count"])
-                });
-                assert!(
-                    (0..=6).contains(&count),
-                    "Snapshot {i} count should be between 0 and 6, got {count}"
-                );
-            }
-            other => {
-                panic!(
-                    "Expected JSON snapshot but got {:?}",
-                    std::mem::discriminant(other)
-                );
-            }
-        }
-    }
-
-    drop(executor);
-    let executor = start_with_snapshot_policy(
-        deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
-    )
-    .await?;
-    let mut events = executor.capture_output(&_worker_id).await?;
-
-    let result = executor
-        .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
-        .await?;
-    assert_snapshot_recovery_loaded(&mut events).await;
-
-    assert_eq!(
-        result.into_typed::<u32>()?,
-        6,
-        "Counter should be 6 after two rounds of 3 increments across restarts (rust)"
-    );
-
-    drop(executor);
-    Ok(())
+    json_snapshot_recovery_across_restarts(JsonCounter::Rust, last_unique_id, deps, agent_counters)
+        .await
 }
 
 /// On an executor without filesystem snapshots, `SqliteSnapshotAgent` takes no periodic snapshot:
@@ -3286,15 +3307,13 @@ async fn ts_sqlite_file_database_without_filesystem_snapshots_takes_no_snapshot_
     #[tagged_as("constructor_parameter_echo")] constructor_parameter_echo: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use futures::StreamExt as _;
+    const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, constructor_parameter_echo)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, constructor_parameter_echo).await?;
     let agent_id = agent_key!("SqliteSnapshotAgent", "sqlite-no-filesystem-snapshots");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -3314,34 +3333,31 @@ async fn ts_sqlite_file_database_without_filesystem_snapshots_takes_no_snapshot_
         .await?;
     // The snapshot after an invocation, and its check, run after the invocation returned to the
     // caller, so the test waits for the checks.
-    tokio::time::timeout(
-        Duration::from_secs(30),
+    within(
+        SETTLE_TIMEOUT,
+        "two checks that find a changed tree",
         std::pin::pin!(
             futures::stream::repeat(())
-                .then(|()| tokio::time::sleep(Duration::from_millis(50)))
+                .then(|()| tokio::time::sleep(CAPTURE_POLL_INTERVAL))
                 .filter(|()| std::future::ready(executor.filesystem_captures("changed") >= 2))
         )
         .next(),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("fewer than two checks found a changed tree"))?;
+    .await?;
+    let snapshots = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .snapshot_indexes();
 
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let snapshots: Vec<_> = oplog
-        .iter()
-        .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Snapshot(_)))
-        .map(|entry| entry.oplog_index)
-        .collect();
-
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    // The restart replays the whole oplog, without a snapshot recovery.
+    let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
-
     let state_after = executor
         .invoke_and_await_agent(&component, &agent_id, "getState", data_value!())
         .await?;
-    let recoveries: Vec<String> = tokio::time::timeout(
-        Duration::from_secs(10),
+    let recoveries: Vec<String> = within(
+        SNAPSHOT_TIMEOUT,
+        "the recovery events of the first invocation",
         futures::stream::poll_fn(|context| events.poll_recv(context))
             .filter_map(|event| std::future::ready(AgentEvent::try_from(event).ok()))
             .take_while(|event| {
@@ -3377,19 +3393,6 @@ async fn ts_sqlite_file_database_without_filesystem_snapshots_takes_no_snapshot_
     Ok(())
 }
 
-/// The snapshot entries in the oplog of `agent_id`.
-async fn snapshot_count(
-    executor: &golem_worker_executor_test_utils::TestWorkerExecutor,
-    agent_id: &golem_common::model::OwnedAgentId,
-) -> anyhow::Result<usize> {
-    Ok(executor
-        .get_oplog(agent_id, OplogIndex::INITIAL)
-        .await?
-        .iter()
-        .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Snapshot(_)))
-        .count())
-}
-
 /// With an executor policy that takes a snapshot after each invocation, an ephemeral agent with
 /// snapshot hooks takes none, and a durable agent of the same component still takes snapshots.
 /// The executor keeps no filesystem snapshots, so each snapshot checks the tree of its agent after
@@ -3402,17 +3405,20 @@ async fn an_ephemeral_agent_takes_no_snapshot_and_a_durable_agent_does(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_snapshot_policy(
+    // The snapshot after an invocation runs after the invocation returned to the caller.
+    const SNAPSHOT_AFTER_RETURN: Duration = Duration::from_secs(2);
+
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
         deps,
-        &context,
-        SnapshotPolicy::EveryNInvocation { count: 1 },
+        last_unique_id,
+        agent_counters,
+        EVERY_INVOCATION,
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
     let checks = || {
         ["initial_files", "changed", "captured", "unchanged"]
             .map(|outcome| executor.filesystem_captures(outcome))
@@ -3424,24 +3430,13 @@ async fn an_ephemeral_agent_takes_no_snapshot_and_a_durable_agent_does(
         .create_unkeyed_agent(&component.id, None, ephemeral.clone(), HashMap::new())
         .await?;
 
-    executor
-        .invoke_and_await_agent(&component, &ephemeral, "increment", data_value!())
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &ephemeral, "increment", data_value!())
-        .await?;
-    // The snapshot after an invocation runs after the invocation returned to the caller.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    increment(&executor, &component, &ephemeral, 2).await?;
+    tokio::time::sleep(SNAPSHOT_AFTER_RETURN).await;
     let ephemeral_checks = checks();
     let durable = agent_key!("SnapshotCounter", "snapshots");
     let durable_id = executor.start_agent(&component.id, durable.clone()).await?;
-    executor
-        .invoke_and_await_agent(&component, &durable, "increment", data_value!())
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &durable, "increment", data_value!())
-        .await?;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    increment(&executor, &component, &durable, 2).await?;
+    tokio::time::sleep(SNAPSHOT_AFTER_RETURN).await;
 
     assert_eq!(ephemeral_checks, 0);
     assert!(snapshot_count(&executor, &durable_id).await? >= 1);
@@ -3458,13 +3453,11 @@ async fn monotonic_clock_now_replay_parity(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("MonotonicClockState", "monotonic-replay-parity-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -3474,22 +3467,19 @@ async fn monotonic_clock_now_replay_parity(
     // concurrent-replay path (eager `Start` + resolver-matched `End`) and stores the value in
     // the agent's state.
     let recorded_live = executor
-        .invoke_and_await_agent(&component, &agent_id, "record_now", data_value!())
-        .await?
-        .into_typed::<u64>()?;
+        .invoke_and_await_typed::<u64>(&component, &agent_id, "record_now", data_value!())
+        .await?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     // Restart the executor so the worker is recovered by replaying its oplog. During replay
     // `monotonic_clock::now()` must yield the recorded value, so the rebuilt agent state must equal
     // the live reading.
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     let recorded_after_replay = executor
-        .invoke_and_await_agent(&component, &agent_id, "get_recorded", data_value!())
-        .await?
-        .into_typed::<u64>()?;
+        .invoke_and_await_typed::<u64>(&component, &agent_id, "get_recorded", data_value!())
+        .await?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
     drop(executor);
@@ -3498,5 +3488,90 @@ async fn monotonic_clock_now_replay_parity(
         recorded_live, recorded_after_replay,
         "monotonic_clock::now() must replay to the same value recorded live"
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn declined_snapshots_continue_until_the_next_due_point(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        snapshot_decline,
+        SnapshotPolicy::EveryNInvocation { count: 2 },
+    )
+    .await?;
+    let key = agent_key!("SnapshotDecline");
+    let worker = executor.start_agent(&component.id, key.clone()).await?;
+    let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let restarts = before.count_of(|entry| matches!(entry, PublicOplogEntry::Restart(_)));
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+
+    for expected in 1..=4 {
+        assert_eq!(
+            executor
+                .invoke_and_await_typed::<u32>(&component, &key, "increment", data_value!())
+                .await?,
+            expected
+        );
+        if expected % 2 == 1 {
+            output
+                .wait_for_stdout("snapshot deliberately declined\n", SNAPSHOT_TIMEOUT)
+                .await?;
+        }
+    }
+    let declined = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(
+        declined.snapshot_indexes().is_empty(),
+        "declines must not persist snapshots"
+    );
+    assert_eq!(
+        declined.count_of(|entry| matches!(entry, PublicOplogEntry::Restart(_))),
+        restarts,
+        "declines must not reconstruct the instance"
+    );
+
+    executor
+        .invoke_and_await_agent(&component, &key, "allow", data_value!())
+        .await?;
+    // The constructor also counts: allowing is the sixth invocation and the next due point.
+    executor
+        .wait_for_snapshot_after(&worker, OplogIndex::INITIAL, SNAPSHOT_TIMEOUT)
+        .await?;
+    assert_eq!(snapshot_count(&executor, &worker).await?, 1);
+    drop(output);
+
+    check_declined_snapshot_recovery(
+        executor.restart(Teardown::Drop).await?,
+        &component,
+        &key,
+        &worker,
+    )
+    .await
+}
+
+async fn check_declined_snapshot_recovery(
+    executor: TestWorkerExecutor,
+    component: &ComponentDto,
+    key: &ParsedAgentKey,
+    worker: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    let mut events = executor.capture_output(worker).await?;
+    let result = executor
+        .invoke_and_await_typed::<u32>(component, key, "increment", data_value!())
+        .await?;
+    assert_snapshot_recovery_loaded(&mut events).await;
+    assert_eq!(result, 5, "the saved counter must survive reconstruction");
+    let oplog = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
+    OplogShape::of(&oplog).assert_settled();
     Ok(())
 }

@@ -798,8 +798,8 @@ mod tests {
             input: UnstructuredText<MyLang>,
         ) -> UnstructuredText<MyLang>;
         async fn rpc_call(&self, string: String) -> String;
-        fn rpc_call_trigger(&self, string: String);
-        fn rpc_call_schedule(&self, string: String);
+        async fn rpc_call_trigger(&self, string: String) -> String;
+        async fn rpc_call_schedule(&self, string: String) -> String;
     }
 
     struct EchoAsyncImpl {
@@ -867,14 +867,18 @@ mod tests {
             client.echo(string).await
         }
 
-        fn rpc_call_trigger(&self, string: String) {
+        async fn rpc_call_trigger(&self, string: String) -> String {
             let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone());
-            client.trigger_echo(string);
+            let invocation: golem_rust::Invocation<String> = client
+                .trigger_echo(string)
+                .await
+                .expect("trigger accepts a stream-free input");
+            invocation.id().to_string()
         }
 
-        fn rpc_call_schedule(&self, string: String) {
+        async fn rpc_call_schedule(&self, string: String) -> String {
             let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone());
-            client
+            let invocation: golem_rust::Invocation<String> = client
                 .schedule_echo(
                     string,
                     ScheduledTime {
@@ -882,7 +886,9 @@ mod tests {
                         nanoseconds: 1,
                     },
                 )
+                .await
                 .expect("schedule accepts a stream-free input");
+            invocation.id().to_string()
         }
     }
 
@@ -947,6 +953,29 @@ mod tests {
         Image(Vec<u8>),
     }
 
+    #[allow(dead_code)]
+    #[golem_rust::agent_client]
+    trait MultimodalApi {
+        fn echo(&self, input: Multimodal) -> Multimodal;
+        fn echo_advanced(
+            &self,
+            input: MultimodalAdvanced<TextOrImage>,
+        ) -> MultimodalAdvanced<TextOrImage>;
+        fn echo_custom(&self, input: MultimodalCustom<UserId>) -> MultimodalCustom<UserId>;
+    }
+
+    #[allow(dead_code)]
+    #[golem_rust::agent_client(type_name = "MultimodalAgent")]
+    trait FullMultimodalApi {
+        fn new(input: Multimodal) -> Self;
+        fn echo(&self, input: Multimodal) -> Multimodal;
+        fn echo_advanced(
+            &self,
+            input: MultimodalAdvanced<TextOrImage>,
+        ) -> MultimodalAdvanced<TextOrImage>;
+        fn echo_custom(&self, input: MultimodalCustom<UserId>) -> MultimodalCustom<UserId>;
+    }
+
     #[derive(golem_rust::Schema, Clone)]
     struct UserId {
         id: String,
@@ -1007,6 +1036,58 @@ mod tests {
 
         let missing_image = MultimodalAdvanced::new([TextOrImage::Text("only text".to_string())]);
         assert!(missing_image.convert_to_schema_value().is_ok());
+    }
+
+    #[test]
+    fn multimodal_agent_client_schemas_and_values_match_wire() {
+        use golem_rust::agentic::{BasicModality, CustomModality};
+        use golem_rust::schema::wit::{decode_graph, direct};
+
+        fn assert_model_matches_wire<T: IntoSchema + FromSchema + WireSchema + IntoWire>(
+            value: T,
+            role: golem_rust::schema::Role,
+        ) {
+            let model = golem_rust::schema::try_into_schema_graph::<T>().unwrap();
+            assert_eq!(decode_graph(&direct::schema::<T>()).unwrap(), model);
+            assert_eq!(model.root.metadata().role, Some(role));
+
+            let wire_value =
+                golem_rust::decode_schema_value(direct::encode(&value).unwrap()).unwrap();
+            assert_eq!(value.to_value(), wire_value);
+            golem_rust::SchemaRef::new(model)
+                .validate_value(&wire_value)
+                .unwrap();
+            assert_eq!(T::from_value(&wire_value).unwrap().to_value(), wire_value);
+        }
+
+        MultimodalApiClient::client_definition().unwrap();
+        assert_model_matches_wire(
+            Multimodal::new([
+                BasicModality::data(r#"{"pages":3}"#),
+                BasicModality::binary(vec![0, 255, 7], "image/png"),
+                BasicModality::text("caption".to_string()),
+                BasicModality::url("https://example.com/report.pdf"),
+            ]),
+            golem_rust::schema::Role::StandardMultimodal,
+        );
+        assert_model_matches_wire(
+            MultimodalAdvanced::new([
+                TextOrImage::Image(vec![1, 2, 3]),
+                TextOrImage::Text("first".to_string()),
+                TextOrImage::Text("second".to_string()),
+            ]),
+            golem_rust::schema::Role::Multimodal,
+        );
+        assert_model_matches_wire(
+            MultimodalCustom::new([
+                CustomModality::custom(UserId {
+                    id: "user-42".to_string(),
+                }),
+                CustomModality::text("caption".to_string()),
+                CustomModality::binary(vec![3, 2, 1], "image/png"),
+            ]),
+            golem_rust::schema::Role::Multimodal,
+        );
     }
 
     #[test]
@@ -1559,13 +1640,16 @@ mod tests {
         use golem_rust::golem_agentic::golem::agent::common::HttpMethod;
         use golem_schema::http::wit::wire as http;
         SelectedQueryAgentImpl::__register_agent_type();
-        let mut agent = golem_rust::agentic::get_all_agent_types()
-            .into_iter()
-            .find(|agent| agent.type_name == "SelectedQueryAgent")
-            .unwrap();
+        let get_agent = || {
+            golem_rust::agentic::get_all_agent_types()
+                .into_iter()
+                .find(|agent| agent.type_name == "SelectedQueryAgent")
+                .unwrap()
+        };
+        let mut agent = get_agent();
         assert!(golem_rust::agentic::validate_wire_agent_http(&agent).is_ok());
         let extended =
-            golem_rust::agentic::ExtendedAgentType::from_agent_type(agent.clone()).unwrap();
+            golem_rust::agentic::ExtendedAgentType::from_agent_type(get_agent()).unwrap();
         let stream = extended
             .methods
             .iter()
@@ -1579,7 +1663,7 @@ mod tests {
             )
             .is_ok()
         );
-        let mut explicit = agent.clone();
+        let mut explicit = get_agent();
         explicit
             .methods
             .iter_mut()

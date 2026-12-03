@@ -850,11 +850,16 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
             } => Entry::DeactivatePlugin(RawDeactivatePluginParameters {
                 installation_id: Some(installation_id.into()),
             }),
-            OplogEntry::Revert { dropped_region, .. } => Entry::Revert(RawRevertParameters {
+            OplogEntry::Revert {
+                dropped_region,
+                restored_revision,
+                ..
+            } => Entry::Revert(RawRevertParameters {
                 dropped_region: Some(RawOplogRegion {
                     start: dropped_region.start.into(),
                     end: dropped_region.end.into(),
                 }),
+                restored_revision: restored_revision.into(),
             }),
             OplogEntry::CancelPendingInvocation { invocation_id, .. } => {
                 Entry::CancelPendingInvocation(RawCancelPendingInvocationParameters {
@@ -1000,6 +1005,12 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 card_id: Some(card_id.0.into()),
                 reason: raw_card_install_failure_to_proto(reason) as i32,
             }),
+            OplogEntry::SecretStandInCreated { timestamp, mapping } => Entry::SecretStandInCreated(
+                golem_api_grpc::proto::golem::worker::RawSecretStandInCreatedParameters {
+                    timestamp: Some(timestamp.into()),
+                    mapping: crate::serialization::serialize(&mapping)?,
+                },
+            ),
             OplogEntry::CardDerived {
                 timestamp,
                 card,
@@ -1604,6 +1615,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                         start: OplogIndex::from_u64(region.start),
                         end: OplogIndex::from_u64(region.end),
                     },
+                    restored_revision: p.restored_revision.try_into()?,
                 })
             }
             Entry::CancelPendingInvocation(p) => {
@@ -1739,6 +1751,11 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                     golem_api_grpc::proto::golem::worker::RawCardInstallFailure::try_from(p.reason)
                         .map_err(|e| format!("Invalid raw card install failure: {e}"))?,
                 )?,
+            }),
+            Entry::SecretStandInCreated(p) => Ok(OplogEntry::SecretStandInCreated {
+                timestamp: p.timestamp.map(Into::into).unwrap_or(timestamp),
+                mapping: crate::serialization::decode(&p.mapping)
+                    .map_err(|_| "Invalid secret stand-in mapping".to_string())?,
             }),
             Entry::CardDerived(p) => Ok(OplogEntry::CardDerived {
                 timestamp: p.timestamp.map(Into::into).unwrap_or(timestamp),

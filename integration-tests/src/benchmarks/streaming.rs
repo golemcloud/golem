@@ -20,6 +20,7 @@ use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::schema::SchemaValue;
 use golem_common::{agent_key, data_value};
+use golem_test_framework::benchmark::languages::Sdk;
 use golem_test_framework::benchmark::{
     Benchmark, BenchmarkError, BenchmarkRecorder, BenchmarkResultValue, ResultKey, RunConfig,
 };
@@ -30,7 +31,7 @@ use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use std::time::{Duration, Instant};
 use tracing::Level;
 
-pub struct Streaming<const TOOL: bool> {
+pub struct Streaming<const TOOL: bool, const SDK: usize = 0> {
     config: RunConfig,
 }
 
@@ -47,16 +48,12 @@ pub struct IterationContext {
 }
 
 #[async_trait]
-impl<const TOOL: bool> Benchmark for Streaming<TOOL> {
+impl<const TOOL: bool, const SDK: usize> Benchmark for Streaming<TOOL, SDK> {
     type BenchmarkContext = StreamingContext;
     type IterationContext = IterationContext;
 
     fn name() -> &'static str {
-        if TOOL {
-            "streaming-tool"
-        } else {
-            "streaming-rpc"
-        }
+        Sdk::ALL[SDK].streaming_name(if TOOL { 0 } else { 1 })
     }
 
     fn description() -> &'static str {
@@ -110,9 +107,17 @@ impl<const TOOL: bool> Benchmark for Streaming<TOOL> {
             .await
             .map_err(|error| BenchmarkError::new("setup-environment", error))?;
         let (component, caller) = if TOOL {
+            let (fixture, name) = if SDK == 0 {
+                (
+                    "golem_it_tool_streaming_rust_caller_release",
+                    "golem-it:tool-streaming-rust-caller",
+                )
+            } else {
+                Sdk::ALL[SDK].streaming_fixture()
+            };
             let component = user
-                .component(&env.id, "golem_it_tool_streaming_rust_caller_release")
-                .name("golem-it:tool-streaming-rust-caller")
+                .component(&env.id, fixture)
+                .name(name)
                 .store()
                 .await
                 .map_err(|error| BenchmarkError::new("setup-caller-component", error))?;
@@ -125,9 +130,10 @@ impl<const TOOL: bool> Benchmark for Streaming<TOOL> {
                 .map_err(|error| BenchmarkError::new("setup-provider-component", error))?;
             (component, "ToolStreamingCaller")
         } else {
+            let (fixture, name) = Sdk::ALL[SDK].streaming_fixture();
             let component = user
-                .component(&env.id, "golem_it_agent_rpc_rust_release")
-                .name("golem-it:agent-rpc-rust")
+                .component(&env.id, fixture)
+                .name(name)
                 .store()
                 .await
                 .map_err(|error| BenchmarkError::new("setup-rpc-component", error))?;

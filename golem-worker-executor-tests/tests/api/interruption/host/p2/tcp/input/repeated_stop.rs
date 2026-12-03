@@ -1,7 +1,9 @@
 use super::*;
+use crate::api::interruption::support::STORAGE_MONITOR_TIMEOUT;
+use anyhow::Context as _;
 use golem_common::model::Timestamp;
-use golem_worker_executor_test_utils::callers;
 use test_r::test;
+use tokio::sync::broadcast::error::TryRecvError;
 
 macro_rules! repeated_stop_case {
     ($name:ident, $mode:ident, $user_stop:expr) => {
@@ -47,6 +49,9 @@ repeated_stop_case!(
     true
 );
 
+/// How long the test checks that the outcome gate keeps the native socket open.
+const RETAINED_SOCKET_WINDOW: Duration = Duration::from_millis(20);
+
 async fn repeated_stop(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -58,59 +63,29 @@ async fn repeated_stop(
     policy.available_durable_storage_byte_seconds = 1;
     policy.available_ephemeral_storage_byte_seconds = 1;
     policy.available_memory_gb_seconds = u64::MAX;
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
     let metering = ResourceUsageMeteringConfig {
         compute: false,
         memory: true,
         filesystem: true,
     };
-    let shutdown = CancellationToken::new();
-    let _shutdown_guard = shutdown.clone().drop_guard();
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown,
-    );
+    let quota = QuotaSetup::metering(Resource::Storage, metering)
+        .managed_filesystem()
+        .policy(policy)
+        .configure(|config| config.agent_sockets.enabled = true)
+        .start(deps, last_unique_id)
+        .await?;
+    let QuotaHarness {
+        context,
+        registry,
+        limits,
+        executor,
+        ..
+    } = &quota;
     let mut refresh = None;
-    let context = TestContext::new(last_unique_id);
-    let filesystem = managed_filesystem_config(metering)?;
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        limits.clone(),
-        Arc::new(move |config| {
-            config.agent_sockets.enabled = true;
-            config.resource_usage_metering = metering;
-            if let Some(filesystem) = &filesystem {
-                config.filesystem_storage.mode = filesystem.clone();
-            }
-        }),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
+    let component = quota.store(host_api_tests).await?;
+    let seed = quota
+        .idle_seed(&component, agent_key!("Networking", "repeated-stop-seed"))
         .await?;
-    let seed_id = executor
-        .start_agent(
-            &component.id,
-            agent_key!("Networking", "repeated-stop-seed"),
-        )
-        .await?;
-    let seed = executor
-        .production_active_agent(&seed_id.clone())
-        .await
-        .unwrap()
-        .primary();
-    wait_for_invocation_pair(&executor, &seed_id.agent_id, OplogIndex::INITIAL).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !seed.stop_if_idle().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
     let durable = mode == AgentMode::Durable;
     let name = if durable {
         agent_key!("Networking", "repeated-stop")
@@ -118,36 +93,13 @@ async fn repeated_stop(
         agent_key!("EphemeralNetworking", "repeated-stop")
     };
     let key = IdempotencyKey::fresh();
-    let id = invocation_agent_id(
-        &executor,
-        component.environment_id,
-        &name,
-        durable,
-        &key,
-        Operation::Read.method(),
-    );
-    let owned = OwnedAgentId::new(context.default_environment_id, &id);
-    let worker = Worker::get_or_create_suspended_with_freshness(
-        seed.all(),
-        &owned,
-        None,
-        vec![],
-        None,
-        None,
-        &InvocationContextStack::fresh(),
-        callers::anonymous(),
-        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
-        invocation_create_intent(
-            &executor,
-            component.id,
-            &name,
-            durable,
-            &key,
-            Operation::Read.method(),
-        ),
-    )
-    .await?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let method = Operation::Read.method();
+    let target = quota
+        .suspended_target(&seed, &component, &name, durable, &key, method)
+        .await?;
+    let owned = &target.owned;
+    let worker = &target.worker;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let mut invocation = Some(AbortOnDropHandle::new(tokio::spawn({
         let executor = executor.clone();
@@ -156,39 +108,28 @@ async fn repeated_stop(
         let key = key.clone();
         async move {
             executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &name,
-                    &key,
-                    Operation::Read.method(),
-                    data_value!(port),
-                )
+                .invoke_and_await_agent_with_key(&component, &name, &key, method, data_value!(port))
                 .await
         }
     })));
     let mut release_outcome = None;
     let result = async {
         let (mut peer, _) =
-            tokio::time::timeout(Duration::from_secs(30), listener.accept()).await??;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                executor.commit_oplog(&id).await?;
-                if input_setup(
-                    &executor.get_oplog(&owned, OplogIndex::INITIAL).await?,
-                    Operation::Read,
-                )
-                .is_ok()
-                {
-                    break Ok::<_, anyhow::Error>(());
-                }
-                tokio::task::yield_now().await;
-            }
+            within(SETTLE_TIMEOUT, "first TCP connection", listener.accept()).await??;
+        spin_until(GATE_TIMEOUT, "the TCP read Start", move || async move {
+            let entries = executor.committed_oplog(owned).await?;
+            Ok(match input_setup(&entries, Operation::Read) {
+                Ok(_) => Ok(()),
+                Err(error) => Err(error.to_string()),
+            })
         })
-        .await??;
+        .await?;
         limits.initialize_account(context.account_id).await?;
         let mut raw = worker.raw_interrupt_for_test();
         let helper = worker.await_interrupt_for_test();
-        let (selected, release) = executor.gate_next_invocation_outcome_append(&id).await;
+        let (selected, release) = executor
+            .gate_next_invocation_outcome_append(&target.id)
+            .await;
         release_outcome = Some(release);
         let mut selected = Some(selected);
         let mut receipt = None;
@@ -196,29 +137,46 @@ async fn repeated_stop(
         if user_stop {
             let kind = InterruptKind::Interrupt(Timestamp::now_utc());
             receipt = worker.set_interrupting(kind).await?;
-            tokio::time::timeout(Duration::from_secs(10), selected.take().unwrap()).await??;
+            within(
+                GATE_TIMEOUT,
+                "the gated outcome append",
+                selected.take().unwrap(),
+            )
+            .await??;
             signal = Some(kind);
         }
-        allocate_storage(&owned).await?;
+        allocate_storage(owned).await?;
         if !user_stop {
             // Storage exhaustion is sampled on the ordinary 30-second monitor cadence.
-            tokio::time::timeout(Duration::from_secs(40), worker.await_interrupt_for_test())
-                .await
-                .context("storage exhaustion must publish the first stop")?;
+            within(
+                STORAGE_MONITOR_TIMEOUT,
+                "storage exhaustion must publish the first stop",
+                worker.await_interrupt_for_test(),
+            )
+            .await?;
             receipt = Some(published_interrupt_receipt(worker.as_ref()).await?);
-            tokio::time::timeout(Duration::from_secs(10), selected.take().unwrap()).await??;
+            within(
+                GATE_TIMEOUT,
+                "the gated outcome append",
+                selected.take().unwrap(),
+            )
+            .await??;
         }
-        let observed = tokio::time::timeout(Duration::from_secs(10), raw.recv()).await??;
+        let observed = within(GATE_TIMEOUT, "the stop signal", raw.recv()).await??;
         if let Some(requested) = signal {
             ensure!(observed == requested);
         }
         let signal = observed;
         ensure!(user_stop || matches!(signal, InterruptKind::Suspend(_)));
         let mut receipt = receipt.context("missing first stop receipt")?;
-        ensure!(tokio::time::timeout(Duration::from_secs(10), helper).await? == signal);
+        ensure!(within(GATE_TIMEOUT, "the first interrupt", helper).await? == signal);
         ensure!(
-            tokio::time::timeout(Duration::from_secs(10), worker.await_interrupt_for_test())
-                .await?
+            within(
+                GATE_TIMEOUT,
+                "the retained interrupt",
+                worker.await_interrupt_for_test()
+            )
+            .await?
                 == signal
         );
         ensure!(
@@ -227,86 +185,55 @@ async fn repeated_stop(
         );
         ensure!(worker.is_loaded().await);
         ensure!(!request_is_finished(&invocation));
-        ensure!(matches!(
-            receipt.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
+        ensure!(matches!(receipt.try_recv(), Err(TryRecvError::Empty)));
 
         // A different exhausted resource must not replace the first retained reason either.
-        let mut exhausted = policy.clone();
+        let mut exhausted = quota.policy.clone();
         exhausted.available_memory_gb_seconds = 0;
         registry.set_policy(exhausted);
-        start_refresh(&limits, &registry, context.account_id, &mut refresh).await?;
+        start_refresh(limits, registry, context.account_id, &mut refresh).await?;
         ensure!(
             worker.selected_owner_failure_for_test().await
                 == Some(ToolOwnerFailureMetadata::Lifecycle)
         );
         ensure!(
-            tokio::time::timeout(Duration::from_secs(10), worker.await_interrupt_for_test())
-                .await?
+            within(
+                GATE_TIMEOUT,
+                "the retained interrupt",
+                worker.await_interrupt_for_test()
+            )
+            .await?
                 == signal
         );
-        ensure!(matches!(
-            raw.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Closed)
-        ));
-        ensure!(matches!(
-            receipt.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
+        ensure!(matches!(raw.try_recv(), Err(TryRecvError::Closed)));
+        ensure!(matches!(receipt.try_recv(), Err(TryRecvError::Empty)));
         let mut byte = [0];
         ensure!(
-            tokio::time::timeout(Duration::from_millis(20), peer.read(&mut byte))
+            tokio::time::timeout(RETAINED_SOCKET_WINDOW, peer.read(&mut byte))
                 .await
                 .is_err(),
             "outcome gate must retain the native socket"
         );
         release_outcome.take().unwrap().send(false).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), receipt.recv()).await??;
-        ensure!(tokio::time::timeout(Duration::from_secs(10), peer.read(&mut byte)).await?? == 0);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while worker.is_loaded().await {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            worker.join_accepted_stops_for_test(),
-        )
-        .await??;
-        tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await??;
+        within(GATE_TIMEOUT, "the stop receipt", receipt.recv()).await??;
+        ensure!(within(GATE_TIMEOUT, "peer closure", peer.read(&mut byte)).await?? == 0);
+        target.wait_unloaded("physical window closure").await?;
+        target.settle_stops().await?;
         join_request(&mut refresh, "stop refresh").await?;
         ensure!(receipt.try_recv().is_err(), "one stop receipt only");
         ensure!(raw.try_recv().is_err(), "one typed publication only");
-        let stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+
+        let stopped = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
         ensure!(count_agent_invocation_pair_since(&stopped, OplogIndex::INITIAL) == (2, 1));
-        let entries = worker
-            .oplog()
-            .read_exact(
-                OplogIndex::INITIAL,
-                worker.oplog().current_oplog_index().await.as_u64(),
-            )
-            .await?;
-        let errors: Vec<_> = entries
-            .values()
-            .filter_map(|entry| match entry {
-                OplogEntry::Error { error, .. } => Some(error),
-                _ => None,
-            })
-            .collect();
-        let suspends = entries
-            .values()
-            .filter(|entry| matches!(entry, OplogEntry::Suspend { .. }))
-            .count();
-        let interrupted = entries
-            .values()
-            .filter(|entry| matches!(entry, OplogEntry::Interrupted { .. }))
-            .count();
+        let history = target.raw_history().await?;
+        let errors = history.errors();
+        let suspends = history.suspends();
+        let interrupted = history.interrupts();
         if user_stop {
             ensure!(
                 errors.is_empty() && suspends == 0 && interrupted == 1,
-                "{entries:?}"
+                "{:?}",
+                history.entries
             );
             ensure!(
                 join_request(&mut invocation, "invocation result")
@@ -316,48 +243,50 @@ async fn repeated_stop(
         } else if durable {
             ensure!(
                 errors.is_empty() && suspends == 1 && interrupted == 0,
-                "{entries:?}"
+                "{:?}",
+                history.entries
             );
             ensure!(!request_is_finished(&invocation));
         } else {
             ensure!(suspends == 0 && interrupted == 0);
-            ensure!(
-                matches!(errors.as_slice(), [AgentError::EphemeralCannotSuspend(reason)]
-                if reason.reason == Resource::Storage.reason(false)),
-                "{errors:?}"
-            );
+            ensure_ephemeral_stop_error(Resource::Storage, &errors)?;
             ensure!(
                 join_request(&mut invocation, "invocation result")
                     .await?
                     .is_err()
             );
             // Terminal ephemeral failure must take the archival branch, not a late TryStop.
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while executor.production_active_agent(&owned).await.is_some() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .context("ephemeral archival removes the stopped owner")?;
+            spin_until(
+                GATE_TIMEOUT,
+                "ephemeral archival removes the stopped owner",
+                move || async move {
+                    Ok(match executor.production_active_agent(owned).await {
+                        Some(_) => Err("the owner is still active".to_string()),
+                        None => Ok(()),
+                    })
+                },
+            )
+            .await?;
         }
         limits.run_batch_for_test().await;
-        assert_storage_deleted(&owned)?;
+        assert_storage_deleted(owned)?;
+
         if durable && !user_stop {
-            let mut grant = policy;
+            let mut grant = quota.policy.clone();
             grant.available_durable_storage_byte_seconds = u64::MAX;
             registry.set_policy(grant);
-            start_refresh(&limits, &registry, context.account_id, &mut refresh).await?;
+            start_refresh(limits, registry, context.account_id, &mut refresh).await?;
             join_request(&mut refresh, "policy refresh").await?;
-            executor.resume(&owned, false).await?;
+            executor.resume(owned, false).await?;
             // The pending read fails with the lost connection, and the fixture reconnects.
             let (mut peer, _) =
-                tokio::time::timeout(Duration::from_secs(10), listener.accept()).await??;
+                within(GATE_TIMEOUT, "fixture reconnect", listener.accept()).await??;
             peer.write_all(b"x").await?;
             Operation::Read.assert_result(
                 join_request(&mut invocation, "invocation result").await??,
                 1,
             )?;
-            let history = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+            let history = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
             ensure!(count_agent_invocation_pair_since(&history, OplogIndex::INITIAL) == (2, 2));
             assert_settled_history(&history)?;
             Operation::Read.assert_result(
@@ -366,14 +295,14 @@ async fn repeated_stop(
                         &component,
                         &name,
                         &key,
-                        Operation::Read.method(),
+                        method,
                         data_value!(port),
                     )
                     .await?,
                 1,
             )?;
             ensure!(
-                tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                tokio::time::timeout(QUIET_WINDOW, listener.accept())
                     .await
                     .is_err()
             );
@@ -387,9 +316,9 @@ async fn repeated_stop(
     drop(listener);
     finish_input_test(
         result,
-        &executor,
-        &id,
-        &worker,
+        executor,
+        &target.id,
+        worker,
         &mut invocation,
         &mut refresh,
     )

@@ -412,7 +412,18 @@ impl AgentSecretService {
         key: &CanonicalAgentSecretPath,
         verb: EnvironmentAgentSecretVerb,
     ) -> Result<(), AuthorizationError> {
-        self.decisions
+        Self::authorize_secret_with(&self.decisions, auth, owner, key, verb).await
+    }
+
+    /// [`Self::authorize_secret`] with the decisions that the caller chooses.
+    async fn authorize_secret_with(
+        decisions: &Decisions,
+        auth: &AuthCtx,
+        owner: &SecretOwner,
+        key: &CanonicalAgentSecretPath,
+        verb: EnvironmentAgentSecretVerb,
+    ) -> Result<(), AuthorizationError> {
+        decisions
             .decide(
                 auth,
                 Operation::single(
@@ -660,9 +671,11 @@ impl AgentSecretService {
             })?;
         self.authorize_secret(auth, &owner, &path, EnvironmentAgentSecretVerb::View)
             .await
-            .map_err(|_| AgentSecretError::AgentSecretByPathNotFound {
-                environment_id,
-                path: path.clone(),
+            .map_err(|error| {
+                error.hide_denial(|| AgentSecretError::AgentSecretByPathNotFound {
+                    environment_id,
+                    path: path.clone(),
+                })
             })?;
         self.agent_secret_repo
             .get_for_environment_and_path(environment_id.0, path.0.clone())
@@ -701,20 +714,25 @@ impl AgentSecretService {
     ) -> Result<Vec<AgentSecret>, AgentSecretError> {
         let result = self.list_in_environment_unchecked(environment.id).await?;
         let owner = SecretOwner::of_environment(environment);
+        // The listing hands out each secret's value, so each returned row gets its view record.
+        // A secret that the caller may not view is left out without a record or a metric.
+        let rows = self.decisions.rows();
 
         let mut visible = Vec::with_capacity(result.len());
         for agent_secret in result {
-            if self
-                .authorize_secret(
-                    auth,
-                    &owner,
-                    &agent_secret.path,
-                    EnvironmentAgentSecretVerb::View,
-                )
-                .await
-                .is_ok()
+            match Self::authorize_secret_with(
+                &rows,
+                auth,
+                &owner,
+                &agent_secret.path,
+                EnvironmentAgentSecretVerb::View,
+            )
+            .await
             {
-                visible.push(agent_secret);
+                Ok(()) => visible.push(agent_secret),
+                // A view whose audit record cannot be written fails the listing.
+                Err(error @ AuthorizationError::AuditUnavailable(_)) => return Err(error.into()),
+                Err(_) => {}
             }
         }
         Ok(visible)
@@ -784,7 +802,9 @@ impl AgentSecretService {
             EnvironmentAgentSecretVerb::View,
         )
         .await
-        .map_err(|_| AgentSecretError::AgentSecretNotFound(agent_secret_id))?;
+        .map_err(|error| {
+            error.hide_denial(|| AgentSecretError::AgentSecretNotFound(agent_secret_id))
+        })?;
 
         Ok((agent_secret, owner))
     }

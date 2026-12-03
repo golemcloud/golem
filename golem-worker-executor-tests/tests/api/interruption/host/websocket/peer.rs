@@ -1,5 +1,7 @@
+use super::WEBSOCKET_CALL_TIMEOUT;
 use anyhow::{Context, ensure};
 use futures::SinkExt;
+use golem_test_framework::dsl::{GATE_TIMEOUT, within};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -10,6 +12,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::{handshake::derive_accept_key, protocol::Role};
 use tokio_util::sync::CancellationToken;
+
+/// How long `finish` waits for the accept loop to stop after the shutdown signal.
+const ACCEPT_LOOP_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct Handshake {
     pub number: usize,
@@ -112,24 +117,33 @@ impl Peer {
     }
 
     pub async fn handshake(&mut self) -> anyhow::Result<Handshake> {
-        tokio::time::timeout(Duration::from_secs(15), self.handshakes.recv())
-            .await
-            .context("peer did not complete WebSocket handshake")?
-            .context("peer stopped")?
+        within(
+            WEBSOCKET_CALL_TIMEOUT,
+            "peer did not complete WebSocket handshake",
+            self.handshakes.recv(),
+        )
+        .await?
+        .context("peer stopped")?
     }
 
     pub async fn held(&mut self) -> anyhow::Result<HeldHandshake> {
-        tokio::time::timeout(Duration::from_secs(15), self.held.recv())
-            .await
-            .context("peer did not read the TCP Upgrade request")?
-            .context("peer stopped before Upgrade request")?
+        within(
+            WEBSOCKET_CALL_TIMEOUT,
+            "peer did not read the TCP Upgrade request",
+            self.held.recv(),
+        )
+        .await?
+        .context("peer stopped before Upgrade request")?
     }
 
     pub async fn closed(&mut self, expected: usize) -> anyhow::Result<()> {
-        let number = tokio::time::timeout(Duration::from_secs(10), self.closed.recv())
-            .await
-            .context("WebSocket stayed open without a peer frame or close")?
-            .context("peer stopped before socket closure")??;
+        let number = within(
+            GATE_TIMEOUT,
+            "WebSocket stayed open without a peer frame or close",
+            self.closed.recv(),
+        )
+        .await?
+        .context("peer stopped before socket closure")??;
         ensure!(number == expected, "wrong socket closed: {number}");
         Ok(())
     }
@@ -177,12 +191,18 @@ impl Peer {
 
     pub async fn finish(&mut self) -> anyhow::Result<()> {
         self.shutdown.cancel();
-        match tokio::time::timeout(Duration::from_secs(5), &mut self.task).await {
+        match within(
+            ACCEPT_LOOP_STOP_TIMEOUT,
+            "the peer accept loop to stop",
+            &mut self.task,
+        )
+        .await
+        {
             Ok(result) => result?,
             Err(error) => {
                 self.task.abort();
                 let _ = (&mut self.task).await;
-                Err(error.into())
+                Err(error)
             }
         }
     }

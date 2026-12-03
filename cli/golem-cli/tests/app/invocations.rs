@@ -96,6 +96,14 @@ async fn invocation_commands_get_list_and_cancel(_tracing: &Tracing) {
     assert_eq!(completed["summary"]["state"], "completed");
     assert_eq!(completed["summary"]["operation"], "increment");
     assert_eq!(completed["result"]["type"], "Method");
+    assert_eq!(completed["caller"]["original"]["kind"], "account");
+    assert_eq!(
+        completed["caller"]["original"],
+        completed["caller"]["immediate"]
+    );
+    let account_id = completed["caller"]["original"]["accountId"]
+        .as_str()
+        .unwrap();
     let completed_id = completed["summary"]["invocationId"]
         .as_str()
         .unwrap()
@@ -106,7 +114,16 @@ async fn invocation_commands_get_list_and_cancel(_tracing: &Tracing) {
         .cli([flag::FORMAT, "json", INVOCATION, cmd::GET, &completed_id])
         .await;
     assert!(outputs.success_or_dump());
-    assert_eq!(single_json(&outputs)["summary"], completed["summary"]);
+    let by_id = single_json(&outputs);
+    assert_eq!(by_id["summary"], completed["summary"]);
+    assert_eq!(by_id["caller"], completed["caller"]);
+    let outputs = ctx
+        .cli([INVOCATION, cmd::GET, &completed_id, "--show-claims"])
+        .await;
+    assert!(outputs.success_or_dump());
+    assert!(outputs.stdout_contains("original caller:"));
+    assert!(outputs.stdout_contains("immediate caller:"));
+    assert!(outputs.stdout_contains(format!("account {account_id} (api token)")));
 
     // The same key used for a second method selects one invocation per method: `get` shows both,
     // each as `--method` selects it, and `cancel` needs `--method`.
@@ -143,6 +160,11 @@ async fn invocation_commands_get_list_and_cancel(_tracing: &Tracing) {
     let matches = single_json(&outputs);
     assert_eq!(matches["$type"], "invocation.get-matches");
     let matches = matches["invocations"].as_array().unwrap().clone();
+    assert!(
+        matches
+            .iter()
+            .all(|invocation| invocation["caller"] == completed["caller"])
+    );
     let mut operations = matches
         .iter()
         .map(|invocation| {
@@ -210,6 +232,7 @@ async fn invocation_commands_get_list_and_cancel(_tracing: &Tracing) {
     let scheduled = single_json(&outputs);
     assert_eq!(scheduled["summary"]["state"], "scheduled");
     assert_eq!(scheduled["result"], Value::Null);
+    assert_eq!(scheduled["caller"], completed["caller"]);
     let scheduled_id = scheduled["summary"]["invocationId"].as_str().unwrap();
 
     // The state filter finds only the scheduled call.
@@ -371,7 +394,9 @@ async fn invocation_commands_get_list_and_cancel(_tracing: &Tracing) {
     assert_eq!(cancelled["state"], "cancelled");
     let outputs = ctx.cli(get_scheduled).await;
     assert_eq!(outputs.exit_code(), Some(130));
-    assert_eq!(single_json(&outputs)["summary"]["state"], "cancelled");
+    let cancelled = single_json(&outputs);
+    assert_eq!(cancelled["summary"]["state"], "cancelled");
+    assert_eq!(cancelled["caller"], completed["caller"]);
 
     // Cancelling a finished invocation keeps its state.
     let outputs = ctx

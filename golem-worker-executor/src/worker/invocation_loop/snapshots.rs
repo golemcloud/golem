@@ -1,8 +1,10 @@
 use super::*;
+use crate::durable_host::snapshots::snapshot_hook_error_text;
 use crate::golem_started::GolemStartedWork;
-use golem_common::model::InvocationId;
+use crate::model::event::InternalWorkerEvent;
 use golem_common::model::caller::Caller;
 use golem_common::model::oplog::UpdateFailureClass;
+use golem_common::model::{InvocationId, LogLevel};
 
 impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
     /// Waits, before this generation, with `mark`, ends for the automatic update at the head of
@@ -369,7 +371,25 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                         )
                         .await);
                 };
-                Ok(snapshot)
+                match snapshot {
+                    Ok(snapshot) => Ok(snapshot),
+                    Err(message) => {
+                        crate::metrics::workers::record_agent_snapshot_declined();
+                        warn!(
+                            agent_id = %self.owned_agent_id.agent_id,
+                            %message,
+                            "Snapshot save declined; failing the manual update"
+                        );
+                        Err(self
+                            .fail_update(
+                                target_revision,
+                                update_attempt_index,
+                                format!("snapshot save declined: {message}"),
+                                UpdateFailureClass::Other,
+                            )
+                            .await)
+                    }
+                }
             }
 
             Ok(InvokeResult::Failed { error, .. } | InvokeResult::MethodFailed { error, .. }) => {
@@ -383,7 +403,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 // after an out-of-memory invocation; on this instance the next save traps at once.
                 // Other failures of the save hook would repeat, so the instance stays.
                 let out_of_memory = error == AgentError::OutOfMemory;
-                let error = error.to_string(&stderr);
+                let error = snapshot_hook_error_text(&error, &stderr);
                 Err(
                     match self
                         .fail_update(
@@ -567,19 +587,32 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .await;
 
         if let Some(outcome) = periodic_snapshot_failure_outcome(&result) {
-            match &result {
-                Ok(InvokeResult::Failed { .. } | InvokeResult::MethodFailed { .. }) => {
-                    warn!(
-                        "Periodic snapshot save function failed; restarting worker to recover the store"
-                    );
+            let message = match &result {
+                Ok(
+                    InvokeResult::Failed { error, .. } | InvokeResult::MethodFailed { error, .. },
+                ) => {
+                    let stderr = self
+                        .store
+                        .data()
+                        .get_public_state()
+                        .event_service()
+                        .get_last_invocation_errors();
+                    let error = snapshot_hook_error_text(error, &stderr);
+                    format!("Periodic snapshot save function failed: {error}")
                 }
-                Err(err) => {
-                    warn!(
-                        "Periodic snapshot save invocation error: {err}; restarting worker to recover the store"
-                    );
-                }
+                Err(err) => format!("Periodic snapshot save invocation error: {err}"),
                 _ => unreachable!(),
-            }
+            };
+            warn!("{message}; restarting worker to recover the store");
+            // The agent's event stream says why the period wrote no snapshot.
+            self.store
+                .data()
+                .get_public_state()
+                .event_service()
+                .emit_event(
+                    InternalWorkerEvent::log(LogLevel::Warn, "save-snapshot", &message, None),
+                    true,
+                );
 
             return Err(outcome);
         }
@@ -590,7 +623,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     warn!("Periodic snapshot returned unexpected result format");
                     return Err(CommandOutcome::Continue);
                 };
-                Ok(snapshot)
+                periodic_snapshot_data(snapshot, &self.owned_agent_id.agent_id)
             }
             Ok(InvokeResult::Exited { .. }) => {
                 warn!("Worker exited during periodic snapshot save");
@@ -605,6 +638,21 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             }
         }
     }
+}
+
+pub(super) fn periodic_snapshot_data(
+    snapshot: Result<golem_common::model::oplog::RawSnapshotData, String>,
+    agent_id: &AgentId,
+) -> Result<golem_common::model::oplog::RawSnapshotData, CommandOutcome> {
+    snapshot.map_err(|message| {
+        crate::metrics::workers::record_agent_snapshot_declined();
+        warn!(
+            %agent_id,
+            %message,
+            "Snapshot save declined; skipping the automatic snapshot"
+        );
+        CommandOutcome::Continue
+    })
 }
 
 pub(super) fn periodic_snapshot_failure_outcome(

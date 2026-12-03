@@ -17,6 +17,7 @@ pub mod multipart;
 mod oplog_macro;
 pub(crate) mod public_types;
 mod replay_divergence;
+pub mod secret;
 
 use crate::base_model::agent::{AgentMode, AgentTypeName, OwnerKind};
 use crate::base_model::caller::PublicCaller;
@@ -570,9 +571,13 @@ oplog_entry! {
         wit_public_type: "revert-parameters"
         raw {
             dropped_region: OplogRegion,
+            /// The component revision that the agent runs the entries after the revert with: the
+            /// revision in effect at the end of the retained history.
+            restored_revision: ComponentRevision,
         }
         public {
             dropped_region: OplogRegion,
+            restored_revision: ComponentRevision,
         }
     },
     /// Removes a pending invocation from the invocation queue
@@ -1148,6 +1153,18 @@ oplog_entry! {
         public {
             resource_start_index: Option<OplogIndex>,
             span_finished: PublicSpanFinished,
+        }
+    },
+    /// Commits a holder-bound secret stand-in before any caller can observe it.
+    SecretStandInCreated {
+        hint: true
+        wit_raw_type: "raw-secret-stand-in-created-parameters"
+        wit_public_type: "secret-stand-in-created-parameters"
+        raw {
+            mapping: Box<secret::SecretStandInMapping>,
+        }
+        public {
+            secret: String,
         }
     }
 }

@@ -1,9 +1,9 @@
 use golem_rust::agentic::{Config, Secret};
-use golem_rust::bindings::golem::secrets::{reveal, types};
+use golem_rust::bindings::golem::secrets::{disguise, reveal, types};
 use golem_rust::secrets::GuestSecretHandle;
 use golem_rust::{
     ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, Schema, WireSchema, agent_definition,
-    agent_implementation, decode_schema_value, encode_schema_graph,
+    agent_implementation, decode_schema_value, encode_schema_graph, read_only,
 };
 use golem_rust::{PromiseId, blocking_await_promise, create_promise};
 use serde::Serialize;
@@ -299,12 +299,9 @@ impl SharedConfigAgent for SharedConfigAgentImpl {
             .with_handle(|handle| reveal::reveal(handle, &expected))
             .unwrap()
             .expect_err("held handle must fail after deletion");
-        let types::SecretError::VersionNotFound(version) = error else {
-            panic!("expected version-not-found, got {error:?}");
-        };
+        assert!(matches!(error, types::SecretError::Unavailable(_)));
         blocking_await_promise(&after_delete);
-        json!({"before": before, "error": "version-not-found", "version": version.bytes})
-            .to_string()
+        json!({"before": before, "error": "unavailable"}).to_string()
     }
 }
 
@@ -364,10 +361,35 @@ pub trait SecretHandleAgent {
     fn reveal_secret_result(&self) -> Result<String, String>;
 
     fn reveal_secret_digest(&self) -> Result<String, String>;
+
+    fn reveal_across_rotation(&self, release: PromiseId) -> Vec<Result<String, String>>;
+
+    async fn disguise_secret_results(&mut self, count: u32) -> Vec<Result<String, String>>;
+
+    fn disguise_cancellation_promise(&self) -> PromiseId;
+
+    async fn disguise_cancel_creator(
+        &mut self,
+        release: PromiseId,
+        with_waiter: bool,
+    ) -> (bool, Option<Result<String, String>>);
+
+    #[read_only(cache = "no_cache")]
+    async fn disguise_secret_read_only(&mut self) -> Vec<Result<String, String>>;
+
+    fn saved_secret_stand_in(&self) -> Option<String>;
+
+    fn check_disguise_during_snapshots(&mut self);
+
+    fn set_secret(&mut self, secret: GuestSecretHandle);
+
+    fn secret_handles(&self, additional: Vec<GuestSecretHandle>) -> Vec<GuestSecretHandle>;
 }
 
 struct SecretHandleAgentImpl {
     secret: GuestSecretHandle,
+    stand_in: Option<String>,
+    snapshot_disguise: bool,
 }
 
 #[agent_implementation]
@@ -380,6 +402,8 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 .secret_path
                 .handle()
                 .expect("secret handle access should be allowed"),
+            stand_in: None,
+            snapshot_disguise: false,
         }
     }
 
@@ -415,15 +439,148 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
             .map(|value| blake3::hash(value.as_bytes()).to_hex().to_string())
     }
 
+    fn reveal_across_rotation(&self, release: PromiseId) -> Vec<Result<String, String>> {
+        let first = self.reveal_secret_result();
+        blocking_await_promise(&release);
+        vec![first, self.reveal_secret_result()]
+    }
+
+    async fn disguise_secret_results(&mut self, count: u32) -> Vec<Result<String, String>> {
+        let secret = self.secret.take().expect("secret handle is held");
+        let results = futures::future::join_all((0..count).map(|_| async {
+            let result = disguise::disguise(&secret).await;
+            println!("disguise call completed");
+            result
+        }))
+        .await
+        .into_iter()
+        .map(|result| result.map_err(|error| format!("{error:?}")))
+        .collect::<Vec<_>>();
+        self.secret = GuestSecretHandle::new(secret);
+        if let Some(Ok(stand_in)) = results.first() {
+            self.stand_in = Some(stand_in.clone());
+        }
+        results
+    }
+
+    async fn disguise_secret_read_only(&mut self) -> Vec<Result<String, String>> {
+        self.disguise_secret_results(1).await
+    }
+
+    fn disguise_cancellation_promise(&self) -> PromiseId {
+        create_promise()
+    }
+
+    async fn disguise_cancel_creator(
+        &mut self,
+        release: PromiseId,
+        with_waiter: bool,
+    ) -> (bool, Option<Result<String, String>>) {
+        let secret = self.secret.take().expect("secret handle is held");
+        let creator = async {
+            match futures::future::select(
+                Box::pin(disguise::disguise(&secret)),
+                Box::pin(golem_rust::await_promise(&release)),
+            )
+            .await
+            {
+                futures::future::Either::Left(_) => false,
+                futures::future::Either::Right((_, pending)) => {
+                    drop(pending);
+                    println!("disguise creator canceled");
+                    true
+                }
+            }
+        };
+        let waiter = async {
+            if with_waiter {
+                Some(
+                    disguise::disguise(&secret)
+                        .await
+                        .map_err(|error| format!("{error:?}")),
+                )
+            } else {
+                None
+            }
+        };
+        let result = futures::join!(creator, waiter);
+        self.secret = GuestSecretHandle::new(secret);
+        result
+    }
+
+    fn saved_secret_stand_in(&self) -> Option<String> {
+        self.stand_in.clone()
+    }
+
+    fn check_disguise_during_snapshots(&mut self) {
+        self.snapshot_disguise = true;
+    }
+
+    fn set_secret(&mut self, secret: GuestSecretHandle) {
+        self.secret = secret;
+    }
+
+    fn secret_handles(&self, additional: Vec<GuestSecretHandle>) -> Vec<GuestSecretHandle> {
+        std::iter::once(self.secret.clone())
+            .chain(additional)
+            .collect()
+    }
+
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
-        Ok(Vec::new())
+        if self.snapshot_disguise {
+            let config = Config::<SecretHandleAgentConfig>::new();
+            let secret = config
+                .get()
+                .map_err(|error| format!("{error:?}"))?
+                .secret_path
+                .handle()
+                .map_err(|error| format!("{error:?}"))?
+                .take()
+                .expect("snapshot config handle is held");
+            let result = disguise::disguise(&secret).await;
+            match (&self.stand_in, result) {
+                (
+                    None,
+                    Err(types::SecretError::EgressAuth(types::EgressAuthError::StandInUnavailable)),
+                ) => {}
+                (Some(expected), Ok(actual)) if expected == &actual => {}
+                _ => {
+                    return Err("unexpected snapshot disguise result".into());
+                }
+            }
+        }
+        serde_json::to_vec(&(&self.stand_in, self.snapshot_disguise))
+            .map_err(|error| error.to_string())
     }
 
     async fn load_snapshot(
-        _bytes: Vec<u8>,
+        bytes: Vec<u8>,
         _context: golem_rust::agentic::SnapshotRestoreContext,
     ) -> Result<Self, String> {
         let config = Config::<SecretHandleAgentConfig>::new();
+        let (stand_in, snapshot_disguise): (Option<String>, bool) =
+            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        if snapshot_disguise {
+            let secret = config
+                .get()
+                .map_err(|error| format!("{error:?}"))?
+                .secret_path
+                .handle()
+                .map_err(|error| format!("{error:?}"))?
+                .take()
+                .expect("snapshot config handle is held");
+            let result = disguise::disguise(&secret).await;
+            match (&stand_in, result) {
+                (
+                    None,
+                    Err(types::SecretError::EgressAuth(types::EgressAuthError::StandInUnavailable)),
+                ) => {}
+                (Some(expected), Ok(actual)) if expected == &actual => {}
+                _ => {
+                    return Err("unexpected restore disguise result".into());
+                }
+            }
+        }
         Ok(Self {
             secret: config
                 .get()
@@ -431,6 +588,8 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
                 .secret_path
                 .handle()
                 .expect("secret handle access should be allowed"),
+            stand_in,
+            snapshot_disguise,
         })
     }
 }
