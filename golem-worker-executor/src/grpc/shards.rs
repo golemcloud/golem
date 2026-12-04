@@ -75,8 +75,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     }
 
     /// Full replace: the request carries this executor's complete shard set
-    /// with epochs and the cluster's shard count. Anything absent from the
-    /// set is dropped, and any agent whose shard went away is given up.
+    /// with epochs. Anything absent from the set is dropped, and any agent
+    /// whose shard went away is given up.
     pub(super) async fn assign_shards_internal(
         &self,
         request: golem::workerexecutor::v1::AssignShardsRequest,
