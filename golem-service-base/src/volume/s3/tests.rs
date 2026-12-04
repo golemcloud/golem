@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{S3VolumeConfig, connect, place};
+use super::{
+    S3TargetError, S3Volume, S3VolumeConfig, S3VolumeError, connect, place, validate_target,
+};
 use crate::aws::AwsCredentials;
 use crate::volume::connection::ConnectionPolicy;
 use crate::volume::placement::VersionRead;
@@ -42,6 +44,229 @@ fn config(endpoint: &str) -> S3VolumeConfig {
         bucket: "test-bucket".into(),
         prefix: "corpus/".into(),
     }
+}
+
+#[test]
+fn s3_new_checks_target_before_prefix() {
+    [
+        (None, S3TargetError::DefaultRegion),
+        (
+            Some("https://store.example.test"),
+            S3TargetError::CustomRegion,
+        ),
+    ]
+    .into_iter()
+    .for_each(|(endpoint, expected)| {
+        let config = S3VolumeConfig {
+            endpoint: endpoint.map(Into::into),
+            region: "two words".into(),
+            bucket: "test-bucket".into(),
+            prefix: "missing-trailing-slash".into(),
+        };
+        let error = S3Volume::new(config, credentials(), allowed()).unwrap_err();
+        assert!(matches!(&error, S3VolumeError::Target(actual) if *actual == expected));
+        assert_eq!(error.to_string(), expected.to_string());
+        assert_eq!(VolumeError::from(error), VolumeError::InvalidRequest);
+    });
+
+    let config = S3VolumeConfig {
+        prefix: "missing-trailing-slash".into(),
+        ..config("https://store.example.test")
+    };
+    assert!(matches!(
+        S3Volume::new(config, credentials(), allowed()),
+        Err(S3VolumeError::Volume(VolumeError::InvalidRequest))
+    ));
+    let denied = VolumeError::Denied {
+        action: "GetBucketVersioning".into(),
+    };
+    let wrapped = S3VolumeError::from(denied.clone());
+    assert_eq!(wrapped.to_string(), denied.to_string());
+    assert_eq!(VolumeError::from(wrapped), denied);
+}
+
+#[test]
+fn s3_target_checks_bucket_grammar_in_both_modes() {
+    let endpoint = Some("https://store.example.test");
+    [
+        (None, 63, S3TargetError::DefaultBucket),
+        (endpoint, 255, S3TargetError::CustomBucket),
+    ]
+    .into_iter()
+    .for_each(|(endpoint, max, error)| {
+        ["ab", &"a".repeat(max + 1), "abé", "ab c"]
+            .into_iter()
+            .for_each(|bucket| {
+                assert_eq!(
+                    validate_target(bucket, "x", endpoint),
+                    Err(error),
+                    "{bucket}"
+                )
+            });
+        ["a-9", &"a".repeat(max)].into_iter().for_each(|bucket| {
+            assert_eq!(validate_target(bucket, "x", endpoint), Ok(()), "{bucket}")
+        });
+    });
+
+    [
+        "Abc",
+        "a_b",
+        ".abc",
+        "abc.",
+        "-abc",
+        "abc-",
+        "a..b",
+        "a.-b",
+        "a-.b",
+        "1.2.3.4",
+        "001.2.9999.4",
+        "123456789012345678901.2.3.4",
+    ]
+    .into_iter()
+    .for_each(|bucket| {
+        assert_eq!(
+            validate_target(bucket, "x", None),
+            Err(S3TargetError::DefaultBucket),
+            "{bucket}"
+        );
+        assert_eq!(validate_target(bucket, "x", endpoint), Ok(()), "{bucket}");
+    });
+    ["a-b.9", "1.2.3", "1.2.3.4.5", "1.2.a.4"]
+        .into_iter()
+        .for_each(|bucket| assert_eq!(validate_target(bucket, "x", None), Ok(()), "{bucket}"));
+}
+
+#[test]
+fn s3_target_reserves_only_the_three_exact_bucket_suffixes() {
+    [None, Some("https://store.example.test")]
+        .into_iter()
+        .for_each(|endpoint| {
+            [
+                "bucket--x-s3",
+                "bucket--xa-s3",
+                "bucket--op-s3",
+                "_ invalid--x-s3",
+            ]
+            .into_iter()
+            .for_each(|bucket| {
+                assert_eq!(
+                    validate_target(bucket, "x", endpoint),
+                    Err(S3TargetError::BucketReservedSuffix),
+                    "{bucket}"
+                );
+            });
+            [
+                "bucket--foo-s3",
+                "bucket--table-s3",
+                "bucket--x-s3-tail",
+                "bucket-s3alias",
+                "bucket.mrap",
+            ]
+            .into_iter()
+            .for_each(|bucket| {
+                assert_eq!(validate_target(bucket, "x", endpoint), Ok(()), "{bucket}")
+            });
+        });
+}
+
+#[test]
+fn s3_target_checks_region_grammar_in_both_modes() {
+    let endpoint = Some("https://store.example.test");
+    [
+        (None, S3TargetError::DefaultRegion),
+        (endpoint, S3TargetError::CustomRegion),
+    ]
+    .into_iter()
+    .for_each(|(endpoint, error)| {
+        ["", &"a".repeat(64), "é", "two words"]
+            .into_iter()
+            .for_each(|region| {
+                assert_eq!(
+                    validate_target("bucket", region, endpoint),
+                    Err(error),
+                    "{region}"
+                )
+            });
+        ["5", "us-east-1", &"a".repeat(63)]
+            .into_iter()
+            .for_each(|region| {
+                assert_eq!(
+                    validate_target("bucket", region, endpoint),
+                    Ok(()),
+                    "{region}"
+                )
+            });
+    });
+    ["US", "us_east", "us.east", "-east", "east-"]
+        .into_iter()
+        .for_each(|region| {
+            assert_eq!(
+                validate_target("bucket", region, None),
+                Err(S3TargetError::DefaultRegion),
+                "{region}"
+            );
+            assert_eq!(
+                validate_target("bucket", region, endpoint),
+                Ok(()),
+                "{region}"
+            );
+        });
+}
+
+#[test]
+fn s3_target_checks_endpoint_shape_without_restricting_its_path() {
+    [
+        "not a URI",
+        "/path",
+        "https://",
+        "ftp://store.example.test",
+        "https://user@store.example.test",
+        "https://store.example.test/path?",
+    ]
+    .into_iter()
+    .for_each(|endpoint| {
+        assert_eq!(
+            validate_target("bucket", "x", Some(endpoint)),
+            Err(S3TargetError::Endpoint),
+            "{endpoint}"
+        )
+    });
+    [
+        "http://store.example.test",
+        "https://store.example.test:9443/a/b",
+    ]
+    .into_iter()
+    .for_each(|endpoint| {
+        assert_eq!(
+            validate_target("bucket", "x", Some(endpoint)),
+            Ok(()),
+            "{endpoint}"
+        )
+    });
+
+    let endpoint = Some("not a URI");
+    assert_eq!(
+        validate_target("a", "two words", endpoint),
+        Err(S3TargetError::CustomBucket)
+    );
+    assert_eq!(
+        validate_target("bucket", "two words", endpoint),
+        Err(S3TargetError::CustomRegion)
+    );
+}
+
+#[test]
+fn s3_target_errors_display_only_the_approved_text() {
+    [
+        (S3TargetError::DefaultBucket, "S3 bucket name without a custom endpoint must be 3 to 63 bytes of lowercase ASCII letters, digits, dots, or hyphens; start and end with a letter or digit; contain none of '..', '.-', or '-.'; and not consist of four groups of digits separated by dots."),
+        (S3TargetError::CustomBucket, "S3 bucket name with a custom endpoint must be 3 to 255 bytes of ASCII letters, digits, dots, underscores, or hyphens."),
+        (S3TargetError::DefaultRegion, "S3 region without a custom endpoint must be one lowercase DNS label: 1 to 63 bytes of lowercase ASCII letters, digits, or hyphens, starting and ending with a letter or digit."),
+        (S3TargetError::CustomRegion, "S3 region with a custom endpoint must be 1 to 63 bytes of ASCII letters, digits, dots, underscores, or hyphens."),
+        (S3TargetError::BucketReservedSuffix, "S3 bucket name ends with a reserved suffix (--x-s3, --xa-s3 or --op-s3), which is not supported."),
+        (S3TargetError::Endpoint, "S3 endpoint must be a valid HTTP or HTTPS URI with a host and no user info or query string."),
+    ]
+    .into_iter()
+    .for_each(|(error, expected)| assert_eq!(error.to_string(), expected));
 }
 
 fn allowed() -> ConnectionPolicy {
