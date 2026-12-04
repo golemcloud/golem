@@ -13894,6 +13894,31 @@ mod tests {
         }
 
         #[test]
+        async fn a_listing_whose_record_cannot_be_written_fails_as_audit_unavailable() {
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+
+            let error = harness
+                .worker_service
+                .find_metadata(
+                    harness.environment_id,
+                    &harness.agent_type_name,
+                    None,
+                    None,
+                    ScanCursor::default(),
+                    10,
+                    false,
+                    None,
+                    scoped_invocation_auth(),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap_err();
+
+            assert!(is_audit_unavailable(&error), "{error:?}");
+        }
+
+        #[test]
         async fn a_lookup_of_an_agent_type_before_an_invocation_writes_no_listing_record() {
             let sink = TestAuditSink::keeping();
             let mut harness = RestHarness::new(AgentMode::Durable);

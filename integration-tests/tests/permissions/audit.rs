@@ -21,15 +21,18 @@
 //! as the CLI's command handlers do, and read the records in the registry's staging table.
 
 use crate::audit_staging::{AuditStaging, StagedRow};
-use golem_client::api::{RegistryServiceClient, WorkerClient, WorkerError};
+use golem_client::api::{
+    AgentClient, AgentError, RegistryServiceClient, WorkerClient, WorkerError,
+};
+use golem_client::model::WorkersMetadataRequest;
 use golem_common::agent_key;
 use golem_common::base_model::api::error_code;
-use golem_common::model::OwnedAgentId;
 use golem_common::model::account::AccountId;
 use golem_common::model::authority::CatalogOperation;
 use golem_common::model::caller::{GolemSubject, Pair};
 use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath};
 use golem_common::model::oplog::OplogIndex;
+use golem_common::model::{OwnedAgentId, ScanCursor};
 use golem_service_base::model::auth::audit::{
     AuditOutcome, AuditPrincipal, AuditRecord, AuditResource,
 };
@@ -48,6 +51,7 @@ use uuid::Uuid;
 inherit_test_dep!(EnvBasedTestDependencies);
 
 const FILE: &str = "/foo.txt";
+const AGENT_TYPE: &str = "FileReadWrite";
 
 /// An agent with an initial file, owned by a new account in its own environment, so that the
 /// staging table holds the records of its operations only.
@@ -66,7 +70,7 @@ impl FileAgent {
             .name("golem-it:initial-file-system")
             .unique()
             .with_files(
-                "FileReadWrite",
+                AGENT_TYPE,
                 &[IFSEntry {
                     source_path: PathBuf::from("initial-file-system/files/foo.txt"),
                     target_path: CanonicalFilePath::from_abs_str(FILE)
@@ -174,6 +178,34 @@ impl FileAgent {
             )
             .await
             .map(|_| ())
+    }
+
+    /// The IDs of the agents that a listing of the agent's type returns.
+    async fn list(&self) -> Result<Vec<String>, golem_client::Error<AgentError>> {
+        self.owner
+            .deps
+            .worker_service()
+            .agent_http_client(&self.owner.token)
+            .await
+            .find_agents_metadata(
+                &self.agent_id.environment_id.0,
+                AGENT_TYPE,
+                None,
+                &WorkersMetadataRequest {
+                    filter: None,
+                    cursor: Some(ScanCursor::default()),
+                    count: Some(10),
+                    precise: Some(true),
+                    page_scan: None,
+                },
+            )
+            .await
+            .map(|page| {
+                page.workers
+                    .into_iter()
+                    .map(|agent| agent.agent_id.to_string())
+                    .collect()
+            })
     }
 
     async fn delete(&self) -> Result<(), golem_client::Error<WorkerError>> {
@@ -359,14 +391,20 @@ async fn a_management_read_whose_record_cannot_be_written_fails_with_503_and_no_
     agent.staging.refuse(agent.agent_id.environment_id).await?;
     let oplog = agent.read_oplog().await;
     let file = agent.read_file().await;
+    let listing = agent.list().await;
     agent.staging.accept(agent.agent_id.environment_id).await?;
 
-    // Neither read returns data, and each answers the retryable 503.
+    // No read returns data, and each answers the retryable 503.
     assert_api_error(&oplog, 503, error_code::AUDIT_UNAVAILABLE);
     assert_api_error(&file, 503, error_code::AUDIT_UNAVAILABLE);
+    assert_api_error(&listing, 503, error_code::AUDIT_UNAVAILABLE);
 
     // With the sink back, the same reads return their data.
     assert!(agent.read_oplog().await? > 0);
     assert_eq!(agent.read_file().await?, b"foo\n");
+    assert_eq!(
+        agent.list().await?,
+        vec![agent.agent_id.agent_id.to_string()]
+    );
     Ok(())
 }
