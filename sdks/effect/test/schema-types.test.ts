@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs"
 import { describe, expect, it } from "@effect/vitest"
 import { Effect, Option, Result, Schema } from "effect"
+import * as Config from "../src/Config.js"
 import * as WitTypes from "../src/WitTypes.js"
 import { compile } from "../src/WitCodec.js"
 import { SchemaRef, type JsonValue } from "../src/SchemaRef.js"
@@ -348,6 +349,28 @@ describe("native Effect type/value corpus", () => {
       expect(schemaGraphsEquivalent(schemaGraphFromWit(codec.schemaGraph), expected)).toBe(true)
     },
   )
+
+  describe("config consumer", () => {
+    it.each(Object.keys(authored))(
+      "%s exports the independently expected config schema",
+      (name) => {
+        const compiled = Effect.runSync(
+          Config.compileConfig({ setting: Config.static(authored[name]) }, name),
+        )
+        const expected: SchemaGraph = {
+          defs: new Map(corpus.defs.map((def) => [def.id, { body: expectedType(def.body) }])),
+          root: expectedType(corpus.types[name]),
+        }
+        expect(schemaGraphsEquivalent(compiled.leaves[0].declarationGraph, expected)).toBe(true)
+        expect(
+          schemaGraphsEquivalent(
+            schemaGraphFromWit(compiled.leaves[0].codec.schemaGraph),
+            expected,
+          ),
+        ).toBe(true)
+      },
+    )
+  })
 
   it.each(corpus.values)("$id encodes/decodes the independently authored native value", (row) => {
     const codec = Effect.runSync(compile(authored[row.type]))
