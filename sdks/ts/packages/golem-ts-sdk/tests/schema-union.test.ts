@@ -136,6 +136,87 @@ describe('explicit sum identity', () => {
     }
     expect(enumeration.fromValue(enumeration.toValue('enabled'))).toBe('enabled');
   });
+  it.each(
+    (['before', 'after'] as const).flatMap((timing) =>
+      (['array', 'tag', 'schema', 'rule', 'rule-value', 'payload'] as const).map(
+        (mutation) => [timing, mutation] as const,
+      ),
+    ),
+  )('owns Union descriptors mutated %s compilation (%s)', (timing, mutation) => {
+    const rule = { tag: 'field-equals' as const, val: { fieldName: 'kind', literal: 'ready' } };
+    const branch = {
+      tag: 'ready',
+      schema: z.object({ kind: z.literal('ready') }),
+      discriminator: rule,
+    };
+    const branches = [branch];
+    const schema = s.union(branches);
+    const compiled = timing === 'after' ? compileSchema(schema) : undefined;
+    switch (mutation) {
+      case 'array':
+        branches.splice(0);
+        break;
+      case 'tag':
+        branch.tag = 'other';
+        break;
+      case 'schema':
+        branch.schema = z.object({ kind: z.literal('ready').refine(() => false) });
+        break;
+      case 'rule':
+        branch.discriminator = { ...rule, val: { fieldName: 'other', literal: 'other' } };
+        break;
+      case 'rule-value':
+        rule.val = { fieldName: 'other', literal: 'other' };
+        break;
+      case 'payload':
+        rule.val.fieldName = 'other';
+        rule.val.literal = 'other';
+        break;
+    }
+    const codec = compiled ?? compileSchema(schema);
+    const input = { kind: 'ready' };
+    const wire = {
+      tag: 'union' as const,
+      unionTag: 'ready',
+      body: { tag: 'record' as const, fields: [{ tag: 'string' as const, value: 'ready' }] },
+    };
+    expect(schema['~standard'].validate(input)).toEqual({ value: input });
+    expect(codec.graph.root.body).toMatchObject({
+      tag: 'union',
+      branches: [
+        {
+          tag: 'ready',
+          discriminator: { tag: 'field-equals', val: { fieldName: 'kind', literal: 'ready' } },
+        },
+      ],
+    });
+    expect(codec.toValue(input)).toEqual(wire);
+    expect(codec.fromValue(wire)).toEqual(input);
+    expect(() => codec.fromValue({ ...wire, unionTag: 'other' })).toThrow();
+    expect(new SchemaRef(codec.graph).packJson(input)).toEqual(wire);
+  });
+  it.each(['before', 'after'] as const)(
+    'owns scalar Union rules mutated %s compilation',
+    (timing) => {
+      const rule = { tag: 'prefix' as const, val: 'https:' };
+      const branch = { tag: 'link', schema: z.url(), discriminator: rule };
+      const schema = s.union([branch]);
+      const compiled = timing === 'after' ? compileSchema(schema) : undefined;
+      branch.tag = 'other';
+      rule.val = 'http:';
+      const codec = compiled ?? compileSchema(schema);
+      const input = 'https://example.org';
+      const wire = {
+        tag: 'union' as const,
+        unionTag: 'link',
+        body: { tag: 'string' as const, value: input },
+      };
+      expect(codec.toValue(input)).toEqual(wire);
+      expect(codec.fromValue(wire)).toBe(input);
+      expect(schema['~standard'].validate(input)).toEqual({ value: input });
+      expect(new SchemaRef(codec.graph).packJson(input)).toEqual(wire);
+    },
+  );
   it('validates the Union discriminator before accepting an unwrapped body', () => {
     expect(() =>
       compileSchema(

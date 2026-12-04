@@ -22,6 +22,11 @@ Raw mutable metadata carriers can still be constructed without validation. Go
 has no example annotation or graph validator, so its reflection renderer returns
 an error for malformed examples.
 
+`metadataExamples.paired` checks child and field examples together. Every supplied
+example must parse, even when output precedence hides it. The valid control keeps
+the current child-first output in Rust, TypeScript, Effect and Go, and field-first
+output in Scala and MoonBit; it does not establish a new shared precedence rule.
+
 ## Native types and values
 
 Each `types-v1.json` `types` entry is a `SchemaType` root in the shared `defs`

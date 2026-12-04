@@ -872,23 +872,41 @@ fn schema_examples_follow_shared_json_acceptance() {
 
 #[test]
 fn child_examples_do_not_hide_invalid_field_examples() {
-    for (example, accepted) in [("true", true), ("Ada", false)] {
+    let corpus = conformance_corpus();
+    for pair in corpus["metadataExamples"]["paired"].as_array().unwrap() {
+        let accepted = pair["accepted"].as_bool().unwrap();
         let child = SchemaType::string().with_metadata(MetadataEnvelope {
-            examples: vec![r#""Ada""#.into()],
+            examples: pair["child"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|text| text.as_str().unwrap().to_string())
+                .collect(),
             ..Default::default()
         });
         let graph = SchemaGraph::anonymous(SchemaType::record(vec![NamedFieldType {
             name: "name".into(),
             body: child,
             metadata: MetadataEnvelope {
-                examples: vec![example.into()],
+                examples: pair["field"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|text| text.as_str().unwrap().to_string())
+                    .collect(),
                 ..Default::default()
             },
         }]));
+        assert_eq!(validate_graph(&graph).is_ok(), accepted, "{pair}");
+        assert_eq!(
+            super::to_openapi_components(&graph, &graph.root).is_ok(),
+            accepted,
+            "{pair}"
+        );
         match to_json_schema(&graph, &graph.root) {
             Ok(schema) => {
                 assert!(accepted);
-                assert_eq!(schema["properties"]["name"]["examples"], json!(["Ada"]));
+                assert_eq!(schema["properties"]["name"]["examples"], pair["childFirst"]);
             }
             Err(error) => {
                 assert!(!accepted);

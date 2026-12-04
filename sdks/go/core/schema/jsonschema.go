@@ -690,18 +690,18 @@ func attachMetadata(schema obj, md MetadataEnvelope) (obj, error) {
 		}
 	}
 	if len(md.Examples) > 0 {
-		if _, has := schema["examples"]; !has {
-			examples := make([]any, 0, len(md.Examples))
-			for _, e := range md.Examples {
-				var decoded any
-				if err := checkJSON(e, "schema example"); err != nil {
-					return nil, err
-				}
-				if err := json.Unmarshal([]byte(e), &decoded); err != nil {
-					return nil, fmt.Errorf("invalid JSON schema example: %w", err)
-				}
-				examples = append(examples, decoded)
+		examples := make([]any, 0, len(md.Examples))
+		for _, e := range md.Examples {
+			var decoded any
+			if err := checkJSON(e, "schema example"); err != nil {
+				return nil, err
 			}
+			if err := json.Unmarshal([]byte(e), &decoded); err != nil {
+				return nil, fmt.Errorf("invalid JSON schema example: %w", err)
+			}
+			examples = append(examples, decoded)
+		}
+		if _, has := schema["examples"]; !has {
 			schema["examples"] = examples
 		}
 	}

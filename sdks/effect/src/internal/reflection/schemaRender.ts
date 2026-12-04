@@ -26,12 +26,7 @@ import { parseUuid, uuidToString } from "golem:core/types@2.0.0"
 import { parseJsonValue, stringifyJsonValue } from "../schema-model/json.js"
 
 export type JsonValue =
-  | null
-  | boolean
-  | number
-  | string
-  | JsonValue[]
-  | { readonly [key: string]: JsonValue }
+  null | boolean | number | string | JsonValue[] | { readonly [key: string]: JsonValue }
 export interface RenderIssue {
   readonly path: ReadonlyArray<string | number>
   readonly message: string
@@ -933,14 +928,13 @@ function attachMetadata(
   schema: Record<string, JsonValue>,
   metadata: SchemaType["metadata"],
 ): Record<string, JsonValue> {
+  const examples = metadata.examples.map(parseJsonValue)
   return {
     ...schema,
     ...(metadata.doc === undefined || schema.description !== undefined
       ? {}
       : { description: metadata.doc }),
-    ...(metadata.examples.length === 0 || schema.examples !== undefined
-      ? {}
-      : { examples: metadata.examples.map(parseJsonValue) }),
+    ...(examples.length === 0 || schema.examples !== undefined ? {} : { examples }),
     ...(metadata.deprecated === undefined
       ? {}
       : {
