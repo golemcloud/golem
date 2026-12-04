@@ -17,12 +17,13 @@
 //! requests, concurrent requests and a concurrent revert.
 
 use crate::Tracing;
+use crate::never_live::{assert_successes, entry_kinds, tip, wait_for_update_outcomes};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ResumeWorkerRequest, resume_worker_response,
 };
 use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
 use golem_common::model::caller::Caller;
-use golem_common::model::oplog::{ControlAction, OplogEntry};
+use golem_common::model::oplog::{ControlAction, OplogEntry, ResumeControl};
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::{AgentStatus, IdempotencyKey, OplogIndex, OwnedAgentId};
 use golem_common::{agent_key, data_value};
@@ -544,11 +545,11 @@ async fn refused_and_ignored_controls_write_no_record(
     Ok(())
 }
 
-/// A never-live agent starts only for a pending update. So it refuses a resume, also a forced
-/// one, with `AgentNeverLive`, and the refused resume records nothing. A resume that the status
-/// refuses first, without `force` on a `Running` agent, records nothing either. The fork that
-/// publishes the agent resumes nothing: the agent holds only the `Control` entries that the fork
-/// copied from the source.
+/// A never-live agent starts only for a pending update. So without one it refuses a resume, also
+/// a forced one, with `AgentNeverLive`, and the refused resume records nothing. A resume that the
+/// status refuses first, without `force` on a `Running` agent, records nothing either. The fork
+/// that publishes the agent resumes nothing: the agent holds only the `Control` entries that the
+/// fork copied from the source. With a pending update, a resume is accepted and recorded.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -646,6 +647,48 @@ async fn a_never_live_agent_refuses_a_resume_and_records_nothing(
             );
         }
     }
+
+    // With a pending update the agent may start, so a resume is accepted: it records its
+    // requester, and the start applies the update and stops. After the outcome no update is
+    // pending, and the next resume is refused again.
+    let fork = executor
+        .fork_worker_never_live(&source_id, idle_cut)
+        .await?;
+    let forked = executor.stored_oplog(&fork.agent_id).await;
+    let forked_tip = tip(&executor, &fork).await?;
+    executor
+        .auto_update_worker(&fork, component.revision, true)
+        .await?;
+    executor.as_requester(bob()).resume(&fork, false).await?;
+    let outcomes = wait_for_update_outcomes(&executor, &fork, forked_tip, 1, true).await?;
+    assert_successes(&outcomes, 1);
+    let updated = executor.stored_oplog(&fork.agent_id).await;
+    assert_eq!(
+        requested(&controls(&updated)[controls(&forked).len()..]),
+        vec![(bob(), ControlAction::Resume(ResumeControl { force: false }))],
+        "the accepted resume records its requester"
+    );
+    // The start writes the strategy that the update selects as a second `PendingUpdate`.
+    let appended = entry_kinds(
+        &executor.get_oplog(&fork, OplogIndex::INITIAL).await?,
+        forked_tip,
+    );
+    assert!(
+        appended.first().map(String::as_str) == Some("PendingUpdate")
+            && appended.iter().filter(|kind| *kind == "Control").count() == 1
+            && appended.last().map(String::as_str) == Some("SuccessfulUpdate")
+            && appended.iter().all(|kind| {
+                ["PendingUpdate", "Control", "SuccessfulUpdate"].contains(&kind.as_str())
+            }),
+        "the resume records once, after the admission and before the outcome, and nothing \
+         runs live: {appended:?}"
+    );
+    let refusal = resume_refusal(&executor.as_requester(alice()), &fork, false).await?;
+    assert!(
+        matches!(refusal, WorkerExecutorError::AgentNeverLive { .. }),
+        "{refusal:?}"
+    );
+    assert_eq!(executor.stored_oplog(&fork.agent_id).await, updated);
     Ok(())
 }
 
