@@ -235,6 +235,7 @@ async fn test_replay_state(
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         horizon,
         None,
+        false,
         ReplayOverlap::SERIAL,
     )
     .await
@@ -1592,6 +1593,7 @@ async fn replay_state_with_overlap_over(
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         horizon,
         None,
+        false,
         overlap,
     )
     .await
@@ -2336,6 +2338,7 @@ async fn owner_failure_wins_when_reconstruction_barrier_is_already_empty() {
         owner_operations.clone(),
         horizon,
         None,
+        false,
         ReplayOverlap::SERIAL,
     )
     .await
@@ -2374,6 +2377,7 @@ async fn owner_lifecycle_change_during_reconstruction_remains_an_interrupt() {
         owner_operations.clone(),
         horizon,
         None,
+        false,
         ReplayOverlap::SERIAL,
     )
     .await
@@ -2428,6 +2432,7 @@ async fn owner_restart_interrupts_claim_and_delivery_behind_an_unconsumed_marker
             owner.clone(),
             horizon,
             None,
+            false,
             ReplayOverlap::SERIAL,
         )
         .await
@@ -2516,6 +2521,7 @@ async fn owner_lifecycle_interrupts_scope_resolution_without_crossing_delivery()
                 owner.clone(),
                 horizon,
                 None,
+                false,
                 ReplayOverlap::SERIAL,
             )
             .await
@@ -2585,6 +2591,7 @@ async fn cancelled_owner_failure_unregister_keeps_historical_fence() {
         owner.clone(),
         horizon,
         None,
+        false,
         ReplayOverlap::SERIAL,
     )
     .await
@@ -7308,6 +7315,123 @@ fn unpinned_invocation_started() -> OplogEntry {
 
 #[test]
 #[test_r::timeout("30s")]
+async fn deferred_observation_missing_contents_does_not_claim_distinct_id_trailers() {
+    let id = test_invocation_id(7);
+    let trailers_id = test_invocation_id(8);
+    let mut start = start_named(HostFunctionName::P3HttpRequestTrailersWrite);
+    let OplogEntry::Start { invocation_id, .. } = &mut start else {
+        unreachable!()
+    };
+    *invocation_id = Some(trailers_id);
+    let rs = replay_state_over(vec![
+        OplogEntry::RecoverySucceeded {
+            timestamp: Timestamp::now_utc(),
+        },
+        unpinned_invocation_started(),
+        start,
+        end_for(3, 23),
+    ])
+    .await;
+    enter_invocation(&rs).await;
+    let mut contents = Box::pin(
+        rs.claim_start_for_store_with_observation(
+            StartClaim::unowned(
+                &HostFunctionName::P3HttpRequestContentsWrite,
+                &DurableFunctionType::ReadLocal,
+            )
+            .with_invocation_id(Some(id)),
+            false,
+            |_, _| {},
+            None,
+            true,
+        ),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), contents.as_mut())
+            .await
+            .is_err()
+    );
+    let ReplayStartClaimOutcome::Claimed { handle, .. } = rs
+        .claim_start_or_replay_end(
+            StartClaim::unowned(
+                &HostFunctionName::P3HttpRequestTrailersWrite,
+                &DurableFunctionType::ReadLocal,
+            )
+            .with_invocation_id(Some(trailers_id)),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the missing contents observation must leave the trailers Start unclaimed");
+    };
+    assert_eq!(handle.start_idx(), OplogIndex::from_u64(3));
+    rs.await_resolution(handle).await.unwrap();
+    assert!(matches!(
+        contents.await.unwrap(),
+        ReplayStartClaimOutcome::ReplayEnded
+    ));
+
+    for (function, parent, mismatched) in [
+        (
+            HostFunctionName::P3HttpRequestContentsWrite,
+            Some(OplogIndex::from_u64(2)),
+            StartIdentityField::Parent,
+        ),
+        (
+            HostFunctionName::P3HttpRequestTrailersWrite,
+            None,
+            StartIdentityField::FunctionName,
+        ),
+    ] {
+        let mut start = start_named(function.clone());
+        let OplogEntry::Start {
+            invocation_id,
+            parent_start_index,
+            ..
+        } = &mut start
+        else {
+            unreachable!()
+        };
+        *invocation_id = Some(id);
+        *parent_start_index = parent;
+        let rs = replay_state_over(vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            unpinned_invocation_started(),
+            start,
+            end_for(3, 23),
+        ])
+        .await;
+        enter_invocation(&rs).await;
+        let result = rs
+            .claim_start_for_store_with_observation(
+                StartClaim::unowned(
+                    &HostFunctionName::P3HttpRequestContentsWrite,
+                    &DurableFunctionType::ReadLocal,
+                )
+                .with_invocation_id(Some(id)),
+                false,
+                |_, _| {},
+                None,
+                true,
+            )
+            .await;
+        match result {
+            Err(error) => assert_start_divergence(
+                &error,
+                3,
+                function,
+                HostFunctionName::P3HttpRequestContentsWrite,
+                &[mismatched],
+            ),
+            _ => panic!("a different function or parent with the same identity must diverge"),
+        }
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
 async fn completion_delivery_marker_in_later_invocation_parks_only_until_its_invocation() {
     use crate::durable_host::tail_work::TailWorkTracker;
 
@@ -8164,7 +8288,7 @@ async fn reverted_completion_marker_can_be_replaced_and_reconstructed() {
                 };
                 let suffix = [
                     old_marker.clone(),
-                    OplogEntry::revert(dropped_region.clone()),
+                    OplogEntry::revert(dropped_region.clone(), ComponentRevision::INITIAL),
                     if delivered {
                         delivered_for(2)
                     } else {
@@ -12398,6 +12522,7 @@ async fn wallet_replay_fixture(
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         OplogIndex::from_u64(target),
         Some(wallet.clone()),
+        false,
         ReplayOverlap::SERIAL,
     )
     .await
@@ -15434,6 +15559,7 @@ async fn owner_wallet_reconstructs_physical_prefixes_without_rewinding_live_stat
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         OplogIndex::from_u64(8),
         Some(wallet.clone()),
+        false,
         ReplayOverlap::new(
             InvocationOverlap::Serial,
             [
@@ -15591,6 +15717,7 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         OplogIndex::from_u64(6),
         Some(wallet.clone()),
+        false,
         ReplayOverlap::SERIAL,
     )
     .await
@@ -15720,6 +15847,7 @@ async fn runtime_card_audits_use_physical_predecessors_independent_of_lookup_ord
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             OplogIndex::from_u64(23),
             Some(wallet.clone()),
+            false,
             ReplayOverlap::SERIAL,
         )
         .await
@@ -15921,6 +16049,7 @@ async fn failed_wallet_publication_poison_is_local_and_rebuild_retains_the_entry
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             index,
             Some(replacement.clone()),
+            false,
             ReplayOverlap::SERIAL,
         )
         .await
@@ -16023,6 +16152,7 @@ async fn bootstrap_cursor_over(
         OplogIndex::from_u64(skip_through),
         OplogIndex::from_u64(target),
         tail,
+        false,
     )
     .await
     .expect("failed to build bootstrap cursor")
@@ -16189,6 +16319,49 @@ async fn live_bootstrap_cursor_replays_a_partial_block_then_goes_live_locally() 
     );
     assert_eq!(main.last_replayed_index(), main_position);
     assert!(!main.is_live_published());
+}
+
+/// The core initializer of a never-live owner that makes a durable call after its recorded
+/// block reaches the end of its history: the bootstrap cursor ends the replay with
+/// `Interrupted { NeverLive }` and does not publish Live, so the call never executes.
+#[test]
+async fn never_live_bootstrap_cursor_ends_at_its_tail_without_going_live() {
+    let oplog = oplog_of(history_with_bootstrap_block()).await;
+    let bootstrap = ReplayState::new_for_bootstrap(
+        test_agent_id(),
+        oplog.clone() as Arc<dyn Oplog>,
+        crate::durable_host::tool::operation::OwnerToolOperations::new(),
+        &DeletedRegions::default(),
+        OplogIndex::from_u64(3),
+        OplogIndex::from_u64(5),
+        BootstrapTail::Live,
+        true,
+    )
+    .await
+    .expect("failed to build bootstrap cursor");
+
+    let claimed = claim_and_resolve(&bootstrap, HostFunctionName::MonotonicClockNow).await;
+    let outcome = bootstrap
+        .claim_start_or_replay_end(StartClaim::unowned(
+            &HostFunctionName::MonotonicClockResolution,
+            &DurableFunctionType::ReadLocal,
+        ))
+        .await
+        .unwrap();
+    let switched = bootstrap.finish_bootstrap_replay().await;
+
+    assert_eq!(claimed, (4, 5));
+    assert!(matches!(outcome, ReplayStartClaimOutcome::ReplayEnded));
+    assert!(
+        matches!(
+            switched,
+            Err(WorkerExecutorError::Interrupted {
+                kind: InterruptKind::NeverLive
+            })
+        ),
+        "{switched:?}"
+    );
+    assert!(!bootstrap.is_live_published());
 }
 
 #[test]

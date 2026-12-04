@@ -30,9 +30,8 @@ interface types {
     /// Config-key path the secret resolved from, when applicable.
     /// `none` for secrets returned in tool-result position.
     config-key:  option<list<string>>,
-    /// Pinned version captured at resolve-time. `none` for
-    /// dynamic-origin secrets (e.g. returned from a tool that
-    /// didn't itself have a versioned source).
+    /// `none` for current-revision handles. Each reveal or new stream
+    /// selects its own revision without changing the handle's metadata.
     version:     option<secret-version>,
     /// Time of resolution.
     resolved-at: datetime,
@@ -48,24 +47,35 @@ interface types {
     bytes: list<u8>,
   }
 
-  /// Stable opaque identifier. Comparing equal across two `secret` handles
-  /// means "same secret material, same version" — useful for caching and audit
-  /// correlation. Safe to log, oplog, and emit in traces.
+  /// Stable opaque identifier. Equal identifiers name the same secret identity,
+  /// even after rotation; they do not imply equal material or revision.
+  /// Safe to log, oplog, and emit in traces.
   id: func(s: borrow<secret>) -> secret-id;
 
   /// Immutable metadata captured at resolve-time. Includes the config-key
-  /// path, the resolved version, and the resolution timestamp. No plaintext.
+  /// path and resolution timestamp, but no selected revision or plaintext.
   metadata: func(s: borrow<secret>) -> secret-metadata;
+
+  /// Bounded, value-free causes of a refused secret egress operation.
+  enum egress-auth-error {
+    unsupported-invocation,
+    unsupported-owner,
+    invalid-handle,
+    hold-denied,
+    network-denied,
+    unavailable,
+    destination-rejected,
+    stand-in-unavailable,
+  }
 
   /// Errors common to operations on secrets.
   variant secret-error {
+    /// Secret egress failed without exposing a value or a stand-in.
+    egress-auth(egress-auth-error),
     /// The secret was bound but its current resolution failed
     /// (e.g., the secret-store entry was deleted between binding
     /// and reveal, or the network to the store is partitioned).
     unavailable(string),
-    /// The secret was version-pinned and the pinned version no
-    /// longer exists (administratively destroyed).
-    version-not-found(secret-version),
     /// Internal runtime error (carries an opaque message; never
     /// includes plaintext).
     internal(string),

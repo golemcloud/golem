@@ -71,8 +71,9 @@ export function setRetryPolicy(policy: NamedPolicyInput): void {
  * overrides the agent-wide policy with the same name for the host calls of the current task.
  * The scope changes no agent-wide policy and records no oplog entry.
  *
- * JavaScript code of one agent runs on one task, so other async work of the same invocation
- * that runs while the scope is open also sees the policy.
+ * Each invocation runs on its own task, and the timers and promise callbacks that it starts run
+ * on that task too. So other async work of the same invocation that runs while the scope is open
+ * also sees the policy, and the work of other invocations of the agent does not.
  *
  * You must call drop on the guard once you are finished using it.
  */

@@ -132,5 +132,5 @@ fn absent_definition_is_explicitly_unsupported() {
 #[should_panic(expected = "component has no agent snapshot support")]
 async fn absent_snapshot_save_is_explicitly_unsupported() {
     use golem_rust::save_snapshot::exports::golem::api::save_snapshot;
-    <Component as save_snapshot::Guest>::save().await;
+    let _ = <Component as save_snapshot::Guest>::save().await;
 }

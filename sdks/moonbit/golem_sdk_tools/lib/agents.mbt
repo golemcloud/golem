@@ -1,5 +1,6 @@
 ///|
 /// Represents a parsed parameter/return type from agent source code.
+#derive(Debug, Eq)
 pub(all) enum ParamType {
   Simple(String)
   Optional(ParamType)
@@ -8,7 +9,7 @@ pub(all) enum ParamType {
   Tuple(Array[ParamType])
   MultimodalType(ParamType)
   Parameterized(String, Array[ParamType])
-} derive(Debug, Eq)
+}
 
 ///|
 /// Encodes a qualified (cross-package) type name into the `Simple` string format.
@@ -39,13 +40,15 @@ pub fn decode_qualified(name : String) -> (String, String)? {
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum HttpMethodMatcher {
   Concrete(String)
   Any
-} derive(Debug, Eq)
+}
 
 ///|
 /// HTTP endpoint information parsed from `#derive.endpoint` annotations on methods.
+#derive(Debug, Eq)
 pub(all) struct HttpEndpointInfo {
   http_method : HttpMethodMatcher
   path : String
@@ -54,30 +57,34 @@ pub(all) struct HttpEndpointInfo {
   cors : Array[String]
   durable_streams : DurableStreamRouteInfo?
   mode : String?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum DurableStreamSlotSourceInfo {
   Input(String)
   Output(String)
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct DurableStreamSlotInfo {
   source : DurableStreamSlotSourceInfo
   name : String?
   content_type : String?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct DurableStreamRouteInfo {
   slots : Array[DurableStreamSlotInfo]
   max_concurrent_readers_per_stream : UInt32?
   max_append_requests_per_second_per_stream : UInt32?
-} derive(Debug, Eq)
+}
 
 ///|
 /// HTTP mount information parsed from `#derive.mount` annotations on agent structs.
+#derive(Debug, Eq)
 pub(all) struct HttpMountInfo {
   path : String
   auth : Bool?
@@ -91,30 +98,34 @@ pub(all) struct HttpMountInfo {
   filesystem_bindings : Array[HttpFileMapping]
   file_response_headers : Array[(String, String)]
   openapi_provider_method : String?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum AgentIdBindingInfo {
   Path(String)
   Query(String)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Cache policy parsed from a `#derive.read_only` annotation.
+#derive(Debug, Eq)
 pub(all) enum ReadOnlyCachePolicy {
   NoCache
   UntilWrite
   Ttl(UInt64)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Read-only configuration parsed from a `#derive.read_only` annotation.
+#derive(Debug, Eq)
 pub(all) struct ReadOnlyInfo {
   cache_policy : ReadOnlyCachePolicy
-} derive(Debug, Eq)
+}
 
 ///|
 /// Parsed information about a public agent method.
+#derive(Debug)
 pub(all) struct MethodInfo {
   name : String
   description : String
@@ -123,26 +134,29 @@ pub(all) struct MethodInfo {
   return_type : ParamType?
   http_endpoint : HttpEndpointInfo?
   read_only : ReadOnlyInfo?
-} derive(Debug)
+}
 
 ///|
 /// Agent execution mode: durable (default) or ephemeral.
+#derive(Debug, Eq)
 pub(all) enum AgentMode {
   Durable
   Ephemeral
-} derive(Debug, Eq)
+}
 
 ///|
 /// Snapshotting configuration parsed from `#derive.agent` attributes.
+#derive(Debug, Eq)
 pub(all) enum AgentSnapshotting {
   Disabled
   Default
   Periodic(UInt64)
   EveryNInvocation(UInt32)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Complete parsed information about an agent, including its constructor, methods, and mode.
+#derive(Debug)
 pub(all) struct AgentInfo {
   name : String
   description : String
@@ -160,13 +174,14 @@ pub(all) struct AgentInfo {
   http_mount : HttpMountInfo?
   config_type : String?
   a2a : A2aInfo?
-} derive(Debug)
+}
 
 ///|
 /// Error raised when agent source parsing fails.
+#derive(Debug)
 pub suberror AgentParseError {
   AgentParseError(String)
-} derive(Debug)
+}
 
 ///|
 /// Converts a MoonBit syntax AST type to the SDK's `ParamType` representation.
@@ -1569,6 +1584,21 @@ pub fn parse_agents(
                 }
             }
           })
+          // `#derive(ToJson, @json.FromJson)` stays an attribute in the AST.
+          type_decl.attrs.each(fn(attr) {
+            if attr.parsed
+              is Some(Apply({ qual: None, name: "derive", }, props)) {
+              props.each(fn(prop) {
+                if prop is Expr(Ident({ name, .. })) {
+                  if name == "ToJson" {
+                    has_to_json = true
+                  } else if name == "FromJson" {
+                    has_from_json = true
+                  }
+                }
+              })
+            }
+          })
           agent_json_derives[name] = has_to_json && has_from_json
           // Extract struct field names and mutability
           let field_info : Array[(String, Bool)] = []
@@ -1722,8 +1752,8 @@ pub fn parse_agents(
                       Some(
                         Apply(
                           { qual: Some("derive"), name: "endpoint", },
-                          props
-                        )
+                          props,
+                        ),
                       ) =>
                         for prop in props {
                           match prop {
@@ -1740,8 +1770,8 @@ pub fn parse_agents(
                             qual: Some("derive"),
                             name: "endpoint_response_header",
                           },
-                          _
-                        )
+                          _,
+                        ),
                       ) =>
                         raise AgentParseError(
                           "Tool-only endpoint option on agent method '\{method_name}'",
@@ -1992,13 +2022,14 @@ pub fn parse_agents(
 
 ///|
 /// A skill parsed from `skill(...)` inside `#derive.a2a(...)`.
+#derive(Debug, Eq)
 pub(all) struct A2aSkillInfo {
   id : String
   name : String
   description : String?
   tags : Array[String]
   examples : Array[String]
-} derive(Debug, Eq)
+}
 
 ///|
 /// The A2A handler declaration parsed from `#derive.a2a(...)` on an agent struct:
@@ -2011,12 +2042,13 @@ pub(all) struct A2aSkillInfo {
 ///   skill(id="order-help", name="Order help", description="...", tags("orders"), examples("...")),
 /// )
 /// ```
+#derive(Debug, Eq)
 pub(all) struct A2aInfo {
   handler : String
   accepts : Array[String]
   produces : Array[String]
   skills : Array[A2aSkillInfo]
-} derive(Debug, Eq)
+}
 
 ///|
 fn a2a_strings(

@@ -12,18 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::custom_api::http_test_context::{
-    HttpTestContext, make_test_context, make_test_context_with_openapi_endpoint,
-};
+use crate::custom_api::http_test_context::{HttpTestContext, per_database_test_context};
+use bytes::Bytes;
 use goldenfile::Mint;
-use golem_common::model::agent::AgentTypeName;
+use golem_client::api::RegistryServiceClient;
+use golem_common::model::AgentId;
+use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath, ComponentDto};
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::http_api_deployment::HttpApiDeploymentAgentOptions;
 use golem_test_framework::config::EnvBasedTestDependencies;
+use golem_test_framework::dsl::{TestDsl, TestDslExtended, poll_until, within};
+use golem_test_framework::model::IFSEntry;
 use pretty_assertions::assert_eq;
+use reqwest::StatusCode;
+use reqwest::header::CONTENT_TYPE;
+use serde_json::{Value, json};
 use std::io::Write;
-use test_r::{define_matrix_dimension, test_dep};
+use std::time::Duration;
+use test_r::define_matrix_dimension;
 use test_r::{inherit_test_dep, test};
+
+/// How long the provider of a newly deployed broken revision may take to fail.
+const PROVIDER_DEADLINE: Duration = Duration::from_secs(30);
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Normalizes server URLs in OpenAPI spec strings by replacing dynamic domains with placeholders
 fn normalize_server_servers_urls_in_openapi_spec(spec_str: &str, env: &EnvironmentId) -> String {
@@ -42,95 +52,59 @@ inherit_test_dep!(
 );
 
 async fn build_test_context(deps: &EnvBasedTestDependencies) -> HttpTestContext {
-    make_test_context(
-        deps,
-        vec![
-            (
-                AgentTypeName("HttpAgent".to_string()),
-                HttpApiDeploymentAgentOptions::default(),
-            ),
-            (
-                AgentTypeName("CorsAgent".to_string()),
-                HttpApiDeploymentAgentOptions::default(),
-            ),
-            (
-                AgentTypeName("WebhookAgent".to_string()),
-                HttpApiDeploymentAgentOptions::default(),
-            ),
-        ],
-        "golem_it_agent_sdk_rust_release",
-        "golem-it:agent-sdk-rust",
-    )
-    .await
-    .unwrap()
+    HttpTestContext::builder("golem_it_agent_sdk_rust_release", "golem-it:agent-sdk-rust")
+        .agents(["HttpAgent", "CorsAgent", "WebhookAgent"])
+        .build(deps)
+        .await
+        .unwrap()
 }
 
-#[test_dep(scope = PerWorker)]
-async fn test_context(deps: &EnvBasedTestDependencies) -> HttpTestContext {
-    build_test_context(deps).await
-}
-
-#[test_dep(scope = PerWorker, tagged_as = "postgres")]
-async fn test_context_postgres(
-    #[tagged_as("postgres")] deps: &EnvBasedTestDependencies,
-) -> HttpTestContext {
-    build_test_context(deps).await
-}
-
-#[test_dep(scope = PerWorker, tagged_as = "sqlite")]
-async fn test_context_sqlite(
-    #[tagged_as("sqlite")] deps: &EnvBasedTestDependencies,
-) -> HttpTestContext {
-    build_test_context(deps).await
-}
+per_database_test_context!(HttpTestContext, build_test_context);
 
 define_matrix_dimension!(db: HttpTestContext -> "postgres", "sqlite");
+
+/// The body of a GET of `path`, after checking that the status is 200 and the `Content-Type`
+/// starts with `content_type`.
+async fn fetch_document(
+    agent: &HttpTestContext,
+    path: &str,
+    content_type: &str,
+) -> anyhow::Result<Bytes> {
+    let response = agent.get(path).send().await?;
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    let actual = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
+    assert!(
+        actual.is_some_and(|value| value.starts_with(content_type)),
+        "{path}: expected Content-Type {content_type}, got {actual:?}"
+    );
+    Ok(response.bytes().await?)
+}
+
+/// Writes `text` with normalized server URLs as the goldenfile `name`. The goldenfile is
+/// compared when the returned mint drops, so the caller keeps it until the end of the test.
+fn write_golden(name: &str, text: &str, env_id: &EnvironmentId) -> anyhow::Result<Mint> {
+    let mut mint = Mint::new("tests/goldenfiles");
+    let mut goldenfile = mint.new_goldenfile(name)?;
+    let normalized = normalize_server_servers_urls_in_openapi_spec(text, env_id);
+    let _ = goldenfile.write(normalized.as_bytes())?;
+    Ok(mint)
+}
 
 #[test]
 #[tracing::instrument]
 async fn test_open_api_yaml_generation(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let mut mint = Mint::new("tests/goldenfiles");
-    let mut mint_goldenfile = mint.new_goldenfile("expected_openapi_yaml.yaml")?;
-
-    let yaml_response = agent
-        .client
-        .get(agent.base_url.join("/openapi.yaml")?)
-        .send()
-        .await?;
-
-    assert_eq!(yaml_response.status(), reqwest::StatusCode::OK);
-    assert!(
-        yaml_response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("application/yaml"))
-    );
-
-    let yaml_value: serde_yaml::Value = serde_yaml::from_slice(&yaml_response.bytes().await?)?;
+    let yaml = fetch_document(agent, "/openapi.yaml", "application/yaml").await?;
+    let yaml_value: serde_yaml::Value = serde_yaml::from_slice(&yaml)?;
     let encoded_yaml = serde_yaml::to_string(&yaml_value)?;
-    let encoded_yaml_normalized =
-        normalize_server_servers_urls_in_openapi_spec(&encoded_yaml, &agent.env_id);
-    let _ = mint_goldenfile.write(encoded_yaml_normalized.as_bytes())?;
+    let _mint = write_golden("expected_openapi_yaml.yaml", &encoded_yaml, &agent.env_id)?;
 
-    let json_response = agent
-        .client
-        .get(agent.base_url.join("/openapi.json")?)
-        .send()
-        .await?;
-
-    assert_eq!(json_response.status(), reqwest::StatusCode::OK);
-    assert!(
-        json_response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("application/json"))
-    );
-
-    let json_value: serde_json::Value = serde_json::from_slice(&json_response.bytes().await?)?;
+    let json = fetch_document(agent, "/openapi.json", "application/json").await?;
+    let json_value: Value = serde_json::from_slice(&json)?;
     let yaml_as_json = serde_json::to_value(&yaml_value)?;
 
     assert_eq!(json_value, yaml_as_json);
@@ -158,142 +132,54 @@ async fn test_open_api_yaml_generation(
 async fn test_open_api_custom_prefix_json_generation(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let mut mint = Mint::new("tests/goldenfiles");
-    let mut mint_goldenfile = mint.new_goldenfile("expected_openapi_json.json")?;
+    let agent =
+        HttpTestContext::builder("golem_it_agent_sdk_rust_release", "golem-it:agent-sdk-rust")
+            .agents(["HttpAgent", "CorsAgent", "WebhookAgent"])
+            .openapi_endpoint("/docs")
+            .build(deps)
+            .await?;
 
-    let agent = make_test_context_with_openapi_endpoint(
-        deps,
-        vec![
-            (
-                AgentTypeName("HttpAgent".to_string()),
-                HttpApiDeploymentAgentOptions::default(),
-            ),
-            (
-                AgentTypeName("CorsAgent".to_string()),
-                HttpApiDeploymentAgentOptions::default(),
-            ),
-            (
-                AgentTypeName("WebhookAgent".to_string()),
-                HttpApiDeploymentAgentOptions::default(),
-            ),
-        ],
-        "golem_it_agent_sdk_rust_release",
-        "golem-it:agent-sdk-rust",
-        "/docs".to_string(),
-    )
-    .await?;
-
-    let json_response = agent
-        .client
-        .get(agent.base_url.join("/docs/openapi.json")?)
-        .send()
-        .await?;
-
-    assert_eq!(json_response.status(), reqwest::StatusCode::OK);
-    assert!(
-        json_response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("application/json"))
-    );
-
-    let json_value: serde_json::Value = serde_json::from_slice(&json_response.bytes().await?)?;
+    let json = fetch_document(&agent, "/docs/openapi.json", "application/json").await?;
+    let json_value: Value = serde_json::from_slice(&json)?;
     let encoded_json = serde_json::to_string_pretty(&json_value)?;
-    let encoded_json_normalized =
-        normalize_server_servers_urls_in_openapi_spec(&encoded_json, &agent.env_id);
-    let _ = mint_goldenfile.write(encoded_json_normalized.as_bytes())?;
+    let _mint = write_golden("expected_openapi_json.json", &encoded_json, &agent.env_id)?;
 
-    let yaml_response = agent
-        .client
-        .get(agent.base_url.join("/docs/openapi.yaml")?)
-        .send()
-        .await?;
-
-    assert_eq!(yaml_response.status(), reqwest::StatusCode::OK);
-    assert!(
-        yaml_response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("application/yaml"))
-    );
-
-    let yaml_value: serde_yaml::Value = serde_yaml::from_slice(&yaml_response.bytes().await?)?;
+    let yaml = fetch_document(&agent, "/docs/openapi.yaml", "application/yaml").await?;
+    let yaml_value: serde_yaml::Value = serde_yaml::from_slice(&yaml)?;
     let yaml_as_json = serde_json::to_value(&yaml_value)?;
 
     assert_eq!(json_value, yaml_as_json);
 
-    let root_yaml_response = agent
-        .client
-        .get(agent.base_url.join("/openapi.yaml")?)
-        .send()
-        .await?;
-    let root_json_response = agent
-        .client
-        .get(agent.base_url.join("/openapi.json")?)
-        .send()
-        .await?;
+    let root_yaml_response = agent.get("/openapi.yaml").send().await?;
+    let root_json_response = agent.get("/openapi.json").send().await?;
 
-    assert_eq!(root_yaml_response.status(), reqwest::StatusCode::NOT_FOUND);
-    assert_eq!(root_json_response.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(root_yaml_response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(root_json_response.status(), StatusCode::NOT_FOUND);
 
     Ok(())
 }
 
-#[test]
-#[test_r::timeout("180s")]
-async fn openapi_provider_context_cache_and_failure_corpus(
-    deps: &EnvBasedTestDependencies,
-) -> anyhow::Result<()> {
-    use crate::custom_api::http_test_context::make_test_context_with_files;
-    use golem_client::api::RegistryServiceClient;
-    use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath};
-    use golem_test_framework::dsl::{TestDsl, TestDslExtended};
-    use golem_test_framework::model::IFSEntry;
-    use serde_json::{Value, json};
-    use std::time::Duration;
+/// The case `id` of the HTTP handler corpus.
+fn corpus_case<'a>(corpus: &'a Value, id: &str) -> &'a Value {
+    corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["id"] == id)
+        .unwrap()
+}
 
-    let corpus: Value = serde_json::from_str(include_str!(
-        "../../../golem-service-base/tests/fixtures/http-handlers/corpus.json"
-    ))?;
-    let case = |id: &str| {
-        corpus["cases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|case| case["id"] == id)
-            .unwrap()
-    };
-    let fixed = case("cache-fixed-provider-context");
-    let isolated = case("cache-provider-failure-isolated");
-    let component = "golem_it_agent_rpc_rust_release";
-    let context = make_test_context_with_files(
-        deps,
-        vec![(
-            AgentTypeName("StaticHttpRouter".into()),
-            HttpApiDeploymentAgentOptions::default(),
-        )],
-        component,
-        "golem-it:agent-rpc-rust",
-        String::new(),
-        &[(
-            "StaticHttpRouter",
-            vec![IFSEntry {
-                source_path: "initial-file-system/files/foo.txt".into(),
-                target_path: CanonicalFilePath::from_abs_str("/assets/asset.txt")
-                    .map_err(anyhow::Error::msg)?,
-                permissions: AgentFilePermissions::ReadOnly,
-            }],
-        )],
-    )
-    .await?;
-    let selected = fixed["input"]["component_revision"].as_u64().unwrap();
+/// Uploads new revisions of `component` until it reaches `revision`, and returns the last one.
+async fn advance_to_revision(
+    context: &HttpTestContext,
+    component: &str,
+    revision: u64,
+) -> anyhow::Result<ComponentDto> {
     let mut current = context
         .user
         .get_latest_component_revision(&context.component_id)
         .await?;
-    while current.revision.get() < selected {
+    while current.revision.get() < revision {
         // Distinct provision configuration makes each upload a deployable change.
         current = context
             .user
@@ -308,6 +194,36 @@ async fn openapi_provider_context_cache_and_failure_corpus(
             )
             .await?;
     }
+    Ok(current)
+}
+
+#[test]
+#[test_r::timeout("180s")]
+async fn openapi_provider_context_cache_and_failure_corpus(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../golem-service-base/tests/fixtures/http-handlers/corpus.json"
+    ))?;
+    let fixed = corpus_case(&corpus, "cache-fixed-provider-context");
+    let isolated = corpus_case(&corpus, "cache-provider-failure-isolated");
+    let component = "golem_it_agent_rpc_rust_release";
+    let context = HttpTestContext::builder(component, "golem-it:agent-rpc-rust")
+        .agents(["StaticHttpRouter"])
+        .openapi_endpoint("")
+        .files(
+            "StaticHttpRouter",
+            vec![IFSEntry {
+                source_path: "initial-file-system/files/foo.txt".into(),
+                target_path: CanonicalFilePath::from_abs_str("/assets/asset.txt")
+                    .map_err(anyhow::Error::msg)?,
+                permissions: AgentFilePermissions::ReadOnly,
+            }],
+        )
+        .build(deps)
+        .await?;
+    let selected = fixed["input"]["component_revision"].as_u64().unwrap();
+    let current = advance_to_revision(&context, component, selected).await?;
     assert_eq!(current.revision.get(), selected);
     context.user.deploy_environment(context.env_id).await?;
     let latest = context
@@ -324,33 +240,36 @@ async fn openapi_provider_context_cache_and_failure_corpus(
         fixed["input"]["latest_component_revision"]
     );
 
+    check_cached_provider_context(&context, fixed).await?;
+    check_failure_isolation(&context, isolated).await?;
+    Ok(())
+}
+
+async fn check_cached_provider_context(
+    context: &HttpTestContext,
+    fixed: &Value,
+) -> anyhow::Result<()> {
     // The uploaded revision deliberately has a broken provider. The provider
     // must still run on the deployed revision.
     for path in ["/raw/empty", "/raw/favicon"] {
-        let response = context
-            .client
-            .get(context.base_url.join(path)?)
-            .send()
-            .await?;
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let response = context.get(path).send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
     }
     let json_response = context
-        .client
-        .get(context.base_url.join("/openapi.json")?)
+        .get("/openapi.json")
         .header("x-end-user", "alice")
         .header("cookie", "untrusted=alice")
         .send()
         .await?;
     let status = json_response.status();
     let body = json_response.text().await?;
-    assert_eq!(status, reqwest::StatusCode::OK, "{}: {body}", fixed["id"]);
+    assert_eq!(status, StatusCode::OK, "{}: {body}", fixed["id"]);
     let json: Value = serde_json::from_str(&body)?;
     assert_eq!(
         json["x-provider-revision"],
         fixed["expect"]["component_revision"]
     );
-    let provider_agent_id =
-        golem_common::model::AgentId(json["x-provider-agent"].as_str().unwrap().parse()?);
+    let provider_agent_id = AgentId(json["x-provider-agent"].as_str().unwrap().parse()?);
     let registry = context.user.registry_service_client().await;
     let deployment = registry
         .get_environment(&context.env_id.0)
@@ -371,55 +290,55 @@ async fn openapi_provider_context_cache_and_failure_corpus(
     );
     assert!(json["paths"]["/raw"]["get"].is_object());
     let yaml_response = context
-        .client
-        .get(context.base_url.join("/openapi.yaml")?)
+        .get("/openapi.yaml")
         .header("x-end-user", "bob")
         .header("cookie", "untrusted=bob")
         .send()
         .await?;
-    assert_eq!(yaml_response.status(), reqwest::StatusCode::OK);
+    assert_eq!(yaml_response.status(), StatusCode::OK);
     let yaml: Value = serde_yaml::from_slice(&yaml_response.bytes().await?)?;
     assert_eq!(
         json, yaml,
         "{}: cached provider identity must be shared",
         fixed["id"]
     );
+    Ok(())
+}
 
+async fn check_failure_isolation(
+    context: &HttpTestContext,
+    isolated: &Value,
+) -> anyhow::Result<()> {
     context.user.deploy_environment(context.env_id).await?;
-    let response = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let response = context
-                .client
-                .get(context.base_url.join("/openapi.json")?)
-                .send()
-                .await?;
-            if response.status() == reqwest::StatusCode::BAD_GATEWAY {
-                return anyhow::Ok(response);
-            }
-            anyhow::ensure!(
-                response.status().is_success()
-                    || response.status() == reqwest::StatusCode::GATEWAY_TIMEOUT,
-                "unexpected OpenAPI status: {}",
-                response.status()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
+    let response = within(
+        PROVIDER_DEADLINE,
+        "the broken provider to fail",
+        poll_until(
+            PROVIDER_DEADLINE,
+            POLL_INTERVAL,
+            "a BAD_GATEWAY OpenAPI response",
+            || async move {
+                let response = context.get("/openapi.json").send().await?;
+                if response.status() == StatusCode::BAD_GATEWAY {
+                    return Ok(Ok(response));
+                }
+                anyhow::ensure!(
+                    response.status().is_success()
+                        || response.status() == StatusCode::GATEWAY_TIMEOUT,
+                    "unexpected OpenAPI status: {}",
+                    response.status()
+                );
+                Ok(Err(format!("OpenAPI status {}", response.status())))
+            },
+        ),
+    )
     .await??;
     let mut statuses = vec![response.status().as_u16()];
     let error = response.text().await?;
     assert!(error.contains("provider-json"));
     assert!(!error.contains("invalid-provider-document"));
     for path in ["/raw/empty", "/raw/favicon"] {
-        statuses.push(
-            context
-                .client
-                .get(context.base_url.join(path)?)
-                .send()
-                .await?
-                .status()
-                .as_u16(),
-        );
+        statuses.push(context.get(path).send().await?.status().as_u16());
     }
     assert_eq!(
         json!(statuses),

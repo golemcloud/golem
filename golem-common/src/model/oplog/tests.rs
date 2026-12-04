@@ -771,6 +771,8 @@ fn entity_attribution_public_protobuf_and_json_roundtrip() {
         start_index: OplogIndex::from_u64(7),
         call_mode: PublicEntityCallMode::Synchronous,
         operation: None,
+
+        env_overlay: None,
     };
     let invocation = PublicEntityInvocation {
         entity: PublicAgentEntity {
@@ -789,6 +791,11 @@ fn entity_attribution_public_protobuf_and_json_roundtrip() {
                 declares_stderr: true,
             },
         )),
+        env_overlay: Some(
+            [("LINES".to_string(), "40".to_string())]
+                .into_iter()
+                .collect(),
+        ),
     };
     let entry = PublicOplogEntryWithIndex {
         oplog_index: OplogIndex::from_u64(13),
@@ -818,6 +825,11 @@ fn entity_attribution_public_protobuf_and_json_roundtrip() {
         json["attribution"]["invocation"]["operation"]["type"],
         "Tool"
     );
+    assert_eq!(
+        json["attribution"]["invocation"]["envOverlay"]["LINES"],
+        "40"
+    );
+    assert!(json["attribution"]["ancestors"][0]["envOverlay"].is_null());
 }
 
 #[test]
@@ -830,6 +842,8 @@ fn entity_attribution_public_protobuf_rejects_invalid_start_index() {
         start_index: OplogIndex::from_u64(11),
         call_mode: PublicEntityCallMode::Synchronous,
         operation: None,
+
+        env_overlay: None,
     };
     let mut proto: golem_api_grpc::proto::golem::worker::PublicEntityInvocation = invocation.into();
 
@@ -1452,10 +1466,92 @@ fn matcher_matches_variant_payload_under_case_path() {
 }
 
 #[test]
+fn secret_disguise_payloads_preserve_identity_and_recorded_holder() {
+    use crate::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInRef};
+    use crate::model::oplog::payload::types::SecretEgressError;
+    use crate::model::oplog::payload::{HostRequestSecretDisguise, HostResponseSecretDisguised};
+    use crate::schema::schema_value::SecretOwner;
+    use crate::schema::{FromSchema, IntoTypedSchemaValue};
+
+    let identity = SecretStandInIdentity {
+        environment_id: Uuid::from_u128(13).into(),
+        owner: SecretOwner::Agent {
+            agent_id: AgentId::from_parts(3, 7).as_uuid(),
+            fingerprint: Uuid::from_u128(29),
+        },
+        secret_id: Uuid::from_u128(31),
+    };
+    let request = HostRequestSecretDisguise {
+        identity: identity.clone(),
+        config_key: Some(vec!["service".into(), "token".into()]),
+    };
+    let typed = request.clone().into_typed_schema_value().unwrap();
+    assert_eq!(
+        HostRequestSecretDisguise::from_value(typed.value()).unwrap(),
+        request
+    );
+    let restored: HostRequestSecretDisguise =
+        crate::serialization::deserialize(&crate::serialization::serialize(&request).unwrap())
+            .unwrap();
+    assert_eq!(restored, request);
+
+    let reference = SecretStandInRef {
+        holder_environment_id: Uuid::from_u128(37).into(),
+        holder: AgentId::from_parts(5, 11),
+        identity,
+        path: vec!["service".into(), "token".into()],
+    };
+    for result in [
+        Ok(reference),
+        Err(SecretEgressError::UnsupportedInvocation),
+        Err(SecretEgressError::UnsupportedOwner),
+        Err(SecretEgressError::InvalidHandle),
+        Err(SecretEgressError::HoldDenied),
+        Err(SecretEgressError::NetworkDenied),
+        Err(SecretEgressError::Unavailable),
+        Err(SecretEgressError::DestinationRejected),
+        Err(SecretEgressError::StandInUnavailable),
+    ] {
+        let response = HostResponseSecretDisguised { result };
+        let typed = response.clone().into_typed_schema_value().unwrap();
+        assert_eq!(
+            HostResponseSecretDisguised::from_value(typed.value()).unwrap(),
+            response
+        );
+        let restored: HostResponseSecretDisguised =
+            crate::serialization::deserialize(&crate::serialization::serialize(&response).unwrap())
+                .unwrap();
+        assert_eq!(restored, response);
+    }
+}
+
+#[test]
+fn matcher_matches_secret_stand_in_hint_names_and_path() {
+    let entry = PublicOplogEntry::SecretStandInCreated(
+        crate::model::oplog::public_oplog_entry::SecretStandInCreatedParams {
+            timestamp: Timestamp::now_utc().rounded(),
+            secret: "‹secret service.token›".to_string(),
+        },
+    );
+    for query in [
+        "secret-stand-in-created",
+        "secretstandincreated",
+        "secret:service.token",
+    ] {
+        assert!(entry.matches(&Query::parse(query).unwrap()), "{query}");
+    }
+    assert!(!entry.matches(&Query::parse("secret:other.token").unwrap()));
+}
+
+#[test]
 fn matcher_matches_secret_reveal_request_payload() {
     let secret_id = Uuid::parse_str("00000000-0000-0000-0000-000000000123").unwrap();
     let request = HostRequestSecretReveal {
-        secret_id,
+        identity: crate::base_model::oplog::secret::SecretStandInIdentity {
+            environment_id: crate::model::environment::EnvironmentId(Uuid::nil()),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
+            secret_id,
+        },
         expected_type: SchemaGraph::anonymous(SchemaType::string()),
     }
     .into_typed_schema_value()
@@ -1474,11 +1570,9 @@ fn matcher_matches_secret_reveal_request_payload() {
     });
 
     assert!(entry.matches(&Query::parse("reveal").unwrap()));
-    assert!(
-        entry.matches(
-            &Query::parse("request.secret_id:00000000-0000-0000-0000-000000000123").unwrap()
-        )
-    );
+    assert!(entry.matches(
+        &Query::parse("request.identity.secret_id:00000000-0000-0000-0000-000000000123").unwrap()
+    ));
 }
 
 #[test]
@@ -1571,12 +1665,11 @@ fn matcher_matches_secret_revealed_response_payload() {
     let secret_id = Uuid::parse_str("00000000-0000-0000-0000-000000000123").unwrap();
     let response = HostResponseSecretRevealed {
         secret_id,
-        pinned_revision: 7,
         resolved_at: SerializableDateTime {
             seconds: 1_700_000_000,
             nanoseconds: 0,
         },
-        result: Ok(()),
+        result: Ok(crate::model::agent_secret::AgentSecretRevision::INITIAL),
         audit: SecretRevealAudit {
             calling_agent: AgentId::from_parts(7, 5),
             config_key: Some(vec!["db".to_string(), "password".to_string()]),
@@ -1601,7 +1694,7 @@ fn matcher_matches_secret_revealed_response_payload() {
     assert!(entry.matches(
         &Query::parse("response.secret_id:00000000-0000-0000-0000-000000000123").unwrap()
     ));
-    assert!(entry.matches(&Query::parse("response.pinned_revision:7").unwrap()));
+    assert!(entry.matches(&Query::parse("response.result.ok:0").unwrap()));
     assert!(entry.matches(&Query::parse("response.audit.config_key:password").unwrap()));
 }
 
@@ -2629,6 +2722,7 @@ fn revert_serialization_poem_serde_equivalence() {
             start: OplogIndex::from_u64(5),
             end: OplogIndex::from_u64(10),
         },
+        restored_revision: ComponentRevision::new(3).unwrap(),
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -3692,6 +3786,7 @@ fn remove_retry_policy_serialization_poem_serde_equivalence() {
 
 mod scope_projection {
     use crate::model::card::CardId;
+    use crate::model::component::ComponentRevision;
     use crate::model::invocation_context::SpanId;
     use crate::model::oplog::host_functions::HostFunctionName;
     use crate::model::oplog::raw_types::PayloadId;
@@ -3942,10 +4037,13 @@ mod scope_projection {
             ),
             (
                 12,
-                OplogEntry::revert(OplogRegion {
-                    start: idx(11),
-                    end: idx(11),
-                }),
+                OplogEntry::revert(
+                    OplogRegion {
+                        start: idx(11),
+                        end: idx(11),
+                    },
+                    ComponentRevision::INITIAL,
+                ),
             ),
             (
                 13,

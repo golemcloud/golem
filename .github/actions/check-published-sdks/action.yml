@@ -9,7 +9,7 @@ inputs:
     default: '0.5.6'
   moonbit-version:
     description: 'MoonBit compiler and core version'
-    default: '0.10.18+6c83a7f62'
+    default: '1.0.0-rc1+3c0520448'
 runs:
   using: 'composite'
   steps:

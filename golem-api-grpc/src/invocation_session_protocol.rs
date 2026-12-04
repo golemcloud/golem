@@ -4911,6 +4911,7 @@ mod tests {
                 stderr: false,
                 fresh_owner: true,
                 expected_deployment_revision: None,
+                env_overlay: Default::default(),
             }),
             ..Default::default()
         }));

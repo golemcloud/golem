@@ -1,7 +1,8 @@
 ///|
+#derive(Debug)
 pub suberror ComponentRoleError {
   ComponentRoleError(String)
-} derive(Debug)
+}
 
 ///|
 fn component_role_fail(message : String) -> Unit raise ComponentRoleError {
@@ -16,16 +17,18 @@ pub fn raise_component_role_error(
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct AgentsCommandOptions {
   project_root : String
   component_dir : String
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ReexportsCommandOptions {
   sdk_path : String
   target_dir : String
-} derive(Debug, Eq)
+}
 
 ///|
 fn set_cli_option(
