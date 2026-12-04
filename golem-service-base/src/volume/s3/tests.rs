@@ -46,6 +46,40 @@ fn config(endpoint: &str) -> S3VolumeConfig {
     }
 }
 
+fn assert_target_verdict(
+    bucket: &str,
+    region: &str,
+    endpoint: Option<&str>,
+    expected: Result<(), S3TargetError>,
+) {
+    let target = (bucket, region, endpoint);
+    assert_eq!(
+        validate_target(bucket, region, endpoint),
+        expected,
+        "{target:?}"
+    );
+
+    let config = S3VolumeConfig {
+        endpoint: endpoint.map(Into::into),
+        region: region.into(),
+        bucket: bucket.into(),
+        // An invalid prefix stops construction before transport and SDK setup.
+        prefix: "missing-trailing-slash".into(),
+    };
+    let error = S3Volume::new(config, credentials(), allowed()).expect_err("invalid prefix");
+    match (&error, expected) {
+        (S3VolumeError::Target(actual), Err(expected)) => {
+            assert_eq!(*actual, expected, "{target:?}");
+            assert_eq!(error.to_string(), expected.to_string(), "{target:?}");
+            assert_eq!(VolumeError::from(error), VolumeError::InvalidRequest);
+        }
+        (S3VolumeError::Volume(VolumeError::InvalidRequest), Ok(())) => {}
+        _ => panic!(
+            "unexpected constructor error for {target:?}: {error:?}; target verdict {expected:?}"
+        ),
+    }
+}
+
 #[test]
 fn s3_new_checks_target_before_prefix() {
     [
@@ -57,26 +91,15 @@ fn s3_new_checks_target_before_prefix() {
     ]
     .into_iter()
     .for_each(|(endpoint, expected)| {
-        let config = S3VolumeConfig {
-            endpoint: endpoint.map(Into::into),
-            region: "two words".into(),
-            bucket: "test-bucket".into(),
-            prefix: "missing-trailing-slash".into(),
-        };
-        let error = S3Volume::new(config, credentials(), allowed()).unwrap_err();
-        assert!(matches!(&error, S3VolumeError::Target(actual) if *actual == expected));
-        assert_eq!(error.to_string(), expected.to_string());
-        assert_eq!(VolumeError::from(error), VolumeError::InvalidRequest);
+        assert_target_verdict("test-bucket", "two words", endpoint, Err(expected));
     });
 
-    let config = S3VolumeConfig {
-        prefix: "missing-trailing-slash".into(),
-        ..config("https://store.example.test")
-    };
-    assert!(matches!(
-        S3Volume::new(config, credentials(), allowed()),
-        Err(S3VolumeError::Volume(VolumeError::InvalidRequest))
-    ));
+    assert_target_verdict(
+        "test-bucket",
+        "us-east-1",
+        Some("https://store.example.test"),
+        Ok(()),
+    );
     let denied = VolumeError::Denied {
         action: "GetBucketVersioning".into(),
     };
@@ -96,16 +119,13 @@ fn s3_target_checks_bucket_grammar_in_both_modes() {
     .for_each(|(endpoint, max, error)| {
         ["ab", &"a".repeat(max + 1), "abé", "ab c"]
             .into_iter()
-            .for_each(|bucket| {
-                assert_eq!(
-                    validate_target(bucket, "x", endpoint),
-                    Err(error),
-                    "{bucket}"
-                )
-            });
-        ["a-9", &"a".repeat(max)].into_iter().for_each(|bucket| {
-            assert_eq!(validate_target(bucket, "x", endpoint), Ok(()), "{bucket}")
-        });
+            .for_each(|bucket| assert_target_verdict(bucket, "x", endpoint, Err(error)));
+        ["a-9", &"a".repeat(max)]
+            .into_iter()
+            .for_each(|bucket| assert_target_verdict(bucket, "x", endpoint, Ok(())));
+    });
+    [".", ".."].into_iter().for_each(|bucket| {
+        assert_target_verdict(bucket, "x", endpoint, Err(S3TargetError::CustomBucket));
     });
 
     [
@@ -124,16 +144,12 @@ fn s3_target_checks_bucket_grammar_in_both_modes() {
     ]
     .into_iter()
     .for_each(|bucket| {
-        assert_eq!(
-            validate_target(bucket, "x", None),
-            Err(S3TargetError::DefaultBucket),
-            "{bucket}"
-        );
-        assert_eq!(validate_target(bucket, "x", endpoint), Ok(()), "{bucket}");
+        assert_target_verdict(bucket, "x", None, Err(S3TargetError::DefaultBucket));
+        assert_target_verdict(bucket, "x", endpoint, Ok(()));
     });
     ["a-b.9", "1.2.3", "1.2.3.4.5", "1.2.a.4"]
         .into_iter()
-        .for_each(|bucket| assert_eq!(validate_target(bucket, "x", None), Ok(()), "{bucket}"));
+        .for_each(|bucket| assert_target_verdict(bucket, "x", None, Ok(())));
 }
 
 #[test]
@@ -149,10 +165,11 @@ fn s3_target_reserves_only_the_three_exact_bucket_suffixes() {
             ]
             .into_iter()
             .for_each(|bucket| {
-                assert_eq!(
-                    validate_target(bucket, "x", endpoint),
+                assert_target_verdict(
+                    bucket,
+                    "x",
+                    endpoint,
                     Err(S3TargetError::BucketReservedSuffix),
-                    "{bucket}"
                 );
             });
             [
@@ -163,9 +180,7 @@ fn s3_target_reserves_only_the_three_exact_bucket_suffixes() {
                 "bucket.mrap",
             ]
             .into_iter()
-            .for_each(|bucket| {
-                assert_eq!(validate_target(bucket, "x", endpoint), Ok(()), "{bucket}")
-            });
+            .for_each(|bucket| assert_target_verdict(bucket, "x", endpoint, Ok(())));
         });
 }
 
@@ -173,43 +188,23 @@ fn s3_target_reserves_only_the_three_exact_bucket_suffixes() {
 fn s3_target_checks_region_grammar_in_both_modes() {
     let endpoint = Some("https://store.example.test");
     [
-        (None, S3TargetError::DefaultRegion),
-        (endpoint, S3TargetError::CustomRegion),
+        (None, "x:y", S3TargetError::DefaultRegion),
+        (endpoint, "x\ny", S3TargetError::CustomRegion),
     ]
     .into_iter()
-    .for_each(|(endpoint, error)| {
-        ["", &"a".repeat(64), "é", "two words"]
+    .for_each(|(endpoint, invalid_region, error)| {
+        ["", &"a".repeat(64), "é", "two words", invalid_region]
             .into_iter()
-            .for_each(|region| {
-                assert_eq!(
-                    validate_target("bucket", region, endpoint),
-                    Err(error),
-                    "{region}"
-                )
-            });
+            .for_each(|region| assert_target_verdict("bucket", region, endpoint, Err(error)));
         ["5", "us-east-1", &"a".repeat(63)]
             .into_iter()
-            .for_each(|region| {
-                assert_eq!(
-                    validate_target("bucket", region, endpoint),
-                    Ok(()),
-                    "{region}"
-                )
-            });
+            .for_each(|region| assert_target_verdict("bucket", region, endpoint, Ok(())));
     });
     ["US", "us_east", "us.east", "-east", "east-"]
         .into_iter()
         .for_each(|region| {
-            assert_eq!(
-                validate_target("bucket", region, None),
-                Err(S3TargetError::DefaultRegion),
-                "{region}"
-            );
-            assert_eq!(
-                validate_target("bucket", region, endpoint),
-                Ok(()),
-                "{region}"
-            );
+            assert_target_verdict("bucket", region, None, Err(S3TargetError::DefaultRegion));
+            assert_target_verdict("bucket", region, endpoint, Ok(()));
         });
 }
 
@@ -225,33 +220,22 @@ fn s3_target_checks_endpoint_shape_without_restricting_its_path() {
     ]
     .into_iter()
     .for_each(|endpoint| {
-        assert_eq!(
-            validate_target("bucket", "x", Some(endpoint)),
-            Err(S3TargetError::Endpoint),
-            "{endpoint}"
-        )
+        assert_target_verdict("bucket", "x", Some(endpoint), Err(S3TargetError::Endpoint));
     });
     [
         "http://store.example.test",
         "https://store.example.test:9443/a/b",
     ]
     .into_iter()
-    .for_each(|endpoint| {
-        assert_eq!(
-            validate_target("bucket", "x", Some(endpoint)),
-            Ok(()),
-            "{endpoint}"
-        )
-    });
+    .for_each(|endpoint| assert_target_verdict("bucket", "x", Some(endpoint), Ok(())));
 
     let endpoint = Some("not a URI");
-    assert_eq!(
-        validate_target("a", "two words", endpoint),
-        Err(S3TargetError::CustomBucket)
-    );
-    assert_eq!(
-        validate_target("bucket", "two words", endpoint),
-        Err(S3TargetError::CustomRegion)
+    assert_target_verdict("a", "two words", endpoint, Err(S3TargetError::CustomBucket));
+    assert_target_verdict(
+        "bucket",
+        "two words",
+        endpoint,
+        Err(S3TargetError::CustomRegion),
     );
 }
 
