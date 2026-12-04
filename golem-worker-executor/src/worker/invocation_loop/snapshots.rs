@@ -516,13 +516,21 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         local_span_ids: HashSet<SpanId>,
         inherited_span_ids: HashSet<SpanId>,
     ) -> Result<InvokeResult, WorkerExecutorError> {
-        self.store
+        let PrimaryRuntime::Wasm { store, instance } = &mut *self.store else {
+            return Err(WorkerExecutorError::runtime(
+                "host primary has no guest snapshot hook",
+            ));
+        };
+        store
             .data_mut()
             .durable_ctx_mut()
             .begin_call_snapshotting_function();
-        let result = invoke_primary_observed(lowered, self.store, None, None).await;
-        self.store.data().set_suspended();
-        self.store
+        let result = crate::worker::invocation::invoke_observed_and_traced(
+            lowered, store, instance, None, None,
+        )
+        .await;
+        store.data().set_suspended();
+        store
             .data_mut()
             .durable_ctx_mut()
             .end_call_snapshotting_function_if_active();
@@ -530,7 +538,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .iter()
             .chain(&inherited_span_ids)
             .for_each(|span_id| {
-                let _ = self.store.data_mut().remove_span(span_id);
+                let _ = store.data_mut().remove_span(span_id);
             });
         result
     }

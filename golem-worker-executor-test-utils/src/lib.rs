@@ -96,10 +96,12 @@ use golem_common::model::entity::{
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::invocation_context::{InvocationContextStack, SpanId};
+use golem_common::model::oplog::host_functions::P3RandomRandomGetRandomU64;
 use golem_common::model::oplog::{
-    AgentError, HostResponse, HostResponseEntityInvocation,
-    HostResponseP3HttpClientConsumeBodyChunk, OplogEntry, OplogPayload, PayloadId, RawOplogPayload,
-    SnapshotAssistedUpdateDetails, host_functions::HostFunctionName, types::ObjectMetadata,
+    AgentError, DurableFunctionType, HostRequestNoInput, HostResponse,
+    HostResponseEntityInvocation, HostResponseP3HttpClientConsumeBodyChunk, HostResponseRandomU64,
+    OplogEntry, OplogPayload, PayloadId, RawOplogPayload, SnapshotAssistedUpdateDetails,
+    host_functions::HostFunctionName, types::ObjectMetadata,
     types::SerializableEntityBodyExecution, types::SerializableP3HttpBodyChunk,
     types::SerializableToolOperationTerminal,
 };
@@ -4024,18 +4026,33 @@ trait NativeDurableHelper {
 
 pub struct NativeScratchProbe {
     pub barrier: tokio::sync::Barrier,
-    pub reads: std::sync::Mutex<Vec<(bool, String, String)>>,
+    pub reads: std::sync::Mutex<Vec<(bool, String, u64)>>,
 }
 
 struct NativeDurableHelperImpl(Arc<AtomicUsize>, Option<Arc<NativeScratchProbe>>);
 
+impl NativeDurableHelperImpl {
+    async fn next_nonce(&self, ctx: &mut NativeTestContext) -> anyhow::Result<u64> {
+        let response = ctx
+            .durable_call::<P3RandomRandomGetRandomU64>(
+                HostRequestNoInput {},
+                DurableFunctionType::ReadLocal,
+                async |_, _| {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(HostResponseRandomU64 {
+                        value: Uuid::new_v4().as_u128() as u64,
+                    })
+                },
+            )
+            .await?;
+        Ok(response.value)
+    }
+}
+
 #[golem_native_tool::tool_implementation]
 impl NativeDurableHelper for NativeDurableHelperImpl {
     async fn touch(&self, ctx: &mut NativeTestContext) -> golem_native_tool::HostResult<()> {
-        ctx.get_environment().await?;
-        if ctx.is_live() {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
+        self.next_nonce(ctx).await?;
         Ok(())
     }
 
@@ -4052,17 +4069,24 @@ impl NativeDurableHelper for NativeDurableHelperImpl {
         ctx: &mut NativeTestContext,
         value: String,
     ) -> golem_native_tool::HostResult<String> {
-        ctx.get_environment().await?;
+        let nonce = self.next_nonce(ctx).await?;
         let live = ctx.is_live();
         let probe = self.1.as_ref().expect("native scratch probe configured");
-        ctx.test_write_scratch(value.as_bytes().to_vec()).await?;
+        let path = "native-owner-scratch.txt";
+        let written = ctx
+            .create_file(path, value.as_bytes().to_vec().into())
+            .await?;
+        anyhow::ensure!(
+            written == value.len() as u64,
+            "scratch write was incomplete"
+        );
         probe.barrier.wait().await;
-        let observed = String::from_utf8(ctx.test_read_scratch().await?)?;
+        let observed = String::from_utf8(ctx.read_file(path, 0, 65).await?.to_vec())?;
         probe
             .reads
             .lock()
             .unwrap()
-            .push((live, value, observed.clone()));
+            .push((live, observed.clone(), nonce));
         Ok(observed)
     }
 }

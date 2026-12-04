@@ -330,34 +330,13 @@ pub(crate) async fn invoke_primary_live<Ctx: WorkerCtx>(
     stream_session: Option<&InvocationId>,
     recorder: Option<&mut dyn ReturnRecorder<Ctx>>,
 ) -> Result<Option<InvokeResult>, WorkerExecutorError> {
-    if let crate::worker::instance::PrimaryRuntime::Wasm { instance, store } = runtime {
-        return invoke_live_observed_and_traced(
-            lowered,
-            store,
-            instance,
-            invocation,
-            stream_session,
-            recorder,
-        )
-        .await;
-    }
-    match runtime
-        .data_mut()
-        .on_agent_invocation_started(invocation, lowered.input())
+    let Some(lowered) = start_live_invocation(lowered, runtime.data_mut(), invocation).await?
+    else {
+        return Ok(None);
+    };
+    invoke_primary_observed(lowered, runtime, stream_session, recorder)
         .await
-    {
-        Ok(true) => invoke_primary_observed(lowered, runtime, stream_session, recorder)
-            .await
-            .map(Some),
-        Ok(false) => {
-            runtime.data_mut().on_agent_invocation_finished().await;
-            Ok(None)
-        }
-        Err(error) => {
-            runtime.data_mut().on_agent_invocation_finished().await;
-            Err(error)
-        }
-    }
+        .map(Some)
 }
 
 struct HostInvocationTeardown(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
@@ -503,6 +482,10 @@ pub(crate) async fn invoke_primary_observed<Ctx: WorkerCtx>(
         Ok(Err(error)) => {
             let error = wasmtime::Error::from_anyhow(error);
             let unreadable = unreadable_oplog_in(&error);
+            let recovery = error.chain().find_map(|cause| {
+                let error = cause.downcast_ref::<WorkerExecutorError>()?;
+                matches!(error, WorkerExecutorError::RecoveryRequired { .. }).then(|| error.clone())
+            });
             let error = error.into();
             if let Some(divergence) =
                 replay_divergence_from_trap(&error, runtime.with_data(|ctx| ctx.is_live()))
@@ -513,6 +496,8 @@ pub(crate) async fn invoke_primary_observed<Ctx: WorkerCtx>(
                     || !matches!(unreadable, WorkerExecutorError::OplogFailed { .. }))
             {
                 Err(unreadable)
+            } else if let Some(recovery) = recovery {
+                Err(recovery)
             } else {
                 Ok(InvokeResult::from_error::<Ctx>(0, &error, retry_from, mode))
             }
@@ -558,17 +543,7 @@ pub(crate) async fn invoke_primary_observed<Ctx: WorkerCtx>(
             })
         )
     {
-        result = Ok(InvokeResult::Failed {
-            consumed_fuel: 0,
-            timed_out: true,
-            error: OplogAgentError::InternalError(format!(
-                "invocation exceeded the configured maximum invocation duration of {:?}",
-                deadline.duration()
-            )),
-            retry_from,
-            semantic_trap_retry_override: None,
-            provenance: FailureProvenance::Host,
-        });
+        result = Ok(timed_out_failure(retry_from, 0, deadline.duration()));
     }
     if !runtime.is_exclusive() {
         use crate::durable_host::DeferredPrimaryCause;
@@ -602,37 +577,8 @@ pub(crate) async fn invoke_primary_observed<Ctx: WorkerCtx>(
         .durable_ctx_mut()
         .set_invocation_id(false)?;
     runtime.data_mut().on_agent_invocation_finished().await;
-    record_invocation(
-        was_live,
-        if result
-            .as_ref()
-            .is_ok_and(|result| matches!(result, InvokeResult::Succeeded { .. }))
-        {
-            "success"
-        } else {
-            "failed"
-        },
-    );
+    record_invocation_outcome(was_live, &result);
     result
-}
-
-pub async fn invoke_live_observed_and_traced<Ctx: WorkerCtx>(
-    lowered: LoweredInvocation,
-    store: &mut impl AsContextMut<Data = Ctx>,
-    instance: &wasmtime::component::Instance,
-    invocation: crate::worker::HydratedInvocation,
-    stream_session: Option<&InvocationId>,
-    recorder: Option<&mut dyn ReturnRecorder<Ctx>>,
-) -> Result<Option<InvokeResult>, WorkerExecutorError> {
-    let mut store = store.as_context_mut();
-    match start_live_invocation(lowered, &mut store, invocation).await? {
-        Some(lowered) => {
-            invoke_observed_and_traced(lowered, &mut store, instance, stream_session, recorder)
-                .await
-                .map(Some)
-        }
-        None => Ok(None),
-    }
 }
 
 /// How the start of a live invocation of an agent that is not serial ended
@@ -662,7 +608,7 @@ pub async fn start_overlapping_invocation<Ctx: WorkerCtx>(
     recorder: &mut dyn ReturnRecorder<Ctx>,
 ) -> Result<OverlappingStart, WorkerExecutorError> {
     let mut store = store.as_context_mut();
-    let Some(lowered) = start_live_invocation(lowered, &mut store, invocation).await? else {
+    let Some(lowered) = start_live_invocation(lowered, store.data_mut(), invocation).await? else {
         return Ok(OverlappingStart::Declined);
     };
     if !lowered.runs_in_busy_period(stream_session) {
@@ -700,11 +646,11 @@ pub async fn start_overlapping_invocation<Ctx: WorkerCtx>(
 /// `None` when admission declined to start it.
 async fn start_live_invocation<Ctx: WorkerCtx>(
     mut lowered: LoweredInvocation,
-    store: &mut StoreContextMut<'_, Ctx>,
+    ctx: &mut Ctx,
     invocation: crate::worker::HydratedInvocation,
 ) -> Result<Option<LoweredInvocation>, WorkerExecutorError> {
-    let was_live_before = store.data().is_live();
-    let worker = store.data().get_public_state().worker();
+    let was_live_before = ctx.is_live();
+    let worker = ctx.get_public_state().worker();
     let original = invocation.invocation.clone();
     let needs_binding_restore = if matches!(original, AgentInvocation::AgentMethod { .. }) {
         worker
@@ -714,14 +660,10 @@ async fn start_live_invocation<Ctx: WorkerCtx>(
     } else {
         false
     };
-    let started = async {
-        store
-            .data_mut()
-            .on_agent_invocation_started(invocation, lowered.input())
-            .await
-    }
-    .instrument(span!(Level::INFO, "on_agent_invocation_started"))
-    .await;
+    let started = ctx
+        .on_agent_invocation_started(invocation, lowered.input())
+        .instrument(span!(Level::INFO, "on_agent_invocation_started"))
+        .await;
     match started {
         Ok(true) => {
             if needs_binding_restore
@@ -735,7 +677,7 @@ async fn start_live_invocation<Ctx: WorkerCtx>(
                 let execution_input = worker.rehydrate_durable_streaming_input(&original).await?;
                 lowered = lower_invocation(
                     original,
-                    &store.data().component_metadata().metadata,
+                    &ctx.component_metadata().metadata,
                     &worker.owner_context,
                     execution_input,
                 )
@@ -748,11 +690,11 @@ async fn start_live_invocation<Ctx: WorkerCtx>(
             Ok(Some(lowered))
         }
         Ok(false) => {
-            store.data_mut().on_agent_invocation_finished().await;
+            ctx.on_agent_invocation_finished().await;
             Ok(None)
         }
         Err(error) => {
-            store.data_mut().on_agent_invocation_finished().await;
+            ctx.on_agent_invocation_finished().await;
             record_invocation(was_live_before, "failed");
             Err(error)
         }
@@ -772,8 +714,8 @@ async fn start_live_invocation<Ctx: WorkerCtx>(
 /// - `recorder`: records the result of an agent method that uses no streams, or of the
 ///   constructor, at the export's return, before the background work of the invocation drains
 ///
-/// Pending live invocations must first pass admission through
-/// [`invoke_live_observed_and_traced`]. Replay and snapshot calls need no pending admission.
+/// Pending live invocations must first pass [`start_live_invocation`]. Replay and snapshot
+/// calls need no pending admission.
 pub async fn invoke_observed_and_traced<Ctx: WorkerCtx>(
     lowered: LoweredInvocation,
     store: &mut impl AsContextMut<Data = Ctx>,
@@ -2515,18 +2457,21 @@ async fn apply_invocation_deadline<Ctx: WorkerCtx>(
         Ok(InvokeResult::Interrupted {
             consumed_fuel,
             interrupt_kind: InterruptKind::Interrupt(_),
-        }) => Ok(timed_out_failure(store, consumed_fuel, deadline.duration()).await),
+        }) => Ok(timed_out_failure(
+            store.data().get_current_retry_point().await,
+            consumed_fuel,
+            deadline.duration(),
+        )),
         other => other,
     }
 }
 
 /// The failure of an invocation whose `limits.max_invocation_duration` deadline fired.
-async fn timed_out_failure<Ctx: WorkerCtx>(
-    store: &mut StoreContextMut<'_, Ctx>,
+fn timed_out_failure(
+    retry_from: OplogIndex,
     consumed_fuel: u64,
     duration: Option<std::time::Duration>,
 ) -> InvokeResult {
-    let retry_from = store.data().get_current_retry_point().await;
     InvokeResult::Failed {
         consumed_fuel,
         timed_out: true,
@@ -3571,7 +3516,11 @@ async fn record_at_return<Ctx: WorkerCtx>(
     if let Some(armed) = deadline.take() {
         let duration = armed.duration();
         if !armed.disarm() {
-            let failure = timed_out_failure(store, result.consumed_fuel(), duration).await;
+            let failure = timed_out_failure(
+                store.data().get_current_retry_point().await,
+                result.consumed_fuel(),
+                duration,
+            );
             return Err(unrecorded_at_return(store, Ok(failure)));
         }
     }

@@ -43,8 +43,7 @@ use crate::worker::filesystem_snapshots::{
 use crate::worker::instance::PrimaryRuntime;
 use crate::worker::interrupt::Interrupts;
 use crate::worker::invocation::{
-    InvokeResult, LoweredInvocation, invocation_uses_streams, invoke_primary_live,
-    invoke_primary_observed, lower_invocation,
+    InvokeResult, LoweredInvocation, invocation_uses_streams, invoke_primary_live, lower_invocation,
 };
 use crate::worker::monthly_limits::ExecutionWindow;
 use crate::worker::resident_queue::ResidentQueue;

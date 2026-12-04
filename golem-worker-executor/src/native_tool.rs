@@ -4,21 +4,41 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
-use crate::durable_host::concurrent::SharedDurableContext;
+use crate::durable_host::concurrent::{
+    AccessClaimOptions, AccessPermissionCheck, CallReplayOutcome, DurableCallSession,
+    LeaveIncompleteOnDrop, NotCancellable, SharedDurableContext,
+};
 use crate::durable_host::tool::attachment::{AttachmentController, AttachmentWriter};
 use crate::durable_host::tool::durability::native_host_failure;
 use crate::durable_host::tool::input::NativeAttachmentInput;
+use crate::durable_host::{EffectHistory, EffectRelease};
+use crate::services::agent_filesystem::{
+    self as fs, AccessMode, FileDisposition, FilesystemGenerationHandle, Follow, ObjectKind,
+    OpenNode, OpenOptions, PathTarget, ReadRange, WritePlacement,
+};
+use crate::wasi_filesystem::{
+    agent_descriptor_guest_path, filesystem_permission_targets, permission_check_request,
+    run_agent_filesystem_call,
+};
 use crate::worker::tasks::NativeReconstructionSpawner;
 use crate::workerctx::WorkerCtx;
 use async_trait::async_trait;
+use golem_common::model::IdempotencyKey;
 use golem_common::model::caller::Caller;
+use golem_common::model::card::FilesystemVerb;
+use golem_common::model::entity::FilesystemCapability;
+use golem_common::model::oplog::host_functions::FilesystemPermissionCheck;
 use golem_common::model::oplog::payload::types::{
     SerializableToolError, SerializableToolResultValue, SerializableToolRpcError,
     SerializableToolStructuredResult,
 };
+use golem_common::model::oplog::{
+    DeniablePair, DurableFunctionType, HostPayloadPair, HostResponsePermissionCheck,
+};
 use golem_common::model::tool::{CompiledToolBinding, HostToolId};
 use golem_common::schema::TypedSchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::auth::AuthCtx;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -46,108 +66,189 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
         self.shared.get_durable_environment().await
     }
 
+    /// Runs a registered durable host call with a direct return to the native handler.
+    /// A recorded result bypasses `effect`. An incomplete call that can be repaired uses
+    /// the same key as the first attempt. The key only deduplicates a remote effect if the
+    /// peer honors it. The closure receives the agent authority captured at admission or repair,
+    /// and must enforce any operation-specific permissions before performing the effect.
+    pub async fn durable_call<Pair: HostPayloadPair>(
+        &mut self,
+        request: Pair::Req,
+        function_type: DurableFunctionType,
+        effect: impl AsyncFnOnce(AuthCtx, IdempotencyKey) -> anyhow::Result<Pair::Resp>,
+    ) -> anyhow::Result<Pair::Resp> {
+        let mut call =
+            DurableCallSession::<Pair, LeaveIncompleteOnDrop>::start_context_with_agent_authority(
+                &self.shared,
+                |ctx| ctx.durable_ctx_mut(),
+                request,
+                function_type,
+            )
+            .await?;
+        let key = self
+            .shared
+            .with_ctx(|ctx| ctx.derive_idempotency_key(call.start_index()));
+        if !call.is_live() {
+            match call.replay_context(&mut self.shared).await? {
+                CallReplayOutcome::Replayed(response) => return Ok(response),
+                CallReplayOutcome::Incomplete(repair) => call = repair,
+            }
+        }
+        let response = match effect(call.take_agent_auth_ctx(), key).await {
+            Ok(response) => response,
+            Err(error) => return Err(call.trap(error)),
+        };
+        call.complete(&mut self.shared, response)
+            .await
+            .map_err(|error| error.into_marked_anyhow())
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub async fn test_bodyless_http_head(&mut self, uri: http::Uri) -> anyhow::Result<u16> {
         crate::durable_host::p3::http::native_head_test_support::head(&mut self.shared, uri).await
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
-    #[doc(hidden)]
-    pub async fn test_write_scratch(&mut self, bytes: Vec<u8>) -> anyhow::Result<()> {
-        use crate::services::agent_filesystem::{
-            self as fs, AccessMode, FileDisposition, Follow, OpenNode, OpenOptions, PathTarget,
-            WritePlacement,
-        };
-        use crate::wasi_filesystem::run_agent_filesystem_call;
-        anyhow::ensure!(bytes.len() <= 64, "scratch input exceeds 64 bytes");
-        let (generation, target) = self.shared.with_ctx(|ctx| {
-            anyhow::ensure!(
-                ctx.filesystem_capability()
-                    == golem_common::model::entity::FilesystemCapability::Capable,
-                "native scratch requires filesystem capability"
-            );
-            let target = ctx.filesystem_preopen().with_node(|node| match node {
-                OpenNode::Directory(directory) => {
-                    Ok(PathTarget::at(directory, "native-owner-scratch.txt"))
-                }
-                _ => anyhow::bail!("native scratch preopen is not a directory"),
-            })?;
-            Ok::<_, anyhow::Error>((ctx.filesystem_generation_handle(), target))
-        })?;
-        let opened = run_agent_filesystem_call(fs::open(
-            &generation,
-            target,
+    /// Creates a file at a path relative to the owner's sandbox preopen and writes its
+    /// contents. An existing file is not replaced. Returns the number of bytes written.
+    pub async fn create_file(&mut self, path: &str, bytes: bytes::Bytes) -> anyhow::Result<u64> {
+        self.with_sandbox_file(
+            path,
+            FilesystemVerb::Write,
             OpenOptions::File {
-                access: AccessMode::ReadWrite,
+                access: AccessMode::Write,
                 disposition: FileDisposition::CreateExclusive,
                 follow: Follow::No,
             },
-        ))
-        .await?;
-        let OpenNode::File(file) = opened.node else {
-            anyhow::bail!("native scratch is not a file");
-        };
-        let length = bytes.len() as u64;
-        let written = run_agent_filesystem_call(fs::write(
-            &generation,
-            &file,
-            WritePlacement::At(0),
-            bytes.into(),
-        ))
-        .await?;
-        anyhow::ensure!(
-            written.written == length,
-            "native scratch write is incomplete"
-        );
-        Ok(())
+            move |generation, file| async move {
+                Ok(run_agent_filesystem_call(fs::write(
+                    &generation,
+                    &file,
+                    WritePlacement::At(0),
+                    bytes,
+                ))
+                .await?
+                .written)
+            },
+        )
+        .await
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
-    #[doc(hidden)]
-    pub async fn test_read_scratch(&mut self) -> anyhow::Result<Vec<u8>> {
-        use crate::services::agent_filesystem::{
-            self as fs, AccessMode, Follow, ObjectKind, OpenNode, OpenOptions, PathTarget,
-            ReadRange,
-        };
-        use crate::wasi_filesystem::run_agent_filesystem_call;
-        let (generation, target) = self.shared.with_ctx(|ctx| {
-            anyhow::ensure!(
-                ctx.filesystem_capability()
-                    == golem_common::model::entity::FilesystemCapability::Capable,
-                "native scratch requires filesystem capability"
-            );
-            let target = ctx.filesystem_preopen().with_node(|node| match node {
-                OpenNode::Directory(directory) => {
-                    Ok(PathTarget::at(directory, "native-owner-scratch.txt"))
-                }
-                _ => anyhow::bail!("native scratch preopen is not a directory"),
-            })?;
-            Ok::<_, anyhow::Error>((ctx.filesystem_generation_handle(), target))
-        })?;
-        let opened = run_agent_filesystem_call(fs::open(
-            &generation,
-            target,
+    /// Reads a bounded range of a file at a path relative to the owner's sandbox preopen.
+    pub async fn read_file(
+        &mut self,
+        path: &str,
+        offset: u64,
+        length: usize,
+    ) -> anyhow::Result<bytes::Bytes> {
+        self.with_sandbox_file(
+            path,
+            FilesystemVerb::Read,
             OpenOptions::Existing {
                 expected: ObjectKind::File,
                 access: AccessMode::Read,
                 follow: Follow::No,
             },
-        ))
-        .await?;
-        let OpenNode::File(file) = opened.node else {
-            anyhow::bail!("native scratch is not a file");
-        };
-        Ok(run_agent_filesystem_call(fs::read_file(
-            &generation,
-            &file,
-            ReadRange {
-                offset: 0,
-                length: 65,
+            move |generation, file| async move {
+                Ok(run_agent_filesystem_call(fs::read_file(
+                    &generation,
+                    &file,
+                    ReadRange { offset, length },
+                ))
+                .await?)
             },
-        ))
-        .await?
-        .to_vec())
+        )
+        .await
+    }
+
+    async fn with_sandbox_file<T, F>(
+        &mut self,
+        path: &str,
+        verb: FilesystemVerb,
+        options: OpenOptions,
+        effect: impl FnOnce(FilesystemGenerationHandle, fs::File) -> F + Send + 'static,
+    ) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        let (preopen, guest_path) = self.shared.with_ctx(|ctx| {
+            if ctx.filesystem_capability() != FilesystemCapability::Capable {
+                return Err(WorkerExecutorError::permission_denied(
+                    "tool has no filesystem access",
+                )
+                .into());
+            }
+            let preopen = ctx.filesystem_preopen();
+            let guest_path = agent_descriptor_guest_path(&preopen, path)?;
+            Ok::<_, anyhow::Error>((preopen, guest_path))
+        })?;
+        let function_type = if matches!(verb, FilesystemVerb::Write) {
+            DurableFunctionType::WriteLocal
+        } else {
+            DurableFunctionType::ReadLocal
+        };
+        let requests = [(verb, guest_path)];
+        let request = permission_check_request(&requests);
+        let targets = self
+            .shared
+            .with_ctx(|ctx| filesystem_permission_targets(ctx, &requests));
+        let (check, decision) = AccessPermissionCheck::new(Ok(targets));
+        let call = DurableCallSession::<FilesystemPermissionCheck, NotCancellable>::start_context_with_options(
+            &self.shared,
+            |ctx| ctx.durable_ctx_mut(),
+            function_type,
+            AccessClaimOptions { permission_check: Some(check), ..Default::default() },
+            async |_| Ok(request.clone()),
+        )
+        .await?;
+        let denied = match decision.await? {
+            Some(Err(denial)) => Some(FilesystemPermissionCheck::denied(&request, &denial)),
+            _ => None,
+        };
+        let anchor = call.start_index();
+        let history = match (call.is_live(), call.is_persisted()) {
+            (true, true) => EffectHistory::Live,
+            (true, false) => EffectHistory::Unpersisted,
+            (false, _) => EffectHistory::Recorded,
+        };
+        let allowed = HostResponsePermissionCheck { result: Ok(()) };
+        let response = if call.is_live() {
+            call.complete(&mut self.shared, denied.unwrap_or(allowed))
+                .await?
+        } else {
+            match call.replay_context(&mut self.shared).await? {
+                CallReplayOutcome::Replayed(response) => response,
+                CallReplayOutcome::Incomplete(call) => {
+                    call.complete(&mut self.shared, allowed).await?
+                }
+            }
+        };
+        if let Err(denial) = response.result {
+            return Err(WorkerExecutorError::permission_denied(denial).into());
+        }
+        let target = preopen.with_node(|node| match node {
+            OpenNode::Directory(directory) => Ok(PathTarget::at(directory, path)),
+            _ => anyhow::bail!("sandbox preopen is not a directory"),
+        })?;
+        let (generation, order) = self.shared.with_ctx(|ctx| {
+            (
+                ctx.filesystem_generation_handle(),
+                ctx.filesystem_order(EffectRelease::InStoreHoldingCall),
+            )
+        });
+        // Permission is replayed, but the file effect runs again at its recorded ordering
+        // point to rebuild the sandbox generation.
+        order
+            .run(anchor, 0, history, async move {
+                let opened =
+                    run_agent_filesystem_call(fs::open(&generation, target, options)).await?;
+                let OpenNode::File(file) = opened.node else {
+                    anyhow::bail!("sandbox path is not a file");
+                };
+                effect(generation, file).await
+            })
+            .await?
     }
 
     pub async fn get_config_value(

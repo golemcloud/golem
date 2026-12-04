@@ -1001,15 +1001,40 @@ async fn standalone_native_scratch_is_isolated_and_rebuilt_for_concurrent_owners
         },
     )
     .await?;
-    {
-        let reads = probe.reads.lock().unwrap();
-        assert_eq!(reads.len(), 2);
-        for value in values {
-            assert!(reads.contains(&(true, value.into(), value.into())));
-        }
-    }
-    for call in &calls {
+    let live_reads = probe.reads.lock().unwrap().clone();
+    assert_eq!(live_reads.len(), 2);
+    assert_eq!(executor.native_test_helper_effect_count(), 2);
+    for (call, value) in calls.iter().zip(values) {
+        assert!(
+            live_reads
+                .iter()
+                .any(|(live, read, _)| *live && read == value)
+        );
+        let contents = within(
+            SETTLE_TIMEOUT,
+            "inspect the native tool's live owner filesystem",
+            executor.get_file_contents(&call.owned, "/native-owner-scratch.txt"),
+        )
+        .await??;
+        assert_eq!(contents.as_ref(), value.as_bytes());
         let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+        let file_checks = history.starts_of("filesystem::permissions::check");
+        let stored = executor.stored_oplog(&call.owned.agent_id).await;
+        assert_eq!(
+            file_checks.len(),
+            2,
+            "the read and write each check authority"
+        );
+        for check in file_checks {
+            assert!(
+                stored.iter().any(|entry| matches!(
+                    entry,
+                    OplogEntry::FilesystemOrderingPoint { anchor, point: 0, .. }
+                        if *anchor == check.oplog_index
+                )),
+                "each native file operation must take its place in the owner's recorded filesystem order"
+            );
+        }
         assert_eq!(
             history.count_of(|entry| matches!(
                 entry,
@@ -1055,10 +1080,15 @@ async fn standalone_native_scratch_is_isolated_and_rebuilt_for_concurrent_owners
     {
         let reads = probe.reads.lock().unwrap();
         assert_eq!(reads.len(), 4);
-        for value in values {
-            assert!(reads.contains(&(false, value.into(), value.into())));
+        for (_, value, nonce) in live_reads {
+            assert!(reads.contains(&(false, value, nonce)));
         }
     }
+    assert_eq!(
+        executor.native_test_helper_effect_count(),
+        2,
+        "recovery rebuilds the files but does not repeat the recorded native effect"
+    );
     for (session, value) in sessions.into_iter().zip(values) {
         let result = session.result().await?;
         let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
@@ -1074,7 +1104,14 @@ async fn standalone_native_scratch_is_isolated_and_rebuilt_for_concurrent_owners
         );
     }
     assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
-    for call in &calls {
+    for (call, value) in calls.iter().zip(values) {
+        let contents = within(
+            SETTLE_TIMEOUT,
+            "inspect the native tool's reconstructed owner filesystem",
+            executor.get_file_contents(&call.owned, "/native-owner-scratch.txt"),
+        )
+        .await??;
+        assert_eq!(contents.as_ref(), value.as_bytes());
         let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
         assert_eq!(
             history.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
