@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::*;
-use crate::services::oplog::retention::OplogRetention;
 
 impl MultiLayerOplogService {
     pub fn new(
@@ -28,9 +27,20 @@ impl MultiLayerOplogService {
             oplogs: OpenOplogs::new("multi-layer oplog"),
             transfer_fibers: Arc::new(Mutex::new(HashMap::new())),
             archive_failures: Arc::new(Mutex::new(HashMap::new())),
+            retention_storage: None,
             entry_count_limit,
             max_operations_before_commit_ephemeral,
         }
+    }
+
+    /// Lets the handles release the oplog rows of a fully archived agent when they are dropped,
+    /// moving its retention record from `retention_storage` into the bottom archive.
+    pub fn with_retention_storage(
+        mut self,
+        retention_storage: Arc<dyn KeyValueStorage + Send + Sync>,
+    ) -> Self {
+        self.retention_storage = Some(retention_storage);
+        self
     }
 
     pub(crate) fn begin_archive_attempt(
@@ -167,6 +177,7 @@ impl MultiLayerOplogService {
         let closed = {
             let mut state = transfer_fiber.lock().unwrap();
             state.cancelled = true;
+            state.release = None;
             if let Some(transfer) = &state.transfer_fiber {
                 transfer.abort();
             }
@@ -221,6 +232,7 @@ impl MultiLayerOplogService {
         let transfer = {
             let mut transfer_fiber = transfer_fiber.lock().unwrap();
             transfer_fiber.cancelled = true;
+            transfer_fiber.release = None;
             transfer_fiber.transfer_fiber.take()
         };
 
@@ -263,6 +275,7 @@ impl Clone for MultiLayerOplogService {
             oplogs: self.oplogs.clone(),
             transfer_fibers: self.transfer_fibers.clone(),
             archive_failures: self.archive_failures.clone(),
+            retention_storage: self.retention_storage.clone(),
             entry_count_limit: self.entry_count_limit,
             max_operations_before_commit_ephemeral: self.max_operations_before_commit_ephemeral,
         }
@@ -495,12 +508,29 @@ impl OplogService for MultiLayerOplogService {
             .await
     }
 
+    /// The retention that a release left in the bottom archive. An agent with entries in the
+    /// primary oplog is not released, so its retention is not read from the archive.
     async fn retention(
         &self,
-        _owned_agent_id: &OwnedAgentId,
-        _agent_mode: AgentMode,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
     ) -> Result<OplogRetention, UnreadableOplog> {
-        Ok(OplogRetention::FULL)
+        if self
+            .primary
+            .try_get_last_index(owned_agent_id, agent_mode)
+            .await?
+            != OplogIndex::NONE
+        {
+            return Ok(OplogRetention::FULL);
+        }
+        let level = self.lower.len().get() - 1;
+        Ok(self
+            .lower
+            .last()
+            .released_retention(owned_agent_id, agent_mode)
+            .await
+            .map_err(|error| unreadable_archive(owned_agent_id, level, error))?
+            .unwrap_or(OplogRetention::FULL))
     }
 
     async fn delete(

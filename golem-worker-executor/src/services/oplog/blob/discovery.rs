@@ -15,7 +15,8 @@
 //! Finds the chunks of a blob archive level from the names and sizes a listing gives. A chunk is
 //! the object `{agent}/chunk-{first}-{last}-{uuid}`, which holds the entries `first..=last`. A
 //! listing never reads an object's bytes: a reservation has zero bytes and a retired reservation
-//! has [`RETIRED_RESERVATION`], and every encoded chunk is larger than both.
+//! has [`RETIRED_RESERVATION`], and every encoded chunk is larger than both. The directory also
+//! holds the retention record of a released oplog at [`retention_key`], which is not a chunk.
 
 use super::BlobOplogArchiveService;
 use crate::services::oplog::multilayer::{OplogArchiveError, OplogArchiveResult};
@@ -41,6 +42,12 @@ const MAX_PAGE_KEYS: u32 = 1000;
 /// What a writer that settles a reservation replaces it with. The replacement changes the key's
 /// validator, so the replacement of the reservation's writer can no longer land.
 pub const RETIRED_RESERVATION: &[u8] = b"r";
+
+/// The key of the retention record that a release of the agent's oplog rows left. Its name is
+/// not a chunk name, so the listings of the archive pass over it.
+pub fn retention_key(agent: &AgentId) -> String {
+    join_blob_key(&agent_path_segment(agent), "retention")
+}
 
 /// A fresh key for a chunk holding the entries `first..=last`.
 pub fn chunk_key(agent: &AgentId, first: OplogIndex, last: OplogIndex) -> String {

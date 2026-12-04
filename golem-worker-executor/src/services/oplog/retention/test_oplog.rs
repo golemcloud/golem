@@ -200,6 +200,20 @@ impl RetainedOplog {
         }
     }
 
+    /// The fixture over `service`, whose retention records are in `key_value_storage`.
+    pub fn over(
+        service: Arc<RetentionOplogService>,
+        key_value_storage: Arc<dyn KeyValueStorage + Send + Sync>,
+    ) -> Self {
+        let agent_id = AgentId::from_parts(7, 1);
+        Self {
+            service,
+            owned_agent_id: OwnedAgentId::new(EnvironmentId::new(), &agent_id),
+            component_id: ComponentId::new(),
+            key_value_storage,
+        }
+    }
+
     pub fn agent_id(&self) -> &AgentId {
         &self.owned_agent_id.agent_id
     }
@@ -780,10 +794,11 @@ impl OplogService for RecordingOplogService {
 
     async fn retention(
         &self,
-        _owned_agent_id: &OwnedAgentId,
-        _agent_mode: AgentMode,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
     ) -> Result<OplogRetention, UnreadableOplog> {
-        unreachable!()
+        self.record(format!("retention({owned_agent_id}, {agent_mode:?})"));
+        Ok(OplogRetention::FULL)
     }
 
     async fn delete(

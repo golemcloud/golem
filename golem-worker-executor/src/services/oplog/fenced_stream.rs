@@ -174,6 +174,11 @@ impl FencedIndexedStream {
         Ok(stream)
     }
 
+    /// The epoch this stream records and asserts, or `None` when it asserts none.
+    pub fn shard_epoch(&self) -> Option<ShardEpoch> {
+        self.shard_epoch
+    }
+
     pub fn fence(&self) -> Option<OplogFence> {
         self.fence.get().cloned()
     }
@@ -465,6 +470,42 @@ impl FencedIndexedStream {
             }
         }
         Ok(remaining)
+    }
+
+    /// Deletes the key and its recorded generation, only while the generation is this stream's
+    /// epoch, for a release of the oplog rows of an agent whose key the caller found empty. A
+    /// stream without an epoch refuses: without the check it could remove a newer owner's key. A
+    /// newer owner's record refuses too, and latches.
+    pub async fn release(&self) -> Result<(), OplogError> {
+        let labels = self.labels;
+        let shard_epoch = self.shard_epoch.ok_or_else(|| {
+            OplogError::Maintenance(format!(
+                "cannot release {} of {} without an owning epoch",
+                labels.what, self.agent_id
+            ))
+        })?;
+        self.refuse_if_fenced()?;
+        let deleted = retry_storage_op(
+            &self.retry_config,
+            &format!("{}_release", labels.op),
+            &self.key,
+            || {
+                let is = self.indexed_storage.clone();
+                let ns = self.namespace.clone();
+                let key = self.key.clone();
+                async move {
+                    is.with(labels.svc, "release")
+                        .delete_with_epoch(ns, &key, Some(shard_epoch))
+                        .await
+                }
+            },
+        )
+        .await;
+        match deleted {
+            Ok(()) => Ok(()),
+            Err(error @ IndexedStorageError::Fenced { .. }) => Err(self.latch(error)),
+            Err(error) => Err(self.write_error("release", error)),
+        }
     }
 
     /// Deletes the key and its recorded generation, whatever epoch recorded it. For deleting the

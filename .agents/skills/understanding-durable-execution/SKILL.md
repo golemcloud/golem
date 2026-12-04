@@ -1418,7 +1418,9 @@ retry.
 
 The retained start of an agent oplog is the first index that the oplog keeps
 (`services/oplog/retention/`). It is a key-value record in the persistent namespace
-`AgentOplogRetention`, with one field for each agent mode. An absent record means index 1. Oplog
+`AgentOplogRetention`, with one field for each agent mode, while the agent has oplog rows; a
+release of the rows moves it into the bottom blob archive (see *Release of a fully archived
+oplog*). An absent record in both places means index 1. Oplog
 indexes never renumber, and the start only moves forward. `advance_oplog_retention` folds the raw
 revision changes strictly before the new start. It writes the start and revision together with a
 compare-and-set. If another advance wins, it reads the new boundary and folds again. Only tests
@@ -1876,6 +1878,33 @@ owner leaves by:
   on its way writes nothing. Blob chunks need no claim: a late replacement finds its reservation removed with
   the directory. A transfer between levels after the primary handle is gone runs without a claim,
   under the level fences alone.
+- **Release of a fully archived oplog.** The drop of the last holder of a `MultiLayerOplog` that
+  writes as the owner of an epoch, and that no retirement, executor shutdown, delete or fence
+  stopped, releases the agent's indexed storage rows when every entry lies in the bottom blob
+  level (`MultiLayerOplog::release`, `services/oplog/multilayer/handle.rs`). The transfer task
+  holds the handle only weakly, so the handle drops with its last holder. The release checks
+  that the primary oplog and every compressed level hold no entries. Then it moves the retention
+  record: the blob level confirms, with a check that writes nothing, that its epoch record still
+  holds the handle's epoch, and stores the record at `{agent}/retention`
+  (`OplogArchive::keep_released_retention`); only then is it removed from
+  `AgentOplogRetention`, and only while it holds what the release read. A handle that a newer
+  owner replaced, or whose agent another executor deleted, stops at that check and writes no row
+  back. Then each level's epoch record goes with
+  `delete_with_epoch` at the handle's epoch (`OplogArchive::release_rows`), and the primary
+  oplog's `OpLog` key goes last with its record and its archive write claim
+  (`Oplog::release_rows`): a missing primary record marks a finished release. A newer owner's
+  record refuses a removal; a release that fails after it removed the retention record stores
+  the record again unless a writer stored one in between. The handle's close completion waits for
+  the release, and an open of the agent in this executor awaits that completion under the
+  lifecycle lock, so no open runs during a release. A release that stops part way leaves rows
+  without entries, which reads and opens treat as before; the next close of the agent removes
+  them. Without a retention record in the key-value storage, `RetentionOplogService` takes the
+  retention of the base service, and `MultiLayerOplogService::retention` reads the blob level's
+  record when the primary oplog holds no entries (`OplogArchiveService::released_retention`). A
+  writable open reads the record after its inner open, which waits for a release, and stores
+  the retention that it found only in the archive in `AgentOplogRetention` again
+  (`restore_oplog_retention`), because the agent writes rows again. A cold read of a
+  released agent writes nothing.
 
 Recording a `ShardLost` retirement cancels `owner_retirement_requested`, so every owner write gate
 refuses at once, fences the durable stream producer, and stops the `AgentStatusFlusher` and

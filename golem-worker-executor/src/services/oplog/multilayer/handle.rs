@@ -13,6 +13,9 @@
 // limitations under the License.
 
 use super::*;
+use crate::services::oplog::retention::{
+    read_stored_oplog_retention, remove_oplog_retention_if_unchanged, restore_oplog_retention,
+};
 
 impl MultiLayerOplog {
     #[allow(clippy::new_ret_no_self)]
@@ -81,6 +84,18 @@ impl MultiLayerOplog {
             }
         }
         let last_transfer_point = AtomicOplogIndex::from_oplog_index(archived_through);
+        let transfer_fiber = new_transfer_fiber();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        transfer_fiber.lock().unwrap().release = Some(release_tx);
+        let closed_transfer_fiber = transfer_fiber.clone();
+        let closed = async move {
+            let transfer = MultiLayerOplogService::transfer_closed(&closed_transfer_fiber).await;
+            // A dropped sender is a close without a release.
+            let _ = release_rx.await;
+            transfer
+        }
+        .boxed()
+        .shared();
         let result = Arc::new(Self {
             owned_agent_id: owned_agent_id.clone(),
             agent_mode,
@@ -88,11 +103,13 @@ impl MultiLayerOplog {
             lower: lower.clone(),
             retired: Arc::new(AtomicBool::new(false)),
             multi_layer_oplog_service: multi_layer_oplog_service.clone(),
-            transfer_fiber: new_transfer_fiber(),
+            transfer_fiber,
             transfer: tx,
             last_reported_commit_index,
             last_transfer_point,
             close_fn: Mutex::new(Some(close)),
+            shard_epoch,
+            closed,
         });
         // The transfer task holds the handle only weakly, so that the handle drops with its last
         // holder, and its drop stops the task.
@@ -402,8 +419,156 @@ impl Drop for MultiLayerOplog {
         if let Some(close_fn) = self.close_fn.get_mut().unwrap().take() {
             close_fn();
         }
+        // Taken before the abort below, which drops it.
+        let release = self.transfer_fiber.lock().unwrap().release.take();
         self.multi_layer_oplog_service
             .abort_transfer_in_drop(&self.transfer_fiber);
+        let Some(release) = release else {
+            return;
+        };
+        let Some(shard_epoch) = self.shard_epoch else {
+            return;
+        };
+        if self.retired.load(Ordering::Acquire)
+            || self.primary.is_retired()
+            || self.fence().is_some()
+            || self.multi_layer_oplog_service.retention_storage.is_none()
+        {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let transfer = MultiLayerOplogService::transfer_closed(&self.transfer_fiber);
+        let primary = self.primary.clone();
+        let lower = self.lower.clone();
+        let service = self.multi_layer_oplog_service.clone();
+        let owned_agent_id = self.owned_agent_id.clone();
+        let agent_mode = self.agent_mode;
+        let span = tracing::info_span!(
+            "oplog_release",
+            agent_id = %owned_agent_id.agent_id,
+            shard_epoch = shard_epoch.0,
+        );
+        runtime.spawn(
+            async move {
+                // The aborted transfer writes nothing more once its task ended.
+                let _ = transfer.await;
+                match Self::release(
+                    &service,
+                    &owned_agent_id,
+                    agent_mode,
+                    &primary,
+                    &lower,
+                )
+                .await
+                {
+                    Ok(true) => info!("Released the oplog rows of the fully archived agent"),
+                    Ok(false) => {}
+                    Err(error) => warn!(
+                        error = %error,
+                        "Failed to release the oplog rows of the fully archived agent; the next close of the agent tries again"
+                    ),
+                }
+                drop(primary);
+                let _ = release.send(());
+            }
+            .instrument(span),
+        );
+    }
+}
+
+impl MultiLayerOplog {
+    /// Removes the indexed storage rows of a fully archived oplog, whose entries all lie in the
+    /// bottom archive, as the drop of its handle. Answers whether it released them; it releases
+    /// nothing while the primary oplog or an archive level in the indexed storage holds an entry,
+    /// or when the bottom archive cannot hold a released oplog.
+    ///
+    /// The retention record moves first: the bottom archive stores it, and only then is it
+    /// removed from the key-value storage, so a read finds it in one of them. Then each level's
+    /// epoch record goes, while it is still this handle's, and the primary oplog's record goes
+    /// last: a missing primary record marks a finished release. A release that stops in between
+    /// leaves rows without entries, which every read and open treats as before, and which the
+    /// next close of the agent removes.
+    ///
+    /// It runs while an open of the agent in this executor waits for this handle's close. A newer
+    /// owner's records refuse its removals. The key-value storage cannot refuse, so the bottom
+    /// level first confirms that its epoch record is still this handle's, the record leaves the
+    /// key-value storage only while it holds what the release read, and a release that fails
+    /// after it removed the record stores it again, unless a writer stored one in between.
+    async fn release(
+        service: &MultiLayerOplogService,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        primary: &Arc<dyn Oplog>,
+        lower: &NEVec<Arc<dyn OplogArchive + Send + Sync>>,
+    ) -> Result<bool, String> {
+        let Some(retention_storage) = &service.retention_storage else {
+            return Ok(false);
+        };
+        if primary.try_length().await? > 0 {
+            return Ok(false);
+        }
+        let levels = lower.len().get() - 1;
+        for level in &lower[..levels] {
+            if level.length().await.map_err(|error| error.to_string())? > 0 {
+                return Ok(false);
+            }
+        }
+        let bottom = lower.last();
+        if bottom.length().await.map_err(|error| error.to_string())? == 0 {
+            return Ok(false);
+        }
+        let retention =
+            read_stored_oplog_retention(retention_storage.as_ref(), owned_agent_id, agent_mode)
+                .await
+                .map_err(|error| error.to_string())?;
+        // The bottom level confirms, writing nothing, that its epoch record is still this
+        // handle's: a handle that a newer owner replaced, or whose agent was deleted, leaves the
+        // rows alone. The check runs before the retention record moves, which no epoch guards.
+        match bottom.keep_released_retention(retention).await {
+            Ok(true) => {}
+            Ok(false) | Err(OplogError::Fenced(_)) => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        }
+        if let Some(retention) = retention
+            && !remove_oplog_retention_if_unchanged(
+                retention_storage.as_ref(),
+                owned_agent_id,
+                agent_mode,
+                retention,
+            )
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            // A newer owner moved the record: it holds the agent, and the record stays its own.
+            return Ok(false);
+        }
+        let released = async {
+            for level in lower.iter() {
+                level.release_rows().await?;
+            }
+            primary.release_rows().await
+        }
+        .await;
+        if let Err(error) = released {
+            if let Some(retention) = retention
+                && let Err(restore_error) = restore_oplog_retention(
+                    retention_storage.as_ref(),
+                    owned_agent_id,
+                    agent_mode,
+                    retention,
+                )
+                .await
+            {
+                warn!(
+                    error = %restore_error,
+                    "Failed to store the retention record again after a failed release"
+                );
+            }
+            return Err(error.to_string());
+        }
+        Ok(true)
     }
 }
 
@@ -469,7 +634,7 @@ impl Oplog for MultiLayerOplog {
     }
 
     fn closed(&self) -> OplogCloseCompletion {
-        MultiLayerOplogService::transfer_closed(&self.transfer_fiber)
+        self.closed.clone()
     }
 
     fn task_owner(&self) -> Option<&crate::services::oplog::WorkerTasks> {

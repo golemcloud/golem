@@ -15,6 +15,7 @@
 use crate::services::oplog::fenced_stream::{FencedIndexedStream, StreamLabels};
 use crate::services::oplog::multilayer::{OplogArchive, OplogArchiveError, OplogArchiveResult};
 use crate::services::oplog::reader::{OplogReadError, OplogReadSource, verify_persisted_entries};
+use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{
     ArchiveClaim, CompressedOplogChunk, OplogArchiveService, OplogError, OplogFence,
 };
@@ -222,6 +223,39 @@ impl OplogArchiveService for BlobOplogArchiveService {
             &owned_agent_id.agent_id,
         )
         .await
+    }
+
+    async fn released_retention(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> OplogArchiveResult<Option<OplogRetention>> {
+        let key = discovery::retention_key(&owned_agent_id.agent_id);
+        let Some(bytes) = self
+            .blob_storage
+            .with("blob_oplog", "read_retention")
+            .get_raw(self.namespace(owned_agent_id, agent_mode), Path::new(&key))
+            .await
+            .map_err(|error| {
+                OplogArchiveError::of_blob(
+                    &error,
+                    format!(
+                        "failed to read the released oplog retention of {} in blob storage: {error}",
+                        owned_agent_id.agent_id
+                    ),
+                )
+            })?
+        else {
+            return Ok(None);
+        };
+        golem_common::serialization::deserialize(&bytes)
+            .map(Some)
+            .map_err(|error| {
+                OplogArchiveError::Corruption(format!(
+                    "failed to decode the released oplog retention of {} in blob storage: {error}",
+                    owned_agent_id.agent_id
+                ))
+            })
     }
 }
 
@@ -703,6 +737,35 @@ impl OplogArchive for BlobOplogArchive {
 
     fn fence(&self) -> Option<OplogFence> {
         self.fence.fence()
+    }
+
+    /// Stores `retention` next to the chunks, where [`BlobOplogArchiveService::released_retention`]
+    /// reads it, after it confirmed that the level's epoch record still holds this handle's epoch.
+    /// A handle without an epoch holds no released oplog. Without a record the key keeps what it
+    /// holds: a retention that an earlier release stored there is the one that the oplog has.
+    async fn keep_released_retention(
+        &self,
+        retention: Option<OplogRetention>,
+    ) -> Result<bool, OplogError> {
+        if self.fence.shard_epoch().is_none() {
+            return Ok(false);
+        }
+        self.fence.assert_epoch().await?;
+        if let Some(retention) = retention {
+            let encoded = golem_common::serialization::serialize(&retention)
+                .map_err(|error| self.maintenance("encode the retention of", error))?;
+            let key = discovery::retention_key(&self.owned_agent_id.agent_id);
+            self.blob_storage
+                .with("blob_oplog", "write_retention")
+                .put_raw(self.namespace(), Path::new(&key), &encoded)
+                .await
+                .map_err(|error| self.maintenance("write the retention of", error))?;
+        }
+        Ok(true)
+    }
+
+    async fn release_rows(&self) -> Result<(), OplogError> {
+        self.fence.release().await
     }
 }
 

@@ -831,6 +831,17 @@ pub trait Oplog: Any + Debug + Send + Sync {
     /// takes over a claim left behind.
     async fn release_archive_claim(&self, _claim: &ArchiveClaim) {}
 
+    /// Removes the rows of this oplog, whose entries all lie in its archive, as the last step of
+    /// a release of a fully archived agent: the oplog key with its epoch record and its archive
+    /// write claim, only while the record is still this oplog's epoch. The caller has checked
+    /// that the oplog holds no entries and drops the handle afterwards. The default refuses: only
+    /// a primary oplog that writes as the owner of an epoch keeps such rows.
+    async fn release_rows(&self) -> Result<(), OplogError> {
+        Err(OplogError::Maintenance(
+            "this oplog keeps no rows to release".to_string(),
+        ))
+    }
+
     /// `try_drop_prefix`, only while `claim`, which this oplog's `acquire_archive_claim` gave,
     /// still holds. An oplog that gives no claim refuses: an unguarded trim would drop the guard.
     async fn try_drop_prefix_claimed(

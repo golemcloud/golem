@@ -597,6 +597,33 @@ impl Oplog for PrimaryOplog {
         }
     }
 
+    async fn release_rows(&self) -> Result<(), OplogError> {
+        let Some(shard_epoch) = self.shard_epoch else {
+            return Err(OplogError::Maintenance(format!(
+                "cannot release the oplog rows of {} without an owning epoch",
+                self.owned_agent_id
+            )));
+        };
+        refuse_if_fenced(self.fence.get())?;
+        let namespace = PrimaryOplogService::namespace(&self.owned_agent_id, self.agent_mode);
+        match self
+            .indexed_storage
+            .delete_with_epoch("oplog", "release", namespace, &self.key, Some(shard_epoch))
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error @ IndexedStorageError::Fenced { .. }) => {
+                let fence = OplogFence::refused(self.owned_agent_id.agent_id(), error);
+                let _ = self.fence.set(fence.clone());
+                Err(OplogError::Fenced(fence))
+            }
+            Err(error) => Err(OplogError::Maintenance(format!(
+                "failed to release the oplog rows of {}: {error}",
+                self.owned_agent_id
+            ))),
+        }
+    }
+
     async fn try_drop_prefix_claimed(
         &self,
         last_dropped_id: OplogIndex,

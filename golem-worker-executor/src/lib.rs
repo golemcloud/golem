@@ -1026,12 +1026,15 @@ async fn create_worker_executor_impl<
         Some(oplog_archives) => {
             let primary = Arc::new(primary_oplog_service);
 
-            Arc::new(MultiLayerOplogService::new(
-                primary,
-                oplog_archives,
-                golem_config.oplog.entry_count_limit,
-                golem_config.oplog.max_operations_before_commit_ephemeral,
-            ))
+            Arc::new(
+                MultiLayerOplogService::new(
+                    primary,
+                    oplog_archives,
+                    golem_config.oplog.entry_count_limit,
+                    golem_config.oplog.max_operations_before_commit_ephemeral,
+                )
+                .with_retention_storage(key_value_storage.clone()),
+            )
         }
     };
 

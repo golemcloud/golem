@@ -104,6 +104,17 @@ impl OplogArchive for InstrumentedOplogArchive {
     fn fence(&self) -> Option<OplogFence> {
         self.inner.fence()
     }
+
+    async fn keep_released_retention(
+        &self,
+        retention: Option<OplogRetention>,
+    ) -> Result<bool, OplogError> {
+        self.inner.keep_released_retention(retention).await
+    }
+
+    async fn release_rows(&self) -> Result<(), OplogError> {
+        self.inner.release_rows().await
+    }
 }
 
 impl WrappedOplogArchive {
@@ -228,6 +239,17 @@ impl OplogArchive for WrappedOplogArchive {
 
     fn fence(&self) -> Option<OplogFence> {
         self.archive.fence()
+    }
+
+    async fn keep_released_retention(
+        &self,
+        retention: Option<OplogRetention>,
+    ) -> Result<bool, OplogError> {
+        self.archive.keep_released_retention(retention).await
+    }
+
+    async fn release_rows(&self) -> Result<(), OplogError> {
+        self.archive.release_rows().await
     }
 }
 

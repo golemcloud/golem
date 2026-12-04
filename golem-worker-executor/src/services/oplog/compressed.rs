@@ -468,6 +468,10 @@ impl OplogArchive for CompressedOplogArchive {
     fn fence(&self) -> Option<OplogFence> {
         self.stream.fence()
     }
+
+    async fn release_rows(&self) -> Result<(), OplogError> {
+        self.stream.release().await
+    }
 }
 
 impl CompressedOplogArchive {

@@ -147,6 +147,28 @@ impl InMemoryIndexedStorage {
         self.read_count.load(Ordering::Relaxed)
     }
 
+    /// The keys that hold entries or a writer generation, sorted.
+    #[cfg(test)]
+    pub async fn stored_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        self.data
+            .iter_async(|key, entries| {
+                if !entries.is_empty() {
+                    keys.push(key.clone());
+                }
+                true
+            })
+            .await;
+        self.key_epochs
+            .iter_async(|key, epoch| {
+                keys.push(format!("{key} @ {}", epoch.0));
+                true
+            })
+            .await;
+        keys.sort();
+        keys
+    }
+
     /// Gives the key of the map for `key` in `namespace`. The key holds no agent id, because
     /// `key` already names the agent. The other indexed storage backends do the same. An agent
     /// name can hold `/`, so with a separate part for the name, a scan cannot find where the name
