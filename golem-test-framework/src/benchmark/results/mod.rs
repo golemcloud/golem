@@ -1182,8 +1182,11 @@ impl BenchmarkSuiteResult {
             .capacity
             .as_ref()
             .context("missing ceiling.capacity")?;
-        ensure!(!stores.is_empty(), "missing ceiling.stores");
-        ensure!(!capacity.is_empty(), "missing ceiling.capacity");
+        ensure!(!stores.is_empty(), "missing ceiling.stores.cache");
+        ensure!(
+            !capacity.is_empty(),
+            "missing ceiling.capacity.executor_disk_read_bytes_per_second"
+        );
         capacity.iter().try_for_each(|(key, value)| {
             ensure!(
                 !key.trim().is_empty() && value.is_finite() && *value >= 0.0,

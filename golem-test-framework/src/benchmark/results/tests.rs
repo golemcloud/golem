@@ -124,7 +124,15 @@ fn selected_ceiling_names_missing_evidence() {
             .unwrap()
             .remove(field)
             .unwrap();
-        assert_ceiling_error(json, &format!("ceiling.{field}"));
+        if matches!(field, "stores" | "capacity") {
+            let suite: BenchmarkSuiteResult = serde_json::from_value(json).unwrap();
+            assert_eq!(
+                suite.validate_ceiling(0).unwrap_err().to_string(),
+                format!("missing ceiling.{field}")
+            );
+        } else {
+            assert_ceiling_error(json, &format!("ceiling.{field}"));
+        }
     });
 
     let failures: Vec<_> = [
@@ -152,6 +160,19 @@ fn selected_ceiling_names_missing_evidence() {
     })
     .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    assert_eq!(
+        ["stores", "capacity"].map(|map| {
+            let mut json = valid.clone();
+            json["results"][0]["ceiling"][map] = serde_json::json!({});
+            let suite: BenchmarkSuiteResult = serde_json::from_value(json).unwrap();
+            suite.validate_ceiling(0).unwrap_err().to_string()
+        }),
+        [
+            "missing ceiling.stores.cache",
+            "missing ceiling.capacity.executor_disk_read_bytes_per_second",
+        ]
+    );
 
     let mut json = valid.clone();
     json["version"] = " ".into();
@@ -226,9 +247,7 @@ fn selected_ceiling_rejects_invalid_evidence() {
         ("value", (-1.0).into()),
         ("top_load", (-1.0).into()),
         ("spread", (-1.0).into()),
-        ("stores", serde_json::json!({})),
         ("stores", serde_json::json!({"main": " "})),
-        ("capacity", serde_json::json!({})),
         ("capacity.nvme_iops", (-1.0).into()),
         ("capacity.aurora_acu_indexed", serde_json::Value::Null),
         ("capacity.aurora_acu_indexed", 0.0.into()),

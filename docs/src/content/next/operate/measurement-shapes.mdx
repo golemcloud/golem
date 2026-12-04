@@ -9,6 +9,8 @@ A shape specifies the compute layout for a scalability ceiling run. The table gi
 | `medium` | 5 | `c8gd.4xlarge`, 16 vCPU, 32 GiB | 5 nodes per service, `m7g.xlarge`, 4 vCPU, 16 GiB | 3 shard managers and 3 etcd nodes |
 | `large` | 10 | `c8gd.4xlarge`, 16 vCPU, 32 GiB | 10 nodes per service, `m7g.xlarge`, 4 vCPU, 16 GiB | 3 shard managers and 3 etcd nodes |
 
+Single mode is the shard manager mode used by the Golem Cloud `single` reference layout. The mode does not define the shape. A published ceiling must record the shard manager mode used for the run.
+
 The `c8gd` and `m7g` nodes use ARM64. Do not use an ARM64 result to infer an x86 ceiling.
 
 When a run scales out, its shape is the starting layout, including the node size and per-node layout. The executors-per-cluster run starts from `large` and reports the executor count it reaches. For example, a run that reaches 12 executors reports `large` as its shape and 12 as the count reached.
@@ -27,4 +29,4 @@ Ordinary benchmark records can omit ceiling evidence. The validator checks a res
 
 Each ceiling states the workload agent and its SDK. The six workload agents are `echo`, `stateful`, `waiting`, `heavy`, `coding`, and `SupportCall`. "Designing for scale" will give workload-mix advice. The mix is advice only and is not a ceiling.
 
-Golem Cloud plans set 1 GiB of memory and 1 GiB of disk per agent. The self-hosted default plan sets 1 GiB of memory per agent and has no disk limit. The implemented default is 32 running invocations per agent. The planned Golem 2.0 D4 default is 1,024 pending invocations per agent. Each ceiling result records the bounds that were in effect for the run, even if they differ from the defaults.
+Golem Cloud plans set 1 GiB of memory and 1 GiB of disk per agent. The self-hosted default plan sets 1 GiB of memory per agent and has no disk limit. The implemented default is 32 running invocations per agent. The planned Golem 2.0 default is 1,024 pending invocations per agent. Each ceiling result records the bounds that were in effect for the run, even if they differ from the defaults.
