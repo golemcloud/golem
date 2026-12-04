@@ -235,7 +235,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 // For ReadOnly the helper returns the epoch captured under the
                 // enqueue lock; using any other epoch could store stale data.
                 let captured = match self
-                    .enqueue_worker_invocation_with_attachment(invocation, effect, None, attachment)
+                    .enqueue_worker_invocation_with_attachment(
+                        invocation,
+                        effect,
+                        None,
+                        attachment,
+                        !requires_own_record,
+                    )
                     .await?
                 {
                     EnqueueInvocationOutcome::Existing => None,
@@ -1405,6 +1411,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             read_only_cache_effect,
             not_before,
             None,
+            true,
         )
         .await
     }
@@ -1415,6 +1422,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         read_only_cache_effect: read_only_cache::InvocationEffect,
         not_before: Option<Timestamp>,
         attachment: Option<StreamSessionAttachedRecord>,
+        caller_waits: bool,
     ) -> Result<EnqueueInvocationOutcome, WorkerExecutorError> {
         self.ensure_invocation_owner(&invocation)?;
         // Carried on the span so the two sides of the hand-off share a searchable
@@ -1611,6 +1619,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                                 status.component_revision,
                                 ancestors_here.clone(),
                                 operation.clone(),
+                                caller_waits,
                             )
                             .await?,
                         ),
@@ -1685,6 +1694,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         component_revision: ComponentRevision,
         ancestors_here: std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
         operation: golem_common::model::InvocationOperation,
+        caller_waits: bool,
     ) -> Result<super::state_actor::AppendAdmission, WorkerExecutorError> {
         let limits = &self.deps.config().limits;
         let policy = if ancestors_here.is_empty() {
@@ -1702,6 +1712,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             policy,
             ancestors_here,
             operation,
+            caller_waits,
             agent_work_runs: self.agent_work_window.clone(),
             held: self.held_invocations.clone(),
             pending_bound: limits.max_pending_invocations_per_agent,

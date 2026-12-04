@@ -2894,8 +2894,10 @@ reads queued on the same state actor wait behind it. Actual traps and constructo
 `ancestors` field (`InvocationAncestors`: agent ID → invocation IDs or `AgentWork`), outside the
 payload and outside the same-key comparison; the status fold keeps the target's own subset per
 pending entry (`ancestors_here`). The append job decides admission once, live, after the dedupe
-(`AdmissionPolicy::check_append`): a serial agent refuses any request whose tree lists it with
-`ReentrantCall`; any agent refuses one whose tree lists an invocation held in a synchronous import
+(`AdmissionPolicy::check_append`): a serial agent refuses a request whose tree lists it with
+`ReentrantCall` when its caller waits, and appends one whose caller does not wait (a trigger,
+`requires_own_record`), which waits for its turn, and which the selection-time guard leaves alone;
+any agent refuses one whose tree lists an invocation held in a synchronous import
 (`HeldInvocations`, held by `upsert` while the created agent's constructor runs); an agent that is
 not serial refuses one only while a listed invocation runs or settles there (or listed agent work
 runs, `AgentWorkWindow`) and the request would wait. Other immediate method and tool requests are

@@ -241,6 +241,6 @@ override def multiFork(n: Int): Future[List[String]] = {
 
 - **No threads**: Golem is single-threaded per agent — parallelism is achieved by distributing across agent instances
 - **Durability**: All RPC calls, promises, and fork operations are durably recorded — work survives crashes
-- **Call cycles**: A call back to an agent up the call tree fails with `reentrant-call`, a `.trigger` call included; schedule such a callback instead
+- **Call cycles**: Two agents awaiting each other get a `reentrant-call` RPC error for the call back — use `.trigger` for it
 - **Cleanup**: Child agents persist after the coordinator finishes; delete them explicitly if they hold unwanted state
 - **Aggregation**: Use `Future.sequence` to collect results from multiple `Future`s, or iterate over promise IDs with `HostApi.awaitPromise`/`awaitPromiseJson`

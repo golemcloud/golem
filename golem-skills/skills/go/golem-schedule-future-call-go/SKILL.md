@@ -9,7 +9,7 @@ description: "Scheduling a one-off future agent call from Go agent code, and can
 
 `Method.Schedule(client, at, in)` enqueues a **one-off** invocation of a method to run at a specific future time. It returns once the target has durably accepted the invocation, with a `*golem.Invocation[Out]` handle whose `Cancel()` withdraws the invocation if it has not started yet, or an error if the invocation was not accepted; `MustSchedule` panics instead.
 
-Like `Trigger`, `Schedule` does not wait for a result. Unlike `Trigger`, it starts a new call tree, so it is the way to target the **same** instance or an agent up the call tree: a self-`Call` or self-`Trigger` fails with a `reentrant-call` RPC error. The scheduled time is recorded durably and survives restarts.
+Like `Trigger`, `Schedule` does not wait for a result — so it is safe to target **another** agent or the **same** instance (a synchronous self-`Call` fails with a `reentrant-call` RPC error). The scheduled time is recorded durably and survives restarts.
 
 For a task that **reschedules itself** on an interval (a periodic / cron-like loop), see `golem-recurring-task-go`; this skill covers scheduling a single future call and canceling it.
 
@@ -93,8 +93,8 @@ counter.Increment.MustSchedule(self, time.Now().Add(time.Minute), golem.Unit{})
 ## Schedule vs Trigger
 
 - `Schedule(c, at, in) (*Invocation[Out], error)` — run once at a future `time.Time`; cancelable via `Cancel()` until it starts. `MustSchedule` panics on the error.
-- `Trigger(c, in) (*Invocation[Out], error)` — enqueue immediately, no delay. Its handle can also cancel the invocation while it waits in the queue. Use it for another agent that is not up the call tree.
-- Self-messaging must use `Schedule`; a self-`Call` or self-`Trigger` fails with `reentrant-call`.
+- `Trigger(c, in) (*Invocation[Out], error)` — enqueue immediately, no delay. Its handle can also cancel the invocation while it waits in the queue. Use it to advance to the next step now.
+- Never self-`Call` — a synchronous call into the same instance fails with `reentrant-call`; self-messaging must use `Schedule` or `Trigger`.
 
 ## Key Constraints
 

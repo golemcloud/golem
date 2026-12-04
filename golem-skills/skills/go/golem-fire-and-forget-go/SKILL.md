@@ -7,7 +7,7 @@ description: "Fire-and-forget agent invocations in Go with Trigger. Use when the
 
 ## Overview
 
-`Method.Trigger(client, in)` enqueues an invocation **without waiting for its result**. It returns once the target has durably accepted the invocation, with a `*golem.Invocation[Out]` handle, or an error if the invocation was not accepted (`MustTrigger` panics instead). Use it for notifications, fan-out, or handing work to a background/worker agent. Unlike a synchronous `Call`, `Trigger` waits only for the target to accept the invocation, not for it to run — so it is also safe for an agent to message **itself** (a synchronous self-`Call` would deadlock, since one instance handles one invocation at a time).
+`Method.Trigger(client, in)` enqueues an invocation **without waiting for its result**. It returns once the target has durably accepted the invocation, with a `*golem.Invocation[Out]` handle, or an error if the invocation was not accepted (`MustTrigger` panics instead). Use it for notifications, fan-out, or handing work to a background/worker agent. Unlike a synchronous `Call`, `Trigger` waits only for the target to accept the invocation, not for it to run — so it is also safe for an agent to message **itself** (a synchronous self-`Call` fails with a `reentrant-call` RPC error, since one instance handles one invocation at a time).
 
 ## Steps
 
@@ -48,7 +48,7 @@ Fanning out is just a loop of `Trigger` calls — each runs independently on its
 ## Trigger vs Call
 
 - `Call(c, in) (Out, error)` / `MustCall(c, in) Out` — blocks, returns the result. Use when you need the value. A self-`Call` fails with `reentrant-call`.
-- `Trigger(c, in) (*Invocation[Out], error)` / `MustTrigger(c, in) *Invocation[Out]` — returns once the target accepted the invocation, without its result. Use for notifications and fan-out. Do not trigger the agent itself or an agent up the call tree: Golem refuses that call with `reentrant-call`; use `Schedule` (see `golem-recurring-task-go`).
+- `Trigger(c, in) (*Invocation[Out], error)` / `MustTrigger(c, in) *Invocation[Out]` — returns once the target accepted the invocation, without its result. Use for notifications, fan-out, and self-messaging.
 - To have several awaited calls in flight at once, make each `Call` in its own goroutine (see `golem-parallel-workers-go`).
 
 You can ignore the returned handle for pure fire-and-forget: dropping it only detaches, and the invocation keeps running.

@@ -1735,6 +1735,9 @@ pub(in crate::worker) struct AppendAdmission {
     /// The invocations of this agent that the request's call tree lists.
     pub ancestors_here: std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
     pub operation: golem_common::model::InvocationOperation,
+    /// Whether the caller waits for the result: false for a call that returns an invocation
+    /// handle, such as a trigger.
+    pub caller_waits: bool,
     /// Whether a snapshot load or save of the agent runs, read when the job runs.
     pub agent_work_runs: Arc<std::sync::atomic::AtomicBool>,
     /// The invocations of the agent that wait in a synchronous import, read when the job runs.
@@ -1757,6 +1760,7 @@ impl AppendAdmission {
                 AppendRequest {
                     ancestors_here: &self.ancestors_here,
                     operation: &self.operation,
+                    caller_waits: self.caller_waits,
                 },
                 self.agent_work_runs.load(Ordering::Acquire),
                 &self.held,

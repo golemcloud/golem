@@ -177,7 +177,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 worker.schedule_stream_session_expiry(attached.acceptance.public_session_id.clone(), key,
                     attached.acceptance.expiry_deadline_millis).await?;
                 match worker.enqueue_worker_invocation_with_attachment(invocation,
-                    read_only_cache::InvocationEffect::UnknownAssumeMutating, None, Some(attached.clone())).await? {
+                    read_only_cache::InvocationEffect::UnknownAssumeMutating, None, Some(attached.clone()), true).await? {
                     EnqueueInvocationOutcome::Appended { stored: StoredAppend::Reported(index), .. } => {
                         attached.pending_invocation_oplog_index = index;
                         (attached, false)

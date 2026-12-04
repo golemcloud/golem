@@ -128,6 +128,9 @@ No npm install, package path
 dependency, manual bridge-generation command, or REST client `configure()` call
 is needed: `golem build` regenerates the bridge before the consumer compiles.
 
-## Avoiding Deadlocks
+## Avoiding Call Cycles
 
-**Never create RPC cycles** where A calls B and B calls A back. A call that descends from one of the target's own invocations is a **reentrant call**. Golem refuses it at once with the `reentrant-call` RPC error instead of letting it hang, and never retries it. On a serial agent (the default) this holds for every such call, a `.trigger()` included, even after the original invocation finished. To call back an agent up the call tree, **schedule** the call for the current time instead: a scheduled invocation starts a new call tree and runs after the agent's current invocation. An agent defined with `serial: false` accepts such a call while it has room for another running invocation. See the `golem-schedule-future-call-ts` skill.
+**Never create RPC cycles** where A awaits B and B awaits A — Golem refuses the
+call back with the `reentrant-call` RPC error. Use `.trigger()` (fire-and-forget),
+which waits only until the target accepts the invocation, for the call back. See the
+`golem-fire-and-forget-ts` skill.

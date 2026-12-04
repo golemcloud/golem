@@ -82,8 +82,9 @@ PollerAgentClient::upsert(self.name.clone())
 ```
 
 Use `schedule_<method>`, not `trigger_<method>`, for a self-loop, even to run the next step at once
-(`after(Duration::ZERO)`). A self-trigger descends from the running invocation, so on a serial agent
-Golem refuses it with a `reentrant-call` RPC error. A scheduled invocation starts a new call tree.
+(`after(Duration::ZERO)`). Every step of a trigger chain carries the full list of its predecessors in
+its call tree, and an agent defined with `serial = false` refuses a self-trigger with a
+`reentrant-call` RPC error when it would have to wait. A scheduled invocation starts a new call tree.
 
 ## Cancel the pending tick
 
