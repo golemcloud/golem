@@ -22330,6 +22330,14 @@ components:
         scheduleAt:
           type: string
           format: date-time
+        envOverlay:
+          description: |-
+            Environment variables for the invocation and every tool call it makes. They apply over
+            the owner's `env` and never replace Golem's own variables.
+          default: {}
+          type: object
+          additionalProperties:
+            type: string
       required:
       - toolName
       - commandPath
@@ -23340,6 +23348,11 @@ components:
           $ref: '#/components/schemas/PublicEntityCallMode'
         operation:
           $ref: '#/components/schemas/PublicEntityInvocationOperation'
+        envOverlay:
+          description: The env overlay its starter supplied; absent when the overlay is empty.
+          type: object
+          additionalProperties:
+            type: string
       required:
       - entity
       - startIndex

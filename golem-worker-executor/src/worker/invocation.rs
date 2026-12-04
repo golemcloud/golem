@@ -3017,6 +3017,7 @@ async fn spawn_export<Ctx: WorkerCtx>(
         stdout,
         stderr,
         caller,
+        env_overlay,
     } = call
     {
         // The tool's body runs in its own entity Store; the task that drives it is host code,
@@ -3034,6 +3035,7 @@ async fn spawn_export<Ctx: WorkerCtx>(
             stdout,
             stderr,
             caller,
+            env_overlay,
         };
         let (sender, receiver) = futures::channel::oneshot::channel();
         store
@@ -3707,6 +3709,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
             stdout,
             stderr,
             caller,
+            env_overlay,
         } => {
             let _usage = store.data().durable_ctx().begin_guest_resource_usage();
             store.data().durable_ctx().activate_live_resource_usage();
@@ -3721,6 +3724,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
                 stdout,
                 stderr,
                 caller,
+                env_overlay,
             )
             .await;
             let consumed_fuel =
@@ -4356,6 +4360,7 @@ enum LoweredCall {
         stdout: bool,
         stderr: bool,
         caller: golem_common::model::caller::Caller,
+        env_overlay: golem_common::model::entity::EnvOverlay,
     },
 }
 
@@ -4402,6 +4407,7 @@ enum PreparedCall {
         stdout: bool,
         stderr: bool,
         caller: golem_common::model::caller::Caller,
+        env_overlay: golem_common::model::entity::EnvOverlay,
     },
 }
 
@@ -4524,6 +4530,7 @@ fn materialize_call<Ctx: WorkerCtx>(
             stdout,
             stderr,
             caller,
+            env_overlay,
         } => PreparedCall::ExternalTool {
             activation: std::sync::Arc::from(activation),
             tool_name,
@@ -4533,6 +4540,7 @@ fn materialize_call<Ctx: WorkerCtx>(
             stdout,
             stderr,
             caller,
+            env_overlay,
         },
     })
 }
@@ -4683,6 +4691,7 @@ pub fn lower_invocation(
             stderr,
             activation,
             caller,
+            env_overlay,
             ..
         } => Ok(LoweredInvocation {
             display_name: format!("{tool_name}:{}", command_path.join("/")),
@@ -4696,6 +4705,7 @@ pub fn lower_invocation(
                 stdout,
                 stderr,
                 caller,
+                env_overlay,
             },
         }),
         AgentInvocation::ManualUpdate { .. } => Err(WorkerExecutorError::invalid_request(
@@ -6168,6 +6178,7 @@ mod tests {
                 stdout: true,
                 stderr: true,
                 caller: Caller::anonymous(),
+                env_overlay: Default::default(),
             },
         };
         assert!(!lowered.records_result_at_return());
