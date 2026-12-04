@@ -38,8 +38,9 @@ impl Session {
     /// Runs the session until its shell exits or its input ends: writes the prompt, reads a
     /// command (with the continuation prompt for each further line it needs), runs it, and writes
     /// its output. The command that runs reads what follows it on `input`. At the end of the
-    /// input the shell exits with the last command's status, after `exit` on stderr, as bash
-    /// does. Returns the status the shell exits with.
+    /// input, or at an end of input on an empty line, the shell exits with the last command's
+    /// status, after `exit` on stderr, as bash does. Control items (see [`Session::set_control`])
+    /// act on the session from start to end. Returns the status the shell exits with.
     pub async fn interact(
         &mut self,
         input: SessionInput,
@@ -47,6 +48,27 @@ impl Session {
         output: &mut impl SessionOutput,
     ) -> u8 {
         self.input = Some(input.clone());
+        #[cfg(target_arch = "wasm32")]
+        if let Some(items) = self.control.take() {
+            let follow =
+                super::control::follow(items, self.shell.processes().clone(), Some(input.clone()));
+            let shell = self.read_and_run(input, identity, output);
+            return match futures::future::select(std::pin::pin!(follow), std::pin::pin!(shell))
+                .await
+            {
+                futures::future::Either::Left((never, _)) => match never {},
+                futures::future::Either::Right((status, _)) => status,
+            };
+        }
+        self.read_and_run(input, identity, output).await
+    }
+
+    async fn read_and_run(
+        &mut self,
+        input: SessionInput,
+        identity: &AgentIdentity,
+        output: &mut impl SessionOutput,
+    ) -> u8 {
         let _ = self.shell.start_interactive_session();
         loop {
             output
