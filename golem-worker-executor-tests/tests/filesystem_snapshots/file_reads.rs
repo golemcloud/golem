@@ -29,6 +29,7 @@ use golem_common::model::AgentStatus;
 use golem_common::model::RetryConfig;
 use golem_common::model::caller::Caller;
 use golem_common::model::filesystem::{FileByteSelection, FileReadSource};
+use golem_test_framework::dsl::{CALL_TIMEOUT, within};
 use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
@@ -808,6 +809,87 @@ async fn no_read_starts_a_never_live_fork_with_a_pending_update(
         assert!(
             has_pending_update(&executor, &fork).await?,
             "a read applied the update of {fork}"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// A never-live fork that is starting for its update, held after its generation prepared the
+/// instance, reads like an unloaded fork: a file read in either mode gives at once what the
+/// selection gives, and takes neither the resident nor the live path. The pending automatic
+/// update to the current revision selects no snapshot record, so the read gives
+/// `FilesNotReconstructible`. The read starts nothing more, and the update completes after the
+/// hold.
+#[test]
+#[timeout("4m")]
+async fn a_never_live_fork_starting_for_its_update_reads_without_the_live_path(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            failing_without_retries(snapshotting(&store, CONFIRMATION_WAIT, None)),
+        )
+        .await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "never-live-starting",
+            &[],
+        )
+        .await?;
+        agent.apply_and_confirm(&executor, write("a.txt")).await?;
+        let fork = never_live_fork(&executor, &agent).await?;
+        let forked = crate::never_live::tip(&executor, &fork).await?;
+        let revision = executor
+            .get_worker_metadata(&fork)
+            .await?
+            .component_revision;
+
+        let (prepared, release) = executor.gate_next_prepared_instance(&fork.agent_id);
+        executor.auto_update_worker(&fork, revision, false).await?;
+        within(
+            CALL_TIMEOUT,
+            "the update generation to prepare its instance",
+            prepared,
+        )
+        .await??;
+        for latest in [false, true] {
+            let error = within(
+                CALL_TIMEOUT,
+                "a file read of the starting fork",
+                executor.read_file(&fork, "/a.txt", latest),
+            )
+            .await?
+            .expect_err("the start of the update restores no snapshot");
+            assert!(
+                error
+                    .to_string()
+                    .contains("FILE_READ_ERROR_FILES_NOT_RECONSTRUCTIBLE"),
+                "latest: {latest}: {error:#}"
+            );
+        }
+        let _ = release.send(());
+
+        let outcomes = crate::never_live::settled_update_outcomes(&executor, &fork, forked).await?;
+        assert!(
+            matches!(
+                outcomes.as_slice(),
+                [outcome] if matches!(outcome.entry, PublicOplogEntry::SuccessfulUpdate(_))
+            ),
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            executor.instance_load_count(&fork.agent_id),
+            1,
+            "a read started {fork} again"
         );
         Ok(())
     })
