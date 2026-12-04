@@ -1,6 +1,6 @@
 ---
 name: golem-debug-agent-history
-description: "Querying the operation log. Use when dumping or searching the oplog, debugging agent behavior from its recorded history, or exporting an obfuscated oplog for a bug report."
+description: "Querying the operation log. Use when dumping or searching the oplog, reading the timeline of an agent or of an invocation, debugging agent behavior from its recorded history, or exporting an obfuscated oplog for a bug report."
 ---
 
 # Debugging Agent History
@@ -147,4 +147,20 @@ golem agent oplog <AGENT_ID> --obfuscate --html report.html
 Serve the viewer with each page obfuscated:
 ```shell
 golem agent oplog <AGENT_ID> --obfuscate --serve
+```
+
+## `agent timeline` and `invocation timeline` — What Happened, in Order
+
+Read what happened in an agent, or in one of its invocations, in oplog order: invocation steps (scheduled or pending, started, returned, finished, failed, settled, cancelled) with their operation and caller, waits, outgoing calls (agent calls, tool calls and HTTP requests), controls with the principal that asked for them (`actor`), and errors. Each entry has its oplog index, its timestamp and its invocation ID (`<agent ID>.<UUID>`), or none for an entry of the agent itself. Invocations can overlap; each call belongs to the invocation that made it, also when other invocations started after it.
+
+```shell
+golem agent timeline <AGENT_ID> [--cursor <CURSOR>]
+golem invocation timeline <INVOCATION_ID> [--cursor <CURSOR>]
+```
+
+Each call reads one page of the oplog and prints its timeline entries. Pass the `cursor` of the output back with `--cursor` to read the next page, until the output has no cursor. A page can have no entries and still have a cursor. In structured formats the output is one `agent.timeline` or `invocation.timeline` document with `entries` and an optional `cursor`; branch on each entry's `kind` (`invocation`, `wait`, `call`, `control` or `error`).
+
+```shell
+golem --format json agent timeline <AGENT_ID>
+golem --format json agent timeline <AGENT_ID> --cursor '<cursor-of-previous-page>'
 ```
