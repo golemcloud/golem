@@ -49,20 +49,21 @@ pub mod extract_component_metadata;
 pub mod gen_bridge;
 pub mod go_inputs;
 pub mod go_toolchain;
+pub mod sizes;
 pub mod task_result_marker;
 pub mod up_to_date_check;
 
-pub async fn build_app(ctx: &BuildContext<'_>) -> anyhow::Result<()> {
+pub async fn build_app(ctx: &BuildContext<'_>) -> anyhow::Result<BTreeSet<ComponentName>> {
     if ctx.should_run_step(AppBuildStep::Check) {
         check_build_tool_requirements(ctx).await?;
     }
 
-    build_app_with_build_plan(ctx).await?;
-
-    Ok(())
+    build_app_with_build_plan(ctx).await
 }
 
-async fn build_app_with_build_plan(ctx: &BuildContext<'_>) -> anyhow::Result<()> {
+async fn build_app_with_build_plan(
+    ctx: &BuildContext<'_>,
+) -> anyhow::Result<BTreeSet<ComponentName>> {
     let explicit_bridge_component_names = ctx
         .application_context()
         .selected_component_names()
@@ -106,6 +107,7 @@ async fn build_app_with_build_plan(ctx: &BuildContext<'_>) -> anyhow::Result<()>
     let mut built_components = BTreeSet::<ComponentName>::new();
     let mut available_guest_bridge_dependencies = BTreeSet::new();
     let mut generated_guest_target_keys = BTreeSet::<BridgeSdkTargetKey>::new();
+    let mut completed_components = BTreeSet::new();
 
     build_components_with_dependency_ordering(
         ctx,
@@ -116,6 +118,7 @@ async fn build_app_with_build_plan(ctx: &BuildContext<'_>) -> anyhow::Result<()>
         &mut pending_components,
         &mut built_components,
         &mut available_guest_bridge_dependencies,
+        &mut completed_components,
     )
     .await?;
 
@@ -204,7 +207,7 @@ async fn build_app_with_build_plan(ctx: &BuildContext<'_>) -> anyhow::Result<()>
         }
     }
 
-    Ok(())
+    Ok(completed_components)
 }
 
 fn target_dependency(target: &BridgeSdkTarget) -> ComponentDependency {
@@ -242,6 +245,7 @@ async fn build_components_with_dependency_ordering(
     pending_components: &mut BTreeSet<ComponentName>,
     built_components: &mut BTreeSet<ComponentName>,
     available_guest_bridge_dependencies: &mut BTreeSet<ComponentDependency>,
+    completed_components: &mut BTreeSet<ComponentName>,
 ) -> anyhow::Result<()> {
     let _indent = if ctx.should_run_step(AppBuildStep::Build) {
         log_action("Building", "components");
@@ -344,6 +348,7 @@ async fn build_components_with_dependency_ordering(
                     .unwrap()
                     .remove(&component_name);
                 build_components(ctx, &component_name).await?;
+                completed_components.insert(component_name.clone());
             }
 
             pending_components.remove(&component_name);

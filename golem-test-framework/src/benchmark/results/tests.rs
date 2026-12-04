@@ -667,6 +667,11 @@ fn unavailable_series_retain_reasons_and_never_contribute_samples() {
             reason: "wrong CPU result".into(),
         },
     );
+    let invalid_reason = InvalidReason::Authentication {
+        route: "/anonymous".into(),
+        status: 403,
+    };
+    recorder.invalidate(invalid_reason.clone());
     let mut result = BenchmarkRunResult::new(run_config());
     result.add_iteration(0, recorder);
     let recorder = BenchmarkRecorder::new();
@@ -685,6 +690,12 @@ fn unavailable_series_retain_reasons_and_never_contribute_samples() {
     assert!(parsed.duration_results.is_empty());
     assert!(parsed.count_results.is_empty());
     assert_eq!(parsed.failure_count(), 1);
+    assert_eq!(parsed.invalid_reasons, vec![invalid_reason.clone()]);
+    assert_eq!(
+        parsed.iteration_results[0].invalid_reasons,
+        vec![invalid_reason]
+    );
+    assert!(parsed.iteration_results[1].invalid_reasons.is_empty());
     assert_eq!(
         parsed.iteration_results[0].non_measurements[&key].reason(),
         "wrong CPU result"
@@ -768,6 +779,91 @@ fn schema_two_requires_harness_version() {
     let mut result = serde_json::to_value(suite_result()).unwrap();
     result.as_object_mut().unwrap().remove("harness_version");
     assert!(serde_json::from_value::<BenchmarkSuiteResult>(result).is_err());
+}
+
+#[test]
+fn console_scopes_invalid_runs_and_keeps_only_valid_performance_rows() {
+    let runs: Vec<_> = [7, 13, 19]
+        .into_iter()
+        .map(|size| RunConfig {
+            size,
+            ..run_config()
+        })
+        .collect();
+    let results = runs
+        .iter()
+        .map(|config| {
+            let recorder = BenchmarkRecorder::new();
+            recorder.duration(
+                &"invocation".into(),
+                Duration::from_millis(config.size as u64),
+            );
+            recorder.count(&"items".into(), config.size as u64);
+            if config.size != 7 {
+                recorder.invalidate(InvalidReason::Authentication {
+                    route: "/anonymous".into(),
+                    status: 403,
+                });
+            }
+            let mut run = BenchmarkRunResult::new(config.clone());
+            run.add_iteration(0, recorder);
+            run
+        })
+        .collect();
+    let mut result = BenchmarkResult {
+        name: "latency".into(),
+        description: String::new(),
+        entry_version: 1,
+        iterations: 1,
+        series_key: "key".into(),
+        measurement_environment: measurement_environment(),
+        ceiling: None,
+        runs,
+        results,
+        run_id: None,
+    };
+    let shown = result.view().to_string();
+    let invalid: Vec<_> = shown
+        .lines()
+        .filter(|line| line.contains("INVALID"))
+        .collect();
+    assert_eq!(invalid.len(), 2);
+    for size in [13, 19] {
+        assert!(
+            invalid
+                .iter()
+                .any(|line| line.contains(&format!("size {size}"))
+                    && line.contains("/anonymous")
+                    && line.contains("403")),
+            "{shown}"
+        );
+    }
+    let (_, tables) = shown.split_once("Results for").unwrap();
+    assert!(tables.contains("7.00ms"), "{shown}");
+    assert!(!tables.contains("13"), "{shown}");
+    assert!(!tables.contains("19"), "{shown}");
+    let saved: BenchmarkResult =
+        serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap(),
+        serde_json::to_value(&result).unwrap()
+    );
+    for run in &saved.results {
+        assert_eq!(
+            run.iteration_results[0].duration_samples[&ResultKey::primary("invocation")],
+            vec![run.run_config.size as f64]
+        );
+    }
+    result.results.remove(0);
+    let shown = result.view().to_string();
+    assert_eq!(
+        shown
+            .lines()
+            .filter(|line| line.contains("INVALID"))
+            .count(),
+        2
+    );
+    assert!(!shown.contains("Results for"), "{shown}");
 }
 
 fn measurement_environment() -> MeasurementEnvironment {
@@ -884,7 +980,7 @@ fn series_identity_uses_only_the_six_contract_inputs() {
     let environment = measurement_environment();
     assert_eq!(
         environment.series_key(HARNESS_VERSION, 3),
-        "9905faa1e871f7cab96a278f371b15b238f7e77b80c04664fb35c371db3e4a24"
+        "9bf68d593be4fe0ef70c350aead67806c9ff4aa414212de513feae815c8a8d9e"
     );
     let key = environment.series_key(1, 3);
     assert_eq!(key, environment.series_key(1, 3));
@@ -1030,6 +1126,12 @@ fn partials_merge_once_with_complete_identity_and_evidence() {
                         let recorder = BenchmarkRecorder::new();
                         if index == 1 {
                             recorder.failure(&"invocation".into(), "failed middle iteration");
+                            if config.size == 7 {
+                                recorder.invalidate(InvalidReason::Authentication {
+                                    route: "/anonymous".into(),
+                                    status: 401,
+                                });
+                            }
                         } else {
                             recorder.duration(
                                 &"invocation".into(),
@@ -1077,6 +1179,14 @@ fn partials_merge_once_with_complete_identity_and_evidence() {
     );
     assert_eq!(merged.artifacts.as_ref().unwrap().fixtures.len(), 4);
     assert_eq!(merged.failure_count(), 3);
+    assert_eq!(merged.invalid_count(), 1);
+    assert_eq!(
+        merged.results[0].results[0].iteration_results[1]
+            .invalid_reasons
+            .len(),
+        1
+    );
+    assert!(merged.results[0].results[1].invalid_reasons.is_empty());
     assert_ne!(
         merged.results[0]
             .measurement_environment

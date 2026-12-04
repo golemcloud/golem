@@ -64,9 +64,9 @@ func init() {
 		time.Sleep(time.Duration(in.Millis) * time.Millisecond)
 		return true
 	})
-	e := b.Ephemeral.Implement(func(id b.ID) *state { return &state{name: id.Name} })
+	e := b.Ephemeral.Implement(func(id b.EphemeralID) *state { return &state{name: id.Name} })
 	e.Handle(b.EphemeralOplog, func(_ *golem.Context[state], in b.OplogIn) uint32 { return oplogHeavy(in) })
-	r := b.RPC.Implement(func(id b.ID) *state { return &state{name: id.Name} })
+	r := b.RPC.Implement(func(id b.RPCID) *state { return &state{name: id.Name} })
 	r.Handle(b.RPCEcho, func(ctx *golem.Context[state], in b.EchoIn) string {
 		return b.Echo.MustCall(b.Agent.Upsert(b.ID{Name: ctx.State.name}), in)
 	})

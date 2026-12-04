@@ -2,7 +2,7 @@ use crate::model::cli_output::{
     CLI_OUTPUT_TYPE_FIELD, StructuredOutput, command_output_type_names,
     focused_command_output_schema, to_structured_output_value, to_structured_output_value_masked,
 };
-use crate::model::deploy::DeployPlanView;
+use crate::model::deploy::{ComponentUploadSize, DeployPlanView, UploadSizes};
 use crate::model::masking::MaskingConfig;
 use golem_common::model::card::{
     CardId, PolymorphicCard, PublicInvocationWalletPin, WalletVersionToken,
@@ -279,6 +279,8 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
     ),
     registry_entry!("BuildResult", "build", arb_build_result),
     registry_entry!("CleanResult", "clean", arb_clean_result),
+    registry_entry!("ConfigListView", "config.list", arb_config_list_result),
+    registry_entry!("ConfigGetView", "config.get", arb_config_get_result),
     registry_entry!("DeployPlanView", "deploy.plan", arb_deploy_plan_result),
     registry_entry!("DeployResultView", "deploy", arb_deploy_result),
     registry_entry!(
@@ -1090,8 +1092,7 @@ fn component_metadata_displays_tools_middlewares_and_files() {
             sample.tools.clone(),
             sample.tool_middlewares.clone(),
         )
-        .with_component_config(
-            Default::default(),
+        .with_component_provision_config(
             golem_common::model::component_metadata::ComponentProvisionConfig {
                 files: sample.files.clone(),
                 ..Default::default()
@@ -1201,30 +1202,170 @@ fn component_metadata_displays_tools_middlewares_and_files() {
 
 #[test]
 fn component_manifest_trace_structured_output_masks_secret_payloads() {
-    let value = hidden_structured_output(crate::model::component::ComponentManifestTraceView {
+    use crate::model::app::{AgentLayerId, ComponentLayerId};
+    use crate::model::cascade::property::Property;
+    use crate::model::cascade::property::map::MapMergeMode;
+    use crate::model::cascade::property::vec::VecMergeMode;
+    use crate::model::masking::Masked;
+
+    let mut field = arb_static_config_field()
+        .new_tree(&mut proptest::test_runner::TestRunner::deterministic())
+        .unwrap()
+        .current();
+    field.fill = json!({"password": "resolved-config-secret"}).into();
+    let mut trace = crate::model::component::ComponentManifestTraceView {
         component_name: golem_common::model::component::ComponentName("component".to_string()),
+        manifest_only: false,
         properties: sample_component_layer_properties(),
         agents: std::collections::BTreeMap::from([(
             golem_common::model::agent::AgentTypeName("Agent".to_string()),
             sample_agent_layer_properties(),
         )]),
-    });
+        resolved_config: Some(vec![field]),
+    };
+    let component_layer = ComponentLayerId::ComponentCommon(trace.component_name.clone());
+    for mode in [
+        MapMergeMode::Upsert,
+        MapMergeMode::Remove,
+        MapMergeMode::Replace,
+    ] {
+        trace.properties.env.apply_layer(
+            &component_layer,
+            None,
+            (
+                mode,
+                indexmap::IndexMap::from([
+                    ("API_TOKEN".into(), "updated-env-secret".into()),
+                    ("PUBLIC_LABEL".into(), "visible-label".into()),
+                ]),
+            ),
+        );
+    }
+    for mode in [VecMergeMode::Prepend, VecMergeMode::Replace] {
+        trace.properties.plugins.apply_layer(
+            &component_layer,
+            None,
+            (
+                mode,
+                vec![crate::model::app_raw::PluginInstallation {
+                    account: None,
+                    name: Some("plugin".into()),
+                    version: Some("1.0.0".into()),
+                    component: None,
+                    installation_name: "plugin".into(),
+                    parameters: std::collections::HashMap::from([(
+                        "token".into(),
+                        "updated-plugin-secret".into(),
+                    )]),
+                }],
+            ),
+        );
+    }
+    let properties = trace.agents.values_mut().next().unwrap();
+    let agent_layer =
+        AgentLayerId::AgentCommon(golem_common::model::agent::AgentTypeName("Agent".into()));
+    for value in [
+        Some(json!({"db": {"password": "updated-config-secret"}, "other": [false, 23, null]})),
+        Some(json!(["replaced-config-secret"])),
+        None,
+    ] {
+        properties.config.apply_layer(&agent_layer, None, value);
+    }
+    let visible =
+        to_structured_output_value_masked(trace.clone(), MaskingConfig::show_secrets()).unwrap();
+    assert_eq!(
+        visible["properties"]["config"]["value"]["db"]["password"],
+        "manifest-config-secret"
+    );
+    assert_eq!(
+        visible["resolvedConfig"][0]["fill"]["password"],
+        "resolved-config-secret"
+    );
+    assert!(visible["properties"].get("configSchema").is_none());
+    assert!(visible["properties"].get("configInputs").is_none());
+    let masked = trace.clone().masked(MaskingConfig::hide_secrets()).unwrap();
+    let yaml_value = serde_yaml::to_value(&masked).unwrap();
+    let yaml_json = serde_json::to_value(yaml_value).unwrap();
+    let value = hidden_structured_output(trace);
 
-    assert_no_plaintext(
-        &value,
-        &[
-            "manifest-config-secret",
-            "manifest-env-secret",
-            "manifest-plugin-secret",
-            "agent-config-secret",
-            "agent-env-secret",
-        ],
+    assert!(COMMAND_OUTPUT_SCHEMA_VALIDATOR.is_valid(&visible));
+    assert!(COMMAND_OUTPUT_SCHEMA_VALIDATOR.is_valid(&value));
+    assert!(value["properties"].get("configSchema").is_none());
+    let secrets = [
+        "manifest-config-secret",
+        "manifest-env-secret",
+        "manifest-plugin-secret",
+        "resolved-config-secret",
+        "agent-config-secret",
+        "agent-env-secret",
+        "updated-env-secret",
+        "updated-plugin-secret",
+        "updated-config-secret",
+        "replaced-config-secret",
+    ];
+    assert_no_plaintext(&value, &secrets);
+    assert_no_plaintext(&yaml_json, &secrets);
+    for secret in secrets {
+        assert!(
+            visible.to_string().contains(secret),
+            "show-secrets lost {secret}"
+        );
+    }
+    assert_eq!(
+        value["properties"]["env"]["value"]["PUBLIC_LABEL"],
+        "visible-label"
     );
     assert!(
         value.to_string().contains("FROM_AGENT"),
         "the agent initial card is not a secret and stays visible"
     );
     assert!(value.to_string().contains("***"));
+}
+
+#[test]
+fn deploy_plan_serializers_use_prepared_upload_sizes() {
+    let diff = empty_deployment_diff();
+    let tools = Default::default();
+    let sizes = UploadSizes::from(BTreeMap::from([
+        (
+            "changed".into(),
+            ComponentUploadSize {
+                wasm_bytes: 137,
+                file_bytes: 19,
+            },
+        ),
+        (
+            "files-only".into(),
+            ComponentUploadSize {
+                wasm_bytes: 0,
+                file_bytes: 23,
+            },
+        ),
+        ("empty-file".into(), ComponentUploadSize::default()),
+    ]));
+    let view = || DeployPlanView {
+        deployment_diff: &diff,
+        tool_publications: &tools,
+        environment_setup: None,
+        upload_sizes: &sizes,
+    };
+    let expected = json!({
+        "components": {
+            "changed": { "wasmBytes": 137, "fileBytes": 19 },
+            "files-only": { "wasmBytes": 0, "fileBytes": 23 },
+            "empty-file": { "wasmBytes": 0, "fileBytes": 0 }
+        },
+        "totalBytes": 179
+    });
+    assert_eq!(
+        serde_json::to_value(view()).unwrap()["uploadSizes"],
+        expected
+    );
+    assert_eq!(
+        to_structured_output_value(view()).unwrap()["uploadSizes"],
+        expected
+    );
+    assert_eq!(hidden_structured_output(view())["uploadSizes"], expected);
 }
 
 #[test]
@@ -1235,6 +1376,7 @@ fn deploy_diff_and_plan_structured_outputs_mask_secret_payloads() {
         deployment_diff: &diff,
         tool_publications: &Default::default(),
         environment_setup: None,
+        upload_sizes: &UploadSizes::default(),
     });
 
     for value in [diff_value, plan_value] {
@@ -1324,10 +1466,13 @@ fn sample_component_view() -> crate::model::component::ComponentView {
                     "API_TOKEN".to_string(),
                     "component-env-secret".to_string(),
                 )]),
-                config: vec![golem_common::model::agent::TypedAgentConfigEntry {
-                    path: vec!["db".to_string(), "password".to_string()],
-                    value: typed_schema_string("component-config-secret"),
-                }],
+                config: vec![
+                    golem_common::model::agent::TypedAgentConfigEntry {
+                        path: vec!["db".to_string(), "password".to_string()],
+                        value: typed_schema_string("component-config-secret"),
+                    }
+                    .into(),
+                ],
                 plugins: vec![golem_common::model::component::InstalledPlugin {
                     installation_id: Default::default(),
                     installation_name: "test-installation".to_string(),
@@ -1514,6 +1659,7 @@ fn sample_agent_type_schema(
         snapshotting: golem_common::model::agent::Snapshotting::Disabled(golem_schema::Empty {}),
         config: vec![golem_common::schema::agent::AgentConfigDeclarationSchema {
             source: golem_common::model::agent::AgentConfigSource::Secret,
+            default_value: None,
             path: vec!["db".to_string(), "password".to_string()],
             value_type: golem_common::schema::SchemaType::string(),
         }],
@@ -1835,6 +1981,10 @@ fn agent_oplog_structured_output_exposes_secret_metadata_without_stdout_bytes() 
                         name: "filesystem".to_string(),
                     },
                     start_index: OplogIndex::from_u64(11),
+                    env_overlay: Some(std::collections::BTreeMap::from([(
+                        "COLUMNS".to_string(),
+                        "132".to_string(),
+                    )])),
                     call_mode: PublicEntityCallMode::Synchronous,
                     operation: Some(PublicEntityInvocationOperation::Tool(
                         PublicToolInvocationOperation {
@@ -3767,7 +3917,34 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
 }
 
 fn arb_build_result() -> OutputDocumentStrategy {
-    serialized_output(any::<bool>().prop_map(|built| crate::model::app::BuildResult { built }))
+    use crate::model::app::{BuildComponentSize, BuildPreset, BuildResult};
+    use golem_common::model::component::ComponentName;
+
+    let preset = prop::collection::vec(
+        ("[a-z-]{1,12}", prop::collection::vec("[a-z-]{1,12}", 1..4))
+            .prop_map(|(layer, selections)| BuildPreset { layer, selections }),
+        0..4,
+    );
+    let component = (
+        "[a-z]{1,8}:[a-z]{1,8}",
+        preset,
+        any::<u64>(),
+        prop::option::of(any::<u64>()),
+        prop_oneof![Just(None), Just(Some(0)), any::<i64>().prop_map(Some)],
+    )
+        .prop_map(
+            |(name, preset, raw_bytes, gzip_bytes, delta_bytes)| BuildComponentSize {
+                component_name: ComponentName(name),
+                preset,
+                raw_bytes,
+                gzip_bytes,
+                delta_bytes,
+            },
+        );
+    serialized_output(
+        (any::<bool>(), prop::collection::vec(component, 0..5))
+            .prop_map(|(built, components)| BuildResult { built, components }),
+    )
 }
 
 fn arb_clean_result() -> OutputDocumentStrategy {
@@ -4120,10 +4297,14 @@ fn arb_agent_config_declaration()
         ],
         proptest::collection::vec(arb_small_string(), 1..3),
         arb_schema_type(),
+        proptest::option::of(
+            arb_small_string().prop_map(golem_common::schema::SchemaValue::String),
+        ),
     )
-        .prop_map(|(source, path, value_type)| {
+        .prop_map(|(source, path, value_type, default_value)| {
             golem_common::schema::agent::AgentConfigDeclarationSchema {
                 source,
+                default_value,
                 path,
                 value_type,
             }
@@ -4941,15 +5122,23 @@ fn arb_public_oplog_entry_attribution()
                         },
                     ),
             ),
+            proptest::option::of(proptest::collection::btree_map(
+                arb_small_string(),
+                arb_small_string(),
+                1..3,
+            )),
         )
-            .prop_map(|(kind, name, start_index, call_mode, operation)| {
-                PublicEntityInvocation {
-                    entity: PublicAgentEntity { kind, name },
-                    start_index: golem_common::model::OplogIndex::from_u64(start_index),
-                    call_mode,
-                    operation,
-                }
-            })
+            .prop_map(
+                |(kind, name, start_index, call_mode, operation, env_overlay)| {
+                    PublicEntityInvocation {
+                        entity: PublicAgentEntity { kind, name },
+                        start_index: golem_common::model::OplogIndex::from_u64(start_index),
+                        env_overlay,
+                        call_mode,
+                        operation,
+                    }
+                },
+            )
     };
 
     prop_oneof![
@@ -6674,16 +6863,19 @@ fn arb_component_manifest_trace_result() -> OutputDocumentStrategy {
         (
             arb_small_string(),
             arb_component_layer_properties(),
+            proptest::option::of(proptest::collection::vec(arb_static_config_field(), 0..4)),
             proptest::collection::btree_map(
                 arb_small_string().prop_map(golem_common::model::agent::AgentTypeName),
                 arb_agent_layer_properties(),
                 0..3,
             ),
         )
-            .prop_map(|(component_name, properties, agents)| {
+            .prop_map(|(component_name, properties, resolved_config, agents)| {
                 crate::model::component::ComponentManifestTraceView {
                     component_name: golem_common::model::component::ComponentName(component_name),
+                    manifest_only: resolved_config.is_none(),
                     properties,
+                    resolved_config,
                     agents,
                 }
             }),
@@ -6701,6 +6893,7 @@ fn arb_agent_layer_id() -> BoxedStrategy<crate::model::app::AgentLayerId> {
         (agent_type(), arb_small_string()).prop_map(|(agent_type, template)| {
             crate::model::app::AgentLayerId::AgentTemplate(agent_type, template)
         }),
+        agent_type().prop_map(crate::model::app::AgentLayerId::AgentPackage),
         agent_type().prop_map(crate::model::app::AgentLayerId::AgentCommon),
         agent_type().prop_map(crate::model::app::AgentLayerId::AgentEnvironmentPresets),
         agent_type().prop_map(crate::model::app::AgentLayerId::AgentCustomPresets),
@@ -6935,23 +7128,6 @@ fn arb_component_layer_properties() -> BoxedStrategy<crate::model::app::Componen
             properties
                 .config
                 .apply_layer(&second_layer_id, selection, Some(config_second));
-            properties
-                .config
-                .apply_layer(&layer_id, selection, Some(json!("replacement")));
-            properties.config_schema.apply_layer(
-                &layer_id,
-                selection,
-                Some(golem_common::schema::ComponentConfigSchema {
-                    schema: golem_common::schema::SchemaGraph::anonymous(
-                        golem_common::schema::SchemaType::string(),
-                    ),
-                    declarations: vec![golem_common::schema::agent::AgentConfigDeclarationSchema {
-                        source: golem_common::model::agent::AgentConfigSource::Local,
-                        path: vec!["generated".to_string()],
-                        value_type: golem_common::schema::SchemaType::string(),
-                    }],
-                }),
-            );
             properties.node_http_routers.apply_layer(
                 &layer_id,
                 selection,
@@ -7328,6 +7504,27 @@ fn arb_agent_type_provision_config()
         arb_polymorphic_card(),
     )
         .prop_map(|(env, config, plugins, files, initial_permission)| {
+            let mut config = config.into_iter().map(golem_common::model::component_metadata::ConfigBinding::from).collect::<Vec<_>>();
+            if let Some(binding) = config.first_mut() {
+                binding.origins.push(
+                    golem_common::model::component_metadata::ConfigBindingOrigin {
+                        value_path: vec!["member".into()],
+                        location: golem_common::model::component_metadata::ConfigOriginLocation::Manifest { file: "golem.yaml".into() },
+                        source_path: vec!["config".into()],
+                        layer: "prod".into(),
+                    },
+                );
+                binding.origins.push(golem_common::model::component_metadata::ConfigBindingOrigin {
+                    value_path: vec![],
+                    location: golem_common::model::component_metadata::ConfigOriginLocation::Package(
+                        golem_common::model::component_metadata::ConfigPackageOrigin {
+                            source: "utilities.golem".into(),
+                            package_digest: "sha256:package-content".into(),
+                        }),
+                    source_path: vec!["agents".into(), "Main".into(), "config".into()],
+                    layer: "package".into(),
+                });
+            }
             golem_common::model::component_metadata::AgentTypeProvisionConfig {
                 env,
                 config,
@@ -7471,17 +7668,95 @@ fn arb_polymorphic_card() -> BoxedStrategy<golem_common::model::card::Polymorphi
         .boxed()
 }
 
+fn arb_static_config_field() -> BoxedStrategy<crate::model::config::StaticConfigFieldView> {
+    (
+        arb_agent_type_name(),
+        proptest::option::of("[a-z]{0,12}"),
+        any::<bool>(),
+    )
+        .prop_map(|(agent, fill, selected)| {
+            use crate::model::config::{StaticConfigFieldView, StaticConfigSource};
+            use golem_common::schema::config::ConfigOrigin;
+            let origin = ConfigOrigin {
+                file: "golem.yaml".into(),
+                path: vec!["config".into(), "local".into(), "label".into()],
+                layer: "environment".into(),
+                package: selected.then(|| {
+                    golem_common::model::component_metadata::ConfigPackageOrigin {
+                        source: "utilities.golem".into(),
+                        package_digest: "sha256:package-content".into(),
+                    }
+                }),
+            };
+            StaticConfigFieldView {
+                component: golem_common::model::component::ComponentName("app:main".into()),
+                agent_type: agent,
+                path: vec!["settings".into(), "label".into()],
+                schema: golem_common::schema::SchemaGraph::anonymous(
+                    golem_common::schema::SchemaType::option(
+                        golem_common::schema::SchemaType::string(),
+                    ),
+                ),
+                fill: serde_json::to_value(fill).unwrap().into(),
+                sources: vec![StaticConfigSource {
+                    path: vec![],
+                    origin: origin.clone(),
+                }],
+                catalog_origin: selected.then_some(origin),
+            }
+        })
+        .boxed()
+}
+
+fn arb_config_list_result() -> OutputDocumentStrategy {
+    proptest::collection::vec(arb_static_config_field(), 0..4)
+        .prop_map(|fields| {
+            to_structured_output_value(crate::model::config::ConfigListView { fields }).unwrap()
+        })
+        .boxed()
+}
+
+fn arb_config_get_result() -> OutputDocumentStrategy {
+    arb_static_config_field()
+        .prop_map(|field| {
+            to_structured_output_value(crate::model::config::ConfigGetView { field }).unwrap()
+        })
+        .boxed()
+}
+
 fn arb_deploy_plan_result() -> OutputDocumentStrategy {
-    any::<bool>()
-        .prop_map(|include_environment_setup| {
+    (
+        any::<bool>(),
+        proptest::collection::btree_map(
+            "[a-z][a-z0-9:-]{0,24}",
+            (0u64..1_000_000_000, 0u64..1_000_000_000),
+            0..5,
+        ),
+    )
+        .prop_map(|(include_environment_setup, sizes)| {
             let deployment_diff = empty_deployment_diff();
             let environment_setup =
                 include_environment_setup.then(crate::model::deploy::EnvironmentSetupPlan::default);
+            let upload_sizes = UploadSizes::from(
+                sizes
+                    .into_iter()
+                    .map(|(name, (wasm_bytes, file_bytes))| {
+                        (
+                            name,
+                            ComponentUploadSize {
+                                wasm_bytes,
+                                file_bytes,
+                            },
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>(),
+            );
             to_structured_output_value_masked(
                 DeployPlanView {
                     deployment_diff: &deployment_diff,
                     tool_publications: &Default::default(),
                     environment_setup: environment_setup.as_ref(),
+                    upload_sizes: &upload_sizes,
                 },
                 MaskingConfig::hide_secrets(),
             )
@@ -8624,7 +8899,7 @@ fn arb_plugin_registration()
 
 fn arb_profile_create_result() -> OutputDocumentStrategy {
     serialized_output((any::<bool>(), arb_small_string(), any::<bool>()).prop_map(
-        |(created, profile, set_active)| crate::model::config::profile::ProfileCreateResult {
+        |(created, profile, set_active)| crate::model::cli_config::profile::ProfileCreateResult {
             created,
             profile: crate::config::ProfileName(profile),
             set_active,
@@ -8639,11 +8914,11 @@ fn arb_profile_get_result() -> OutputDocumentStrategy {
 fn arb_profile_list_result() -> OutputDocumentStrategy {
     serialized_output(
         proptest::collection::vec(arb_profile_view(), 0..5)
-            .prop_map(|profiles| crate::model::config::profile::ProfileListView { profiles }),
+            .prop_map(|profiles| crate::model::cli_config::profile::ProfileListView { profiles }),
     )
 }
 
-fn arb_profile_view() -> BoxedStrategy<crate::model::config::ProfileView> {
+fn arb_profile_view() -> BoxedStrategy<crate::model::cli_config::ProfileView> {
     (
         any::<bool>(),
         arb_small_string(),
@@ -8655,7 +8930,7 @@ fn arb_profile_view() -> BoxedStrategy<crate::model::config::ProfileView> {
     )
         .prop_map(
             |(is_active, name, url, worker_url, allow_insecure, authenticated, default_format)| {
-                crate::model::config::ProfileView {
+                crate::model::cli_config::ProfileView {
                     is_active,
                     name: crate::config::ProfileName(name),
                     url: url.map(|url| url.parse().expect("generated URL should parse")),
@@ -8673,7 +8948,7 @@ fn arb_profile_view() -> BoxedStrategy<crate::model::config::ProfileView> {
 fn arb_profile_switch_result() -> OutputDocumentStrategy {
     serialized_output(
         (any::<bool>(), arb_small_string()).prop_map(|(switched, profile)| {
-            crate::model::config::profile::ProfileSwitchResult {
+            crate::model::cli_config::profile::ProfileSwitchResult {
                 switched,
                 profile: crate::config::ProfileName(profile),
             }
@@ -8684,7 +8959,7 @@ fn arb_profile_switch_result() -> OutputDocumentStrategy {
 fn arb_profile_delete_result() -> OutputDocumentStrategy {
     serialized_output(
         (any::<bool>(), arb_small_string()).prop_map(|(deleted, profile)| {
-            crate::model::config::profile::ProfileDeleteView {
+            crate::model::cli_config::profile::ProfileDeleteView {
                 deleted,
                 profile: crate::config::ProfileName(profile),
             }
@@ -8694,10 +8969,12 @@ fn arb_profile_delete_result() -> OutputDocumentStrategy {
 
 fn arb_profile_config_set_format_result() -> OutputDocumentStrategy {
     serialized_output((any::<bool>(), arb_small_string(), arb_format()).prop_map(
-        |(updated, profile, format)| crate::model::config::profile::ProfileConfigSetFormatResult {
-            updated,
-            profile: crate::config::ProfileName(profile),
-            format,
+        |(updated, profile, format)| {
+            crate::model::cli_config::profile::ProfileConfigSetFormatResult {
+                updated,
+                profile: crate::config::ProfileName(profile),
+                format,
+            }
         },
     ))
 }

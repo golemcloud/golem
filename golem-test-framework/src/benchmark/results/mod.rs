@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::benchmark::config::RunConfig;
-use crate::benchmark::{BenchmarkPartition, BenchmarkRecorder, BenchmarkSuite};
+use crate::benchmark::{BenchmarkPartition, BenchmarkRecorder, BenchmarkSuite, InvalidReason};
 use colored::Colorize;
 use comfy_table::presets::NOTHING;
 use comfy_table::{Attribute, Cell, CellAlignment, ContentArrangement, Table};
@@ -358,6 +358,25 @@ impl Ord for RunConfigView {
     }
 }
 
+impl Display for RunConfigView {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let mut scope = Vec::new();
+        if let Some(cluster_size) = self.cluster_size {
+            scope.push(format!("cluster size {cluster_size}"));
+        }
+        if let Some(length) = self.length {
+            scope.push(format!("length {length}"));
+        }
+        if let Some(size) = self.size {
+            scope.push(format!("size {size}"));
+        }
+        if !scope.is_empty() {
+            write!(f, " ({})", scope.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DurationResultView {
     pub avg: Duration,
@@ -422,11 +441,19 @@ pub struct FailureView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InvalidRunView {
+    config: RunConfigView,
+    reasons: Vec<InvalidReason>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BenchmarkResultView {
     name: String,
     description: String,
     results: HashMap<ResultKey, Vec<BenchmarkResultItemView>>,
     failures: Vec<FailureView>,
+    invalid_runs: Vec<InvalidRunView>,
 }
 
 impl BenchmarkResultView {
@@ -437,6 +464,11 @@ impl BenchmarkResultView {
 
 impl Display for BenchmarkResultView {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        for run in &self.invalid_runs {
+            for reason in &run.reasons {
+                writeln!(f, "INVALID{}: {reason}", run.config)?;
+            }
+        }
         if !self.failures.is_empty() {
             writeln!(
                 f,
@@ -451,27 +483,12 @@ impl Display for BenchmarkResultView {
             )?;
             for failure in &self.failures {
                 let config = &failure.config;
-                let mut scope = Vec::new();
-                if let Some(cluster_size) = config.cluster_size {
-                    scope.push(format!("cluster size {cluster_size}"));
-                }
-                if let Some(length) = config.length {
-                    scope.push(format!("length {length}"));
-                }
-                if let Some(size) = config.size {
-                    scope.push(format!("size {size}"));
-                }
-                let scope = if scope.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", scope.join(", "))
-                };
                 writeln!(
                     f,
                     "{}",
                     format!(
-                        "  {} failed attempts for '{}'{scope}",
-                        failure.count, failure.key
+                        "  {} failed attempts for '{}'{}",
+                        failure.count, failure.key, config
                     )
                     .red()
                 )?;
@@ -862,7 +879,7 @@ pub struct BenchmarkSuiteResult {
 }
 
 /// Bump when the measurement lifecycle or common workload contract changes.
-pub const HARNESS_VERSION: u32 = 2;
+pub const HARNESS_VERSION: u32 = 3;
 
 fn deserialize_schema_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
     let version = u32::deserialize(deserializer)?;
@@ -1513,6 +1530,11 @@ impl BenchmarkSuiteResult {
                 "iteration entry mismatch"
             );
             let run = &entry.results[0];
+            for reason in &run.invalid_reasons {
+                if !result.invalid_reasons.contains(reason) {
+                    result.invalid_reasons.push(reason.clone());
+                }
+            }
             ensure!(
                 run.run_config == result.run_config
                     && entry.iterations > 0
@@ -1586,6 +1608,19 @@ impl BenchmarkSuiteResult {
     /// suite. Non-zero means the run must not be read as a clean measurement.
     pub fn failure_count(&self) -> u64 {
         self.results.iter().map(|r| r.failure_count()).sum()
+    }
+
+    pub fn invalid_count(&self) -> usize {
+        self.results
+            .iter()
+            .map(|entry| {
+                entry
+                    .results
+                    .iter()
+                    .filter(|run| !run.invalid_reasons.is_empty())
+                    .count()
+            })
+            .sum()
     }
 
     pub fn view(&self) -> BenchmarkSuiteResultView {
@@ -1735,6 +1770,13 @@ impl BenchmarkResult {
         self.results.iter().map(|r| r.failure_count()).sum()
     }
 
+    pub fn invalid_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|run| !run.invalid_reasons.is_empty())
+            .count()
+    }
+
     pub fn view(&self) -> BenchmarkResultView {
         let show_cluster_size = self.runs.iter().map(|c| c.cluster_size).unique().count() > 1;
         let show_size = self.runs.iter().map(|c| c.size).unique().count() > 1;
@@ -1752,7 +1794,11 @@ impl BenchmarkResult {
         let mut results: HashMap<ResultKey, Vec<BenchmarkResultItemView>> = HashMap::new();
 
         for key in all_keys {
-            for result in &self.results {
+            for result in self
+                .results
+                .iter()
+                .filter(|result| result.invalid_reasons.is_empty())
+            {
                 let config = RunConfigView {
                     cluster_size: if show_cluster_size {
                         Some(result.run_config.cluster_size)
@@ -1785,6 +1831,7 @@ impl BenchmarkResult {
         }
 
         let mut failures = Vec::new();
+        let mut invalid_runs = Vec::new();
         for result in &self.results {
             let config = RunConfigView {
                 cluster_size: if show_cluster_size {
@@ -1803,6 +1850,12 @@ impl BenchmarkResult {
                     None
                 },
             };
+            if !result.invalid_reasons.is_empty() {
+                invalid_runs.push(InvalidRunView {
+                    config: config.clone(),
+                    reasons: result.invalid_reasons.clone(),
+                });
+            }
             for (key, failure) in result.failures.iter().sorted_by_key(|(k, _)| (*k).clone()) {
                 failures.push(FailureView {
                     config: config.clone(),
@@ -1818,6 +1871,7 @@ impl BenchmarkResult {
             description: self.description.clone(),
             results,
             failures,
+            invalid_runs,
         }
     }
 }
@@ -1825,6 +1879,8 @@ impl BenchmarkResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchmarkRunResult {
     pub run_config: RunConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalid_reasons: Vec<InvalidReason>,
     /// One record per requested iteration; lifecycle failures remain separate.
     pub iteration_results: Vec<IterationResult>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
@@ -1838,6 +1894,8 @@ pub struct BenchmarkRunResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IterationResult {
     pub index: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalid_reasons: Vec<InvalidReason>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub non_measurements: HashMap<ResultKey, super::NonMeasurement>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1876,6 +1934,7 @@ impl BenchmarkRunResult {
     pub fn new(run_config: RunConfig) -> Self {
         Self {
             run_config,
+            invalid_reasons: Vec::new(),
             iteration_results: Vec::new(),
             duration_results: HashMap::new(),
             count_results: HashMap::new(),
@@ -1907,6 +1966,11 @@ impl BenchmarkRunResult {
     }
 
     pub fn add(&mut self, record: BenchmarkRecorder) {
+        for reason in record.invalid_reasons() {
+            if !self.invalid_reasons.contains(&reason) {
+                self.invalid_reasons.push(reason);
+            }
+        }
         for (key, durations) in record.durations() {
             if durations.is_empty() {
                 continue;
@@ -1938,6 +2002,7 @@ impl BenchmarkRunResult {
     pub fn add_iteration(&mut self, index: usize, recorder: BenchmarkRecorder) {
         self.iteration_results.push(IterationResult {
             index,
+            invalid_reasons: recorder.invalid_reasons(),
             non_measurements: recorder.non_measurements(),
             skipped: None,
             duration_samples: recorder
@@ -1963,6 +2028,7 @@ impl BenchmarkRunResult {
         self.iteration_results
             .extend((0..iterations).map(|index| IterationResult {
                 index,
+                invalid_reasons: Vec::new(),
                 non_measurements: HashMap::new(),
                 skipped: Some(reason.to_string()),
                 duration_samples: HashMap::new(),

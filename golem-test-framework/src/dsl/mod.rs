@@ -272,7 +272,6 @@ pub fn component_update(current_revision: ComponentRevision) -> ComponentUpdate 
     ComponentUpdate {
         current_revision,
         package_metadata: None,
-        config_schema: None,
         component_provision_config: None,
         agent_types: None,
         agent_type_provision_config_updates: None,
@@ -1494,13 +1493,26 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
 
     pub fn with_agent_config(mut self, agent_type: &str, config: Vec<AgentConfigEntryDto>) -> Self {
         let entry = self.provision_config_entry_mut(agent_type);
-        entry.config = config;
+        entry.config = config
+            .into_iter()
+            .map(|value| golem_common::model::component::ConfigBindingDto {
+                path: value.path,
+                value: value.value,
+                origins: None,
+            })
+            .collect();
         self
     }
 
     pub fn add_agent_config(mut self, agent_type: &str, config_entry: AgentConfigEntryDto) -> Self {
         let entry = self.provision_config_entry_mut(agent_type);
-        entry.config.push(config_entry);
+        entry
+            .config
+            .push(golem_common::model::component::ConfigBindingDto {
+                path: config_entry.path,
+                value: config_entry.value,
+                origins: None,
+            });
         self
     }
 
