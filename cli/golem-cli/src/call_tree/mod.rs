@@ -20,7 +20,8 @@
 //! read from that entry within one scan allowance of the server, which collects the calls that the
 //! invocation made (the `Start` entries numbered under its index, see `DurableInvocationId`). The
 //! read ends at the invocation's terminal entry, or at its `AgentInvocationSettled` when the
-//! terminal awaits a settlement.
+//! terminal awaits a settlement. A node whose terminal awaits a settlement stays partial until the
+//! walk reads that settlement.
 //!
 //! An awaited call gives its callee's invocation ID from the call's request key and the callee's
 //! fingerprint; a `trigger` and a `schedule` record the callee's invocation ID in their `End`
@@ -95,9 +96,10 @@ pub enum CallTreeNodeState {
     /// of its calls, or before it read whether the callee accepted a trigger or a schedule; the
     /// walk needed an entry larger than its entry limit; the walk did not find the start of the
     /// invocation, and entries of the agent's history expired; the oplog of an awaited callee
-    /// has no start of the invocation that the walk derives for the call; or the oplog of the
+    /// has no start of the invocation that the walk derives for the call; the oplog of the
     /// callee of a trigger or a schedule has no start of the recorded invocation, and the callee
-    /// was created again after the call.
+    /// was created again after the call; or the terminal of the invocation awaits a settlement
+    /// that the oplog does not have yet.
     Partial,
     /// The reader may not read the oplog of the node's agent, or the agent does not exist.
     Opaque,
@@ -369,6 +371,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 CallTreeNodeState::Read
             }
         };
+        // The invocation recorded its result at the export's return, and its background work can
+        // make more calls until its `AgentInvocationSettled`.
+        let mut awaits_settlement = false;
         loop {
             let Ok(page) = self
                 .range_reads
@@ -487,24 +492,15 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                             }
                         }
                     }
-                    // A terminal that awaits no settlement comes after all the work of the
-                    // invocation. An entity body records its own failure, which is not the
-                    // terminal of the invocation.
-                    PublicOplogEntry::AgentInvocationFinished(finished)
-                        if finished.invocation_id == invocation_id.id()
-                            && !finished.awaits_settlement =>
-                    {
-                        return Ok(Ok(CallTreeNodeState::Read));
-                    }
-                    PublicOplogEntry::AgentInvocationFailed(failed)
-                        if failed.invocation_id == invocation_id.id()
-                            && !failed.awaits_settlement
-                            && matches!(
-                                entry.attribution,
-                                PublicOplogEntryAttribution::Agent(_)
-                            ) =>
-                    {
-                        return Ok(Ok(CallTreeNodeState::Read));
+                    PublicOplogEntry::AgentInvocationFinished(_)
+                    | PublicOplogEntry::AgentInvocationFailed(_) => {
+                        match terminal_awaits_settlement(&entry, invocation_id.id()) {
+                            // A terminal that awaits no settlement comes after all the work of
+                            // the invocation.
+                            Some(false) => return Ok(Ok(CallTreeNodeState::Read)),
+                            Some(true) => awaits_settlement = true,
+                            None => {}
+                        }
                     }
                     PublicOplogEntry::AgentInvocationSettled(settled)
                         if settled.invocation_id == invocation_id.id() =>
@@ -523,7 +519,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             };
             let remaining = granted.after(&scan);
             match page.next {
-                None if scan.exhausted => return Ok(Ok(CallTreeNodeState::Partial)),
+                None if scan.exhausted || awaits_settlement => {
+                    return Ok(Ok(CallTreeNodeState::Partial));
+                }
                 None => return Ok(Ok(read(unread))),
                 Some(_) if scan.exhausted || remaining.is_spent() => {
                     return Ok(Ok(CallTreeNodeState::Partial));
@@ -647,6 +645,26 @@ fn started_invocation(
         | PublicAgentInvocation::LoadSnapshot(_)
         | PublicAgentInvocation::ManualUpdate(_) => None,
     }
+}
+
+/// Whether `entry`, the terminal of `invocation_id`, awaits a settlement; `None` when `entry` is not
+/// that terminal. An entity body records its own `AgentInvocationFailed`, which is not the
+/// terminal of the invocation.
+fn terminal_awaits_settlement(
+    entry: &PublicOplogEntryWithIndex,
+    invocation_id: InvocationId,
+) -> Option<bool> {
+    let (id, awaits_settlement) = match &entry.entry {
+        PublicOplogEntry::AgentInvocationFinished(finished) => {
+            (finished.invocation_id, finished.awaits_settlement)
+        }
+        PublicOplogEntry::AgentInvocationFailed(failed) => {
+            (failed.invocation_id, failed.awaits_settlement)
+        }
+        _ => return None,
+    };
+    (id == invocation_id && matches!(entry.attribution, PublicOplogEntryAttribution::Agent(_)))
+        .then_some(awaits_settlement)
 }
 
 /// Turns a refused or missing read into [`Denied`]: the server answers both with the same
