@@ -19,23 +19,21 @@ use crate::base_model::environment::EnvironmentId;
 use crate::base_model::tool::ToolName;
 
 /// The grants of the agent default card. The card manages no cards and carries no token
-/// permission, because its `agent` grant reaches every agent of the environment. Placeholders
-/// appear only in owners: a recipient placeholder admits no principal, and narrowing the card for
-/// its holder makes the holder's exact form the recipient. A tool has no agent to fill `?agent`,
-/// so the tool default card names the tool in its place.
+/// permission, because its `agent` grant reaches every agent of the environment. A tool has no
+/// agent to fill `?agent`, so the tool default card names the tool in its place.
 const DEFAULT_GRANTS: [&str; 12] = [
-    "filesystem(?agent) @ * : * : *",
-    "network(?account) @ * : connect : *",
-    "oplog(?agent) @ * : read : *",
-    "secret(?env) @ * : * : *",
-    "agent(?env) @ * : * : *",
-    "invocation(?env) @ * : cancel : *",
-    "tool(?env) @ * : invoke : *",
-    "kv(?env) @ * : * : *",
-    "blob(?env) @ * : * : *",
-    "rdbms(?env) @ * : * : *",
-    "environment(?env) @ * : * : *",
-    "quota(?env) @ * : reserve : *",
+    "filesystem(?agent) @ ?agent : * : *",
+    "network(?account) @ ?agent : connect : *",
+    "oplog(?agent) @ ?agent : read : *",
+    "secret(?env) @ ?agent : * : *",
+    "agent(?env) @ ?agent : * : *",
+    "invocation(?env) @ ?agent : cancel : *",
+    "tool(?env) @ ?agent : invoke : *",
+    "kv(?env) @ ?agent : * : *",
+    "blob(?env) @ ?agent : * : *",
+    "rdbms(?env) @ ?agent : * : *",
+    "environment(?env) @ ?agent : * : *",
+    "quota(?env) @ ?agent : reserve : *",
 ];
 
 /// The initial card of `holder` when its agent type declares no initial card.

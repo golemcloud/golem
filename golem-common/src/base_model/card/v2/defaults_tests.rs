@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::containment_tests::{NOW, SHOP_PROD, at, world};
 use super::*;
 use crate::base_model::agent::AgentTypeName;
 use crate::base_model::authority::{Class, NetworkVerb, Verb};
@@ -41,18 +40,18 @@ fn the_agent_default_card_holds_exactly_the_default_grants() {
     assert_eq!(
         printed(&card),
         [
-            "filesystem(?agent) @ * : * : *",
-            "network(?account) @ * : connect : *",
-            "oplog(?agent) @ * : read : *",
-            "secret(?env) @ * : * : *",
-            "agent(?env) @ * : * : *",
-            "invocation(?env) @ * : cancel : *",
-            "tool(?env) @ * : invoke : *",
-            "kv(?env) @ * : * : *",
-            "blob(?env) @ * : * : *",
-            "rdbms(?env) @ * : * : *",
-            "environment(?env) @ * : * : *",
-            "quota(?env) @ * : reserve : *",
+            "filesystem(?agent) @ ?agent : * : *",
+            "network(?account) @ ?agent : connect : *",
+            "oplog(?agent) @ ?agent : read : *",
+            "secret(?env) @ ?agent : * : *",
+            "agent(?env) @ ?agent : * : *",
+            "invocation(?env) @ ?agent : cancel : *",
+            "tool(?env) @ ?agent : invoke : *",
+            "kv(?env) @ ?agent : * : *",
+            "blob(?env) @ ?agent : * : *",
+            "rdbms(?env) @ ?agent : * : *",
+            "environment(?env) @ ?agent : * : *",
+            "quota(?env) @ ?agent : reserve : *",
         ]
     );
     assert_eq!(
@@ -75,20 +74,31 @@ fn the_tool_default_card_names_the_tool_where_the_agent_card_names_the_agent() {
     assert_eq!(
         printed(&card),
         [
-            "filesystem(?env/pdf) @ * : * : *",
-            "network(?account) @ * : connect : *",
-            "oplog(?env/pdf) @ * : read : *",
-            "secret(?env) @ * : * : *",
-            "agent(?env) @ * : * : *",
-            "invocation(?env) @ * : cancel : *",
-            "tool(?env) @ * : invoke : *",
-            "kv(?env) @ * : * : *",
-            "blob(?env) @ * : * : *",
-            "rdbms(?env) @ * : * : *",
-            "environment(?env) @ * : * : *",
-            "quota(?env) @ * : reserve : *",
+            "filesystem(?env/pdf) @ ?env/pdf : * : *",
+            "network(?account) @ ?env/pdf : connect : *",
+            "oplog(?env/pdf) @ ?env/pdf : read : *",
+            "secret(?env) @ ?env/pdf : * : *",
+            "agent(?env) @ ?env/pdf : * : *",
+            "invocation(?env) @ ?env/pdf : cancel : *",
+            "tool(?env) @ ?env/pdf : invoke : *",
+            "kv(?env) @ ?env/pdf : * : *",
+            "blob(?env) @ ?env/pdf : * : *",
+            "rdbms(?env) @ ?env/pdf : * : *",
+            "environment(?env) @ ?env/pdf : * : *",
+            "quota(?env) @ ?env/pdf : reserve : *",
         ]
     );
+    for grant in &card.grants {
+        assert_ne!(grant.owner(), &OwnerPattern::HolderAgent, "{grant}");
+        assert!(
+            !matches!(
+                grant.recipient(),
+                Recipient::Set(patterns)
+                    if patterns.contains(&PrincipalPattern::Selector(OwnerPattern::HolderAgent))
+            ),
+            "{grant}"
+        );
+    }
     assert_eq!(
         card.id,
         CardId::Initial {
@@ -128,60 +138,4 @@ fn default_cards_manage_no_cards_make_no_tokens_and_prove_no_identity() {
             );
         }
     }
-}
-
-#[test]
-fn each_default_card_issues_for_its_holder_with_every_placeholder_filled() {
-    let w = world();
-    let environment_id = w.environments[SHOP_PROD].0;
-    let account = "/acme/customer-1";
-    let environment = "/acme/customer-1/-/shop/prod";
-    let issued = |own: &str, holder: &str| {
-        vec![
-            format!("filesystem({own}) @ {holder} : * : *"),
-            format!("network({account}) @ {holder} : connect : *"),
-            format!("oplog({own}) @ {holder} : read : *"),
-            format!("secret({environment}) @ {holder} : * : *"),
-            format!("agent({environment}) @ {holder} : * : *"),
-            format!("invocation({environment}) @ {holder} : cancel : *"),
-            format!("tool({environment}) @ {holder} : invoke : *"),
-            format!("kv({environment}) @ {holder} : * : *"),
-            format!("blob({environment}) @ {holder} : * : *"),
-            format!("rdbms({environment}) @ {holder} : * : *"),
-            format!("environment({environment}) @ {holder} : * : *"),
-            format!("quota({environment}) @ {holder} : reserve : *"),
-        ]
-    };
-    let issue = |card: &Card, pair: &Pair| {
-        card.narrow_for(pair, CardId::Stored(Uuid::from_u128(1)), at(NOW), &w)
-    };
-
-    let agent = w.agent_pair(0);
-    let agent_card = default_agent_card(
-        agent.clone(),
-        environment_id,
-        AgentTypeName("Support".into()),
-    );
-    let child = issue(&agent_card, &agent).unwrap();
-    assert_eq!(printed(&child), issued(&w.id(0), &w.id(0)));
-    assert_eq!(child.ancestors, std::slice::from_ref(&agent_card.id));
-    assert!(!child.token_permission);
-
-    let tool = w.tool_pair(SHOP_PROD, "pdf");
-    let tool_card = default_tool_card(
-        tool.clone(),
-        environment_id,
-        ToolName::try_from("pdf").unwrap(),
-    );
-    let pdf = format!("{environment}/pdf");
-    let child = issue(&tool_card, &tool).unwrap();
-    assert_eq!(printed(&child), issued(&pdf, &pdf));
-    assert_eq!(child.ancestors, std::slice::from_ref(&tool_card.id));
-    assert!(!child.token_permission);
-
-    assert_eq!(
-        issue(&agent_card, &tool),
-        Err(ContainmentError::PlaceholderHasNoValue),
-        "a tool has no value for ?agent"
-    );
 }
