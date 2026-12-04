@@ -83,7 +83,7 @@ fn with_required_static_config<'a, Dsl: TestDsl + ?Sized>(
             ),
         ]);
     } else {
-        config_agent.push(config_entry(&["aliased_nested", "c"], json!(null)));
+        config_agent.push(config_entry(&["aliasedNested", "c"], json!(null)));
         configs.push((
             "SnapshotLoadProbe",
             vec![config_entry(&["marker"], json!("fixture"))],

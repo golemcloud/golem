@@ -107,7 +107,7 @@ impl TestContext for RustTestContext {
         "reveal_held_secret_across_replay_gates"
     }
     fn case_config_path_segment(&self, segment: &str) -> String {
-        ccase!(kebab -> snake, segment)
+        ccase!(kebab -> camel, segment)
     }
 
     fn local_config(&self, value: serde_json::Value) -> Vec<AgentConfigEntryDto> {
@@ -115,21 +115,18 @@ impl TestContext for RustTestContext {
             .as_object()
             .unwrap()
             .iter()
-            .flat_map(|(name, value)| {
-                let name = ccase!(camel -> snake, name);
-                match value.as_object() {
-                    Some(fields) => fields
-                        .iter()
-                        .map(|(field, value)| AgentConfigEntryDto {
-                            path: vec![name.clone(), field.clone()],
-                            value: value.clone().into(),
-                        })
-                        .collect(),
-                    None => vec![AgentConfigEntryDto {
-                        path: vec![name],
+            .flat_map(|(name, value)| match value.as_object() {
+                Some(fields) => fields
+                    .iter()
+                    .map(|(field, value)| AgentConfigEntryDto {
+                        path: vec![name.clone(), field.clone()],
                         value: value.clone().into(),
-                    }],
-                }
+                    })
+                    .collect(),
+                None => vec![AgentConfigEntryDto {
+                    path: vec![name.clone()],
+                    value: value.clone().into(),
+                }],
             })
             .collect()
     }
