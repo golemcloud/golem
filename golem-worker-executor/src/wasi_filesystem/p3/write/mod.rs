@@ -17,7 +17,7 @@ use super::*;
 pub(super) type P3WriteFutureResult =
     wasmtime::Result<Result<(usize, WritePlacement), types::ErrorCode>>;
 
-pub(super) struct FilesystemWriteChunk {
+pub(crate) struct FilesystemWriteChunk {
     result_tx: tokio::sync::oneshot::Sender<(usize, FilesystemWriteResult)>,
     bytes: Bytes,
 }
@@ -29,7 +29,7 @@ pub(super) enum FilesystemWriteFailure {
 
 pub(super) type FilesystemWriteResult = Result<(), FilesystemWriteFailure>;
 
-pub(super) struct FilesystemWriteConsumer {
+pub(crate) struct FilesystemWriteConsumer {
     chunks_tx: Option<tokio::sync::mpsc::UnboundedSender<FilesystemWriteChunk>>,
     pending_chunk: Option<PendingFilesystemWriteChunk>,
 }
@@ -54,7 +54,7 @@ impl PendingFilesystemWriteChunk {
 }
 
 impl FilesystemWriteConsumer {
-    pub(super) fn new(chunks_tx: tokio::sync::mpsc::UnboundedSender<FilesystemWriteChunk>) -> Self {
+    pub(crate) fn new(chunks_tx: tokio::sync::mpsc::UnboundedSender<FilesystemWriteChunk>) -> Self {
         Self {
             chunks_tx: Some(chunks_tx),
             pending_chunk: None,
@@ -63,6 +63,39 @@ impl FilesystemWriteConsumer {
 
     fn cancel(&mut self) {
         self.chunks_tx.take();
+    }
+
+    pub(crate) async fn finish_native(&mut self) -> wasmtime::Result<()> {
+        self.cancel();
+        if let Some(pending) = &mut self.pending_chunk {
+            let outcome = std::future::poll_fn(|cx| pending.poll_result(cx)).await;
+            self.pending_chunk = None;
+            let (_, result) = outcome?;
+            filesystem_write_result_to_wasi(result)?.map_err(wasmtime::Error::from)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn write_native(&mut self, bytes: Bytes) -> wasmtime::Result<usize> {
+        if let Some(pending) = &mut self.pending_chunk {
+            let outcome = std::future::poll_fn(|cx| pending.poll_result(cx)).await;
+            self.pending_chunk = None;
+            let (_, result) = outcome?;
+            filesystem_write_result_to_wasi(result)?.map_err(wasmtime::Error::from)?;
+        }
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        self.chunks_tx
+            .as_ref()
+            .ok_or_else(|| wasmtime::Error::msg("filesystem write stream closed"))?
+            .send(FilesystemWriteChunk { result_tx, bytes })
+            .map_err(|_| wasmtime::Error::msg("filesystem write task dropped"))?;
+        self.pending_chunk = Some(PendingFilesystemWriteChunk { result_rx });
+        let pending = self.pending_chunk.as_mut().unwrap();
+        let outcome = std::future::poll_fn(|cx| pending.poll_result(cx)).await;
+        self.pending_chunk = None;
+        let (written, result) = outcome?;
+        filesystem_write_result_to_wasi(result)?.map_err(wasmtime::Error::from)?;
+        Ok(written)
     }
 }
 
@@ -150,7 +183,7 @@ impl Drop for FilesystemWriteConsumer {
 /// release of its own when the guest ends the stream. The file effect is driven by the input
 /// stream, never by the liveness of the returned result future. The bytes are not recorded:
 /// on replay the guest issues the same writes, which rebuild the agent filesystem.
-pub(super) struct FilesystemWriteTask<Ctx> {
+pub(crate) struct FilesystemWriteTask<Ctx> {
     chunks_rx: tokio::sync::mpsc::UnboundedReceiver<FilesystemWriteChunk>,
     result_tx: tokio::sync::oneshot::Sender<wasmtime::Result<Result<(), types::ErrorCode>>>,
     descriptor: AgentDescriptor,
@@ -163,7 +196,7 @@ pub(super) struct FilesystemWriteTask<Ctx> {
 
 impl<Ctx> FilesystemWriteTask<Ctx> {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
+    pub(crate) fn new(
         chunks_rx: tokio::sync::mpsc::UnboundedReceiver<FilesystemWriteChunk>,
         result_tx: tokio::sync::oneshot::Sender<wasmtime::Result<Result<(), types::ErrorCode>>>,
         descriptor: AgentDescriptor,
@@ -189,9 +222,9 @@ impl<Ctx> FilesystemWriteTask<Ctx>
 where
     Ctx: WorkerCtx,
 {
-    pub(super) async fn run<U: Send + 'static>(
+    pub(crate) async fn run<U: Send + 'static>(
         self,
-        accessor: &Accessor<U, DurableP3<Ctx>>,
+        accessor: &impl crate::durable_host::concurrent::DurableAccess<U, DurableP3<Ctx>>,
     ) -> wasmtime::Result<()> {
         let FilesystemWriteTask {
             mut chunks_rx,
@@ -239,7 +272,7 @@ pub(super) async fn wait_filesystem_task_result(
 }
 
 async fn run_streaming_filesystem_write<Ctx: WorkerCtx, U: Send + 'static>(
-    accessor: &Accessor<U, DurableP3<Ctx>>,
+    accessor: &impl crate::durable_host::concurrent::DurableAccess<U, DurableP3<Ctx>>,
     chunks_rx: &mut tokio::sync::mpsc::UnboundedReceiver<FilesystemWriteChunk>,
     descriptor: &AgentDescriptor,
     mut placement: WritePlacement,
@@ -250,35 +283,20 @@ async fn run_streaming_filesystem_write<Ctx: WorkerCtx, U: Send + 'static>(
     // Safe park: each chunk is guest-produced stream data.
     while let Some(mut chunk) = activity.park(chunks_rx.recv()).await {
         let written_len = if result.is_ok() {
-            let generation_handle = filesystem_generation::<Ctx, U>(accessor);
-            let operation = descriptor.with_node(|node| match node {
-                OpenNode::File(file) => {
-                    route_stream_chunk(&generation_handle, file, placement, chunk.bytes.clone())
+            match write_stream_chunk(
+                accessor,
+                descriptor,
+                &mut placement,
+                order,
+                chunk.bytes.clone(),
+            )
+            .await?
+            {
+                Ok(written) => written,
+                Err(error) => {
+                    result = Err(FilesystemWriteFailure::Guest(error));
+                    0
                 }
-                OpenNode::Directory(_) => Err(types::ErrorCode::BadDescriptor.into()),
-            });
-            match operation {
-                Ok(operation) => match order
-                    .effect(operation)
-                    .await
-                    .map_err(wasmtime::Error::from)??
-                {
-                    Ok((written, next)) => {
-                        placement = next;
-                        written
-                    }
-                    Err(error) => {
-                        result = Err(FilesystemWriteFailure::Guest(error));
-                        0
-                    }
-                },
-                Err(error) => match error.downcast() {
-                    Ok(error) => {
-                        result = Err(FilesystemWriteFailure::Guest(error));
-                        0
-                    }
-                    Err(error) => return Err(error),
-                },
             }
         } else {
             0
@@ -299,6 +317,47 @@ async fn run_streaming_filesystem_write<Ctx: WorkerCtx, U: Send + 'static>(
     }
 
     filesystem_write_result_to_wasi(result)
+}
+
+/// The ordered write of one chunk, shared by guest consumers and native writers. The caller
+/// releases the acknowledgement at the next delivery point, after observing this result.
+pub(crate) async fn write_stream_chunk<Ctx: WorkerCtx, U: Send + 'static>(
+    accessor: &impl crate::durable_host::concurrent::DurableAccess<U, DurableP3<Ctx>>,
+    descriptor: &AgentDescriptor,
+    placement: &mut WritePlacement,
+    order: &mut StreamOrder,
+    bytes: Bytes,
+) -> wasmtime::Result<Result<usize, types::ErrorCode>> {
+    let generation = filesystem_generation::<Ctx, U>(accessor);
+    if !descriptor.with_node(|node| matches!(node, OpenNode::File(_))) {
+        return Ok(Err(types::ErrorCode::BadDescriptor));
+    }
+    let descriptor = descriptor.clone();
+    let at = *placement;
+    let operation = async move {
+        let result = generation
+            .call_when_ready(|handle| {
+                descriptor.with_node(|node| match node {
+                    OpenNode::File(file) => {
+                        agent_filesystem::write(handle, file, at, bytes.clone())
+                    }
+                    OpenNode::Directory(_) => unreachable!("write stream must hold a file"),
+                })
+            })
+            .await;
+        p3_agent_write_result(result, at)
+    };
+    match order
+        .effect(operation)
+        .await
+        .map_err(wasmtime::Error::from)??
+    {
+        Ok((written, next)) => {
+            *placement = next;
+            Ok(Ok(written))
+        }
+        Err(error) => Ok(Err(error)),
+    }
 }
 
 pub(super) fn filesystem_write_result_to_wasi(

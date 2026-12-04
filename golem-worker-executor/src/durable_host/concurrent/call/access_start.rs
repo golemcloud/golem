@@ -506,7 +506,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// Authorizes a new call before its immutable `Start`. Recorded calls, including incomplete
     /// repairs, keep their recorded decision. Initiation owns the check even if the guest cancels.
     pub(crate) async fn start_authorized_access<T, D, Ctx>(
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         function_type: DurableFunctionType,
         mut options: AccessClaimOptions,
@@ -521,8 +521,10 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     {
         let (check, receive) = AccessPermissionCheck::new(targets);
         options.permission_check = Some(check);
-        let call = Self::start_access_with_options(store, get_ctx, function_type, options, request)
-            .await?;
+        let call = store
+            .start_call(get_ctx, function_type, options, request)
+            .await
+            .map_err(wasmtime::Error::from_anyhow)?;
         let decision = receive.await.map_err(|_| {
             WorkerExecutorError::runtime("durable call start lost its authorization decision")
         })?;
@@ -917,7 +919,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             get_ctx,
             function_type,
             claim_options,
-            build_request,
+            async move |context| Ok(build_request(context).await?),
             None,
             None,
             false,
@@ -965,11 +967,33 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
+        Self::start_context_with_authority_options(
+            store,
+            get_ctx,
+            request,
+            function_type,
+            AccessClaimOptions::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn start_context_with_authority_options<T, D, Ctx>(
+        store: &(impl DurableAccess<T, D> + ?Sized),
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        request: Pair::Req,
+        function_type: DurableFunctionType,
+        options: AccessClaimOptions,
+    ) -> anyhow::Result<Self>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+    {
         Self::start_access_with_options_and_span_builder(
             store,
             get_ctx,
             function_type,
-            AccessClaimOptions::default(),
+            options,
             async move |_| Ok(request),
             None,
             None,
@@ -978,7 +1002,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         .await
     }
 
-    async fn start_access_with_options_and_span_builder<T, D, Ctx, F>(
+    pub(crate) async fn start_access_with_options_and_span_builder<T, D, Ctx, F>(
         store: &(impl DurableAccess<T, D> + ?Sized),
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         function_type: DurableFunctionType,
@@ -992,7 +1016,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         T: 'static,
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
-        F: AsyncFnOnce(AccessStartContext) -> Result<Pair::Req, WorkerExecutorError>,
+        F: AsyncFnOnce(AccessStartContext) -> anyhow::Result<Pair::Req>,
     {
         Self::start_context_with_capture_and_span_builder(
             store,
@@ -1030,7 +1054,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             get_ctx,
             function_type,
             AccessClaimOptions::default(),
-            build_request,
+            async move |context, captured| Ok(build_request(context, captured).await?),
             None,
             None,
             false,
@@ -1056,7 +1080,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ctx: WorkerCtx,
         C: FnMut(&mut DurableWorkerCtx<Ctx>) -> R + Send + 'static,
         R: Send + 'static,
-        F: AsyncFnOnce(AccessStartContext, Option<R>) -> Result<Pair::Req, WorkerExecutorError>,
+        F: AsyncFnOnce(AccessStartContext, Option<R>) -> anyhow::Result<Pair::Req>,
     {
         // Capture the immutable task-context snapshot synchronously, before the first await. The
         // store window of the start validates it against worker state and moves the owner into

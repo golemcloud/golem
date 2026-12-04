@@ -224,6 +224,41 @@ impl<Ctx: WorkerCtx> EntitySettlementContext<Ctx> {
 pub(crate) trait DurableAccess<T: 'static, D: HasData + ?Sized>: Sync {
     fn with<R>(&self, f: impl FnOnce(ContextWindow<'_, T>) -> R) -> R;
 
+    fn deliver_completion(
+        &self,
+        mut delivery: CompletionDelivery,
+    ) -> impl Future<Output = Result<(), WorkerExecutorError>> + Send {
+        async move {
+            delivery.prepare_host_delivery(None).await?;
+            delivery.delivered();
+            Ok(())
+        }
+    }
+
+    /// Initiates a call with this runtime's cancellation ownership. Guest access retains the
+    /// host-owned initiation handshake; native access uses its reconstruction-owned future.
+    fn start_call<Ctx, Pair, P>(
+        &self,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        function_type: DurableFunctionType,
+        options: AccessClaimOptions,
+        request: Pair::Req,
+    ) -> impl Future<Output = anyhow::Result<DurableCallSession<Pair, P>>> + Send
+    where
+        Ctx: WorkerCtx,
+        Pair: HostPayloadPair,
+        P: DropPolicy,
+        D: 'static,
+    {
+        DurableCallSession::start_context_with_options(
+            self,
+            get_ctx,
+            function_type,
+            options,
+            async move |_| Ok(request),
+        )
+    }
+
     fn custom_invocation_scope(&self)
     -> Result<Option<CustomInvocationScope>, WorkerExecutorError>;
 
@@ -256,6 +291,37 @@ impl<T: 'static, D: HasData + ?Sized> DurableAccess<T, D> for Accessor<T, D> {
                 data: access.data_mut(),
             })
         })
+    }
+
+    async fn deliver_completion(
+        &self,
+        delivery: CompletionDelivery,
+    ) -> Result<(), WorkerExecutorError> {
+        delivery.deliver_at_accessor_terminal(self).await
+    }
+
+    async fn start_call<Ctx, Pair, P>(
+        &self,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        function_type: DurableFunctionType,
+        options: AccessClaimOptions,
+        request: Pair::Req,
+    ) -> anyhow::Result<DurableCallSession<Pair, P>>
+    where
+        Ctx: WorkerCtx,
+        Pair: HostPayloadPair,
+        P: DropPolicy,
+        D: 'static,
+    {
+        DurableCallSession::start_access_with_options(
+            self,
+            get_ctx,
+            function_type,
+            options,
+            request,
+        )
+        .await
+        .map_err(Into::into)
     }
 
     fn custom_invocation_scope(
@@ -329,6 +395,57 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
             .ctx
             .lock()
             .expect("shared durable context mutex poisoned"))
+    }
+
+    pub(crate) fn with_custom_scope(&self, scope: Option<CustomInvocationScope>) -> Self {
+        Self {
+            ctx: self.ctx.clone(),
+            custom_invocation_scope: scope,
+        }
+    }
+
+    pub(crate) fn current_custom_scope(&self) -> Option<CustomInvocationScope> {
+        self.custom_invocation_scope
+    }
+
+    pub(crate) fn p3(&self) -> NativeP3Context<Ctx> {
+        NativeP3Context(self.clone())
+    }
+}
+
+/// The same native context projected onto the shared Preview 3 operations.
+pub(crate) struct NativeP3Context<Ctx: WorkerCtx>(pub(crate) SharedDurableContext<Ctx>);
+
+impl<Ctx: WorkerCtx> Clone for NativeP3Context<Ctx> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<Ctx: WorkerCtx> DurableAccess<Ctx, crate::durable_host::p3::DurableP3<Ctx>>
+    for NativeP3Context<Ctx>
+{
+    fn with<R>(&self, f: impl FnOnce(ContextWindow<'_, Ctx>) -> R) -> R {
+        self.0.with_worker_ctx(|ctx| f(ContextWindow { data: ctx }))
+    }
+
+    fn custom_invocation_scope(
+        &self,
+    ) -> Result<Option<CustomInvocationScope>, WorkerExecutorError> {
+        Ok(self.0.current_custom_scope())
+    }
+
+    fn call_invocation_id<C: WorkerCtx>(
+        &self,
+        get_ctx: fn(&mut Ctx) -> &mut DurableWorkerCtx<C>,
+        observed_by_custom_invocation: bool,
+    ) -> Result<Option<golem_common::model::oplog::DurableInvocationId>, WorkerExecutorError> {
+        self.0
+            .call_invocation_id(get_ctx, observed_by_custom_invocation)
+    }
+
+    fn runtime_activity(&self) -> Option<wasmtime::component::RuntimeActivityId> {
+        None
     }
 }
 

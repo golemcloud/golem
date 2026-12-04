@@ -133,6 +133,7 @@ struct TestToolDeployment {
 
 #[derive(Default)]
 pub struct TestEnvironmentStateService {
+    retry_policies: RwLock<Vec<NamedRetryPolicy>>,
     environment_owners: RwLock<HashMap<EnvironmentId, EnvironmentOwnerPattern>>,
     environment_owner_calls: AtomicUsize,
     environment_owner_failures: AtomicUsize,
@@ -172,6 +173,10 @@ pub struct TestEnvironmentStateService {
 }
 
 impl TestEnvironmentStateService {
+    pub fn set_retry_policies(&self, policies: Vec<NamedRetryPolicy>) {
+        *self.retry_policies.write().unwrap() = policies;
+    }
+
     pub fn set_environment_owner(&self, id: EnvironmentId, owner: EnvironmentOwnerPattern) {
         self.environment_owners.write().unwrap().insert(id, owner);
     }
@@ -498,7 +503,7 @@ impl EnvironmentStateService for TestEnvironmentStateService {
         &self,
         _environment_id: EnvironmentId,
     ) -> Result<Vec<NamedRetryPolicy>, WorkerExecutorError> {
-        Ok(Vec::new())
+        Ok(self.retry_policies.read().unwrap().clone())
     }
 
     async fn get_live_tool_deployment_state(

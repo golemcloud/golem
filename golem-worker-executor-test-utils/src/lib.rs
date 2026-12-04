@@ -96,12 +96,10 @@ use golem_common::model::entity::{
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::invocation_context::{InvocationContextStack, SpanId};
-use golem_common::model::oplog::host_functions::P3RandomRandomGetRandomU64;
 use golem_common::model::oplog::{
-    AgentError, DurableFunctionType, HostRequestNoInput, HostResponse,
-    HostResponseEntityInvocation, HostResponseP3HttpClientConsumeBodyChunk, HostResponseRandomU64,
-    OplogEntry, OplogPayload, PayloadId, RawOplogPayload, SnapshotAssistedUpdateDetails,
-    host_functions::HostFunctionName, types::ObjectMetadata,
+    AgentError, DurableFunctionType, HostResponse, HostResponseEntityInvocation,
+    HostResponseP3HttpClientConsumeBodyChunk, OplogEntry, OplogPayload, PayloadId, RawOplogPayload,
+    SnapshotAssistedUpdateDetails, host_functions::HostFunctionName, types::ObjectMetadata,
     types::SerializableEntityBodyExecution, types::SerializableP3HttpBodyChunk,
     types::SerializableToolOperationTerminal,
 };
@@ -147,7 +145,7 @@ use golem_worker_executor::model::{
     AgentConfig, ExecutionStatus, HydratedUpdate, LastError, TrapType,
 };
 use golem_worker_executor::native_tool::{
-    NativeToolAdapter, NativeToolCatalog, NativeToolRegistration,
+    NativeFileOptions, NativeToolAdapter, NativeToolCatalog, NativeToolRegistration,
 };
 use golem_worker_executor::preview2::golem::agent::host::{
     HostInvocation, HostWasmRpc, Invocation, RpcError, WasmRpc,
@@ -4012,11 +4010,36 @@ type NativeTestContext = golem_worker_executor::native_tool::NativeToolContext<T
 #[golem_native_tool::tool_definition(version = "1.0.0")]
 trait NativeDurableHelper {
     async fn touch(&self, context: &mut NativeTestContext) -> golem_native_tool::HostResult<()>;
+    async fn custom_receipt(
+        &self,
+        context: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<String>;
+    async fn http_then_receipt(
+        &self,
+        context: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<String>;
+    async fn filesystem_rights(
+        &self,
+        context: &mut NativeTestContext,
+    ) -> golem_native_tool::HostResult<String>;
+    async fn cancel_http(
+        &self,
+        context: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<u16>;
     async fn head(
         &self,
         context: &mut NativeTestContext,
         uri: String,
     ) -> golem_native_tool::HostResult<u16>;
+    async fn exchange(
+        &self,
+        context: &mut NativeTestContext,
+        uri: String,
+        body: String,
+    ) -> golem_native_tool::HostResult<String>;
     async fn scratch(
         &self,
         context: &mut NativeTestContext,
@@ -4031,20 +4054,49 @@ pub struct NativeScratchProbe {
 
 struct NativeDurableHelperImpl(Arc<AtomicUsize>, Option<Arc<NativeScratchProbe>>);
 
+#[derive(golem_common::schema::IntoSchema, FromSchema)]
+struct NativeNonce {
+    purpose: String,
+    value: u64,
+}
+
 impl NativeDurableHelperImpl {
     async fn next_nonce(&self, ctx: &mut NativeTestContext) -> anyhow::Result<u64> {
+        let input = NativeNonce {
+            purpose: "owner-nonce".to_string(),
+            value: 17,
+        };
         let response = ctx
-            .durable_call::<P3RandomRandomGetRandomU64>(
-                HostRequestNoInput {},
+            .custom_durable_call(
+                "test:native::next-nonce",
                 DurableFunctionType::ReadLocal,
-                async |_, _| {
-                    self.0.fetch_add(1, Ordering::SeqCst);
-                    Ok(HostResponseRandomU64 {
-                        value: Uuid::new_v4().as_u128() as u64,
-                    })
+                &input,
+                async |body, _, _| {
+                    let value = body
+                        .custom_durable_call(
+                            "test:native::nonce-effect",
+                            DurableFunctionType::ReadLocal,
+                            &input,
+                            async |_, _, _| {
+                                self.0.fetch_add(1, Ordering::SeqCst);
+                                Ok(Ok::<_, String>(Uuid::new_v4().as_u128() as u64))
+                            },
+                        )
+                        .await?
+                        .map_err(anyhow::Error::msg)?;
+                    body.get_environment().await?;
+                    Ok(Ok::<_, String>(NativeNonce {
+                        purpose: input.purpose.clone(),
+                        value,
+                    }))
                 },
             )
-            .await?;
+            .await?
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            response.purpose == input.purpose,
+            "custom payload lost its purpose"
+        );
         Ok(response.value)
     }
 }
@@ -4053,7 +4105,167 @@ impl NativeDurableHelperImpl {
 impl NativeDurableHelper for NativeDurableHelperImpl {
     async fn touch(&self, ctx: &mut NativeTestContext) -> golem_native_tool::HostResult<()> {
         self.next_nonce(ctx).await?;
+        ctx.get_environment().await?;
         Ok(())
+    }
+
+    async fn custom_receipt(
+        &self,
+        ctx: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let receipt = ctx.custom_durable_call(
+            "test:native::custom-receipt",
+            DurableFunctionType::WriteRemote,
+            &uri,
+            async |body, _, key| {
+                let nonce = self.next_nonce(body).await?;
+                let uri: axum::http::Uri = uri.parse()?;
+                let mut peer = tokio::net::TcpStream::connect(uri.authority().unwrap().as_str()).await?;
+                peer.write_all(format!(
+                    "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\nIdempotency-Key: {}\r\nX-Native-Nonce: {}\r\n\r\n",
+                    uri.path(), uri.authority().unwrap(), key.value, nonce,
+                ).as_bytes()).await?;
+                let mut response = Vec::new();
+                peer.read_to_end(&mut response).await?;
+                anyhow::ensure!(response.ends_with(b"receipt-29"), "custom peer did not return its receipt");
+                body.get_environment().await?;
+                Ok(Ok::<_, String>(NativeNonce {
+                    purpose: key.value.to_string(), value: nonce,
+                }))
+            },
+        ).await?.map_err(anyhow::Error::msg)?;
+        // A completed outer replay skips all of its children, but not the next root call.
+        ctx.get_environment().await?;
+        let next = self.next_nonce(ctx).await?;
+        Ok(format!("{}|{}|{}", receipt.purpose, receipt.value, next))
+    }
+
+    async fn http_then_receipt(
+        &self,
+        ctx: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<String> {
+        let status = ctx
+            .custom_durable_call(
+                "test:native::custom-http",
+                DurableFunctionType::WriteRemote,
+                &uri,
+                async |body, _, _| {
+                    Ok(Ok::<_, String>(
+                        self.head(body, format!("{uri}/inside")).await?,
+                    ))
+                },
+            )
+            .await?
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(status == 204);
+        self.custom_receipt(ctx, uri).await
+    }
+
+    async fn cancel_http(
+        &self,
+        ctx: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<u16> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let live = ctx.is_live();
+        let request = axum::http::Request::builder()
+            .uri(format!("{uri}/cancel"))
+            .body(bytes::Bytes::new())?;
+        tokio::select! {
+            biased;
+            result = ctx.send_http(request, None) => anyhow::bail!("cancelled request returned: {}", result.is_ok()),
+            signal = async {
+                if live {
+                    let uri: axum::http::Uri = uri.parse()?;
+                    let mut peer = tokio::net::TcpStream::connect(uri.authority().unwrap().as_str()).await?;
+                    peer.write_all(b"GET /cancel-control HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await?;
+                    let mut response = Vec::new();
+                    peer.read_to_end(&mut response).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            } => signal?,
+        }
+        ctx.get_environment().await?;
+        self.head(ctx, format!("{uri}/after")).await
+    }
+
+    async fn filesystem_rights(
+        &self,
+        ctx: &mut NativeTestContext,
+    ) -> golem_native_tool::HostResult<String> {
+        use wasmtime_wasi::p3::bindings::filesystem::types::ErrorCode;
+
+        let path = "native-rights.txt";
+        match ctx
+            .open_file(
+                path,
+                NativeFileOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(mut file) => {
+                file.write_at(0, bytes::Bytes::from_static(b"rights-17"))
+                    .await?;
+            }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<WorkerExecutorError>(),
+                    Some(WorkerExecutorError::PermissionDenied { .. })
+                ) =>
+            {
+                return Ok("denied".into());
+            }
+            Err(error) => return Err(error),
+        }
+        let read_only = ctx
+            .open_file(
+                path,
+                NativeFileOptions {
+                    read: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        match read_only.write_via_stream(None).await {
+            Err(error) => {
+                anyhow::ensure!(matches!(
+                    error.downcast_ref::<ErrorCode>(),
+                    Some(ErrorCode::NotPermitted)
+                ))
+            }
+            Ok(_) => anyhow::bail!("read-only descriptor accepted a write"),
+        }
+        let write_only = ctx
+            .open_file(
+                path,
+                NativeFileOptions {
+                    write: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        match write_only.read_via_stream(0).await {
+            Err(error) => {
+                anyhow::ensure!(matches!(
+                    error.downcast_ref::<ErrorCode>(),
+                    Some(ErrorCode::NotPermitted)
+                ))
+            }
+            Ok(_) => anyhow::bail!("write-only descriptor accepted a read"),
+        }
+        let mut reader = read_only.read_via_stream(0).await?;
+        anyhow::ensure!(reader.read(100).await? == "rights-17");
+        Ok("descriptor-rights-enforced".into())
     }
 
     async fn head(
@@ -4061,7 +4273,62 @@ impl NativeDurableHelper for NativeDurableHelperImpl {
         ctx: &mut NativeTestContext,
         uri: String,
     ) -> golem_native_tool::HostResult<u16> {
-        ctx.test_bodyless_http_head(uri.parse()?).await
+        let response = ctx
+            .send_http(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::HEAD)
+                    .uri(uri)
+                    .body(bytes::Bytes::new())?,
+                None,
+            )
+            .await?
+            .map_err(|error| anyhow!("HTTP: {error:?}"))?;
+        anyhow::ensure!(response.response.version() == axum::http::Version::HTTP_11);
+        anyhow::ensure!(response.response.extensions().is_empty());
+        Ok(response.response.status().as_u16())
+    }
+
+    async fn exchange(
+        &self,
+        ctx: &mut NativeTestContext,
+        uri: String,
+        body: String,
+    ) -> golem_native_tool::HostResult<String> {
+        let response = ctx
+            .send_http(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri(uri)
+                    .header("te", "trailers")
+                    .header("content-length", body.len())
+                    .body(bytes::Bytes::from(body))?,
+                None,
+            )
+            .await?;
+        match response {
+            Ok(response) => {
+                anyhow::ensure!(response.response.version() == axum::http::Version::HTTP_11);
+                anyhow::ensure!(
+                    response
+                        .trailers
+                        .as_ref()
+                        .is_none_or(|trailers| !trailers.contains_key("connection"))
+                );
+                Ok(format!(
+                    "{}|{}|{}",
+                    response.response.status().as_u16(),
+                    String::from_utf8(response.response.into_body().to_vec())?,
+                    response
+                        .trailers
+                        .as_ref()
+                        .and_then(|trailers| trailers.get("x-native-trailer"))
+                        .map(|value| value.to_str())
+                        .transpose()?
+                        .unwrap_or("none")
+                ))
+            }
+            Err(error) => Ok(format!("error:{error:?}")),
+        }
     }
 
     async fn scratch(
@@ -4073,15 +4340,42 @@ impl NativeDurableHelper for NativeDurableHelperImpl {
         let live = ctx.is_live();
         let probe = self.1.as_ref().expect("native scratch probe configured");
         let path = "native-owner-scratch.txt";
-        let written = ctx
-            .create_file(path, value.as_bytes().to_vec().into())
+        let file = ctx
+            .open_file(
+                path,
+                golem_worker_executor::native_tool::NativeFileOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    exclusive: true,
+                    ..Default::default()
+                },
+            )
             .await?;
+        let mut writer = file.write_via_stream(Some(0)).await?;
+        let split = value.len() / 3;
+        let first = writer
+            .write(value.as_bytes()[..split].to_vec().into())
+            .await?;
+        let second = writer
+            .write(value.as_bytes()[split..].to_vec().into())
+            .await?;
+        writer.finish().await?;
         anyhow::ensure!(
-            written == value.len() as u64,
+            first + second == value.len(),
             "scratch write was incomplete"
         );
         probe.barrier.wait().await;
-        let observed = String::from_utf8(ctx.read_file(path, 0, 65).await?.to_vec())?;
+        let mut reader = file.read_via_stream(0).await?;
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = reader.read(17003).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let observed = String::from_utf8(bytes)?;
         probe
             .reads
             .lock()
@@ -4139,6 +4433,55 @@ impl NativeTestTool for NativeTestToolImpl {
 
         if !reads_counter && is_live {
             self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        if let Some(uri) = mode.strip_prefix("filesystem-overlap:") {
+            let observed = {
+                let file = ctx
+                    .open_file(
+                        "native-overlap.txt",
+                        golem_worker_executor::native_tool::NativeFileOptions {
+                            read: true,
+                            write: true,
+                            create: true,
+                            exclusive: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                let mut writer = file.write_via_stream(None).await?;
+                writer
+                    .write(bytes::Bytes::from_static(b"native-prefix/"))
+                    .await?;
+                let mut reader = file.read_via_stream(0).await?;
+                let mut bytes = reader.read(100).await?.to_vec();
+                anyhow::ensure!(bytes == b"native-prefix/");
+                ctx.send_http(
+                    axum::http::Request::get(uri).body(bytes::Bytes::new())?,
+                    None,
+                )
+                .await?
+                .map_err(|error| anyhow!("filesystem handover HTTP: {error:?}"))?;
+                loop {
+                    let chunk = reader.read(7).await?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                writer
+                    .write(bytes::Bytes::from_static(b"native-tail-731"))
+                    .await?;
+                writer.finish().await?;
+                bytes
+            };
+            let stdout = stdout.as_mut().expect("native filesystem stdout");
+            stdout
+                .write(ctx, observed)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            stdout.finish(ctx).await.map_err(anyhow::Error::msg)?;
+            return Ok(());
         }
 
         if mode == "upgrade-pressure" {

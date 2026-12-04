@@ -730,6 +730,7 @@ static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 struct RegistryState {
     admission: Admission,
+    resident: bool,
     /// Outstanding leases, including replay calls and internal cleanup. Sealing or invalidating
     /// admission does not release them; they must drain before the generation is deleted.
     calls: usize,

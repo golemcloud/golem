@@ -382,6 +382,8 @@ pub(crate) struct BegunCall<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx
 /// by the invocation id the records carry (see [`InvocationIdSource`]).
 #[derive(Default)]
 pub(crate) struct AccessClaimOptions {
+    /// User-defined function name for a direct native custom invocation.
+    pub(crate) custom_function_name: Option<String>,
     /// The function of the `Start` a tool invocation records instead of its accepted entity
     /// invocation `Start` when it rejects the call before dispatch. Replay claims either one, as a
     /// historical reconstruction claim.
@@ -435,6 +437,13 @@ impl AccessPermissionCheck {
 }
 
 impl AccessClaimOptions {
+    fn function_name<Pair: HostPayloadPair>(&self) -> HostFunctionName {
+        match &self.custom_function_name {
+            Some(name) => HostFunctionName::Custom(name.clone()),
+            None => Pair::HOST_FUNCTION_NAME,
+        }
+    }
+
     fn authorizes_incomplete_repair(&self, entity_parent: Option<OplogIndex>) -> bool {
         // Entity lineage records ancestry, not a protocol parent. An explicit owner must
         // decide repair even when its index happens to equal the entity's Start.

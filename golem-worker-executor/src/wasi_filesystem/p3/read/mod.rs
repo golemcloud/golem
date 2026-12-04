@@ -39,20 +39,28 @@ impl FileReadCursor {
         interrupt: FilesystemInterruptSignal,
     ) -> FilesystemResult<impl Future<Output = FilesystemResult<Bytes>> + Send + 'static + use<>>
     {
-        let call = self.descriptor.with_node(|node| match node {
-            OpenNode::File(file) => agent_filesystem::read_file(
-                generation_handle,
-                file,
-                agent_filesystem::ReadRange {
-                    offset: self.offset,
-                    length,
-                },
-            )
-            .map_err(|error| p3_agent_error(AgentFilesystemError::Access(error))),
-            OpenNode::Directory(_) => Err(types::ErrorCode::BadDescriptor.into()),
-        })?;
+        if !self
+            .descriptor
+            .with_node(|node| matches!(node, OpenNode::File(_)))
+        {
+            return Err(types::ErrorCode::BadDescriptor.into());
+        }
+        let descriptor = self.descriptor.clone();
+        let generation = generation_handle.clone();
+        let range = agent_filesystem::ReadRange {
+            offset: self.offset,
+            length,
+        };
         Ok(observe_p3_filesystem(interrupt, async move {
-            call.await.map_err(p3_agent_error)
+            generation
+                .call_when_ready(|handle| {
+                    descriptor.with_node(|node| match node {
+                        OpenNode::File(file) => agent_filesystem::read_file(handle, file, range),
+                        OpenNode::Directory(_) => unreachable!("read cursor must hold a file"),
+                    })
+                })
+                .await
+                .map_err(p3_agent_error)
         }))
     }
 
@@ -100,6 +108,13 @@ enum ReadStream {
 }
 
 impl FilesystemReadProducer {
+    pub(crate) fn empty() -> Self {
+        Self {
+            buffered: Bytes::new(),
+            stream: ReadStream::Ended,
+        }
+    }
+
     /// The producer of a stream whose first bytes are `buffered`, with later reads demanded
     /// through `demands`.
     pub fn new(buffered: Bytes, demands: tokio::sync::mpsc::Sender<ReadDemand>) -> Self {
@@ -109,6 +124,31 @@ impl FilesystemReadProducer {
                 demands,
                 pending: None,
             },
+        }
+    }
+
+    pub(crate) async fn read_native(&mut self, length: usize) -> wasmtime::Result<Bytes> {
+        if length == 0 {
+            return Ok(Bytes::new());
+        }
+        if !self.buffered.is_empty() {
+            return Ok(self.take_buffered(length));
+        }
+        match std::future::poll_fn(|cx| self.poll_reply(cx, length.min(FILESYSTEM_READ_CHUNK_SIZE)))
+            .await?
+        {
+            ReadReply::Data(bytes) => {
+                self.buffered = bytes;
+                Ok(self.take_buffered(length))
+            }
+            ReadReply::End => {
+                self.stream = ReadStream::Ended;
+                Ok(Bytes::new())
+            }
+            ReadReply::Failed(error) => {
+                self.stream = ReadStream::Ended;
+                Err(error)
+            }
         }
     }
 
@@ -242,9 +282,9 @@ impl<Ctx: WorkerCtx> FilesystemReadTask<Ctx> {
         }
     }
 
-    pub async fn run<U: Send + 'static>(
+    pub(crate) async fn run<U: Send + 'static>(
         self,
-        accessor: &Accessor<U, DurableP3<Ctx>>,
+        accessor: &impl crate::durable_host::concurrent::DurableAccess<U, DurableP3<Ctx>>,
     ) -> wasmtime::Result<()> {
         let FilesystemReadTask {
             mut demands,

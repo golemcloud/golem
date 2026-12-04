@@ -327,7 +327,7 @@ pub(super) struct ReplayRequestBodyDrain<Ctx> {
 }
 
 impl<Ctx> ReplayRequestBodyDrain<Ctx> {
-    fn new(
+    pub(super) fn new(
         body: UnsyncBoxBody<Bytes, ErrorCode>,
         recorded_body: Option<ReplayedRequestBodyRecording>,
         result_tx: oneshot::Sender<Result<(), ErrorCode>>,
@@ -353,7 +353,10 @@ impl<Ctx> ReplayRequestBodyDrain<Ctx>
 where
     Ctx: WorkerCtx,
 {
-    async fn run<U: 'static>(self, accessor: &Accessor<U, DurableP3<Ctx>>) -> wasmtime::Result<()> {
+    pub(super) async fn run<U: 'static>(
+        self,
+        accessor: &impl crate::durable_host::concurrent::DurableAccess<U, DurableP3<Ctx>>,
+    ) -> wasmtime::Result<()> {
         let Self {
             body,
             recorded_body,

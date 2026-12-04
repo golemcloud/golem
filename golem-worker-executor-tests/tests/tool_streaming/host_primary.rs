@@ -14,22 +14,22 @@
 
 use super::builtin_tools_and_generated_clients::NativePrimaryDisposalGate;
 use super::standalone_fixture::BaselineOwnerComponentService;
+use super::support::{ToolCallerFixture, native_streaming_definition};
 use super::*;
 use golem_common::model::durable_stream::StreamConsumerObservation;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::OplogPayload;
-use golem_common::model::oplog::payload::types::{
-    SerializableHttpMethod, SerializableP3HttpRequestBodyFrame,
-};
+use golem_common::model::oplog::payload::types::SerializableHttpMethod;
 use golem_common::model::oplog::{
-    AgentError, DurableStreamEventSummary, DurableStreamOutcome,
-    HostRequestP3HttpClientRequestBodyFrame, HostRequestP3HttpClientSend, OplogErrorKind,
+    AgentError, DurableStreamEventSummary, DurableStreamOutcome, HostRequestP3HttpClientSend,
+    OplogErrorKind,
 };
 use golem_common::model::type_id::TypeId;
+use golem_common::model::{NamedRetryPolicy, Predicate, PredicateValue, RetryPolicy};
 use golem_common::schema::IntoSchema;
 use golem_test_framework::dsl::invocation_session::resume_attach;
-use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::{OplogRules, OplogView};
+use golem_test_framework::local_http::{LocalHttpServer, RawHttpServer, read_request_headers};
+use golem_test_framework::oplog::{Count, OplogRules, OplogView};
 use golem_worker_executor::services::oplog::OplogReadError;
 use golem_worker_executor_test_utils::StoredOplogView;
 use golem_worker_executor_test_utils::Teardown;
@@ -37,6 +37,7 @@ use golem_worker_executor_test_utils::assert_worker_error;
 use golem_worker_executor_test_utils::scheduler_storage_decorator::SchedulerStorageDecorator;
 use serde_json::{Value, json};
 use test_r::{test, timeout};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const REFUSED_INPUT: &str = "missing oplog entries in range [901079..=901080]";
 const REFUSED_STATUS: &str = "missing oplog entries in range [901077..=901078]";
@@ -49,6 +50,12 @@ struct ScratchInput {
 #[derive(IntoSchema)]
 struct HeadInput {
     uri: String,
+}
+
+#[derive(IntoSchema)]
+struct ExchangeInput {
+    uri: String,
+    body: String,
 }
 
 #[derive(IntoSchema)]
@@ -970,7 +977,11 @@ async fn standalone_native_scratch_is_isolated_and_rebuilt_for_concurrent_owners
     });
     fixture.overrides.native_scratch_probe = Some(probe.clone());
     let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
-    let values = ["owner-A-short", "owner-B-distinct-long"];
+    let inputs = [
+        "owner-A-short".repeat(6000),
+        "owner-B-distinct-long".repeat(7100),
+    ];
+    let values = [inputs[0].as_str(), inputs[1].as_str()];
     let mut calls = Vec::new();
     let mut gates = Vec::new();
     let mut sessions = Vec::new();
@@ -1020,10 +1031,12 @@ async fn standalone_native_scratch_is_isolated_and_rebuilt_for_concurrent_owners
         let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
         let file_checks = history.starts_of("filesystem::permissions::check");
         let stored = executor.stored_oplog(&call.owned.agent_id).await;
+        assert_eq!(file_checks.len(), 2, "open and read each check authority");
         assert_eq!(
-            file_checks.len(),
-            2,
-            "the read and write each check authority"
+            history
+                .starts_of("filesystem::types::descriptor::write-via-stream")
+                .len(),
+            1
         );
         for check in file_checks {
             assert!(
@@ -1208,7 +1221,10 @@ async fn native_http_crash(
                 }
                 (
                     axum::http::StatusCode::MULTI_STATUS,
-                    [("x-native-head", "asymmetric-207")],
+                    [
+                        ("x-native-head", "asymmetric-207"),
+                        ("content-length", "123"),
+                    ],
                 )
             }
         }
@@ -1428,25 +1444,950 @@ async fn native_http_crash(
     let request =
         HostRequestP3HttpClientSend::from_value(sends[0].1.request.as_ref().unwrap().value())?;
     assert_eq!(request.request.method, SerializableHttpMethod::Head);
-    let frames = history
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::HostStreamFrame(frame) if frame.parent_start_index == sends[0].0 => {
-                Some(frame)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(frames.len(), 1);
-    let frame = HostRequestP3HttpClientRequestBodyFrame::from_value(frames[0].payload.value())?;
-    assert!(matches!(
-        frame.frame,
-        SerializableP3HttpRequestBodyFrame::End
-    ));
     assert_eq!(
         history.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
         1
     );
+    OplogShape::of(&history).assert_settled();
+    Ok(())
+}
+
+async fn native_helper_setup(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+) -> anyhow::Result<StandaloneSetup> {
+    let StandaloneSetup {
+        mut fixture,
+        executor,
+    } = StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let mut deployment = native_deployment_state(
+        fixture.context.account_id,
+        "ToolStreamingCaller",
+        native_streaming_tool_metadata(),
+        native_test_tool_metadata(),
+    );
+    standalone_fixture::rebind_to_baseline(&mut deployment, fixture.tools.component.id);
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        Some(deployment),
+    );
+    drop(executor);
+    fixture.overrides.configure = Some(Arc::new(|config| {
+        config.oplog.max_operations_before_commit = 1;
+    }));
+    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
+    Ok(StandaloneSetup { fixture, executor })
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn native_custom_incomplete_outer_reuses_its_key_and_reexecutes_nested_calls(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_custom_recovery(last_unique_id, deps, provider, caller, false, false).await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn native_custom_completed_outer_skips_nested_effects_without_shifting_the_next_call(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_custom_recovery(last_unique_id, deps, provider, caller, true, false).await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn native_custom_http_keeps_the_next_incomplete_roots_key_stable(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_custom_recovery(last_unique_id, deps, provider, caller, false, true).await
+}
+
+async fn native_custom_recovery(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    completed: bool,
+    http_child: bool,
+) -> anyhow::Result<()> {
+    let (attempts, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let effects = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+    let http_sends = Arc::new(AtomicUsize::new(0));
+    let release = CancellationToken::new();
+    let server = RawHttpServer::serve(attempts.clone(), {
+        let effects = effects.clone();
+        let http_sends = http_sends.clone();
+        let release = release.clone();
+        move |mut stream| {
+            let attempts = attempts.clone();
+            let effects = effects.clone();
+            let http_sends = http_sends.clone();
+            let release = release.clone();
+            async move {
+                let request = String::from_utf8(read_request_headers(&mut stream).await?)?;
+                if request.starts_with("HEAD /receipt/inside ") {
+                    http_sends.fetch_add(1, Ordering::SeqCst);
+                    stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await?;
+                    return Ok(());
+                }
+                let header = |name: &str| -> anyhow::Result<String> {
+                    request.lines().filter_map(|line| line.split_once(':'))
+                        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value.trim().to_string())
+                        .ok_or_else(|| anyhow::anyhow!("missing header {name}"))
+                };
+                let attempt = (header("idempotency-key")?, header("x-native-nonce")?);
+                effects.lock().unwrap().insert(attempt.0.clone());
+                attempts.send(Ok(attempt))?;
+                if !completed { release.cancelled().await; }
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nreceipt-29").await?;
+                Ok(())
+            }
+        }
+    }).await?;
+    let StandaloneSetup { fixture, executor } =
+        native_helper_setup(last_unique_id, deps, provider, caller).await?;
+    let call = executor.standalone_tool(
+        &fixture.tools.component,
+        TypeId::try_from(2_u32).unwrap(),
+        "native-durable-helper",
+        if http_child {
+            "http-then-receipt"
+        } else {
+            "custom-receipt"
+        },
+        &IdempotencyKey::fresh(),
+        HeadInput {
+            uri: format!("http://127.0.0.1:{}/receipt", server.port()),
+        }
+        .into_typed_schema_value()?,
+    )?;
+    let mut success =
+        completed.then(|| executor.gate_next_agent_invocation_success(&call.owned.agent_id));
+    let session = call.attach(&executor).await?;
+    let first = within(
+        SETTLE_TIMEOUT,
+        "the custom side effect before its durable result",
+        received.recv(),
+    )
+    .await?
+    .unwrap()?;
+    if let Some(gate) = &mut success {
+        within(
+            SETTLE_TIMEOUT,
+            "the custom result before invocation completion",
+            gate.entered(),
+        )
+        .await?;
+        assert_eq!(executor.native_test_helper_effect_count(), 2);
+        let stopped = executor
+            .signal_simulated_crash(&call.owned.agent_id)
+            .await?;
+        gate.abort_as_restart();
+        stopped.await?;
+    } else {
+        assert_eq!(executor.native_test_helper_effect_count(), 1);
+    }
+    let previous_effects = if completed {
+        0
+    } else {
+        executor.native_test_helper_effect_count()
+    };
+    let executor = if completed {
+        executor
+    } else {
+        executor.restart(Teardown::Drop).await?
+    };
+    release.cancel();
+    let result = within(
+        SETTLE_TIMEOUT,
+        "the native custom action after reconstruction",
+        call.result(&executor),
+    )
+    .await??;
+    drop(session);
+    let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
+        anyhow::bail!("missing custom result");
+    };
+    let PublicExternalToolResult::Success(result) =
+        PublicExternalToolResult::try_from(result).map_err(anyhow::Error::msg)?
+    else {
+        anyhow::bail!("failed custom result");
+    };
+    let text = String::from_value(result.result.unwrap().value())?;
+    let fields: Vec<_> = text.split('|').collect();
+    assert_eq!(fields[0], first.0);
+    assert_eq!(
+        effects.lock().unwrap().len(),
+        1,
+        "repair must retain the external idempotency key"
+    );
+    assert_eq!(
+        previous_effects + executor.native_test_helper_effect_count(),
+        if completed { 2 } else { 3 },
+        "completed custom bodies are skipped; incomplete custom bodies run again in full"
+    );
+    if completed {
+        assert_eq!(fields[1], first.1);
+        assert!(
+            received.try_recv().is_err(),
+            "completed outer replay must not contact the peer"
+        );
+    } else {
+        let repaired = received.try_recv().unwrap()?;
+        assert_eq!(
+            repaired.0, first.0,
+            "whole-body repair must retain the outer key"
+        );
+        assert_eq!(fields[1], repaired.1);
+    }
+    let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    assert_eq!(history.starts_of("test:native::custom-receipt").len(), 1);
+    assert_eq!(
+        history.starts_of("test:native::nonce-effect").len(),
+        if completed { 2 } else { 3 }
+    );
+    assert_eq!(http_sends.load(Ordering::SeqCst), usize::from(http_child));
+    assert_eq!(
+        history.starts_of("http::client::send").len(),
+        usize::from(http_child)
+    );
+    OplogShape::of(&history).assert_settled();
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn native_filesystem_enforces_descriptor_rights_before_and_after_reconstruction(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_filesystem_rights(last_unique_id, deps, provider, caller, true).await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn native_filesystem_refuses_an_owner_without_filesystem_access(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_filesystem_rights(last_unique_id, deps, provider, caller, false).await
+}
+
+async fn native_filesystem_rights(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    allowed: bool,
+) -> anyhow::Result<()> {
+    let StandaloneSetup { fixture, executor } =
+        native_helper_setup(last_unique_id, deps, provider, caller).await?;
+    if allowed {
+        let mut deployment = native_deployment_state(
+            fixture.context.account_id,
+            "ToolStreamingCaller",
+            native_streaming_tool_metadata(),
+            native_test_tool_metadata(),
+        );
+        standalone_fixture::rebind_to_baseline(&mut deployment, fixture.tools.component.id);
+        super::support::set_tool_filesystem_access(
+            &mut deployment,
+            "native-durable-helper",
+            ToolFilesystemAccess::Allowed,
+        );
+        fixture.environment.set_tool_deployment(
+            fixture.context.default_environment_id,
+            fixture.tools.component.id,
+            fixture.tools.component.revision,
+            Some(deployment),
+        );
+    }
+    let call = executor.standalone_tool(
+        &fixture.tools.component,
+        TypeId::try_from(2_u32).unwrap(),
+        "native-durable-helper",
+        "filesystem-rights",
+        &IdempotencyKey::fresh(),
+        EmptyInput {}.into_typed_schema_value()?,
+    )?;
+    let mut success = executor.gate_next_agent_invocation_success(&call.owned.agent_id);
+    let session = call.attach(&executor).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the native descriptor rights checks",
+        success.entered(),
+    )
+    .await?;
+    let stopped = executor
+        .signal_simulated_crash(&call.owned.agent_id)
+        .await?;
+    success.abort_as_restart();
+    stopped.await?;
+    let result = session.result().await?;
+    let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
+        anyhow::bail!("missing filesystem result");
+    };
+    let PublicExternalToolResult::Success(result) =
+        PublicExternalToolResult::try_from(result).map_err(anyhow::Error::msg)?
+    else {
+        anyhow::bail!("failed filesystem result");
+    };
+    assert_eq!(
+        result.result.unwrap().value(),
+        &SchemaValue::String(
+            if allowed {
+                "descriptor-rights-enforced"
+            } else {
+                "denied"
+            }
+            .into()
+        )
+    );
+    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    OplogShape::of(&history).assert_settled();
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn native_filesystem_shares_order_with_overlapping_guest_invocations_and_reconstructs(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let release = CancellationToken::new();
+    let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = RawHttpServer::serve(requests.clone(), {
+        let release = release.clone();
+        move |mut stream| {
+            let requests = requests.clone();
+            let release = release.clone();
+            async move {
+                let head = String::from_utf8(read_request_headers(&mut stream).await?)?;
+                requests.send(Ok(head))?;
+                release.cancelled().await;
+                // The connection from the destroyed executor is allowed to be gone.
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                Ok(())
+            }
+        }
+    })
+    .await?;
+    let uri = format!("http://127.0.0.1:{}/handover", server.port());
+    let fixture = ToolCallerFixture::start(
+        deps,
+        last_unique_id,
+        caller,
+        TestExecutorOverrides {
+            native_tool_metadata: Some(native_streaming_definition()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let mut deployment = native_deployment_state(
+        fixture.context.account_id,
+        "ConcurrentStreamingCaller",
+        native_streaming_tool_metadata(),
+        native_test_tool_metadata(),
+    );
+    for bindings in deployment.tool_bindings.values_mut() {
+        bindings
+            .get_mut(&ToolName::try_from("native-streaming").unwrap())
+            .unwrap()
+            .filesystem_access = ToolFilesystemAccess::Allowed;
+    }
+    fixture.deploy(deployment);
+    let agent = agent_key!("ConcurrentStreamingCaller", "native-file-overlap");
+    let owner = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
+        .await?;
+    let key = IdempotencyKey::fresh();
+    fixture
+        .executor
+        .invoke_agent_with_key(
+            &fixture.caller,
+            &agent,
+            &key,
+            "native_filesystem_roundtrip",
+            data_value!(uri.clone()),
+        )
+        .await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the native stream before owner loss",
+        received.recv(),
+    )
+    .await?
+    .unwrap()?;
+    assert_eq!(fixture.executor.native_test_effect_count(), 1);
+    let executor = fixture.executor.restart(Teardown::Drop).await?;
+    let before: String = executor
+        .invoke_and_await_agent(&fixture.caller, &agent, "edit_native_file", data_value!())
+        .await?
+        .into_typed()?;
+    assert_eq!(before, "native-prefix/");
+    release.cancel();
+    let final_bytes: String = executor
+        .invoke_and_await_agent_with_key(
+            &fixture.caller,
+            &agent,
+            &key,
+            "native_filesystem_roundtrip",
+            data_value!(uri),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(final_bytes, "native-prefix/guest-29/native-tail-731");
+    let effects = executor.native_test_effect_count();
+    assert_eq!(
+        effects, 0,
+        "reconstruction must not repeat the live-only effect"
+    );
+    let executor = executor.restart(Teardown::Drop).await?;
+    let reconstructed: String = executor
+        .invoke_and_await_agent(&fixture.caller, &agent, "read_native_file", data_value!())
+        .await?
+        .into_typed()?;
+    assert_eq!(reconstructed, final_bytes);
+    assert_eq!(executor.native_test_effect_count(), effects);
+    let history = executor.get_oplog(&owner, OplogIndex::INITIAL).await?;
+    // Invocations overlap here, so their Started and Finished entries need not alternate.
+    OplogRules::of(&history)
+        .calls_pair_up()
+        .invocation_starts(Count::exactly(4))
+        .finished(Count::exactly(4))
+        .failed(Count::exactly(0))
+        .each_invocation_finished(Count::exactly(1))
+        .finished_then_settled()
+        .settled(Count::exactly(4))
+        .check();
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_native_http_cancel_keeps_context_usable_and_replays_a_bodyless_http10_response(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let arrived = CancellationToken::new();
+    let finished = Arc::new(AtomicUsize::new(0));
+    let sends = Arc::new(AtomicUsize::new(0));
+    let (errors, mut failures) = tokio::sync::mpsc::unbounded_channel::<anyhow::Result<()>>();
+    let server = RawHttpServer::serve(errors, {
+        let arrived = arrived.clone();
+        let finished = finished.clone();
+        let sends = sends.clone();
+        move |mut stream| {
+            let arrived = arrived.clone();
+            let finished = finished.clone();
+            let sends = sends.clone();
+            async move {
+                let request = read_request_headers(&mut stream).await?;
+                let request = String::from_utf8(request)?;
+                if request.starts_with("GET /cancel ") {
+                    sends.fetch_add(1, Ordering::SeqCst);
+                    arrived.cancel();
+                    let mut discarded = Vec::new();
+                    stream.read_to_end(&mut discarded).await?;
+                } else if request.starts_with("GET /cancel-control ") {
+                    arrived.cancelled().await;
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+                } else {
+                    anyhow::ensure!(request.starts_with("HEAD /after "), "unexpected request: {request}");
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    stream.write_all(b"HTTP/1.0 304 Native Cache Hit\r\nContent-Length: 999\r\nConnection: close\r\n\r\n").await?;
+                }
+                Ok(())
+            }
+        }
+    }).await?;
+    let StandaloneSetup { fixture, executor } =
+        native_helper_setup(last_unique_id, deps, provider, caller).await?;
+    let call = executor.standalone_tool(
+        &fixture.tools.component,
+        TypeId::try_from(2_u32).unwrap(),
+        "native-durable-helper",
+        "cancel-http",
+        &IdempotencyKey::fresh(),
+        HeadInput {
+            uri: format!("http://127.0.0.1:{}", server.port()),
+        }
+        .into_typed_schema_value()?,
+    )?;
+    let mut success = executor.gate_next_agent_invocation_success(&call.owned.agent_id);
+    let session = call.attach(&executor).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the native handler after cancelling its HTTP future",
+        success.entered(),
+    )
+    .await?;
+    let stopped = executor
+        .signal_simulated_crash(&call.owned.agent_id)
+        .await?;
+    success.abort_as_restart();
+    stopped.await?;
+    let result = session.result().await?;
+    let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
+        anyhow::bail!("missing native HTTP cancellation result");
+    };
+    let PublicExternalToolResult::Success(result) =
+        PublicExternalToolResult::try_from(result).map_err(anyhow::Error::msg)?
+    else {
+        anyhow::bail!("native HTTP cancellation failed");
+    };
+    assert_eq!(u16::from_value(result.result.unwrap().value())?, 304);
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        finished.load(Ordering::SeqCst),
+        1,
+        "the completed HEAD must not reach the transport on replay"
+    );
+    assert!(failures.try_recv().is_err());
+    let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    let sends = history.starts_of("http::client::send");
+    assert_eq!(sends.len(), 2);
+    assert_eq!(history.call(sends[0].oplog_index).cancellations.len(), 1);
+    OplogShape::of(&history).assert_settled();
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_native_http_status_retry_reuses_nonempty_request_body_and_key(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_http_status_retry(last_unique_id, deps, provider, caller, false).await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_native_http_exhausted_status_retry_returns_latest_body(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_http_status_retry(last_unique_id, deps, provider, caller, true).await
+}
+
+async fn native_http_status_retry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    exhaust: bool,
+) -> anyhow::Result<()> {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = LocalHttpServer::serve(Router::new().route(
+        "/retry",
+        post({
+            let requests = requests.clone();
+            move |headers: http::HeaderMap, body: Bytes| {
+                let requests = requests.clone();
+                async move {
+                    let attempt = {
+                        let mut requests = requests.lock().unwrap();
+                        requests.push((headers["idempotency-key"].clone(), body));
+                        requests.len()
+                    };
+                    let status = if exhaust || attempt < 3 {
+                        http::StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        http::StatusCode::OK
+                    };
+                    (status, format!("attempt-{attempt}"))
+                }
+            }
+        }),
+    ))
+    .await?;
+    let StandaloneSetup { fixture, executor } =
+        native_helper_setup(last_unique_id, deps, provider, caller).await?;
+    fixture
+        .environment
+        .set_retry_policies(vec![NamedRetryPolicy {
+            name: "native-status".into(),
+            priority: 100,
+            predicate: Predicate::PropEq {
+                property: "status-code".into(),
+                value: PredicateValue::Integer(503),
+            },
+            policy: RetryPolicy::CountBox {
+                max_retries: 2,
+                inner: Box::new(RetryPolicy::Immediate),
+            },
+        }]);
+    let call = executor.standalone_tool(
+        &fixture.tools.component,
+        TypeId::try_from(2_u32).unwrap(),
+        "native-durable-helper",
+        "exchange",
+        &IdempotencyKey::fresh(),
+        ExchangeInput {
+            uri: server.url("/retry"),
+            body: "retry-body/17/not-empty".into(),
+        }
+        .into_typed_schema_value()?,
+    )?;
+    let result = call.result(&executor).await?;
+    let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
+        anyhow::bail!("missing retry result");
+    };
+    let PublicExternalToolResult::Success(result) =
+        PublicExternalToolResult::try_from(result).map_err(anyhow::Error::msg)?
+    else {
+        anyhow::bail!("failed retry result");
+    };
+    assert_eq!(
+        result.result.unwrap().value(),
+        &SchemaValue::String(format!(
+            "{}|attempt-3|none",
+            if exhaust { 503 } else { 200 }
+        ))
+    );
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|request| request.0 == requests[0].0 && request.1 == "retry-body/17/not-empty"));
+    }
+    let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    assert_eq!(history.starts_of("http::client::send").len(), 1);
+    OplogShape::of(&history).assert_settled();
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_native_http_transport_retry_and_exhaustion_preserve_the_request(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (errors, mut failures) = tokio::sync::mpsc::unbounded_channel::<anyhow::Result<()>>();
+    let server = RawHttpServer::serve(errors, {
+        let attempts = attempts.clone();
+        move |mut stream| {
+            let attempts = attempts.clone();
+            async move {
+                let mut request = read_request_headers(&mut stream).await?;
+                let body_start = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                    .ok_or_else(|| anyhow::anyhow!("missing HTTP request head"))? + 4;
+                let head = String::from_utf8(request[..body_start].to_vec())?;
+                let header = |name: &str| -> anyhow::Result<&str> {
+                    head.lines().filter_map(|line| line.split_once(':'))
+                        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value.trim())
+                        .ok_or_else(|| anyhow::anyhow!("missing header {name}"))
+                };
+                let length: usize = header("content-length")?.parse()?;
+                let remaining = body_start + length - request.len();
+                let mut tail = vec![0; remaining];
+                stream.read_exact(&mut tail).await?;
+                request.extend_from_slice(&tail);
+                let exhausted = head.starts_with("POST /exhaust ");
+                let attempt = {
+                    let mut attempts = attempts.lock().unwrap();
+                    attempts.push((exhausted, header("idempotency-key")?.to_string(), request[body_start..].to_vec()));
+                    attempts.iter().filter(|request| request.0 == exhausted).count()
+                };
+                if !exhausted && attempt == 3 {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nrecovered-29").await?;
+                }
+                // Closing before response headers exercises the real transport error path.
+                Ok(())
+            }
+        }
+    }).await?;
+    let StandaloneSetup { fixture, executor } =
+        native_helper_setup(last_unique_id, deps, provider, caller).await?;
+    fixture
+        .environment
+        .set_retry_policies(vec![NamedRetryPolicy {
+            name: "native-transport".into(),
+            priority: 100,
+            predicate: Predicate::PropEq {
+                property: "error-type".into(),
+                value: PredicateValue::Text("transient".into()),
+            },
+            policy: RetryPolicy::CountBox {
+                max_retries: 2,
+                inner: Box::new(RetryPolicy::Immediate),
+            },
+        }]);
+    for exhausted in [false, true] {
+        let call = executor.standalone_tool(
+            &fixture.tools.component,
+            TypeId::try_from(2_u32).unwrap(),
+            "native-durable-helper",
+            "exchange",
+            &IdempotencyKey::fresh(),
+            ExchangeInput {
+                uri: format!(
+                    "http://127.0.0.1:{}/{}",
+                    server.port(),
+                    if exhausted { "exhaust" } else { "recover" }
+                ),
+                body: "transport-body/731/not-empty".into(),
+            }
+            .into_typed_schema_value()?,
+        )?;
+        let result = call.result(&executor).await?;
+        let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
+            anyhow::bail!("missing native transport result");
+        };
+        let PublicExternalToolResult::Success(result) =
+            PublicExternalToolResult::try_from(result).map_err(anyhow::Error::msg)?
+        else {
+            anyhow::bail!("native transport result trapped instead of returning an HTTP outcome");
+        };
+        let text = String::from_value(result.result.unwrap().value())?;
+        if exhausted {
+            assert_eq!(text, "error:ErrorCode::HttpProtocolError");
+        } else {
+            assert_eq!(text, "200|recovered-29|none");
+        }
+        let requests = attempts.lock().unwrap();
+        let requests: Vec<_> = requests
+            .iter()
+            .filter(|request| request.0 == exhausted)
+            .collect();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests.iter().all(|request| request.1 == requests[0].1
+                && request.2 == b"transport-body/731/not-empty")
+        );
+    }
+    assert!(failures.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_native_http_body_and_trailers_replay_without_transport(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_http_body_recovery(last_unique_id, deps, provider, caller, false).await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_native_http_partial_body_recovers_with_recorded_request_and_trailers(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    native_http_body_recovery(last_unique_id, deps, provider, caller, true).await
+}
+
+async fn native_http_body_recovery(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    partial: bool,
+) -> anyhow::Result<()> {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let release = CancellationToken::new();
+    let handler = post({
+        let requests = requests.clone();
+        let release = release.clone();
+        move |headers: http::HeaderMap, body: Bytes| {
+            let requests = requests.clone();
+            let release = release.clone();
+            async move {
+                let first = {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push((
+                        headers["idempotency-key"].clone(),
+                        headers.get("range").cloned(),
+                        body,
+                    ));
+                    requests.len() == 1
+                };
+                let frames = futures::stream::once(async {
+                    Ok::<_, std::convert::Infallible>(http_body::Frame::data(Bytes::from_static(
+                        b"response-prefix-17/",
+                    )))
+                })
+                .chain(futures::stream::once(async move {
+                    if partial && first {
+                        release.cancelled().await;
+                    }
+                    Ok(http_body::Frame::data(Bytes::from_static(
+                        b"distinct-suffix-291",
+                    )))
+                }))
+                .chain(futures::stream::once(async {
+                    let trailers = http::HeaderMap::from_iter([
+                        (
+                            http::HeaderName::from_static("x-native-trailer"),
+                            http::HeaderValue::from_static("tail-731"),
+                        ),
+                        (
+                            http::header::CONNECTION,
+                            http::HeaderValue::from_static("forbidden"),
+                        ),
+                    ]);
+                    Ok(http_body::Frame::trailers(trailers))
+                }));
+                http::Response::builder()
+                    .status(207)
+                    .header("trailer", "x-native-trailer, connection")
+                    .body(Body::new(http_body_util::StreamBody::new(frames)))
+                    .unwrap()
+            }
+        }
+    });
+    let server = LocalHttpServer::serve(Router::new().route("/exchange", handler)).await?;
+    let StandaloneSetup { fixture, executor } =
+        native_helper_setup(last_unique_id, deps, provider, caller).await?;
+    let type_id = golem_common::model::type_id::TypeId::try_from(2_u32).unwrap();
+    let request_body = "request/17/unequal-payload".repeat(4000);
+    let call = executor.standalone_tool(
+        &fixture.tools.component,
+        type_id,
+        "native-durable-helper",
+        "exchange",
+        &IdempotencyKey::fresh(),
+        ExchangeInput {
+            uri: server.url("/exchange"),
+            body: request_body.clone(),
+        }
+        .into_typed_schema_value()?,
+    )?;
+    let mut success =
+        (!partial).then(|| executor.gate_next_agent_invocation_success(&call.owned.agent_id));
+    let session = call.attach(&executor).await?;
+    if let Some(gate) = &mut success {
+        within(
+            SETTLE_TIMEOUT,
+            "the native response body and trailers before invocation completion",
+            gate.entered(),
+        )
+        .await?;
+        let stopped = executor
+            .signal_simulated_crash(&call.owned.agent_id)
+            .await?;
+        gate.abort_as_restart();
+        stopped.await?;
+    } else {
+        executor
+            .wait_for_oplog(
+                &call.owned,
+                SETTLE_TIMEOUT,
+                "the first delivered native HTTP body chunk",
+                |history| {
+                    history
+                        .starts_of("http::types::response::consume-body-chunk")
+                        .iter()
+                        .any(|entry| {
+                            let call = history.call(entry.oplog_index);
+                            !call.ends.is_empty() && !call.deliveries.is_empty()
+                        })
+                },
+            )
+            .await?;
+    }
+    let executor = if partial {
+        executor.restart(Teardown::Drop).await?
+    } else {
+        executor
+    };
+    release.cancel();
+    let result = within(
+        SETTLE_TIMEOUT,
+        "the native HTTP body after reconstruction",
+        call.result(&executor),
+    )
+    .await??;
+    drop(session);
+    let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
+        anyhow::bail!("missing native HTTP result");
+    };
+    let PublicExternalToolResult::Success(result) =
+        PublicExternalToolResult::try_from(result).map_err(anyhow::Error::msg)?
+    else {
+        anyhow::bail!("native HTTP exchange failed");
+    };
+    assert_eq!(
+        result.result.unwrap().value(),
+        &SchemaValue::String("207|response-prefix-17/distinct-suffix-291|tail-731".into())
+    );
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), if partial { 2 } else { 1 });
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.0 == requests[0].0 && request.2 == request_body)
+        );
+        if partial {
+            assert_eq!(requests[1].1.as_ref().unwrap(), "bytes=19-");
+        }
+    }
+    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    assert_eq!(history.starts_of("http::client::send").len(), 1);
     OplogShape::of(&history).assert_settled();
     Ok(())
 }
@@ -1507,6 +2448,8 @@ async fn standalone_native_tool_replays_without_loading_a_primary_component(
     assert_eq!(executor.native_test_helper_effect_count(), 1);
     assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
     let original = executor.stored_oplog(&call.owned.agent_id).await;
+    let custom_calls = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    assert_eq!(custom_calls.starts_of("test:native::next-nonce").len(), 1);
     assert!(
         !original
             .iter()

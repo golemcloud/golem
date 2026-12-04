@@ -350,6 +350,63 @@ impl DurableHttpBodyProducer {
             finished: false,
         }
     }
+
+    pub(super) async fn read_native(&mut self) -> wasmtime::Result<Option<Bytes>> {
+        if self.finished {
+            return Ok(None);
+        }
+        if self.pending.is_none() {
+            let (reply, received) = oneshot::channel();
+            let (cancel, cancellation) = oneshot::channel();
+            let (cancel_ack, acknowledged) = oneshot::channel();
+            self.demand_tx
+                .try_send(HttpBodyDemand::Read {
+                    reply,
+                    cancel: cancellation,
+                    cancel_ack,
+                    guest: false,
+                })
+                .map_err(|error| {
+                    wasmtime::Error::msg(format!("consume-body demand failed: {error}"))
+                })?;
+            self.demand_signal.observe();
+            self.pending = Some(PendingHttpBodyRead {
+                reply: received,
+                ready_reply: None,
+                cancel: Some(cancel),
+                cancel_ack: Some(acknowledged),
+                cancelling: false,
+            });
+        }
+        // Keep the demand on the producer across cancellation of the read future.
+        let reply = (&mut self.pending.as_mut().unwrap().reply).await;
+        self.pending = None;
+        match reply.map_err(|_| wasmtime::Error::msg("consume-body durable task is gone"))? {
+            HttpBodyChunkReply::Data { bytes, delivery } => {
+                delivery.observed();
+                Ok(Some(bytes))
+            }
+            HttpBodyChunkReply::End { delivery } => {
+                delivery.observed();
+                self.finished = true;
+                Ok(None)
+            }
+            HttpBodyChunkReply::Cancelled { delivery } => {
+                delivery.observed();
+                self.finished = true;
+                Ok(None)
+            }
+            HttpBodyChunkReply::Failed {
+                message,
+                trap_context,
+            } => {
+                self.finished = true;
+                Err(wasmtime::Error::from_anyhow(
+                    mark_durable_call_trap_context(anyhow::anyhow!(message), trap_context),
+                ))
+            }
+        }
+    }
 }
 
 impl<D> StreamProducer<D> for DurableHttpBodyProducer {

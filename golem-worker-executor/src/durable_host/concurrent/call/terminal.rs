@@ -117,7 +117,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 span_attributes,
             )
             .await?;
-            oplog.add(end).await?;
+            if matches!(Pair::HOST_FUNCTION_NAME, HostFunctionName::Custom(_)) {
+                let worker = access.with_ctx(|ctx| ctx.public_state.worker());
+                worker.add_and_commit_oplog(end).await?;
+            } else {
+                oplog.add(end).await?;
+            }
             access
                 .finish_scope_with_commit(self.retry.function_type().clone(), forced_commit)
                 .await?;
@@ -211,9 +216,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// together with an armed [`CompletionDelivery`] token; the caller must consume the token at
     /// the real guest-facing boundary (`delivered` / `suppress` / `discarded`), and a torn future
     /// in between records the `CompletionDiscarded` marker via the token's drop.
-    pub async fn complete_access_deferred<T, D, Ctx>(
+    pub(crate) async fn complete_access_deferred<T, D, Ctx>(
         self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         response: Pair::Resp,
     ) -> Result<(Pair::Resp, CompletionDelivery), TerminalCallError>
@@ -428,9 +433,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ok(Ok((response, guard.take_completion_delivery())))
     }
 
-    pub async fn complete_access_deferred_with_span<T, D, Ctx>(
+    pub(crate) async fn complete_access_deferred_with_span<T, D, Ctx>(
         mut self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         response: Pair::Resp,
         span_finished: golem_common::model::oplog::SpanFinished,
@@ -441,7 +446,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ctx: WorkerCtx,
     {
         let context = self.trap_context();
-        if let Err(err) = drain_dropped_call_events_access(store, get_ctx).await {
+        if let Err(err) = drain_dropped_call_events_context(store, get_ctx).await {
             self.abandon_for_trap();
             return Err(err);
         }
@@ -467,7 +472,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
 
     async fn complete_access_impl_with_span<T, D, Ctx>(
         self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         response: Pair::Resp,
         span_finished: Option<golem_common::model::oplog::SpanFinished>,
@@ -491,7 +496,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
 
     pub(super) async fn complete_access_terminal<T, D, Ctx>(
         self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         response: Pair::Resp,
         span_finished: Option<golem_common::model::oplog::SpanFinished>,

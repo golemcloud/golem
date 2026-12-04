@@ -106,7 +106,7 @@ impl P3SendSpanLifecycle {
         state.started = Some(started);
     }
 
-    pub(super) fn abandon(&self) {
+    pub(in crate::durable_host::p3::http) fn abandon(&self) {
         let mut state = self.state.lock().expect("p3 send span lifecycle poisoned");
         state
             .abandonment
@@ -247,7 +247,7 @@ pub(super) fn settle_send_terminal(
 
 /// Finishes the send's derived `outgoing-http-request` span in memory.
 pub(in crate::durable_host::p3::http) async fn finish_p3_send_span<Ctx: WorkerCtx, U: 'static>(
-    store: &Accessor<U, DurableP3<Ctx>>,
+    store: &impl crate::durable_host::concurrent::DurableAccess<U, DurableP3<Ctx>>,
     span: &P3HttpSendSpan,
 ) -> Result<(), WorkerExecutorError> {
     store.with(|mut access| {
@@ -261,7 +261,7 @@ pub(in crate::durable_host::p3::http) fn finish_p3_send_span_in_memory<
     Ctx: WorkerCtx,
     U: 'static,
 >(
-    store: &Accessor<U, DurableP3<Ctx>>,
+    store: &impl crate::durable_host::concurrent::DurableAccess<U, DurableP3<Ctx>>,
     span: &P3HttpSendSpan,
 ) -> Result<(), WorkerExecutorError> {
     store.with(|mut access| {

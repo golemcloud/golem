@@ -598,9 +598,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// response and closes the durable scope — mirroring exactly what live did before its token
     /// was armed — and the *caller* parks at its own delivery boundary after performing its
     /// deterministic post-`End` continuation (e.g. restoring resource state).
-    pub async fn replay_access_deferred<T, D, Ctx>(
+    pub(crate) async fn replay_access_deferred<T, D, Ctx>(
         self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
     ) -> Result<DeferredCallReplayOutcome<Pair, P>, WorkerExecutorError>
     where
@@ -810,7 +810,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// is built only after incomplete-call readiness has selected the owner's recovery outcome.
     pub(crate) async fn finish_access_deferred<T, D, Ctx>(
         self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         response: impl FnOnce() -> Pair::Resp,
     ) -> Result<(Pair::Resp, CompletionDelivery), TerminalCallError>
@@ -840,7 +840,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
 
     pub(crate) async fn finish_access_deferred_with_span<T, D, Ctx>(
         self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         response: impl FnOnce() -> (Pair::Resp, golem_common::model::oplog::SpanFinished),
     ) -> Result<(Pair::Resp, CompletionDelivery), TerminalCallError>

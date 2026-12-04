@@ -17,6 +17,8 @@ use super::request_body::{
     DurableRequestBody, DurableRequestBodyDrainOutcome, RecordedRequestBodyTerminal,
     RequestBodyRecovery, recorded_request_body_replay, scan_recorded_request_body_frames,
 };
+use super::send::HttpSendAccess;
+use crate::durable_host::concurrent::DurableAccess;
 use crate::durable_host::p3::{DurableP3, durable_worker_ctx, wasi_http_view};
 use crate::workerctx::WorkerCtx;
 use bytes::Bytes;
@@ -29,8 +31,6 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use http_body_util::BodyExt as _;
 use http_body_util::combinators::UnsyncBoxBody;
 use tracing::debug;
-use wasmtime::AsContextMut;
-use wasmtime::component::Accessor;
 use wasmtime_wasi_http::FieldMap;
 use wasmtime_wasi_http::p3::bindings::http::types::ErrorCode;
 
@@ -110,7 +110,7 @@ pub(super) enum ResendOutcome {
 /// It verifies that the replayed send has a complete request-body recording before recovery may
 /// re-issue it. The check performs no network I/O and writes no oplog entries.
 pub(super) fn recorded_request_body_replayability<Ctx: WorkerCtx, U: 'static>(
-    accessor: &Accessor<U, DurableP3<Ctx>>,
+    accessor: &impl DurableAccess<U, DurableP3<Ctx>>,
     rebuild: &mut P3HttpSendRebuild,
     recovery: RequestBodyRecovery,
     has_live_continuation: bool,
@@ -174,7 +174,7 @@ pub(super) fn build_rebuilt_request(
     rebuild: &P3HttpSendRebuild,
     extra_headers: &[(String, String)],
     body: UnsyncBoxBody<Bytes, ErrorCode>,
-) -> Result<wasmtime_wasi_http::p3::Request, String> {
+) -> Result<super::OwnedHttpRequest, String> {
     let method = deserialize_http_method(&rebuild.request.method)?;
     let scheme = rebuild
         .request
@@ -234,16 +234,15 @@ pub(super) fn build_rebuilt_request(
         })
     });
 
-    let (request, _transmission) = wasmtime_wasi_http::p3::Request::new(
+    Ok(super::OwnedHttpRequest {
         method,
         scheme,
         authority,
         path_with_query,
-        FieldMap::new_immutable(hooks, headers),
+        headers: FieldMap::new_immutable(hooks, headers),
         options,
         body,
-    );
-    Ok(request)
+    })
 }
 
 pub(super) fn deserialize_http_method(
@@ -287,8 +286,8 @@ pub(super) fn deserialize_uri_scheme(
 /// pool as the original live send. The fresh response head is discarded — the
 /// recorded head, already delivered to the guest, stays authoritative; only
 /// the body stream is taken.
-pub(super) async fn reissue_recorded_request<Ctx: WorkerCtx, U: 'static>(
-    accessor: &Accessor<U, DurableP3<Ctx>>,
+pub(super) async fn reissue_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
+    accessor: &impl HttpSendAccess<Ctx, U>,
     rebuild: &P3HttpSendRebuild,
 ) -> RebuildOutcome {
     match resend_recorded_request(accessor, rebuild, &[]).await {
@@ -320,8 +319,8 @@ pub(super) async fn reissue_recorded_request<Ctx: WorkerCtx, U: 'static>(
 /// restart re-issue, this is recovery of the already-recorded send: it writes
 /// no oplog entries, does not count against HTTP call limits, and starts no
 /// new span.
-pub(super) async fn resend_recorded_request<Ctx: WorkerCtx, U: 'static>(
-    accessor: &Accessor<U, DurableP3<Ctx>>,
+pub(super) async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
+    accessor: &impl HttpSendAccess<Ctx, U>,
     rebuild: &P3HttpSendRebuild,
     extra_headers: &[(String, String)],
 ) -> ResendOutcome {
@@ -392,27 +391,21 @@ pub(super) async fn resend_recorded_request<Ctx: WorkerCtx, U: 'static>(
         }
     };
 
-    let request = match accessor.with(|mut access| {
-        let view = wasi_http_view::<Ctx, U>(access.data_mut());
-        build_rebuilt_request(view.hooks, rebuild, extra_headers, body)
-    }) {
+    let request = match accessor.rebuild_request(rebuild, extra_headers, body) {
         Ok(request) => request,
-        Err(message) => return ResendOutcome::Failed(ErrorCode::InternalError(Some(message))),
+        Err(error) => {
+            return ResendOutcome::Failed(ErrorCode::InternalError(Some(error.to_string())));
+        }
     };
 
-    let converted = accessor.with(|mut access| {
-        let pool = {
-            let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
-            ctx.http_hooks.connection_pool.clone()
-        };
-        let converted = request.into_http_with_getter(
-            access.as_context_mut(),
-            async { Ok(()) },
-            wasi_http_view::<Ctx, U>,
-        );
-        (pool, converted)
+    let pool = accessor.with(|mut access| {
+        durable_worker_ctx::<Ctx, U>(access.data_mut())
+            .http_hooks
+            .connection_pool
+            .clone()
     });
-    let (pool, converted) = converted;
+    let (_, transmission) = tokio::sync::oneshot::channel();
+    let converted = accessor.convert_request(request, transmission).await;
     let (http_request, options) = match converted {
         Ok(converted) => converted,
         Err(error) => {
@@ -424,7 +417,8 @@ pub(super) async fn resend_recorded_request<Ctx: WorkerCtx, U: 'static>(
             };
         }
     };
-    let options = options.as_deref().copied();
+    let http_request =
+        http_request.map(|body| body.map_err(wasmtime_wasi_http::Error::from).boxed_unsync());
 
     let sent = match pool {
         Some(pool) => pool

@@ -685,7 +685,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     pub(crate) fn filesystem_generation_handle(&self) -> FilesystemGenerationHandle {
-        self.filesystem_generation_handle.clone()
+        match self
+            .public_state
+            .worker()
+            .owner_runtime_resources()
+            .filesystem_generation_handle()
+        {
+            Ok(published) => self
+                .filesystem_generation_handle
+                .with_published_phase(&published),
+            Err(_) => self.filesystem_generation_handle.clone(),
+        }
     }
 
     pub(crate) fn activate_resident_generation_handle(
@@ -719,7 +729,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.idempotency_key_position(logical).derive(oplog_index)
     }
 
-    fn idempotency_key_position(&self, logical: Option<OplogIndex>) -> IdempotencyKeyPosition {
+    pub(crate) fn idempotency_key_position(
+        &self,
+        logical: Option<OplogIndex>,
+    ) -> IdempotencyKeyPosition {
         IdempotencyKeyPosition {
             parent: self
                 .state

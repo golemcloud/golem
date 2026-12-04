@@ -13,9 +13,34 @@
 // limitations under the License.
 
 use super::*;
+use crate::durable_host::concurrent::DurableAccess;
+
+pub(super) async fn drain_retry_body<Ctx, U, P>(
+    store: &impl DurableAccess<U, DurableP3<Ctx>>,
+    handle: &mut DurableCallSession<P3HttpClientSend, P>,
+    body: &DurableRequestBody,
+) -> HttpResult<DurableRequestBodyDrainOutcome>
+where
+    Ctx: WorkerCtx,
+    U: Send + 'static,
+    P: DropPolicy,
+{
+    let interrupt = store.with(|mut access| {
+        durable_worker_ctx::<Ctx, U>(access.data_mut()).create_interrupt_signal()
+    });
+    body.abandon_active_live_view();
+    match select(Box::pin(body.drain_to_terminal()), interrupt).await {
+        Either::Left((outcome, _)) => Ok(outcome),
+        Either::Right((kind, _)) => {
+            handle.abandon_for_trap();
+            let error: anyhow::Error = kind.into();
+            Err(HttpError::trap(wasmtime::Error::from_anyhow(error)))
+        }
+    }
+}
 
 pub(in crate::durable_host::p3::http) async fn make_p3_http_retry_task_context<Ctx, U>(
-    store: &Accessor<U, DurableP3<Ctx>>,
+    store: &impl DurableAccess<U, DurableP3<Ctx>>,
     retry_point: OplogIndex,
     retrying_start_index: OplogIndex,
     mut retry_properties: RetryProperties,
@@ -78,7 +103,7 @@ where
 }
 
 pub(in crate::durable_host::p3::http) fn http_retry_properties<Ctx, U>(
-    _store: &Accessor<U, DurableP3<Ctx>>,
+    _store: &impl DurableAccess<U, DurableP3<Ctx>>,
     method: &str,
     uri: &str,
     status_code: Option<u16>,
@@ -93,7 +118,7 @@ where
 }
 
 pub(in crate::durable_host::p3::http) fn inline_retry_eligible_for_method<Ctx, U>(
-    store: &Accessor<U, DurableP3<Ctx>>,
+    store: &impl DurableAccess<U, DurableP3<Ctx>>,
     _method: &SerializableHttpMethod,
 ) -> bool
 where
@@ -107,7 +132,7 @@ where
 }
 
 pub(in crate::durable_host::p3::http) async fn matching_status_retry_policy<Ctx, U>(
-    store: &Accessor<U, DurableP3<Ctx>>,
+    store: &impl DurableAccess<U, DurableP3<Ctx>>,
     retry_ctx: &mut TaskRetryContext<Ctx>,
     method: &str,
     uri: &str,
