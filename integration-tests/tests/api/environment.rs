@@ -12,10 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_client::api::{
-    RegistryServiceClient, RegistryServiceClientLive, RegistryServiceGetEnvironmentError,
-    RegistryServiceRestoreEnvironmentError,
-};
+use golem_client::api::{RegistryServiceClient, RegistryServiceClientLive};
 use golem_common::model::api::error_code;
 use golem_common::model::environment::{
     Environment, EnvironmentCreation, EnvironmentId, EnvironmentUpdate,
@@ -28,7 +25,7 @@ use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDslExtended, environment_update};
 use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{env_path, share_permissions};
-use pretty_assertions::{assert_eq, assert_matches};
+use pretty_assertions::assert_eq;
 use std::collections::HashSet;
 use test_r::{inherit_test_dep, test};
 
@@ -546,24 +543,6 @@ async fn list_visible_environments_combined_filters(
     Ok(())
 }
 
-/// The status and the error code of a refused restore.
-fn restore_refusal(
-    result: Result<Environment, golem_client::Error<RegistryServiceRestoreEnvironmentError>>,
-) -> (u16, String) {
-    match result {
-        Err(golem_client::Error::Item(RegistryServiceRestoreEnvironmentError::Error403(_))) => {
-            (403, String::new())
-        }
-        Err(golem_client::Error::Item(RegistryServiceRestoreEnvironmentError::Error404(body))) => {
-            (404, body.code)
-        }
-        Err(golem_client::Error::Item(RegistryServiceRestoreEnvironmentError::Error409(body))) => {
-            (409, body.code)
-        }
-        other => panic!("expected a refused restore, got {other:?}"),
-    }
-}
-
 /// Deletes the environment and returns the revision that a restore must name.
 async fn delete(client: &impl RegistryServiceClient, env: &Environment) -> anyhow::Result<u64> {
     client
@@ -586,17 +565,15 @@ async fn deleted_environment_is_found_and_listed_only_with_include_deleted(
 
     delete(&client, &env).await?;
 
-    assert_matches!(
-        client.get_environment(&env.id.0, None).await,
-        Err(golem_client::Error::Item(
-            RegistryServiceGetEnvironmentError::Error404(_)
-        ))
+    assert_api_error(
+        &client.get_environment(&env.id.0, None).await,
+        404,
+        error_code::ENVIRONMENT_NOT_FOUND,
     );
-    assert_matches!(
-        client.get_environment(&env.id.0, Some(false)).await,
-        Err(golem_client::Error::Item(
-            RegistryServiceGetEnvironmentError::Error404(_)
-        ))
+    assert_api_error(
+        &client.get_environment(&env.id.0, Some(false)).await,
+        404,
+        error_code::ENVIRONMENT_NOT_FOUND,
     );
     let deleted = client.get_environment(&env.id.0, Some(true)).await?;
     assert!(deleted.deleted);
@@ -644,9 +621,10 @@ async fn restore_is_refused_for_a_name_conflict_and_a_stale_revision(
     let (app, env) = user.app_and_env().await?;
     let revision = delete(&client, &env).await?;
 
-    assert_eq!(
-        restore_refusal(client.restore_environment(&env.id.0, revision - 1).await),
-        (409, "CONCURRENT_UPDATE".to_string())
+    assert_api_error(
+        &client.restore_environment(&env.id.0, revision - 1).await,
+        409,
+        error_code::CONCURRENT_UPDATE,
     );
 
     let successor = client
@@ -661,10 +639,11 @@ async fn restore_is_refused_for_a_name_conflict_and_a_stale_revision(
             },
         )
         .await?;
-    assert_eq!(
-        restore_refusal(client.restore_environment(&env.id.0, revision).await),
-        (409, "ENVIRONMENT_ALREADY_EXISTS".to_string()),
-        "a live environment holds the name"
+    // A live environment holds the name.
+    assert_api_error(
+        &client.restore_environment(&env.id.0, revision).await,
+        409,
+        error_code::ENVIRONMENT_ALREADY_EXISTS,
     );
 
     delete(&client, &successor).await?;
@@ -689,9 +668,10 @@ async fn restore_is_refused_while_the_application_is_deleted(
         .delete_application(&app.id.0, app.revision.into())
         .await?;
 
-    assert_eq!(
-        restore_refusal(client.restore_environment(&env.id.0, revision).await),
-        (409, "ENVIRONMENT_APPLICATION_DELETED".to_string())
+    assert_api_error(
+        &client.restore_environment(&env.id.0, revision).await,
+        409,
+        error_code::ENVIRONMENT_APPLICATION_DELETED,
     );
 
     Ok(())
@@ -709,22 +689,37 @@ async fn restore_needs_the_view_and_the_delete_permission(
     let (app, env) = owner.app_and_env().await?;
     share_view(&owner, &owner_client, &viewer, &app.name.0, &env.name.0).await?;
     let revision = delete(&owner_client, &env).await?;
+    // A live environment holds the name, so a restore that passes the checks of the caller
+    // is refused for the name conflict.
+    owner_client
+        .create_environment(
+            &app.id.0,
+            &EnvironmentCreation {
+                name: env.name.clone(),
+                compatibility_check: false,
+                tool_compatibility_mode: Default::default(),
+                version_check: false,
+                security_overrides: false,
+            },
+        )
+        .await?;
 
+    // A caller without the view permission does not learn that the environment exists.
     let stranger_client = deps.registry_service().client(&stranger.token).await;
-    assert_eq!(
-        restore_refusal(
-            stranger_client
-                .restore_environment(&env.id.0, revision)
-                .await
-        ),
-        (404, "ENVIRONMENT_NOT_FOUND".to_string()),
-        "a caller without the view permission does not learn that the environment exists"
+    assert_api_error(
+        &stranger_client
+            .restore_environment(&env.id.0, revision)
+            .await,
+        404,
+        error_code::ENVIRONMENT_NOT_FOUND,
     );
+    // The view permission alone does not permit a restore. The delete permission is checked
+    // before the name conflict.
     let viewer_client = deps.registry_service().client(&viewer.token).await;
-    assert_eq!(
-        restore_refusal(viewer_client.restore_environment(&env.id.0, revision).await).0,
+    assert_api_error(
+        &viewer_client.restore_environment(&env.id.0, revision).await,
         403,
-        "the view permission alone does not permit a restore"
+        error_code::AUTH_FORBIDDEN,
     );
     assert!(
         owner_client
