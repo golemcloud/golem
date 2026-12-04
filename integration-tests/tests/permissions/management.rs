@@ -460,6 +460,13 @@ const CASES: &[Case] = &[
         "read-agent-oplog @agent",
         &[OPLOG_READ],
     ),
+    case(
+        &["agent", "timeline"],
+        "read",
+        ManagementRead,
+        "read-agent-oplog @agent",
+        &[OPLOG_READ],
+    ),
     recorded(
         Record::Requester("Revert"),
         case(
@@ -586,6 +593,15 @@ const CASES: &[Case] = &[
                 &[INVOCATION_CANCEL],
             ),
         ),
+    ),
+    // The timeline of an invocation reads the oplog of the agent that its ID
+    // names.
+    case(
+        &["invocation", "timeline"],
+        "read",
+        ManagementRead,
+        "read-agent-oplog @agent",
+        &[OPLOG_READ],
     ),
     case(&["ssh"], "session", ExecClass, HOSTED_START, SESSION_EXEC),
     selected(

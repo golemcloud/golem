@@ -129,6 +129,11 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "invocation.list",
         arb_invocation_list_result
     ),
+    registry_entry!(
+        "InvocationTimelineView",
+        "invocation.timeline",
+        arb_invocation_timeline_result
+    ),
     registry_entry!("AgentDeleteView", "agent.delete", arb_agent_delete_result),
     registry_entry!(
         "AgentDeleteAllView",
@@ -195,6 +200,11 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "AgentOplogPageView",
         "agent.oplog-page",
         arb_agent_oplog_page_result
+    ),
+    registry_entry!(
+        "AgentTimelineView",
+        "agent.timeline",
+        arb_agent_timeline_result
     ),
     registry_entry!(
         "AgentProcessorToggleResult",
@@ -6393,6 +6403,93 @@ fn arb_invocation_list_result() -> OutputDocumentStrategy {
                 })
             }),
     )
+}
+
+fn arb_timeline_event() -> BoxedStrategy<crate::timeline::TimelineEvent> {
+    use crate::timeline::{InvocationPhase, TimelineEvent};
+    prop_oneof![
+        (
+            prop_oneof![
+                Just(InvocationPhase::Pending),
+                Just(InvocationPhase::Scheduled),
+                Just(InvocationPhase::Started),
+                Just(InvocationPhase::Returned),
+                Just(InvocationPhase::Finished),
+                Just(InvocationPhase::Failed),
+                Just(InvocationPhase::Settled),
+                Just(InvocationPhase::Cancelled),
+            ],
+            proptest::option::of(arb_small_string()),
+            proptest::option::of(arb_public_caller()),
+            proptest::option::of(arb_small_string()),
+        )
+            .prop_map(|(phase, operation, caller, error)| {
+                TimelineEvent::Invocation {
+                    phase,
+                    operation,
+                    caller,
+                    error,
+                }
+            }),
+        arb_small_string().prop_map(|function| TimelineEvent::Wait { function }),
+        arb_small_string().prop_map(|function| TimelineEvent::Call { function }),
+        (
+            prop_oneof![
+                Just("interrupt"),
+                Just("simulate-crash"),
+                Just("resume"),
+                Just("cancel-invocation"),
+                Just("update"),
+                Just("revert"),
+                Just("activate-processor"),
+                Just("deactivate-processor"),
+            ],
+            arb_public_caller(),
+        )
+            .prop_map(|(action, actor)| TimelineEvent::Control {
+                action: action.to_string(),
+                actor,
+            }),
+        arb_small_string().prop_map(|error| TimelineEvent::Error { error }),
+    ]
+    .boxed()
+}
+
+fn arb_timeline_page() -> BoxedStrategy<crate::model::timeline::TimelinePageView> {
+    let entry = (
+        arb_small_u64(),
+        arb_timestamp(),
+        proptest::option::of((arb_uuid(), arb_uuid())),
+        arb_timeline_event(),
+    )
+        .prop_map(
+            |(index, timestamp, invocation, event)| crate::timeline::TimelineEntry {
+                oplog_index: golem_common::model::oplog::OplogIndex::from_u64(index),
+                timestamp,
+                invocation_id: invocation.map(|(agent, invocation)| {
+                    golem_common::model::OwnedInvocationId::new(
+                        golem_common::model::AgentId(agent),
+                        golem_common::model::InvocationId(invocation),
+                    )
+                    .to_string()
+                }),
+                event,
+            },
+        );
+    (
+        proptest::collection::vec(entry, 0..6),
+        proptest::option::of(arb_small_string()),
+    )
+        .prop_map(|(entries, cursor)| crate::model::timeline::TimelinePageView { entries, cursor })
+        .boxed()
+}
+
+fn arb_agent_timeline_result() -> OutputDocumentStrategy {
+    serialized_output(arb_timeline_page().prop_map(crate::model::timeline::AgentTimelineView))
+}
+
+fn arb_invocation_timeline_result() -> OutputDocumentStrategy {
+    serialized_output(arb_timeline_page().prop_map(crate::model::timeline::InvocationTimelineView))
 }
 
 fn arb_invocation_cancel_result() -> OutputDocumentStrategy {
