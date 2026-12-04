@@ -61,8 +61,8 @@ add. They are hand-formatted with 2-space indentation and are not
 
 ## Prerequisites and versions
 
-- **MoonBit toolchain**: `moon 0.1.20260827 (d0aaa07)`, `moonc
-  v0.10.11+6ff76a5f9 (2026-08-28)`, installed into a private `MOON_HOME` at
+- **MoonBit toolchain**: `moon 0.1.20261126 (ccd306a)`, `moonc
+  v1.0.0-rc1+3c0520448 (2026-11-26)`, installed into a private `MOON_HOME` at
   `.amp/in/langs/moonbit/moonhome` with the standard installer
   (`curl -fsSL https://cli.moonbitlang.com/install/unix.sh | MOON_HOME=<dir> bash`).
   A recent toolchain is required: the SDK and harness use the `moon.mod` /
@@ -689,7 +689,7 @@ compares with `==` (`PrincipalRef` derives `Eq`); its `Png` type moved into the
 harness for height, and `tools/middleware` lost one blank line for height.
 
 Compiled on Nov 30 2026 at this branch's head, with a toolchain at the
-release CI's pin (`moonc v0.10.18+6c83a7f62`,
+release CI's pin (`moonc v1.0.0-rc1+3c0520448`,
 `.github/workflows/prepare-golem-release.yaml`). The newest MoonBit
 (`moonc v0.10.22`) rejects a pinned dependency
 (`moonbit-community/prettyprinter`), so use the CI pin.

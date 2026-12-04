@@ -52,13 +52,13 @@ use accepted::execute_accepted_tool_call;
 use accepted::rollback_live_attachment_admission_rejection;
 use call::dispatch_tool_attempt;
 use call::dispatch_tool_call;
-pub(crate) use call::invoke_external_tool;
 use call::invoke_tool_terminal;
 use call::read_tool_attempt;
 use call::register_tool_admission;
 use call::tool_admission_activity;
 use call::tool_rpc_for_current_owner;
 use call::tool_rpc_resource;
+pub(crate) use call::{ExternalToolCall, invoke_external_tool};
 use command::resolve_tool_command;
 use command::validate_stream_attachments;
 use discovery::classify_tool_discovery_error;
@@ -118,7 +118,8 @@ pub use operation::{
 use crate::durable_host::authorization::targets::tool_target;
 use crate::durable_host::concurrent::{
     CallReplayOutcome, Cancellable, DurableCallSession, NotCancellable,
-    authorize_live_permissions_at_serialized_access, reserve_invocation_id_before_await,
+    authorize_live_permissions_at_serialized_access,
+    authorize_live_permissions_at_serialized_access_with, reserve_invocation_id_before_await,
 };
 use crate::durable_host::durability::{ClassifiedHostError, HostFailureKind};
 use crate::durable_host::durable_session::{
@@ -186,7 +187,7 @@ use golem_common::model::component::ComponentName;
 use golem_common::model::durable_stream::{DurableStreamHandle, SessionStreamRole, StreamError};
 use golem_common::model::entity::{
     AgentEntity, EntityCallMode, EntityInvocationDescriptor, EntityInvocationPlanReference,
-    InvocationExecutionMode, NamedToolErrorSchema, ToolInputDecodeFailure,
+    EnvOverlay, InvocationExecutionMode, NamedToolErrorSchema, ToolInputDecodeFailure,
     ToolInvocationDescriptor, ToolOutputContract,
 };
 use golem_common::model::environment::EnvironmentName;
@@ -536,6 +537,7 @@ struct NativeToolTask {
     stdout: bool,
     stderr: bool,
     caller: Caller,
+    env_overlay: EnvOverlay,
     result: oneshot::Sender<ToolInvokeResponse>,
 }
 

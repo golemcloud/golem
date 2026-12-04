@@ -12,15 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::durable_host::authorization::targets::{http_target, secret_target};
+use crate::durable_host::authorization::context::OperatorBypass;
+use crate::durable_host::authorization::targets::http_target;
+use crate::durable_host::concurrent::initiation::{InitiationAccess, InlineInitiationAccess};
 use crate::durable_host::concurrent::{
-    AccessClaimOptions, CallReplayOutcome, Cancellable, DurableCallSession, NotCancellable,
-    authorize_live_permissions_at_serialized_access,
+    CallReplayOutcome, Cancellable, DurableCallSession, NotCancellable, ResolvedCall,
+    authorize_live_permissions_at_serialized_access_with,
 };
 use crate::durable_host::secrets::types::SecretEntry;
 use crate::durable_host::secrets::{
-    canonical_config_key, canonical_secret_resource, environment_owner, secret_entry,
-    validate_secret_value,
+    canonical_config_key, resolver, secret_entry, validate_secret_value,
 };
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 use crate::preview2::golem::agent::durable_streams as wit;
@@ -31,7 +32,7 @@ use crate::services::external_durable_stream::{
 use crate::services::{HasActiveAgents, HasExternalDurableStreamService, HasWorker};
 use crate::workerctx::WorkerCtx;
 use golem_common::model::agent_secret::{
-    AgentSecretOwner, AgentSecretReadMode, AgentSecretRevisionSelector,
+    AgentSecretReadMode, AgentSecretRevision, AgentSecretRevisionSelector,
 };
 use golem_common::model::card::SecretVerb;
 use golem_common::model::oplog::host_functions::{
@@ -46,9 +47,10 @@ use golem_common::model::oplog::payload::{
     HostResponseDurableStreamResource,
 };
 use golem_common::model::oplog::{DurableFunctionType, OplogIndex};
-use golem_common::schema::SchemaValue;
+use golem_common::schema::{SchemaValue, SecretValuePayload};
 use golem_schema::schema::wit::SecretHandleRep;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wasmtime::component::{Accessor, HasSelf, Resource};
 
@@ -56,10 +58,67 @@ use wasmtime::component::{Accessor, HasSelf, Resource};
 mod tests;
 
 #[derive(Clone)]
+struct StreamAuth {
+    secret: SecretValuePayload,
+    selection: Arc<Mutex<Option<Result<AgentSecretRevision, DurableStreamError>>>>,
+}
+
+impl StreamAuth {
+    fn selected(&self) -> Option<DurableStreamAuth> {
+        self.selection
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|revision| DurableStreamAuth {
+                secret: self.secret.clone(),
+                revision,
+            })
+    }
+
+    fn deferred(secret: SecretValuePayload) -> Self {
+        Self {
+            secret,
+            selection: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    async fn select<Ctx: WorkerCtx>(
+        &self,
+        access: &mut impl InitiationAccess<Ctx>,
+        url: &str,
+    ) -> Result<DurableStreamAuth, WorkerExecutorError> {
+        if let Some(selected) = self.selected() {
+            return Ok(selected);
+        }
+        let mut selected = select_stream_auth(access, url, Some(self.secret.clone()))
+            .await?
+            .expect("authenticated resource selects authentication");
+        if selected.revision.is_ok() {
+            selected.revision = self
+                .selection
+                .lock()
+                .unwrap()
+                .get_or_insert(selected.revision)
+                .clone();
+        }
+        Ok(selected)
+    }
+}
+
+impl From<DurableStreamAuth> for StreamAuth {
+    fn from(auth: DurableStreamAuth) -> Self {
+        Self {
+            secret: auth.secret,
+            selection: Arc::new(Mutex::new(Some(auth.revision))),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct DurableStreamReaderEntry {
     resource_id: String,
     options: DurableStreamReaderOptions,
-    auth: Option<SecretEntry>,
+    auth: Option<StreamAuth>,
 }
 
 impl DurableStreamReaderEntry {
@@ -70,11 +129,7 @@ impl DurableStreamReaderEntry {
                 .resource_id(request.auth.as_ref())
                 .map_err(anyhow::Error::msg)?,
             options: request.options,
-            auth: request
-                .auth
-                .as_ref()
-                .map(SecretEntry::from_snapshot)
-                .transpose()?,
+            auth: request.auth.map(Into::into),
         })
     }
 
@@ -94,7 +149,7 @@ impl DurableStreamReaderEntry {
 pub struct DurableStreamWriterEntry {
     resource_id: String,
     options: DurableStreamWriterOptions,
-    auth: Option<SecretEntry>,
+    auth: Option<StreamAuth>,
 }
 
 impl DurableStreamWriterEntry {
@@ -105,11 +160,7 @@ impl DurableStreamWriterEntry {
                 .resource_id(request.auth.as_ref())
                 .map_err(anyhow::Error::msg)?,
             options: request.options,
-            auth: request
-                .auth
-                .as_ref()
-                .map(SecretEntry::from_snapshot)
-                .transpose()?,
+            auth: request.auth.map(Into::into),
         })
     }
 
@@ -148,6 +199,108 @@ fn validate_resource_id(
     Ok(())
 }
 
+fn same_auth_identity(
+    expected: Option<&SecretValuePayload>,
+    recorded: Option<&SecretValuePayload>,
+) -> bool {
+    match (expected, recorded) {
+        (None, None) => true,
+        (Some(expected), Some(recorded)) => {
+            expected.secret_id == recorded.secret_id
+                && expected.environment_id == recorded.environment_id
+                && expected.owner == recorded.owner
+                && expected.config_key == recorded.config_key
+                && expected.category == recorded.category
+        }
+        _ => false,
+    }
+}
+
+impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    async fn select_stream_auth(
+        &mut self,
+        url: &str,
+        auth: Option<SecretValuePayload>,
+    ) -> anyhow::Result<Option<DurableStreamAuth>> {
+        Ok(select_stream_auth(&mut InlineInitiationAccess::new(self), url, auth).await?)
+    }
+}
+
+async fn select_stream_auth<Ctx: WorkerCtx>(
+    access: &mut impl InitiationAccess<Ctx>,
+    url: &str,
+    auth: Option<SecretValuePayload>,
+) -> Result<Option<DurableStreamAuth>, WorkerExecutorError> {
+    let Some(secret) = auth else { return Ok(None) };
+    let entry = SecretEntry::from_snapshot(&secret)
+        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+    let selection = async {
+            let key = match canonical_config_key(&entry) {
+                Ok(key) => key,
+                Err(_) => return Ok(Err(denied())),
+            };
+            let scope_key = key.clone();
+            let (scope_denied, service, holder_environment_id) = access.window(move |ctx| {
+                (
+                    ctx.entity_invocation_scope().is_some_and(|scope| {
+                        !scope.activation().policy().secret_keys_revealable().contains(&scope_key)
+                    }),
+                    ctx.state.environment_state_service.clone(),
+                    ctx.owner_component_metadata().environment_id,
+                )
+            }).await?;
+            if scope_denied {
+                return Ok(Err(denied()));
+            }
+            let network = match http_target(url) {
+                Ok(target) => target.permission,
+                Err(_) => return Ok(Err(denied())),
+            };
+            let (reveal, bypass) = match resolver::permission_target(
+                service.as_ref(),
+                holder_environment_id,
+                &entry,
+                SecretVerb::Reveal,
+            )
+            .await?
+            {
+                Ok(target) => target,
+                Err(_) => return Ok(Err(denied())),
+            };
+            if crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_initiation_with(
+                access, &[network, reveal], bypass,
+            )
+                .await?
+                .is_err()
+            {
+                return Ok(Err(denied()));
+            }
+            // The internal read may include plaintext. Authorization must precede it;
+            // only the selected revision crosses this boundary.
+            let selected = service
+                .get_agent_secret_revision(
+                    entry.environment_id,
+                    entry.owner,
+                    entry.secret_id,
+                    key,
+                    AgentSecretRevisionSelector::Current,
+                    AgentSecretReadMode::Live,
+                )
+                .await?;
+            Ok::<_, WorkerExecutorError>(selected.map(|secret| secret.revision).ok_or_else(|| {
+                DurableStreamError::new(
+                    DurableStreamErrorKind::Unavailable,
+                    "Authentication secret unavailable",
+                )
+            }))
+        }
+        .await?;
+    Ok(Some(DurableStreamAuth {
+        secret,
+        revision: selection,
+    }))
+}
+
 impl<Ctx: WorkerCtx> wit::Host for DurableWorkerCtx<Ctx> {}
 
 impl<Ctx: WorkerCtx> wit::HostDurableStreamReader for DurableWorkerCtx<Ctx> {
@@ -156,35 +309,53 @@ impl<Ctx: WorkerCtx> wit::HostDurableStreamReader for DurableWorkerCtx<Ctx> {
         options: wit::DurableStreamReaderOptions,
         auth: Option<Resource<SecretHandleRep>>,
     ) -> anyhow::Result<Resource<DurableStreamReaderEntry>> {
-        let request = HostRequestDurableStreamReaderNew {
-            options: options.into(),
-            auth: auth
-                .as_ref()
-                .map(|auth| secret_entry(self, auth).map(SecretEntry::to_snapshot))
-                .transpose()?,
+        let options: DurableStreamReaderOptions = options.into();
+        let auth = auth
+            .as_ref()
+            .map(|auth| secret_entry(self, auth).map(SecretEntry::to_snapshot))
+            .transpose()?;
+        if self.state.is_recovery_snapshot_load() {
+            return Ok(self.table().push(DurableStreamReaderEntry {
+                resource_id: options.resource_id(None).map_err(anyhow::Error::msg)?,
+                options,
+                auth: auth.map(StreamAuth::deferred),
+            })?);
+        }
+        let begun = DurableCallSession::<GolemAgentDurableStreamReaderNew, NotCancellable>::begin(
+            self,
+            DurableFunctionType::ReadLocal,
+        )
+        .await?;
+        let (mut call, entry) = match begun.resolve(self).await? {
+            ResolvedCall::Live(begun) => {
+                let auth = self.select_stream_auth(&options.url, auth).await?;
+                let request = HostRequestDurableStreamReaderNew { options, auth };
+                let entry = DurableStreamReaderEntry::from_request(request.clone())?;
+                (begun.start_live(self, request).await?, entry)
+            }
+            ResolvedCall::Replay(mut call) => {
+                let recorded = call
+                    .recorded_request(self)
+                    .await
+                    .map_err(|error| call.trap(error))?;
+                if options != recorded.options
+                    || !same_auth_identity(
+                        auth.as_ref(),
+                        recorded.auth.as_ref().map(|auth| &auth.secret),
+                    )
+                {
+                    return Err(call.trap(WorkerExecutorError::unexpected_oplog_entry(
+                        call.start_index(),
+                        "matching stream reader inputs",
+                        "different stream reader inputs",
+                    )));
+                }
+                let entry = DurableStreamReaderEntry::from_request(recorded)
+                    .map_err(|error| call.trap(error))?;
+                (call, entry)
+            }
         };
-        let mut entry = DurableStreamReaderEntry::from_request(request.clone())?;
-        let mut call =
-            DurableCallSession::<GolemAgentDurableStreamReaderNew, NotCancellable>::start(
-                self,
-                request,
-                DurableFunctionType::ReadLocal,
-            )
-            .await?;
         if !call.is_live() {
-            let recorded = call
-                .recorded_request(self)
-                .await
-                .map_err(|error| call.trap(error))?;
-            let restored = DurableStreamReaderEntry::from_request(recorded)
-                .map_err(|error| call.trap(error))?;
-            validate_resource_id(
-                call.start_index(),
-                &entry.resource_id,
-                &restored.resource_id,
-            )
-            .map_err(|error| call.trap(error))?;
-            entry = restored;
             let start_index = call.start_index();
             match call.replay(self).await? {
                 CallReplayOutcome::Replayed(response) => {
@@ -216,35 +387,53 @@ impl<Ctx: WorkerCtx> wit::HostDurableStreamWriter for DurableWorkerCtx<Ctx> {
         options: wit::DurableStreamWriterOptions,
         auth: Option<Resource<SecretHandleRep>>,
     ) -> anyhow::Result<Resource<DurableStreamWriterEntry>> {
-        let request = HostRequestDurableStreamWriterNew {
-            options: options.into(),
-            auth: auth
-                .as_ref()
-                .map(|auth| secret_entry(self, auth).map(SecretEntry::to_snapshot))
-                .transpose()?,
+        let options: DurableStreamWriterOptions = options.into();
+        let auth = auth
+            .as_ref()
+            .map(|auth| secret_entry(self, auth).map(SecretEntry::to_snapshot))
+            .transpose()?;
+        if self.state.is_recovery_snapshot_load() {
+            return Ok(self.table().push(DurableStreamWriterEntry {
+                resource_id: options.resource_id(None).map_err(anyhow::Error::msg)?,
+                options,
+                auth: auth.map(StreamAuth::deferred),
+            })?);
+        }
+        let begun = DurableCallSession::<GolemAgentDurableStreamWriterNew, NotCancellable>::begin(
+            self,
+            DurableFunctionType::ReadLocal,
+        )
+        .await?;
+        let (mut call, entry) = match begun.resolve(self).await? {
+            ResolvedCall::Live(begun) => {
+                let auth = self.select_stream_auth(&options.url, auth).await?;
+                let request = HostRequestDurableStreamWriterNew { options, auth };
+                let entry = DurableStreamWriterEntry::from_request(request.clone())?;
+                (begun.start_live(self, request).await?, entry)
+            }
+            ResolvedCall::Replay(mut call) => {
+                let recorded = call
+                    .recorded_request(self)
+                    .await
+                    .map_err(|error| call.trap(error))?;
+                if options != recorded.options
+                    || !same_auth_identity(
+                        auth.as_ref(),
+                        recorded.auth.as_ref().map(|auth| &auth.secret),
+                    )
+                {
+                    return Err(call.trap(WorkerExecutorError::unexpected_oplog_entry(
+                        call.start_index(),
+                        "matching stream writer inputs",
+                        "different stream writer inputs",
+                    )));
+                }
+                let entry = DurableStreamWriterEntry::from_request(recorded)
+                    .map_err(|error| call.trap(error))?;
+                (call, entry)
+            }
         };
-        let mut entry = DurableStreamWriterEntry::from_request(request.clone())?;
-        let mut call =
-            DurableCallSession::<GolemAgentDurableStreamWriterNew, NotCancellable>::start(
-                self,
-                request,
-                DurableFunctionType::ReadLocal,
-            )
-            .await?;
         if !call.is_live() {
-            let recorded = call
-                .recorded_request(self)
-                .await
-                .map_err(|error| call.trap(error))?;
-            let restored = DurableStreamWriterEntry::from_request(recorded)
-                .map_err(|error| call.trap(error))?;
-            validate_resource_id(
-                call.start_index(),
-                &entry.resource_id,
-                &restored.resource_id,
-            )
-            .map_err(|error| call.trap(error))?;
-            entry = restored;
             let start_index = call.start_index();
             match call.replay(self).await? {
                 CallReplayOutcome::Replayed(response) => {
@@ -278,15 +467,25 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamReaderWithStore<U>
         resource: Resource<DurableStreamReaderEntry>,
         request: wit::DurableStreamReadRequest,
     ) -> anyhow::Result<Result<wit::DurableStreamBatch, wit::DurableStreamError>> {
-        let (reader, limit) = accessor.with(|mut access| {
+        let (reader, limit, recovery_load) = accessor.with(|mut access| {
             let ctx = access.get();
             Ok::<_, anyhow::Error>((
                 ctx.table().get(&resource)?.clone(),
                 ctx.state.config.durable_stream.external_batch_max_size,
+                ctx.state.is_recovery_snapshot_load(),
             ))
         })?;
+        if recovery_load {
+            return Ok(Err(DurableStreamError::new(
+                DurableStreamErrorKind::InvalidRequest,
+                "Durable stream operations are unavailable during recovery snapshot load",
+            )
+            .into()));
+        }
         let recorded = HostRequestDurableStreamRead {
             resource_id: reader.resource_id.clone(),
+            options: reader.options.clone(),
+            auth: reader.auth.as_ref().and_then(StreamAuth::selected),
             checkpoint: DurableStreamCheckpoint {
                 offset: request.checkpoint.offset,
                 cursor: request.checkpoint.cursor,
@@ -298,15 +497,55 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamReaderWithStore<U>
             },
             content_type: request.content_type,
         };
-        let request = reader.read_request(&recorded);
-        let mut call = DurableCallSession::<GolemAgentDurableStreamReaderRead, Cancellable>::start_access_with_options(
+        let built = Arc::new(Mutex::new(recorded));
+        let built_for_start = built.clone();
+        let auth = reader.auth.clone();
+        let mut call = DurableCallSession::<GolemAgentDurableStreamReaderRead, Cancellable>::start_access_with(
             accessor,
             accessor.getter(),
             DurableFunctionType::ReadRemote,
-                AccessClaimOptions::default(),
-            recorded,
+            move |start, mut access| Box::pin(async move {
+                let mut request = built_for_start.lock().unwrap().clone();
+                if start.is_live && let Some(auth) = auth {
+                    request.auth = Some(auth.select(&mut access, &request.options.url).await?);
+                }
+                request.resource_id = request.options.resource_id(request.auth.as_ref())
+                    .map_err(WorkerExecutorError::runtime)?;
+                *built_for_start.lock().unwrap() = request.clone();
+                Ok(request)
+            }),
         ).await?;
+        let mut recorded = built.lock().unwrap().clone();
         if !call.is_live() {
+            let historical = call
+                .recorded_request_access(accessor, accessor.getter())
+                .await
+                .map_err(|error| call.trap(error))?;
+            let mut expected = recorded.clone();
+            expected.auth = historical.auth.clone();
+            expected.resource_id = historical.resource_id.clone();
+            if expected != historical
+                || !same_auth_identity(
+                    reader.auth.as_ref().map(|auth| &auth.secret),
+                    historical.auth.as_ref().map(|auth| &auth.secret),
+                )
+            {
+                return Err(call.trap(WorkerExecutorError::unexpected_oplog_entry(
+                    call.start_index(),
+                    "matching stream read inputs",
+                    "different stream read inputs",
+                )));
+            }
+            validate_resource_id(
+                call.start_index(),
+                &historical
+                    .options
+                    .resource_id(historical.auth.as_ref())
+                    .map_err(anyhow::Error::msg)?,
+                &historical.resource_id,
+            )
+            .map_err(|error| call.trap(error))?;
+            recorded = historical;
             match call.replay_access(accessor, accessor.getter()).await? {
                 CallReplayOutcome::Replayed(response) => {
                     return Ok(response.result.map(Into::into).map_err(Into::into));
@@ -314,6 +553,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamReaderWithStore<U>
                 CallReplayOutcome::Incomplete(live) => call = live,
             }
         }
+        let request = reader.read_request(&recorded);
         let service = accessor.with(|mut access| {
             access
                 .get()
@@ -324,7 +564,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamReaderWithStore<U>
         let (result, _memory) = match live_attempt(
             accessor,
             validate_read(&request, limit),
-            reader.auth,
+            recorded.auth,
             request.timeout_ms,
             read_memory_reservation(request.transport, limit),
             async |token| service.read_batch(&request, token, limit).await,
@@ -353,15 +593,25 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamWriterWithStore<U>
         resource: Resource<DurableStreamWriterEntry>,
         request: wit::DurableStreamAppendRequest,
     ) -> anyhow::Result<Result<wit::DurableStreamAppendReceipt, wit::DurableStreamError>> {
-        let (writer, limit) = accessor.with(|mut access| {
+        let (writer, limit, recovery_load) = accessor.with(|mut access| {
             let ctx = access.get();
             Ok::<_, anyhow::Error>((
                 ctx.table().get(&resource)?.clone(),
                 ctx.state.config.durable_stream.external_batch_max_size,
+                ctx.state.is_recovery_snapshot_load(),
             ))
         })?;
+        if recovery_load {
+            return Ok(Err(DurableStreamError::new(
+                DurableStreamErrorKind::InvalidRequest,
+                "Durable stream operations are unavailable during recovery snapshot load",
+            )
+            .into()));
+        }
         let recorded = HostRequestDurableStreamAppend {
             resource_id: writer.resource_id.clone(),
+            options: writer.options.clone(),
+            auth: writer.auth.as_ref().and_then(StreamAuth::selected),
             payload: match request.payload {
                 wit::DurableStreamAppendPayload::Json(values) => {
                     DurableStreamAppendPayload::Json(values)
@@ -373,15 +623,55 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamWriterWithStore<U>
             sequence: request.sequence,
             close: request.close,
         };
-        let request = writer.append_request(&recorded);
-        let mut call = DurableCallSession::<GolemAgentDurableStreamWriterAppend, Cancellable>::start_access_with_options(
+        let built = Arc::new(Mutex::new(recorded));
+        let built_for_start = built.clone();
+        let auth = writer.auth.clone();
+        let mut call = DurableCallSession::<GolemAgentDurableStreamWriterAppend, Cancellable>::start_access_with(
             accessor,
             accessor.getter(),
             DurableFunctionType::WriteRemote,
-                AccessClaimOptions::default(),
-            recorded,
+            move |start, mut access| Box::pin(async move {
+                let mut request = built_for_start.lock().unwrap().clone();
+                if start.is_live && let Some(auth) = auth {
+                    request.auth = Some(auth.select(&mut access, &request.options.url).await?);
+                }
+                request.resource_id = request.options.resource_id(request.auth.as_ref())
+                    .map_err(WorkerExecutorError::runtime)?;
+                *built_for_start.lock().unwrap() = request.clone();
+                Ok(request)
+            }),
         ).await?;
+        let mut recorded = built.lock().unwrap().clone();
         if !call.is_live() {
+            let historical = call
+                .recorded_request_access(accessor, accessor.getter())
+                .await
+                .map_err(|error| call.trap(error))?;
+            let mut expected = recorded.clone();
+            expected.auth = historical.auth.clone();
+            expected.resource_id = historical.resource_id.clone();
+            if expected != historical
+                || !same_auth_identity(
+                    writer.auth.as_ref().map(|auth| &auth.secret),
+                    historical.auth.as_ref().map(|auth| &auth.secret),
+                )
+            {
+                return Err(call.trap(WorkerExecutorError::unexpected_oplog_entry(
+                    call.start_index(),
+                    "matching stream append inputs",
+                    "different stream append inputs",
+                )));
+            }
+            validate_resource_id(
+                call.start_index(),
+                &historical
+                    .options
+                    .resource_id(historical.auth.as_ref())
+                    .map_err(anyhow::Error::msg)?,
+                &historical.resource_id,
+            )
+            .map_err(|error| call.trap(error))?;
+            recorded = historical;
             match call.replay_access(accessor, accessor.getter()).await? {
                 CallReplayOutcome::Replayed(response) => {
                     return Ok(response.result.map(Into::into).map_err(Into::into));
@@ -389,6 +679,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamWriterWithStore<U>
                 CallReplayOutcome::Incomplete(live) => call = live,
             }
         }
+        let request = writer.append_request(&recorded);
         let service = accessor.with(|mut access| {
             access
                 .get()
@@ -399,7 +690,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamWriterWithStore<U>
         let (result, _memory) = match live_attempt(
             accessor,
             preflight_append(&request, limit),
-            writer.auth,
+            recorded.auth,
             request.timeout_ms,
             append_memory_reservation(limit),
             async |token| service.append_batch(&request, token, limit).await,
@@ -423,19 +714,32 @@ impl<U: Send + 'static, Ctx: WorkerCtx> wit::HostDurableStreamWriterWithStore<U>
 async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     url: Result<reqwest::Url, DurableStreamError>,
-    auth: Option<SecretEntry>,
+    auth: Option<DurableStreamAuth>,
     timeout_ms: u64,
     reservation: Option<u64>,
     operation: impl AsyncFnOnce(Option<&str>) -> Result<T, DurableStreamError>,
 ) -> anyhow::Result<(Result<T, DurableStreamError>, Option<MemoryGrant>)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let (active_agents, interrupt) = accessor.with(|mut access| {
+        let ctx = access.get();
+        (
+            ctx.public_state.worker().active_agents(),
+            ctx.create_interrupt_signal(),
+        )
+    });
+    tokio::pin!(interrupt);
     let url = match url {
         Ok(url) => url,
         Err(error) => return Ok((Err(error), None)),
     };
+    let entry = auth
+        .as_ref()
+        .map(|auth| SecretEntry::from_snapshot(&auth.secret))
+        .transpose()?;
     let permissions = accessor.with(|mut access| {
         let ctx = access.get();
-        let mut targets = vec![http_target(url.as_str()).map_err(|_| denied())?.permission];
-        if let Some(entry) = &auth {
+        let targets = vec![http_target(url.as_str()).map_err(|_| denied())?.permission];
+        if let Some(entry) = &entry {
             let key = canonical_config_key(entry).map_err(|_| denied())?;
             if ctx.entity_invocation_scope().is_some_and(|scope| {
                 !scope
@@ -446,67 +750,96 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
             }) {
                 return Err(denied());
             }
-            let resource = canonical_secret_resource(entry).map_err(|_| denied())?;
-            targets.push(
-                secret_target(environment_owner(ctx), SecretVerb::Reveal, &resource)
-                    .map_err(|_| denied())?,
-            );
         }
-        Ok(targets)
+        Ok((
+            targets,
+            ctx.state.environment_state_service.clone(),
+            ctx.owner_component_metadata().environment_id,
+        ))
     });
-    let permissions = match permissions {
+    let (mut permissions, service, holder_environment_id) = match permissions {
         Ok(permissions) => permissions,
         Err(error) => return Ok((Err(error), None)),
     };
-    let _permit = match authorize_live_permissions_at_serialized_access(
-        accessor,
-        accessor.getter(),
-        &permissions,
-    )
-    .await?
-    {
-        Ok(permit) => permit,
-        Err(_) => return Ok((Err(denied()), None)),
-    };
-    let (active_agents, service, environment, interrupt) = accessor.with(|mut access| {
-        let ctx = access.get();
-        (
-            ctx.public_state.worker().active_agents(),
-            ctx.state.environment_state_service.clone(),
-            ctx.owner_component_metadata().environment_id,
-            ctx.create_interrupt_signal(),
+    let admission = async {
+        let mut bypass = OperatorBypass::Allowed;
+        if let Some(entry) = &entry {
+            match resolver::permission_target(
+                service.as_ref(),
+                holder_environment_id,
+                entry,
+                SecretVerb::Reveal,
+            )
+            .await?
+            {
+                Ok((target, requirement)) => {
+                    permissions.push(target);
+                    bypass = requirement;
+                }
+                Err(_) => return Ok(Err(denied())),
+            }
+        }
+        let permit = match authorize_live_permissions_at_serialized_access_with(
+            accessor,
+            accessor.getter(),
+            &permissions,
+            bypass,
         )
-    });
-    // The codec owns the allocation estimate; the host holds admission through durable handoff.
-    let reservation = reservation
-        .ok_or_else(|| anyhow::anyhow!("External durable stream batch limit is too large"))?;
-    let memory = match active_agents.try_acquire(reservation).await {
-        Some(memory) => memory,
-        None => {
-            return Ok((
-                Err(DurableStreamError::new(
+        .await?
+        {
+            Ok(permit) => permit,
+            Err(_) => return Ok(Err(denied())),
+        };
+        // The codec owns the allocation estimate; the host holds admission through durable handoff.
+        let reservation = reservation
+            .ok_or_else(|| anyhow::anyhow!("External durable stream batch limit is too large"))?;
+        let memory = match active_agents.try_acquire(reservation).await {
+            Some(memory) => memory,
+            None => {
+                return Ok(Err(DurableStreamError::new(
                     DurableStreamErrorKind::Unavailable,
                     "Insufficient memory for durable stream batch",
-                )),
-                None,
+                )));
+            }
+        };
+        accessor.with(|mut access| {
+            let ctx = access.get();
+            ctx.state.check_and_increment_http_call_count()?;
+            ctx.record_monthly_http_call()
+        })?;
+        Ok::<_, anyhow::Error>(Ok((permit, memory)))
+    };
+    let (_permit, memory) = tokio::select! {
+        result = tokio::time::timeout_at(deadline, admission) => match result {
+            Ok(result) => match result? {
+                Ok(admitted) => admitted,
+                Err(error) => return Ok((Err(error), None)),
+            },
+            Err(_) => return Ok((Err(DurableStreamError::new(
+                DurableStreamErrorKind::Timeout,
+                "Durable stream attempt timed out",
+            )), None)),
+        },
+        kind = &mut interrupt => return Err(kind.into()),
+    };
+    let action = async {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(DurableStreamError::new(
+                DurableStreamErrorKind::Timeout,
+                "Durable stream attempt timed out",
             ));
         }
-    };
-    accessor.with(|mut access| {
-        let ctx = access.get();
-        ctx.state.check_and_increment_http_call_count()?;
-        ctx.record_monthly_http_call()
-    })?;
-    let action = async {
-        let token = if let Some(entry) = auth {
+        let token = if let Some(auth) = auth {
+            let revision = auth.revision?;
+            let entry = entry.expect("authenticated stream has a secret identity");
             let key = canonical_config_key(&entry).map_err(|_| denied())?;
             let secret = service
                 .get_agent_secret_revision(
-                    environment,
-                    AgentSecretOwner::Environment,
+                    entry.environment_id,
+                    entry.owner.clone(),
                     entry.secret_id,
                     key,
-                    AgentSecretRevisionSelector::Fixed(entry.pinned_revision),
+                    AgentSecretRevisionSelector::Fixed(revision),
                     AgentSecretReadMode::Historical,
                 )
                 .await
@@ -549,10 +882,10 @@ async fn live_attempt<U: Send + 'static, Ctx: WorkerCtx, T>(
         operation(token.as_deref()).await
     };
     let result = tokio::select! {
-        result = tokio::time::timeout(Duration::from_millis(timeout_ms), action) => {
+        result = tokio::time::timeout_at(deadline, action) => {
             result.unwrap_or_else(|_| Err(DurableStreamError::new(DurableStreamErrorKind::Timeout, "Durable stream attempt timed out")))
         }
-        kind = interrupt => return Err(kind.into()),
+        kind = &mut interrupt => return Err(kind.into()),
     };
     Ok((result, Some(memory)))
 }

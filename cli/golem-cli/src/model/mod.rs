@@ -47,3 +47,4 @@ pub mod tool_deployment;
 pub mod tool_invoke;
 pub mod tool_middleware;
 pub mod tool_release;
+pub mod volume;

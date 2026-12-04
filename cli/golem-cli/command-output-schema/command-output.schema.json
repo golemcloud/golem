@@ -115,7 +115,7 @@
       "$ref": "#/definitions/agent.oplog-page"
     },
     {
-      "$ref": "#/definitions/agent.plugin-toggle"
+      "$ref": "#/definitions/agent.processor-toggle"
     },
     {
       "$ref": "#/definitions/agent.redeploy"
@@ -351,6 +351,9 @@
     {
       "$ref": "#/definitions/retry-policy.update"
     },
+    { "$ref": "#/definitions/volume.entry" },
+    { "$ref": "#/definitions/volume.list" },
+    { "$ref": "#/definitions/volume.delete" },
     {
       "$ref": "#/definitions/secret.create"
     },
@@ -1863,6 +1866,7 @@
       "properties": {
         "$type": { "const": "invocation.get" },
         "summary": { "$ref": "#/definitions/InvocationSummary" },
+        "caller": { "$ref": "#/definitions/PublicCaller" },
         "result": { "oneOf": [{ "$ref": "#/definitions/InvocationOutcome" }, { "type": "null" }] }
       },
       "additionalProperties": false
@@ -1882,6 +1886,7 @@
             "required": ["summary", "result"],
             "properties": {
               "summary": { "$ref": "#/definitions/InvocationSummary" },
+              "caller": { "$ref": "#/definitions/PublicCaller" },
               "result": { "oneOf": [{ "$ref": "#/definitions/InvocationOutcome" }, { "type": "null" }] }
             },
             "additionalProperties": false
@@ -3341,25 +3346,25 @@
       },
       "additionalProperties": false
     },
-    "agent.plugin-toggle": {
+    "agent.processor-toggle": {
       "type": "object",
-      "description": "Single structured output document emitted by `golem agent activate-plugin` and `golem agent deactivate-plugin`.",
+      "description": "Single structured output document emitted by `golem agent activate-processor` and `golem agent deactivate-processor`.",
       "x-golem-output-mode": "single",
-      "x-golem-command": "agent activate-plugin",
+      "x-golem-command": "agent activate-processor",
       "x-golem-commands": [
-        "agent activate-plugin",
-        "agent deactivate-plugin"
+        "agent activate-processor",
+        "agent deactivate-processor"
       ],
       "required": [
         "$type",
         "activated",
         "agentId",
-        "plugin",
+        "processor",
         "priority"
       ],
       "properties": {
         "$type": {
-          "const": "agent.plugin-toggle"
+          "const": "agent.processor-toggle"
         },
         "activated": {
           "type": "boolean"
@@ -3368,7 +3373,7 @@
           "type": "string",
           "format": "uuid"
         },
-        "plugin": {
+        "processor": {
           "type": "string"
         },
         "priority": {
@@ -6513,12 +6518,13 @@
     },
     "ManifestPluginInstallation": {
       "type": "object",
-      "required": ["installationName", "name", "version"],
+      "required": ["installationName"],
       "properties": {
         "installationName": { "type": "string" },
         "account": { "type": "string" },
         "name": { "type": "string" },
         "version": { "type": "string" },
+        "component": { "type": "string" },
         "parameters": { "$ref": "#/definitions/StringMap" }
       },
       "additionalProperties": false
@@ -7264,10 +7270,10 @@
       "properties": {
         "installationId": { "type": "string", "format": "uuid" },
         "installationName": { "type": "string" },
-        "environmentPluginGrantId": { "type": "string" },
+        "environmentPluginGrantId": { "type": ["string", "null"] },
         "priority": { "type": "integer", "minimum": 0 },
         "parameters": { "type": "object", "additionalProperties": { "type": "string" } },
-        "pluginRegistrationId": { "type": "string" },
+        "pluginRegistrationId": { "type": ["string", "null"] },
         "pluginName": { "type": "string" },
         "pluginVersion": { "type": "string" },
         "oplogProcessorComponentId": { "type": ["string", "null"] },
@@ -7680,7 +7686,7 @@
     },
     "PublicEntityInvocation": {
       "type": "object",
-      "required": ["entity", "startIndex", "callMode", "operation"],
+      "required": ["entity", "startIndex", "callMode", "operation", "envOverlay"],
       "properties": {
         "entity": { "$ref": "#/definitions/PublicAgentEntity" },
         "startIndex": { "type": "integer", "minimum": 1 },
@@ -7688,6 +7694,13 @@
         "operation": {
           "oneOf": [
             { "$ref": "#/definitions/PublicEntityInvocationOperation" },
+            { "type": "null" }
+          ]
+        },
+        "envOverlay": {
+          "description": "Environment variables the starter of the invocation supplied; null when it supplied none.",
+          "oneOf": [
+            { "type": "object", "additionalProperties": { "type": "string" } },
             { "type": "null" }
           ]
         }
@@ -7775,6 +7788,7 @@
         { "$ref": "#/definitions/PublicOplogEntrySnapshotConfirmed" },
         { "$ref": "#/definitions/PublicOplogEntrySpanClosed" },
         { "$ref": "#/definitions/PublicOplogEntryOplogProcessorCheckpoint" },
+        { "$ref": "#/definitions/PublicOplogEntrySecretStandInCreated" },
         { "$ref": "#/definitions/PublicOplogEntrySetRetryPolicy" },
         { "$ref": "#/definitions/PublicOplogEntryRemoveRetryPolicy" },
         { "$ref": "#/definitions/PublicOplogEntryCardEventQueued" },
@@ -8118,8 +8132,8 @@
     },
     "PublicOplogEntryRevert": {
       "type": "object",
-      "required": ["type", "timestamp", "droppedRegion"],
-      "properties": { "type": { "const": "Revert" }, "timestamp": { "type": "string" }, "droppedRegion": { "$ref": "#/definitions/OplogRegion" } },
+      "required": ["type", "timestamp", "droppedRegion", "restoredRevision"],
+      "properties": { "type": { "const": "Revert" }, "timestamp": { "type": "string" }, "droppedRegion": { "$ref": "#/definitions/OplogRegion" }, "restoredRevision": { "type": "integer", "minimum": 0 } },
       "additionalProperties": false
     },
     "PublicOplogEntryCancelPendingInvocation": {
@@ -8205,6 +8219,12 @@
       "type": "object",
       "required": ["type", "timestamp", "plugin", "sourceComponentRevision", "targetAgentId", "confirmedUpTo", "sendingUpTo", "lastBatchStart"],
       "properties": { "type": { "const": "OplogProcessorCheckpoint" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" }, "sourceComponentRevision": { "type": "integer", "minimum": 0 }, "targetAgentId": { "$ref": "#/definitions/AgentId" }, "confirmedUpTo": { "type": "integer", "minimum": 0 }, "sendingUpTo": { "type": "integer", "minimum": 0 }, "lastBatchStart": { "type": "integer", "minimum": 0 } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntrySecretStandInCreated": {
+      "type": "object",
+      "required": ["type", "timestamp", "secret"],
+      "properties": { "type": { "const": "SecretStandInCreated" }, "timestamp": { "type": "string" }, "secret": { "type": "string" } },
       "additionalProperties": false
     },
     "PublicOplogEntrySetRetryPolicy": {
@@ -8899,9 +8919,10 @@
     },
     "PluginInstallationDiffPayload": {
       "type": "object",
-      "required": ["grantChanged", "priorityChanged", "parametersChanged"],
+      "required": ["sourceChanged", "versionChanged", "priorityChanged", "parametersChanged"],
       "properties": {
-        "grantChanged": { "type": "boolean" },
+        "sourceChanged": { "type": "boolean" },
+        "versionChanged": { "type": "boolean" },
         "priorityChanged": { "type": "boolean" },
         "parametersChanged": { "type": "boolean" }
       },
@@ -10964,6 +10985,78 @@
       },
       "additionalProperties": false
     },
+    "VolumeConfig": {
+      "type": "object",
+      "required": ["kind", "endpoint", "bucket", "prefix", "region", "auth"],
+      "properties": {
+        "kind": { "const": "s3" },
+        "endpoint": { "type": ["string", "null"] },
+        "bucket": { "type": "string" },
+        "prefix": { "type": "string" },
+        "region": { "type": "string" },
+        "auth": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" },
+          "description": "Exact environment secret path as submitted, not its value.",
+          "examples": [["aws", "corpus-reader"]]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Volume": {
+      "type": "object",
+      "required": ["id", "environmentId", "name", "revision", "config"],
+      "properties": {
+        "id": { "type": "string" },
+        "environmentId": { "type": "string" },
+        "name": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 0 },
+        "config": { "$ref": "#/definitions/VolumeConfig" }
+      },
+      "additionalProperties": false
+    },
+    "volume.entry": {
+      "type": "object",
+      "description": "Volume entry registered or updated in the environment catalog.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "volume create",
+      "x-golem-commands": ["volume create", "volume update"],
+      "required": ["$type", "id", "environmentId", "name", "revision", "config"],
+      "properties": {
+        "$type": { "const": "volume.entry" },
+        "id": { "type": "string" },
+        "environmentId": { "type": "string" },
+        "name": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 0 },
+        "config": { "$ref": "#/definitions/VolumeConfig" }
+      },
+      "additionalProperties": false
+    },
+    "volume.list": {
+      "type": "object",
+      "description": "Active entries in the volume catalog.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "volume list",
+      "required": ["$type", "volumes"],
+      "properties": {
+        "$type": { "const": "volume.list" },
+        "volumes": { "type": "array", "items": { "$ref": "#/definitions/Volume" } }
+      },
+      "additionalProperties": false
+    },
+    "volume.delete": {
+      "type": "object",
+      "description": "Name retired from the volume catalog.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "volume delete",
+      "required": ["$type", "name"],
+      "properties": {
+        "$type": { "const": "volume.delete" },
+        "name": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
     "RetryPolicy": {
       "type": "object",
       "required": ["id", "environmentId", "name", "revision", "priority", "predicate", "policy"],
@@ -11753,15 +11846,50 @@
     "SecretValuePayload": {
       "type": "object",
       "description": "Secret handle identity and resolution metadata. Plaintext secret material is never included.",
-      "required": ["secretId", "version", "resolvedAt"],
+      "required": ["secretId", "environmentId", "owner", "resolvedAt"],
       "properties": {
         "secretId": { "type": "string" },
+        "environmentId": {
+          "type": "object",
+          "required": ["uuid"],
+          "properties": { "uuid": { "type": "string", "format": "uuid" } },
+          "additionalProperties": false
+        },
+        "owner": { "$ref": "#/definitions/SecretOwner" },
         "configKey": { "type": "array", "items": { "type": "string" } },
-        "version": { "type": "integer", "minimum": 0 },
         "resolvedAt": { "type": "string" },
         "category": { "type": "string" }
       },
       "additionalProperties": false
+    },
+    "SecretOwner": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind"],
+          "properties": { "kind": { "const": "environment" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "agentId", "fingerprint"],
+          "properties": {
+            "kind": { "const": "agent" },
+            "agentId": { "type": "string", "format": "uuid" },
+            "fingerprint": { "type": "string", "format": "uuid" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "toolName"],
+          "properties": {
+            "kind": { "const": "tool" },
+            "toolName": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      ]
     },
     "QuotaTokenValuePayload": {
       "type": "object",
@@ -12133,8 +12261,8 @@
       "rustType": "AgentOplogPageView"
     },
     {
-      "type": "agent.plugin-toggle",
-      "rustType": "AgentPluginToggleResult"
+      "type": "agent.processor-toggle",
+      "rustType": "AgentProcessorToggleResult"
     },
     {
       "type": "agent.redeploy",
@@ -12445,6 +12573,9 @@
       "type": "retry-policy.update",
       "rustType": "RetryPolicyUpdateView"
     },
+    { "type": "volume.entry", "rustType": "VolumeEntryView" },
+    { "type": "volume.list", "rustType": "VolumeListView" },
+    { "type": "volume.delete", "rustType": "VolumeDeleteView" },
     {
       "type": "secret.create",
       "rustType": "SecretCreateView"

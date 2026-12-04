@@ -1,12 +1,13 @@
 ///|
 /// Capability classes that can occur in a schema value carried across a tool
 /// middleware boundary.
+#derive(Eq, Debug)
 pub(all) enum ResourceKind {
   Secret
   QuotaToken
   PermissionCard
   SchemaValueStream
-} derive(Eq, Debug)
+}
 
 ///|
 /// One candidate resource observed while scanning a newly acquired wire
@@ -32,20 +33,22 @@ pub fn resource_candidate(
 /// Exact identity of one locally acquired owned-resource lifetime. A raw
 /// canonical-ABI table index can be reused, so the local generation is part of
 /// the identity even though the token's fields remain private.
+#derive(Eq, Debug)
 pub struct ResourceAcquisitionToken {
   priv kind : ResourceKind
   priv raw_index : Int32
   priv generation : Int32
-} derive(Eq, Debug)
+}
 
 ///|
+#derive(Eq)
 priv enum ResourceOwnershipState {
   ResourceAvailable
   ResourceTransferredLocal
   ResourceTransferredUnderlying
   ResourceTransferredFinal
   ResourceDropped
-} derive(Eq)
+}
 
 ///|
 priv struct ResourceAcquisition {
@@ -336,11 +339,12 @@ pub fn ResourceCarrierOwnership::drop(
 }
 
 ///|
+#derive(Eq)
 priv enum StdinOwnershipState {
   StdinAvailable
   StdinTransferredUnderlying
   StdinDropped
-} derive(Eq)
+}
 
 ///|
 priv struct MiddlewareStdinState {
@@ -446,12 +450,13 @@ pub fn MiddlewareStdin::drop(self : MiddlewareStdin) -> Result[Unit, String] {
 }
 
 ///|
+#derive(Eq)
 priv enum InvocationResultOwnershipState {
   ResultAvailable
   ResultProjected
   ResultTransferredFinal
   ResultDropped
-} derive(Eq)
+}
 
 ///|
 priv struct OwnedInvocationResultState {

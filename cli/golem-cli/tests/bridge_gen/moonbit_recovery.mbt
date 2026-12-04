@@ -176,7 +176,7 @@ async test "streaming recovery rejects or completes" {
 ///|
 async fn run_input_terminal_recovery(failed : Bool) -> Unit {
   let pulls = Ref(0)
-  let source : AgentStream[String] = AgentStream::from_next(fn() {
+  let source : AgentStream[String] = AgentStream::from_next(fn() raise {
     pulls.val += 1
     if pulls.val == 1 {
       Some("item")
@@ -310,7 +310,7 @@ fn accounting_input(
 ///|
 async fn run_terminal_accounting(
   session : LiveStreamSession,
-  resolved : ResolvedAgent,
+  _resolved : ResolvedAgent,
 ) -> Unit {
   for pair in [("audit-2", 5U), ("audit-3", 6U), ("oversized", 7U)] {
     let (token, channel) = pair
@@ -325,7 +325,7 @@ async fn run_terminal_accounting(
   )
   ignore(validate_server_stream_end(oversized))
   assert_true(
-    oversized.to_json().stringify().length() < MAX_QUEUED_OUTPUT_BYTES,
+    ToJson::to_json(oversized).stringify().length() < MAX_QUEUED_OUTPUT_BYTES,
   )
   try queue_output_end(session, oversized) catch {
     BridgeError(message) => assert_true(message.contains("resource-exhausted"))
@@ -353,9 +353,9 @@ async fn run_terminal_accounting(
   let first = accounting_output_message(2U, 1UL, outcome)
   let second = accounting_output_message(5U, 0UL, outcome)
   let third = accounting_output_message(6U, 0UL, outcome)
-  let bytes = @utf8.encode(first.to_json().stringify()).length()
+  let bytes = @utf8.encode(ToJson::to_json(first).stringify()).length()
   assert_true(
-    3 * first.to_json().stringify().length() < 2 * MAX_QUEUED_OUTPUT_BYTES,
+    3 * ToJson::to_json(first).stringify().length() < 2 * MAX_QUEUED_OUTPUT_BYTES,
   )
   assert_true(3 * bytes > 2 * MAX_QUEUED_OUTPUT_BYTES)
   queue_output_end(session, first)
