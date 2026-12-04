@@ -3615,6 +3615,11 @@ update. The codes are `pub(crate) const` items of `start_outcome`:
   (`SnapshotFault::Incompatible`; `S` is not rejected, and the next request for the same target
   from the same source is a full replay).
 - `UPDATE_REPLAY_FAILED`: a plain automatic update (full replay) failed in the load or the replay.
+- `UPDATE_NOT_REPLAYABLE`: the update of a never-live agent cannot finish its replay, because it
+  needs an effect that the mark refuses (`NeverLiveEffectRefused`) or would continue live before
+  its replay ends, for example in a load hook or the core initializer
+  (`Interrupted { kind: NeverLive }`); see `is_never_live_refusal`. The failure class is
+  `NotReplayable`.
 - `UPDATE_RESTORE_NEEDS_FILESYSTEM_SNAPSHOTS`, `UPDATE_SNAPSHOT_RESTORE_FAILED` (also for a full
   local disk, `RestoreClass::DiskFull`): the filesystem snapshot of a pending manual or assisted
   update cannot come back on this executor.

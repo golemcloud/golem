@@ -538,6 +538,7 @@ impl NativeToolTask {
             stdout: has_stdout,
             stderr: has_stderr,
             caller,
+            env_overlay,
             result,
         } = self;
         let (worker, key) = accessor.with(|mut access| {
@@ -676,6 +677,7 @@ impl NativeToolTask {
                 EntityCallMode::Synchronous,
                 Some(activation),
                 caller,
+                Some(env_overlay),
             )
             .await
             .map_err(|error| {

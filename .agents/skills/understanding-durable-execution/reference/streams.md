@@ -24,6 +24,11 @@ from the invocation descriptor. A same-origin retry with a reissued caller-owned
 first acceptance; it does not replace the accepted input binding, even when the attempt ID survived
 the cut. Foreign handles unrelated to the caller still require exact identity.
 
+For an external tool start, admission compares the environment overlay against the retained
+invocation request while holding the worker lifecycle lock. A start prepared before another start
+committed the session still gets an idempotency conflict if its overlay differs. Map order does not
+affect equality.
+
 Method Pending and Started payloads retain the original `AgentMethodInput`, not a replacement
 execution value. Request equality uses that input. HTTP routes decode with their deployed compiled
 schema and dispatch Native values; public JSON is decoded with the loaded Store's schema. Native
