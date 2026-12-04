@@ -639,9 +639,10 @@ async fn a_stored_shard_count_mismatch_is_refused_before_campaigning(etcd: &Arc<
     wipe_state(etcd).await;
     await_election_idle(etcd).await;
 
-    // Holds the leadership without writing state. The keepalive below renews the lease for the
-    // whole refusal window, so a replica that checks only after it is elected is still
-    // campaigning when the refusal timeout fires.
+    // Holds the leadership with no shard manager behind it, and stores a state of 512 shards
+    // under its fence. The keepalive below renews the lease for the whole refusal window, so a
+    // replica that checks only after it is elected is still campaigning when the refusal timeout
+    // fires.
     let elected = timeout(
         STARTUP_TIMEOUT,
         LeaderElection::connect(
