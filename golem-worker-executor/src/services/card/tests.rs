@@ -1016,7 +1016,10 @@ async fn registry_revoke_result_immediately_invalidates_the_full_cascade() {
 #[test]
 async fn missing_registry_revoke_target_is_a_cached_typed_revocation() {
     let target_id = CardId::new();
-    let service = CardServiceDefault::new(Arc::new(TestRegistryService::all_existing()));
+    let service = CardServiceDefault::new(Arc::new(TestRegistryService::with_existing(
+        HashSet::new(),
+        Arc::new(AtomicUsize::new(0)),
+    )));
 
     assert!(matches!(
         service.revoke_card(target_id).await.unwrap(),
@@ -1339,9 +1342,19 @@ async fn a_hidden_card_is_unknown_until_the_restore_and_is_not_recorded_as_revok
     assert_eq!(
         lookup_count.load(Ordering::SeqCst),
         4,
-        "each check of a hidden card asks the registry again, because a hidden card is not cached"
+        "the two checks in grace, the lookup inside the revoke and the check after the restore \
+         each ask the registry, because a hidden card is not cached"
     );
     assert_live(&after_restore, card_id);
+
+    // The registry answers this revoke with not found while the lookup finds the card live, as
+    // when a restore commits between the registry revoke and the lookup.
+    let revoke_after_restore = service.revoke_card(card_id).await.unwrap();
+    assert!(
+        matches!(revoke_after_restore, CardRevokeResult::NotPermitted(_)),
+        "a revoke that finds no card must not record a live card as revoked, got {revoke_after_restore:?}"
+    );
+    assert_live(&service.check_cards(vec![card_id]).await.unwrap(), card_id);
 }
 
 #[test]

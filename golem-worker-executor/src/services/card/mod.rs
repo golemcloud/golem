@@ -344,10 +344,11 @@ impl CardService for CardServiceDefault {
                 Ok(CardRevokeResult::Revoked(card_ids))
             }
             Err(error @ RegistryServiceError::NotFound(_)) => {
-                // The default card of a deleted environment is not found for a revoke, but it is
-                // hidden, not revoked: a restore makes it live again.
+                // A revoke does not find a card that the lookup can still find: the default card
+                // of a deleted environment, which is hidden, and a card that a restore made live
+                // after the registry revoke. Neither card is revoked, so neither is recorded.
                 match self.registry_service.batch_get_cards(vec![card_id]).await {
-                    Ok(cards) if cards.hidden.contains(&card_id) => {
+                    Ok(cards) if Self::revoked_of_fetch(&[card_id], &cards).is_empty() => {
                         Ok(CardRevokeResult::NotPermitted(error.to_safe_string()))
                     }
                     Ok(_) => {
