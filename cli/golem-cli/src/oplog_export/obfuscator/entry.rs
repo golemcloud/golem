@@ -1504,6 +1504,14 @@ impl Walker<'_, '_> {
             }) => Fields::new()
                 .add("invocationId", self.tok(invocation_id))
                 .build(),
+            PublicOplogEntry::AwaitedRpc(AwaitedRpcParams {
+                timestamp: _,
+                invocation_id,
+                record_kind,
+            }) => Fields::new()
+                .add("invocationId", self.tok(invocation_id))
+                .add("recordKind", self.tok(record_kind))
+                .build(),
             PublicOplogEntry::InvocationCancelRequested(InvocationCancelRequestedParams {
                 timestamp: _,
                 invocation_id,

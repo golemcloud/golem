@@ -772,7 +772,14 @@ async fn the_consumer_probe_reads_the_journal_from_the_retained_start() {
     oplog.commit(CommitLevel::Always).await.unwrap();
     let horizon = oplog.current_oplog_index().await;
     drop(oplog);
-    store_retention_fixture(kv.as_ref(), &consumer, AgentMode::Durable, retained_start).await;
+    store_retention_fixture(
+        kv.as_ref(),
+        &consumer,
+        AgentMode::Durable,
+        invocation.callee_fingerprint,
+        retained_start,
+    )
+    .await;
     service
         .write_cached_status(
             &consumer,
@@ -947,7 +954,14 @@ async fn the_consumer_probe_refuses_a_reader_introduced_below_the_retained_start
     assert_eq!(full.len(), 1);
     assert_eq!(full[0].reader_id, reader_id);
 
-    store_retention_fixture(kv.as_ref(), &consumer, AgentMode::Durable, retained_start).await;
+    store_retention_fixture(
+        kv.as_ref(),
+        &consumer,
+        AgentMode::Durable,
+        invocation.callee_fingerprint,
+        retained_start,
+    )
+    .await;
     let expired = probe.journal_inspection(&attachment).await;
     assert!(
         matches!(
@@ -1171,6 +1185,15 @@ struct ScriptedCoverage(std::sync::Mutex<std::collections::VecDeque<OplogIndex>>
 #[async_trait]
 impl WorkerService for ScriptedCoverage {
     fn cancellation_recovery_index(&self) -> Arc<recovery_index::RecoveryIndex> {
+        unimplemented!()
+    }
+
+    async fn protect_awaited_rpc_history(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
+        _fingerprint: AgentFingerprint,
+    ) -> Result<(), WorkerExecutorError> {
         unimplemented!()
     }
 
@@ -7543,7 +7566,14 @@ async fn a_catch_up_over_a_retained_oplog_keeps_the_original_offsets() {
         .expect("oplog write");
     let horizon = oplog.current_oplog_index().await;
     drop(oplog);
-    store_retention_fixture(kv.as_ref(), &id, AgentMode::Durable, retained_start).await;
+    store_retention_fixture(
+        kv.as_ref(),
+        &id,
+        AgentMode::Durable,
+        test_fingerprint(),
+        retained_start,
+    )
+    .await;
     // The bounded index holds another session, so the lookups read the physical index.
     let mut bounded = DurableStreamSessionIndex::default();
     bounded.insert(test_invocation_id("recent".into()), completed(1, 1));

@@ -414,7 +414,7 @@ async fn queued_origin_acceptance_serializes_with_awaited_cancellation() {
                 agent_id: Some(target.agent_id.into()),
                 operation: Some(
                     golem_api_grpc::proto::golem::worker::awaited_rpc_relay_request::Operation::Reserve(
-                        request.awaited_rpc_proof.clone().unwrap(),
+                        request.awaited_rpc_proof.unwrap(),
                     ),
                 ),
             })
@@ -491,7 +491,7 @@ async fn queued_origin_acceptance_serializes_with_awaited_cancellation() {
             .await
             .unwrap();
         for mismatch in 0..3 {
-            let mut mismatched = cancellation.clone();
+            let mut mismatched = cancellation;
             match mismatch {
                 0 => mismatched.environment_id = Some(EnvironmentId::new().into()),
                 1 => mismatched.agent_id = Some(AgentId::from_parts(98, 17).into()),
@@ -503,7 +503,7 @@ async fn queued_origin_acceptance_serializes_with_awaited_cancellation() {
                 }
             }
             assert!(matches!(
-                local_rpc.relay_awaited_rpc(mismatched.clone()).await,
+                local_rpc.relay_awaited_rpc(mismatched).await,
                 Err(WorkerExecutorError::InvalidRequest { .. })
             ));
             let response = client
@@ -634,7 +634,7 @@ async fn queued_origin_acceptance_serializes_with_awaited_cancellation() {
             ));
             assert_eq!(
                 client
-                    .relay_awaited_rpc(cancellation.clone())
+                    .relay_awaited_rpc(cancellation)
                     .await
                     .unwrap()
                     .into_inner()
@@ -665,7 +665,7 @@ async fn queued_origin_acceptance_serializes_with_awaited_cancellation() {
             (&mut committed_rx).await.unwrap();
             assert_eq!(
                 client
-                    .relay_awaited_rpc(cancellation.clone())
+                    .relay_awaited_rpc(cancellation)
                     .await
                     .unwrap()
                     .into_inner()
@@ -680,7 +680,7 @@ async fn queued_origin_acceptance_serializes_with_awaited_cancellation() {
         }
         assert_eq!(
             client
-                .relay_awaited_rpc(cancellation.clone())
+                .relay_awaited_rpc(cancellation)
                 .await
                 .unwrap()
                 .into_inner()

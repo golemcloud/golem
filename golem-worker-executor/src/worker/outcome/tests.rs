@@ -499,7 +499,7 @@ async fn the_initialization_walk_reads_from_the_retained_start() {
     let after = RetainedOplog::new().await;
     after
         .add([
-            dated_entry(1),
+            after.create_entry(),
             dated_entry(2),
             invocation_started(),
             initialization_started(key),
@@ -521,7 +521,7 @@ async fn the_initialization_walk_reads_from_the_retained_start() {
     let below = RetainedOplog::new().await;
     below
         .add([
-            dated_entry(1),
+            below.create_entry(),
             initialization_started(key),
             dated_entry(3),
             dated_entry(4),

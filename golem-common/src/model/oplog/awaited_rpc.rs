@@ -240,6 +240,10 @@ pub enum AwaitedRpcRecord {
         binding_index: OplogIndex,
         disposition: DroppedRpcCancelDisposition,
     },
+    /// An index-preserving fork hint with no dispatch or cancellation authority.
+    Forked {
+        invocation_id: InvocationId,
+    },
 }
 
 /// Durable target protection. Neither a restart nor a repeated preparation reopens it.
@@ -387,6 +391,7 @@ impl AwaitedRpcState {
                 self.acknowledgements
                     .insert(*cancelled_index, (*binding_index, *disposition));
             }
+            AwaitedRpcRecord::Forked { .. } => {}
         }
         Ok(())
     }
@@ -398,7 +403,8 @@ impl AwaitedRpcRecord {
             Self::Reserved { binding, .. } | Self::Bound { binding } => binding.invocation_id(),
             Self::Disposition { invocation_id, .. }
             | Self::Observed { invocation_id, .. }
-            | Self::Acknowledged { invocation_id, .. } => *invocation_id,
+            | Self::Acknowledged { invocation_id, .. }
+            | Self::Forked { invocation_id } => *invocation_id,
         }
     }
 
@@ -409,6 +415,7 @@ impl AwaitedRpcRecord {
             Self::Disposition { .. } => "disposition",
             Self::Observed { .. } => "observed",
             Self::Acknowledged { .. } => "acknowledged",
+            Self::Forked { .. } => "forked",
         }
     }
 }
@@ -439,17 +446,17 @@ mod tests {
         .unwrap();
         assert_eq!(AwaitedRpcProof::try_from(decoded).unwrap(), proof);
 
-        let mut missing_environment = wire.clone();
+        let mut missing_environment = wire;
         missing_environment.source_environment_id = None;
-        let mut missing_agent = wire.clone();
+        let mut missing_agent = wire;
         missing_agent.source_agent_id = None;
-        let mut missing_fingerprint = wire.clone();
+        let mut missing_fingerprint = wire;
         missing_fingerprint.source_fingerprint = None;
-        let mut missing_start = wire.clone();
+        let mut missing_start = wire;
         missing_start.start_index = 0;
-        let mut same_index = wire.clone();
+        let mut same_index = wire;
         same_index.binding_index = wire.start_index;
-        let mut reversed_indexes = wire.clone();
+        let mut reversed_indexes = wire;
         reversed_indexes.binding_index = wire.start_index - 1;
         for malformed in [
             missing_environment,

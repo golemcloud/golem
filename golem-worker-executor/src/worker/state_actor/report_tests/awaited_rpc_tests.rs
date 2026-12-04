@@ -439,6 +439,166 @@ impl Fixture {
 
 #[test]
 #[timeout("60s")]
+async fn awaited_rpc_pending_intent_survives_a_snapshot_skip_and_cold_status_rebuild() {
+    use golem_common::model::ShardEpoch;
+
+    let (mut fixture, bound) = Fixture::source().await;
+    fixture.drop_source(bound).await.unwrap();
+    let cancelled = fixture.oplog.current_oplog_index().await;
+    let revision = ComponentRevision::new(2).unwrap();
+    fixture
+        .oplog
+        .add(OplogEntry::pending_update(
+            golem_common::model::oplog::UpdateDescription::SnapshotBased {
+                target_revision: revision,
+                payload: OplogPayload::Inline(Box::new(vec![17, 83])),
+                mime_type: "application/octet-stream".into(),
+                filesystem_snapshot: None,
+            },
+            None,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
+        ))
+        .await
+        .unwrap();
+    fixture
+        .oplog
+        .add(OplogEntry::successful_update(
+            revision,
+            100,
+            None,
+            Default::default(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    fixture
+        .actor
+        .commit_and_update_state(CommitLevel::Always)
+        .await
+        .unwrap();
+    fixture.restart().await;
+    let status = fixture.actor.repaired_status().await.unwrap();
+    assert!(status.skipped_regions.is_in_deleted_region(bound));
+    assert!(!status.deleted_regions.is_in_deleted_region(bound));
+    let pending = fixture
+        .actor
+        .reconcile_dropped_rpcs(ShardEpoch(0))
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].proof.cancelled_index, cancelled);
+    assert_eq!(pending[0].binding_index, bound);
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
+async fn awaited_rpc_source_revert_serializes_with_ack_and_rediscovery() {
+    use crate::services::oplog::DurableStreamOplogRecord;
+    use golem_common::model::regions::OplogRegion;
+    use golem_common::model::{ShardEpoch, ShardId};
+
+    let (mut fixture, bound) = Fixture::source().await;
+    fixture.drop_source(bound).await.unwrap();
+    let pending = fixture
+        .actor
+        .reconcile_dropped_rpcs(ShardEpoch(0))
+        .await
+        .unwrap()
+        .remove(0);
+    let terminal = fixture.oplog.current_oplog_index().await;
+    let mut ack = Box::pin(
+        fixture
+            .actor
+            .acknowledge_dropped_rpc(pending.clone(), DroppedRpcCancelDisposition::Requested),
+    );
+    assert!(futures::poll!(ack.as_mut()).is_pending());
+    drop(ack);
+    let batch = |start, end| {
+        vec![DurableStreamOplogRecord::InlineEntry(OplogEntry::revert(
+            OplogRegion { start, end },
+            golem_common::model::component::ComponentRevision::INITIAL,
+        ))]
+    };
+    assert!(
+        fixture
+            .actor
+            .revert(terminal, batch(bound, terminal), false)
+            .await
+            .is_err(),
+        "the acknowledgement won before the preflight's cut could commit"
+    );
+    let acknowledged = fixture.oplog.current_oplog_index().await;
+    assert_eq!(acknowledged, terminal.next());
+    let index = fixture.deps.worker_service().cancellation_recovery_index();
+    assert!(
+        index
+            .members(ShardId::new(0), ShardEpoch(0))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    fixture
+        .actor
+        .revert(acknowledged, batch(acknowledged, acknowledged), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        index.members(ShardId::new(0), ShardEpoch(0)).await.unwrap(),
+        vec![(
+            pending.proof.source.owner.clone(),
+            pending.proof.source.fingerprint
+        )],
+        "removing only the ack restores durable rediscovery"
+    );
+    fixture.restart().await;
+    let restored = fixture
+        .actor
+        .reconcile_dropped_rpcs(ShardEpoch(0))
+        .await
+        .unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(
+        restored[0].proof.cancelled_index,
+        pending.proof.cancelled_index
+    );
+    let before_cut = fixture.oplog.current_oplog_index().await;
+    fixture
+        .actor
+        .revert(before_cut, batch(bound, before_cut), false)
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .actor
+            .acknowledge_dropped_rpc(pending, DroppedRpcCancelDisposition::Requested)
+            .await
+            .is_err(),
+        "an in-flight reply cannot restore a removed source obligation"
+    );
+    fixture.restart().await;
+    assert!(
+        fixture
+            .actor
+            .reconcile_dropped_rpcs(ShardEpoch(0))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        index
+            .members(ShardId::new(0), ShardEpoch(0))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    fixture.close().await;
+}
+
+#[test]
+#[timeout("60s")]
 async fn awaited_rpc_drop_commit_survives_losing_its_receipt_and_is_discoverable() {
     let (fixture, bound) = Fixture::source().await;
     let before = fixture.oplog.current_oplog_index().await;
@@ -535,6 +695,15 @@ async fn awaited_rpc_acknowledgement_is_exact_durable_and_cancellation_safe() {
             );
             assert_eq!(fixture.oplog.current_oplog_index().await, before);
         }
+        let index = fixture.deps.worker_service().cancellation_recovery_index();
+        let guard = index
+            .lock(
+                &pending.proof.source.owner,
+                pending.proof.source.fingerprint,
+                ShardId::new(0),
+                ShardEpoch(0),
+            )
+            .await;
         let mut acknowledgement = Box::pin(
             fixture
                 .actor
@@ -542,6 +711,7 @@ async fn awaited_rpc_acknowledgement_is_exact_durable_and_cancellation_safe() {
         );
         assert!(futures::poll!(acknowledgement.as_mut()).is_pending());
         drop(acknowledgement);
+        drop(guard);
         let status = fixture.actor.repaired_status().await.unwrap();
         assert!(status.awaited_rpc.pending_cancellations.is_empty());
         assert_eq!(
@@ -1016,7 +1186,7 @@ async fn awaited_rpc_ephemeral_withdrawal_includes_the_unstarted_constructor() {
         let constructor = InvocationId::constructor(fixture.binding.target_fingerprint);
         let invocation = AgentInvocation::AgentInitialization {
             idempotency_key: constructor,
-            input: SchemaValue::Tuple { elements: vec![] }.try_into().unwrap(),
+            input: SchemaValue::Tuple { elements: vec![] },
             invocation_context: InvocationContextStack::fresh_rounded(),
             caller: golem_common::model::caller::Caller::anonymous(),
         };

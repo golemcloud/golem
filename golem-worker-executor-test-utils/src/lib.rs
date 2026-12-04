@@ -682,6 +682,11 @@ impl TestWorkerExecutor {
         self._run_details.grpc_port
     }
 
+    /// The executor's shutdown signal, for connections owned by an in-process fixture.
+    pub fn shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+        self._run_details.shutdown.token()
+    }
+
     /// Exercises creation and lookup of the virtual owner used by native external-tool ingress.
     /// The returned worker is only valid while this executor's service graph is alive.
     pub async fn get_or_add_ephemeral_external_tool(
@@ -2670,6 +2675,17 @@ impl TestWorkerExecutor {
         (entered, release)
     }
 
+    /// Holds the matching writer before its append can change the oplog.
+    pub async fn gate_before_next_append(
+        &self,
+        agent_id: &AgentId,
+        matches: fn(&OplogEntry) -> bool,
+    ) -> AgentInitializationEnqueueGateHandle {
+        self.additional_test_deps
+            .gate_next_append(*agent_id, matches)
+            .await
+    }
+
     /// Pauses after the next entry that `matches` is appended for `agent_id`, committing the
     /// retained prefix first. The host call that appends the entry waits until the handle is
     /// dropped, so a test can change agent state at that exact point of the guest's execution.
@@ -3555,6 +3571,18 @@ pub async fn force_oplog_retained_start(
         .map_err(|err| anyhow!(err))?;
     let retention = OplogRetention::at_boundary(index, ComponentRevision::INITIAL);
     let encoded = golem_common::serialization::serialize(&retention).map_err(|err| anyhow!(err))?;
+    let initial = stored_primary_oplog_entries(
+        deps,
+        context,
+        owned_agent_id,
+        OplogIndex::INITIAL,
+        OplogIndex::INITIAL,
+    )
+    .await?;
+    let Some((_, OplogEntry::Create { parameters, .. })) = initial.first() else {
+        anyhow::bail!("missing primary Create for {owned_agent_id}");
+    };
+    let field = format!("Durable:{}", parameters.instance_id);
     storage
         .set(
             "oplog",
@@ -3563,7 +3591,7 @@ pub async fn force_oplog_retained_start(
             KeyValueStorageNamespace::AgentOplogRetention {
                 owned_agent_id: owned_agent_id.clone(),
             },
-            "Durable",
+            &field,
             &encoded,
         )
         .await?;
@@ -3975,7 +4003,7 @@ async fn start_executor_with_config(
                     .unwrap()
                     .as_ref()
                     .map(|services| services.component_service());
-                worker_service.attach(client.clone(), component_service);
+                worker_service.attach(client.clone(), component_service, details.shutdown.token());
             }
             break Ok(TestWorkerExecutor {
                 _join_set: Arc::new(join_set),
@@ -5792,7 +5820,7 @@ async fn run_production_context_bootstrap(
                 .max_decoding_message_size(32 * 1024 * 1024)
                 .max_encoding_message_size(32 * 1024 * 1024);
             if let Some(worker_service) = &worker_service {
-                worker_service.attach(client.clone(), None);
+                worker_service.attach(client.clone(), None, details.shutdown.token());
             }
             return Ok(TestWorkerExecutor {
                 _join_set: Arc::new(join_set),
@@ -10616,7 +10644,12 @@ pub struct HeldCancelRpc {
     cancels: Arc<AtomicUsize>,
     released: Arc<tokio::sync::watch::Sender<bool>>,
     lost_replies: Arc<AtomicUsize>,
+    delay_dispatch: Arc<AtomicBool>,
+    delayed_dispatch: Arc<Mutex<Option<DelayedAwaitedDispatch>>>,
 }
+
+type DelayedAwaitedDispatch =
+    futures::future::BoxFuture<'static, Result<SchemaValue, ServiceRpcError>>;
 
 /// The test's handle on a [`HeldCancelRpc`]: it counts the held cancels and releases them.
 #[derive(Clone, Default)]
@@ -10624,6 +10657,8 @@ pub struct HeldCancels {
     cancels: Arc<AtomicUsize>,
     released: Arc<tokio::sync::watch::Sender<bool>>,
     lost_replies: Arc<AtomicUsize>,
+    delay_dispatch: Arc<AtomicBool>,
+    delayed_dispatch: Arc<Mutex<Option<DelayedAwaitedDispatch>>>,
 }
 
 impl HeldCancels {
@@ -10634,6 +10669,8 @@ impl HeldCancels {
             cancels: self.cancels.clone(),
             released: self.released.clone(),
             lost_replies: self.lost_replies.clone(),
+            delay_dispatch: self.delay_dispatch.clone(),
+            delayed_dispatch: self.delayed_dispatch.clone(),
         })
     }
 
@@ -10650,6 +10687,21 @@ impl HeldCancels {
     /// Loses a successful proof-bearing cancellation reply after the target applied it.
     pub fn lose_next_reply(&self) {
         self.lost_replies.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Retains the next proof-bearing scalar dispatch even if its caller drops the await.
+    pub fn delay_next_dispatch(&self) {
+        self.delay_dispatch.store(true, Ordering::SeqCst);
+    }
+
+    pub fn has_delayed_dispatch(&self) -> bool {
+        self.delayed_dispatch.lock().unwrap().is_some()
+    }
+
+    /// Sends the original retained dispatch, including its proof and original arguments.
+    pub async fn release_dispatch(&self) -> Result<SchemaValue, ServiceRpcError> {
+        let dispatch = self.delayed_dispatch.lock().unwrap().take().unwrap();
+        dispatch.await
     }
 }
 
@@ -10825,6 +10877,35 @@ impl Rpc for HeldCancelRpc {
         scope_card: Option<golem_common::model::card::ScopeCard>,
         awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, ServiceRpcError> {
+        if awaited_rpc_proof.is_some() && self.delay_dispatch.swap(false, Ordering::SeqCst) {
+            let inner = self.inner.clone();
+            let self_agent_id = *self_agent_id;
+            let self_env = self_env.to_vec();
+            let caller = caller.clone();
+            let auth_ctx = auth_ctx.clone();
+            *self.delayed_dispatch.lock().unwrap() = Some(Box::pin(async move {
+                inner
+                    .invoke_and_await(
+                        target,
+                        idempotency_key,
+                        freshness_disposition,
+                        expected_callee_fingerprint,
+                        method_name,
+                        method_parameters,
+                        self_created_by,
+                        &self_agent_id,
+                        &self_env,
+                        self_stack,
+                        &caller,
+                        config,
+                        &auth_ctx,
+                        scope_card,
+                        awaited_rpc_proof,
+                    )
+                    .await
+            }));
+            return std::future::pending().await;
+        }
         self.inner
             .invoke_and_await(
                 target,

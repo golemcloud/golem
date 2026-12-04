@@ -7347,10 +7347,10 @@ impl OplogService for TestCase {
 
     async fn exists(
         &self,
-        _owned_agent_id: &OwnedAgentId,
+        owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
     ) -> Result<bool, UnreadableOplog> {
-        unreachable!()
+        Ok(owned_agent_id == &self.owned_agent_id && !self.entries.is_empty())
     }
 
     async fn scan_for_type(

@@ -25,7 +25,7 @@ use golem_common::model::InterruptKind;
 use golem_common::model::agent::{AgentMode, ParsedAgentKey};
 use golem_common::model::agent::{ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::component::{ComponentRevision, PluginPriority};
-use golem_common::model::oplog::{OplogEntry, OplogErrorKind, OplogIndex};
+use golem_common::model::oplog::{OplogEntry, OplogErrorKind, OplogIndex, OplogPayload};
 use golem_common::model::{
     AgentFingerprint, AgentStatus, OwnedAgentId, PendingUpdateKind, Timestamp,
 };
@@ -1537,13 +1537,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         last_oplog_index: OplogIndex,
         number_of_invocations: Option<u64>,
     ) -> Result<Box<[FilesystemSnapshotName]>, WorkerExecutorError> {
-        use crate::services::oplog::DurableStreamOplogRecord;
+        use crate::services::oplog::{DurableStreamOplogRecord, OplogServiceOps, UnreadableOplog};
 
         let region_end = self.oplog.current_oplog_index().await;
         // The preflight folds the status after the revert from a default baseline, so it reads
         // the whole history from index 1. When the retained start is above 1, the read fails as
         // expired.
-        let entries = self
+        let mut entries = self
             .oplog
             .read_exact(OplogIndex::INITIAL, region_end.as_u64())
             .await?;
@@ -1616,6 +1616,34 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .and_then(OplogEntry::specifies_component_revision)
         })
         .ok_or_else(|| WorkerExecutorError::runtime("The oplog has no Create entry"))?;
+
+        for (index, entry) in entries.range_mut(region_start..) {
+            if !last_known_status
+                .deleted_regions
+                .is_in_deleted_region(*index)
+                && let OplogEntry::AwaitedRpc { record, .. } = entry
+            {
+                let decoded = self
+                    .oplog_service()
+                    .download_payload(&self.owned_agent_id, self.agent_mode(), record.clone())
+                    .await
+                    .map_err(|error| {
+                        UnreadableOplog::of_payload(
+                            &self.owned_agent_id.agent_id,
+                            "awaited RPC revert payload",
+                            *index,
+                            error,
+                        )
+                    })?;
+                *record = OplogPayload::Inline(Box::new(decoded));
+            }
+        }
+        cut_point::validate_reverted_awaited_rpc(
+            &entries,
+            last_oplog_index,
+            &last_known_status.deleted_regions,
+        )
+        .map_err(WorkerExecutorError::invalid_request)?;
 
         {
             cut_point::validate_snapshot_update_boundaries(
@@ -1725,10 +1753,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )));
             }
 
-            // Revert changes observable state, invalidate cached results.
-            self.bump_read_only_cache_epoch();
-
             let mut cancelled_by_cut = Vec::new();
+            let mut revert_entries = vec![DurableStreamOplogRecord::InlineEntry(
+                OplogEntry::revert(dropped_region.clone(), restored_revision),
+            )];
             if last_known_status.has_durable_stream_history {
                 let identity = (
                     &self.owned_agent_id,
@@ -1746,17 +1774,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )
                 .await
                 .map_err(revert_cut_error)?;
-                let mut cut_cancelled = Vec::new();
-                let mut entries = vec![
-                    DurableStreamOplogRecord::InlineEntry(OplogEntry::revert(
-                        dropped_region.clone(),
-                        restored_revision,
-                    )),
-                    DurableStreamOplogRecord::Session(
-                        None,
-                        Box::new(StreamSessionRecord::ForkCut(cut)),
-                    ),
-                ];
+                revert_entries.push(DurableStreamOplogRecord::Session(
+                    None,
+                    Box::new(StreamSessionRecord::ForkCut(cut)),
+                ));
                 for pending in &last_known_status.pending_invocations {
                     if pending.oplog_index > last_oplog_index
                         && let Some(key) = &pending.idempotency_key
@@ -1775,31 +1796,21 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             })?
                             .is_some_and(|session| session.prepared.is_some())
                     {
-                        entries.push(DurableStreamOplogRecord::InlineEntry(
+                        revert_entries.push(DurableStreamOplogRecord::InlineEntry(
                             OplogEntry::cancel_pending_invocation(*key),
                         ));
-                        cut_cancelled.push(*key);
+                        cancelled_by_cut.push(*key);
                     }
                 }
-                self.oplog
-                    .add_durable_stream_batch(Box::new(move |_| entries))
-                    .await
-                    .map_err(|error| self.retire_if_fenced(error))?;
-                cancelled_by_cut = cut_cancelled;
-            } else {
-                // Through the fence-aware helper: a revert is a write like any other, and if the
-                // shard has a new owner this must surface rather than be discarded.
-                self.add_to_oplog(OplogEntry::revert(
-                    dropped_region.clone(),
-                    restored_revision,
-                ))
-                .await?;
             }
-            // Below the commit threshold the add only buffers, so this commit is where a new
-            // owner of the shard is found. A refused commit gives the error, and the caller then
-            // deletes no filesystem snapshot of the dropped region.
-            self.commit_oplog_and_update_state(CommitLevel::Always)
+            self.state_actor
+                .revert(
+                    region_end,
+                    revert_entries,
+                    !retained_status.awaited_rpc.pending_cancellations.is_empty(),
+                )
                 .await?;
+            self.bump_read_only_cache_epoch();
             self.hydrated_invocation_results.write().await.clear();
             self.current_component.store(Arc::new(restored_component));
             self.publish_cancelled(&cancelled_by_cut).await;

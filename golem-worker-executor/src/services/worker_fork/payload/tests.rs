@@ -28,6 +28,32 @@ use test_r::test;
 
 struct Reader(Option<OplogEntry>);
 
+#[test]
+async fn only_sanitized_awaited_rpc_facts_can_be_copied() {
+    let id = test_invocation_id("fork-protocol".into());
+    for record in [
+        AwaitedRpcRecord::Forked { invocation_id: id },
+        AwaitedRpcRecord::Disposition {
+            invocation_id: id,
+            reservation_index: OplogIndex::INITIAL,
+            disposition: golem_common::model::oplog::DroppedRpcCancelDisposition::Fenced,
+        },
+    ] {
+        let sanitized = matches!(record, AwaitedRpcRecord::Forked { .. });
+        let mut entry = OplogEntry::awaited_rpc(OplogPayload::Inline(Box::new(record)));
+        let result = copy_entry_payloads(
+            &mut entry,
+            OplogIndex::INITIAL,
+            &Reader(None),
+            |_, _| -> std::future::Ready<Result<RawOplogPayload, String>> {
+                panic!("protocol authority must never be copied")
+            },
+        )
+        .await;
+        assert_eq!(result.is_ok(), sanitized);
+    }
+}
+
 #[async_trait::async_trait]
 impl InvocationResultReader for Reader {
     async fn read(&self, _: OplogIndex) -> anyhow::Result<OplogEntry> {

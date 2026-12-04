@@ -199,6 +199,14 @@ pub trait WorkerService: Send + Sync {
     /// Persistent discovery and serialization for outbound cancellation obligations.
     fn cancellation_recovery_index(&self) -> Arc<recovery_index::RecoveryIndex>;
 
+    /// Protects the history needed to reconstruct this incarnation's awaited RPC protocol.
+    async fn protect_awaited_rpc_history(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
+    ) -> Result<(), WorkerExecutorError>;
+
     /// Loads the worker's initial metadata and last known cached status.
     ///
     /// `Ok(None)` means the worker has no oplog (it does not exist). Oplog storage failures follow

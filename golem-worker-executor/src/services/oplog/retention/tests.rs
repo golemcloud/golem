@@ -43,6 +43,160 @@ fn the_retention_round_trips_through_its_encoding() {
 }
 
 #[test]
+#[test_r::timeout("30s")]
+async fn awaited_rpc_protection_and_expiry_have_only_one_cas_winner() {
+    for protection_wins in [true, false] {
+        let storage: Arc<dyn KeyValueStorage + Send + Sync> =
+            Arc::new(InMemoryKeyValueStorage::new());
+        let faults = KeyValueStorageFaults::default();
+        let paused = FaultInjectingKeyValueStorage::new(storage.clone(), faults.clone());
+        let fixture = RetainedOplog::with_key_value_storage(storage.clone()).await;
+        fixture.with_jumps(4).await;
+        let owner = &fixture.owned_agent_id;
+        let fingerprint = fixture.fingerprint;
+        let service = fixture.service.as_ref();
+        if protection_wins {
+            let gate = faults.pause_next("advance_retention");
+            let (expiry, ()) = futures::join!(
+                advance_oplog_retention(&paused, service, owner, AgentMode::Durable, idx(3)),
+                async {
+                    gate.entered().await;
+                    protect_awaited_rpc_history(
+                        storage.as_ref(),
+                        owner,
+                        AgentMode::Durable,
+                        fingerprint,
+                    )
+                    .await
+                    .unwrap();
+                    gate.release();
+                }
+            );
+            assert!(expiry.is_err(), "a stale advance cannot erase the floor");
+            let retained = service.retention(owner, AgentMode::Durable).await.unwrap();
+            assert_eq!(retained.start(), OplogIndex::INITIAL);
+            assert_eq!(retained.protocol_floor, Some(OplogIndex::INITIAL));
+            assert_eq!(
+                service
+                    .read_exact(owner, AgentMode::Durable, idx(1), 4)
+                    .await
+                    .unwrap()
+                    .len(),
+                4,
+                "cold reconstruction can still read the entire history"
+            );
+        } else {
+            let gate = faults.pause_next("protect_awaited_rpc_history");
+            let (protection, ()) = futures::join!(
+                protect_awaited_rpc_history(&paused, owner, AgentMode::Durable, fingerprint),
+                async {
+                    gate.entered().await;
+                    advance_oplog_retention(
+                        storage.as_ref(),
+                        service,
+                        owner,
+                        AgentMode::Durable,
+                        idx(3),
+                    )
+                    .await
+                    .unwrap();
+                    gate.release();
+                }
+            );
+            assert_eq!(
+                protection.unwrap_err().error,
+                OplogReadError::Expired {
+                    retained_start: idx(3)
+                }
+            );
+            let retained = service.retention(owner, AgentMode::Durable).await.unwrap();
+            assert_eq!(retained.start(), idx(3));
+            assert_eq!(retained.protocol_floor, None);
+        }
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn old_incarnation_retention_cleanup_cannot_remove_replacement_protection() {
+    use crate::storage::indexed::memory::InMemoryIndexedStorage;
+    use golem_common::model::ShardEpoch;
+
+    let indexed = Arc::new(InMemoryIndexedStorage::new());
+    let storage: Arc<dyn KeyValueStorage + Send + Sync> = Arc::new(InMemoryKeyValueStorage::new());
+    let faults = KeyValueStorageFaults::default();
+    let paused = Arc::new(FaultInjectingKeyValueStorage::new(
+        storage.clone(),
+        faults.clone(),
+    ));
+    let old = RetainedOplog::with_storage(indexed.clone(), paused).await;
+    let handle = old.create(old.create_entry(), ShardEpoch(5)).await;
+    handle
+        .commit(crate::services::oplog::CommitLevel::Always)
+        .await
+        .unwrap();
+    protect_awaited_rpc_history(
+        storage.as_ref(),
+        &old.owned_agent_id,
+        AgentMode::Durable,
+        old.fingerprint,
+    )
+    .await
+    .unwrap();
+    let mut replacement = RetainedOplog::with_storage(indexed, storage.clone()).await;
+    replacement.owned_agent_id = old.owned_agent_id.clone();
+    let gate = faults.pause_next("remove_retention");
+    let (deleted, ()) = futures::join!(old.delete(Some(ShardEpoch(5))), async {
+        gate.entered().await;
+        let new_handle = replacement
+            .create(replacement.create_entry(), ShardEpoch(5))
+            .await;
+        new_handle
+            .commit(crate::services::oplog::CommitLevel::Always)
+            .await
+            .unwrap();
+        protect_awaited_rpc_history(
+            storage.as_ref(),
+            &replacement.owned_agent_id,
+            AgentMode::Durable,
+            replacement.fingerprint,
+        )
+        .await
+        .unwrap();
+        gate.release();
+    });
+    deleted.unwrap();
+    let actual = replacement
+        .service
+        .retention(&replacement.owned_agent_id, AgentMode::Durable)
+        .await
+        .unwrap();
+    assert_eq!(actual.protocol_floor, Some(OplogIndex::INITIAL));
+    assert!(
+        advance_oplog_retention(
+            storage.as_ref(),
+            replacement.service.as_ref(),
+            &replacement.owned_agent_id,
+            AgentMode::Durable,
+            idx(2)
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        read_oplog_retention(
+            storage.as_ref(),
+            &old.owned_agent_id,
+            AgentMode::Durable,
+            old.fingerprint
+        )
+        .await
+        .unwrap(),
+        OplogRetention::FULL
+    );
+}
+
+#[test]
 fn the_clamp_moves_only_an_index_below_the_start() {
     assert_eq!(at(4).clamp(idx(3)), idx(4));
     assert_eq!(at(4).clamp(idx(4)), idx(4));
@@ -272,6 +426,7 @@ fn only_a_gap_that_ends_below_the_start_is_expired() {
 #[test]
 async fn a_record_that_does_not_decode_or_has_a_start_of_0_is_corrupt() {
     let storage = InMemoryKeyValueStorage::new();
+    let fingerprint = AgentFingerprint::new();
     let owned_agent_id = OwnedAgentId::new(
         golem_common::model::environment::EnvironmentId::new(),
         &AgentId::from_parts(7, 3),
@@ -286,7 +441,7 @@ async fn a_record_that_does_not_decode_or_has_a_start_of_0_is_corrupt() {
                     "test",
                     ENTITY_NAME,
                     namespace(owned_agent_id),
-                    field(AgentMode::Durable),
+                    &field(AgentMode::Durable, fingerprint),
                     &encoded,
                 )
                 .await
@@ -296,9 +451,10 @@ async fn a_record_that_does_not_decode_or_has_a_start_of_0_is_corrupt() {
     let encoded = |start: u64| serialize(&at(start)).unwrap();
     let corrupt = |encoded: Vec<u8>| async {
         write(encoded).await;
-        let error = read_oplog_retention(&storage, &owned_agent_id, AgentMode::Durable)
-            .await
-            .unwrap_err();
+        let error =
+            read_oplog_retention(&storage, &owned_agent_id, AgentMode::Durable, fingerprint)
+                .await
+                .unwrap_err();
         assert!(
             matches!(error.error, OplogReadError::Corruption { .. }),
             "{error:?}"
@@ -312,7 +468,7 @@ async fn a_record_that_does_not_decode_or_has_a_start_of_0_is_corrupt() {
     corrupt(encoded(0)).await;
     write(encoded(1)).await;
     assert_eq!(
-        read_oplog_retention(&storage, &owned_agent_id, AgentMode::Durable).await,
+        read_oplog_retention(&storage, &owned_agent_id, AgentMode::Durable, fingerprint).await,
         Ok(OplogRetention::FULL)
     );
 }
@@ -399,9 +555,14 @@ async fn race(initial: Option<u64>, order: [(usize, bool); 4], lost: Option<usiz
             parked
         });
     let (first, second, _) = futures::join!(writer(0), writer(1), driver);
-    let stored = read_oplog_retention(inner.as_ref(), owned_agent_id, AgentMode::Durable)
-        .await
-        .unwrap();
+    let stored = read_oplog_retention(
+        inner.as_ref(),
+        owned_agent_id,
+        AgentMode::Durable,
+        fixture.fingerprint,
+    )
+    .await
+    .unwrap();
     let case = format!("initial {initial:?}, order {order:?}, lost answer {lost:?}");
     [&first, &second]
         .into_iter()
@@ -499,15 +660,25 @@ async fn a_stale_writer_does_not_move_the_start_back() {
         "the stale writer lost its compare-and-set and wrote nothing after it read 5"
     );
     assert_eq!(
-        read_oplog_retention(&storage, &owned_agent_id, AgentMode::Durable)
-            .await
-            .unwrap(),
+        read_oplog_retention(
+            &storage,
+            &owned_agent_id,
+            AgentMode::Durable,
+            fixture.fingerprint
+        )
+        .await
+        .unwrap(),
         at(5)
     );
     assert_eq!(
-        read_oplog_retention(&storage, &owned_agent_id, AgentMode::Ephemeral)
-            .await
-            .unwrap(),
+        read_oplog_retention(
+            &storage,
+            &owned_agent_id,
+            AgentMode::Ephemeral,
+            fixture.fingerprint
+        )
+        .await
+        .unwrap(),
         OplogRetention::FULL,
         "each agent mode has its own record"
     );

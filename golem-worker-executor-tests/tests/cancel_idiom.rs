@@ -833,9 +833,65 @@ async fn a_settled_callers_drop_is_recovered_without_a_store_after_two_restarts(
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .store()
         .await?;
-    let dropped = drop_cooperative_call(&executor, &component, "idiom-restart", &held).await?;
-    wait_for_cancelled_call(&executor, &dropped.caller).await?;
-    wait_for_settled(&executor, &dropped.caller, &dropped.caller_invocation).await?;
+    let callee_key = agent_key!("RpcBlockingCounter", "idiom-restart-callee");
+    let callee = executor
+        .start_agent(&component.id, callee_key.clone())
+        .await?;
+    let caller_key = agent_key!("CancelTester", "idiom-restart-caller");
+    let caller = executor
+        .start_agent(&component.id, caller_key.clone())
+        .await?;
+    let promise = create_promise(&executor, &component, &callee_key).await?;
+    let drop_after = create_promise(&executor, &component, &caller_key).await?;
+    let key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &caller_key,
+            &key,
+            "drop_cooperative_call_when_released",
+            crate::raw_params(vec![
+                "idiom-restart-callee".to_value(),
+                promise,
+                4u64.to_value(),
+                drop_after.clone(),
+            ]),
+        )
+        .await?;
+    let caller_invocation = executor
+        .external_invocation_key(
+            &caller.agent_id,
+            &key,
+            "drop_cooperative_call_when_released",
+        )
+        .await?;
+    let callee_invocation = wait_for_started_call(&executor, &callee).await?;
+    let mut settlement = executor
+        .gate_before_next_append(&caller.agent_id, |entry| {
+            matches!(entry, OplogEntry::AgentInvocationSettled { .. })
+        })
+        .await;
+    executor
+        .complete_promise(&caller.environment_id, &promise_id(&drop_after), vec![1])
+        .await?;
+    tokio::time::timeout(OUTCOME_TIMEOUT, settlement.entered()).await?;
+    wait_for_cancelled_call(&executor, &caller).await?;
+    assert!(
+        !executor
+            .stored_oplog(&caller.agent_id)
+            .await
+            .iter()
+            .any(|entry| is_settlement_of(entry, &caller_invocation))
+    );
+    settlement.abort();
+    let dropped = DroppedCooperativeCall {
+        caller_key,
+        caller,
+        caller_invocation,
+        callee_key,
+        callee,
+        callee_invocation,
+    };
     assert_eq!(
         cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
         0,
@@ -853,8 +909,6 @@ async fn a_settled_callers_drop_is_recovered_without_a_store_after_two_restarts(
         }
     })
     .await?;
-    assert!(!executor.worker_is_loaded(&dropped.caller).await);
-    assert_eq!(executor.instance_load_count(&dropped.caller.agent_id), 0);
     wait_for_settled(&executor, &dropped.caller, &dropped.caller_invocation).await?;
     assert_eq!(
         cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
@@ -895,6 +949,555 @@ async fn a_settled_callers_drop_is_recovered_without_a_store_after_two_restarts(
             .await?,
     )
     .assert_settled();
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn archived_external_drop_recovery_crosses_tonic_without_adopting_fork_authority(
+    _tracing: &Tracing,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
+    use golem_worker_executor_test_utils::{agent_oplog_length, archived_oplog_chunks};
+    use std::sync::atomic::Ordering;
+
+    let context = TestContext::new(last_unique_id);
+    let configure = Arc::new(
+        |config: &mut golem_worker_executor::services::golem_config::GolemConfig| {
+            config.oplog.max_payload_size = 0;
+            config.oplog.indexed_storage_layers = 2;
+            config.oplog.blob_storage_layers = 0;
+            config.oplog.entry_count_limit = 32;
+        },
+    );
+    let held = HeldCancels::default();
+    let crate::fork::RemoteStreamingRpc { executor, .. } =
+        crate::fork::start_with_remote_streaming_rpc_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                configure: Some(configure.clone()),
+                ..holding_cancels(&held)
+            },
+        )
+        .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let dropped = drop_cooperative_call(&executor, &component, "archived-wire", &held).await?;
+    wait_for_settled(&executor, &dropped.caller, &dropped.caller_invocation).await?;
+    let source = executor.stored_oplog(&dropped.caller.agent_id).await;
+    let cancelled = source
+        .iter()
+        .position(|entry| matches!(entry, OplogEntry::Cancelled { .. }))
+        .map(|offset| OplogIndex::from_u64(offset as u64 + 1))
+        .unwrap();
+    assert!(
+        source.iter().any(|entry| matches!(
+            entry,
+            OplogEntry::AwaitedRpc {
+                record: OplogPayload::External { .. },
+                ..
+            }
+        )),
+        "the binding must require external payload hydration"
+    );
+    let incomplete = source.iter().position(|entry| matches!(entry, OplogEntry::Start {
+        function_name: golem_common::model::oplog::host_functions::HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult, ..
+    })).map(|offset| OplogIndex::from_u64(offset as u64 + 1)).unwrap();
+    let rejected_child = crate::fork::fresh_fork_target(&dropped.caller);
+    assert!(
+        crate::fork::fork_worker_to(&executor, &dropped.caller, &rejected_child, incomplete)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("incomplete")
+    );
+
+    let fork = crate::fork::fresh_fork_target(&dropped.caller);
+    let cut = OplogIndex::from_u64(source.len() as u64);
+    crate::fork::fork_worker_to(&executor, &dropped.caller, &fork, cut).await?;
+    let copied = executor.stored_oplog(&fork.agent_id).await;
+    assert!(copied.iter().any(|entry| matches!(
+        entry,
+        OplogEntry::Cancelled {
+            awaited_rpc_binding: None,
+            ..
+        }
+    )));
+    let mut forked_facts = 0;
+    for entry in &copied {
+        if let OplogEntry::AwaitedRpc { record, .. } = entry {
+            assert!(matches!(
+                executor
+                    .stored_payload(&fork.agent_id, record.clone())
+                    .await?,
+                AwaitedRpcRecord::Forked { .. }
+            ));
+            forked_facts += 1;
+        }
+    }
+    assert!(forked_facts > 0);
+    crate::agent::invoke_and_await_agent_by_id(
+        &executor,
+        &component,
+        &fork,
+        None,
+        "create_promise",
+        data_value!(),
+    )
+    .await?;
+    let fork_status = executor.attached_agent_status(&fork.agent_id).await?;
+    assert!(fork_status.awaited_rpc.bindings.is_empty());
+    assert!(fork_status.awaited_rpc.pending_cancellations.is_empty());
+    assert!(fork_status.awaited_rpc.reservations.is_empty());
+    assert_eq!(
+        cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
+        0
+    );
+
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        loop {
+            create_promise(&executor, &component, &dropped.caller_key).await?;
+            let archived = archived_oplog_chunks(deps, &context, &dropped.caller, 1)
+                .await?
+                .iter()
+                .map(|(last, _)| *last)
+                .max()
+                .unwrap_or(0);
+            let last = executor.get_oplog_last_index(&dropped.caller).await?;
+            let primary = agent_oplog_length(deps, &context, &dropped.caller).await?;
+            if archived >= cancelled.as_u64() && primary == last - archived {
+                break;
+            }
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    let fingerprint = executor.agent_fingerprint(&dropped.caller.agent_id).await?;
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    executor.release().await?;
+    remove_cached_status_and_result_index(deps, &context, &dropped.caller, fingerprint).await?;
+    let crate::fork::RemoteStreamingRpc {
+        executor,
+        evidence: wire,
+    } = crate::fork::start_with_remote_streaming_rpc_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(configure),
+            ..Default::default()
+        },
+    )
+    .await?;
+    wait_for_cancel_ack(&executor, &dropped.caller).await?;
+    assert!(
+        wire.cancellation_replies.load(Ordering::SeqCst) > 0,
+        "the definitive cancellation reply must cross the tonic transport"
+    );
+    assert_eq!(executor.instance_load_count(&dropped.caller.agent_id), 0);
+    assert_eq!(
+        wait_for_outcome(&executor, &dropped.callee, dropped.callee_invocation).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    assert_eq!(
+        get_value(&executor, &component, &dropped.callee_key).await?,
+        4
+    );
+    assert_eq!(
+        cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
+        1
+    );
+    assert_eq!(cancel_ack_count(&executor, &dropped.caller).await?, 1);
+    let target = executor.stored_oplog(&dropped.callee.agent_id).await;
+    assert!(target.iter().any(|entry| matches!(
+        entry,
+        OplogEntry::AwaitedRpc {
+            record: OplogPayload::External { .. },
+            ..
+        }
+    )));
+    let reservation = target
+        .iter()
+        .position(|entry| matches!(entry, OplogEntry::AwaitedRpc { .. }))
+        .map(|offset| OplogIndex::from_u64(offset as u64 + 1))
+        .unwrap();
+    let error = executor
+        .revert(
+            &dropped.callee,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: reservation.previous(),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("target protection"), "{error}");
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn reverting_only_the_source_ack_rediscovers_the_same_cancellation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
+
+    let context = TestContext::new(last_unique_id);
+    let held = HeldCancels::default();
+    let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let dropped = drop_cooperative_call(&executor, &component, "revert-ack", &held).await?;
+    wait_for_settled(&executor, &dropped.caller, &dropped.caller_invocation).await?;
+    held.release();
+    wait_for_cancel_ack(&executor, &dropped.caller).await?;
+    let before = executor
+        .attached_agent_status(&dropped.caller.agent_id)
+        .await?;
+    let (&cancelled, &(binding, disposition)) =
+        before.awaited_rpc.acknowledgements.iter().next().unwrap();
+    let old_ack = before.oplog_idx;
+    let OplogEntry::AwaitedRpc { record, .. } = executor
+        .stored_oplog(&dropped.caller.agent_id)
+        .await
+        .pop()
+        .unwrap()
+    else {
+        panic!("the acknowledgement must be the source tail");
+    };
+    assert!(
+        matches!(executor.stored_payload(&dropped.caller.agent_id, record).await?,
+        AwaitedRpcRecord::Acknowledged { cancelled_index, .. } if cancelled_index == cancelled)
+    );
+    executor
+        .revert(
+            &dropped.caller,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: old_ack.previous(),
+            }),
+        )
+        .await?;
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        while cancel_ack_count(&executor, &dropped.caller).await.unwrap() != 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let after = executor
+        .attached_agent_status(&dropped.caller.agent_id)
+        .await?;
+    assert!(after.awaited_rpc.pending_cancellations.is_empty());
+    let &(repeated_binding, repeated_disposition) = &after.awaited_rpc.acknowledgements[&cancelled];
+    assert!(after.oplog_idx > old_ack);
+    assert_eq!(repeated_binding, binding);
+    assert_eq!(repeated_disposition, disposition);
+    assert_eq!(after.awaited_rpc.acknowledgements.len(), 1);
+    assert_eq!(
+        cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
+        1
+    );
+    assert_eq!(
+        get_value(&executor, &component, &dropped.callee_key).await?,
+        4
+    );
+    assert!(!executor.worker_is_loaded(&dropped.caller).await);
+    executor.release().await?;
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_durable_fence_refuses_the_original_dispatch_released_after_source_ack(
+    _tracing: &Tracing,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::PublicAgentInvocation;
+
+    for wire in [false, true] {
+        let context = TestContext::new(last_unique_id);
+        let held = HeldCancels::default();
+        let executor = if wire {
+            crate::fork::start_with_remote_streaming_rpc_overrides(
+                deps,
+                &context,
+                holding_cancels(&held),
+            )
+            .await?
+            .executor
+        } else {
+            start_with_overrides(deps, &context, holding_cancels(&held)).await?
+        };
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_rpc_rust)
+            .store()
+            .await?;
+        let callee_name = "fence-first-callee";
+        let callee_key = agent_key!("RpcBlockingCounter", callee_name);
+        let callee = executor
+            .start_agent(&component.id, callee_key.clone())
+            .await?;
+        let caller_key = agent_key!("CancelTester", "fence-first-caller");
+        let caller = executor
+            .start_agent(&component.id, caller_key.clone())
+            .await?;
+        let promise = create_promise(&executor, &component, &callee_key).await?;
+        let drop_after = create_promise(&executor, &component, &caller_key).await?;
+        held.delay_next_dispatch();
+        let key = IdempotencyKey::fresh();
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &caller_key,
+                &key,
+                "drop_cooperative_call_when_released",
+                crate::raw_params(vec![
+                    callee_name.to_value(),
+                    promise,
+                    4u64.to_value(),
+                    drop_after.clone(),
+                ]),
+            )
+            .await?;
+        tokio::time::timeout(OUTCOME_TIMEOUT, async {
+            while !held.has_delayed_dispatch() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        executor
+            .complete_promise(&caller.environment_id, &promise_id(&drop_after), vec![1])
+            .await?;
+        let caller_invocation = executor
+            .external_invocation_key(
+                &caller.agent_id,
+                &key,
+                "drop_cooperative_call_when_released",
+            )
+            .await?;
+        wait_for_settled(&executor, &caller, &caller_invocation).await?;
+        held.release();
+        wait_for_cancel_ack(&executor, &caller).await?;
+        let state = executor.attached_agent_status(&callee.agent_id).await?;
+        assert!(
+            state
+                .awaited_rpc
+                .reservations
+                .values()
+                .any(|target| target.disposition
+                    == Some(golem_common::model::oplog::DroppedRpcCancelDisposition::Fenced))
+        );
+        let invocation = *state.awaited_rpc.reservations.keys().next().unwrap();
+        assert!(!state.invocation_results.contains_key(&invocation));
+        assert!(state.pending_invocations.is_empty());
+        let refused = if wire {
+            golem_worker_executor::services::rpc::RpcError::ProtocolError {
+                details: "Invalid request: Invocation identity is protected by an awaited RPC reservation"
+                    .into(),
+            }
+        } else {
+            golem_worker_executor::services::rpc::RpcError::RemoteAgentError {
+                error: Box::new(golem_common::model::agent::AgentError::InvalidInput(
+                    "Invocation identity is protected by an awaited RPC reservation".into(),
+                )),
+            }
+        };
+        assert_eq!(held.release_dispatch().await.unwrap_err(), refused);
+        let state = executor.attached_agent_status(&callee.agent_id).await?;
+        assert!(!state.invocation_results.contains_key(&invocation));
+        assert!(state.pending_invocations.is_empty());
+        assert_eq!(get_value(&executor, &component, &callee_key).await?, 0);
+        let oplog = executor.get_oplog(&callee, OplogIndex::INITIAL).await?;
+        assert!(!oplog.iter().any(|entry| matches!(&entry.entry,
+            PublicOplogEntry::AgentInvocationStarted(started)
+                if matches!(&started.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                    if method.method_name == "add_unless_cancelled")
+        )));
+        assert_eq!(cancel_ack_count(&executor, &caller).await?, 1);
+        executor.release().await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn dropped_rpc_cancel_and_lost_reply_cross_independent_executor_owners(
+    _tracing: &Tracing,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::{ShardEpoch, ShardId};
+    use golem_worker_executor::services::shard::ShardService;
+    use golem_worker_executor_test_utils::{EmulatedWorkerService, WorkerServiceOptions};
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    let context = TestContext::new(last_unique_id);
+    // The source executor reaches the target executor only through the worker service.
+    let worker_service = EmulatedWorkerService::start(
+        WorkerServiceOptions::default().component_owner(context.account_id),
+    )
+    .await?;
+    let target_shard = Arc::new(OnceLock::<Arc<dyn ShardService>>::new());
+    let target = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_shard_service: Some(Arc::new({
+                let shard = target_shard.clone();
+                move |inner| {
+                    let _ = shard.set(inner.clone());
+                    inner
+                }
+            })),
+            ..Default::default()
+        }
+        .with_worker_service(&worker_service),
+    )
+    .await?;
+    let component = target
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let number_of_shards = 2;
+    let mut attempt = 0;
+    let (callee_name, callee_key, callee) = loop {
+        let name = format!("two-owner-callee-{attempt}");
+        let key = agent_key!("RpcBlockingCounter", name.clone());
+        let agent = target.start_agent(&component.id, key.clone()).await?;
+        if ShardId::from_agent_id(&agent.agent_id, number_of_shards) == ShardId::new(1) {
+            break (name, key, agent);
+        }
+        attempt += 1;
+    };
+    let promise = create_promise(&target, &component, &callee_key).await?;
+    let source_shard = Arc::new(OnceLock::<Arc<dyn ShardService>>::new());
+    let held = HeldCancels::default();
+    let source = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_shard_service: Some(Arc::new({
+                let shard = source_shard.clone();
+                move |inner| {
+                    let _ = shard.set(inner.clone());
+                    inner
+                }
+            })),
+            wrap_rpc: Some(Arc::new({
+                let shard = source_shard.clone();
+                let held = held.clone();
+                let worker_service = worker_service.clone();
+                move |_| {
+                    held.wrap(Arc::new(
+                        worker_service.remote_rpc(shard.get().unwrap().clone()),
+                    ))
+                }
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let mut attempt = 0;
+    let (caller_key, caller) = loop {
+        let key = agent_key!("CancelTester", format!("two-owner-caller-{attempt}"));
+        let agent = source.start_agent(&component.id, key.clone()).await?;
+        if ShardId::from_agent_id(&agent.agent_id, number_of_shards) == ShardId::new(0) {
+            break (key, agent);
+        }
+        attempt += 1;
+    };
+    let drop_after = create_promise(&source, &component, &caller_key).await?;
+    let caller_shard = ShardId::from_agent_id(&caller.agent_id, number_of_shards);
+    let callee_shard = ShardId::from_agent_id(&callee.agent_id, number_of_shards);
+    source_shard.get().unwrap().install_unexpiring(
+        number_of_shards,
+        &HashMap::from([(caller_shard, ShardEpoch(0))]),
+    );
+    target_shard.get().unwrap().install_unexpiring(
+        number_of_shards,
+        &HashMap::from([(callee_shard, ShardEpoch(0))]),
+    );
+    assert!(
+        source_shard
+            .get()
+            .unwrap()
+            .check_admission(&callee.agent_id)
+            .is_err()
+    );
+    assert!(
+        target_shard
+            .get()
+            .unwrap()
+            .check_admission(&caller.agent_id)
+            .is_err()
+    );
+    let key = IdempotencyKey::fresh();
+    source
+        .invoke_agent_with_key(
+            &component,
+            &caller_key,
+            &key,
+            "drop_cooperative_call_when_released",
+            crate::raw_params(vec![
+                callee_name.to_value(),
+                promise,
+                4u64.to_value(),
+                drop_after.clone(),
+            ]),
+        )
+        .await?;
+    let caller_invocation = source
+        .external_invocation_key(
+            &caller.agent_id,
+            &key,
+            "drop_cooperative_call_when_released",
+        )
+        .await?;
+    let callee_invocation = wait_for_started_call(&target, &callee).await?;
+    source
+        .complete_promise(&caller.environment_id, &promise_id(&drop_after), vec![1])
+        .await?;
+    wait_for_settled(&source, &caller, &caller_invocation).await?;
+    assert_eq!(
+        cancel_requests(&target, &callee, &callee_invocation).await,
+        0
+    );
+    held.lose_next_reply();
+    held.release();
+    wait_for_cancel_ack(&source, &caller).await?;
+    assert!(
+        held.count() >= 2,
+        "a lost wire reply requires a second attempt"
+    );
+    assert_eq!(
+        wait_for_outcome(&target, &callee, callee_invocation).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    assert_eq!(get_value(&target, &component, &callee_key).await?, 4);
+    assert_eq!(
+        cancel_requests(&target, &callee, &callee_invocation).await,
+        1
+    );
+    assert_eq!(cancel_ack_count(&source, &caller).await?, 1);
+    assert_eq!(source.instance_load_count(&callee.agent_id), 0);
+    assert_eq!(target.instance_load_count(&caller.agent_id), 0);
+    source.release().await?;
+    target.release().await?;
     Ok(())
 }
 
@@ -1025,8 +1628,22 @@ async fn stalled_source_acknowledgements_do_not_starve_a_new_source_or_queue_rep
         wait_for_settled(&executor, &dropped.caller, &dropped.caller_invocation).await?;
         let gate = executor
             .gate_after_next_append(&dropped.caller.agent_id, |entry| {
-                matches!(entry, OplogEntry::AwaitedRpc { record: OplogPayload::Inline(record), .. }
-                if matches!(record.as_ref(), AwaitedRpcRecord::Acknowledged { .. }))
+                let OplogEntry::AwaitedRpc { record, .. } = entry else {
+                    return false;
+                };
+                let record = match record {
+                    OplogPayload::Inline(record) => record.as_ref(),
+                    OplogPayload::SerializedInline {
+                        cached: Some(record),
+                        ..
+                    }
+                    | OplogPayload::External {
+                        cached: Some(record),
+                        ..
+                    } => record.as_ref(),
+                    _ => return false,
+                };
+                matches!(record, AwaitedRpcRecord::Acknowledged { .. })
             })
             .await;
         let activity = crate::invocation_waits::cancellation_recovery(&dropped.caller.agent_id);

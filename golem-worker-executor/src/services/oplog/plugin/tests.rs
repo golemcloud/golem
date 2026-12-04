@@ -2960,6 +2960,7 @@ async fn the_forwarding_and_the_rate_limited_services_give_the_retention_of_the_
     use crate::services::resource_limits::ResourceLimitsDisabled;
 
     let oplog = RetainedOplog::new().await;
+    oplog.with_jumps(4).await;
     oplog.advance(4).await;
     let forwarding: Arc<dyn OplogService> = Arc::new(ForwardingOplogService::new(
         oplog.service.clone(),

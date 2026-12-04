@@ -57,7 +57,7 @@ use golem_common::model::agent::AgentMode;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::OplogEntry;
 use golem_common::model::oplog::OplogIndex;
-use golem_common::model::{AgentId, OwnedAgentId};
+use golem_common::model::{AgentFingerprint, AgentId, OwnedAgentId};
 use golem_common::serialization::{deserialize, serialize};
 
 /// Where the retained oplog of an agent starts.
@@ -66,6 +66,8 @@ use golem_common::serialization::{deserialize, serialize};
 pub struct OplogRetention {
     retained_start: OplogIndex,
     revision_before_start: ComponentRevision,
+    /// Cold protocol recovery currently needs the entire incarnation's history.
+    protocol_floor: Option<OplogIndex>,
 }
 
 /// The entries of one oplog read: `count` entries from `start`.
@@ -109,6 +111,7 @@ impl OplogRetention {
     pub const FULL: Self = Self {
         retained_start: OplogIndex::INITIAL,
         revision_before_start: ComponentRevision::INITIAL,
+        protocol_floor: None,
     };
 
     /// The first retained index and the raw conversion revision before that index.
@@ -116,6 +119,7 @@ impl OplogRetention {
         Self {
             retained_start: start,
             revision_before_start,
+            protocol_floor: None,
         }
     }
 
@@ -258,11 +262,12 @@ fn namespace(owned_agent_id: &OwnedAgentId) -> KeyValueStorageNamespace {
     }
 }
 
-fn field(agent_mode: AgentMode) -> &'static str {
-    match agent_mode {
+fn field(agent_mode: AgentMode, fingerprint: AgentFingerprint) -> String {
+    let mode = match agent_mode {
         AgentMode::Durable => "Durable",
         AgentMode::Ephemeral => "Ephemeral",
-    }
+    };
+    format!("{mode}:{}", fingerprint.0)
 }
 
 fn unreadable(agent_id: &AgentId, error: KeyValueStorageError) -> UnreadableOplog {
@@ -284,6 +289,7 @@ async fn load(
     storage: &(dyn KeyValueStorage + Send + Sync),
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
+    fingerprint: AgentFingerprint,
 ) -> Result<(OplogRetention, Option<Bytes>), UnreadableOplog> {
     let stored = storage
         .get(
@@ -291,7 +297,7 @@ async fn load(
             "read_retention",
             ENTITY_NAME,
             namespace(owned_agent_id),
-            field(agent_mode),
+            &field(agent_mode, fingerprint),
         )
         .await
         .map_err(|error| unreadable(&owned_agent_id.agent_id, error))?;
@@ -308,7 +314,9 @@ async fn load(
                 OplogReadError::corruption(SOURCE, "the record has a retained start of 0"),
             ));
         }
-        if retention.start() == OplogIndex::INITIAL && retention != OplogRetention::FULL {
+        if retention.start() == OplogIndex::INITIAL
+            && retention.revision_before_start != ComponentRevision::INITIAL
+        {
             return Err(UnreadableOplog::new(
                 &owned_agent_id.agent_id,
                 OplogReadError::corruption(SOURCE, "the record has an invalid boundary revision"),
@@ -323,8 +331,80 @@ pub async fn read_oplog_retention(
     storage: &(dyn KeyValueStorage + Send + Sync),
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
+    fingerprint: AgentFingerprint,
 ) -> Result<OplogRetention, UnreadableOplog> {
-    Ok(load(storage, owned_agent_id, agent_mode).await?.0)
+    Ok(load(storage, owned_agent_id, agent_mode, fingerprint)
+        .await?
+        .0)
+}
+
+/// Pins the cold-rebuild dependencies before an awaited RPC can dispatch or accept work.
+/// The floor and boundary share a CAS value: either expiry wins and participation fails, or
+/// participation wins and expiry cannot remove its history. A failed append may leave a pin.
+pub(crate) async fn protect_awaited_rpc_history(
+    storage: &(dyn KeyValueStorage + Send + Sync),
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    fingerprint: AgentFingerprint,
+) -> Result<(), UnreadableOplog> {
+    loop {
+        let (mut current, stored) = load(storage, owned_agent_id, agent_mode, fingerprint).await?;
+        current.check_agent_from(&owned_agent_id.agent_id, OplogIndex::INITIAL)?;
+        if current.protocol_floor == Some(OplogIndex::INITIAL) {
+            return Ok(());
+        }
+        current.protocol_floor = Some(OplogIndex::INITIAL);
+        let encoded = serialize(&current).map_err(|error| {
+            UnreadableOplog::new(
+                &owned_agent_id.agent_id,
+                OplogReadError::corruption(SOURCE, error),
+            )
+        })?;
+        let field = field(agent_mode, fingerprint);
+        if storage
+            .compare_and_set_many(
+                SVC_NAME,
+                "protect_awaited_rpc_history",
+                ENTITY_NAME,
+                namespace(owned_agent_id),
+                &field,
+                stored.as_deref(),
+                &[],
+                &[(&field, &encoded)],
+            )
+            .await
+            .map_err(|error| unreadable(&owned_agent_id.agent_id, error))?
+        {
+            return Ok(());
+        }
+    }
+}
+
+/// Resolves the incarnation through the underlying oplog, without recursing into retention.
+pub(crate) async fn oplog_fingerprint(
+    oplog: &dyn OplogService,
+    owner: &OwnedAgentId,
+    mode: AgentMode,
+) -> Result<Option<AgentFingerprint>, UnreadableOplog> {
+    if !oplog.exists(owner, mode).await? {
+        return Ok(None);
+    }
+    let entries = oplog
+        .read_exact(owner, mode, OplogIndex::INITIAL, 1)
+        .await?;
+    match entries.get(&OplogIndex::INITIAL) {
+        Some(OplogEntry::Create { parameters, .. })
+            if parameters.agent_id == owner.agent_id
+                && parameters.environment_id == owner.environment_id
+                && parameters.agent_mode == mode =>
+        {
+            Ok(Some(AgentFingerprint(parameters.instance_id)))
+        }
+        _ => Err(UnreadableOplog::new(
+            &owner.agent_id,
+            OplogReadError::corruption(SOURCE, "missing or mismatched Create identity"),
+        )),
+    }
 }
 
 /// Moves the retained start of the agent's oplog forward to `to`. A start at or after `to` stays.
@@ -338,10 +418,20 @@ pub async fn advance_oplog_retention(
     agent_mode: AgentMode,
     to: OplogIndex,
 ) -> Result<OplogRetention, UnreadableOplog> {
+    let fingerprint = oplog_fingerprint(oplog, owned_agent_id, agent_mode)
+        .await?
+        .ok_or_else(|| {
+            UnreadableOplog::new(
+                &owned_agent_id.agent_id,
+                OplogReadError::corruption(SOURCE, "cannot advance retention of a missing oplog"),
+            )
+        })?;
     // The stream of attempts never ends: it gives a value only when an attempt wrote the record or
     // found the start already at or after `to`, and an error ends the advance.
     let attempts = futures::stream::repeat(())
-        .then(|()| try_advance_oplog_retention(storage, oplog, owned_agent_id, agent_mode, to))
+        .then(|()| {
+            try_advance_oplog_retention(storage, oplog, owned_agent_id, agent_mode, fingerprint, to)
+        })
         .try_filter_map(|written| futures::future::ready(Ok(written)));
     std::pin::pin!(attempts).try_next().await?.ok_or_else(|| {
         UnreadableOplog::new(
@@ -358,11 +448,21 @@ async fn try_advance_oplog_retention(
     oplog: &dyn OplogService,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
+    fingerprint: AgentFingerprint,
     to: OplogIndex,
 ) -> Result<Option<OplogRetention>, UnreadableOplog> {
-    let (current, stored) = load(storage, owned_agent_id, agent_mode).await?;
+    let (current, stored) = load(storage, owned_agent_id, agent_mode, fingerprint).await?;
     if to <= current.start() {
         return Ok(Some(current));
+    }
+    if current.protocol_floor.is_some_and(|floor| to > floor) {
+        return Err(UnreadableOplog::new(
+            &owned_agent_id.agent_id,
+            OplogReadError::source_failure(
+                SOURCE,
+                "awaited RPC history is protected from logical expiry",
+            ),
+        ));
     }
     let revision = futures::stream::iter((current.start().as_u64()..to.as_u64()).step_by(256))
         .map(Ok::<_, UnreadableOplog>)
@@ -385,24 +485,28 @@ async fn try_advance_oplog_retention(
             },
         )
         .await?;
-    let advanced = OplogRetention::at_boundary(to, revision);
+    let advanced = OplogRetention {
+        retained_start: to,
+        revision_before_start: revision,
+        protocol_floor: current.protocol_floor,
+    };
     let encoded = serialize(&advanced).map_err(|error| {
         UnreadableOplog::new(
             &owned_agent_id.agent_id,
             OplogReadError::corruption(SOURCE, error),
         )
     })?;
-    let field = field(agent_mode);
+    let field = field(agent_mode, fingerprint);
     let written = storage
         .compare_and_set_many(
             SVC_NAME,
             "advance_retention",
             ENTITY_NAME,
             namespace(owned_agent_id),
-            field,
+            &field,
             stored.as_deref(),
             &[],
-            &[(field, &encoded)],
+            &[(&field, &encoded)],
         )
         .await
         .map_err(|error| unreadable(&owned_agent_id.agent_id, error))?;
@@ -414,13 +518,14 @@ pub(crate) async fn remove_oplog_retention(
     storage: &(dyn KeyValueStorage + Send + Sync),
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
+    fingerprint: AgentFingerprint,
 ) -> Result<(), String> {
     storage
         .del(
             SVC_NAME,
             "remove_retention",
             namespace(owned_agent_id),
-            field(agent_mode),
+            &field(agent_mode, fingerprint),
         )
         .await
         .map_err(|error| error.to_string())

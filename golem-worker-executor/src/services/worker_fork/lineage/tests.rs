@@ -870,7 +870,9 @@ async fn a_fork_cut_search_reads_from_the_retained_start() {
     let oplog = RetainedOplog::new().await;
     oplog
         .add((1..=10).map(|index| {
-            if index == 3 {
+            if index == 1 {
+                oplog.create_entry()
+            } else if index == 3 {
                 revert(index)
             } else {
                 dated_entry(index)
@@ -908,7 +910,9 @@ async fn a_lineage_load_reads_from_the_retained_start() {
     let oplog = RetainedOplog::new().await;
     oplog
         .add((1..=10).map(|index| {
-            if index == 3 {
+            if index == 1 {
+                oplog.create_entry()
+            } else if index == 3 {
                 OplogEntry::Revert {
                     timestamp: Timestamp::from(index),
                     dropped_region: OplogRegion::from_range(2..=2),

@@ -22,6 +22,22 @@ impl WorkerService for DefaultWorkerService {
         self.cancellation_recovery_index.clone()
     }
 
+    async fn protect_awaited_rpc_history(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
+    ) -> Result<(), WorkerExecutorError> {
+        crate::services::oplog::retention::protect_awaited_rpc_history(
+            self.key_value_storage.as_ref(),
+            owned_agent_id,
+            agent_mode,
+            fingerprint,
+        )
+        .await
+        .map_err(Into::into)
+    }
+
     async fn lookup_durable_stream_producer_metadata(
         &self,
         owned_agent_id: &OwnedAgentId,

@@ -3401,9 +3401,7 @@ async fn start_claim_reads_a_skipped_region_from_the_retained_start() {
     let retained = RetainedOplog::new().await;
     retained
         .add([
-            OplogEntry::RecoverySucceeded {
-                timestamp: Timestamp::now_utc(),
-            },
+            retained.create_entry(),
             OplogEntry::RecoverySucceeded {
                 timestamp: Timestamp::now_utc(),
             },

@@ -2494,7 +2494,7 @@ async fn awaited_read_only_follower_and_cache_hit_cancellation_serializes_with_o
             )),
         };
         if cancel_first {
-            assert!(matches!(rpc.relay_awaited_rpc(cancellation.clone()).await?,
+            assert!(matches!(rpc.relay_awaited_rpc(cancellation).await?,
                 RelayResult::Cancelled(value) if value == DroppedRpcCancelDisposition::Fenced as i32));
             if let Some(success) = &mut success {
                 success.release();
@@ -2516,7 +2516,7 @@ async fn awaited_read_only_follower_and_cache_hit_cancellation_serializes_with_o
                 None => invoke(key.clone(), Some(proof.clone())).await,
             };
             assert_eq!(result?, SchemaValue::U64(1));
-            assert!(matches!(rpc.relay_awaited_rpc(cancellation.clone()).await?,
+            assert!(matches!(rpc.relay_awaited_rpc(cancellation).await?,
                 RelayResult::Cancelled(value) if value == DroppedRpcCancelDisposition::ObserverDetached as i32));
             assert_eq!(
                 invoke(key.clone(), Some(proof.clone())).await?,

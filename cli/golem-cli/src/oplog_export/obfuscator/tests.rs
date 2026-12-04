@@ -4483,6 +4483,19 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             timestamp: ts(),
             start_index: OplogIndex::from_u64(2),
         }),
+        PublicOplogEntry::AwaitedRpc(AwaitedRpcParams {
+            timestamp: ts(),
+            invocation_id: InvocationId(secret_uuid(110)),
+            record_kind: "MARKER".into(),
+        }),
+        PublicOplogEntry::InvocationCancelRequested(InvocationCancelRequestedParams {
+            timestamp: ts(),
+            invocation_id: InvocationId(secret_uuid(111)),
+        }),
+        PublicOplogEntry::InvocationCancelDelivered(InvocationCancelDeliveredParams {
+            timestamp: ts(),
+            invocation_id: InvocationId(secret_uuid(112)),
+        }),
         PublicOplogEntry::CompletionDelivered(CompletionDeliveredParams {
             timestamp: ts(),
             start_index: OplogIndex::from_u64(2),
@@ -4674,7 +4687,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 59, "{kinds:?}");
+    assert_eq!(kinds.len(), 62, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =

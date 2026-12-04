@@ -58,6 +58,7 @@ pub(crate) struct RetainedOplog {
     pub service: Arc<RetentionOplogService>,
     pub owned_agent_id: OwnedAgentId,
     pub component_id: ComponentId,
+    pub fingerprint: AgentFingerprint,
     key_value_storage: Arc<dyn KeyValueStorage + Send + Sync>,
 }
 
@@ -73,7 +74,7 @@ pub(crate) fn retained_handle(
     let owner = OwnedAgentId::new(EnvironmentId::new(), &agent_id);
     Arc::new(RetentionOplog::new(
         inner,
-        Arc::new(RecordingOplogService::new(owner.clone())),
+        Arc::new(RecordingOplogService::new(owner.clone(), dated_entry(1))),
         owner,
         AgentMode::Durable,
         retention,
@@ -126,6 +127,7 @@ pub(crate) async fn store_retention_fixture(
     storage: &(dyn KeyValueStorage + Send + Sync),
     agent_id: &OwnedAgentId,
     mode: AgentMode,
+    fingerprint: AgentFingerprint,
     start: OplogIndex,
 ) -> OplogRetention {
     let retention = OplogRetention::at_boundary(start, ComponentRevision::INITIAL);
@@ -135,7 +137,7 @@ pub(crate) async fn store_retention_fixture(
             "store_retention_fixture",
             super::ENTITY_NAME,
             super::namespace(agent_id),
-            super::field(mode),
+            &super::field(mode, fingerprint),
             &super::serialize(&retention).unwrap(),
         )
         .await
@@ -196,6 +198,7 @@ impl RetainedOplog {
             )),
             owned_agent_id: OwnedAgentId::new(EnvironmentId::new(), &agent_id),
             component_id: ComponentId::new(),
+            fingerprint: AgentFingerprint::new(),
             key_value_storage,
         }
     }
@@ -221,7 +224,7 @@ impl RetainedOplog {
             parent: None,
             standalone_tool: None,
             last_known_status: AgentStatusRecord::default(),
-            fingerprint: AgentFingerprint::new(),
+            fingerprint: self.fingerprint,
             agent_mode: AgentMode::Durable,
             create_request: CreateRequest::new(
                 CreateRequestKind::GetOrCreate,
@@ -313,9 +316,10 @@ impl RetainedOplog {
         oplog.commit(CommitLevel::Always).await.unwrap();
     }
 
-    /// An oplog with the entries 1 to `last`, each made by [`dated_entry`].
+    /// A Create followed by dated memory hints through `last`.
     pub async fn with_jumps(&self, last: u64) {
-        self.add((1..=last).map(dated_entry)).await;
+        self.add(std::iter::once(self.create_entry()).chain((2..=last).map(dated_entry)))
+            .await;
     }
 
     pub async fn advance(&self, to: u64) -> OplogRetention {
@@ -324,15 +328,19 @@ impl RetainedOplog {
 
     /// Moves the retained start of the oplog of the agent in `agent_mode` forward to `to`.
     pub async fn advance_in(&self, agent_mode: AgentMode, to: u64) -> OplogRetention {
-        let current = self
-            .service
-            .retention(&self.owned_agent_id, agent_mode)
-            .await
-            .unwrap();
+        let current = super::read_oplog_retention(
+            self.key_value_storage.as_ref(),
+            &self.owned_agent_id,
+            agent_mode,
+            self.fingerprint,
+        )
+        .await
+        .unwrap();
         store_retention_fixture(
             self.key_value_storage.as_ref(),
             &self.owned_agent_id,
             agent_mode,
+            self.fingerprint,
             current.start().max(idx(to)),
         )
         .await
@@ -589,16 +597,18 @@ pub(crate) struct RecordingOplogService {
     calls: std::sync::Mutex<Vec<String>>,
     stream_session_index: std::sync::Mutex<Option<Arc<StreamSessionIndexService>>>,
     owner: OwnedAgentId,
+    initial_entry: OplogEntry,
     open_oplogs: OpenOplogs,
     pub oplog: Arc<RecordingOplog>,
 }
 
 impl RecordingOplogService {
-    pub fn new(owner: OwnedAgentId) -> Self {
+    pub fn new(owner: OwnedAgentId, initial_entry: OplogEntry) -> Self {
         Self {
             calls: Default::default(),
             stream_session_index: Default::default(),
             owner,
+            initial_entry,
             open_oplogs: OpenOplogs::new("recording oplogs"),
             oplog: Default::default(),
         }
@@ -834,12 +844,17 @@ impl OplogService for RecordingOplogService {
 
     async fn read_exact(
         &self,
-        _owned_agent_id: &OwnedAgentId,
-        _agent_mode: AgentMode,
-        _idx: OplogIndex,
-        _n: u64,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        start: OplogIndex,
+        n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        unreachable!()
+        self.record(format!(
+            "read_exact({owned_agent_id}, {agent_mode:?}, {start}, {n})"
+        ));
+        assert_eq!(start, OplogIndex::INITIAL);
+        assert_eq!(n, 1);
+        Ok(BTreeMap::from([(start, self.initial_entry.clone())]))
     }
 
     async fn read_source(
@@ -863,7 +878,7 @@ impl OplogService for RecordingOplogService {
         agent_mode: AgentMode,
     ) -> Result<bool, UnreadableOplog> {
         self.record(format!("exists({owned_agent_id}, {agent_mode:?})"));
-        Ok(agent_mode == AgentMode::Ephemeral)
+        Ok(*owned_agent_id == self.owner)
     }
 
     async fn try_exists(

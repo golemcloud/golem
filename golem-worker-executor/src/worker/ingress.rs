@@ -287,17 +287,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         if self.current_component.load().revision == ro.component_revision
                             && self.read_only_cache_epoch.load(Ordering::SeqCst) == cur_epoch
                             && !entry.is_expired(tokio::time::Instant::now())
-                        {
-                            if let InvocationObservation::Observed(output) = self
+                            && let InvocationObservation::Observed(output) = self
                                 .state_actor
                                 .observe_invocation(
                                     invocation_admission.clone(),
                                     entry.output.clone(),
                                 )
                                 .await?
-                            {
-                                return Ok(ResultOrSubscription::Finished(Ok(*output)));
-                            }
+                        {
+                            return Ok(ResultOrSubscription::Finished(Ok(*output)));
                         }
                     } else {
                         // Only evict if the stored entry is still ours.
