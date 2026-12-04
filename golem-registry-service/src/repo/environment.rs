@@ -201,9 +201,11 @@ pub trait EnvironmentRepo: Send + Sync {
     ) -> Result<Option<EnvironmentRestoreTargetRecord>, EnvironmentRepoError>;
 
     /// Clears the deletion and the restore deadline of a deleted environment and writes
-    /// `revision` as its next revision. The time of the revision must be before the restore
-    /// deadline. Fails with `EnvironmentViolatesUniqueness` when a live environment of the
-    /// application has the same name.
+    /// `revision` as its next revision. Fails with `ConcurrentModification` when the environment
+    /// is not deleted, when the time of the revision is not before the restore deadline, or when
+    /// the environment already has a revision with the ID of `revision`. Fails with
+    /// `EnvironmentViolatesUniqueness` when a live environment of the application has the same
+    /// name.
     async fn restore(
         &self,
         revision: EnvironmentRevisionRecord,

@@ -355,9 +355,10 @@ impl CardService {
         card_id: CardId,
         auth: &AuthCtx,
     ) -> Result<Vec<CardId>, CardError> {
-        // A revoke accepts a hidden card, so that the revoke stays after a restore. A revoke does
-        // not find the default card of a deleted environment, and it refuses a default card in
-        // any case.
+        // A revoke accepts a hidden card, so that the revoke stays after a restore. For a caller
+        // that is not System, `card_owner` does not find a card whose application or account is
+        // deleted, so the revoke gives `CardNotFound`. A revoke does not find the default card of
+        // a deleted environment, and it refuses a default card in any case.
         let card = match self.lookup_card(card_id).await? {
             CardLookup::Live(card) => card,
             CardLookup::Hidden(card)
