@@ -7129,7 +7129,7 @@ async fn test_agent_oplog_shows_claims_on_request_on_every_output() {
                 "oplog",
                 agent,
                 flag::FORMAT,
-                "jsonl",
+                "json",
                 "--output",
                 path.to_str().unwrap(),
             ]

@@ -55,8 +55,7 @@ pub struct OplogPage {
 #[derive(Debug, Clone)]
 pub struct OplogRangePage {
     pub entries: Vec<PublicOplogPageEntry>,
-    /// The cursor of the next page of the range; `None` when the read reached the end of the
-    /// range, or when the server spent the allowance before it found where the range starts.
+    /// The cursor of the next page of the range; `None` when the read reached the end.
     pub next: Option<OplogCursor>,
     pub scan: OplogScan,
 }
@@ -478,8 +477,8 @@ pub struct OplogRange {
     pub to: u64,
 }
 
-/// The server clamps this initial allowance to its configured budget. An explicit allowance
-/// prevents a revision scan from reading past a spent budget to make progress on the first page.
+/// The server clamps this initial allowance to its configured budget. A read with an explicit
+/// allowance does not fetch entries after that allowance is spent.
 const ANY_ALLOWANCE: OplogScanAllowance = OplogScanAllowance {
     entries: u64::MAX,
     millis: u64::MAX,

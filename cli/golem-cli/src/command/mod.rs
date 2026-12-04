@@ -1684,6 +1684,13 @@ pub mod worker {
         Raw,
     }
 
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+    pub enum OplogOutputMode {
+        Grouped,
+        #[default]
+        Records,
+    }
+
     #[derive(Debug, Subcommand)]
     pub enum AgentSubcommand {
         /// Create an agent. Without `--keyed`, each call creates a new agent without a key.
@@ -1940,7 +1947,7 @@ pub mod worker {
         /// Structured formats emit one output document per oplog entry; with `--page`, one
         /// `agent.oplog-page` document with one page of entries and the cursor of the next page.
         /// With `--obfuscate`, structured formats emit one header document, one document per entry and one coverage document.
-        /// With `--output`, the entries go to a file as JSON Lines instead.
+        /// Use `--output-mode grouped` to emit one collection, or `--output` to write to a file.
         #[command(after_help = crate::command_examples::AGENT_OPLOG)]
         Oplog {
             #[command(flatten)]
@@ -1974,26 +1981,24 @@ pub mod worker {
             /// never shows claims.
             #[arg(long, conflicts_with = "obfuscate")]
             show_claims: bool,
-            /// Export the entries to FILE as JSON Lines: one `agent.oplog` document on each line,
-            /// in index order, the same documents that `--format json` prints. The export needs the
-            /// format `jsonl`: pass `--format jsonl`, or use a default format of `jsonl`. The
-            /// export reads the oplog one page at a time to the end of the range. It writes each
-            /// page before it reads the next page. The scan budget of the server does not end the
-            /// export. So the export works for an oplog of any size. The export writes each entry
-            /// in full, and reads in full the entries that oplog pages omit for their size. If a
-            /// read fails, or the agent becomes another incarnation during the export, the export
-            /// fails and does not write FILE.
+            /// Export the entries to FILE in index order using the selected output format. The
+            /// export defaults to records and reads through the end of the range, including entries
+            /// a page omits for their size. If it fails, it leaves FILE unchanged.
             #[arg(
                 long,
                 value_name = "FILE",
                 conflicts_with_all = ["html", "serve", "obfuscate", "page"]
             )]
             output: Option<std::path::PathBuf>,
+            /// Group entries into one collection, or emit one record per entry (the default).
+            /// With `--format json`, records are compact JSON documents separated by newlines.
+            /// Grouped output buffers the entries before rendering.
+            #[arg(long, value_enum, conflicts_with_all = ["page", "html", "serve", "obfuscate"])]
+            output_mode: Option<OplogOutputMode>,
             /// Read one page of at most the HTTP batch size (50) entries and print it as one
             /// `agent.oplog-page` document, with the `cursor` of the next page when the oplog has
             /// entries after the page within its range. A search or a read with --to can end early
-            /// at the scan budget. The budget includes the scan before --from for the component
-            /// revision. A page can be empty and still have a cursor.
+            /// at the scan budget. A page can be empty and still have a cursor.
             #[arg(long, conflicts_with_all = ["html", "serve", "obfuscate"])]
             page: bool,
             /// The `cursor` of the previous page: reads the page after it. Pass it back unchanged,

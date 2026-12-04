@@ -3102,13 +3102,12 @@ async fn an_oplog_page_with_an_end_needs_permission_only_up_to_its_end() {
     );
     assert!(get_oplog(Some(8), None).await.is_err());
 
-    let prefix_cursor = OplogCursor {
-        next_oplog_index: 2,
+    let cursor = OplogCursor {
+        next_oplog_index: 6,
         current_component_revision: 1,
         query_hash: OplogCursor::query_hash(None),
-        scan_to: Some(5),
     };
-    get_oplog(Some(7), Some(prefix_cursor)).await.unwrap();
+    get_oplog(Some(7), Some(cursor)).await.unwrap();
 }
 
 #[test]

@@ -24,7 +24,9 @@ use crate::command::shared_args::{
     AgentFunctionArgument, AgentFunctionName, AgentIdArgs, PostDeployArgs, StreamArgs,
 };
 use crate::command::shared_args::{OplogExportArgs, OplogViewerArgs};
-use crate::command::worker::{AgentSubcommand, InvocationStdinFormat, InvocationStdoutFormat};
+use crate::command::worker::{
+    AgentSubcommand, InvocationStdinFormat, InvocationStdoutFormat, OplogOutputMode,
+};
 use crate::command_handler::Handlers;
 use crate::command_handler::agent::oplog_serve::{
     OplogViewerServer, open_in_browser, oplog_include, oplog_page_entry_in_full,
@@ -47,11 +49,11 @@ use crate::model::agent::action_result::{
 };
 use crate::model::agent::files::{AgentFilesView, FileNodeView};
 use crate::model::agent::oplog::{
-    AgentOplogEntryView, AgentOplogPageView, OplogExportPage, OplogExportSelection,
-    OplogJsonlWriter, write_oplog_export,
+    AgentOplogEntriesView, AgentOplogEntryView, AgentOplogPageView, OplogExportPage,
+    OplogExportSelection, OplogExportWriter, write_oplog_export,
 };
 use crate::model::agent::oplog_html::{
-    OplogViewerDocument, OplogViewerMode, export_temporary_file, render_oplog_viewer_html,
+    OplogViewerDocument, OplogViewerMode, render_oplog_viewer_html,
 };
 use crate::model::agent::{
     AgentAddress, AgentCreateView, AgentGetView, AgentListCursor, AgentUpsertView,
@@ -59,7 +61,6 @@ use crate::model::agent::{
 };
 use crate::model::component::ComponentNameMatchKind;
 use crate::model::deploy::{AgentUpdateMeta, TryUpdateAllWorkersView};
-use crate::model::format::Format;
 use crate::model::help::{
     AgentNameHelp, ArgumentError, AvailableAgentConstructorsHelp, AvailableFunctionNamesHelp,
     ParameterErrorTableView,
@@ -126,18 +127,6 @@ use tokio::time::Instant;
 use tokio::time::sleep;
 use tracing::debug;
 use uuid::Uuid;
-
-/// Checks that an oplog read that writes a file with `--output` has the format `jsonl`, so that
-/// the format of the file is explicit. The format comes from `--format`, or else from the default
-/// format of the manifest environment or of the profile.
-fn check_oplog_output_format(output: Option<&Path>, format: Format) -> anyhow::Result<()> {
-    match (output, format) {
-        (None, _) | (Some(_), Format::Jsonl) => Ok(()),
-        (Some(_), format) => Err(anyhow!(
-            "--output writes JSON Lines, not {format}; pass --format jsonl"
-        )),
-    }
-}
 
 fn client_update_mode(mode: AgentUpdateMode) -> golem_common::model::agent::AgentUpdateMode {
     match mode {
@@ -295,6 +284,7 @@ impl AgentCommandHandler {
                     omit_payloads,
                     show_claims,
                     output,
+                    output_mode,
                     page,
                     cursor,
                     viewer,
@@ -302,7 +292,7 @@ impl AgentCommandHandler {
                 } => {
                     let range = OplogRange::from_indices(from, to)
                         .map_err(|error| anyhow!("Invalid oplog range: {error}"))?;
-                    check_oplog_output_format(output.as_deref(), self.ctx.format())?;
+                    let output_mode = output_mode.unwrap_or_default();
                     if page {
                         self.cmd_oplog_page(
                             agent_id,
@@ -314,8 +304,15 @@ impl AgentCommandHandler {
                         )
                         .await
                     } else if let Some(output) = output {
-                        self.cmd_oplog_jsonl_export(agent_id, range, query, show_claims, &output)
-                            .await
+                        self.cmd_oplog_file(
+                            agent_id,
+                            range,
+                            query,
+                            show_claims,
+                            &output,
+                            output_mode,
+                        )
+                        .await
                     } else {
                         self.cmd_oplog(
                             agent_id,
@@ -325,6 +322,7 @@ impl AgentCommandHandler {
                             show_claims,
                             viewer,
                             export,
+                            output_mode,
                         )
                         .await
                     }
@@ -982,6 +980,7 @@ impl AgentCommandHandler {
         show_claims: bool,
         viewer: OplogViewerArgs,
         export: OplogExportArgs,
+        output_mode: OplogOutputMode,
     ) -> anyhow::Result<()> {
         let (from, to) = range.to_indices();
         self.ctx.silence_app_context_init().await;
@@ -1067,6 +1066,7 @@ impl AgentCommandHandler {
         let mut cursor = Option::<OplogCursor>::None;
         let mut had_entries = false;
         let print_entries = html.is_none() || self.ctx.format().is_structured();
+        let grouped = output_mode == OplogOutputMode::Grouped;
         let mut collected_entries = Vec::<AgentOplogEntryView>::new();
         loop {
             let mut entries = Vec::<PublicOplogPageEntry>::new();
@@ -1107,6 +1107,10 @@ impl AgentCommandHandler {
                         show_claims,
                     )
                     .await?;
+                    if grouped {
+                        collected_entries.push(view);
+                        continue;
+                    }
                     if html.is_some() {
                         collected_entries.push(view.clone());
                     }
@@ -1157,6 +1161,10 @@ impl AgentCommandHandler {
                     )),
                 }
             }
+        } else if grouped {
+            self.ctx.log_handler().log_output(AgentOplogEntriesView {
+                entries: collected_entries,
+            })?;
         } else if !self.ctx.format().is_structured() && !had_entries {
             log_warn("No results.")
         }
@@ -1164,9 +1172,9 @@ impl AgentCommandHandler {
         Ok(())
     }
 
-    /// Exports the oplog entries of `range` that match `query` to `path` as JSON Lines. The export
+    /// Exports the oplog entries of `range` that match `query` to `path`. The export
     /// follows each cursor to the oplog end reported by the first page, capped by the range end.
-    /// Later appends do not move that end. The export writes each page before it reads the next.
+    /// Later appends do not move that end. In records mode it writes each page before the next read.
     /// It follows empty pages with a cursor and has no total scan budget. It reads in full each
     /// entry that a page omits for its size, and a failed read fails the export.
     ///
@@ -1176,13 +1184,14 @@ impl AgentCommandHandler {
     ///
     /// The export writes to a temporary file in the directory of `path`. It renames the file to
     /// `path` only after the last entry, so a failed export leaves `path` as it was.
-    async fn cmd_oplog_jsonl_export(
+    async fn cmd_oplog_file(
         &self,
         agent_id: AgentIdArgs,
         range: OplogRange,
         query: Option<String>,
         show_claims: bool,
         path: &Path,
+        output_mode: OplogOutputMode,
     ) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
@@ -1198,15 +1207,17 @@ impl AgentCommandHandler {
             .map_service_error()?
             .fingerprint;
 
-        let file = export_temporary_file(path)?;
+        let file = fs::export_temporary_file(path)?;
         let selection = match query {
             Some(_) => OplogExportSelection::Matches,
             None => OplogExportSelection::EveryEntry(range),
         };
-        let writer = OplogJsonlWriter::new(
+        let writer = OplogExportWriter::new(
             std::io::BufWriter::new(file),
             self.ctx.masking_config(),
             selection,
+            self.ctx.format(),
+            output_mode,
         );
 
         let (ctx, environment_id, agent_id, query, fingerprint) = (
@@ -1285,6 +1296,7 @@ impl AgentCommandHandler {
             .map_err(|error| error.error)
             .with_context(|| format!("Failed to write {}", path.display()))?;
 
+        let _log_output = LogOutput::new(LogOutputTarget::Stderr);
         log_action(
             "Exported",
             format!(

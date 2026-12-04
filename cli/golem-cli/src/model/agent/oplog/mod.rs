@@ -12,8 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::command::worker::OplogOutputMode;
+use crate::command_handler::log::render_command_output_document_masked;
 use crate::log::logln;
 use crate::model::cli_output::StructuredOutput;
+use crate::model::format::Format;
+use crate::model::masking::MaskingConfig;
 use crate::model::text_format::*;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -105,6 +109,16 @@ impl From<PublicOplogEntryWithIndex> for AgentOplogEntryView {
 
 impl StructuredOutput for AgentOplogEntryView {
     const KIND: &'static str = "agent.oplog";
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentOplogEntriesView {
+    #[serde(serialize_with = "serialize_oplog_documents")]
+    pub entries: Vec<AgentOplogEntryView>,
+}
+
+impl StructuredOutput for AgentOplogEntriesView {
+    const KIND: &'static str = "agent.oplog-entries";
 }
 
 /// One page of an oplog, which `agent oplog --page` emits. Each entry is the `agent.oplog`
@@ -205,28 +219,31 @@ fn check_oplog_export_end(
     }
 }
 
-/// Writes an oplog export as JSON Lines: each entry is the `agent.oplog` document that `--format
-/// json` prints for it, on its own line. The writer refuses an entry that
-/// `check_oplog_export_order` refuses. It refuses an end that `check_oplog_export_end` refuses. So
-/// a wrong read fails the export and does not write a wrong file.
-pub struct OplogJsonlWriter<W: std::io::Write> {
+/// Checks the order and completeness of the export while writing records or collecting a group.
+pub struct OplogExportWriter<W: std::io::Write> {
     writer: W,
-    masking: crate::model::masking::MaskingConfig,
+    masking: MaskingConfig,
     selection: OplogExportSelection,
+    format: Format,
+    group: Option<Vec<AgentOplogEntryView>>,
     last_index: Option<OplogIndex>,
     count: u64,
 }
 
-impl<W: std::io::Write> OplogJsonlWriter<W> {
+impl<W: std::io::Write> OplogExportWriter<W> {
     pub fn new(
         writer: W,
-        masking: crate::model::masking::MaskingConfig,
+        masking: MaskingConfig,
         selection: OplogExportSelection,
+        format: Format,
+        mode: OplogOutputMode,
     ) -> Self {
         Self {
             writer,
             masking,
             selection,
+            format,
+            group: (mode == OplogOutputMode::Grouped).then(Vec::new),
             last_index: None,
             count: 0,
         }
@@ -235,22 +252,46 @@ impl<W: std::io::Write> OplogJsonlWriter<W> {
     pub fn write(&mut self, entry: AgentOplogEntryView) -> anyhow::Result<()> {
         let index = OplogIndex::from_u64(entry.index);
         check_oplog_export_order(self.selection, self.last_index, index)?;
-        let document =
-            crate::model::cli_output::to_structured_output_value_masked(entry, self.masking)?;
-        serde_json::to_writer(&mut self.writer, &document)?;
-        self.writer.write_all(b"\n")?;
+        if let Some(group) = &mut self.group {
+            group.push(entry);
+        } else {
+            self.write_document(entry)?;
+        }
         self.last_index = Some(index);
         self.count += 1;
         Ok(())
     }
 
     /// Checks the end of the export against `range_last`, the last index of the range in the oplog.
-    /// Then it flushes the written lines. It gives the inner writer and the count of the written
+    /// Then it flushes the output. It gives the inner writer and the count of the written
     /// entries.
     pub fn finish(mut self, range_last: OplogIndex) -> anyhow::Result<(W, u64)> {
         check_oplog_export_end(self.selection, self.last_index, range_last)?;
+        if let Some(entries) = self.group.take() {
+            self.write_document(AgentOplogEntriesView { entries })?;
+        }
         self.writer.flush()?;
         Ok((self.writer, self.count))
+    }
+
+    fn write_document(
+        &mut self,
+        document: impl StructuredOutput + OplogText,
+    ) -> anyhow::Result<()> {
+        if self.format == Format::Text {
+            let mut result = Ok(());
+            document.write_lines(&mut |line| {
+                if result.is_ok() {
+                    result = writeln!(self.writer, "{line}");
+                }
+            });
+            result?;
+        } else {
+            let rendered =
+                render_command_output_document_masked(self.format, false, self.masking, document)?;
+            writeln!(self.writer, "{rendered}")?;
+        }
+        Ok(())
     }
 }
 
@@ -317,7 +358,7 @@ pub async fn write_oplog_export<
     CheckAgent,
     AgentCheck,
 >(
-    writer: OplogJsonlWriter<W>,
+    writer: OplogExportWriter<W>,
     range: OplogRange,
     read_page: ReadPage,
     read_in_full: ReadInFull,
@@ -386,6 +427,31 @@ impl TextOutput for AgentOplogPageView {
 
 impl TextOutput for AgentOplogEntryView {
     fn log(&self) {
+        self.write_lines(&mut logln);
+    }
+}
+
+impl TextOutput for AgentOplogEntriesView {
+    fn log(&self) {
+        self.write_lines(&mut logln);
+    }
+}
+
+trait OplogText {
+    fn write_lines(&self, logln: &mut impl FnMut(String));
+}
+
+impl OplogText for AgentOplogEntriesView {
+    fn write_lines(&self, logln: &mut impl FnMut(String)) {
+        logln(format!("Oplog entries ({}):", self.entries.len()));
+        for entry in &self.entries {
+            entry.write_lines(logln);
+        }
+    }
+}
+
+impl OplogText for AgentOplogEntryView {
+    fn write_lines(&self, logln: &mut impl FnMut(String)) {
         logln(format!(
             "{}: ",
             format_main_id(&format!("#{:0>5}", self.index))
@@ -394,7 +460,7 @@ impl TextOutput for AgentOplogEntryView {
             logln(line);
         }
         match &self.entry {
-            AgentOplogEntryContent::Full(entry) => entry.log(),
+            AgentOplogEntryContent::Full(entry) => entry.write_lines(logln),
             AgentOplogEntryContent::Omitted(OmittedOplogEntryContent::Omitted {
                 entry_type,
                 timestamp,
@@ -548,8 +614,8 @@ fn format_entity_invocation(
     )
 }
 
-impl TextOutput for PublicOplogEntry {
-    fn log(&self) {
+impl OplogText for PublicOplogEntry {
+    fn write_lines(&self, logln: &mut impl FnMut(String)) {
         let pad = "          ";
         match self {
             PublicOplogEntry::Create(params) => {
@@ -579,7 +645,7 @@ impl TextOutput for PublicOplogEntry {
                         format_id(&plugin.plugin_priority.0)
                     ));
                     let inner_pad = format!("{pad}    ");
-                    log_plugin_description(&inner_pad, plugin);
+                    log_plugin_description(&inner_pad, plugin, logln);
                 }
             }
             PublicOplogEntry::Start(params) => {
@@ -682,6 +748,7 @@ impl TextOutput for PublicOplogEntry {
                     pad,
                     &params.timestamp,
                     &params.invocation,
+                    logln,
                 );
                 let wallet_id_hash = params
                     .wallet_pin
@@ -710,7 +777,7 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.invocation_id)
                 ));
                 logln(format!("{pad}output:"));
-                log_typed_schema_value(pad, &params.result);
+                log_typed_schema_value(pad, &params.result, logln);
             }
             PublicOplogEntry::AgentInvocationFinished(params) => {
                 let variant_label = match &params.result {
@@ -743,13 +810,13 @@ impl TextOutput for PublicOplogEntry {
                     PublicAgentInvocationResult::AgentInitialization(output)
                     | PublicAgentInvocationResult::AgentMethod(output) => {
                         logln(format!("{pad}output:"));
-                        log_typed_schema_value(pad, &output.output);
+                        log_typed_schema_value(pad, &output.output, logln);
                     }
                     PublicAgentInvocationResult::ExternalTool(result) => match &result.result {
                         PublicExternalToolResult::Success(output) => {
                             if let Some(output) = &output.result {
                                 logln(format!("{pad}output:"));
-                                log_typed_schema_value(pad, output);
+                                log_typed_schema_value(pad, output, logln);
                             }
                         }
                         PublicExternalToolResult::Failure(_) => {
@@ -758,13 +825,13 @@ impl TextOutput for PublicOplogEntry {
                     },
                     PublicAgentInvocationResult::ManualUpdate(_) => {}
                     PublicAgentInvocationResult::LoadSnapshot(fallible) => {
-                        log_optional_error(pad, &fallible.error);
+                        log_optional_error(pad, &fallible.error, logln);
                     }
                     PublicAgentInvocationResult::ProcessOplogEntries(result) => {
-                        log_optional_error(pad, &result.error);
+                        log_optional_error(pad, &result.error, logln);
                     }
                     PublicAgentInvocationResult::SaveSnapshot(snapshot_result) => {
-                        log_snapshot_data(pad, &snapshot_result.snapshot);
+                        log_snapshot_data(pad, &snapshot_result.snapshot, logln);
                     }
                 }
             }
@@ -858,6 +925,7 @@ impl TextOutput for PublicOplogEntry {
                     pad,
                     &params.timestamp,
                     &params.invocation,
+                    logln,
                 );
                 if let Some(not_before) = &params.not_before {
                     logln(format!("{pad}not before:        {}", format_id(not_before)));
@@ -902,7 +970,7 @@ impl TextOutput for PublicOplogEntry {
                         format_id(&plugin.plugin_priority.0),
                     ));
                     let inner_pad = format!("{pad}    ");
-                    log_plugin_description(&inner_pad, plugin);
+                    log_plugin_description(&inner_pad, plugin, logln);
                 }
             }
             PublicOplogEntry::FailedUpdate(params) => {
@@ -984,7 +1052,7 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}priority:   {}",
                     format_id(&params.plugin.plugin_priority.0),
                 ));
-                log_plugin_description(pad, &params.plugin);
+                log_plugin_description(pad, &params.plugin, logln);
             }
             PublicOplogEntry::DeactivatePlugin(params) => {
                 logln(format_message_highlight("DEACTIVATE PLUGIN"));
@@ -996,7 +1064,7 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}priority:   {}",
                     format_id(&params.plugin.plugin_priority.0),
                 ));
-                log_plugin_description(pad, &params.plugin);
+                log_plugin_description(pad, &params.plugin, logln);
             }
             PublicOplogEntry::Revert(params) => {
                 logln(format_message_highlight("REVERT"));
@@ -1094,7 +1162,7 @@ impl TextOutput for PublicOplogEntry {
                         format_id(&format!("{}..={}", bootstrap.start, bootstrap.end)),
                     ));
                 }
-                log_snapshot_data(pad, &params.data);
+                log_snapshot_data(pad, &params.data, logln);
             }
             PublicOplogEntry::SnapshotConfirmed(params) => {
                 logln(format_message_highlight("SNAPSHOT CONFIRMED"));
@@ -1485,7 +1553,11 @@ impl TextOutput for PublicOplogEntry {
     }
 }
 
-fn log_plugin_description(pad: &str, value: &PluginInstallationDescription) {
+fn log_plugin_description(
+    pad: &str,
+    value: &PluginInstallationDescription,
+    logln: &mut impl FnMut(String),
+) {
     logln(format!(
         "{pad}installation:      {} ({})",
         format_id(&value.installation_name),
@@ -1519,6 +1591,7 @@ fn log_agent_invocation(
     pad: &str,
     timestamp: &Timestamp,
     invocation: &PublicAgentInvocation,
+    logln: &mut impl FnMut(String),
 ) {
     for line in render_agent_invocation(kind, pad, timestamp, invocation) {
         logln(line);
@@ -1794,7 +1867,7 @@ fn typed_schema_value_to_string(value: &TypedSchemaValue) -> String {
     .unwrap_or_else(|err| format!("<rendering error: {err}>"))
 }
 
-fn log_typed_schema_value(pad: &str, value: &TypedSchemaValue) {
+fn log_typed_schema_value(pad: &str, value: &TypedSchemaValue, logln: &mut impl FnMut(String)) {
     logln(render_typed_schema_value_line(pad, value));
 }
 
@@ -1803,7 +1876,7 @@ fn render_typed_schema_value_line(pad: &str, value: &TypedSchemaValue) -> String
     format!("{pad}  {rendered}")
 }
 
-fn log_optional_error(pad: &str, error: &Option<String>) {
+fn log_optional_error(pad: &str, error: &Option<String>, logln: &mut impl FnMut(String)) {
     match error {
         None => {
             logln(format!("{pad}result:            ok"));
@@ -1814,7 +1887,7 @@ fn log_optional_error(pad: &str, error: &Option<String>) {
     }
 }
 
-fn log_snapshot_data(pad: &str, snapshot: &PublicSnapshotData) {
+fn log_snapshot_data(pad: &str, snapshot: &PublicSnapshotData, logln: &mut impl FnMut(String)) {
     for line in render_snapshot_data_lines(pad, snapshot) {
         logln(line);
     }

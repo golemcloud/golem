@@ -14,10 +14,10 @@
 
 use super::{
     AgentListCursor, AgentListMode, AgentUpdateMode, PageScanGrant, PageScanRequest, ScanCursor,
-    apply_list_mode_filter, check_oplog_output_format, is_selected_update_attempt,
-    parse_agent_id_address, parse_agent_key, parse_method_argument_schema_value,
-    parse_method_parameters_with_error_table, pending_update_progress, read_page,
-    redeploy_parameters, render_revert_command, split_agent_id, validate_ordinary_agent_type,
+    apply_list_mode_filter, is_selected_update_attempt, parse_agent_id_address, parse_agent_key,
+    parse_method_argument_schema_value, parse_method_parameters_with_error_table,
+    pending_update_progress, read_page, redeploy_parameters, render_revert_command, split_agent_id,
+    validate_ordinary_agent_type,
 };
 use crate::agent_id_display::SourceLanguage;
 use crate::context::GlobalEnvironmentSelector;
@@ -1153,36 +1153,4 @@ fn parse_method_argument_schema_value_parses_ts_unstructured_and_multimodal_lite
         ])),
         r#"[{tag: "text", value: "foo"}, {tag: "image", value: [1, 2, 3]}]"#,
     );
-}
-
-#[test]
-fn an_oplog_file_export_needs_the_jsonl_format() {
-    use crate::model::format::Format;
-    use strum::IntoEnumIterator;
-    let rows = [
-        (Format::Json, false),
-        (Format::Jsonl, true),
-        (Format::PrettyJson, false),
-        (Format::Yaml, false),
-        (Format::PrettyYaml, false),
-        (Format::Toon, false),
-        (Format::Text, false),
-    ];
-    assert_eq!(
-        rows.iter().map(|(format, _)| *format).collect::<Vec<_>>(),
-        Format::iter().collect::<Vec<_>>(),
-        "the table has one row for each format"
-    );
-    let output = std::path::Path::new("oplog.jsonl");
-    rows.into_iter().for_each(|(format, accepted)| {
-        assert_eq!(
-            check_oplog_output_format(Some(output), format).is_ok(),
-            accepted,
-            "--output with {format}"
-        );
-        assert!(
-            check_oplog_output_format(None, format).is_ok(),
-            "no --output with {format}"
-        );
-    });
 }

@@ -78,7 +78,6 @@ fn format_flag_accepts_the_names_profile_config_accepts() {
         ("pretty-json", Format::PrettyJson),
         ("pretty-yaml", Format::PrettyYaml),
         ("toon", Format::Toon),
-        ("jsonl", Format::Jsonl),
     ] {
         let command = GolemCliCommand::try_parse_from(["golem", "--format", name, "build"])
             .unwrap_or_else(|error| panic!("--format {name}: {error}"));
@@ -93,6 +92,8 @@ fn format_flag_accepts_the_names_profile_config_accepts() {
     assert!(
         GolemCliCommand::try_parse_from(["golem", "--format", "pretty-text", "build"]).is_err()
     );
+    assert!(parse_oplog(&["--format", "jsonl"]).is_err());
+    assert!(serde_json::from_value::<Format>(serde_json::json!("jsonl")).is_err());
 }
 
 #[test]
@@ -120,13 +121,16 @@ fn oplog_export_args(command: GolemCliCommand) -> crate::command::shared_args::O
 #[test]
 fn oplog_query_combines_with_a_range_and_the_file_export_excludes_the_other_outputs() {
     assert!(parse_oplog(&["--query", "error", "--from", "3", "--to", "9"]).is_ok());
-    assert!(parse_oplog(&["--to", "9", "--format", "jsonl", "--output", "f.jsonl"]).is_ok());
+    assert!(parse_oplog(&["--to", "9", "--format", "json", "--output", "f.jsonl"]).is_ok());
+    assert!(parse_oplog(&["--output-mode", "grouped", "--output", "f.json"]).is_ok());
+    assert!(parse_oplog(&["--output-mode", "records"]).is_ok());
     [
         vec!["--output", "f.jsonl", "--page"],
         vec!["--output", "f.jsonl", "--html", "f.html"],
         vec!["--output", "f.jsonl", "--serve"],
         vec!["--output", "f.jsonl", "--obfuscate"],
         vec!["--output", "f.jsonl", "--omit-payloads"],
+        vec!["--output-mode", "grouped", "--page"],
         vec!["--to", "9", "--obfuscate"],
         vec!["--to", "9", "--html", "f.html"],
         vec!["--to", "9", "--serve"],

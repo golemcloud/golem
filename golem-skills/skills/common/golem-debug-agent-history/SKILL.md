@@ -26,7 +26,8 @@ golem agent oplog <AGENT_ID> [OPTIONS]
 | `--from <INDEX>` | Start at a specific oplog index. Cannot be combined with `--cursor`. An index below the retained start gives `OPLOG_EXPIRED`, which names the retained start. |
 | `--to <INDEX>` | End the read at a specific oplog entry index, included. An export with `--output` uses the end reported by the first page, capped by `--to`. The CLI refuses a `--to` before `--from`. Cannot be combined with `--html`, `--serve` or `--obfuscate`. |
 | `--query <LUCENE_QUERY>` | Search oplog entries using a Lucene query string. With `--from` and `--to`, the search returns only the matching entries in the range. |
-| `--output <FILE>` | Export the entries to `FILE` as JSON Lines, one `agent.oplog` document on each line, in index order. Requires the format `jsonl`, from `--format jsonl` or a default format of `jsonl`; the CLI refuses other formats. The export follows the cursors to the end of the range, and writes each page before it reads the next page. So the export works for an oplog of any size, and the scan budget of the server does not stop it. The export writes each entry in full. If a read fails, or the agent becomes another incarnation, the export fails and does not write `FILE`. Use `--from`, `--to` and `--query` to select the entries. |
+| `--output <FILE>` | Export the entries to `FILE` in index order using the selected format. With `--format json` and the default records mode, each entry is one compact JSON line. The export follows cursors to the pinned end and writes each entry in full. A failed export leaves `FILE` unchanged. Use `--from`, `--to` and `--query` to select the entries. |
+| `--output-mode <grouped\|records>` | Emit one collection in grouped mode or one record per entry in records mode (the default). Grouped mode holds the entries in memory. This flag does not change the encoding or destination. |
 | `--omit-payloads` | Show the entries that oplog pages omit only by their type, timestamp and size. Oplog pages omit an entry whose encoded form is larger than a server limit (1 MiB by default), for example an entry with a large snapshot, invocation input or host call response. Without this flag the CLI reads each omitted entry in full. |
 | `--serve` | Serve an interactive HTML viewer on a local port and open it in the default browser. The viewer loads the oplog page by page through the API, runs Lucene queries on the server and can follow a running agent, so it works for oplogs of any size. `--from` and `--query` set the initial position and query. Runs until interrupted. |
 | `--port <PORT>` | Port of the served viewer. A free port is chosen when omitted. Requires `--serve`. |
@@ -124,8 +125,9 @@ golem agent oplog <AGENT_ID> --query "error" --from 100 --to 200
 
 Export the complete oplog, or the entries up to index 500, to a JSON Lines file:
 ```shell
-golem agent oplog <AGENT_ID> --format jsonl --output oplog.jsonl
-golem agent oplog <AGENT_ID> --to 500 --format jsonl --output oplog.jsonl
+golem agent oplog <AGENT_ID> --format json --output oplog.jsonl
+golem agent oplog <AGENT_ID> --to 500 --format json --output oplog.jsonl
+golem agent oplog <AGENT_ID> --format json --output-mode grouped --output oplog.json
 ```
 
 Read a search page by page, passing back the `cursor` of each page until a page has none:

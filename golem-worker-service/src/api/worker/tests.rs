@@ -98,15 +98,12 @@ async fn an_oplog_query_reads_its_range_and_a_read_without_a_query_reads_its_ran
     read(None, Some(9), None, Some(allowance), None)
         .await
         .unwrap();
-    let scanning = OplogCursor {
+    let cursor = OplogCursor {
         next_oplog_index: 2,
         current_component_revision: 1,
         query_hash: OplogCursor::query_hash(None),
-        scan_to: Some(5),
     };
-    read(None, Some(9), None, None, Some(scanning))
-        .await
-        .unwrap();
+    read(None, Some(9), None, None, Some(cursor)).await.unwrap();
     // A range that ends before its start is a bad request, with and without a query.
     assert!(matches!(
         read(Some(5), Some(4), Some("error"), None, None).await,

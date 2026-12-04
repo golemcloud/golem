@@ -2291,7 +2291,7 @@ impl WorkerService {
     ) -> Result<GetOplogResponse, WorkerServiceError> {
         let start = cursor
             .as_ref()
-            .map(|cursor| cursor.scan_to.unwrap_or(cursor.next_oplog_index))
+            .map(|cursor| cursor.next_oplog_index)
             .or(from_oplog_index.map(|index| index.as_u64()));
         let to = range.as_ref().map(|range| range.to.into());
         let access = |retained_start: Option<OplogIndex>| {
@@ -2341,7 +2341,7 @@ impl WorkerService {
 
     /// Reads one oplog entry in full. Oplog pages omit the entries that are too large for them;
     /// this returns such an entry. `component_revision` is the revision that the page reported
-    /// for the omitted entry; without it, the executor scans the oplog for it. `claims`
+    /// for the omitted entry; without it, the executor looks it up in the agent status. `claims`
     /// reaches the executor only after the oplog read check.
     pub async fn get_oplog_entry(
         &self,

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{OplogCursorRefused, OplogRange, OplogRangeEndsBeforeStart, OplogSearchResume};
+use super::{OplogCursorRefused, OplogRange, OplogRangeEndsBeforeStart};
 use crate::base_model::OplogIndex;
 use crate::model::oplog::OplogCursor;
 use test_r::test;
@@ -30,16 +30,6 @@ fn cursor(next: u64) -> OplogCursor {
         next_oplog_index: next,
         current_component_revision: 0,
         query_hash: String::new(),
-        scan_to: None,
-    }
-}
-
-/// The cursor of a search that scans on for the component revision from `next`, and then
-/// searches from `scan_to`.
-fn scan_cursor(next: u64, scan_to: u64) -> OplogCursor {
-    OplogCursor {
-        scan_to: Some(scan_to),
-        ..cursor(next)
     }
 }
 
@@ -132,7 +122,7 @@ fn a_range_starts_at_its_start_or_at_the_first_entry_of_the_oplog() {
 #[test]
 fn a_range_resumes_at_a_cursor_within_it_and_refuses_a_cursor_outside_it() {
     let outside = |range: OplogRange, next| {
-        Err(OplogCursorRefused::OutsideRange {
+        Err(OplogCursorRefused {
             next: index(next),
             range,
         })
@@ -170,105 +160,6 @@ fn a_range_resumes_at_a_cursor_within_it_and_refuses_a_cursor_outside_it() {
     .into_iter()
     .for_each(|((range, next), expected)| {
         assert_eq!(range.resume(&cursor(next)), expected, "{range:?} at {next}");
-        assert_eq!(
-            range.resume_search(&cursor(next)),
-            expected.map(OplogSearchResume::Read),
-            "a search of {range:?} at {next}"
-        )
-    });
-}
-
-#[test]
-fn a_search_continues_its_revision_scan_only_before_the_start_of_its_range() {
-    let scan = |next, start, end| {
-        Ok(OplogSearchResume::Scan {
-            next: index(next),
-            range: range(Some(start), end),
-        })
-    };
-    let refused = |range: OplogRange, next, scan_to| {
-        Err(OplogCursorRefused::ScanOutsideRange {
-            next: index(next),
-            scan_to,
-            range,
-        })
-    };
-    [
-        // A range without a start takes the search start of the cursor as its start.
-        ((range(None, None), 3, 10), scan(3, 10, None)),
-        ((range(None, Some(20)), 3, 10), scan(3, 10, Some(20))),
-        ((range(None, Some(10)), 3, 10), scan(3, 10, Some(10))),
-        (
-            (range(None, Some(9)), 3, 10),
-            refused(range(None, Some(9)), 3, 10),
-        ),
-        // A range with a start must start at the search start of the cursor.
-        ((range(Some(10), Some(20)), 3, 10), scan(3, 10, Some(20))),
-        ((range(Some(10), None), 1, 10), scan(1, 10, None)),
-        ((range(Some(10), None), 9, 10), scan(9, 10, None)),
-        (
-            (range(Some(11), None), 3, 10),
-            refused(range(Some(11), None), 3, 10),
-        ),
-        (
-            (range(Some(9), None), 3, 10),
-            refused(range(Some(9), None), 3, 10),
-        ),
-        // The cursor points to an index from 1 to before its search start.
-        (
-            (range(Some(10), None), 10, 10),
-            refused(range(Some(10), None), 10, 10),
-        ),
-        (
-            (range(Some(10), None), 12, 10),
-            refused(range(Some(10), None), 12, 10),
-        ),
-        (
-            (range(Some(10), None), 0, 10),
-            refused(range(Some(10), None), 0, 10),
-        ),
-        ((range(None, None), 0, 0), refused(range(None, None), 0, 0)),
-    ]
-    .into_iter()
-    .for_each(|((range, next, scan_to), expected)| {
-        assert_eq!(
-            range.resume_search(&scan_cursor(next, scan_to)),
-            expected,
-            "a search of {range:?} at {next} to {scan_to}"
-        )
-    });
-    // A page read refuses the cursor of a search that scans for the component revision.
-    [
-        (
-            (range(None, None), 3, 10),
-            Err(OplogCursorRefused::SearchScan {
-                next: index(3),
-                start: index(10),
-            }),
-        ),
-        (
-            (range(Some(10), Some(20)), 9, 10),
-            Err(OplogCursorRefused::SearchScan {
-                next: index(9),
-                start: index(10),
-            }),
-        ),
-        (
-            (range(Some(11), None), 3, 10),
-            Err(OplogCursorRefused::ScanOutsideRange {
-                next: index(3),
-                scan_to: 10,
-                range: range(Some(11), None),
-            }),
-        ),
-    ]
-    .into_iter()
-    .for_each(|((range, next, scan_to), expected)| {
-        assert_eq!(
-            range.resume(&scan_cursor(next, scan_to)),
-            expected,
-            "a page of {range:?} at {next} to {scan_to}"
-        )
     });
 }
 
@@ -282,31 +173,6 @@ fn a_refused_cursor_tells_where_it_points_and_the_range_that_refused_it() {
         (
             range(Some(5), None).resume(&cursor(4)),
             "the oplog cursor points to index 4, before the oplog range from 5",
-        ),
-        (
-            range(None, None).resume(&scan_cursor(3, 10)),
-            "the oplog cursor at index 3 continues a component revision scan for index 10; keep \
-             the original end index and query, if specified",
-        ),
-        (
-            range(Some(11), Some(20)).resume(&scan_cursor(3, 10)),
-            "the oplog cursor at index 3 continues a component revision scan for index 10 and \
-             does not fit the oplog range from 11 to 20",
-        ),
-        (
-            range(Some(11), None).resume(&scan_cursor(3, 10)),
-            "the oplog cursor at index 3 continues a component revision scan for index 10 and \
-             does not fit the oplog range from 11",
-        ),
-        (
-            range(None, Some(9)).resume(&scan_cursor(3, 10)),
-            "the oplog cursor at index 3 continues a component revision scan for index 10 and \
-             does not fit the oplog range to 9",
-        ),
-        (
-            range(None, None).resume(&scan_cursor(10, 10)),
-            "the oplog cursor at index 10 continues a component revision scan for index 10 and \
-             does not fit the oplog range",
         ),
     ]
     .into_iter()

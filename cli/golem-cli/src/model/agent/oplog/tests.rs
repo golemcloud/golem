@@ -258,11 +258,13 @@ fn an_oplog_export_of_every_entry_ends_at_the_end_of_its_range() {
 }
 
 #[test]
-fn the_jsonl_writer_writes_one_agent_oplog_document_per_line_across_pages() {
-    let mut writer = OplogJsonlWriter::new(
+fn json_records_write_one_agent_oplog_document_per_line_across_pages() {
+    let mut writer = OplogExportWriter::new(
         Vec::new(),
         crate::model::masking::MaskingConfig::hide_secrets(),
         every_entry(Some(1), None),
+        Format::Json,
+        OplogOutputMode::Records,
     );
     // Two pages; the second, last page starts right after the first one.
     [vec![(1, "a"), (2, "b")], vec![(3, "c")]]
@@ -301,12 +303,70 @@ fn the_jsonl_writer_writes_one_agent_oplog_document_per_line_across_pages() {
     );
 }
 
+#[test]
+fn oplog_export_grouping_is_independent_of_encoding() {
+    use serde_json::Value;
+    use strum::IntoEnumIterator;
+
+    for format in Format::iter() {
+        let write = |mode| {
+            let mut writer = OplogExportWriter::new(
+                Vec::new(),
+                MaskingConfig::hide_secrets(),
+                OplogExportSelection::Matches,
+                format,
+                mode,
+            );
+            writer.write(log_view(3, "first message")).unwrap();
+            writer.write(log_view(8, "second message")).unwrap();
+            String::from_utf8(writer.finish(OplogIndex::from_u64(9)).unwrap().0).unwrap()
+        };
+        let records = write(OplogOutputMode::Records);
+        let grouped = write(OplogOutputMode::Grouped);
+        if format == Format::Text {
+            assert!(records.contains("#00003") && records.contains("#00008"));
+            assert_eq!(grouped, format!("Oplog entries (2):\n{records}"));
+            continue;
+        }
+        let decode = |output: &str| -> Vec<Value> {
+            match format {
+                Format::Json | Format::PrettyJson => serde_json::Deserializer::from_str(output)
+                    .into_iter()
+                    .collect::<Result<_, _>>()
+                    .unwrap(),
+                Format::Yaml | Format::PrettyYaml => serde_yaml::Deserializer::from_str(output)
+                    .map(|document| Value::deserialize(document).unwrap())
+                    .collect(),
+                Format::Toon => output
+                    .trim_end()
+                    .split_terminator("\n@end")
+                    .map(|document| {
+                        crate::toon::decode::decode(
+                            document.trim_start().strip_prefix("@toon\n").unwrap(),
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+                Format::Text => unreachable!(),
+            }
+        };
+        let records = decode(&records);
+        assert_eq!(records.len(), 2, "{format}");
+        assert_eq!(records[0]["index"], 3);
+        assert_eq!(records[1]["index"], 8);
+        assert_eq!(
+            decode(&grouped),
+            vec![serde_json::json!({"$type": "agent.oplog-entries", "entries": records})],
+            "{format}"
+        );
+    }
+}
+
 fn export_cursor(next: u64) -> OplogCursor {
     OplogCursor {
         next_oplog_index: next,
         current_component_revision: 0,
         query_hash: String::new(),
-        scan_to: None,
     }
 }
 
@@ -333,10 +393,12 @@ async fn export_pages(
 ) -> (anyhow::Result<Vec<u64>>, Vec<(OplogRange, Option<u64>)>) {
     let reads = ExportReads::default();
     let pages = std::sync::Mutex::new(pages.into_iter());
-    let writer = OplogJsonlWriter::new(
+    let writer = OplogExportWriter::new(
         Vec::new(),
         crate::model::masking::MaskingConfig::hide_secrets(),
         selection,
+        Format::Json,
+        OplogOutputMode::Records,
     );
     let result = write_oplog_export(
         writer,
@@ -430,24 +492,14 @@ async fn an_oplog_export_writes_every_page_and_follows_each_cursor() {
 }
 
 #[test]
-async fn an_oplog_export_of_a_search_follows_a_cursor_before_the_start_of_its_range() {
+async fn an_oplog_export_of_a_search_follows_a_cursor_after_an_empty_page() {
     let from = OplogRange::from_indices(Some(10), None).unwrap();
     let closed = OplogRange::from_indices(Some(10), Some(20)).unwrap();
-    // The scan budget ended the first search before the start of the range. Its page is
-    // empty, and its cursor continues the scan at index 3.
-    let scan_page = OplogExportPage {
-        entries: Vec::new(),
-        next: Some(OplogCursor {
-            scan_to: Some(10),
-            ..export_cursor(3)
-        }),
-        last_index: OplogIndex::from_u64(20),
-    };
     let (written, reads) = export_pages(
         OplogExportSelection::Matches,
         from,
         vec![
-            scan_page,
+            export_page(&[], Some(11), 20),
             export_page(&[12], Some(15), 20),
             export_page(&[18], None, 20),
         ],
@@ -457,7 +509,7 @@ async fn an_oplog_export_of_a_search_follows_a_cursor_before_the_start_of_its_ra
     assert_eq!(written.unwrap(), vec![12, 18]);
     assert_eq!(
         reads,
-        vec![(from, None), (closed, Some(3)), (closed, Some(15))]
+        vec![(from, None), (closed, Some(11)), (closed, Some(15))]
     );
 }
 
@@ -467,10 +519,12 @@ async fn an_oplog_export_of_a_growing_oplog_ends_at_the_end_of_the_oplog_at_its_
     // holds at most 2 entries, so a read that follows the end of the oplog never ends. The
     // export reads 3 pages, so the second and the third page read the closed range.
     let reads = std::sync::atomic::AtomicU64::new(0);
-    let writer = OplogJsonlWriter::new(
+    let writer = OplogExportWriter::new(
         Vec::new(),
         crate::model::masking::MaskingConfig::hide_secrets(),
         every_entry(None, None),
+        Format::Json,
+        OplogOutputMode::Records,
     );
     let (written, count) = write_oplog_export(
         writer,
@@ -539,12 +593,14 @@ async fn an_oplog_export_fails_when_the_agent_became_another_incarnation() {
 }
 
 #[test]
-fn the_jsonl_writer_refuses_to_finish_before_the_end_of_the_range() {
+fn the_export_writer_refuses_to_finish_before_the_end_of_the_range() {
     let writer = || {
-        OplogJsonlWriter::new(
+        OplogExportWriter::new(
             Vec::new(),
             crate::model::masking::MaskingConfig::hide_secrets(),
             every_entry(Some(1), None),
+            Format::Json,
+            OplogOutputMode::Records,
         )
     };
     // The writer wrote entries 1 and 2, but the range ends at 3.

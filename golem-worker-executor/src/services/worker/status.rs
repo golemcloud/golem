@@ -464,11 +464,10 @@ pub(super) fn reassemble_cached_status(
         status.skipped_regions = skipped_regions;
         status.deleted_regions = deleted_regions;
     }
-    if let Some((failed_updates, successful_updates, component_revision_switches)) = updates {
-        status.failed_updates = failed_updates;
-        status.successful_updates = successful_updates;
-        status.component_revision_switches = component_revision_switches;
-    }
+    let (failed_updates, successful_updates, component_revision_switches) = updates?;
+    status.failed_updates = failed_updates;
+    status.successful_updates = successful_updates;
+    status.component_revision_switches = component_revision_switches;
     status.received_card_transfers = received_card_transfers;
     status.source_card_transfers = source_card_transfers;
     Some(status)
@@ -504,8 +503,8 @@ impl DefaultWorkerService {
 
     /// Reads the cached `AgentStatusRecord` for `owned_agent_id`, if any, reassembling it from the
     /// split hash fields (`core`, `membership`, `regions`, `updates`, `tr:{transfer_id}`,
-    /// `ts:{transfer_id}`). Returns `None` if the `core` field is missing (cache miss) or any
-    /// field cannot be deserialized in the current format (treated as a cache miss).
+    /// `ts:{transfer_id}`). Missing `core` or `updates`, or a field that cannot be deserialized
+    /// in the current format, is a cache miss.
     ///
     /// `agent_mode` is `#[transient]` and not part of `core`, so the returned record carries the
     /// `Durable` deserialization default; callers must restore it from the authoritative source.
@@ -523,8 +522,8 @@ impl DefaultWorkerService {
 
     /// Reads a split status record (live cache or checkpoint) from `namespace`, reassembling it
     /// from the `core` / `membership` / `regions` / `updates` / `tr:{transfer_id}` /
-    /// `ts:{transfer_id}` fields. Returns `None` if `core` is missing (cache miss / torn write) or
-    /// any field cannot be deserialized in the current format.
+    /// `ts:{transfer_id}` fields. Returns `None` if `core` or `updates` is missing or any field
+    /// cannot be deserialized in the current format.
     ///
     /// `agent_mode` is `#[transient]` and not part of `core`, so the returned record carries the
     /// `Durable` deserialization default; callers must restore it from the authoritative source.

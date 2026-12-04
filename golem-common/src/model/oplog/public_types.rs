@@ -57,28 +57,23 @@ mod tests {
     fn an_oplog_cursor_round_trips_through_its_string_form_and_its_protobuf_form() {
         [None, Some(""), Some("G1002 AND NOT pending")]
             .into_iter()
-            .flat_map(|query| [None, Some(5_000_000)].map(|scan_to| (query, scan_to)))
-            .for_each(|(query, scan_to)| {
+            .for_each(|query| {
                 let cursor = OplogCursor {
                     next_oplog_index: 120,
                     current_component_revision: 3,
                     query_hash: OplogCursor::query_hash(query),
-                    scan_to,
                 };
                 let parsed = OplogCursor::parse_from_parameter(&cursor.to_string()).unwrap();
                 assert_eq!(parsed, cursor);
                 let protobuf =
                     golem_api_grpc::proto::golem::worker::OplogCursor::from(cursor.clone());
-                assert_eq!(protobuf.scan_to, scan_to);
                 assert_eq!(OplogCursor::from(protobuf), cursor);
             });
-        // A cursor without `scan_to` keeps its three parts.
         assert_eq!(
             OplogCursor {
                 next_oplog_index: 120,
                 current_component_revision: 3,
                 query_hash: String::new(),
-                scan_to: None,
             }
             .to_string(),
             "120-3-"
@@ -89,7 +84,7 @@ mod tests {
     }
 
     #[test]
-    fn an_oplog_cursor_without_a_valid_query_hash_or_search_start_is_invalid() {
+    fn an_oplog_cursor_with_an_invalid_query_hash_or_extra_part_is_invalid() {
         [
             "120-3",
             "120-3-e3b0",

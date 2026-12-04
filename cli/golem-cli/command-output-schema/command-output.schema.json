@@ -115,6 +115,9 @@
       "$ref": "#/definitions/agent.oplog-page"
     },
     {
+      "$ref": "#/definitions/agent.oplog-entries"
+    },
+    {
       "$ref": "#/definitions/agent.processor-toggle"
     },
     {
@@ -2228,7 +2231,7 @@
     },
     "agent.oplog": {
       "type": "object",
-      "description": "One document emitted per oplog entry by `golem agent oplog` without `--obfuscate` in structured formats. Parse stdout as a sequence of documents, not as one array or object. With `--output FILE --format jsonl`, the same documents go to FILE instead, one per line in index order.",
+      "description": "One record per oplog entry from `golem agent oplog` in records mode. With `--format json`, the documents are separated by newlines. With `--output FILE`, the same records go to the file.",
       "x-golem-output-mode": "stream",
       "x-golem-command": "agent oplog",
       "required": [
@@ -3291,9 +3294,28 @@
       },
       "additionalProperties": false
     },
+    "agent.oplog-entries": {
+      "type": "object",
+      "description": "One collection of oplog entries in index order from `golem agent oplog --output-mode grouped`.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "agent oplog",
+      "required": ["$type", "entries"],
+      "properties": {
+        "$type": {
+          "const": "agent.oplog-entries"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/agent.oplog"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "agent.oplog-page": {
       "type": "object",
-      "description": "One page of an agent's oplog, emitted by `golem agent oplog --page`. Each entry is the `agent.oplog` document that `golem agent oplog` streams for it. A page can be empty and still have a cursor if the server spends its scan budget before reaching the requested start or finding a match.",
+      "description": "One page of an agent's oplog, emitted by `golem agent oplog --page`. Each item is an `agent.oplog` document. A page can be empty and still have a cursor if the scan budget runs out before any entry is returned.",
       "x-golem-output-mode": "single",
       "x-golem-command": "agent oplog",
       "required": [
@@ -10434,7 +10456,6 @@
           "type": "string",
           "enum": [
             "json",
-            "jsonl",
             "pretty-json",
             "yaml",
             "pretty-yaml",
@@ -10502,7 +10523,6 @@
           "type": "string",
           "enum": [
             "json",
-            "jsonl",
             "pretty-json",
             "yaml",
             "pretty-yaml",
@@ -12179,6 +12199,10 @@
     {
       "type": "agent.oplog-page",
       "rustType": "AgentOplogPageView"
+    },
+    {
+      "type": "agent.oplog-entries",
+      "rustType": "AgentOplogEntriesView"
     },
     {
       "type": "agent.processor-toggle",

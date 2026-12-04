@@ -1411,7 +1411,7 @@ async fn oplog_export_serves_obfuscated_pages() {
 
 #[test]
 #[timeout("40 minutes")]
-async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
+async fn oplog_file_export_writes_the_entries_of_its_range_in_order() {
     let mut ctx = TestContext::new();
     // A scan budget far below the length of the oplogs ends each search page early. The archive
     // interval moves the oplog of each idle agent to the archive layers.
@@ -1494,7 +1494,7 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
             "--to",
             &to.to_string(),
             flag::FORMAT,
-            "jsonl",
+            "json",
             "--output",
             path.to_str().unwrap(),
         ])
@@ -1507,6 +1507,68 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
         .collect::<Vec<_>>();
     assert_eq!(lines.len() as u64, to);
     assert_eq!(lines, entries_between(1, to));
+
+    let grouped_path = ctx.cwd_path_join("export/grouped.json");
+    let grouped = ctx
+        .cli([
+            cmd::AGENT,
+            "oplog",
+            LONG_PROBE,
+            "--to",
+            &to.to_string(),
+            flag::FORMAT,
+            "json",
+            "--output-mode",
+            "grouped",
+            "--output",
+            grouped_path.to_str().unwrap(),
+        ])
+        .await;
+    assert!(grouped.success_or_dump());
+    assert!(grouped.stdout_text().is_empty());
+    let grouped_file: Value =
+        serde_json::from_str(&fs::read_to_string(&grouped_path).unwrap()).unwrap();
+    assert_eq!(
+        grouped_file,
+        serde_json::json!({"$type": "agent.oplog-entries", "entries": lines})
+    );
+
+    let grouped_stdout = ctx
+        .cli([
+            cmd::AGENT,
+            "oplog",
+            LONG_PROBE,
+            "--to",
+            &to.to_string(),
+            flag::FORMAT,
+            "json",
+            "--output-mode",
+            "grouped",
+        ])
+        .await;
+    assert!(grouped_stdout.success_or_dump());
+    assert_eq!(grouped_stdout.stdout_json::<Value>(), vec![grouped_file]);
+
+    let records = ctx
+        .cli([
+            cmd::AGENT,
+            "oplog",
+            LONG_PROBE,
+            flag::FORMAT,
+            "json",
+            "--output-mode",
+            "records",
+        ])
+        .await;
+    assert!(records.success_or_dump());
+    assert_eq!(
+        records
+            .stdout_text()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>(),
+        plain
+    );
     // A new file gets the mode of a plain write, not the mode of a temporary file.
     #[cfg(unix)]
     {
@@ -1519,8 +1581,8 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
         std::fs::remove_file(&plain_file).unwrap();
     }
 
-    // One page cannot reach `--from` within a four-entry budget. Its cursor continues the
-    // revision scan, and the complete export follows cursors through that scan and the range.
+    // A page starts at `--from`. The four-entry budget applies to the range, and the next page
+    // can resume without `--from`. The complete export follows the same range to its end.
     let first = ctx
         .cli([
             cmd::AGENT,
@@ -1537,7 +1599,7 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
         .await;
     assert!(first.success_or_dump());
     let first = first.stdout_json::<Value>();
-    assert_eq!(first[0]["entries"], serde_json::json!([]));
+    assert_eq!(first[0]["entries"].as_array().unwrap().len(), 4);
     let cursor = first[0]["cursor"].as_str().unwrap();
     let second = ctx
         .cli([
@@ -1555,7 +1617,7 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
         .await;
     assert!(second.success_or_dump());
     let second = second.stdout_json::<Value>();
-    assert_eq!(second[0]["entries"], serde_json::json!([]));
+    assert_eq!(second[0]["entries"].as_array().unwrap().len(), 4);
     assert_ne!(second[0]["cursor"].as_str().unwrap(), cursor);
 
     let late_path = ctx.cwd_path_join("export/late.jsonl");
@@ -1569,7 +1631,7 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
             "--to",
             "20",
             flag::FORMAT,
-            "jsonl",
+            "json",
             "--output",
             late_path.to_str().unwrap(),
         ])
@@ -1592,7 +1654,9 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
             "--to",
             &(last + 10).to_string(),
             flag::FORMAT,
-            "jsonl",
+            "json",
+            "--output-mode",
+            "records",
             "--output",
             past_path.to_str().unwrap(),
         ])
@@ -1614,7 +1678,7 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
             "oplog",
             LARGE_PROBE,
             flag::FORMAT,
-            "jsonl",
+            "json",
             "--output",
             large_path.to_str().unwrap(),
         ])
@@ -1656,7 +1720,7 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
             "--to",
             &to.to_string(),
             flag::FORMAT,
-            "jsonl",
+            "json",
             "--output",
             query_path.to_str().unwrap(),
         ])
@@ -1676,10 +1740,12 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
             .collect::<Vec<_>>()
     );
 
-    // Run the served viewer's continuation code against its real HTTP handler. The first page
-    // spends all four entries on the revision scan. Neither half may drop the scan target.
-    let viewer_from = 10;
-    let first_match = *started.iter().find(|&&index| index >= viewer_from).unwrap();
+    // Run the served viewer against its real HTTP handler. Start far enough from a match for
+    // the first page to spend its four-entry budget without a match.
+    let (viewer_from, first_match) = started
+        .windows(2)
+        .find_map(|pair| (pair[1] - pair[0] > 4).then_some((pair[0] + 1, pair[1])))
+        .expect("a pair of invocations separated by at least four non-matching entries");
     let (mut viewer, serving_line) = ctx
         .cli_process_after_line(
             [
@@ -1721,17 +1787,17 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
                     IntersectionObserver: class { observe() {} },
                     async fetch(url) {
                         assert.ok(++requests <= Number(firstMatch), 'cursor did not advance');
-                        if (requests === 2) assert.equal(url.searchParams.get('cursorScanTo'), from);
+                        if (requests === 2) assert.equal(url.searchParams.get('cursorIndex'), String(Number(from) + 4));
                         const response = await fetch(url);
                         if (requests === 1) {
                             const page = await response.clone().json();
                             assert.deepEqual(page.entries, []);
-                            assert.equal(page.next.scanTo, Number(from));
+                            assert.equal(Number(page.next.nextOplogIndex), Number(from) + 4);
                         }
                         return response;
                     },
                 }).then(({ entries }) => assert.equal(entries[0].index, Number(firstMatch)));
-                assert.ok(requests >= 3);
+                assert.ok(requests >= 2);
             "# },
             &served_url(&serving_line),
             &viewer_from.to_string(),
@@ -1749,32 +1815,31 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // A file export needs the JSON Lines format, and a range must not end before it starts.
-    proxy.take();
+    // Compare text records for the log-only probe, whose entries have no unordered HTTP headers.
+    let text_path = ctx.cwd_path_join("export/text.txt");
     let text = ctx
         .cli([
             cmd::AGENT,
             "oplog",
-            PROBE,
+            LONG_PROBE,
             "--output",
-            ctx.cwd_path_join("export/text.jsonl").to_str().unwrap(),
+            text_path.to_str().unwrap(),
         ])
         .await;
-    assert!(!text.success(), "{}", text.stdout_text());
-    assert!(
-        text.stderr_text()
-            .contains("--output writes JSON Lines, not text; pass --format jsonl"),
-        "{}",
-        text.stderr_text()
+    assert!(text.success_or_dump());
+    let stdout = ctx.cli([cmd::AGENT, "oplog", LONG_PROBE]).await;
+    assert!(stdout.success_or_dump());
+    let stdout = stdout.stdout_text();
+    let mut stdout_lines = stdout.lines();
+    assert!(stdout_lines.next().unwrap().starts_with("Selected app: "));
+    let written = fs::read_to_string(&text_path).unwrap();
+    assert_eq!(
+        written.lines().collect::<Vec<_>>(),
+        stdout_lines.collect::<Vec<_>>()
     );
-    // The CLI refuses the format before it reads the oplog.
-    assert!(
-        !proxy
-            .take()
-            .iter()
-            .any(|request| request.contains("/oplog")),
-        "the CLI read the oplog for an export in the text format"
-    );
+
+    // A range must not end before it starts.
+    proxy.take();
     let reversed_path = ctx.cwd_path_join("export/reversed.jsonl");
     let reversed = ctx
         .cli([
@@ -1786,7 +1851,7 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
             "--to",
             "4",
             flag::FORMAT,
-            "jsonl",
+            "json",
             "--output",
             reversed_path.to_str().unwrap(),
         ])
@@ -1813,7 +1878,7 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
             "oplog",
             LONG_PROBE,
             flag::FORMAT,
-            "jsonl",
+            "json",
             "--output",
             growing_path.to_str().unwrap(),
         ],
@@ -1858,12 +1923,14 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
         files
     };
     let expected_files = vec![
+        "grouped.json",
         "growing.jsonl",
         "large.jsonl",
         "late.jsonl",
         "oplog.jsonl",
         "past.jsonl",
         "query.jsonl",
+        "text.txt",
     ];
     assert_eq!(exported_files(), expected_files);
 
@@ -1879,7 +1946,7 @@ async fn oplog_jsonl_export_writes_the_entries_of_its_range_in_order() {
             "oplog",
             LONG_PROBE,
             flag::FORMAT,
-            "jsonl",
+            "json",
             "--output",
             failed_path.to_str().unwrap(),
         ],

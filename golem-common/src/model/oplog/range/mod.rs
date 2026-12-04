@@ -53,73 +53,25 @@ impl OplogRangeEndsBeforeStart {
 
 impl std::error::Error for OplogRangeEndsBeforeStart {}
 
-/// The error of a cursor that a read of a range refuses.
+/// The next index of a cursor is outside the range of the read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OplogCursorRefused {
-    /// The next index of the cursor is not in the range of the read. The cursor came from a read
-    /// of another range.
-    OutsideRange { next: OplogIndex, range: OplogRange },
-    /// A page read got the cursor of a search that scans for the component revision at `start`,
-    /// the start of its range.
-    SearchScan { next: OplogIndex, start: OplogIndex },
-    /// The search start of the cursor is not the start of the range of the read. Or the cursor
-    /// does not point to an index from 1 to before its search start. Or the range ends before the
-    /// search start. The cursor came from a search of another range.
-    ScanOutsideRange {
-        next: OplogIndex,
-        scan_to: u64,
-        range: OplogRange,
-    },
+pub struct OplogCursorRefused {
+    pub next: OplogIndex,
+    pub range: OplogRange,
 }
 
 impl Display for OplogCursorRefused {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::OutsideRange { next, range } => {
-                let start = range.first_possible();
-                write!(f, "the oplog cursor points to index {next}, ")?;
-                match range.end {
-                    Some(end) => write!(f, "outside the oplog range from {start} to {end}"),
-                    None => write!(f, "before the oplog range from {start}"),
-                }
-            }
-            Self::SearchScan { next, start } => write!(
-                f,
-                "the oplog cursor at index {next} continues a component revision scan for index \
-                 {start}; keep the original end index and query, if specified"
-            ),
-            Self::ScanOutsideRange {
-                next,
-                scan_to,
-                range,
-            } => {
-                write!(
-                    f,
-                    "the oplog cursor at index {next} continues a component revision scan for \
-                     index {scan_to} and does not fit the oplog range"
-                )?;
-                match (range.start, range.end) {
-                    (Some(start), Some(end)) => write!(f, " from {start} to {end}"),
-                    (Some(start), None) => write!(f, " from {start}"),
-                    (None, Some(end)) => write!(f, " to {end}"),
-                    (None, None) => Ok(()),
-                }
-            }
+        let start = self.range.first_possible();
+        write!(f, "the oplog cursor points to index {}, ", self.next)?;
+        match self.range.end {
+            Some(end) => write!(f, "outside the oplog range from {start} to {end}"),
+            None => write!(f, "before the oplog range from {start}"),
         }
     }
 }
 
 impl std::error::Error for OplogCursorRefused {}
-
-/// Where a search of a range continues from a cursor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OplogSearchResume {
-    /// The search did not find the component revision at the start of `range` yet. It scans on
-    /// for the revision from `next`, and then searches `range`, which has a start.
-    Scan { next: OplogIndex, range: OplogRange },
-    /// The search reads the rest of the range from the cursor. The rest has a start.
-    Read(OplogRange),
-}
 
 impl OplogRange {
     /// Every entry of the oplog.
@@ -209,63 +161,17 @@ impl OplogRange {
 
     /// The rest of the range from the next index of `cursor`, for a page read. A cursor before
     /// the start or after the end of the range gives an error, because a page of this range never
-    /// gives it. A range without a start starts at 1 for this check. The cursor of a search that
-    /// scans for the component revision gives an error too. The rest of the range has a start.
+    /// gives it. A range without a start starts at 1 for this check. The rest of the range has a
+    /// start.
     pub fn resume(&self, cursor: &OplogCursor) -> Result<Self, OplogCursorRefused> {
-        match self.resume_search(cursor)? {
-            OplogSearchResume::Read(rest) => Ok(rest),
-            OplogSearchResume::Scan { next, range } => Err(OplogCursorRefused::SearchScan {
-                next,
-                start: range.first_possible(),
-            }),
-        }
-    }
-
-    /// Where a search of the range continues from `cursor`. A cursor without `scan_to` continues
-    /// the search in the range, with the rule of [`Self::resume`]. A cursor with `scan_to`
-    /// continues the scan for the component revision. A range with a start must start at
-    /// `scan_to`, and a range without a start takes `scan_to` as its start. The cursor must point
-    /// to an index from 1 to before `scan_to`, and the range must not end before `scan_to`.
-    pub fn resume_search(
-        &self,
-        cursor: &OplogCursor,
-    ) -> Result<OplogSearchResume, OplogCursorRefused> {
         let next = OplogIndex::from_u64(cursor.next_oplog_index);
-        match cursor.scan_to {
-            None => {
-                let outside =
-                    next < self.first_possible() || self.end.is_some_and(|end| next > end);
-                if outside {
-                    Err(OplogCursorRefused::OutsideRange { next, range: *self })
-                } else {
-                    Ok(OplogSearchResume::Read(Self {
-                        start: Some(next),
-                        end: self.end,
-                    }))
-                }
-            }
-            Some(scan_to) => {
-                let start = OplogIndex::from_u64(scan_to);
-                let fits = self.can_start_at(start)
-                    && OplogIndex::INITIAL <= next
-                    && next < start
-                    && self.end.is_none_or(|end| start <= end);
-                if fits {
-                    Ok(OplogSearchResume::Scan {
-                        next,
-                        range: Self {
-                            start: Some(start),
-                            end: self.end,
-                        },
-                    })
-                } else {
-                    Err(OplogCursorRefused::ScanOutsideRange {
-                        next,
-                        scan_to,
-                        range: *self,
-                    })
-                }
-            }
+        if next < self.first_possible() || self.end.is_some_and(|end| next > end) {
+            Err(OplogCursorRefused { next, range: *self })
+        } else {
+            Ok(Self {
+                start: Some(next),
+                end: self.end,
+            })
         }
     }
 

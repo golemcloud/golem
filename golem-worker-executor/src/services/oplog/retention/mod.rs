@@ -26,9 +26,8 @@
 //! [`OplogRetention::chunk`], and a public page reads with [`OplogRetention::page`]. A walk with
 //! a fixed start, such as a fold from a status baseline, a replay cursor walk or the two
 //! whole-history walks below, counts its reads itself and does not move its start, so the layer
-//! refuses its read below the start. The lookup of the component revision of a public read
-//! (`scan_component_revision` in `model/public_oplog/reading.rs`) charges each batch to its
-//! allowance.
+//! refuses its read below the start. A public read at the retained start uses the revision in
+//! the retention record without looking up the agent status.
 //! A read that reaches below the start fails with [`OplogReadError::Expired`], which names the
 //! start. A [`OplogReadError::Gap`] that ends below the start becomes the same error. A gap that
 //! ends at or after the start stays a read error, because entries that the oplog keeps are

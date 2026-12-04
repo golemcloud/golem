@@ -402,12 +402,6 @@ pub struct OplogCursor {
     /// The hash of the search query of the pages that gave the cursor, or empty for the pages of
     /// an oplog read without a query. A read refuses a cursor of another query.
     pub query_hash: String,
-    /// The start of the range when a search or a range read has not yet found the component
-    /// revision there. The next page resumes that scan at the cursor's next index before it
-    /// returns entries from the range.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "full", oai(skip_serializing_if_is_none))]
-    pub scan_to: Option<u64>,
 }
 
 impl OplogCursor {
@@ -432,11 +426,7 @@ impl Display for OplogCursor {
             f,
             "{}-{}-{}",
             self.next_oplog_index, self.current_component_revision, self.query_hash
-        )?;
-        match self.scan_to {
-            Some(scan_to) => write!(f, "-{scan_to}"),
-            None => Ok(()),
-        }
+        )
     }
 }
 
@@ -484,25 +474,15 @@ pub struct OplogScan {
     pub exhausted: bool,
 }
 
-/// Parses the string form `<index>-<revision>-<query hash>` of `Display`. The string form of a
-/// cursor with `scan_to` has the fourth part `-<scan_to>`.
+/// Parses the string form `<index>-<revision>-<query hash>` of `Display`.
 impl std::str::FromStr for OplogCursor {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let (index, revision, query_hash, scan_to) = match value.split('-').collect::<Vec<_>>()[..]
-        {
-            [index, revision, query_hash] => (index, revision, query_hash, None),
-            [index, revision, query_hash, scan_to] => (index, revision, query_hash, Some(scan_to)),
+        let (index, revision, query_hash) = match value.split('-').collect::<Vec<_>>()[..] {
+            [index, revision, query_hash] => (index, revision, query_hash),
             _ => return Err("Invalid oplog cursor".to_string()),
         };
-        let scan_to = scan_to
-            .map(|scan_to| {
-                scan_to
-                    .parse()
-                    .map_err(|_| "Invalid search start in the oplog cursor".to_string())
-            })
-            .transpose()?;
         let next_oplog_index = index
             .parse()
             .map_err(|_| "Invalid index in the oplog cursor".to_string())?;
@@ -520,7 +500,6 @@ impl std::str::FromStr for OplogCursor {
             next_oplog_index,
             current_component_revision,
             query_hash: query_hash.to_string(),
-            scan_to,
         })
     }
 }

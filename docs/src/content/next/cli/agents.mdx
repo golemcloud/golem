@@ -191,13 +191,14 @@ Each invocation entry shows its caller in three lines: `original caller:` is the
 
 ### Exporting the oplog to a file
 
-The `--output` parameter exports the oplog to a file as [JSON Lines](https://jsonlines.org/): one `agent.oplog` document per line, in index order, as `--format json` prints them. The export needs the format `jsonl`, from `--format jsonl` or from a default format of `jsonl`, and refuses the other formats:
+`--output FILE` writes the oplog to a file instead of stdout. The default is `--output-mode records`: one record per entry, in index order. With `--format json`, this produces [JSON Lines](https://jsonlines.org/), one compact `agent.oplog` document per line. Use `--output-mode grouped` to write one `agent.oplog-entries` document with an `entries` array in a structured format. The mode also works on stdout. It changes grouping, not encoding.
 
 ```shell copy
-golem agent oplog 'CounterAgent("my-counter")' --format jsonl --output oplog.jsonl
+golem agent oplog 'CounterAgent("my-counter")' --format json --output oplog.jsonl
+golem agent oplog 'CounterAgent("my-counter")' --format json --output-mode grouped --output oplog.json
 ```
 
-The export follows each page's cursor and has no total scan budget. It writes each page before it reads the next. The export writes each entry in full, including entries that oplog pages omit for their size. If a read fails or the agent becomes another incarnation, the export leaves the destination as it was. `--from`, `--to` and `--query` select the entries. The export uses the end reported by the first page, capped by `--to`. Entries added after that end are not in the file.
+The export follows each page's cursor and has no total scan budget. Records mode writes entries as it reads them; grouped mode holds all entries in memory before it renders them. The export writes each entry in full, including entries that oplog pages omit for their size. If a read fails or the agent becomes another incarnation, the export leaves the destination as it was. `--from`, `--to` and `--query` select the entries. The export uses the end reported by the first page, capped by `--to`. Entries added after that end are not in the file.
 
 ### Viewing the oplog in a browser
 

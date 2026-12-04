@@ -1430,7 +1430,6 @@
           "enum": [
             "text",
             "json",
-            "jsonl",
             "yaml",
             "pretty",
             "pretty-json",

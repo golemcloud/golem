@@ -23,8 +23,8 @@ use crate::durable_host::concurrent::ResolvedCall;
 use crate::model::public_oplog::OwnerStartAccess;
 use crate::model::public_oplog::PublicOplogEntryOps;
 use crate::model::public_oplog::{
-    enrichment_attributions, get_guest_oplog_chunk, guest_oplog_read_error, read_expected_requests,
-    search_guest_oplog, unread_expected_requests,
+    enrichment_attributions, get_guest_oplog_chunk, guest_oplog_read_error, oplog_read_status,
+    read_expected_requests, search_guest_oplog, unread_expected_requests,
 };
 use crate::preview2::golem_api_1_x;
 use crate::preview2::golem_api_1_x::oplog::Host as OplogHost;
@@ -34,7 +34,6 @@ use crate::preview2::golem_api_1_x::oplog::OplogReadError;
 use crate::preview2::golem_api_1_x::oplog::SearchOplog;
 use crate::services::HasOplogService;
 use crate::services::worker::ResolvedAgentIdentity;
-use crate::worker::status::calculate_last_known_status_with_checkpoint;
 use crate::worker::status::decoding_revision_at;
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
@@ -434,28 +433,12 @@ async fn status_revision_lookup<Ctx: WorkerCtx>(
     let create_revision = identity.create_parameters().component_revision;
     let status = match continued {
         Some(_) => None,
-        None => {
-            let missing = || format!("agent {owned_agent_id} does not exist");
-            let cached = ctx
-                .state
-                .worker_service
-                .get(owned_agent_id)
+        None => Some(
+            oplog_read_status(&ctx.state, owned_agent_id, identity)
                 .await
                 .map_err(|err| err.to_string())?
-                .ok_or_else(missing)?;
-            Some(
-                calculate_last_known_status_with_checkpoint(
-                    &ctx.state,
-                    owned_agent_id,
-                    identity.fingerprint,
-                    identity.agent_mode,
-                    cached.last_known_status,
-                )
-                .await
-                .map_err(|error| WorkerExecutorError::from(error).to_string())?
-                .ok_or_else(missing)?,
-            )
-        }
+                .ok_or_else(|| format!("agent {owned_agent_id} does not exist"))?,
+        ),
     };
     Ok(move |start: OplogIndex| {
         std::future::ready(Ok(status

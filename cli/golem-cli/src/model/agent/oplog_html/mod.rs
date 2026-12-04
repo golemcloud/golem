@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::fs::export_temporary_file;
 use crate::model::agent::oplog::AgentOplogEntryView;
 use crate::oplog_export::model::{OplogExportCoverage, OplogExportHeader, ReportEntry};
-use anyhow::{Context, anyhow};
+use anyhow::anyhow;
 use serde::Serialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -112,58 +113,6 @@ pub struct OplogExportHtmlWriter {
     file: tempfile::NamedTempFile,
     suffix: &'static str,
     entries: usize,
-}
-
-#[cfg(unix)]
-mod platform {
-    use anyhow::Context;
-    use std::path::Path;
-
-    pub(super) fn temporary(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
-        tempfile::Builder::new()
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
-            .tempfile_in(parent)
-    }
-
-    pub(super) fn preserve_mode(file: &std::fs::File, path: &Path) -> anyhow::Result<()> {
-        if let Ok(existing) = std::fs::metadata(path) {
-            file.set_permissions(existing.permissions())
-                .with_context(|| format!("failed to set the mode of {}", path.display()))?;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(not(unix))]
-mod platform {
-    use std::path::Path;
-
-    pub(super) fn temporary(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
-        tempfile::NamedTempFile::new_in(parent)
-    }
-
-    pub(super) fn preserve_mode(_file: &std::fs::File, _path: &Path) -> anyhow::Result<()> {
-        Ok(())
-    }
-}
-
-/// Creates the temporary file of an export to `path`, in the directory of `path`, and creates that
-/// directory when it is missing. The file gets the mode that a plain write of `path` gives it. An
-/// existing target keeps its mode. A new file gets 0666 under the umask, not the 0600 of a
-/// temporary file. The export renames the file to `path` when it is complete.
-pub(crate) fn export_temporary_file(path: &Path) -> anyhow::Result<tempfile::NamedTempFile> {
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-            parent.to_path_buf()
-        }
-        _ => PathBuf::from("."),
-    };
-    let file = platform::temporary(&parent)
-        .with_context(|| format!("failed to create a temporary file in {}", parent.display()))?;
-    platform::preserve_mode(file.as_file(), path)?;
-    Ok(file)
 }
 
 impl OplogExportHtmlWriter {

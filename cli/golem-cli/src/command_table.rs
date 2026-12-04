@@ -577,8 +577,10 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
             "keep_error_text",
             "max_entry_bytes",
             "output",
+            "output_mode",
         ],
         cli_only_output_types: &[
+            "agent.oplog-entries",
             "agent.oplog-export-header",
             "agent.oplog-export-entry",
             "agent.oplog-export-coverage",

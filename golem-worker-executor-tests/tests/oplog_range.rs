@@ -25,20 +25,21 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetOplogRequest, GetOplogSuccessResponse, SearchOplogRequest, SearchOplogSuccessResponse,
     get_oplog_response, search_oplog_response,
 };
+use golem_common::model::agent::{ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget};
 use golem_common::model::caller::ClaimVisibility;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
     OplogIndex, OplogRange, PublicOplogEntry, PublicOplogEntryWithIndex, PublicOplogPageEntry,
 };
-use golem_common::model::{OwnedAgentId, ShardAssignment, ShardId};
+use golem_common::model::{AgentStatus, OwnedAgentId, ShardAssignment, ShardId};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, UpdateCounts};
 use golem_worker_executor::services::golem_config::{OplogConfig, OplogSweepConfig, ScanBudget};
 use golem_worker_executor::storage::scheduler::SchedulerStorage;
 use golem_worker_executor::storage::scheduler::sqlite::SqliteSchedulerStorage;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, agent_oplog_length, archived_oplog_chunks,
+    LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, agent_oplog_length, archived_oplog_chunks,
     blob_archived_oplog_length, scheduler_sqlite_storage_config, start_with_oplog_config,
     start_with_overrides, wait_until, wait_until_archived,
 };
@@ -127,29 +128,35 @@ fn range(from: u64, to: u64) -> OplogRange {
     .unwrap()
 }
 
+struct CounterFixture {
+    component: ComponentDto,
+    agent: ParsedAgentKey,
+    agent_id: OwnedAgentId,
+}
+
 async fn counter(
     executor: &TestWorkerExecutor,
     context: &TestContext,
     agent_counters: &PrecompiledComponent,
     name: &str,
-) -> anyhow::Result<(
-    ComponentDto,
-    golem_common::model::agent::ParsedAgentKey,
-    OwnedAgentId,
-)> {
+) -> anyhow::Result<CounterFixture> {
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
     let agent = agent_key!("Counter", name.to_string());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    Ok((component, agent, agent_id))
+    Ok(CounterFixture {
+        component,
+        agent,
+        agent_id,
+    })
 }
 
 async fn increment(
     executor: &TestWorkerExecutor,
     component: &ComponentDto,
-    agent: &golem_common::model::agent::ParsedAgentKey,
+    agent: &ParsedAgentKey,
     times: usize,
 ) -> anyhow::Result<()> {
     futures::stream::iter(0..times)
@@ -231,6 +238,104 @@ impl PageRead {
     }
 }
 
+#[test]
+#[timeout("120s")]
+async fn oplog_starts_around_a_reverted_update_match_the_full_read_after_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.limits.max_inline_oplog_entry_size = 1;
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let CounterFixture {
+        component,
+        agent,
+        agent_id,
+    } = counter(&executor, &context, agent_counters, "range-reverted-update").await?;
+    increment(&executor, &component, &agent, 1).await?;
+    executor
+        .wait_for_status(&agent_id, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let before = executor.get_oplog_last_index(&agent_id).await?;
+
+    let target = executor
+        .update_component(&component.id, &agent_counters.wasm_name)
+        .await?;
+    assert_ne!(target.revision, component.revision);
+    executor
+        .auto_update_worker(&agent_id, target.revision, false)
+        .await?;
+    executor
+        .wait_for_update_counts(&agent_id, UpdateCounts::new(0, 1, 0), SETTLE_TIMEOUT)
+        .await?;
+    increment(&executor, &component, &agent, 1).await?;
+    executor
+        .wait_for_status(&agent_id, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+
+    executor
+        .revert(
+            &agent_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: OplogIndex::from_u64(before),
+            }),
+        )
+        .await?;
+    increment(&executor, &component, &agent, 1).await?;
+    executor
+        .wait_for_status(&agent_id, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+
+    let full = executor
+        .read_oplog(&agent_id, OplogRange::ALL, None)
+        .await?;
+    let find = |predicate: fn(&PublicOplogEntry) -> bool| {
+        full.iter()
+            .find(|entry| predicate(&entry.entry))
+            .unwrap()
+            .oplog_index
+            .as_u64()
+    };
+    let update = find(|entry| matches!(entry, PublicOplogEntry::SuccessfulUpdate(_)));
+    let revert = find(|entry| matches!(entry, PublicOplogEntry::Revert(_)));
+    let end = full.last().unwrap().oplog_index.as_u64();
+    assert!(before < update && update + 1 < revert && revert < end);
+    let baseline = read_pages_to(&executor, &agent_id, 1, Some(end), 3).await?;
+    assert_eq!(baseline.len() as u64, end);
+
+    let check_starts = async |executor: &TestWorkerExecutor| -> anyhow::Result<()> {
+        for start in [before, update, update + 1, revert, revert + 1] {
+            let page = read_pages_to(executor, &agent_id, start, Some(end), 3).await?;
+            assert_eq!(page, baseline[(start - 1) as usize..], "start at {start}");
+        }
+        Ok(())
+    };
+    for (index, expected) in [
+        (update + 1, target.revision),
+        (revert + 1, component.revision),
+    ] {
+        let PublicOplogPageEntry::Omitted(entry) = &baseline[(index - 1) as usize] else {
+            panic!("entry {index} must report its decoding revision");
+        };
+        assert_eq!(entry.component_revision, expected);
+    }
+    check_starts(&executor).await?;
+    let executor = executor.restart(Teardown::Shutdown).await?;
+    check_starts(&executor).await?;
+    Ok(())
+}
+
 /// The count of entries after which the primary oplog of the second executor moves its entries to
 /// the compressed layer. The compressed layer moves its chunks to the blob layer only after this
 /// many chunks. So the second executor never moves entries to the blob layer.
@@ -264,8 +369,11 @@ async fn range_reads_across_the_oplog_layers_return_every_index_once_in_order(
         }),
     )
     .await?;
-    let (component, agent, agent_id) =
-        counter(&archiving, &context, agent_counters, "range-layers").await?;
+    let CounterFixture {
+        component,
+        agent,
+        agent_id,
+    } = counter(&archiving, &context, agent_counters, "range-layers").await?;
     increment(&archiving, &component, &agent, 6).await?;
     wait_until_archived_and_idle(deps, &context, &agent_id).await?;
     let blob_last = archiving.get_oplog_last_index(&agent_id).await?;
@@ -445,8 +553,11 @@ async fn a_search_within_a_range_returns_only_the_matching_entries_in_the_range(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
-    let (component, agent, agent_id) =
-        counter(&executor, &context, agent_counters, "range-search").await?;
+    let CounterFixture {
+        component,
+        agent,
+        agent_id,
+    } = counter(&executor, &context, agent_counters, "range-search").await?;
     increment(&executor, &component, &agent, 6).await?;
 
     let full = executor
@@ -506,9 +617,8 @@ async fn a_search_within_a_range_returns_only_the_matching_entries_in_the_range(
 
 /// The scan budget ends a search page, not a read that follows the cursors. With a budget far below
 /// the length of the oplog, one search page stops at the budget. The read of the same range and
-/// query returns every match. A range read without an allowance has no budget, also when its start
-/// is after the budget. A search whose start is after the budget gives empty pages while it scans
-/// the oplog before its start. Its cursors then give only the matches in its range.
+/// query returns every match. A range read also follows the cursors across page budgets. A search
+/// with an explicit start spends its budget on entries in its range, not on the prefix.
 #[test]
 #[timeout("4m")]
 async fn a_read_that_follows_the_cursors_is_not_limited_by_the_scan_budget(
@@ -533,8 +643,11 @@ async fn a_read_that_follows_the_cursors_is_not_limited_by_the_scan_budget(
         },
     )
     .await?;
-    let (component, agent, agent_id) =
-        counter(&executor, &context, agent_counters, "range-budget").await?;
+    let CounterFixture {
+        component,
+        agent,
+        agent_id,
+    } = counter(&executor, &context, agent_counters, "range-budget").await?;
     increment(&executor, &component, &agent, 6).await?;
     let last = executor.get_oplog_last_index(&agent_id).await?;
     assert!(last > 4 * BUDGET, "the oplog has only {last} entries");
@@ -580,18 +693,15 @@ async fn a_read_that_follows_the_cursors_is_not_limited_by_the_scan_budget(
         .await?;
     assert_eq!(indices(&found), started);
 
-    // A range read without an allowance has no budget. It reads the oplog before its start, which
-    // is longer than the budget, and returns every index of its range.
+    // A complete range read follows its cursors across the default page budget.
     let from = 1 + BUDGET + 5;
     let late = executor
         .read_oplog(&agent_id, range(from, last), None)
         .await?;
     assert_eq!(indices(&late), (from..=last).collect::<Vec<_>>());
 
-    // A search of the same range scans the oplog before its start for the component revision,
-    // and the budget covers that scan. So its first page has no entry, and its cursor continues
-    // the scan before `from`. The test follows the cursors without `from`, as `--page --cursor`
-    // and the MCP tool send them. The pages give only the matches from `from`.
+    // The first page spends its budget in the requested range, not before `from`. Following
+    // cursors without `from` gives only matches at or above the original start.
     let started_from = started
         .iter()
         .copied()
@@ -620,17 +730,10 @@ async fn a_read_that_follows_the_cursors_is_not_limited_by_the_scan_budget(
     };
     let search_page = &search_page;
     let first = search_page(Some(from), None).await?;
-    assert!(
-        first.entries.is_empty(),
-        "the budget ends the revision scan"
-    );
-    let first_cursor = first.next.clone().expect("the revision scan goes on");
-    assert!(
-        first_cursor.next_oplog_index < from,
-        "the cursor continues the scan before {from}: {first_cursor:?}"
-    );
-    assert_eq!(first_cursor.scan_to, Some(from));
-    let followed = futures::stream::try_unfold(first.next, |cursor| async move {
+    let first_cursor = first.next.clone().expect("the search goes on");
+    assert_eq!(first_cursor.next_oplog_index, from + BUDGET);
+    let mut all_matches = search_page_entries(first);
+    let followed = futures::stream::try_unfold(Some(first_cursor), |cursor| async move {
         match cursor {
             None => anyhow::Ok(None),
             Some(cursor) => {
@@ -643,8 +746,9 @@ async fn a_read_that_follows_the_cursors_is_not_limited_by_the_scan_budget(
     .take(100)
     .try_concat()
     .await?;
+    all_matches.extend(followed);
     assert_eq!(
-        followed.iter().map(page_entry_index).collect::<Vec<_>>(),
+        all_matches.iter().map(page_entry_index).collect::<Vec<_>>(),
         started_from
     );
     let read = executor
@@ -666,8 +770,11 @@ async fn a_range_read_returns_the_entries_that_its_pages_omit_in_full(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let reference = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
-    let (component, agent, agent_id) =
-        counter(&reference, &context, agent_counters, "range-omitted").await?;
+    let CounterFixture {
+        component,
+        agent,
+        agent_id,
+    } = counter(&reference, &context, agent_counters, "range-omitted").await?;
     increment(&reference, &component, &agent, 3).await?;
     let full = reference
         .read_oplog(&agent_id, OplogRange::ALL, None)

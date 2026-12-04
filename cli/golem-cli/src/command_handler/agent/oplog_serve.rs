@@ -152,9 +152,18 @@ struct OplogPageQuery {
     cursor_index: Option<u64>,
     cursor_revision: Option<u64>,
     cursor_query_hash: Option<String>,
-    cursor_scan_to: Option<u64>,
     count: Option<u64>,
     query: Option<String>,
+}
+
+impl OplogPageQuery {
+    fn take_cursor(&mut self) -> Option<OplogCursor> {
+        Some(OplogCursor {
+            next_oplog_index: self.cursor_index?,
+            current_component_revision: self.cursor_revision?,
+            query_hash: self.cursor_query_hash.take().unwrap_or_default(),
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -193,17 +202,9 @@ async fn viewer_page(server: Data<&Arc<OplogViewerServer>>) -> Html<String> {
 #[handler]
 async fn oplog_page(
     server: Data<&Arc<OplogViewerServer>>,
-    Query(params): Query<OplogPageQuery>,
+    Query(mut params): Query<OplogPageQuery>,
 ) -> poem::Result<Json<OplogPage>> {
-    let cursor = match (params.cursor_index, params.cursor_revision) {
-        (Some(next_oplog_index), Some(current_component_revision)) => Some(OplogCursor {
-            next_oplog_index,
-            current_component_revision,
-            query_hash: params.cursor_query_hash.unwrap_or_default(),
-            scan_to: params.cursor_scan_to,
-        }),
-        _ => None,
-    };
+    let cursor = params.take_cursor();
     let count = params
         .count
         .unwrap_or(server.page_size)
@@ -445,9 +446,32 @@ pub fn open_in_browser(url: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{OplogPage, OplogPageResponse, oplog_include};
-    use golem_common::model::oplog::OplogInclude;
+    use super::{OplogPage, OplogPageQuery, OplogPageResponse, oplog_include};
+    use golem_common::model::oplog::{OplogCursor, OplogInclude};
+    use poem::web::Query;
+    use poem::{FromRequest, Request, RequestBody};
     use test_r::test;
+
+    #[test]
+    async fn a_viewer_page_request_reconstructs_the_cursor_at_its_actual_position() {
+        let req = Request::builder()
+            .uri("/api/oplog?from=13&query=needle&cursorIndex=27&cursorRevision=9&cursorQueryHash=abc".parse().unwrap())
+            .finish();
+        let Query(mut params) =
+            Query::<OplogPageQuery>::from_request(&req, &mut RequestBody::default())
+                .await
+                .unwrap();
+        assert_eq!(params.from, Some(13));
+        assert_eq!(params.query.as_deref(), Some("needle"));
+        assert_eq!(
+            params.take_cursor(),
+            Some(OplogCursor {
+                next_oplog_index: 27,
+                current_component_revision: 9,
+                query_hash: "abc".to_string(),
+            })
+        );
+    }
 
     /// A page of the live viewer (`agent oplog --show-claims --serve`) gives the claims of a
     /// caller as a JSON object. An entry that the server gave without claims has none.
