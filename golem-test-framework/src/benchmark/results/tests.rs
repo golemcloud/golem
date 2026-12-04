@@ -257,6 +257,21 @@ fn selected_ceiling_requires_blob_store() {
 }
 
 #[test]
+fn selected_ceiling_rejects_none_as_blob_store() {
+    let mut json = selected_ceiling_json();
+    json["results"][0]["ceiling"]["stores"]["blob"] = "none".into();
+    assert_ceiling_error(json, "ceiling.stores.blob");
+}
+
+#[test]
+fn selected_ceiling_rejects_none_as_only_state_store() {
+    let mut json = selected_ceiling_json();
+    json["results"][0]["ceiling"]["stores"] =
+        serde_json::json!({"main": "none", "blob": "s3", "cache": "none"});
+    assert_ceiling_error(json, "ceiling.stores must include a state store");
+}
+
+#[test]
 fn selected_ceiling_requires_aurora_capacity_regardless_of_case() {
     let mut json = selected_ceiling_json();
     let ceiling = &mut json["results"][0]["ceiling"];

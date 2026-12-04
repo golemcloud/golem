@@ -1220,10 +1220,13 @@ impl BenchmarkSuiteResult {
         })?;
         ensure!(stores.contains_key("cache"), "missing ceiling.stores.cache");
         ensure!(
-            stores.keys().any(|role| role != "cache" && role != "blob"),
+            stores
+                .iter()
+                .any(|(role, store)| role != "cache" && role != "blob" && store != "none"),
             "ceiling.stores must include a state store"
         );
-        ensure!(stores.contains_key("blob"), "missing ceiling.stores.blob");
+        let blob = stores.get("blob").context("missing ceiling.stores.blob")?;
+        ensure!(blob != "none", "ceiling.stores.blob must not be 'none'");
         [
             "executor_disk_read_bytes_per_second",
             "executor_disk_write_bytes_per_second",
