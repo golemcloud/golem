@@ -20,7 +20,7 @@ use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::benchmark::{
-    Benchmark, BenchmarkRecorder, BenchmarkResultValue, RunConfig,
+    Benchmark, BenchmarkError, BenchmarkRecorder, BenchmarkResultValue, RunConfig,
 };
 use golem_test_framework::config::benchmark::TestMode;
 use golem_test_framework::config::dsl_impl::TestUserContext;
@@ -117,8 +117,7 @@ impl Benchmark for IdempotencyKeyLookup {
         _benchmark_context: &Self::BenchmarkContext,
         context: &Self::IterationContext,
     ) -> BenchmarkResultValue {
-        invoke(context, &IdempotencyKey::fresh()).await;
-        Ok(())
+        invoke(context, &IdempotencyKey::fresh()).await
     }
 
     async fn run(
@@ -133,7 +132,7 @@ impl Benchmark for IdempotencyKeyLookup {
         for _ in 0..self.config.size {
             let key = IdempotencyKey::fresh();
             let started = Instant::now();
-            invoke(context, &key).await;
+            invoke(context, &key).await?;
             recorder.duration(&"unique-invocation".into(), started.elapsed());
             keys.push(key);
         }
@@ -142,12 +141,12 @@ impl Benchmark for IdempotencyKeyLookup {
         let recent = keys.last().unwrap();
         for _ in 0..self.config.length {
             let started = Instant::now();
-            invoke(context, recent).await;
+            invoke(context, recent).await?;
             recorder.duration(&"recent-duplicate".into(), started.elapsed());
         }
         for _ in 0..self.config.length {
             let started = Instant::now();
-            invoke(context, old).await;
+            invoke(context, old).await?;
             recorder.duration(&"old-duplicate".into(), started.elapsed());
         }
         Ok(())
@@ -169,7 +168,7 @@ impl Benchmark for IdempotencyKeyLookup {
     }
 }
 
-async fn invoke(context: &IterationContext, key: &IdempotencyKey) {
+async fn invoke(context: &IterationContext, key: &IdempotencyKey) -> BenchmarkResultValue {
     context
         .user
         .invoke_and_await_agent_with_key(
@@ -180,5 +179,6 @@ async fn invoke(context: &IterationContext, key: &IdempotencyKey) {
             data_value!("benchmark"),
         )
         .await
-        .expect("agent invocation failed");
+        .map(|_| ())
+        .map_err(|error| BenchmarkError::from_error("invocation", error))
 }
