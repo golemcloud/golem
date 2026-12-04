@@ -446,9 +446,10 @@ impl SafeDisplay for RegistryServiceConfig {
             "  cleanup_interval: {:?}",
             self.deployment_events.cleanup_interval
         );
+        let _ = writeln!(&mut result, "deletion:");
         let _ = writeln!(
             &mut result,
-            "deletion grace period: {:?}",
+            "  grace_period: {:?}",
             self.deletion.grace_period
         );
 
