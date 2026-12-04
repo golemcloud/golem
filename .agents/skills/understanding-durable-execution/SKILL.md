@@ -185,9 +185,11 @@ Webhooks and promises of an owner are oplog records (`WebhookCreated`, `PromiseC
 `AgentStatusRecord::{webhooks, promises, webhook_deliveries}` and one shared
 `next_webhook_or_promise_number`. A webhook delivery (a `WebhookDelivery` pending invocation) and a
 promise send enter only through `Worker::send_to_owner`: it acquires the existing owner pinned to
-its fingerprint without creating or starting it, checks a promise value against the schema in its
+its fingerprint without creating it, checks a promise value against the schema in its
 `PromiseCreated` entry, and runs one status job (`StatusJob::AppendSend`) that checks the record
-(`send_decision`), appends and commits with `CommitLevel::Always` before it answers. The first send
+(`send_decision`), appends and commits with `CommitLevel::Always` before it answers. After the
+commit it signals a running owner and requests, without awaiting, the start of a sleeping owner
+that is not failed. The first send
 to a promise wins; a delivery whose invocation ID the owner already holds appends nothing. Unlike
 keyed admission, the job does not refuse a failed owner: the send is stored, the owner stays
 failed and is not started for it, and ordinary invocations are still refused. A delivery leaves its
