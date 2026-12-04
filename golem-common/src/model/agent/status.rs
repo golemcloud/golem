@@ -1039,9 +1039,8 @@ pub struct AgentStatusRecord {
     /// the last automatic snapshot entry.
     pub previous_usable_automatic_snapshot: Option<UsableAutomaticSnapshot>,
     /// Completed external invocations since the last written `Snapshot` entry, including
-    /// constructors, returned method errors and pre-execution rejections. Traps and entity-body
-    /// failures do not count. Persisted separately in the status cache, not in metadata payloads.
-    #[transient(0)]
+    /// constructors, returned method errors and pre-execution rejections. Traps, entity-body
+    /// failures and rejections after a user cancellation do not count.
     pub invocations_since_snapshot: u64,
     /// The agent mode the worker was created with. Decided at create time and persisted in the
     /// `Create` oplog entry; immutable for the life of the worker. `#[transient]`: it is not part

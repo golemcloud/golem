@@ -42,7 +42,6 @@ use execution::calculate_latest_worker_status;
 use fields::calculate_durable_stream_sessions;
 use fields::calculate_export_fork_admissions;
 use fields::calculate_invocation_results;
-use fields::calculate_invocations_since_snapshot;
 pub(crate) use fields::calculate_pending_card_events;
 use fields::calculate_pending_invocations;
 use fields::calculate_plugin_status;
@@ -273,6 +272,7 @@ fn update_status_with_precomputed_regions(
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
     let requests = InvocationRequests::of_status(&last_known);
+    let mut invocations_since_snapshot = last_known.invocations_since_snapshot;
     let mut terminal_failure_at = last_known.terminal_failure_at;
     let mut terminal_failure_index = last_known.terminal_failure_index;
     let (invocation_results, requests, running_after) = calculate_invocation_results(
@@ -280,6 +280,7 @@ fn update_status_with_precomputed_regions(
         requests,
         deleted_regions,
         &new_entries,
+        &mut invocations_since_snapshot,
     );
     let (status, last_error_kind, current_retry_state, current_retry_at, overridden_retry_config) =
         calculate_latest_worker_status(
@@ -442,12 +443,6 @@ fn update_status_with_precomputed_regions(
         collect_resources(last_known.owned_resources, skipped_regions, &new_entries);
 
     let revoked_cards = calculate_revoked_cards(last_known.revoked_cards, &new_entries);
-
-    let invocations_since_snapshot = calculate_invocations_since_snapshot(
-        last_known.invocations_since_snapshot,
-        deleted_regions,
-        &new_entries,
-    );
 
     let (active_plugins, oplog_processor_checkpoints) = calculate_plugin_status(
         last_known.active_plugins,

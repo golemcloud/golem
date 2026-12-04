@@ -4398,6 +4398,7 @@ async fn permission_denied_rejection_survives_status_reconstruction() {
     assert_eq!(from_start, expected);
     assert_eq!(from_pending_baseline, expected);
     assert_eq!(expected.status, AgentStatus::Idle);
+    assert_eq!(expected.invocations_since_snapshot, 1);
     assert!(expected.pending_invocations.is_empty());
     assert!(expected.running.is_empty());
     assert_eq!(
@@ -4440,6 +4441,7 @@ async fn invalid_request_rejection_survives_status_reconstruction() {
         .unwrap();
         assert_eq!(actual, expected);
         assert_eq!(actual.status, AgentStatus::Idle);
+        assert_eq!(actual.invocations_since_snapshot, 1);
         assert!(actual.pending_invocations.is_empty());
         assert!(actual.running.is_empty());
         assert_eq!(
@@ -11368,6 +11370,7 @@ fn withdrawing_a_queued_duplicate_keeps_the_finished_result() {
             requests,
             &DeletedRegions::default(),
             &BTreeMap::from([(index, entry)]),
+            &mut 0,
         );
     }
 
@@ -11399,6 +11402,7 @@ fn a_split_status_fold_keeps_the_user_cancellation_over_a_late_rejection() {
     .collect();
     let baseline = AgentStatusRecord {
         oplog_idx: OplogIndex::INITIAL,
+        invocations_since_snapshot: 1,
         ..AgentStatusRecord::default()
     };
 
@@ -11412,6 +11416,10 @@ fn a_split_status_fold_keeps_the_user_cancellation_over_a_late_rejection() {
     assert_eq!(
         whole.invocation_results.get(&cancelled),
         Some(&OplogIndex::from_u64(3))
+    );
+    assert_eq!(
+        whole.invocations_since_snapshot, 1,
+        "a rejection after user cancellation must not count as a completion"
     );
 
     // The chunk boundary falls between the two entries of the rejection pair.
@@ -11434,6 +11442,52 @@ fn a_split_status_fold_keeps_the_user_cancellation_over_a_late_rejection() {
         Some(&OplogIndex::from_u64(3)),
         "the user cancellation at 3 must stay the result; the late rejection at 5 replaced it"
     );
+    assert_eq!(
+        split.invocations_since_snapshot, 1,
+        "splitting the rejection pair must not change the completion count"
+    );
+}
+
+#[test]
+fn a_background_give_up_does_not_count_a_settling_invocation_twice() {
+    for give_up in [
+        background_error(RetryPolicyState::Terminal),
+        OplogEntry::exited(),
+    ] {
+        let key = InvocationId(Uuid::new_v4());
+        let entries: BTreeMap<OplogIndex, OplogEntry> =
+            [started_invocation(&key), finished_awaiting(&key), give_up]
+                .into_iter()
+                .enumerate()
+                .map(|(offset, entry)| (OplogIndex::from_u64(offset as u64 + 2), entry))
+                .collect();
+        let baseline = AgentStatusRecord {
+            oplog_idx: OplogIndex::INITIAL,
+            invocations_since_snapshot: 1,
+            ..AgentStatusRecord::default()
+        };
+
+        let whole = update_status_with_new_entries(
+            AgentMode::Durable,
+            baseline.clone(),
+            entries.clone(),
+            &RetryConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(whole.invocations_since_snapshot, 2);
+
+        let mut split = baseline;
+        for (index, entry) in entries {
+            split = update_status_with_new_entries(
+                AgentMode::Durable,
+                split,
+                BTreeMap::from([(index, entry)]),
+                &RetryConfig::default(),
+            )
+            .unwrap();
+        }
+        assert_eq!(split.invocations_since_snapshot, 2);
+    }
 }
 
 /// The expected running invocation after its `AgentInvocationStarted` entry: it takes the

@@ -31,8 +31,6 @@ mod entity_replay_tests;
 /// Hash field holding the small part of the cached `AgentStatusRecord`. Always present for a cached
 /// status; its absence is treated as a cache miss.
 pub(super) const STATUS_CORE_FIELD: &str = "core";
-/// Required cache-only counter and its core oplog index. A missing or stale field is a cache miss.
-pub(super) const STATUS_INVOCATIONS_SINCE_SNAPSHOT_FIELD: &str = "invocations-since-snapshot";
 /// Hash field holding the bounded invocation-result membership. Written only when it changes.
 pub(super) const STATUS_MEMBERSHIP_FIELD: &str = "membership";
 /// Hash field holding `(skipped_regions, deleted_regions)`. Written only when the regions change.
@@ -152,15 +150,6 @@ pub(super) fn compute_status_field_writes(
     let mut dels: Vec<String> = Vec::new();
 
     sets.push((STATUS_CORE_FIELD.to_string(), serialize(core)?));
-    if previous.is_none_or(|previous| {
-        previous.oplog_idx != core.oplog_idx
-            || previous.invocations_since_snapshot != core.invocations_since_snapshot
-    }) {
-        sets.push((
-            STATUS_INVOCATIONS_SINCE_SNAPSHOT_FIELD.to_string(),
-            serialize(&(core.oplog_idx, core.invocations_since_snapshot))?,
-        ));
-    }
 
     let progress = &parts.entity_replay_progress;
     let previous_progress = previous.map(|status| &status.entity_replay_progress);
@@ -392,7 +381,6 @@ pub(super) fn reassemble_cached_status(
     fields: impl IntoIterator<Item = (String, bytes::Bytes)>,
 ) -> Option<AgentStatusRecord> {
     let mut core: Option<AgentStatusRecord> = None;
-    let mut invocations_since_snapshot: Option<(OplogIndex, u64)> = None;
     let mut invocation_results: Option<InvocationResultMembership> = None;
     let mut regions: Option<(DeletedRegions, DeletedRegions)> = None;
     let mut updates: Option<StatusUpdates> = None;
@@ -406,8 +394,6 @@ pub(super) fn reassemble_cached_status(
     for (name, bytes) in fields {
         if name == STATUS_CORE_FIELD {
             core = Some(decode::<AgentStatusRecord>(&bytes).ok()?);
-        } else if name == STATUS_INVOCATIONS_SINCE_SNAPSHOT_FIELD {
-            invocations_since_snapshot = Some(decode::<(OplogIndex, u64)>(&bytes).ok()?);
         } else if name == STATUS_MEMBERSHIP_FIELD {
             invocation_results = Some(decode::<InvocationResultMembership>(&bytes).ok()?);
         } else if name == STATUS_REGIONS_FIELD {
@@ -466,11 +452,6 @@ pub(super) fn reassemble_cached_status(
     }
 
     let mut status = core?;
-    let (counter_index, counter) = invocations_since_snapshot?;
-    if counter_index != status.oplog_idx {
-        return None;
-    }
-    status.invocations_since_snapshot = counter;
     if !has_entity_replay_progress {
         return None;
     }
