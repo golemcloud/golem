@@ -43,7 +43,6 @@ pub mod latency;
 pub mod lifecycle;
 pub mod mcp_latency;
 pub mod overlap;
-pub mod postgres_uuid;
 mod public_invocation;
 pub mod sleep;
 pub mod streaming;

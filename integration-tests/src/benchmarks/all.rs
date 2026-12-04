@@ -572,74 +572,66 @@ fn benchmark_registry() -> BenchmarkRegistry {
     register_streaming_benchmarks::<4>(&mut benchmarks_by_name);
     register_streaming_benchmarks::<5>(&mut benchmarks_by_name);
     register_agent_recovery_benchmarks(&mut benchmarks_by_name);
-    register::<benchmarks::postgres_uuid::PostgresUuid>(&mut benchmarks_by_name);
     benchmarks_by_name
 }
 
 fn register_agent_recovery_benchmarks(registry: &mut BenchmarkRegistry) {
-    use benchmarks::lifecycle::Lifecycle;
+    use benchmarks::lifecycle::{Lifecycle, LifecycleCase, LifecycleKind, RecoverySource};
+    use golem_test_framework::benchmark::languages::Sdk;
 
-    macro_rules! restart {
-        ($source:literal, $kind:literal, $sdk:literal, $suffix:literal) => {
-            for name in [
-                concat!("recovery-restart-", $kind, "-oplog100-state1024-", $suffix),
-                concat!("recovery-restart-", $kind, "-oplog1000-state1024-", $suffix),
-                concat!(
-                    "recovery-restart-",
-                    $kind,
-                    "-oplog10000-state1024-",
-                    $suffix
-                ),
-                concat!(
-                    "recovery-restart-",
-                    $kind,
-                    "-oplog1000-state1048576-",
-                    $suffix
-                ),
-                concat!(
-                    "recovery-restart-",
-                    $kind,
-                    "-oplog1000-state16777216-",
-                    $suffix
-                ),
-            ] {
-                registry.insert(name, Box::new(run_benchmark::<Lifecycle<$source, $sdk>>));
+    macro_rules! case {
+        ($name:expr, $sdk:ident, $kind:expr) => {{
+            struct Case;
+            impl LifecycleCase for Case {
+                const NAME: &'static str = $name;
+                const SDK: Sdk = Sdk::$sdk;
+                const KIND: LifecycleKind = $kind;
             }
+            register::<Lifecycle<Case>>(registry);
+        }};
+    }
+    macro_rules! recovery {
+        ($source:ident, $label:literal, $sdk:ident, $suffix:literal) => {
+            recovery!($source, $label, $sdk, $suffix;
+                (100, 1024), (1000, 1024), (10000, 1024), (1000, 1048576), (1000, 16777216)
+            );
+        };
+        ($source:ident, $label:literal, $sdk:ident, $suffix:literal; $(($length:literal, $size:literal)),+) => {
+            $(case!(
+                concat!("recovery-restart-", $label, "-oplog", stringify!($length), "-state", stringify!($size), "-", $suffix),
+                $sdk,
+                LifecycleKind::Restart(RecoverySource::$source, $length, $size)
+            );)+
+            case!(
+                concat!("recovery-unload-", $label, "-oplog1000-state1024-", $suffix),
+                $sdk,
+                LifecycleKind::Unload(RecoverySource::$source)
+            );
         };
     }
     macro_rules! sdk {
-        ($sdk:literal, $suffix:literal) => {
-            restart!(0, "replay", $sdk, $suffix);
-            restart!(1, "app", $sdk, $suffix);
-            restart!(2, "filesystem", $sdk, $suffix);
-            registry.insert(
-                concat!("recovery-unload-replay-oplog1000-state1024-", $suffix),
-                Box::new(run_benchmark::<Lifecycle<0, $sdk, true>>),
-            );
-            registry.insert(
-                concat!("recovery-unload-app-oplog1000-state1024-", $suffix),
-                Box::new(run_benchmark::<Lifecycle<1, $sdk, true>>),
-            );
-            registry.insert(
-                concat!("recovery-unload-filesystem-oplog1000-state1024-", $suffix),
-                Box::new(run_benchmark::<Lifecycle<2, $sdk, true>>),
-            );
-            registry.insert(
+        ($sdk:ident, $suffix:literal) => {
+            recovery!(Replay, "replay", $sdk, $suffix);
+            recovery!(App, "app", $sdk, $suffix);
+            recovery!(Filesystem, "filesystem", $sdk, $suffix);
+            case!(
                 concat!("warm-start-", $suffix),
-                Box::new(run_benchmark::<Lifecycle<3, $sdk>>),
+                $sdk,
+                LifecycleKind::WarmStart
             );
-            registry.insert(
+            case!(
                 concat!("deploy-api-cached-", $suffix),
-                Box::new(run_benchmark::<Lifecycle<4, $sdk>>),
+                $sdk,
+                LifecycleKind::CachedDeploy
             );
         };
     }
-    sdk!(0, "rust");
-    sdk!(1, "ts");
-    sdk!(2, "effect");
-    sdk!(3, "scala");
-    sdk!(4, "moonbit");
-    sdk!(5, "go");
+    sdk!(Rust, "rust");
+    sdk!(TypeScript, "ts");
+    sdk!(Effect, "effect");
+    sdk!(Scala, "scala");
+    sdk!(MoonBit, "moonbit");
+    sdk!(Go, "go");
 }
 
 fn register<B: Benchmark + 'static>(registry: &mut BenchmarkRegistry) {

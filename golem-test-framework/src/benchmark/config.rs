@@ -510,9 +510,6 @@ impl BenchmarkSuite {
     pub fn fixture_names(&self) -> std::collections::BTreeSet<&'static str> {
         let mut fixtures = std::collections::BTreeSet::new();
         for benchmark in &self.benchmarks {
-            if benchmark.name == "postgres-uuidv8" {
-                continue;
-            }
             if benchmark.name == "throughput-large-input-effect" {
                 fixtures.insert(super::languages::EFFECT.fixture);
                 continue;

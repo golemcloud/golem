@@ -57,13 +57,6 @@ substitute another filesystem if preflight fails. The durable snapshot repositor
 the spawned benchmark's blob root outside the mount. For an authorized single replay,
 application, warm, or deploy entry, the XFS mount is not required.
 
-`postgres-uuidv8.yaml` is separate. It creates an isolated Postgres 17 instance and loads
-ten million entries through the production `IndexedStorage` adapter before recording
-samples. Leave it out of any periodic suite until an authorized run establishes its runtime
-and disk budget. Use `--run-deadline-secs` to set a job-appropriate bound for the first
-iteration, which includes the untimed preload. A failed or cancelled preload invalidates
-that context. Neither opt-in suite changes daily scheduling or publication.
-
 ## Acceptance sequence
 
 Complete offline verification and merge the schema-2 reader, converted history and writer

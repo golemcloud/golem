@@ -45,6 +45,7 @@ use golem_worker_executor::services::golem_config::IndexedStoragePostgresConfig;
 use golem_worker_executor::storage::indexed::{
     IndexedStorage, IndexedStorageNamespace, postgres::PostgresIndexedStorage,
 };
+use std::marker::PhantomData;
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
 use tracing::Level;
@@ -53,8 +54,42 @@ const PHASE: Duration = Duration::from_secs(120);
 const ADMISSION_LIMIT: &str = "GOLEM_ADVANCED__WORKER_EXECUTOR__MEMORY__SYSTEM_MEMORY_OVERRIDE";
 const MODULE_RESERVATION: u64 = 2 * 1024 * 1024 * 1024;
 
-pub struct Lifecycle<const SOURCE: u8, const SDK: usize = 0, const UNLOAD: bool = false> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoverySource {
+    Replay,
+    App,
+    Filesystem,
+}
+
+#[derive(Clone, Copy)]
+pub enum LifecycleKind {
+    Restart(RecoverySource, usize, usize),
+    Unload(RecoverySource),
+    WarmStart,
+    CachedDeploy,
+}
+
+impl LifecycleKind {
+    fn recovery_source(self) -> Option<RecoverySource> {
+        match self {
+            Self::Restart(source, ..) | Self::Unload(source) => Some(source),
+            Self::WarmStart | Self::CachedDeploy => None,
+        }
+    }
+}
+
+pub trait LifecycleCase: Send + Sync + 'static {
+    const NAME: &'static str;
+    const SDK: Sdk;
+    const KIND: LifecycleKind;
+}
+
+pub struct Lifecycle<C>(LifecycleRun, PhantomData<C>);
+
+struct LifecycleRun {
     config: RunConfig,
+    sdk: Sdk,
+    kind: LifecycleKind,
 }
 
 pub struct LifecycleContext {
@@ -195,7 +230,7 @@ enum ReplaySpan {
 impl ReplaySpan {
     fn from_history(
         history: &[(u64, OplogEntry)],
-        source: u8,
+        source: RecoverySource,
         expected_invocations: u32,
         constructor: golem_common::model::InvocationId,
     ) -> anyhow::Result<Option<Self>> {
@@ -222,7 +257,7 @@ impl ReplaySpan {
                 } => {
                     checkpoints += 1;
                     ensure!(
-                        source != 0 && settled + 1 == checkpoints * 10,
+                        source != RecoverySource::Replay && settled + 1 == checkpoints * 10,
                         "unexpected snapshot at {settled} settled workload invocations"
                     );
                     snapshot = Some((*index, filesystem_snapshot, bootstrap));
@@ -237,7 +272,7 @@ impl ReplaySpan {
             settled == expected_invocations,
             "unexpected settled workload invocation count: {settled}"
         );
-        if source == 0 {
+        if source == RecoverySource::Replay {
             ensure!(
                 snapshot.is_none(),
                 "full replay unexpectedly has a snapshot"
@@ -250,7 +285,7 @@ impl ReplaySpan {
             checkpoints == (expected_invocations + 1) / 10 && settled + 1 - checkpoints * 10 == 6,
             "expected a snapshot every ten invocations including construction, and a six-invocation suffix"
         );
-        if source == 2 {
+        if source == RecoverySource::Filesystem {
             let name = filesystem_snapshot
                 .as_ref()
                 .context("snapshot has no filesystem capture")?;
@@ -318,54 +353,156 @@ fn expected_checksum(size: u32, turn: u32) -> u32 {
 }
 
 #[async_trait]
-impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Benchmark
-    for Lifecycle<SOURCE, SDK, UNLOAD>
-{
+impl<C: LifecycleCase> Benchmark for Lifecycle<C> {
     type BenchmarkContext = LifecycleContext;
     type IterationContext = LifecycleIteration;
 
     fn name() -> &'static str {
-        "agent-lifecycle"
+        C::NAME
     }
     fn description() -> &'static str {
-        "Single-executor first-response latency for a warmed component."
-    }
+        use LifecycleKind::{CachedDeploy, Restart, Unload, WarmStart};
+        use RecoverySource::{App, Filesystem, Replay};
 
-    fn result_name(item: &BenchmarkSuiteItem) -> &str {
-        &item.name
+        match C::KIND {
+            Restart(Replay, ..) => {
+                "Measures the first call to an existing agent after an executor restart when no snapshot is available. \
+                 The benchmark warms the compiled component with a sibling agent before timing the call, then verifies \
+                 that the executor replayed the full operation log and recovered the expected state."
+            }
+            Restart(App, ..) => {
+                "Measures the first call to an existing agent after an executor restart when an application snapshot is available. \
+                 The benchmark warms the compiled component before timing the call, then verifies that recovery starts at \
+                 the snapshot, replays only the remaining log entries, and recovers the expected state."
+            }
+            Restart(Filesystem, ..) => {
+                "Measures the first call to an existing agent after an executor restart when application and filesystem snapshots are available. \
+                 The benchmark warms the compiled component before timing the call, then verifies that recovery replays only \
+                 the log entries after the snapshot, restores the filesystem from reflink-enabled XFS, and recovers the expected state."
+            }
+            Unload(Replay) => {
+                "Measures the first call to an existing agent after memory pressure evicts it, without restarting the executor for recovery. \
+                 A sibling agent forces the eviction and warms the compiled component before timing starts. The benchmark \
+                 verifies that the executor replayed the full operation log and recovered the expected state."
+            }
+            Unload(App) => {
+                "Measures the first call to an existing agent after memory pressure evicts it, using an application snapshot. \
+                 A sibling agent forces the eviction and warms the compiled component before timing starts. The benchmark \
+                 verifies that recovery replays only the log entries after the snapshot and recovers the expected state."
+            }
+            Unload(Filesystem) => {
+                "Measures the first call to an existing agent after memory pressure evicts it, using application and filesystem snapshots. \
+                 A sibling agent forces the eviction and warms the compiled component before timing starts. The benchmark verifies \
+                 that recovery replays only the log entries after the snapshot, restores the filesystem from reflink-enabled XFS, \
+                 and recovers the expected state."
+            }
+            WarmStart => {
+                "Measures the first call to a brand-new agent when its compiled component is already warm. A sibling agent \
+                 warms the same component revision on the executor. The timed call constructs the new agent and runs its \
+                 first method; the benchmark verifies fresh state and no compilation during the call."
+            }
+            CachedDeploy => {
+                "Measures the time from uploading a new component revision through the API to the first successful agent \
+                 response from that revision. The timed interval includes the environment deploy and the first invocation. \
+                 The compiled component is cached before timing starts, and the benchmark checks the response revision and \
+                 a marker visible to the agent. This does not run the deploy CLI."
+            }
+        }
     }
 
     fn validate_item(item: &BenchmarkSuiteItem) -> BenchmarkResultValue {
-        if SOURCE >= 3 || UNLOAD {
-            return Ok(());
-        }
-        let point = item.name.split('-').collect::<Vec<_>>();
-        let expected = match point.as_slice() {
-            ["recovery", "restart", _, length, size, _] => length
-                .strip_prefix("oplog")
-                .and_then(|length| length.parse::<usize>().ok())
-                .zip(
-                    size.strip_prefix("state")
-                        .and_then(|size| size.parse::<usize>().ok()),
-                ),
-            _ => None,
-        };
-        if let Some((length, size)) = expected
-            && item.length == [length]
-            && item.size == [size]
+        if let LifecycleKind::Restart(_, length, size) = C::KIND
+            && (item.length != [length] || item.size != [size])
         {
-            return Ok(());
+            return Err(error(
+                "setup-context",
+                format_args!(
+                    "{} requires the oplog length and state size in its series name",
+                    C::NAME
+                ),
+            ));
         }
-        Err(error(
-            "setup-context",
-            format_args!(
-                "{} requires the oplog length and state size in its series name",
-                item.name
-            ),
-        ))
+        Ok(())
     }
 
     async fn create_benchmark_context(
+        mode: &TestMode,
+        verbosity: Level,
+        cluster_size: usize,
+        disable_compilation_cache: bool,
+        otlp: bool,
+    ) -> BenchmarkResultValue<LifecycleContext> {
+        LifecycleRun::create_context(
+            C::SDK,
+            C::KIND,
+            mode,
+            verbosity,
+            cluster_size,
+            disable_compilation_cache,
+            otlp,
+        )
+        .await
+    }
+
+    async fn cleanup(context: LifecycleContext) -> BenchmarkResultValue {
+        context.deps.kill_all().await;
+        Ok(())
+    }
+
+    async fn create(_mode: &TestMode, config: RunConfig) -> BenchmarkResultValue<Self> {
+        if matches!(C::KIND, LifecycleKind::Unload(_))
+            && (config.length, config.size) != (1_000, 1_024)
+        {
+            return Err(error("create", "unload requires the recovery center point"));
+        }
+        Ok(Self(
+            LifecycleRun {
+                config,
+                sdk: C::SDK,
+                kind: C::KIND,
+            },
+            PhantomData,
+        ))
+    }
+
+    async fn setup_iteration(
+        &self,
+        context: &LifecycleContext,
+        recorder: BenchmarkRecorder,
+    ) -> BenchmarkResultValue<LifecycleIteration> {
+        self.0.setup_iteration(context, recorder).await
+    }
+
+    async fn warmup(&self, _: &LifecycleContext, _: &LifecycleIteration) -> BenchmarkResultValue {
+        Ok(())
+    }
+
+    async fn run(
+        &self,
+        context: &LifecycleContext,
+        iteration: &LifecycleIteration,
+        recorder: BenchmarkRecorder,
+    ) -> BenchmarkResultValue {
+        self.0
+            .measure(context, iteration, &recorder)
+            .await
+            .map_err(|err| error("agent-lifecycle", format_args!("{err:#}")))
+    }
+
+    async fn cleanup_iteration(
+        &self,
+        _: &LifecycleContext,
+        iteration: LifecycleIteration,
+        recorder: BenchmarkRecorder,
+    ) -> BenchmarkResultValue {
+        self.0.cleanup_iteration(iteration, recorder).await
+    }
+}
+
+impl LifecycleRun {
+    async fn create_context(
+        sdk: Sdk,
+        kind: LifecycleKind,
         mode: &TestMode,
         verbosity: Level,
         cluster_size: usize,
@@ -388,14 +525,16 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Benchmark
             ));
         }
         let mut executor_env = Vec::new();
-        if SOURCE < 3 {
+        let source = kind.recovery_source();
+        let unload = matches!(kind, LifecycleKind::Unload(_));
+        if source.is_some() {
             // Read the committed primary history without fetching snapshot payload blobs.
             executor_env.push((
                 "GOLEM_ADVANCED__WORKER_EXECUTOR__OPLOG__ENTRY_COUNT_LIMIT".into(),
                 "20000".into(),
             ));
         }
-        if UNLOAD {
+        if unload {
             let TestMode::Spawned {
                 component_directory,
                 ..
@@ -403,7 +542,7 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Benchmark
             else {
                 unreachable!()
             };
-            let fixture = Sdk::ALL[SDK].recovery_fixture().0;
+            let fixture = sdk.recovery_fixture().0;
             let wasm_bytes = tokio::fs::metadata(
                 std::path::Path::new(component_directory).join(format!("{fixture}.wasm")),
             )
@@ -431,7 +570,7 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Benchmark
                 ),
             ]);
         }
-        if SOURCE == 2 {
+        if source == Some(RecoverySource::Filesystem) {
             let root = std::env::var("GOLEM_BENCHMARK_REFLINK_XFS_ROOT").map_err(|_| {
                 error(
                     "setup-context",
@@ -462,7 +601,7 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Benchmark
         let metrics = StorageMetricsClient::new(Duration::from_secs(10))
             .map_err(|err| error("setup-metrics", err))?;
         let deps = BenchmarkTestDependencies::new(mode, verbosity, cluster_size, false, otlp).await;
-        let oplog = if SOURCE < 3 {
+        let oplog = if source.is_some() {
             let DbConfig::Postgres(config) = deps
                 .rdb()
                 .info()
@@ -489,7 +628,7 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Benchmark
             oplog,
             unload_limit: OnceCell::new(),
         };
-        if !UNLOAD
+        if !unload
             && !context.executor_env.is_empty()
             && let Err(err) = context.restart(None).await
         {
@@ -497,26 +636,6 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Benchmark
             return Err(error("setup-executor", err));
         }
         Ok(context)
-    }
-
-    async fn cleanup(context: LifecycleContext) -> BenchmarkResultValue {
-        context.deps.kill_all().await;
-        Ok(())
-    }
-
-    async fn create(_mode: &TestMode, config: RunConfig) -> BenchmarkResultValue<Self> {
-        if UNLOAD && (config.length, config.size) != (1_000, 1_024) {
-            return Err(error("create", "unload requires the recovery center point"));
-        }
-        if SOURCE < 3
-            && !matches!(
-                (config.length, config.size),
-                (100 | 1_000 | 10_000, 1_024) | (1_000, 1_048_576 | 16_777_216)
-            )
-        {
-            return Err(error("create", "invalid recovery curve point"));
-        }
-        Ok(Self { config })
     }
 
     async fn setup_iteration(
@@ -536,7 +655,7 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Benchmark
                 return Err(error("setup-environment", err));
             }
         };
-        let (fixture, name) = Sdk::ALL[SDK].recovery_fixture();
+        let (fixture, name) = self.sdk.recovery_fixture();
         let component = match user
             .component(&environment, fixture)
             .name(name)
@@ -556,30 +675,15 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Benchmark
         })
     }
 
-    async fn warmup(&self, _: &LifecycleContext, _: &LifecycleIteration) -> BenchmarkResultValue {
-        Ok(())
-    }
-
-    async fn run(
-        &self,
-        context: &LifecycleContext,
-        iteration: &LifecycleIteration,
-        recorder: BenchmarkRecorder,
-    ) -> BenchmarkResultValue {
-        self.measure(context, iteration, &recorder)
-            .await
-            .map_err(|err| error("agent-lifecycle", format_args!("{err:#}")))
-    }
-
     async fn cleanup_iteration(
         &self,
-        _: &LifecycleContext,
         iteration: LifecycleIteration,
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue {
         let mut agents = Vec::new();
         let instances = ["target", "sibling", "calibrate-target", "calibrate-sibling"];
-        for &instance in &instances[..if UNLOAD { 4 } else { 2 }] {
+        let unload = matches!(self.kind, LifecycleKind::Unload(_));
+        for &instance in &instances[..if unload { 4 } else { 2 }] {
             if let Ok(agent) =
                 lookup_keyed_agent(&iteration.user, &iteration.component, &self.key(instance)).await
             {
@@ -590,14 +694,19 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Benchmark
         cleanup_user_state(&iteration.user, &iteration.environment, &recorder).await;
         Ok(())
     }
-}
 
-impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Lifecycle<SOURCE, SDK, UNLOAD> {
     fn key(&self, instance: &str) -> ParsedAgentKey {
-        let prefix = ["Rust", "Ts", "Effect", "Scala", "MoonBit", "Go"][SDK];
-        let kind = match SOURCE {
-            1 => "Snapshot",
-            2 => "FilesystemSnapshot",
+        let prefix = match self.sdk {
+            Sdk::Rust => "Rust",
+            Sdk::TypeScript => "Ts",
+            Sdk::Effect => "Effect",
+            Sdk::Scala => "Scala",
+            Sdk::MoonBit => "MoonBit",
+            Sdk::Go => "Go",
+        };
+        let kind = match self.kind.recovery_source() {
+            Some(RecoverySource::App) => "Snapshot",
+            Some(RecoverySource::Filesystem) => "FilesystemSnapshot",
             _ => "Replay",
         };
         agent_key!(format!("{prefix}{kind}Agent"), instance)
@@ -640,8 +749,8 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Lifecycle<SOURCE, S
         iteration.user.delete_worker(&sibling_id).await?;
         context.restart(Some(limit)).await?;
         tracing::info!(
-            sdk = Sdk::ALL[SDK].suffix(),
-            source = SOURCE,
+            sdk = self.sdk.suffix(),
+            source = ?self.kind.recovery_source(),
             one,
             two,
             limit,
@@ -656,10 +765,11 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Lifecycle<SOURCE, S
         iteration: &LifecycleIteration,
         recorder: &BenchmarkRecorder,
     ) -> anyhow::Result<()> {
-        if SOURCE == 4 {
+        if matches!(self.kind, LifecycleKind::CachedDeploy) {
             return self.measure_deploy(context, iteration, recorder).await;
         }
-        if UNLOAD {
+        let unload = matches!(self.kind, LifecycleKind::Unload(_));
+        if unload {
             context
                 .unload_limit
                 .get_or_try_init(|| self.calibrate_unload(context, iteration))
@@ -669,10 +779,9 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Lifecycle<SOURCE, S
         let sibling = self.key("sibling");
         let cluster = context.deps.worker_executor_cluster();
         let revision = iteration.component.revision;
-        let filesystem = SOURCE == 2;
-        let recovery = if SOURCE == 3 {
-            None
-        } else {
+        let source = self.kind.recovery_source();
+        let filesystem = source == Some(RecoverySource::Filesystem);
+        let recovery = if let Some(source) = source {
             let size = self.config.size as u32;
             let seed = iteration.call(&target, "seed", data_value!(size)).await?;
             let id = OwnedAgentId::new(iteration.environment, &AgentId(seed.agent_id));
@@ -685,7 +794,7 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Lifecycle<SOURCE, S
                 )?)?;
                 ensure!(turn == actual, "guest did not advance to turn {turn}");
                 if iteration.user.get_oplog_last_index(&id).await? as usize >= self.config.length
-                    && (SOURCE == 0 || turn % 10 == 4)
+                    && (source == RecoverySource::Replay || turn % 10 == 4)
                 {
                     break;
                 }
@@ -739,7 +848,7 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Lifecycle<SOURCE, S
                                 .collect::<anyhow::Result<Vec<_>>>()?;
                             if let Some(span) = ReplaySpan::from_history(
                                 &history,
-                                SOURCE,
+                                source,
                                 turn + 1,
                                 golem_common::model::InvocationId::constructor(
                                     metadata.fingerprint,
@@ -758,13 +867,15 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Lifecycle<SOURCE, S
             })
             .await
             .context("waiting for settled and confirmed recovery history")??;
-            if !UNLOAD {
+            if !unload {
                 context.restart(None).await?;
             }
             Some((id, fingerprint, extent, span, turn, checksum))
+        } else {
+            None
         };
 
-        let evictions = if UNLOAD {
+        let evictions = if unload {
             let (resident, used, evictions) =
                 context.metrics.recovery_residency(cluster.as_ref()).await?;
             ensure!(
@@ -907,7 +1018,7 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Lifecycle<SOURCE, S
     ) -> anyhow::Result<()> {
         let target = self.key("target");
         let sibling = self.key("sibling");
-        let method = if matches!(Sdk::ALL[SDK], Sdk::TypeScript | Sdk::Effect | Sdk::Scala) {
+        let method = if matches!(self.sdk, Sdk::TypeScript | Sdk::Effect | Sdk::Scala) {
             "deploymentMarker"
         } else {
             "deployment_marker"
@@ -926,7 +1037,7 @@ impl<const SOURCE: u8, const SDK: usize, const UNLOAD: bool> Lifecycle<SOURCE, S
             .worker_service()
             .agent_http_client(&iteration.user.token)
             .await;
-        let fixture = Sdk::ALL[SDK].recovery_fixture().0;
+        let fixture = self.sdk.recovery_fixture().0;
         let wasm = tokio::fs::read(
             context
                 .deps
@@ -1045,15 +1156,26 @@ mod tests {
         let cli =
             BenchmarkCliParameters::parse_from(["benchmarks", "benchmark", "unused", "spawned"]);
         let mode = cli.benchmark_config.mode();
+        struct Replay100;
+        impl LifecycleCase for Replay100 {
+            const NAME: &'static str = "recovery-restart-replay-oplog100-state1024-rust";
+            const SDK: Sdk = Sdk::Rust;
+            const KIND: LifecycleKind = LifecycleKind::Restart(RecoverySource::Replay, 100, 1024);
+        }
         let mut item: BenchmarkSuiteItem = serde_yaml::from_str(
             "{name: recovery-restart-replay-oplog100-state1024-rust, version: 1, iterations: 1, clusterSize: [1], size: [1024], length: [100]}",
         ).unwrap();
-        assert!(Lifecycle::<0>::validate_item(&item).is_ok());
+        assert!(Lifecycle::<Replay100>::validate_item(&item).is_ok());
         item.length = vec![10_000];
         let environment = MeasurementEnvironment::for_mode(mode).unwrap();
-        let result =
-            Lifecycle::<0>::run_benchmark_internal(mode, Level::ERROR, &item, environment, false)
-                .await;
+        let result = Lifecycle::<Replay100>::run_benchmark_internal(
+            mode,
+            Level::ERROR,
+            &item,
+            environment,
+            false,
+        )
+        .await;
         let run = &result.results[0];
         assert!(run.duration_results.is_empty());
         assert!(
@@ -1118,17 +1240,23 @@ mod tests {
     }
 
     #[test]
-    async fn result_keeps_declared_lifecycle_name() {
+    async fn result_uses_benchmark_name_not_the_suite_selector() {
+        struct UnloadAppGo;
+        impl LifecycleCase for UnloadAppGo {
+            const NAME: &'static str = "recovery-unload-app-oplog1000-state1024-go";
+            const SDK: Sdk = Sdk::Go;
+            const KIND: LifecycleKind = LifecycleKind::Unload(RecoverySource::App);
+        }
         let cli =
             BenchmarkCliParameters::parse_from(["benchmarks", "benchmark", "unused", "spawned"]);
         let mode = cli.benchmark_config.mode();
         let mut item: BenchmarkSuiteItem = serde_yaml::from_str(
-            "{name: recovery-unload-app-oplog1000-state1024-go, version: 1, iterations: 3, clusterSize: [1], size: [1024], length: [1000]}",
+            "{name: other-selector, version: 1, iterations: 3, clusterSize: [1], size: [1024], length: [1000]}",
         ).unwrap();
         // Exercise result construction without starting services or recording samples.
         item.cluster_size.clear();
         let environment = MeasurementEnvironment::for_mode(mode).unwrap();
-        let result = Lifecycle::<1, 5, true>::run_benchmark_internal(
+        let result = Lifecycle::<UnloadAppGo>::run_benchmark_internal(
             mode,
             Level::ERROR,
             &item,
@@ -1136,7 +1264,7 @@ mod tests {
             false,
         )
         .await;
-        assert_eq!(result.name, item.name);
+        assert_eq!(result.name, UnloadAppGo::NAME);
         assert_eq!(result.entry_version, 1);
         assert!(result.runs.is_empty());
     }
@@ -1175,11 +1303,15 @@ mod tests {
         };
         let valid = history(10);
         assert!(matches!(
-            ReplaySpan::from_history(&valid, 1, 25, constructor),
+            ReplaySpan::from_history(&valid, RecoverySource::App, 25, constructor),
             Ok(Some(ReplaySpan::Snapshot { cut: 22, .. }))
         ));
-        assert!(ReplaySpan::from_history(&history(5), 1, 25, constructor).is_err());
-        assert!(ReplaySpan::from_history(&valid[1..], 1, 25, constructor).is_err());
+        assert!(
+            ReplaySpan::from_history(&history(5), RecoverySource::App, 25, constructor).is_err()
+        );
+        assert!(
+            ReplaySpan::from_history(&valid[1..], RecoverySource::App, 25, constructor).is_err()
+        );
     }
 
     #[test]
