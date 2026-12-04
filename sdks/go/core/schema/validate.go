@@ -402,6 +402,10 @@ func fieldRuleHolds(rule DiscriminatorRule, t RecordType, v RecordValue) bool {
 			return n.Value == *d.Literal
 		case TextValue:
 			return n.Text == *d.Literal
+		case UrlValue:
+			return n.Value == *d.Literal
+		case PathValue:
+			return n.Value == *d.Literal
 		}
 		return false
 	case FieldAbsentRule:
