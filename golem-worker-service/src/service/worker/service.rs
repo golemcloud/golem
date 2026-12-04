@@ -1116,25 +1116,30 @@ impl WorkerService {
             .contains(agent_type))
     }
 
-    /// Decides the listing of the agents of `agent_type`, which `component` implements, with
-    /// the same type-wide check and its audit record. A listing makes this one decision, whatever
-    /// the number of registrations of the type.
+    /// Decides the listing of the agents of `agent_type` in the components that implement it,
+    /// with the type-wide check of each of them and its audit record. A listing makes this one
+    /// decision, whatever the number of registrations of the type, so its record names every card
+    /// that allows a registration that the listing scans.
     async fn decide_type_listing(
         &self,
         auth: &AuthCtx,
-        component: &Component,
+        components: &[&Component],
         agent_type: &AgentTypeName,
         surface: Surface,
     ) -> WorkerResult<bool> {
-        let Ok(operation) = list_agents(component) else {
+        let Some(Ok(operation)) = components.first().map(|component| list_agents(component)) else {
             return Ok(false);
         };
+        let checks = components
+            .iter()
+            .map(|component| agent_type_check(component, agent_type))
+            .collect::<Vec<_>>();
         match self
             .decide_with(
                 &self.audit,
                 auth,
                 self.entry_request(auth, operation),
-                vec![vec![agent_type_check(component, agent_type)].into()],
+                vec![checks.into()],
                 surface,
             )
             .await
@@ -1594,9 +1599,9 @@ impl WorkerService {
 
     /// Authorizes the retained namespace before scanning agents, without requiring its
     /// current implementer. Every returned agent still needs its recorded owner's permission.
-    /// A listing makes one decision, on the first registration that the caller may see, else on
-    /// the first registration. A lookup that the caller may make on no registration is not
-    /// found, and its first refusal is the answer that gets a record.
+    /// A listing makes one decision, on every registration that the caller may see, else on the
+    /// first registration. A lookup that the caller may make on no registration is not found,
+    /// and its first refusal is the answer that gets a record.
     async fn retained_agent_types(
         &self,
         environment_id: EnvironmentId,
@@ -1611,9 +1616,18 @@ impl WorkerService {
             .await?;
         match question {
             TypeQuestion::Listing(surface) => {
-                if let Some((_, component)) = allowed.first().or(refused.first())
+                let decided = if allowed.is_empty() {
+                    &refused[..refused.len().min(1)]
+                } else {
+                    &allowed[..]
+                };
+                let components = decided
+                    .iter()
+                    .map(|(_, component)| component)
+                    .collect::<Vec<_>>();
+                if !components.is_empty()
                     && !self
-                        .decide_type_listing(auth, component, name, surface)
+                        .decide_type_listing(auth, &components, name, surface)
                         .await?
                 {
                     return Err(not_found());
@@ -14117,16 +14131,65 @@ mod tests {
                 .get_revision(harness.component_id, harness.component_revision)
                 .await
                 .unwrap();
-            let sees_both = auth_ctx_with_permissions(vec![
-                super::super::agent_type_check(&current, &harness.agent_type_name),
-                super::super::agent_type_check(&older, &harness.agent_type_name),
+            // One card for each registration, so that the record names the cards that allow it.
+            let (card_of_current, card_of_older) = (CardId::new(), CardId::new());
+            let with_cards = |cards: Vec<(CardId, PermissionTarget)>| {
+                let (source_card_ids, lower) = cards
+                    .into_iter()
+                    .map(|(card_id, check)| {
+                        (
+                            card_id,
+                            GrantSurface {
+                                positive: vec![check],
+                                negative: Vec::new(),
+                            },
+                        )
+                    })
+                    .unzip();
+                AuthCtx::agent_with_effective_surface(
+                    AccountId::new(),
+                    AccountEmail::new("caller@golem"),
+                    EffectiveSurface {
+                        source_card_ids,
+                        lower,
+                        upper: Vec::new(),
+                    },
+                )
+            };
+            let current_check = super::super::agent_type_check(&current, &harness.agent_type_name);
+            let older_check = super::super::agent_type_check(&older, &harness.agent_type_name);
+            let sees_older = with_cards(vec![(card_of_older, older_check.clone())]);
+            let sees_both = with_cards(vec![
+                (card_of_current, current_check),
+                (card_of_older, older_check),
             ]);
             let sees_none = auth_ctx_with_permissions(Vec::new());
 
-            for (caller, auth, allowed) in [
-                ("a caller that sees one registration", sees_current, true),
-                ("a caller that sees both registrations", sees_both, true),
-                ("a caller that sees no registration", sees_none, false),
+            for (caller, auth, allowed, grantors) in [
+                (
+                    "a caller that sees the current registration",
+                    sees_current,
+                    true,
+                    vec![],
+                ),
+                (
+                    "a caller that sees the older registration",
+                    sees_older,
+                    true,
+                    vec![card_of_older],
+                ),
+                (
+                    "a caller that sees both registrations",
+                    sees_both,
+                    true,
+                    vec![card_of_current, card_of_older],
+                ),
+                (
+                    "a caller that sees no registration",
+                    sees_none,
+                    false,
+                    vec![],
+                ),
             ] {
                 let before = sink.records().len();
                 let listed = harness
@@ -14153,6 +14216,18 @@ mod tests {
                     records[0].outcome == AuditOutcome::Allowed,
                     allowed,
                     "{caller}: {records:?}"
+                );
+                // The record names every card that allows a registration that the listing
+                // scans.
+                let named = records[0]
+                    .grantors
+                    .iter()
+                    .map(|grantor| grantor.card_id)
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(
+                    named,
+                    grantors.into_iter().collect::<BTreeSet<_>>(),
+                    "{caller}"
                 );
             }
         }
