@@ -77,11 +77,12 @@ message FileReadSource {
 // Which files a read gives.
 enum FileReadMode {
   FILE_READ_MODE_UNSPECIFIED = 0;
-  // The live files of a loaded agent; the newest filesystem snapshot of an unloaded or failed
-  // agent; else the live files of an unloaded agent, which the read loads.
+  // The live files of a loaded agent that can run; the newest filesystem snapshot of an unloaded
+  // agent or of an agent that cannot run (failed, exited or never-live); else the live files of
+  // an unloaded agent, which the read loads.
   FILE_READ_MODE_NEWEST_SNAPSHOT = 1;
   // The live files of an agent that can run, which the read loads; the newest filesystem
-  // snapshot of a failed agent.
+  // snapshot of an agent that cannot run (failed, exited or never-live).
   FILE_READ_MODE_LATEST = 2;
   // The live files, as a file route reads them.
   FILE_READ_MODE_LIVE = 3;
