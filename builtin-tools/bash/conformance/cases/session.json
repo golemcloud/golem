@@ -83,6 +83,16 @@
       }
     },
     {
+      "name": "session: a child shell, a subshell and a substitution exit without writing exit",
+      "script": "bash -c 'exit 3'; echo \"child $?\"\nsh -c 'exit 4'; echo \"sh $?\"\n(exit 5); echo \"subshell $?\"\nx=$(exit 6); echo \"substitution $?\"\necho \"$(bash -c 'exit 7'; echo nested $?)\"\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
       "name": "session: the end of the input ends it with the last status",
       "script": "echo last\nfalse\n",
       "tags": [
