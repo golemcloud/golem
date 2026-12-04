@@ -18,6 +18,7 @@ import { compileSchema } from '../src/schema/adapter';
 import { s as markers } from '../src/schema/markers';
 import type { AgentStream } from '../src/schema/agentStream';
 import { selectSelfAgent } from './selfAgentTestSupport';
+import type { InvocationContext } from '../src/caller';
 
 const input = schemaValueToWit(v.record([]));
 
@@ -254,5 +255,132 @@ describe('a context of a serial: false agent', () => {
     await sdk.golemAgent200Guest.invoke('arm', input);
     caller.mockReturnValue(host('account:B'));
     expect(await seen).toBe('account ("https://login.example","account:A")');
+  });
+});
+
+describe('invocation cancellation', () => {
+  beforeEach(() => vi.resetModules());
+
+  function future(promise: Promise<void>) {
+    return Object.assign(promise, { weak: () => promise });
+  }
+
+  it('keeps concurrent signals separate and delivers to background work after return', async () => {
+    const host = await import('golem:agent/invocation-context@2.0.0');
+    const { currentInvocationContext } = await import('../src/caller');
+    let deliver!: () => void;
+    vi.mocked(host.cancelRequested).mockReturnValueOnce(
+      future(new Promise<void>((resolve) => (deliver = resolve))),
+    );
+    const first = currentInvocationContext();
+    const second = currentInvocationContext();
+    deliver();
+    await Promise.resolve();
+    expect(first.signal.aborted).toBe(true);
+    expect(second.signal.aborted).toBe(false);
+    expect(() => first.signal.throwIfAborted()).toThrow();
+  });
+
+  async function setup(body: (ctx: InvocationContext) => string, constructor = false) {
+    const sdk = await import('../src');
+    sdk
+      .defineAgent({
+        name: 'CancellationProbe',
+        id: {},
+        methods: { work: sdk.method({ input: {}, returns: z.string() }) },
+      })
+      .implement({
+        init: async (ctx) => {
+          await Promise.resolve();
+          if (constructor) body(ctx);
+          return {};
+        },
+        methods: { work: (_input, ctx) => body(ctx) },
+      });
+    selectSelfAgent('CancellationProbe');
+    const host = await import('golem:agent/invocation-context@2.0.0');
+    return { sdk, host };
+  }
+
+  it.each(['reason', 'abort-error', 'unrelated', 'ignore', 'no-request'] as const)(
+    'classifies the method outcome: %s',
+    async (mode) => {
+      const { sdk, host } = await setup((ctx) => {
+        if (mode === 'reason') ctx.signal.throwIfAborted();
+        if (mode === 'abort-error' || mode === 'no-request') {
+          const error = new Error('aborted operation');
+          error.name = 'AbortError';
+          throw error;
+        }
+        if (mode === 'unrelated') throw new Error('unrelated failure');
+        return 'completed';
+      });
+      await sdk.golemAgent200Guest.initialize('CancellationProbe', input);
+      if (mode !== 'no-request') {
+        vi.mocked(host.cancelRequested).mockReturnValueOnce(future(Promise.resolve()));
+      }
+      const result = sdk.golemAgent200Guest.invoke('work', input);
+      if (mode === 'ignore') {
+        await expect(result).resolves.toEqual(schemaValueToWit(v.string('completed')));
+      } else {
+        await expect(result).rejects.toMatchObject({
+          tag: mode === 'reason' || mode === 'abort-error' ? 'cancelled' : 'custom-error',
+        });
+      }
+    },
+  );
+
+  it('uses the exact method signal for a returned producer without another cancellation observer', async () => {
+    const sdk = await import('../src');
+    let owner!: InvocationContext;
+    sdk
+      .defineAgent({
+        name: 'CancellationStreamProbe',
+        id: {},
+        methods: { stream: sdk.method({ input: {}, returns: sdk.s.stream(z.string()) }) },
+      })
+      .implement({
+        init: () => ({}),
+        methods: {
+          stream(_input, ctx) {
+            owner = ctx;
+            return sdk.AgentStream.from(
+              (async function* () {
+                yield 'accepted';
+                throw ctx.signal.reason;
+              })(),
+            );
+          },
+        },
+      });
+    selectSelfAgent('CancellationStreamProbe');
+    await sdk.golemAgent200Guest.initialize('CancellationStreamProbe', input);
+    const host = await import('golem:agent/invocation-context@2.0.0');
+    let deliver!: () => void;
+    vi.mocked(host.cancelRequested).mockReturnValueOnce(
+      future(new Promise<void>((resolve) => (deliver = resolve))),
+    );
+    const reads = vi.mocked(host.cancelRequested).mock.calls.length;
+    const tree = await sdk.golemAgent200Guest.invoke('stream', input);
+    expect(vi.mocked(host.cancelRequested).mock.calls.length).toBe(reads + 1);
+    const reader = compileSchema(markers.stream(z.string())).fromValue(
+      schemaValueFromWit(tree!),
+    ) as AgentStream<string>;
+    expect(await reader.next()).toEqual({ done: false, value: 'accepted' });
+    deliver();
+    await Promise.resolve();
+    expect(owner.signal.aborted).toBe(true);
+    await expect(reader.next()).rejects.toMatchObject({ failure: { tag: 'failed' } });
+  });
+
+  it('passes the signal to the constructor and preserves its cancelled end', async () => {
+    const { sdk, host } = await setup((ctx) => {
+      ctx.signal.throwIfAborted();
+      return 'not cancelled';
+    }, true);
+    vi.mocked(host.cancelRequested).mockReturnValueOnce(future(Promise.resolve()));
+    await expect(sdk.golemAgent200Guest.initialize('CancellationProbe', input)).rejects.toEqual({
+      tag: 'cancelled',
+    });
   });
 });

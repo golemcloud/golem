@@ -207,7 +207,7 @@ defineAgent({
       separationRestoreCount += 1;
       expect(ctx.actorId).toBe(ctx.agentId);
       expect(Object.getOwnPropertyDescriptor(ctx, 'actorId')?.enumerable).toBe(false);
-      expect(Object.keys(ctx)).toEqual(['id', 'agentId', 'config', 'caller']);
+      expect(Object.keys(ctx)).toEqual(['id', 'agentId', 'config', 'signal', 'caller']);
       expect({ ...ctx }).not.toHaveProperty('actorId');
       restoredCallerKind = ctx.caller.original.kind;
       restoredId = ctx.id;

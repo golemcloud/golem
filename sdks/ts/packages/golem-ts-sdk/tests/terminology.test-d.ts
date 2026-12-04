@@ -57,6 +57,7 @@ declare const snapshotContext: SnapshotRestoreContext<{}>;
 const oldSnapshotContext: SnapshotRestoreContext<{}> = {
   id: {},
   caller: snapshotContext.caller,
+  signal: snapshotContext.signal,
   agentId: snapshotContext.agentId,
   config: {},
 };
