@@ -910,6 +910,66 @@ async fn oplog_export_hides_customer_data() {
             .all(|document| document.get("body").is_some())
     );
 
+    // The timeline reads each entry that its page omits in full, with the component revision
+    // of the omission. The agent has one revision. Without the revision the server still
+    // answers, after it scans the oplog for it.
+    let outputs = ctx
+        .cli([cmd::AGENT, "get", LARGE_PROBE, flag::FORMAT, "json"])
+        .await;
+    assert!(outputs.success_or_dump());
+    let revision = outputs.stdout_json::<Value>()[0]["metadata"]["componentRevision"].to_string();
+    proxy.take();
+    let mut timeline = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = vec![cmd::AGENT, "timeline", LARGE_PROBE, flag::FORMAT, "json"];
+        if let Some(cursor) = &cursor {
+            args.extend(["--cursor", cursor.as_str()]);
+        }
+        let outputs = ctx.cli(args).await;
+        assert!(outputs.success_or_dump());
+        let page = outputs.stdout_json::<Value>().remove(0);
+        timeline.extend(page["entries"].as_array().unwrap().clone());
+        match page["cursor"].as_str() {
+            Some(next) => cursor = Some(next.to_string()),
+            None => break,
+        }
+    }
+    let timeline_requests = proxy.take();
+    let is_large = |entry: &&Value| {
+        entry["kind"] == "invocation"
+            && entry["phase"] == "started"
+            && entry["operation"] == "large"
+    };
+    let large = timeline
+        .iter()
+        .filter(is_large)
+        .map(|entry| entry["invocationId"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(large.len(), 2, "{timeline:?}");
+    let finished = timeline
+        .iter()
+        .filter(|entry| {
+            entry["kind"] == "invocation"
+                && entry["phase"] == "finished"
+                && large.contains(&entry["invocationId"])
+        })
+        .map(|entry| entry["oplogIndex"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(finished.len(), 2, "{timeline:?}");
+    for index in finished {
+        let reads = timeline_requests
+            .iter()
+            .filter(|request| entry_reads(std::slice::from_ref(*request)) == [index])
+            .collect::<Vec<_>>();
+        assert_eq!(reads.len(), 1, "{index}: {timeline_requests:?}");
+        assert_eq!(
+            query_param(reads[0], "component_revision"),
+            Some(revision.as_str()),
+            "{reads:?}"
+        );
+    }
+
     // An `End` read without its `Start` keeps the outcome of the HTTP call.
     let http_end = plain
         .iter()

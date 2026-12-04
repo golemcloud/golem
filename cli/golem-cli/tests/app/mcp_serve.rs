@@ -439,6 +439,11 @@ async fn mcp_serve_reads_return_the_cli_json() {
     invoke(&ctx, "local", agent).await;
 
     let client = mcp_client(&ctx, &["-E", "local"]).await;
+    let invocations = cli_json(&ctx, &["invocation", cmd::LIST, "--agent", agent]).await;
+    let invocation_id = invocations[0]["invocations"][0]["invocationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let reads = [
         (
             "agent get",
@@ -459,6 +464,16 @@ async fn mcp_serve_reads_return_the_cli_json() {
             "agent files",
             json!({"agent_id": agent}),
             vec![cmd::AGENT, "files", agent],
+        ),
+        (
+            "agent timeline",
+            json!({"agent_id": agent}),
+            vec![cmd::AGENT, "timeline", agent],
+        ),
+        (
+            "invocation timeline",
+            json!({"invocation_id": invocation_id}),
+            vec!["invocation", "timeline", invocation_id.as_str()],
         ),
     ];
     let covered = reads
