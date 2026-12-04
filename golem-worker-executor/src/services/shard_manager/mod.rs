@@ -555,7 +555,7 @@ impl GrpcShardManagerService {
         (cadence, announcement_owed)
     }
 
-    /// [`ShardManagerService::register`], returning the grant itself: the number of shards and the
+    /// [`ShardManagerService::register`], returning the shard count of the cluster and the granted
     /// lease, with the revision it was delivered at.
     async fn register_granted(
         &self,
