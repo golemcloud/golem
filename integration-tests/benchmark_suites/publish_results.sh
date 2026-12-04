@@ -52,6 +52,11 @@ for attempt in 1 2 3; do
     fi
     node scripts/append-results.mjs "${append_options[@]}" "$results"
     if git diff --quiet -- public/data/index.json; then
+        git fetch origin master
+        if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/master)" ]]; then
+            echo 'Results changed during duplicate verification; retrying from current master' >&2
+            continue
+        fi
         echo "Benchmark run is already published at $(git rev-parse HEAD)"
         published=true
         break
@@ -95,11 +100,14 @@ fi
 
 published_commit="$(git rev-parse HEAD)"
 git fetch origin master
-if ! git merge-base --is-ancestor "$published_commit" origin/master; then
+if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/master)" ]] &&
+    ! git merge-base --is-ancestor "$published_commit" origin/master; then
     echo "Published commit $published_commit is not on remote master" >&2
     exit 1
 fi
 
+# Analyze the verified result in the fetched snapshot, not a pre-cutover clone.
+git checkout --detach origin/master
 node scripts/analyze-regressions.mjs \
     public/data/index.json \
     --runner "$runner_id" \
