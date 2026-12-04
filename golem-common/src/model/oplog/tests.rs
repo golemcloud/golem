@@ -1803,6 +1803,7 @@ fn agent_invocation_finished_serialization_poem_serde_equivalence() {
         method_name: Some("test".to_string()),
         consumed_fuel: 100,
         component_revision: ComponentRevision::INITIAL,
+        awaits_settlement: true,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -1912,6 +1913,7 @@ fn agent_invocation_failed_contract_roundtrips() {
         invocation_id,
         error: "method gave up".into(),
         start_index: OplogIndex::from_u64(17),
+        awaits_settlement: true,
     });
     assert_eq!(
         serde_json::from_str::<PublicOplogEntry>(&public.to_json_string()).unwrap(),
@@ -2577,6 +2579,46 @@ fn raw_recovery_error_naming_an_invocation_is_rejected() {
 }
 
 #[test]
+fn public_invocation_terminals_keep_awaits_settlement_in_the_raw_entry() {
+    use crate::model::InvocationId;
+    use crate::model::oplog::OplogEnrichmentEntry;
+
+    let invocation_id: InvocationId = Uuid::from_u128(0x0123456789abcdef_fedcba9876543213).into();
+    for awaits_settlement in [true, false] {
+        let finished = PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
+            timestamp: Timestamp::from(1_000),
+            invocation_id,
+            result: PublicAgentInvocationResult::ManualUpdate(Empty {}),
+            method_name: None,
+            consumed_fuel: 7,
+            component_revision: ComponentRevision::INITIAL,
+            awaits_settlement,
+        });
+        let failed = PublicOplogEntry::AgentInvocationFailed(AgentInvocationFailedParams {
+            timestamp: Timestamp::from(1_000),
+            invocation_id,
+            error: "method gave up".into(),
+            start_index: OplogIndex::from_u64(17),
+            awaits_settlement,
+        });
+        for public in [finished, failed] {
+            let raw = match OplogEnrichmentEntry::try_from(public.clone()).unwrap() {
+                OplogEnrichmentEntry::Other(
+                    OplogEntry::AgentInvocationFinished {
+                        awaits_settlement, ..
+                    }
+                    | OplogEntry::AgentInvocationFailed {
+                        awaits_settlement, ..
+                    },
+                ) => awaits_settlement,
+                entry => panic!("unexpected raw entry {entry:?}"),
+            };
+            assert_eq!(raw, awaits_settlement, "{public:?}");
+        }
+    }
+}
+
+#[test]
 fn invocation_terminals_carry_their_invocation_id_through_public_roundtrips() {
     use golem_schema::IntoTypedSchemaValue;
     let returned = PublicOplogEntry::AgentInvocationReturned(
@@ -2600,6 +2642,7 @@ fn invocation_terminals_carry_their_invocation_id_through_public_roundtrips() {
         method_name: None,
         consumed_fuel: 7,
         component_revision: ComponentRevision::INITIAL,
+        awaits_settlement: true,
     });
     let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
         finished.clone().try_into().unwrap();

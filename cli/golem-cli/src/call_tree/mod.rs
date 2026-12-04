@@ -18,7 +18,10 @@
 //! One step reads one node in the oplog of its agent: the `Create` entry, which gives the agent's
 //! fingerprint; one search for the `AgentInvocationStarted` entry of the invocation; and one range
 //! read from that entry within one scan allowance of the server, which collects the calls that the
-//! invocation made (the `Start` entries numbered under its index, see `DurableInvocationId`).
+//! invocation made (the `Start` entries numbered under its index, see `DurableInvocationId`). The
+//! read ends at the invocation's terminal entry, or at its `AgentInvocationSettled` when the
+//! terminal awaits a settlement. A node whose terminal awaits a settlement stays partial until the
+//! walk reads that settlement.
 //!
 //! An awaited call gives its callee's invocation ID from the call's request key and the callee's
 //! fingerprint; a `trigger` and a `schedule` record the callee's invocation ID in their `End`
@@ -89,7 +92,8 @@ pub enum CallTreeNodeState {
     /// The walk read the node and every call it made.
     Read,
     /// The scan budget of the server ran out before the walk found the invocation or read all
-    /// of its calls, or before it read whether the callee accepted a trigger or a schedule.
+    /// of its calls, or before it read whether the callee accepted a trigger or a schedule; or
+    /// the terminal of the invocation awaits a settlement that the oplog does not have yet.
     Partial,
     /// The reader may not read the oplog of the node's agent, or the agent does not exist.
     Opaque,
@@ -315,6 +319,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         let mut unresolved = HashMap::<u64, (usize, AgentCall)>::new();
         let mut allowance: Option<OplogScanAllowance> = None;
         let mut cursor: Option<OplogCursor> = None;
+        // The invocation recorded its result at the export's return, and its background work can
+        // make more calls until its `AgentInvocationSettled`.
+        let mut awaits_settlement = false;
         loop {
             let Ok(page) = self
                 .range_reads
@@ -343,10 +350,11 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             for page_entry in &page.entries {
                 let needed = match page_entry {
                     PublicOplogPageEntry::Included(_) => true,
-                    PublicOplogPageEntry::Omitted(omitted) => {
-                        omitted.entry_type == "Start"
-                            || (omitted.entry_type == "End" && !unresolved.is_empty())
-                    }
+                    PublicOplogPageEntry::Omitted(omitted) => match omitted.entry_type.as_str() {
+                        "Start" | "AgentInvocationFinished" | "AgentInvocationFailed" => true,
+                        "End" => !unresolved.is_empty(),
+                        _ => false,
+                    },
                 };
                 if !needed {
                     continue;
@@ -422,6 +430,16 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                             }
                         }
                     }
+                    PublicOplogEntry::AgentInvocationFinished(_)
+                    | PublicOplogEntry::AgentInvocationFailed(_) => {
+                        match terminal_awaits_settlement(&entry, invocation_id.id()) {
+                            // A terminal that awaits no settlement comes after all the work of
+                            // the invocation.
+                            Some(false) => return Ok(Ok(CallTreeNodeState::Read)),
+                            Some(true) => awaits_settlement = true,
+                            None => {}
+                        }
+                    }
                     PublicOplogEntry::AgentInvocationSettled(settled)
                         if settled.invocation_id == invocation_id.id() =>
                     {
@@ -439,7 +457,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             };
             let remaining = granted.after(&scan);
             match page.next {
-                None if scan.exhausted => return Ok(Ok(CallTreeNodeState::Partial)),
+                None if scan.exhausted || awaits_settlement => {
+                    return Ok(Ok(CallTreeNodeState::Partial));
+                }
                 None => return Ok(Ok(CallTreeNodeState::Read)),
                 Some(_) if scan.exhausted || remaining.is_spent() => {
                     return Ok(Ok(CallTreeNodeState::Partial));
@@ -520,6 +540,26 @@ fn started_invocation(
         | PublicAgentInvocation::LoadSnapshot(_)
         | PublicAgentInvocation::ManualUpdate(_) => None,
     }
+}
+
+/// Whether `entry`, the terminal of `invocation_id`, awaits a settlement; `None` when `entry` is not
+/// that terminal. An entity body records its own `AgentInvocationFailed`, which is not the
+/// terminal of the invocation.
+fn terminal_awaits_settlement(
+    entry: &PublicOplogEntryWithIndex,
+    invocation_id: InvocationId,
+) -> Option<bool> {
+    let (id, awaits_settlement) = match &entry.entry {
+        PublicOplogEntry::AgentInvocationFinished(finished) => {
+            (finished.invocation_id, finished.awaits_settlement)
+        }
+        PublicOplogEntry::AgentInvocationFailed(failed) => {
+            (failed.invocation_id, failed.awaits_settlement)
+        }
+        _ => return None,
+    };
+    (id == invocation_id && matches!(entry.attribution, PublicOplogEntryAttribution::Agent(_)))
+        .then_some(awaits_settlement)
 }
 
 /// Turns a refused or missing read into [`Denied`]: the server answers both with the same

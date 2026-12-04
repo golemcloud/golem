@@ -2500,6 +2500,7 @@ fn rpc_typed_and_generic_give_same_tokens() {
             method_name: Some("do-it".into()),
             consumed_fuel: 0,
             component_revision: golem_common::model::component::ComponentRevision::new(1).unwrap(),
+            awaits_settlement: false,
         }),
     );
     for keep in all_keep() {
@@ -3427,6 +3428,7 @@ fn free_error_text_is_one_token() {
                 invocation_id: InvocationId(Uuid::from_u128(1)),
                 error: message.clone(),
                 start_index: OplogIndex::from_u64(3),
+                awaits_settlement: false,
             }),
         ),
     ] {
@@ -4228,6 +4230,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             invocation_id: invocation_id(),
             error: "MARKER".into(),
             start_index: OplogIndex::from_u64(3),
+            awaits_settlement: false,
         }),
         PublicOplogEntry::AgentInvocationSettled(AgentInvocationSettledParams {
             timestamp: ts(),
@@ -4521,6 +4524,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
                 method_name: Some("do-it".into()),
                 consumed_fuel: 0x5EC2E7,
                 component_revision: revision(4),
+                awaits_settlement: false,
             },
         ));
     }
@@ -4590,6 +4594,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             method_name: Some("do-it".into()),
             consumed_fuel: 0x5EC2E7,
             component_revision: revision(4),
+            awaits_settlement: false,
         }),
     });
     // One entry attributed to an entity.

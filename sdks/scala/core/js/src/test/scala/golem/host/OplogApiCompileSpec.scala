@@ -194,9 +194,9 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.SpanClosed(ts, Some(BigInt(7)), SpanFinished("span-1", ts, SpanOutcome.Completed)),
       OplogEntry.FilesystemOrderingPoint(ts, BigInt(21), BigInt(1)),
       OplogEntry.AgentInvocationFinished(
-        AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L)
+        AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L, true)
       ),
-      OplogEntry.AgentInvocationFinished(AgentInvocationFinishedParameters(ts, invocationUuid, None, 0L)),
+      OplogEntry.AgentInvocationFinished(AgentInvocationFinishedParameters(ts, invocationUuid, None, 0L, false)),
       OplogEntry.HostCall(
         HostCallParameters(
           ts,

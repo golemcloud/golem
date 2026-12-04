@@ -154,6 +154,7 @@ mod tests {
                 invocation_id,
                 error: "snapshot failed".into(),
                 start_index: root,
+                awaits_settlement: true,
             }),
             PublicOplogEntry::AgentInvocationSettled(AgentInvocationSettledParams {
                 timestamp,

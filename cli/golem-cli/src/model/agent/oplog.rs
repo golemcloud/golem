@@ -507,6 +507,10 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}consumed fuel:     {}",
                     format_id(&params.consumed_fuel),
                 ));
+                logln(format!(
+                    "{pad}awaits settlement: {}",
+                    params.awaits_settlement
+                ));
                 match &params.result {
                     PublicAgentInvocationResult::AgentInitialization(output)
                     | PublicAgentInvocationResult::AgentMethod(output) => {
@@ -547,6 +551,10 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.invocation_id)
                 ));
                 logln(format!("{pad}start index:       {}", params.start_index));
+                logln(format!(
+                    "{pad}awaits settlement: {}",
+                    params.awaits_settlement
+                ));
                 logln(format!(
                     "{pad}error:             {}",
                     format_error(&params.error)
