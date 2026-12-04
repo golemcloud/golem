@@ -628,10 +628,10 @@ async fn test_runtime_descendants_of_deleted_environment_default_card_are_not_li
 }
 
 #[test]
-async fn test_environment_deletion_revokes_component_card_runtime_descendants(
+async fn test_environment_deletion_hides_component_card_runtime_descendants(
     #[dimension(postgres_variant)] deps: &Deps,
 ) {
-    crate::repo::common::test_environment_deletion_revokes_component_card_runtime_descendants(deps)
+    crate::repo::common::test_environment_deletion_hides_component_card_runtime_descendants(deps)
         .await;
 }
 

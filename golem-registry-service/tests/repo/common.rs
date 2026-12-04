@@ -41,7 +41,8 @@ use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::card::owner::{ComponentOwnerPattern, EnvironmentOwnerPattern};
 use golem_common::model::card::{
     Card, CardId, CardManagedBy, CardManagedByAccountRoot, CardManagedByAgentInitial,
-    CardManagedByRuntimeDerived, PermissionPattern, PolymorphicCard, StoredCard,
+    CardManagedByComponentInitial, CardManagedByRuntimeDerived, PermissionPattern, PolymorphicCard,
+    StoredCard,
 };
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::component_metadata::{AgentTypeProvisionConfig, ComponentMetadata};
@@ -4839,7 +4840,7 @@ pub async fn test_runtime_descendants_of_deleted_environment_default_card_are_no
     assert!(matches!(error, CardError::CardNotFound(card_id) if card_id == child_id));
 }
 
-pub async fn test_environment_deletion_revokes_component_card_runtime_descendants(deps: &Deps) {
+pub async fn test_environment_deletion_hides_component_card_runtime_descendants(deps: &Deps) {
     let owner = deps.create_account().await;
     let app = deps.create_application(owner.revision.account_id).await;
     let services = environment_service_deps(deps);
@@ -4859,7 +4860,7 @@ pub async fn test_environment_deletion_revokes_component_card_runtime_descendant
         .await
         .unwrap();
 
-    let initial_card_id =
+    let (initial_card_id, _) =
         create_component_with_agent_initial_card(deps, env.id, owner.revision.account_id).await;
 
     let child_id = CardId::new();
@@ -4899,16 +4900,17 @@ pub async fn test_environment_deletion_revokes_component_card_runtime_descendant
     assert!(
         matches!(creation, Err(CardError::CardNotFound(card_id)) if card_id == child_id)
             && existing.is_empty(),
-        "environment deletion must revoke component cards and their runtime descendants; creation result: {creation:?}, existing cards: {existing:?}"
+        "environment deletion must hide component cards and their runtime descendants; creation result: {creation:?}, existing cards: {existing:?}"
     );
 }
-/// Creates a component in the environment whose agent type has an agent-initial card, and
-/// returns the card ID.
+
+/// Creates a component in the environment with a component-initial card and an agent type that
+/// has an agent-initial card. Returns the agent-initial card ID and the component-initial card ID.
 async fn create_component_with_agent_initial_card(
     deps: &Deps,
     environment_id: EnvironmentId,
     account_id: Uuid,
-) -> CardId {
+) -> (CardId, CardId) {
     let component_id = ComponentId(new_repo_uuid());
     let agent_type = AgentTypeName("agent".to_string());
     let initial_card = PolymorphicCard {
@@ -4921,6 +4923,10 @@ async fn create_component_with_agent_initial_card(
         created_at: Timestamp::now(),
         expires_at: None,
         system_card: false,
+    };
+    let component_card = PolymorphicCard {
+        card_id: CardId(new_repo_uuid()),
+        ..initial_card.clone()
     };
     let metadata = ComponentMetadata::from_parts(
         KnownExports::default(),
@@ -4952,23 +4958,39 @@ async fn create_component_with_agent_initial_card(
                 binary_hash: SqlBlake3Hash::empty(),
                 package_metadata: None,
             },
-            vec![CardRecord::polymorphic_creation(
-                initial_card.clone(),
-                Some(CardManagedBy::AgentInitial(CardManagedByAgentInitial {
-                    component_id,
-                    component_revision: ComponentRevision::INITIAL,
-                    agent_type,
-                })),
-            )],
+            vec![
+                CardRecord::polymorphic_creation(
+                    initial_card.clone(),
+                    Some(CardManagedBy::AgentInitial(CardManagedByAgentInitial {
+                        component_id,
+                        component_revision: ComponentRevision::INITIAL,
+                        agent_type,
+                    })),
+                ),
+                CardRecord::polymorphic_creation(
+                    component_card.clone(),
+                    Some(CardManagedBy::ComponentInitial(
+                        CardManagedByComponentInitial {
+                            component_id,
+                            component_revision: ComponentRevision::INITIAL,
+                        },
+                    )),
+                ),
+            ],
         )
         .await
         .unwrap();
 
-    initial_card.card_id
+    (initial_card.card_id, component_card.card_id)
 }
 
 pub async fn test_environment_restore_in_grace_period(deps: &Deps) {
     use futures::{StreamExt, TryStreamExt};
+    use golem_common::model::card::owner::AccountOwnerPattern;
+    use golem_common::model::card::{
+        CardResourcePattern, CardVerb, ClassPermissionTarget, EffectiveSurface, GrantSurface,
+        PermissionTarget,
+    };
 
     let owner = deps.create_account().await;
     let app = deps.create_application(owner.revision.account_id).await;
@@ -4999,7 +5021,7 @@ pub async fn test_environment_restore_in_grace_period(deps: &Deps) {
         .await
         .unwrap()[0]
         .card_id;
-    let initial_card_id =
+    let (initial_card_id, component_card_id) =
         create_component_with_agent_initial_card(deps, env.id, owner.revision.account_id).await;
     let mut provenance = runtime_card_provenance();
     provenance.environment_id = env.id;
@@ -5024,6 +5046,7 @@ pub async fn test_environment_restore_in_grace_period(deps: &Deps) {
         default_child_id,
         initial_card_id,
         initial_child_id,
+        component_card_id,
     ];
 
     let grace_period = DeletionConfig::default().grace_period;
@@ -5076,11 +5099,35 @@ pub async fn test_environment_restore_in_grace_period(deps: &Deps) {
         "the cards of a deleted environment are hidden, not revoked"
     );
 
-    services
+    // A caller that may revoke the cards of the environment's owner.
+    let revoker = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("revoker@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive: vec![PermissionTarget::Card(ClassPermissionTarget {
+                    verb: Some(CardVerb::Revoke),
+                    owner: AccountOwnerPattern::Account {
+                        account: AccountEmail::new(app.account_email.clone()),
+                    },
+                    resource: CardResourcePattern::Any,
+                })],
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    );
+    let revoked = services
         .card_service
-        .revoke_card(initial_child_id, &AuthCtx::System)
+        .revoke_card(initial_card_id, &revoker)
         .await
         .unwrap();
+    assert_eq!(
+        revoked.into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([initial_card_id, initial_child_id]),
+        "a user revoke in the grace period finds the hidden card and its runtime descendant"
+    );
 
     let zero_grace = environment_service_deps_with(deps, None, Some(std::time::Duration::ZERO));
     let restored = zero_grace
@@ -5109,7 +5156,7 @@ pub async fn test_environment_restore_in_grace_period(deps: &Deps) {
             .unwrap()
             .into_iter()
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from([default_card_id, default_child_id, initial_card_id]),
+        BTreeSet::from([default_card_id, default_child_id, component_card_id]),
         "the restore makes the hidden cards live again, and a revoke in the grace period stays"
     );
     assert!(matches!(
