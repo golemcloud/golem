@@ -30,7 +30,11 @@ interface ConformanceCase {
 }
 
 interface ConformanceCorpus {
-  metadataExamples: { valid: string[]; invalid: string[] };
+  metadataExamples: {
+    valid: string[];
+    invalid: string[];
+    paired: { child: string[]; field: string[]; accepted: boolean; childFirst?: JsonValue }[];
+  };
   version: string;
   schemaKinds: string[];
   restrictionKinds: string[];
@@ -316,6 +320,23 @@ function executeCase(testCase: ConformanceCase): void {
 }
 
 describe('reflection conformance corpus', () => {
+  it('validates both child and field examples before preserving child precedence', () => {
+    for (const pair of corpus.metadataExamples.paired) {
+      const graph = {
+        defs: new Map(),
+        root: t.record([
+          field('name', schemaType({ tag: 'string' }, { aliases: [], examples: pair.child }), {
+            aliases: [],
+            examples: pair.field,
+          }),
+        ]),
+      };
+      expect(validateSchemaGraph(graph).length === 0).toBe(pair.accepted);
+      const render = () => new SchemaRef(graph).toJsonSchema();
+      if (!pair.accepted) expect(render).toThrow();
+      else expect(render()).toHaveProperty('properties.name.examples', pair.childFirst);
+    }
+  });
   it('rejects malformed metadata examples and preserves valid JSON values', () => {
     for (const [examples, accepted] of [
       [corpus.metadataExamples.valid, true],
