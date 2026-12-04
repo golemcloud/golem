@@ -63,19 +63,24 @@ fn assert_target_verdict(
         endpoint: endpoint.map(Into::into),
         region: region.into(),
         bucket: bucket.into(),
-        // An invalid prefix stops construction before transport and SDK setup.
-        prefix: "missing-trailing-slash".into(),
+        prefix: if expected.is_ok() {
+            "corpus/"
+        } else {
+            // Stop before transport and SDK setup if the target check admits this row.
+            "missing-trailing-slash"
+        }
+        .into(),
     };
-    let error = S3Volume::new(config, credentials(), allowed()).expect_err("invalid prefix");
-    match (&error, expected) {
-        (S3VolumeError::Target(actual), Err(expected)) => {
-            assert_eq!(*actual, expected, "{target:?}");
+    let result = S3Volume::new(config, credentials(), allowed());
+    match (result, expected) {
+        (Ok(_), Ok(())) => {}
+        (Err(error @ S3VolumeError::Target(actual)), Err(expected)) => {
+            assert_eq!(actual, expected, "{target:?}");
             assert_eq!(error.to_string(), expected.to_string(), "{target:?}");
             assert_eq!(VolumeError::from(error), VolumeError::InvalidRequest);
         }
-        (S3VolumeError::Volume(VolumeError::InvalidRequest), Ok(())) => {}
-        _ => panic!(
-            "unexpected constructor error for {target:?}: {error:?}; target verdict {expected:?}"
+        (result, expected) => panic!(
+            "unexpected constructor result for {target:?}: {result:?}; target verdict {expected:?}"
         ),
     }
 }
@@ -94,12 +99,14 @@ fn s3_new_checks_target_before_prefix() {
         assert_target_verdict("test-bucket", "two words", endpoint, Err(expected));
     });
 
-    assert_target_verdict(
-        "test-bucket",
-        "us-east-1",
-        Some("https://store.example.test"),
-        Ok(()),
-    );
+    let config = S3VolumeConfig {
+        prefix: "missing-trailing-slash".into(),
+        ..config("https://store.example.test")
+    };
+    assert!(matches!(
+        S3Volume::new(config, credentials(), allowed()),
+        Err(S3VolumeError::Volume(VolumeError::InvalidRequest))
+    ));
     let denied = VolumeError::Denied {
         action: "GetBucketVersioning".into(),
     };
@@ -131,6 +138,7 @@ fn s3_target_checks_bucket_grammar_in_both_modes() {
     [
         "Abc",
         "a_b",
+        "My_Bucket",
         ".abc",
         "abc.",
         "-abc",
@@ -200,7 +208,7 @@ fn s3_target_checks_region_grammar_in_both_modes() {
             .into_iter()
             .for_each(|region| assert_target_verdict("bucket", region, endpoint, Ok(())));
     });
-    ["US", "us_east", "us.east", "-east", "east-"]
+    ["US", "us_east", "US_East-1", "us.east", "-east", "east-"]
         .into_iter()
         .for_each(|region| {
             assert_target_verdict("bucket", region, None, Err(S3TargetError::DefaultRegion));
