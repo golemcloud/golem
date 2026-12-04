@@ -4462,7 +4462,8 @@
       "x-golem-command": "build",
       "required": [
         "$type",
-        "built"
+        "built",
+        "components"
       ],
       "properties": {
         "$type": {
@@ -4470,6 +4471,41 @@
         },
         "built": {
           "type": "boolean"
+        },
+        "components": {
+          "type": "array",
+          "description": "Final artifacts in component-name order. Empty for commands without the build step.",
+          "items": {
+            "type": "object",
+            "required": ["componentName", "preset", "rawBytes", "gzipBytes", "deltaBytes"],
+            "properties": {
+              "componentName": { "type": "string" },
+              "preset": {
+                "type": "array",
+                "description": "Applied custom preset layers and ordered selections. Empty means no custom preset.",
+                "items": {
+                  "type": "object",
+                  "required": ["layer", "selections"],
+                  "properties": {
+                    "layer": { "type": "string" },
+                    "selections": { "type": "array", "items": { "type": "string" } }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "rawBytes": { "type": "integer", "minimum": 0 },
+              "gzipBytes": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "description": "Gzip analysis size when --gzip-size is requested; null otherwise."
+              },
+              "deltaBytes": {
+                "type": ["integer", "null"],
+                "description": "Raw-byte change since this component's previous successful explicit build with the same effective preset; null means new."
+              }
+            },
+            "additionalProperties": false
+          }
         }
       },
       "additionalProperties": false

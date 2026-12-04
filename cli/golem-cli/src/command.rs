@@ -1135,6 +1135,9 @@ pub mod shared_args {
         /// faster start. Mutually exclusive with `--step`.
         #[clap(long, default_value = "false", conflicts_with = "step")]
         pub skip_check: bool,
+        /// Calculate and report gzip sizes of final components, reusing cached measurements when unchanged.
+        #[arg(long)]
+        pub gzip_size: bool,
         #[command(flatten)]
         pub force_build: ForceBuildArg,
         /// Internal flag for REPL reload
