@@ -135,7 +135,7 @@ pub enum TimelineEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum InvocationPhase {
-    /// Accepted while the agent was busy, and queued.
+    /// Accepted, and queued until the agent runs it.
     Pending,
     /// Accepted, and queued until a later time.
     Scheduled,
