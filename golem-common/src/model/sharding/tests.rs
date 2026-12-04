@@ -26,10 +26,10 @@ use crate::model::AgentId;
 
 test_r::enable!();
 
-/// The shard of an agent is bits 27 to 36 of its 90-bit H: the routing hash is the top 63 bits
-/// of H, and 1,024 shards take its low 10 bits. Each expected shard is computed by hand from the
-/// bit layout that `base_model::agent_id` documents, so that a change of the count or of the
-/// step from hash to shard moves keyed agents and fails here.
+/// The shard of an agent is bits 27 to 36 of its 90-bit H. The routing hash is the top 63 bits
+/// of H, and 1,024 shards take its low 10 bits. The expected shards come from a calculation by
+/// hand over the bit layout that `base_model::agent_id` documents. A change of the count, or of
+/// the step from hash to shard, moves keyed agents, and this test then fails.
 #[test]
 fn agents_route_to_their_pinned_shards_at_the_fixed_count() {
     let pinned = [
