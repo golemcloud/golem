@@ -155,6 +155,9 @@ pub struct FileLoader {
     // We need to ensure that no one else is using the file while we are deleting it.
     // To do that, give every file a unique number.
     item_counter: AtomicU64,
+    /// Runs after persistence so a test can make protection and removal fail.
+    #[cfg(test)]
+    before_protect: Option<fn(&Path) -> std::io::Result<()>>,
 }
 
 impl FileLoader {
@@ -172,6 +175,8 @@ impl FileLoader {
             cache_dir: Arc::new(cache_dir),
             admission: WorkAdmission::default(),
             item_counter: AtomicU64::new(0),
+            #[cfg(test)]
+            before_protect: None,
         }
     }
 
@@ -318,12 +323,34 @@ impl FileLoader {
         let file = temporary
             .persist_noclobber(path)
             .map_err(|error| failed(error.error))?;
-        let protected = set_initial_file_read_only(&file).and_then(|()| file.sync_all());
+        let protected = self
+            .before_protect(path)
+            .and_then(|()| set_initial_file_read_only(&file))
+            .and_then(|()| file.sync_all());
         drop(file);
-        if protected.is_err() {
-            platform::remove_initial_file(path).expect("Failed to remove cached component file — executor filesystem is in an inconsistent state");
+        if let Err(error) = protected {
+            if let Err(cleanup_error) = platform::remove_initial_file(path) {
+                // The loader still owns this path through cache_dir, which shutdown removes.
+                return Err(InitialFileLoadError::unavailable(
+                    key,
+                    format!(
+                        "{error}; failed to remove persisted initial file {}: {cleanup_error}; the cache directory retains the file",
+                        path.display()
+                    ),
+                ));
+            }
+            return Err(failed(error));
         }
-        protected.map_err(failed)
+        Ok(())
+    }
+
+    /// Runs the test hook before protection. Production code has no hook.
+    fn before_protect(&self, _path: &Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(before_protect) = self.before_protect {
+            before_protect(_path)?;
+        }
+        Ok(())
     }
 
     async fn download_file(
@@ -743,6 +770,48 @@ mod tests {
             .unwrap();
 
         (loader, hash, env_id)
+    }
+
+    #[test]
+    async fn a_failed_protection_and_cleanup_returns_unavailable_and_keeps_cache_ownership() {
+        let content = b"unprotected persisted source";
+        let (mut loader, hash, environment) = setup(content).await;
+        let cache = loader.cache_dir.path().as_path().to_path_buf();
+        loader.before_protect = Some(|path| {
+            let retained = path.with_extension("retained");
+            std::fs::rename(path, retained)?;
+            std::fs::create_dir(path)?;
+            Err(std::io::Error::other("injected protection failure"))
+        });
+        let error = loader
+            .get_source(environment, hash, content.len() as u64)
+            .await
+            .unwrap_err();
+        assert_eq!(error.failure, InitialFileLoadFailure::Unavailable);
+        assert!(error.to_string().contains("injected protection failure"));
+        assert!(
+            error
+                .to_string()
+                .contains("failed to remove persisted initial file")
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("the cache directory retains the file")
+        );
+        let cleanup_error = std::fs::remove_file(cache.join("0")).unwrap_err();
+        assert!(error.to_string().contains(&cleanup_error.to_string()));
+        assert_eq!(std::fs::read(cache.join("0.retained")).unwrap(), content);
+
+        loader.before_protect = None;
+        let source = loader
+            .get_source(environment, hash, content.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(source.path().as_path()).unwrap(), content);
+        drop(source);
+        loader.shut_down().await.unwrap();
+        assert!(!cache.exists());
     }
 
     #[test]
