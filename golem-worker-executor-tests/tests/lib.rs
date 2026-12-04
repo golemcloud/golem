@@ -490,6 +490,12 @@ test_component!(
     "golem-it:agent-sdk-rust"
 );
 test_component!(
+    static_config_scala,
+    "static_config_scala",
+    "golem_it_static_config_scala",
+    "scala:static-config"
+);
+test_component!(
     agent_config_moonbit,
     "agent_config_moonbit",
     "golem_it_agent_config_moonbit",
