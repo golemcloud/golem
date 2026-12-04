@@ -1038,16 +1038,20 @@ fn ps1_replaces_the_default_prompt_and_ps2_continues_a_command() {
 }
 
 #[test]
-fn exit_ends_the_session_with_its_status_and_a_subshell_exit_does_not() {
+fn exit_ends_the_session_with_its_status_and_a_subshell_or_child_exit_does_not() {
     run(async {
         let (stdout, stderr, status) = interact(
             &keyed("k"),
             "/",
-            "trap 'echo bye' EXIT\n(exit 4); echo \"sub $?\"\nexit 3\necho never\n",
+            "trap 'echo bye' EXIT\n(exit 4); echo \"sub $?\"\nbash -c 'exit 5'; echo \"child $?\"\n\
+             exit 3\necho never\n",
         )
         .await;
-        assert_eq!(stdout, "k:/$ k:/$ sub 4\nk:/$ bye\n");
-        assert_eq!(stderr, "exit\n");
+        assert_eq!(stdout, "k:/$ k:/$ sub 4\nk:/$ child 5\nk:/$ bye\n");
+        assert_eq!(
+            stderr, "exit\n",
+            "only the session shell itself writes `exit`"
+        );
         assert_eq!(status, 3);
     });
 }

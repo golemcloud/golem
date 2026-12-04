@@ -163,13 +163,14 @@ impl Session {
 }
 
 /// `exit` in a session: the shell process itself writes `exit` on stderr as it exits, as an
-/// interactive bash does; a subshell or a substitution does not.
+/// interactive bash does; a subshell, a substitution and a child shell (`bash -c`, which starts
+/// with the options of a shell that is not interactive) do not.
 fn exit(
     context: ExecutionContext<'_>,
     args: Vec<CommandArg>,
 ) -> BoxFuture<'_, Result<ExecutionResult, brush_core::Error>> {
     Box::pin(async move {
-        if !context.shell.in_subshell_environment() {
+        if context.shell.options().interactive && !context.shell.in_subshell_environment() {
             #[cfg(target_arch = "wasm32")]
             {
                 use futures::io::AsyncWriteExt;

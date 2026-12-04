@@ -1,5 +1,15 @@
 {
  "cases": {
+  "session: a child shell, a subshell and a substitution exit without writing exit": {
+   "script": "52b4ee735245e03c",
+   "status": 0,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "child 3\nsh 4\nsubshell 5\nsubstitution 6\nnested 7\n"
+   }
+  },
   "session: a command continues over several lines": {
    "script": "bb7f13175b9176cd",
    "status": 0,
