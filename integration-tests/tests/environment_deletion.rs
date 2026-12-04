@@ -130,6 +130,7 @@ mod tests {
     use golem_common::model::{
         AgentFingerprint, AgentStatus, AgentStatusRecord, OwnedAgentId, PromiseId,
     };
+    use golem_common::schema::SchemaValue;
     use golem_common::serialization::{deserialize, serialize};
     use golem_common::{agent_key, data_value};
     use golem_test_framework::components::rdb::DbInfo;
@@ -412,18 +413,26 @@ mod tests {
             .delete_environment(&env.id.0, env.revision.into())
             .await?;
         // Allow the invalidation event to propagate to the executor.
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        tokio::time::sleep(INVALIDATION_PROPAGATION).await;
         let restored = registry_client
             .restore_environment(&env.id.0, u64::from(env.revision) + 1)
             .await?;
 
         assert!(!restored.deleted);
+        assert!(
+            restored.current_deployment.is_some(),
+            "the restore response shows the deployment that the environment kept"
+        );
+        assert_eq!(
+            restored,
+            registry_client.get_environment(&env.id.0, None).await?
+        );
         let result = user
             .invoke_and_await_agent(&component, &agent, "increment", data_value!())
             .await?;
         assert_eq!(
             result.into_return_value(),
-            Some(golem_common::schema::SchemaValue::U32(2)),
+            Some(SchemaValue::U32(2)),
             "the agent keeps the state from before the delete"
         );
 

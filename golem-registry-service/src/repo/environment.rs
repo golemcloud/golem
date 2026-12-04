@@ -1222,10 +1222,46 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
                             modified_by,
                             current_revision_id,
                             restore_deadline,
-                            NULL AS current_deployment_revision,
-                            NULL AS current_deployment_deployment_revision,
-                            NULL AS current_deployment_deployment_version,
-                            NULL AS current_deployment_deployment_hash;
+
+                            -- Current deployment info
+                            (
+                                SELECT cd.current_revision_id
+                                FROM current_deployments cd
+                                WHERE cd.environment_id = environments.environment_id
+                            ) AS current_deployment_revision,
+
+                            (
+                                SELECT cdr.deployment_revision_id
+                                FROM current_deployments cd
+                                JOIN current_deployment_revisions cdr
+                                    ON cdr.environment_id = cd.environment_id
+                                    AND cdr.revision_id = cd.current_revision_id
+                                WHERE cd.environment_id = environments.environment_id
+                            ) AS current_deployment_deployment_revision,
+
+                            (
+                                SELECT dr.version
+                                FROM current_deployments cd
+                                JOIN current_deployment_revisions cdr
+                                    ON cdr.environment_id = cd.environment_id
+                                    AND cdr.revision_id = cd.current_revision_id
+                                JOIN deployment_revisions dr
+                                    ON dr.environment_id = cdr.environment_id
+                                    AND dr.revision_id = cdr.deployment_revision_id
+                                WHERE cd.environment_id = environments.environment_id
+                            ) AS current_deployment_deployment_version,
+
+                            (
+                                SELECT dr.hash
+                                FROM current_deployments cd
+                                JOIN current_deployment_revisions cdr
+                                    ON cdr.environment_id = cd.environment_id
+                                    AND cdr.revision_id = cd.current_revision_id
+                                JOIN deployment_revisions dr
+                                    ON dr.environment_id = cdr.environment_id
+                                    AND dr.revision_id = cdr.deployment_revision_id
+                                WHERE cd.environment_id = environments.environment_id
+                            ) AS current_deployment_deployment_hash;
                     "#})
                         .bind(&revision.name)
                         .bind(&revision.audit.created_at)
