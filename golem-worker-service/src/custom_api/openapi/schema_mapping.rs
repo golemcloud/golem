@@ -34,7 +34,10 @@ pub fn render_input_schema(
     ty: &SchemaType,
     components: &mut Map<String, Value>,
 ) -> Result<Value, String> {
-    merge_bundle(to_external_input_openapi_components(graph, ty), components)
+    merge_bundle(
+        to_external_input_openapi_components(graph, ty).map_err(|error| error.to_string())?,
+        components,
+    )
 }
 
 /// Query options denote absence, and deepObject maps use property names rather
@@ -114,7 +117,10 @@ pub fn render_output_schema(
     ty: &SchemaType,
     components: &mut Map<String, Value>,
 ) -> Result<Value, String> {
-    merge_bundle(to_external_output_openapi_components(graph, ty), components)
+    merge_bundle(
+        to_external_output_openapi_components(graph, ty).map_err(|error| error.to_string())?,
+        components,
+    )
 }
 
 pub fn request_validation_error_schema(
@@ -209,6 +215,23 @@ mod tests {
             },
             id,
         )
+    }
+
+    #[test]
+    fn malformed_examples_fail_openapi_export() {
+        let ty = SchemaType::string().with_metadata(golem_common::schema::MetadataEnvelope {
+            examples: vec!["Ada".into()],
+            ..Default::default()
+        });
+        let graph = SchemaGraph::anonymous(ty.clone());
+        for render in [
+            render_input_schema,
+            render_query_schema,
+            render_output_schema,
+        ] {
+            let error = render(&graph, &ty, &mut Map::new()).unwrap_err();
+            assert!(error.contains("invalid schema example"), "{error}");
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::resolver::{ConfigLayer, ConfigSchemaResolution, ConfigSourcePlan};
+use crate::model::app_raw::Application;
 use golem_common::model::agent::extraction::extract_agent_type_schemas;
 use golem_common::schema::agent::AgentConfigDeclarationSchema;
 use golem_common::schema::config::{
@@ -20,7 +21,7 @@ use golem_common::schema::config::{
 };
 use golem_common::schema::render::to_json_value;
 use golem_common::schema::validation::is_equivalent_cross_graph;
-use golem_common::schema::{SchemaGraph, SchemaType};
+use golem_common::schema::{SchemaGraph, SchemaType, SchemaTypeDef};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -226,6 +227,103 @@ fn config_corpus() {
         let result = resolve(&schema, &case.inputs).map(|value| value["setting"].clone());
         check(&case.id, &case.inputs, result);
     }
+}
+
+#[derive(Deserialize)]
+struct TypeCorpus {
+    version: u32,
+    defs: Vec<SchemaTypeDef>,
+    types: BTreeMap<String, SchemaType>,
+    values: Vec<TypeCase>,
+    errors: Vec<TypeCase>,
+}
+
+impl TypeCorpus {
+    fn config_schema(&self, type_name: &str) -> ConfigSchema {
+        let value_type = self.types[type_name].clone();
+        ConfigSchema {
+            graph: SchemaGraph {
+                defs: self.defs.clone(),
+                root: value_type.clone(),
+            },
+            descriptors: BTreeMap::new(),
+            fields: vec![ConfigFieldSchema {
+                path: vec!["setting".into()],
+                kind: ConfigFieldKind::Static,
+                value_type,
+                default: None,
+            }],
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TypeCase {
+    id: String,
+    #[serde(rename = "type")]
+    type_name: String,
+    json: Value,
+    yaml: String,
+}
+
+fn manifest_type_value(yaml: &str) -> anyhow::Result<Value> {
+    let yaml = yaml
+        .lines()
+        .map(|line| format!("        {line}\n"))
+        .collect::<String>();
+    let app = Application::from_yaml_str(&format!(
+        "agents:\n  MatrixAgent:\n    config:\n      setting:\n{yaml}"
+    ))?;
+    let agent = golem_common::model::agent::AgentTypeName("MatrixAgent".into());
+    Ok(app.agents[&agent].config.as_ref().unwrap()["setting"].clone())
+}
+
+#[test]
+fn schema_type_corpus_resolves_manifest_config() -> anyhow::Result<()> {
+    let corpus: TypeCorpus = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../test-data/schema-conformance/types-v1.json"
+    )))?;
+    assert_eq!(corpus.version, 1);
+    for case in &corpus.values {
+        let schema = corpus.config_schema(&case.type_name);
+        let yaml = manifest_type_value(&case.yaml)?;
+        assert_eq!(yaml, case.json, "{}: manifest YAML", case.id);
+        for input in [&case.json, &yaml] {
+            let inputs = Inputs {
+                catalog: json!({}),
+                layers: vec![json!({ "setting": input })],
+                expected: None,
+                error: None,
+            };
+            assert_eq!(
+                resolve(&schema, &inputs)
+                    .unwrap_or_else(|error| panic!("{}: config resolution: {error}", case.id))["setting"],
+                case.json,
+                "{}: config resolution",
+                case.id
+            );
+        }
+    }
+    for case in &corpus.errors {
+        let schema = corpus.config_schema(&case.type_name);
+        let yaml = manifest_type_value(&case.yaml)?;
+        assert_eq!(yaml, case.json, "{}: rejected manifest YAML", case.id);
+        for input in [&case.json, &yaml] {
+            let inputs = Inputs {
+                catalog: json!({}),
+                layers: vec![json!({ "setting": input })],
+                expected: None,
+                error: None,
+            };
+            assert!(
+                resolve(&schema, &inputs).is_err(),
+                "{}: accepted invalid config value {input}",
+                case.id
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]

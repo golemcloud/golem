@@ -32,6 +32,8 @@ pub fn generate_value_type_impls(
       SimpleEnum(cases) =>
         emit_simple_enum_impls(buf, t.name, id_base, cases, t.inline)
       VariantEnum(cases) => emit_variant_impls(buf, t.name, id_base, cases)
+      UnionEnum(cases, rules) =>
+        emit_variant_impls(buf, t.name, id_base, cases, rules~)
     }
   }
   let source = buf.to_string()
@@ -120,7 +122,12 @@ fn emit_record_impls(
     )
   }
   let field_names = fields.map(fn(f) { f.0 }).join(", ")
-  buf.write_string("  { \{field_names} }\n}\n\n")
+  let record = if fields.is_empty() {
+    "\{name}::{ }"
+  } else {
+    "{ \{field_names} }"
+  }
+  buf.write_string("  \{record}\n}\n\n")
   buf.write_string("///|\n")
   buf.write_string(
     "pub impl @schema.IntoWire for \{name} with append_wire(self, encoder) {\n",
@@ -157,7 +164,7 @@ fn emit_record_impls(
       "  let \{fname} : \{ts} = @schema.FromWire::read_wire(tree, fields[\{i}])\n",
     )
   }
-  buf.write_string("  { \{field_names} }\n}\n\n")
+  buf.write_string("  \{record}\n}\n\n")
   buf.write_string(
     "///|\npub impl @schema.WireSchema for \{name} with append_wire_type(encoder) {\n",
   )
@@ -298,9 +305,11 @@ fn emit_variant_impls(
   name : String,
   id_base : String,
   cases : Array[(ValueCase, VariantPayload)],
+  rules~ : Array[(String, String, String?)] = [],
 ) -> Unit {
   let id = escape_string_lit(id_base)
   let count = cases.length()
+  let union = !rules.is_empty()
   // type_id
   buf.write_string("///|\n")
   buf.write_string("pub impl @schema.IntoSchema for \{name} with type_id() {\n")
@@ -311,16 +320,29 @@ fn emit_variant_impls(
     "pub impl @schema.IntoSchema for \{name} with register_in(b) {\n",
   )
   buf.write_string("  b.register(\n    \"\{id}\",\n")
-  buf.write_string("    () => @model.schema_type(Variant([\n")
-  for case in cases {
+  buf.write_string(
+    if union {
+      "    () => @model.schema_type(Union([\n"
+    } else {
+      "    () => @model.schema_type(Variant([\n"
+    },
+  )
+  for i, case in cases {
     let (case_info, payload) = case
     let cl = escape_string_lit(case_info.name)
-    match variant_payload_type_string(payload) {
-      None => buf.write_string("      @model.variant_case(\"\{cl}\"),\n")
-      Some(ts) =>
-        buf.write_string(
-          "      @model.variant_case(\"\{cl}\", payload=\{register_in_with_expr(ts)}),\n",
-        )
+    let body = variant_payload_schema(payload, wire=false)
+    if union {
+      buf.write_string(
+        "      { tag: \"\{cl}\", body: \{body.unwrap()}, discriminator: \{union_rule_expr(rules[i])}, metadata: @model.empty_metadata() },\n",
+      )
+    } else {
+      match body {
+        None => buf.write_string("      @model.variant_case(\"\{cl}\"),\n")
+        Some(expr) =>
+          buf.write_string(
+            "      @model.variant_case(\"\{cl}\", payload=\{expr}),\n",
+          )
+      }
     }
   }
   buf.write_string(
@@ -339,12 +361,27 @@ fn emit_variant_impls(
       None => buf.write_string("    \{cname} => Variant(\{i}, None)\n")
       Single(_) =>
         buf.write_string(
-          "    \{cname}(field0) => Variant(\{i}, Some(@schema.to_value_as(field0)))\n",
+          if union {
+            "    \{cname}(field0) => Union(\"\{escape_string_lit(case_info.name)}\", @schema.to_value_as(field0))\n"
+          } else {
+            "    \{cname}(field0) => Variant(\{i}, Some(@schema.to_value_as(field0)))\n"
+          },
         )
       Multi(fields, labelled) => {
         let (pat, tuple) = variant_match_binding(cname, fields, labelled)
+        let body = if labelled {
+          "Record([" +
+          fields.map(f => "@schema.to_value_as(\{f.0})").join(", ") +
+          "])"
+        } else {
+          "@schema.to_value_as(\{tuple})"
+        }
         buf.write_string(
-          "    \{pat} => Variant(\{i}, Some(@schema.to_value_as(\{tuple})))\n",
+          if union {
+            "    \{pat} => Union(\"\{escape_string_lit(case_info.name)}\", \{body})\n"
+          } else {
+            "    \{pat} => Variant(\{i}, Some(\{body}))\n"
+          },
         )
       }
     }
@@ -355,18 +392,25 @@ fn emit_variant_impls(
   buf.write_string(
     "pub impl @schema.FromSchema for \{name} with from_value(v) {\n",
   )
-  buf.write_string(
-    "  let (case, payload) = @schema.expect_variant(v, \"\{id}\")\n",
-  )
-  buf.write_string("  @schema.check_case_index(case, \{count}, \"\{id}\")\n")
+  if union {
+    buf.write_string(
+      "  let (case, body) = @schema.expect_union(v, \"\{id}\")\n  let payload = Some(body)\n",
+    )
+  } else {
+    buf.write_string(
+      "  let (case, payload) = @schema.expect_variant(v, \"\{id}\")\n",
+    )
+    buf.write_string("  @schema.check_case_index(case, \{count}, \"\{id}\")\n")
+  }
   buf.write_string("  match case {\n")
   for i, case in cases {
     let (case_info, payload) = case
     let cname = case_info.source_name
     let cl = escape_string_lit(case_info.name)
+    let selector = if union { "\"\{cl}\"" } else { i.to_string() }
     match payload {
       None => {
-        buf.write_string("    \{i} => {\n")
+        buf.write_string("    \{selector} => {\n")
         buf.write_string(
           "      @schema.expect_no_variant_payload(payload, \"\{id}.\{cl}\")\n",
         )
@@ -374,7 +418,7 @@ fn emit_variant_impls(
       }
       Single(pt) => {
         let ts = param_type_to_type_string(pt)
-        buf.write_string("    \{i} => {\n")
+        buf.write_string("    \{selector} => {\n")
         buf.write_string(
           "      let p : \{ts} = @schema.from_value_as(@schema.expect_variant_payload(payload, \"\{id}.\{cl}\"))\n",
         )
@@ -385,17 +429,28 @@ fn emit_variant_impls(
         let tuple_ty = "(" + parts.join(", ") + ")"
         let locals = fields.map(fn(f) { f.0 }).join(", ")
         let ctor = variant_ctor_call(cname, fields, labelled)
-        buf.write_string("    \{i} => {\n")
-        buf.write_string(
-          "      let (\{locals}) : \{tuple_ty} = @schema.from_value_as(@schema.expect_variant_payload(payload, \"\{id}.\{cl}\"))\n",
-        )
+        buf.write_string("    \{selector} => {\n")
+        if labelled {
+          buf.write_string(
+            "      let fields = @schema.expect_record(@schema.expect_variant_payload(payload, \"\{id}.\{cl}\"), \"\{id}.\{cl}\")\n",
+          )
+          for j, f in fields {
+            buf.write_string(
+              "      let \{f.0} : \{param_type_to_type_string(f.1)} = @schema.from_value_as(@schema.record_field(fields, \{j}, \"\{id}.\{cl}\"))\n",
+            )
+          }
+        } else {
+          buf.write_string(
+            "      let (\{locals}) : \{tuple_ty} = @schema.from_value_as(@schema.expect_variant_payload(payload, \"\{id}.\{cl}\"))\n",
+          )
+        }
         buf.write_string("      \{ctor}\n    }\n")
       }
     }
   }
   emit_unreachable_arm(buf, "unreachable variant case for \{id}")
   buf.write_string("  }\n}\n\n")
-  emit_wire_variant_impls(buf, name, id, cases)
+  emit_wire_variant_impls(buf, name, id, cases, rules~)
 }
 
 ///|
@@ -404,8 +459,10 @@ fn emit_wire_variant_impls(
   name : String,
   id : String,
   cases : Array[(ValueCase, VariantPayload)],
+  rules~ : Array[(String, String, String?)] = [],
 ) -> Unit {
   let count = cases.length()
+  let union = !rules.is_empty()
   buf.write_string(
     "///|\npub impl @schema.IntoWire for \{name} with append_wire(self, encoder) {\n  let value = match self {\n",
   )
@@ -419,18 +476,39 @@ fn emit_wire_variant_impls(
         )
       Single(_) =>
         buf.write_string(
-          "    \{cname}(field0) => @types.VariantValuePayload::{ case: \{i}U, payload: Some(@schema.IntoWire::append_wire(field0, encoder)) }\n",
+          if union {
+            "    \{cname}(field0) => @types.UnionValuePayload::{ tag: \"\{escape_string_lit(case_info.name)}\", body: @schema.IntoWire::append_wire(field0, encoder) }\n"
+          } else {
+            "    \{cname}(field0) => @types.VariantValuePayload::{ case: \{i}U, payload: Some(@schema.IntoWire::append_wire(field0, encoder)) }\n"
+          },
         )
       Multi(fields, labelled) => {
         let (pat, tuple) = variant_match_binding(cname, fields, labelled)
+        let body = if labelled {
+          "encoder.push(@types.SchemaValueNode::RecordValue([" +
+          fields
+          .map(f => "@schema.IntoWire::append_wire(\{f.0}, encoder)")
+          .join(", ") +
+          "]))"
+        } else {
+          "@schema.IntoWire::append_wire(\{tuple}, encoder)"
+        }
         buf.write_string(
-          "    \{pat} => @types.VariantValuePayload::{ case: \{i}U, payload: Some(@schema.IntoWire::append_wire(\{tuple}, encoder)) }\n",
+          if union {
+            "    \{pat} => @types.UnionValuePayload::{ tag: \"\{escape_string_lit(case_info.name)}\", body: \{body} }\n"
+          } else {
+            "    \{pat} => @types.VariantValuePayload::{ case: \{i}U, payload: Some(\{body}) }\n"
+          },
         )
       }
     }
   }
   buf.write_string(
-    "  }\n  encoder.push(@types.SchemaValueNode::VariantValue(value))\n}\n\n",
+    if union {
+      "  }\n  encoder.push(@types.SchemaValueNode::UnionValue(value))\n}\n\n"
+    } else {
+      "  }\n  encoder.push(@types.SchemaValueNode::VariantValue(value))\n}\n\n"
+    },
   )
   buf.write_string(
     "///|\npub impl @schema.IntoWire for \{name} with release_wire(self, releaser) {\n  match self {\n",
@@ -454,19 +532,33 @@ fn emit_wire_variant_impls(
   }
   buf.write_string("  }\n}\n\n")
   buf.write_string(
-    "///|\npub impl @schema.FromWire for \{name} with read_wire(tree, index) {\n  let value = @schema.wire_variant(tree, index, \{count}, \"\{id}\")\n  match value.case {\n",
+    "///|\npub impl @schema.FromWire for \{name} with read_wire(tree, index) {\n",
   )
+  if union {
+    buf.write_string(
+      "  let value = @schema.wire_union(tree, index)\n  let payload = Some(value.body)\n  match value.tag {\n",
+    )
+  } else {
+    buf.write_string(
+      "  let value = @schema.wire_variant(tree, index, \{count}, \"\{id}\")\n  let payload = value.payload\n  match value.case {\n",
+    )
+  }
   for i, case in cases {
     let (case_info, payload) = case
     let cname = case_info.source_name
+    let selector = if union {
+      "\"\{escape_string_lit(case_info.name)}\""
+    } else {
+      i.to_string()
+    }
     match payload {
       None =>
         buf.write_string(
-          "    \{i} => { @schema.wire_no_payload(value.payload); \{cname} }\n",
+          "    \{selector} => { @schema.wire_no_payload(payload); \{cname} }\n",
         )
       Single(_) =>
         buf.write_string(
-          "    \{i} => \{cname}(@schema.FromWire::read_wire(tree, @schema.wire_payload(value.payload)))\n",
+          "    \{selector} => \{cname}(@schema.FromWire::read_wire(tree, @schema.wire_payload(payload)))\n",
         )
       Multi(fields, labelled) => {
         let ts = "(" +
@@ -474,32 +566,107 @@ fn emit_wire_variant_impls(
           ")"
         let locals = fields.map(fn(f) { f.0 }).join(", ")
         let ctor = variant_ctor_call(cname, fields, labelled)
-        buf.write_string(
-          "    \{i} => { let (\{locals}) : \{ts} = @schema.FromWire::read_wire(tree, @schema.wire_payload(value.payload)); \{ctor} }\n",
-        )
+        buf.write_string("    \{selector} => {\n")
+        if labelled {
+          buf.write_string(
+            "      let fields = @schema.wire_record(tree, @schema.wire_payload(payload), \{fields.length()}, \"\{id}\")\n",
+          )
+          for j, f in fields {
+            buf.write_string(
+              "      let \{f.0} : \{param_type_to_type_string(f.1)} = @schema.FromWire::read_wire(tree, fields[\{j}])\n",
+            )
+          }
+        } else {
+          buf.write_string(
+            "      let (\{locals}) : \{ts} = @schema.FromWire::read_wire(tree, @schema.wire_payload(payload))\n",
+          )
+        }
+        buf.write_string("      \{ctor}\n    }\n")
       }
     }
   }
   buf.write_string(
     "    _ => { let error = @schema.WireError::Invalid(\"\{id}: variant case out of range\"); raise error }\n  }\n}\n\n",
   )
+  let opener = if union { "UnionType({ branches: [" } else { "VariantType([" }
   buf.write_string(
-    "///|\npub impl @schema.WireSchema for \{name} with append_wire_type(encoder) {\n  encoder.named(\"\{id}\", () => encoder.push(@types.SchemaTypeBody::VariantType([\n",
+    "///|\npub impl @schema.WireSchema for \{name} with append_wire_type(encoder) {\n  encoder.named(\"\{id}\", () => encoder.push(@types.SchemaTypeBody::\{opener}\n",
   )
-  for case in cases {
+  for i, case in cases {
     let (case_info, payload) = case
-    match variant_payload_type_string(payload) {
+    match variant_payload_schema(payload, wire=true) {
       None =>
         buf.write_string(
           "    { name: \"\{escape_string_lit(case_info.name)}\", payload: None, metadata: @schema.empty_wire_metadata() },\n",
         )
-      Some(ts) =>
+      Some(expr) =>
         buf.write_string(
-          "    { name: \"\{escape_string_lit(case_info.name)}\", payload: Some(@schema.append_wire_type_with(encoder, (@schema.TypeTag::{  } : @schema.TypeTag[\{ts}]))), metadata: @schema.empty_wire_metadata() },\n",
+          if union {
+            "    { tag: \"\{escape_string_lit(case_info.name)}\", body: \{expr}, discriminator: \{union_rule_expr(rules[i])}, metadata: @schema.empty_wire_metadata() },\n"
+          } else {
+            "    { name: \"\{escape_string_lit(case_info.name)}\", payload: Some(\{expr}), metadata: @schema.empty_wire_metadata() },\n"
+          },
         )
     }
   }
-  buf.write_string("  ])), name=Some(\"\{escape_string_lit(name)}\"))\n}\n\n")
+  let closer = if union { "] }" } else { "]" }
+  buf.write_string(
+    "  \{closer})), name=Some(\"\{escape_string_lit(name)}\"))\n}\n\n",
+  )
+}
+
+///|
+fn union_rule_expr(rule : (String, String, String?)) -> String {
+  let (kind, value, literal) = rule
+  let value = "\"\{escape_string_lit(value)}\""
+  let body = match kind {
+    "prefix" => "Prefix(\{value})"
+    "suffix" => "Suffix(\{value})"
+    "contains" => "Contains(\{value})"
+    "regex" => "Regex(\{value})"
+    "field_absent" => "FieldAbsent(\{value})"
+    _ => {
+      let literal = match literal {
+        Some(s) => "Some(\"\{escape_string_lit(s)}\")"
+        None => "None"
+      }
+      "FieldEquals({ field_name: \{value}, literal: \{literal} })"
+    }
+  }
+  "@types.DiscriminatorRule::" + body
+}
+
+///|
+fn variant_payload_schema(payload : VariantPayload, wire~ : Bool) -> String? {
+  match payload {
+    Multi(fields, true) => {
+      let fields = fields
+        .map(f => {
+          let ts = param_type_to_type_string(f.1)
+          if wire {
+            "{ name: \"\{escape_string_lit(f.0)}\", body: @schema.append_wire_type_with(encoder, (@schema.TypeTag::{ } : @schema.TypeTag[\{ts}])), metadata: @schema.empty_wire_metadata() }"
+          } else {
+            "@model.field(\"\{escape_string_lit(f.0)}\", \{register_in_with_expr(ts)})"
+          }
+        })
+        .join(", ")
+      Some(
+        if wire {
+          "encoder.push(@types.RecordType([\{fields}]))"
+        } else {
+          "@model.schema_type(Record([\{fields}]))"
+        },
+      )
+    }
+    other =>
+      variant_payload_type_string(other).map(ts => {
+        if wire {
+          "@schema.append_wire_type_with(encoder, (@schema.TypeTag::{ } : @schema.TypeTag[\{ts}]))"
+        } else {
+          register_in_with_expr(ts)
+        }
+      })
+  }
 }
 
 ///|

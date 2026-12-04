@@ -233,9 +233,10 @@ pub struct SchemaRef {
 }
 pub fn SchemaRef::contains_stream(Self) -> Bool
 pub fn SchemaRef::graph(Self) -> @schema_model.SchemaGraph
+pub fn SchemaRef::new(@schema_model.SchemaGraph, root_defaults? : Map[String, @schema_model.SchemaValue]) -> Self
 pub fn SchemaRef::pack_json(Self, @json.Json) -> @schema_model.SchemaValue raise ReflectError
 pub fn SchemaRef::root(Self) -> @schema_model.SchemaType
-pub fn SchemaRef::to_json_schema(Self, include_draft_marker? : Bool) -> @json.Json
+pub fn SchemaRef::to_json_schema(Self, include_draft_marker? : Bool) -> @json.Json raise ReflectError
 pub fn SchemaRef::typed_value(Self, @schema_model.SchemaValue) -> @schema_model.TypedSchemaValue raise ReflectError
 pub fn SchemaRef::unpack_json(Self, @schema_model.SchemaValue) -> @json.Json raise ReflectError
 pub fn SchemaRef::validate_value(Self, @schema_model.SchemaValue) -> Unit raise ReflectError
