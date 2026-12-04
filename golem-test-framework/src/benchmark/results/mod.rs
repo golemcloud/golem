@@ -1147,19 +1147,29 @@ impl BenchmarkSuiteResult {
             );
             Ok(())
         })?;
+        ensure!(
+            matches!(
+                ceiling.shape.as_deref(),
+                Some("single" | "small" | "medium" | "large")
+            ),
+            "ceiling.shape must be 'single', 'small', 'medium', or 'large'"
+        );
         let limiting_component = ceiling.limiting_component.as_deref();
         ensure!(
             if is_lower_bound {
                 limiting_component == Some("none")
             } else {
-                limiting_component.map(str::trim) != Some("none")
+                !limiting_component.is_some_and(|value| value.trim().eq_ignore_ascii_case("none"))
             },
             "ceiling.limiting_component must be 'none' for a lower bound and name the limit for a measured value"
         );
         ensure!(ceiling.rpc_route.is_some(), "missing ceiling.rpc_route");
+        let memory_bytes = ceiling
+            .per_agent_memory_bytes
+            .context("missing ceiling.per_agent_memory_bytes")?;
         ensure!(
-            ceiling.per_agent_memory_bytes.is_some(),
-            "missing ceiling.per_agent_memory_bytes"
+            memory_bytes > 0,
+            "ceiling.per_agent_memory_bytes must be positive"
         );
         let disk_bytes = ceiling
             .per_agent_disk_bytes
@@ -1199,7 +1209,7 @@ impl BenchmarkSuiteResult {
                 !role.trim().is_empty() && !store.trim().is_empty(),
                 "invalid ceiling.stores.{role}"
             );
-            if store.trim() == "aurora" {
+            if store.trim().eq_ignore_ascii_case("aurora") {
                 let key = format!("aurora_acu_{role}");
                 ensure!(
                     capacity.get(&key).is_some_and(|value| *value > 0.0),
@@ -1209,6 +1219,11 @@ impl BenchmarkSuiteResult {
             Ok(())
         })?;
         ensure!(stores.contains_key("cache"), "missing ceiling.stores.cache");
+        ensure!(
+            stores.keys().any(|role| role != "cache" && role != "blob"),
+            "ceiling.stores must include a state store"
+        );
+        ensure!(stores.contains_key("blob"), "missing ceiling.stores.blob");
         [
             "executor_disk_read_bytes_per_second",
             "executor_disk_write_bytes_per_second",

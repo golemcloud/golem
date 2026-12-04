@@ -233,7 +233,54 @@ fn selected_ceiling_distinguishes_measurements_and_lower_bounds() {
     json["results"][0]["ceiling"]["value"] = 140.0.into();
     assert_ceiling_error(json.clone(), "ceiling.limiting_component");
     json["results"][0]["ceiling"]["limiting_component"] = " none ".into();
+    assert_ceiling_error(json.clone(), "ceiling.limiting_component");
+    json["results"][0]["ceiling"]["limiting_component"] = "NONE".into();
     assert_ceiling_error(json, "ceiling.limiting_component");
+}
+
+#[test]
+fn selected_ceiling_rejects_cache_only() {
+    let mut json = selected_ceiling_json();
+    json["results"][0]["ceiling"]["stores"] = serde_json::json!({"cache": "none"});
+    assert_ceiling_error(json, "ceiling.stores must include a state store");
+}
+
+#[test]
+fn selected_ceiling_requires_blob_store() {
+    let mut json = selected_ceiling_json();
+    json["results"][0]["ceiling"]["stores"]
+        .as_object_mut()
+        .unwrap()
+        .remove("blob")
+        .unwrap();
+    assert_ceiling_error(json, "ceiling.stores.blob");
+}
+
+#[test]
+fn selected_ceiling_requires_aurora_capacity_regardless_of_case() {
+    let mut json = selected_ceiling_json();
+    let ceiling = &mut json["results"][0]["ceiling"];
+    ceiling["stores"]["main"] = "Aurora".into();
+    ceiling["capacity"]
+        .as_object_mut()
+        .unwrap()
+        .remove("aurora_acu_main")
+        .unwrap();
+    assert_ceiling_error(json, "ceiling.capacity.aurora_acu_main");
+}
+
+#[test]
+fn selected_ceiling_rejects_unknown_shape() {
+    let mut json = selected_ceiling_json();
+    json["results"][0]["ceiling"]["shape"] = "smal".into();
+    assert_ceiling_error(json, "ceiling.shape");
+}
+
+#[test]
+fn selected_ceiling_rejects_zero_memory() {
+    let mut json = selected_ceiling_json();
+    json["results"][0]["ceiling"]["per_agent_memory_bytes"] = 0.into();
+    assert_ceiling_error(json, "ceiling.per_agent_memory_bytes");
 }
 
 #[test]

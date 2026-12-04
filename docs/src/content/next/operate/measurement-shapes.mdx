@@ -17,13 +17,13 @@ When a run scales out, its shape is the starting layout, including the node size
 
 ## Evidence for a published ceiling
 
-For a published 7.2 ceiling, the run must record the shape, CPU architecture, shard manager mode, and whether agent-to-agent calls travel directly between executors or through the worker service.
+A published scalability ceiling records the shape and CPU architecture. If the run scales out, record the starting shape. Record the shard manager mode used for the run and whether agent-to-agent calls traveled directly between executors or through the worker service.
 
-The shape does not specify the distribution, shard manager mode, or stores. For a published 7.2 ceiling, the run must record the state stores and blob store it used, and the applicable capacities. In `stores`, the `cache` entry names the cache store or is `none` if the run had no cache. For each store role that uses Aurora, the run records the capacity in Aurora Capacity Units (ACU) as `aurora_acu_{role}` in `capacity`.
+Record the state stores and blob store used for the run, with their applicable capacities. In `stores`, the `cache` entry names the cache store or is `none` if the run had no cache. For each store role that uses Aurora, record its capacity in Aurora Capacity Units (ACU) as `aurora_acu_{role}` in `capacity`.
 
 In `capacity`, `executor_disk_read_bytes_per_second` and `executor_disk_write_bytes_per_second` record the executor disk bandwidth. `executor_disk_read_iops` and `executor_disk_write_iops` record the executor disk input and output operations per second. The Cloud executors use local NVMe. The disk bandwidth and IOPS are separate from the per-agent disk limit.
 
-Ordinary benchmark records can omit ceiling evidence. The validator checks a result only when it is selected as a ceiling. It requires the `cache` entry and positive values for the four executor disk capacities and for each declared Aurora role's ACU. Both maps can contain other entries. A pass does not confirm that the record contains every state store or the blob store.
+Ordinary benchmark records can omit ceiling evidence. When a result is selected as a ceiling, it must declare one of the four shape names (`single`, `small`, `medium`, or `large`), a `blob` store, at least one state store, a `cache` entry, and a positive per-agent memory bound. Selection also requires positive values for the four executor disk capacities and each declared Aurora role's ACU. Both maps can contain other entries. Selection checks what the file declares. It does not verify what the cluster used.
 
 ## Workloads and bounds
 
