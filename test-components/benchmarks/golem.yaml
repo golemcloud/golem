@@ -58,6 +58,12 @@ components:
   benchmark:agent-effect:
     dir: "benchmark-agent-effect"
     templates: effect, effect-test-component
+  benchmark:agent-ts-workloads:
+    dir: "benchmark-agent-ts-workloads"
+    templates: ts, ts-test-component
+  benchmark:agent-effect-workloads:
+    dir: "benchmark-agent-effect-workloads"
+    templates: effect, effect-test-component
 
 environments:
   local:

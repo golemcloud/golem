@@ -18,14 +18,14 @@ use uuid::Uuid;
 
 #[test]
 fn deploy_preview_shows_processor_replacement_under_the_same_name() {
-    let provision = |version: &str, grant_id| diff::AgentTypeProvisionConfig {
+    let provision = |version: &str, grant_id: Uuid| diff::AgentTypeProvisionConfig {
         plugins_by_installation_name: BTreeMap::from([(
             "audit".into(),
             diff::PluginInstallation {
                 installation_name: "audit".into(),
                 name: "processor".into(),
                 version: version.into(),
-                grant_id,
+                grant_id: Some(grant_id),
                 priority: 0,
                 parameters: BTreeMap::new(),
             },

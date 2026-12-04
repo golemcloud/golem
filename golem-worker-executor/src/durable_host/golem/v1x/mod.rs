@@ -86,6 +86,11 @@ fn classify_worker_proxy_error(err: &WorkerProxyError) -> HostFailureKind {
         | WorkerProxyError::LimitExceeded(_)
         | WorkerProxyError::NotFound(_)
         | WorkerProxyError::AlreadyExists(_) => HostFailureKind::Permanent,
+        // The worker service forwards the refusal of a never-live target inside the internal
+        // error; retrying it cannot succeed.
+        WorkerProxyError::InternalError(WorkerExecutorError::AgentNeverLive { .. }) => {
+            HostFailureKind::Permanent
+        }
         WorkerProxyError::InternalError(_) => HostFailureKind::Transient,
     }
 }
@@ -110,6 +115,8 @@ fn classify_worker_executor_error(err: &WorkerExecutorError) -> HostFailureKind 
         | WorkerExecutorError::AgentAlreadyExists { .. }
         | WorkerExecutorError::CreateIdempotencyKeyConflict { .. }
         | WorkerExecutorError::AgentNotFound { .. }
+        | WorkerExecutorError::AgentNeverLive { .. }
+        | WorkerExecutorError::NeverLiveEffectRefused { .. }
         | WorkerExecutorError::PromiseNotFound { .. }
         | WorkerExecutorError::PromiseDropped { .. }
         | WorkerExecutorError::PromiseAlreadyCompleted { .. }
@@ -1106,3 +1113,33 @@ mod promises;
 pub use agents::GetAgentsEntry;
 pub use oplog::{GetOplogEntry, SearchOplogEntry};
 pub use promises::GetPromiseResultEntry;
+
+#[cfg(test)]
+mod tests {
+    use super::classify_worker_proxy_error;
+    use crate::durable_host::durability::HostFailureKind;
+    use crate::services::worker_proxy::WorkerProxyError;
+    use golem_common::model::AgentId;
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
+    use test_r::test;
+
+    /// A never-live refusal that the worker service wraps as an internal error fails the host
+    /// call at once; other internal errors stay transient.
+    #[test]
+    fn a_wrapped_never_live_refusal_is_permanent() {
+        assert!(matches!(
+            classify_worker_proxy_error(&WorkerProxyError::InternalError(
+                WorkerExecutorError::AgentNeverLive {
+                    agent_id: AgentId::from_parts(7, 1),
+                }
+            )),
+            HostFailureKind::Permanent
+        ));
+        assert!(matches!(
+            classify_worker_proxy_error(&WorkerProxyError::InternalError(
+                WorkerExecutorError::unknown("transport")
+            )),
+            HostFailureKind::Transient
+        ));
+    }
+}

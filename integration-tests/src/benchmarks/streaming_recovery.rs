@@ -37,6 +37,7 @@ use golem_common::schema::FromSchema;
 #[cfg(test)]
 use golem_common::schema::{SchemaGraph, SchemaType};
 use golem_common::{agent_key, data_value};
+use golem_test_framework::benchmark::languages::Sdk;
 use golem_test_framework::benchmark::storage_metrics::{
     StorageMetricsClient, StorageOperation, StorageSnapshot,
 };
@@ -63,7 +64,7 @@ pub type StreamingRpcRecovery = StreamingRecovery<1>;
 pub type StreamingRpcRecoverySiblings = StreamingRecovery<2>;
 pub type StreamingRpcRecoveryNested = StreamingRecovery<3>;
 
-pub struct StreamingRecovery<const CASE: u8> {
+pub struct StreamingRecovery<const CASE: u8, const SDK: usize = 0> {
     config: RunConfig,
 }
 
@@ -351,17 +352,12 @@ fn session_records(history: &[PublicOplogEntryWithIndex]) -> Vec<PublicOplogEntr
 }
 
 #[async_trait]
-impl<const CASE: u8> Benchmark for StreamingRecovery<CASE> {
+impl<const CASE: u8, const SDK: usize> Benchmark for StreamingRecovery<CASE, SDK> {
     type BenchmarkContext = RecoveryContext;
     type IterationContext = RecoveryIteration;
 
     fn name() -> &'static str {
-        match CASE {
-            0 => "streaming-rpc-reconnect",
-            1 => "streaming-rpc-recovery",
-            2 => "streaming-rpc-recovery-siblings",
-            _ => "streaming-rpc-recovery-nested",
-        }
+        Sdk::ALL[SDK].streaming_name(4 + usize::from(CASE))
     }
 
     fn description() -> &'static str {
@@ -491,11 +487,10 @@ impl<const CASE: u8> Benchmark for StreamingRecovery<CASE> {
                 return Err(e);
             }
         };
+        let (fixture, name) = Sdk::ALL[SDK].streaming_fixture();
         let component = phase(
             "setup-component",
-            user.component(&env.id, "golem_it_agent_rpc_rust_release")
-                .name("golem-it:agent-rpc-rust")
-                .store(),
+            user.component(&env.id, fixture).name(name).store(),
         )
         .await;
         let component = match component {
@@ -611,7 +606,7 @@ impl<const CASE: u8> Benchmark for StreamingRecovery<CASE> {
     }
 }
 
-impl<const CASE: u8> StreamingRecovery<CASE> {
+impl<const CASE: u8, const SDK: usize> StreamingRecovery<CASE, SDK> {
     fn topology(&self) -> Topology {
         match CASE {
             2 => Topology::Siblings,

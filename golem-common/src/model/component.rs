@@ -75,14 +75,7 @@ impl ComponentDto {
                                 .map(|plugin| {
                                     (
                                         plugin.installation_name.clone(),
-                                        diff::PluginInstallation {
-                                            installation_name: plugin.installation_name.clone(),
-                                            priority: plugin.priority.0,
-                                            name: plugin.plugin_name.clone(),
-                                            version: plugin.plugin_version.clone(),
-                                            grant_id: plugin.environment_plugin_grant_id.0,
-                                            parameters: plugin.parameters.clone(),
-                                        },
+                                        plugin.to_diff(),
                                     )
                                 })
                                 .collect(),
@@ -134,19 +127,7 @@ impl ComponentDto {
                             .provision
                             .plugins
                             .iter()
-                            .map(|plugin| {
-                                (
-                                    plugin.installation_name.clone(),
-                                    diff::PluginInstallation {
-                                        installation_name: plugin.installation_name.clone(),
-                                        priority: plugin.priority.0,
-                                        name: plugin.plugin_name.clone(),
-                                        version: plugin.plugin_version.clone(),
-                                        grant_id: plugin.environment_plugin_grant_id.0,
-                                        parameters: plugin.parameters.clone(),
-                                    },
-                                )
-                            })
+                            .map(|plugin| (plugin.installation_name.clone(), plugin.to_diff()))
                             .collect(),
                         environment_binding: metadata.environment_binding.clone(),
                         component_bindings: metadata
@@ -224,19 +205,7 @@ impl ComponentDto {
                     .component_provision_config()
                     .plugins
                     .iter()
-                    .map(|plugin| {
-                        (
-                            plugin.installation_name.clone(),
-                            diff::PluginInstallation {
-                                installation_name: plugin.installation_name.clone(),
-                                priority: plugin.priority.0,
-                                name: plugin.plugin_name.clone(),
-                                version: plugin.plugin_version.clone(),
-                                grant_id: plugin.environment_plugin_grant_id.0,
-                                parameters: plugin.parameters.clone(),
-                            },
-                        )
-                    })
+                    .map(|plugin| (plugin.installation_name.clone(), plugin.to_diff()))
                     .collect(),
             }
             .into(),
@@ -271,19 +240,7 @@ impl ComponentDto {
                                 .provision
                                 .plugins
                                 .iter()
-                                .map(|plugin| {
-                                    (
-                                        plugin.installation_name.clone(),
-                                        diff::PluginInstallation {
-                                            installation_name: plugin.installation_name.clone(),
-                                            priority: plugin.priority.0,
-                                            name: plugin.plugin_name.clone(),
-                                            version: plugin.plugin_version.clone(),
-                                            grant_id: plugin.environment_plugin_grant_id.0,
-                                            parameters: plugin.parameters.clone(),
-                                        },
-                                    )
-                                })
+                                .map(|plugin| (plugin.installation_name.clone(), plugin.to_diff()))
                                 .collect(),
                         }
                         .into(),
@@ -409,11 +366,11 @@ mod protobuf {
             Self {
                 installation_id: Some(value.installation_id.into()),
                 installation_name: value.installation_name,
-                environment_plugin_grant_id: Some(value.environment_plugin_grant_id.into()),
+                environment_plugin_grant_id: value.environment_plugin_grant_id.map(Into::into),
                 priority: value.priority.0,
                 parameters: value.parameters.into_iter().collect(),
 
-                plugin_registration_id: Some(value.plugin_registration_id.into()),
+                plugin_registration_id: value.plugin_registration_id.map(Into::into),
                 plugin_name: value.plugin_name,
                 plugin_version: value.plugin_version,
 
@@ -440,15 +397,15 @@ mod protobuf {
                 installation_name: value.installation_name,
                 environment_plugin_grant_id: value
                     .environment_plugin_grant_id
-                    .ok_or("Missing environment_plugin_grant_id")?
-                    .try_into()?,
+                    .map(|v| v.try_into())
+                    .transpose()?,
                 priority: PluginPriority(value.priority),
                 parameters: value.parameters.into_iter().collect(),
 
                 plugin_registration_id: value
                     .plugin_registration_id
-                    .ok_or("Missing plugin_registration_id")?
-                    .try_into()?,
+                    .map(|v| v.try_into())
+                    .transpose()?,
                 plugin_name: value.plugin_name,
                 plugin_version: value.plugin_version,
 

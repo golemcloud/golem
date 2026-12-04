@@ -12,39 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_client::api::{
-    RegistryServiceClient, RegistryServiceCreateAgentSecretError,
-    RegistryServiceDeleteAgentSecretError, RegistryServiceGetEnvironmentAgentSecretError,
-    RegistryServiceUpdateAgentSecretError,
-};
+use golem_client::Context;
+use golem_client::api::RegistryServiceClient;
 use golem_client::model::{AgentSecretCreation, AgentSecretDto, AgentSecretUpdate};
 use golem_common::model::agent_secret::{
-    AgentSecretOwner, AgentSecretPath, AgentSecretReadMode, AgentSecretRevision,
-    AgentSecretRevisionSelector, CanonicalAgentSecretPath,
+    AgentSecretPath, AgentSecretRevision, CanonicalAgentSecretPath,
 };
 use golem_common::model::api::error_code;
+use golem_common::model::environment::Environment;
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
-use golem_common::model::permission_share::{
-    PermissionShareCreation, PermissionShareData, PermissionShareName,
-};
+use golem_common::model::permission_share::PermissionShare;
 use golem_common::schema::{ExternalSchemaValue, SchemaGraph, SchemaType, SchemaValue};
-use golem_service_base::clients::registry::{
-    GrpcRegistryService, GrpcRegistryServiceConfig, RegistryService as _,
-};
-use golem_service_base::grpc::client::GrpcClientConfig;
+use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDslExtended;
+use integration_tests::api_error::assert_api_error;
+use integration_tests::registry::{ManualDeployEnv, env_path, share_permissions};
+use integration_tests::secrets::{external, read_secret_value};
 use pretty_assertions::assert_eq;
-use pretty_assertions::assert_matches;
-use reqwest::{Response, StatusCode};
+use reqwest::{StatusCode, Url};
 use serde_json::{Value, json};
 use test_r::{inherit_test_dep, test};
 
 inherit_test_dep!(EnvBasedTestDependencies);
 
-fn external(value: SchemaValue) -> ExternalSchemaValue {
-    ExternalSchemaValue::try_from(value).unwrap()
-}
+type User = TestUserContext<EnvBasedTestDependencies>;
 
 const SECRET_MARKERS: [&str; 6] = [
     "private-api-secret-original",
@@ -60,7 +52,10 @@ const REJECTED_DESTINATIONS: [&str; 3] = [
     "https://private-destination-user:private-destination-password@api.example.com",
 ];
 
-async fn checked_secret_response(response: Response, status: StatusCode) -> anyhow::Result<Value> {
+async fn checked_secret_response(
+    response: reqwest::Response,
+    status: StatusCode,
+) -> anyhow::Result<Value> {
     assert_eq!(response.status(), status);
     let body = response.text().await?;
     for marker in SECRET_MARKERS.into_iter().chain(REJECTED_DESTINATIONS) {
@@ -88,45 +83,175 @@ fn assert_no_secret_value(value: &Value) {
     }
 }
 
-pub(super) async fn read_secret_value(
-    deps: &EnvBasedTestDependencies,
-    secret: &AgentSecretDto,
-) -> anyhow::Result<Option<SchemaValue>> {
-    let registry_service = deps.registry_service();
-    let client = GrpcRegistryService::new(&GrpcRegistryServiceConfig {
-        host: registry_service.grpc_host(),
-        port: registry_service.grpc_port(),
-        client_config: GrpcClientConfig::default(),
-        invalidation_event_subscriber: Default::default(),
-    });
-    let revision = client
-        .get_agent_secret_revision(
-            secret.environment_id,
-            AgentSecretOwner::Environment,
-            secret.id,
-            secret.path.clone(),
-            AgentSecretRevisionSelector::Fixed(secret.revision),
-            AgentSecretReadMode::Live,
+/// Asserts that `error` rejects the destination at `position` of the request.
+#[track_caller]
+fn assert_invalid_destination_at(error: &Value, position: usize) {
+    assert_eq!(error["code"], error_code::AGENT_SECRET_INVALID_DESTINATION);
+    let errors = error["errors"].to_string();
+    assert!(errors.contains(&format!("position {position}")));
+    assert!(errors.contains("expected * or an http, https, ws or wss origin"));
+}
+
+/// A `bool` secret at `path`, with no destinations.
+fn secret_creation(path: &[&str], value: Option<bool>) -> AgentSecretCreation {
+    AgentSecretCreation {
+        destinations: Vec::new(),
+        path: AgentSecretPath(path.iter().map(|segment| segment.to_string()).collect()),
+        secret_type: SchemaGraph::anonymous(SchemaType::bool()),
+        secret_value: value.map(|value| external(SchemaValue::Bool(value))),
+    }
+}
+
+/// An update of a secret at `current_revision` that sets its value and keeps its destinations.
+fn set_value(current_revision: AgentSecretRevision, value: SchemaValue) -> AgentSecretUpdate {
+    AgentSecretUpdate {
+        destinations: None,
+        current_revision,
+        secret_value: OptionalFieldUpdate::Set(external(value)),
+    }
+}
+
+/// Shares the `verbs` of the agent secret at `path` in `owner`'s `env` with `grantee`, as the
+/// share `name`.
+async fn agent_secret_grant(
+    owner: &User,
+    grantee: &User,
+    env: &Environment,
+    name: &str,
+    verbs: &[&str],
+    path: &CanonicalAgentSecretPath,
+) -> anyhow::Result<PermissionShare> {
+    share_permissions(
+        owner,
+        grantee,
+        name,
+        verbs
+            .iter()
+            .map(|verb| {
+                format!(
+                    "environment.agent-secret({}) @ {} : {verb} : {}",
+                    env_path(owner, env),
+                    grantee.account_email.as_str(),
+                    path.0.join("."),
+                )
+            })
+            .collect(),
+    )
+    .await
+}
+
+/// Raw JSON requests of one user to the agent secret REST API. Every response goes through
+/// [`checked_secret_response`].
+struct SecretRest {
+    context: Context,
+    token: String,
+    /// `/v1/envs/{env}/agent-secrets`
+    collection: Url,
+}
+
+impl SecretRest {
+    async fn new(
+        deps: &EnvBasedTestDependencies,
+        user: &User,
+        env: &Environment,
+    ) -> anyhow::Result<Self> {
+        let context = deps.registry_service().client_context(&user.token).await;
+        let collection = context
+            .base_url
+            .join(&format!("/v1/envs/{}/agent-secrets", env.id.0))?;
+        Ok(Self {
+            context,
+            token: user.token.secret().to_string(),
+            collection,
+        })
+    }
+
+    fn by_id(&self, secret: &AgentSecretDto) -> anyhow::Result<Url> {
+        Ok(self
+            .context
+            .base_url
+            .join(&format!("/v1/agent-secrets/{}", secret.id.0))?)
+    }
+
+    /// Reads `secret` by its ID.
+    async fn get(&self, secret: &AgentSecretDto) -> anyhow::Result<Value> {
+        let request = self.context.client.get(self.by_id(secret)?);
+        checked_secret_response(
+            request.bearer_auth(&self.token).send().await?,
+            StatusCode::OK,
         )
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Expected the agent secret revision to exist"))?;
-    Ok(revision.secret_value)
+        .await
+    }
+
+    /// Reads the secret at the one-segment `path` of the environment.
+    async fn get_by_path(&self, path: &str) -> anyhow::Result<Value> {
+        let by_path = Url::parse(&format!("{}/by-path", self.collection))?;
+        let request = self.context.client.get(by_path).query(&[("path", path)]);
+        checked_secret_response(
+            request.bearer_auth(&self.token).send().await?,
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    /// Lists the secrets of the environment.
+    async fn list(&self) -> anyhow::Result<Vec<AgentSecretDto>> {
+        let request = self.context.client.get(self.collection.clone());
+        let body = checked_secret_response(
+            request.bearer_auth(&self.token).send().await?,
+            StatusCode::OK,
+        )
+        .await?;
+        Ok(serde_json::from_value(body["values"].clone())?)
+    }
+
+    async fn post(&self, creation: &Value, status: StatusCode) -> anyhow::Result<Value> {
+        let request = self
+            .context
+            .client
+            .post(self.collection.clone())
+            .json(creation);
+        checked_secret_response(request.bearer_auth(&self.token).send().await?, status).await
+    }
+
+    async fn patch(
+        &self,
+        secret: &AgentSecretDto,
+        update: &Value,
+        status: StatusCode,
+    ) -> anyhow::Result<Value> {
+        let request = self.context.client.patch(self.by_id(secret)?).json(update);
+        checked_secret_response(request.bearer_auth(&self.token).send().await?, status).await
+    }
+
+    async fn delete(
+        &self,
+        secret: &AgentSecretDto,
+        current_revision: AgentSecretRevision,
+    ) -> anyhow::Result<Value> {
+        let url = self
+            .context
+            .base_url
+            .join(&format!("/v1/agent-secret/{}", secret.id.0))?;
+        let request = self
+            .context
+            .client
+            .delete(url)
+            .query(&[("current_revision", current_revision)]);
+        checked_secret_response(
+            request.bearer_auth(&self.token).send().await?,
+            StatusCode::OK,
+        )
+        .await
+    }
 }
 
 #[test]
 #[tracing::instrument]
 async fn create_agent_secret_with_value(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
+    let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    let creation = AgentSecretCreation {
-        destinations: Vec::new(),
-        path: AgentSecretPath(vec!["foo".to_string(), "bar".to_string()]),
-        secret_type: SchemaGraph::anonymous(SchemaType::bool()),
-        secret_value: Some(external(SchemaValue::Bool(true))),
-    };
+    let creation = secret_creation(&["foo", "bar"], Some(true));
 
     let result = client.create_agent_secret(&env.id.0, &creation).await?;
 
@@ -154,16 +279,11 @@ async fn create_agent_secret_with_value(deps: &EnvBasedTestDependencies) -> anyh
         assert_eq!(fetched_secret, result);
 
         let other_user = deps.user().await?;
-        let other_client = deps.registry_service().client(&other_user.token).await;
+        let other_client = other_user.registry_service_client().await;
         let other_result = other_client
             .get_environment_agent_secret(&env.id.0, &result.path.0)
             .await;
-        assert_matches!(
-            other_result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetEnvironmentAgentSecretError::Error404(_)
-            ))
-        );
+        assert_api_error(&other_result, 404, error_code::AGENT_SECRET_NOT_FOUND);
     }
 
     {
@@ -179,57 +299,37 @@ async fn create_agent_secret_with_value(deps: &EnvBasedTestDependencies) -> anyh
 async fn granted_secret_view_works_without_environment_view(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let owner = deps.user().await?;
-    let owner_client = deps.registry_service().client(&owner.token).await;
-    let (app, env) = owner.app_and_env().await?;
+    let ManualDeployEnv {
+        user: owner,
+        client: owner_client,
+        env,
+        ..
+    } = ManualDeployEnv::new(deps).await?;
 
-    let creation = AgentSecretCreation {
-        destinations: Vec::new(),
-        path: AgentSecretPath(vec!["foo".to_string(), "bar".to_string()]),
-        secret_type: SchemaGraph::anonymous(SchemaType::bool()),
-        secret_value: Some(external(SchemaValue::Bool(true))),
-    };
+    let creation = secret_creation(&["foo", "bar"], Some(true));
     let secret = owner_client
         .create_agent_secret(&env.id.0, &creation)
         .await?;
 
     let grantee = deps.user().await?;
-    let grantee_client = deps.registry_service().client(&grantee.token).await;
+    let grantee_client = grantee.registry_service_client().await;
 
     // Before any grant the by-path lookup is not visible to the grantee.
     let before = grantee_client
         .get_environment_agent_secret(&env.id.0, &secret.path.0)
         .await;
-    assert_matches!(
-        before,
-        Err(golem_client::Error::Item(
-            RegistryServiceGetEnvironmentAgentSecretError::Error404(_)
-        ))
-    );
+    assert_api_error(&before, 404, error_code::AGENT_SECRET_NOT_FOUND);
 
     // Grant view on this ONE secret only — no environment-view permission.
-    owner_client
-        .create_permission_share(
-            &owner.account_id.0,
-            &PermissionShareCreation {
-                target_account_email: grantee.account_email.clone(),
-                name: PermissionShareName("secret-view".to_string()),
-                data: PermissionShareData {
-                    lower_positive: vec![format!(
-                        "environment.agent-secret({}/{}/{}) @ {} : view : {}",
-                        owner.account_email.as_str(),
-                        app.name.0,
-                        env.name.0,
-                        grantee.account_email.as_str(),
-                        secret.path.0.join("."),
-                    )],
-                    lower_negative: Vec::new(),
-                    upper_positive: Vec::new(),
-                    upper_negative: Vec::new(),
-                },
-            },
-        )
-        .await?;
+    agent_secret_grant(
+        &owner,
+        &grantee,
+        &env,
+        "secret-view",
+        &["view"],
+        &secret.path,
+    )
+    .await?;
 
     // With only the resource grant the by-path lookup now succeeds, matching the by-id lookup.
     let fetched = grantee_client
@@ -245,21 +345,16 @@ async fn granted_secret_view_works_without_environment_view(
 async fn secret_path_is_canonicalized_when_reading(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
+    let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    let creation = AgentSecretCreation {
-        destinations: Vec::new(),
-        path: AgentSecretPath(vec![
-            "firstPathSegment".to_string(),
-            "SecondPathSegment".to_string(),
-            "third_path_segment".to_string(),
-        ]),
-        secret_type: SchemaGraph::anonymous(SchemaType::bool()),
-        secret_value: Some(external(SchemaValue::Bool(true))),
-    };
+    let creation = secret_creation(
+        &[
+            "firstPathSegment",
+            "SecondPathSegment",
+            "third_path_segment",
+        ],
+        Some(true),
+    );
 
     let result = client.create_agent_secret(&env.id.0, &creation).await?;
 
@@ -301,15 +396,11 @@ async fn secret_path_is_canonicalized_when_reading(
 
 #[test]
 async fn create_agent_secret_without_value(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
     let creation = AgentSecretCreation {
-        destinations: Vec::new(),
-        path: AgentSecretPath(vec!["no".into(), "value".into()]),
         secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: None,
+        ..secret_creation(&["no", "value"], None)
     };
 
     let result = client.create_agent_secret(&env.id.0, &creation).await?;
@@ -325,27 +416,15 @@ async fn create_agent_secret_without_value(deps: &EnvBasedTestDependencies) -> a
 async fn creating_same_path_twice_should_fail(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
-    let creation = AgentSecretCreation {
-        destinations: Vec::new(),
-        path: AgentSecretPath(vec!["dup".into()]),
-        secret_type: SchemaGraph::anonymous(SchemaType::bool()),
-        secret_value: Some(external(SchemaValue::Bool(true))),
-    };
+    let creation = secret_creation(&["dup"], Some(true));
 
     client.create_agent_secret(&env.id.0, &creation).await?;
 
     let result = client.create_agent_secret(&env.id.0, &creation).await;
 
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreateAgentSecretError::Error409(_)
-        ))
-    );
+    assert_api_error(&result, 409, error_code::AGENT_SECRET_ALREADY_EXISTS);
 
     Ok(())
 }
@@ -354,67 +433,33 @@ async fn creating_same_path_twice_should_fail(
 async fn creating_same_path_in_different_casing_should_fail(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
     client
-        .create_agent_secret(
-            &env.id.0,
-            &AgentSecretCreation {
-                destinations: Vec::new(),
-                path: AgentSecretPath(vec!["secret_path".into()]),
-                secret_type: SchemaGraph::anonymous(SchemaType::bool()),
-                secret_value: Some(external(SchemaValue::Bool(true))),
-            },
-        )
+        .create_agent_secret(&env.id.0, &secret_creation(&["secret_path"], Some(true)))
         .await?;
 
     let result = client
-        .create_agent_secret(
-            &env.id.0,
-            &AgentSecretCreation {
-                destinations: Vec::new(),
-                path: AgentSecretPath(vec!["secretPath".into()]),
-                secret_type: SchemaGraph::anonymous(SchemaType::bool()),
-                secret_value: Some(external(SchemaValue::Bool(true))),
-            },
-        )
+        .create_agent_secret(&env.id.0, &secret_creation(&["secretPath"], Some(true)))
         .await;
 
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreateAgentSecretError::Error409(_)
-        ))
-    );
+    assert_api_error(&result, 409, error_code::AGENT_SECRET_ALREADY_EXISTS);
 
     Ok(())
 }
 
 #[test]
 async fn update_secret_increments_revision(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
-    let creation = AgentSecretCreation {
-        destinations: Vec::new(),
-        path: AgentSecretPath(vec!["rev".into()]),
-        secret_type: SchemaGraph::anonymous(SchemaType::bool()),
-        secret_value: Some(external(SchemaValue::Bool(true))),
-    };
+    let creation = secret_creation(&["rev"], Some(true));
 
     let created = client.create_agent_secret(&env.id.0, &creation).await?;
 
     let updated = client
         .update_agent_secret(
             &created.id.0,
-            &AgentSecretUpdate {
-                destinations: None,
-                current_revision: created.revision,
-                secret_value: OptionalFieldUpdate::Set(external(SchemaValue::Bool(false))),
-            },
+            &set_value(created.revision, SchemaValue::Bool(false)),
         )
         .await?;
 
@@ -432,62 +477,39 @@ async fn update_secret_increments_revision(deps: &EnvBasedTestDependencies) -> a
 async fn update_with_stale_revision_should_fail(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
-    let creation = AgentSecretCreation {
-        destinations: Vec::new(),
-        path: AgentSecretPath(vec!["stale".into()]),
-        secret_type: SchemaGraph::anonymous(SchemaType::bool()),
-        secret_value: Some(external(SchemaValue::Bool(true))),
-    };
+    let creation = secret_creation(&["stale"], Some(true));
 
     let created = client.create_agent_secret(&env.id.0, &creation).await?;
 
     client
         .update_agent_secret(
             &created.id.0,
-            &AgentSecretUpdate {
-                destinations: None,
-                current_revision: created.revision,
-                secret_value: OptionalFieldUpdate::Set(external(SchemaValue::Bool(false))),
-            },
+            &set_value(created.revision, SchemaValue::Bool(false)),
         )
         .await?;
 
     let stale_update = client
         .update_agent_secret(
             &created.id.0,
-            &AgentSecretUpdate {
-                destinations: None,
-                current_revision: created.revision,
-                secret_value: OptionalFieldUpdate::Set(external(SchemaValue::Bool(true))),
-            },
+            &set_value(created.revision, SchemaValue::Bool(true)),
         )
         .await;
 
-    assert_matches!(
-        stale_update,
-        Err(golem_client::Error::Item(
-            RegistryServiceUpdateAgentSecretError::Error409(_)
-        ))
-    );
+    assert_api_error(&stale_update, 409, error_code::CONCURRENT_UPDATE);
 
     Ok(())
 }
 
 #[test]
 async fn unset_secret_value(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
     let creation = AgentSecretCreation {
-        destinations: Vec::new(),
-        path: AgentSecretPath(vec!["unset".into()]),
         secret_type: SchemaGraph::anonymous(SchemaType::string()),
         secret_value: Some(external(SchemaValue::String("hello".to_string()))),
+        ..secret_creation(&["unset"], None)
     };
 
     let created = client.create_agent_secret(&env.id.0, &creation).await?;
@@ -512,16 +534,9 @@ async fn unset_secret_value(deps: &EnvBasedTestDependencies) -> anyhow::Result<(
 
 #[test]
 async fn delete_secret(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
-    let creation = AgentSecretCreation {
-        destinations: Vec::new(),
-        path: AgentSecretPath(vec!["delete".into()]),
-        secret_type: SchemaGraph::anonymous(SchemaType::bool()),
-        secret_value: Some(external(SchemaValue::Bool(true))),
-    };
+    let creation = secret_creation(&["delete"], Some(true));
 
     let created = client.create_agent_secret(&env.id.0, &creation).await?;
 
@@ -536,27 +551,16 @@ async fn delete_secret(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
 async fn delete_with_stale_revision_should_fail(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
-    let creation = AgentSecretCreation {
-        destinations: Vec::new(),
-        path: AgentSecretPath(vec!["delete-stale".into()]),
-        secret_type: SchemaGraph::anonymous(SchemaType::bool()),
-        secret_value: Some(external(SchemaValue::Bool(true))),
-    };
+    let creation = secret_creation(&["delete-stale"], Some(true));
 
     let created = client.create_agent_secret(&env.id.0, &creation).await?;
 
     client
         .update_agent_secret(
             &created.id.0,
-            &AgentSecretUpdate {
-                destinations: None,
-                current_revision: created.revision,
-                secret_value: OptionalFieldUpdate::Set(external(SchemaValue::Bool(false))),
-            },
+            &set_value(created.revision, SchemaValue::Bool(false)),
         )
         .await?;
 
@@ -564,28 +568,16 @@ async fn delete_with_stale_revision_should_fail(
         .delete_agent_secret(&created.id.0, created.revision.into())
         .await;
 
-    assert_matches!(
-        stale_delete,
-        Err(golem_client::Error::Item(
-            RegistryServiceDeleteAgentSecretError::Error409(_)
-        ))
-    );
+    assert_api_error(&stale_delete, 409, error_code::CONCURRENT_UPDATE);
 
     Ok(())
 }
 
 #[test]
 async fn delete_and_recreate_same_path(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
-    let creation = AgentSecretCreation {
-        destinations: Vec::new(),
-        path: AgentSecretPath(vec!["recreate".into()]),
-        secret_type: SchemaGraph::anonymous(SchemaType::bool()),
-        secret_value: Some(external(SchemaValue::Bool(true))),
-    };
+    let creation = secret_creation(&["recreate"], Some(true));
 
     let created = client.create_agent_secret(&env.id.0, &creation).await?;
     client
@@ -605,26 +597,16 @@ async fn delete_and_recreate_same_path(deps: &EnvBasedTestDependencies) -> anyho
 async fn create_agent_secret_with_value_type_mismatch_should_fail(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-
-    let client = deps.registry_service().client(&user.token).await;
+    let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
     let creation = AgentSecretCreation {
-        destinations: Vec::new(),
-        path: AgentSecretPath(vec!["type".into(), "creation-mismatch".into()]),
-        secret_type: SchemaGraph::anonymous(SchemaType::bool()),
         secret_value: Some(external(SchemaValue::String("not-a-bool".to_string()))),
+        ..secret_creation(&["type", "creation-mismatch"], None)
     };
 
     let result = client.create_agent_secret(&env.id.0, &creation).await;
 
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreateAgentSecretError::Error400(_)
-        ))
-    );
+    assert_api_error(&result, 400, error_code::AGENT_SECRET_VALUE_TYPE_MISMATCH);
 
     let all = client.list_environment_agent_secrets(&env.id.0).await?;
 
@@ -638,160 +620,110 @@ async fn create_agent_secret_with_value_type_mismatch_should_fail(
 async fn update_agent_secret_with_wrong_type_should_fail(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
+    let ManualDeployEnv { client, env, .. } = ManualDeployEnv::new(deps).await?;
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    let creation = AgentSecretCreation {
-        destinations: Vec::new(),
-        path: AgentSecretPath(vec!["update".into(), "type-mismatch".into()]),
-        secret_type: SchemaGraph::anonymous(SchemaType::bool()),
-        secret_value: Some(external(SchemaValue::Bool(true))),
-    };
+    let creation = secret_creation(&["update", "type-mismatch"], Some(true));
 
     let created = client.create_agent_secret(&env.id.0, &creation).await?;
 
-    let update = AgentSecretUpdate {
-        destinations: None,
-        current_revision: created.revision,
-        secret_value: OptionalFieldUpdate::Set(external(SchemaValue::String(
-            "not-a-bool".to_string(),
-        ))),
-    };
+    let update = set_value(
+        created.revision,
+        SchemaValue::String("not-a-bool".to_string()),
+    );
 
     let result = client.update_agent_secret(&created.id.0, &update).await;
 
-    assert!(result.is_err());
+    assert_api_error(&result, 400, error_code::AGENT_SECRET_VALUE_TYPE_MISMATCH);
 
     Ok(())
+}
+
+/// A secret that the REST API creates, reads, updates and deletes.
+struct RestCase {
+    path: &'static str,
+    secret_type: SchemaType,
+    value: Option<SchemaValue>,
+    has_value: bool,
 }
 
 #[test]
 async fn secret_rest_responses_hide_values_and_report_presence(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let context = deps.registry_service().client_context(&user.token).await;
-    let collection = context
-        .base_url
-        .join(&format!("/v1/envs/{}/agent-secrets", env.id.0))?;
+    let ManualDeployEnv { user, env, .. } = ManualDeployEnv::new(deps).await?;
+    let rest = SecretRest::new(deps, &user, &env).await?;
 
-    for (path, secret_type, secret_value, has_value) in [
-        (
-            "marker",
-            SchemaType::string(),
-            Some(SchemaValue::String(SECRET_MARKERS[0].into())),
-            true,
-        ),
-        (
-            "false",
-            SchemaType::bool(),
-            Some(SchemaValue::Bool(false)),
-            true,
-        ),
-        (
-            "empty",
-            SchemaType::string(),
-            Some(SchemaValue::String(String::new())),
-            true,
-        ),
-        (
-            "optional",
-            SchemaType::option(SchemaType::string()),
-            Some(SchemaValue::Option { inner: None }),
-            true,
-        ),
-        ("absent", SchemaType::string(), None, false),
+    for RestCase {
+        path,
+        secret_type,
+        value,
+        has_value,
+    } in [
+        RestCase {
+            path: "marker",
+            secret_type: SchemaType::string(),
+            value: Some(SchemaValue::String(SECRET_MARKERS[0].into())),
+            has_value: true,
+        },
+        RestCase {
+            path: "false",
+            secret_type: SchemaType::bool(),
+            value: Some(SchemaValue::Bool(false)),
+            has_value: true,
+        },
+        RestCase {
+            path: "empty",
+            secret_type: SchemaType::string(),
+            value: Some(SchemaValue::String(String::new())),
+            has_value: true,
+        },
+        RestCase {
+            path: "optional",
+            secret_type: SchemaType::option(SchemaType::string()),
+            value: Some(SchemaValue::Option { inner: None }),
+            has_value: true,
+        },
+        RestCase {
+            path: "absent",
+            secret_type: SchemaType::string(),
+            value: None,
+            has_value: false,
+        },
     ] {
-        let response = context
-            .client
-            .post(collection.clone())
-            .bearer_auth(user.token.secret())
-            .json(
+        let body = rest
+            .post(
                 &json!({"path": [path], "secretType": SchemaGraph::anonymous(secret_type),
-                "secretValue": secret_value.clone().map(external)}),
+                "secretValue": value.clone().map(external)}),
+                StatusCode::OK,
             )
-            .send()
             .await?;
-        let body = checked_secret_response(response, StatusCode::OK).await?;
         assert_eq!(body["hasValue"], json!(has_value));
         assert_eq!(body["destinations"], json!([]));
         let created: AgentSecretDto = serde_json::from_value(body)?;
         assert_eq!(created.has_value, has_value);
-        assert_eq!(read_secret_value(deps, &created).await?, secret_value);
-        let by_id = context
-            .base_url
-            .join(&format!("/v1/agent-secrets/{}", created.id.0))?;
-        let by_path = context
-            .base_url
-            .join(&format!("/v1/envs/{}/agent-secrets/by-path", env.id.0))?;
-        for response in [
-            context
-                .client
-                .get(by_id.clone())
-                .bearer_auth(user.token.secret())
-                .send()
-                .await?,
-            context
-                .client
-                .get(by_path)
-                .query(&[("path", path)])
-                .bearer_auth(user.token.secret())
-                .send()
-                .await?,
-        ] {
-            let body = checked_secret_response(response, StatusCode::OK).await?;
+        assert_eq!(read_secret_value(deps, &created).await?, value);
+        for body in [rest.get(&created).await?, rest.get_by_path(path).await?] {
             let fetched: AgentSecretDto = serde_json::from_value(body)?;
             assert_eq!(fetched, created);
         }
-        let body = checked_secret_response(
-            context
-                .client
-                .get(collection.clone())
-                .bearer_auth(user.token.secret())
-                .send()
-                .await?,
-            StatusCode::OK,
-        )
-        .await?;
-        let listed: Vec<AgentSecretDto> = serde_json::from_value(body["values"].clone())?;
-        assert!(listed.contains(&created));
+        assert!(rest.list().await?.contains(&created));
 
         let replacement = (path == "marker").then(|| SchemaValue::String(SECRET_MARKERS[1].into()));
         let value_update = match &replacement {
             Some(value) => json!({"op": "set", "value": external(value.clone())}),
             None => json!({"op": "unset"}),
         };
-        let body = checked_secret_response(
-            context
-                .client
-                .patch(by_id)
-                .bearer_auth(user.token.secret())
-                .json(&json!({"currentRevision": created.revision, "secretValue": value_update}))
-                .send()
-                .await?,
-            StatusCode::OK,
-        )
-        .await?;
+        let body = rest
+            .patch(
+                &created,
+                &json!({"currentRevision": created.revision, "secretValue": value_update}),
+                StatusCode::OK,
+            )
+            .await?;
         let updated: AgentSecretDto = serde_json::from_value(body)?;
         assert_eq!(updated.has_value, replacement.is_some());
         assert_eq!(read_secret_value(deps, &updated).await?, replacement);
-        let delete = context
-            .base_url
-            .join(&format!("/v1/agent-secret/{}", created.id.0))?;
-        let body = checked_secret_response(
-            context
-                .client
-                .delete(delete)
-                .query(&[("current_revision", updated.revision)])
-                .bearer_auth(user.token.secret())
-                .send()
-                .await?,
-            StatusCode::OK,
-        )
-        .await?;
+        let body = rest.delete(&created, updated.revision).await?;
         let deleted: AgentSecretDto = serde_json::from_value(body)?;
         assert_eq!(deleted.id, created.id);
         assert!(!deleted.has_value);
@@ -800,66 +732,87 @@ async fn secret_rest_responses_hide_values_and_report_presence(
     Ok(())
 }
 
-#[test]
-async fn secret_destinations_roundtrip_and_updates_are_atomic(
-    deps: &EnvBasedTestDependencies,
-) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let context = deps.registry_service().client_context(&user.token).await;
-    let collection = context
-        .base_url
-        .join(&format!("/v1/envs/{}/agent-secrets", env.id.0))?;
-    let original = SchemaValue::String(SECRET_MARKERS[0].into());
-    let replacement = SchemaValue::String(SECRET_MARKERS[1].into());
+/// An accepted update of the destinations, the value, or both. `None` leaves the field out.
+struct UpdateCase {
+    destinations: Option<Value>,
+    value: Option<SchemaValue>,
+}
+
+/// An update that the registry rejects with `status`.
+struct RejectedUpdate {
+    update: Value,
+    status: StatusCode,
+    invalid_destination: bool,
+}
+
+/// A creation of a secret at `path` that the registry rejects.
+struct RejectedCreation {
+    path: &'static str,
+    destinations: Value,
+    invalid_destination: bool,
+}
+
+/// Creates the `destinations` secret with two destinations, and checks that both reads return
+/// them sorted.
+async fn create_with_destinations(
+    rest: &SecretRest,
+    original: &SchemaValue,
+) -> anyhow::Result<AgentSecretDto> {
     let initial_destinations = json!(["https://api.example.com", "https://*.example.org"]);
-    let body = checked_secret_response(context.client.post(collection.clone())
-        .bearer_auth(user.token.secret())
-        .json(&json!({"path": ["destinations"], "secretType": SchemaGraph::anonymous(SchemaType::string()),
-            "secretValue": external(original.clone()), "destinations": initial_destinations}))
-        .send().await?, StatusCode::OK).await?;
+    let body = rest
+        .post(
+            &json!({"path": ["destinations"], "secretType": SchemaGraph::anonymous(SchemaType::string()),
+            "secretValue": external(original.clone()), "destinations": initial_destinations}),
+            StatusCode::OK,
+        )
+        .await?;
     assert_eq!(
         body["destinations"],
         json!(["https://*.example.org", "https://api.example.com"])
     );
-    let mut current: AgentSecretDto = serde_json::from_value(body)?;
-    let by_id = context
-        .base_url
-        .join(&format!("/v1/agent-secrets/{}", current.id.0))?;
-    let by_path = context
-        .base_url
-        .join(&format!("/v1/envs/{}/agent-secrets/by-path", env.id.0))?;
-    for response in [
-        context
-            .client
-            .get(by_id.clone())
-            .bearer_auth(user.token.secret())
-            .send()
-            .await?,
-        context
-            .client
-            .get(by_path)
-            .query(&[("path", "destinations")])
-            .bearer_auth(user.token.secret())
-            .send()
-            .await?,
+    let created: AgentSecretDto = serde_json::from_value(body)?;
+    for body in [
+        rest.get(&created).await?,
+        rest.get_by_path("destinations").await?,
     ] {
-        let body = checked_secret_response(response, StatusCode::OK).await?;
         let fetched: AgentSecretDto = serde_json::from_value(body)?;
-        assert_eq!(fetched, current);
+        assert_eq!(fetched, created);
     }
-    let stale_revision = current.revision;
-    for (destinations, value) in [
-        (Some(json!(["https://destination-only.example.com"])), None),
-        (
-            Some(json!([
+    Ok(created)
+}
+
+/// Applies a destination-only, a combined, a value-only and an emptying update. Each one takes
+/// the next revision, and keeps the fields it leaves out.
+async fn apply_accepted_updates(
+    deps: &EnvBasedTestDependencies,
+    rest: &SecretRest,
+    mut current: AgentSecretDto,
+    original: &SchemaValue,
+    replacement: &SchemaValue,
+) -> anyhow::Result<AgentSecretDto> {
+    for UpdateCase {
+        destinations,
+        value,
+    } in [
+        UpdateCase {
+            destinations: Some(json!(["https://destination-only.example.com"])),
+            value: None,
+        },
+        UpdateCase {
+            destinations: Some(json!([
                 "https://combined.example.com",
                 "https://*.combined.example.org"
             ])),
-            Some(replacement.clone()),
-        ),
-        (None, Some(original.clone())),
-        (Some(json!([])), None),
+            value: Some(replacement.clone()),
+        },
+        UpdateCase {
+            destinations: None,
+            value: Some(original.clone()),
+        },
+        UpdateCase {
+            destinations: Some(json!([])),
+            value: None,
+        },
     ] {
         let mut update = json!({"currentRevision": current.revision});
         if let Some(destinations) = &destinations {
@@ -868,17 +821,7 @@ async fn secret_destinations_roundtrip_and_updates_are_atomic(
         if let Some(value) = &value {
             update["secretValue"] = json!({"op": "set", "value": external(value.clone())});
         }
-        let body = checked_secret_response(
-            context
-                .client
-                .patch(by_id.clone())
-                .bearer_auth(user.token.secret())
-                .json(&update)
-                .send()
-                .await?,
-            StatusCode::OK,
-        )
-        .await?;
+        let body = rest.patch(&current, &update, StatusCode::OK).await?;
         let mut expected_destinations: Vec<String> = match destinations {
             Some(destinations) => serde_json::from_value(destinations)?,
             None => current.destinations.clone(),
@@ -894,215 +837,186 @@ async fn secret_destinations_roundtrip_and_updates_are_atomic(
         );
         current = updated;
     }
+    Ok(current)
+}
 
-    for (update, status, destination_error) in [
-        (
-            json!({"currentRevision": current.revision, "destinations": ["https://valid.example.com", REJECTED_DESTINATIONS[0]],
-            "secretValue": {"op": "set", "value": external(replacement.clone())}}),
-            StatusCode::BAD_REQUEST,
-            true,
-        ),
-        (
-            json!({"currentRevision": current.revision, "destinations": ["https://valid.example.com", REJECTED_DESTINATIONS[1]],
-            "secretValue": {"op": "set", "value": external(replacement.clone())}}),
-            StatusCode::BAD_REQUEST,
-            true,
-        ),
-        (
-            json!({"currentRevision": current.revision, "destinations": ["https://valid.example.com", REJECTED_DESTINATIONS[2]],
-            "secretValue": {"op": "set", "value": external(replacement.clone())}}),
-            StatusCode::BAD_REQUEST,
-            true,
-        ),
-        (
-            json!({"currentRevision": current.revision, "destinations": ["https://rejected.example.com"],
+/// Updates with an invalid destination, a mistyped value or a stale revision fail, and leave the
+/// destinations and the value of `current` unchanged.
+async fn rejected_updates_leave_secret_unchanged(
+    deps: &EnvBasedTestDependencies,
+    rest: &SecretRest,
+    current: &AgentSecretDto,
+    stale_revision: AgentSecretRevision,
+    original: &SchemaValue,
+    replacement: &SchemaValue,
+) -> anyhow::Result<()> {
+    let destination_update = |rejected: &str| RejectedUpdate {
+        update: json!({"currentRevision": current.revision, "destinations": ["https://valid.example.com", rejected],
+        "secretValue": {"op": "set", "value": external(replacement.clone())}}),
+        status: StatusCode::BAD_REQUEST,
+        invalid_destination: true,
+    };
+    for RejectedUpdate {
+        update,
+        status,
+        invalid_destination,
+    } in [
+        destination_update(REJECTED_DESTINATIONS[0]),
+        destination_update(REJECTED_DESTINATIONS[1]),
+        destination_update(REJECTED_DESTINATIONS[2]),
+        RejectedUpdate {
+            update: json!({"currentRevision": current.revision, "destinations": ["https://rejected.example.com"],
             "secretValue": {"op": "set", "value": external(SchemaValue::List { elements: vec![original.clone()] })}}),
-            StatusCode::BAD_REQUEST,
-            false,
-        ),
-        (
-            json!({"currentRevision": stale_revision, "destinations": ["https://stale.example.com"],
+            status: StatusCode::BAD_REQUEST,
+            invalid_destination: false,
+        },
+        RejectedUpdate {
+            update: json!({"currentRevision": stale_revision, "destinations": ["https://stale.example.com"],
             "secretValue": {"op": "set", "value": external(replacement.clone())}}),
-            StatusCode::CONFLICT,
-            false,
-        ),
+            status: StatusCode::CONFLICT,
+            invalid_destination: false,
+        },
     ] {
-        let error = checked_secret_response(
-            context
-                .client
-                .patch(by_id.clone())
-                .bearer_auth(user.token.secret())
-                .json(&update)
-                .send()
-                .await?,
-            status,
-        )
-        .await?;
-        if destination_error {
-            assert_eq!(error["code"], error_code::AGENT_SECRET_INVALID_DESTINATION);
-            assert!(error["errors"].to_string().contains("position 2"));
-            assert!(
-                error["errors"]
-                    .to_string()
-                    .contains("expected * or an http, https, ws or wss origin")
-            );
+        let error = rest.patch(current, &update, status).await?;
+        if invalid_destination {
+            assert_invalid_destination_at(&error, 2);
         }
-        let body = checked_secret_response(
-            context
-                .client
-                .get(by_id.clone())
-                .bearer_auth(user.token.secret())
-                .send()
-                .await?,
-            StatusCode::OK,
-        )
-        .await?;
-        let fetched: AgentSecretDto = serde_json::from_value(body)?;
-        assert_eq!(fetched, current);
+        let fetched: AgentSecretDto = serde_json::from_value(rest.get(current).await?)?;
+        assert_eq!(&fetched, current);
         assert_eq!(
             read_secret_value(deps, &fetched).await?,
             Some(original.clone())
         );
     }
-    for (path, value, destinations, destination_error) in [
-        (
-            "invalid-destination",
-            external(original.clone()),
-            json!(["https://valid.example.com", REJECTED_DESTINATIONS[0]]),
-            true,
-        ),
-        (
-            "invalid-query-destination",
-            external(original.clone()),
-            json!(["https://valid.example.com", REJECTED_DESTINATIONS[1]]),
-            true,
-        ),
-        (
-            "invalid-userinfo-destination",
-            external(original.clone()),
-            json!(["https://valid.example.com", REJECTED_DESTINATIONS[2]]),
-            true,
-        ),
-        (
-            "invalid-value",
-            external(original.clone()),
-            json!(["https://valid.example.com"]),
-            false,
-        ),
+    Ok(())
+}
+
+/// Creations with an invalid destination or a mistyped value fail, and the environment keeps
+/// only `current`.
+async fn rejected_creations_store_nothing(
+    rest: &SecretRest,
+    current: AgentSecretDto,
+    original: &SchemaValue,
+) -> anyhow::Result<()> {
+    let destination_creation = |path, rejected: &str| RejectedCreation {
+        path,
+        destinations: json!(["https://valid.example.com", rejected]),
+        invalid_destination: true,
+    };
+    for RejectedCreation {
+        path,
+        destinations,
+        invalid_destination,
+    } in [
+        destination_creation("invalid-destination", REJECTED_DESTINATIONS[0]),
+        destination_creation("invalid-query-destination", REJECTED_DESTINATIONS[1]),
+        destination_creation("invalid-userinfo-destination", REJECTED_DESTINATIONS[2]),
+        RejectedCreation {
+            path: "invalid-value",
+            destinations: json!(["https://valid.example.com"]),
+            invalid_destination: false,
+        },
     ] {
-        let secret_type = if destination_error {
+        let secret_type = if invalid_destination {
             SchemaType::string()
         } else {
             SchemaType::bool()
         };
-        let error = checked_secret_response(
-            context
-                .client
-                .post(collection.clone())
-                .bearer_auth(user.token.secret())
-                .json(
-                    &json!({"path": [path], "secretType": SchemaGraph::anonymous(secret_type),
-                "secretValue": value, "destinations": destinations}),
-                )
-                .send()
-                .await?,
-            StatusCode::BAD_REQUEST,
-        )
-        .await?;
-        if destination_error {
-            assert_eq!(error["code"], error_code::AGENT_SECRET_INVALID_DESTINATION);
-            assert!(error["errors"].to_string().contains("position 2"));
-            assert!(
-                error["errors"]
-                    .to_string()
-                    .contains("expected * or an http, https, ws or wss origin")
-            );
+        let error = rest
+            .post(
+                &json!({"path": [path], "secretType": SchemaGraph::anonymous(secret_type),
+                "secretValue": external(original.clone()), "destinations": destinations}),
+                StatusCode::BAD_REQUEST,
+            )
+            .await?;
+        if invalid_destination {
+            assert_invalid_destination_at(&error, 2);
         }
     }
-    let body = checked_secret_response(
-        context
-            .client
-            .get(collection)
-            .bearer_auth(user.token.secret())
-            .send()
-            .await?,
-        StatusCode::OK,
+    assert_eq!(rest.list().await?, vec![current]);
+    Ok(())
+}
+
+#[test]
+async fn secret_destinations_roundtrip_and_updates_are_atomic(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let ManualDeployEnv { user, env, .. } = ManualDeployEnv::new(deps).await?;
+    let rest = SecretRest::new(deps, &user, &env).await?;
+    let original = SchemaValue::String(SECRET_MARKERS[0].into());
+    let replacement = SchemaValue::String(SECRET_MARKERS[1].into());
+
+    let created = create_with_destinations(&rest, &original).await?;
+    let stale_revision = created.revision;
+    let current = apply_accepted_updates(deps, &rest, created, &original, &replacement).await?;
+    rejected_updates_leave_secret_unchanged(
+        deps,
+        &rest,
+        &current,
+        stale_revision,
+        &original,
+        &replacement,
     )
     .await?;
-    let listed: Vec<AgentSecretDto> = serde_json::from_value(body["values"].clone())?;
-    assert_eq!(listed, vec![current]);
-    Ok(())
+    rejected_creations_store_nothing(&rest, current, &original).await
+}
+
+/// A grant of `verbs` on one secret, and the status of the grantee's updates under it.
+struct GrantCase {
+    name: &'static str,
+    verbs: &'static [&'static str],
+    status: StatusCode,
 }
 
 #[test]
 async fn secret_destination_updates_require_view_and_update(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let owner = deps.user().await?;
-    let (app, env) = owner.app_and_env().await?;
-    let owner_client = deps.registry_service().client(&owner.token).await;
-    let context = deps.registry_service().client_context(&owner.token).await;
-    let collection = context
-        .base_url
-        .join(&format!("/v1/envs/{}/agent-secrets", env.id.0))?;
+    let ManualDeployEnv {
+        user: owner, env, ..
+    } = ManualDeployEnv::new(deps).await?;
+    let owner_rest = SecretRest::new(deps, &owner, &env).await?;
     let original = SchemaValue::String(SECRET_MARKERS[0].into());
-    let body = checked_secret_response(context.client.post(collection)
-        .bearer_auth(owner.token.secret())
-        .json(&json!({"path": ["permissions"], "secretType": SchemaGraph::anonymous(SchemaType::string()),
-            "secretValue": external(original.clone()), "destinations": ["https://original.example.com"]}))
-        .send().await?, StatusCode::OK).await?;
+    let body = owner_rest
+        .post(
+            &json!({"path": ["permissions"], "secretType": SchemaGraph::anonymous(SchemaType::string()),
+            "secretValue": external(original.clone()), "destinations": ["https://original.example.com"]}),
+            StatusCode::OK,
+        )
+        .await?;
     let mut current: AgentSecretDto = serde_json::from_value(body)?;
 
-    for (name, verbs, status) in [
-        ("view-only", vec!["view"], StatusCode::FORBIDDEN),
-        ("view-create", vec!["view", "create"], StatusCode::FORBIDDEN),
-        ("update-only", vec!["update"], StatusCode::NOT_FOUND),
-        ("view-update", vec!["view", "update"], StatusCode::OK),
+    for GrantCase {
+        name,
+        verbs,
+        status,
+    } in [
+        GrantCase {
+            name: "view-only",
+            verbs: &["view"],
+            status: StatusCode::FORBIDDEN,
+        },
+        GrantCase {
+            name: "view-create",
+            verbs: &["view", "create"],
+            status: StatusCode::FORBIDDEN,
+        },
+        GrantCase {
+            name: "update-only",
+            verbs: &["update"],
+            status: StatusCode::NOT_FOUND,
+        },
+        GrantCase {
+            name: "view-update",
+            verbs: &["view", "update"],
+            status: StatusCode::OK,
+        },
     ] {
         let grantee = deps.user().await?;
-        owner_client
-            .create_permission_share(
-                &owner.account_id.0,
-                &PermissionShareCreation {
-                    target_account_email: grantee.account_email.clone(),
-                    name: PermissionShareName(name.into()),
-                    data: PermissionShareData {
-                        lower_positive: verbs
-                            .iter()
-                            .map(|verb| {
-                                format!(
-                                    "environment.agent-secret({}/{}/{}) @ {} : {} : {}",
-                                    owner.account_email.as_str(),
-                                    app.name.0,
-                                    env.name.0,
-                                    grantee.account_email.as_str(),
-                                    verb,
-                                    current.path.0.join("."),
-                                )
-                            })
-                            .collect(),
-                        lower_negative: Vec::new(),
-                        upper_positive: Vec::new(),
-                        upper_negative: Vec::new(),
-                    },
-                },
-            )
-            .await?;
-        let grantee_context = deps.registry_service().client_context(&grantee.token).await;
-        let by_id = grantee_context
-            .base_url
-            .join(&format!("/v1/agent-secrets/{}", current.id.0))?;
+        agent_secret_grant(&owner, &grantee, &env, name, verbs, &current.path).await?;
+        let grantee_rest = SecretRest::new(deps, &grantee, &env).await?;
         if verbs.contains(&"view") {
-            let body = checked_secret_response(
-                grantee_context
-                    .client
-                    .get(by_id.clone())
-                    .bearer_auth(grantee.token.secret())
-                    .send()
-                    .await?,
-                StatusCode::OK,
-            )
-            .await?;
+            let body = grantee_rest.get(&current).await?;
             assert_eq!(
                 body["destinations"],
                 serde_json::to_value(&current.destinations)?
@@ -1121,37 +1035,14 @@ async fn secret_destination_updates_require_view_and_update(
             if change_value {
                 update["secretValue"] = json!({"op": "set", "value": external(SchemaValue::String(SECRET_MARKERS[1].into()))});
             }
-            let body = checked_secret_response(
-                grantee_context
-                    .client
-                    .patch(by_id.clone())
-                    .bearer_auth(grantee.token.secret())
-                    .json(&update)
-                    .send()
-                    .await?,
-                status,
-            )
-            .await?;
+            let body = grantee_rest.patch(&current, &update, status).await?;
             if status == StatusCode::OK {
                 assert_eq!(body["destinations"], destinations);
                 let updated: AgentSecretDto = serde_json::from_value(body)?;
                 assert_eq!(updated.revision, current.revision.next()?);
                 current = updated;
             }
-            let owner_url = context
-                .base_url
-                .join(&format!("/v1/agent-secrets/{}", current.id.0))?;
-            let body = checked_secret_response(
-                context
-                    .client
-                    .get(owner_url)
-                    .bearer_auth(owner.token.secret())
-                    .send()
-                    .await?,
-                StatusCode::OK,
-            )
-            .await?;
-            let fetched: AgentSecretDto = serde_json::from_value(body)?;
+            let fetched: AgentSecretDto = serde_json::from_value(owner_rest.get(&current).await?)?;
             assert_eq!(fetched, current);
             let expected_value = if status == StatusCode::OK && change_value {
                 SchemaValue::String(SECRET_MARKERS[1].into())

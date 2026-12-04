@@ -91,6 +91,7 @@ use golem_common::model::tool_release::{ToolReleaseById, ToolReleaseReference};
 use golem_common::schema::agent::AgentTypeSchema;
 use golem_common::schema::tool::Tool;
 use golem_common::schema::tool::validation::{validate_tool, validate_tool_middleware};
+use golem_package::PluginSource;
 use itertools::Itertools;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
@@ -1897,26 +1898,32 @@ impl ComponentCommandHandler {
             .iter()
             .enumerate()
             .map(|(index, plugin)| {
-                let grant = PluginGrantKey::resolve(
-                    plugin_grants,
-                    plugin.account.as_deref(),
-                    &plugin.name,
-                    &plugin.version,
-                )?
+                let PluginSource::Grant {
+                    account,
+                    name,
+                    version,
+                } = plugin.source()?
+                else {
+                    bail!(
+                        "Installation {} of remote tool {} names a processor component; a remote tool installs plugins that the environment grants",
+                        plugin.installation_name,
+                        tool_name
+                    );
+                };
+                let grant = PluginGrantKey::resolve(plugin_grants, account, name, version)?
                     .with_context(|| {
                         format!(
-                            "Plugin {}/{} required by remote tool {} is not granted to this environment",
-                            plugin.name, plugin.version, tool_name
+                            "Plugin {name}/{version} required by remote tool {tool_name} is not granted to this environment"
                         )
                     })?;
                 let PluginSpecDto::OplogProcessor(spec) = &grant.plugin.spec;
                 Ok(InstalledPlugin {
                     installation_id: Default::default(),
                     installation_name: plugin.installation_name.clone(),
-                    environment_plugin_grant_id: grant.id,
+                    environment_plugin_grant_id: Some(grant.id),
                     priority: PluginPriority(index as i32),
                     parameters: plugin.parameters.clone().into_iter().collect(),
-                    plugin_registration_id: grant.plugin.id,
+                    plugin_registration_id: Some(grant.plugin.id),
                     plugin_name: grant.plugin.name.clone(),
                     plugin_version: grant.plugin.version.clone(),
                     oplog_processor_component_id: Some(spec.component_id),
@@ -2133,19 +2140,7 @@ impl ComponentCommandHandler {
                 })?,
             component_env: env(component.env())?,
             component_files: component.files().clone(),
-            component_plugins: plugins(
-                &component
-                    .plugins()
-                    .iter()
-                    .map(|plugin| app_raw::PluginInstallation {
-                        installation_name: plugin.installation_name.clone(),
-                        account: plugin.account.clone(),
-                        name: plugin.name.clone(),
-                        version: plugin.version.clone(),
-                        parameters: plugin.parameters.clone(),
-                    })
-                    .collect::<Vec<_>>(),
-            )?,
+            component_plugins: plugins(component.plugins().as_slice())?,
             agent_types,
             tools,
             tool_middlewares,
@@ -2155,27 +2150,40 @@ impl ComponentCommandHandler {
         })
     }
 
+    pub fn component_wasm_hash(
+        &self,
+        component_name: &ComponentName,
+        properties: &ComponentDeployProperties,
+    ) -> anyhow::Result<diff::Hash> {
+        log_action(
+            "Calculating hash",
+            format!(
+                "for component {} binary",
+                component_name.as_str().log_color_highlight()
+            ),
+        );
+        let file = std::fs::File::open(&properties.wasm_path)?;
+        let mut component_hasher = blake3::Hasher::new();
+        component_hasher
+            .update_reader(&file)
+            .context("Failed to hash component binary")?;
+        Ok(component_hasher.finalize().into())
+    }
+
+    /// `wasm_hashes` holds the Wasm hash of every component of the application. `processor_versions`
+    /// holds the deployment hash of every component that this component installs as a processor.
     pub async fn diffable_local_component(
         &self,
         environment: &ResolvedEnvironmentIdentity,
         component_name: &ComponentName,
         properties: &ComponentDeployProperties,
+        wasm_hashes: &BTreeMap<ComponentName, diff::Hash>,
+        processor_versions: &BTreeMap<ComponentName, diff::Hash>,
     ) -> anyhow::Result<diff::Component> {
-        let component_binary_hash = {
-            log_action(
-                "Calculating hash",
-                format!(
-                    "for component {} binary",
-                    component_name.as_str().log_color_highlight()
-                ),
-            );
-            let file = std::fs::File::open(&properties.wasm_path)?;
-            let mut component_hasher = blake3::Hasher::new();
-            component_hasher
-                .update_reader(&file)
-                .context("Failed to hash component binary")?;
-            component_hasher.finalize()
-        };
+        let component_binary_hash = wasm_hashes
+            .get(component_name)
+            .copied()
+            .with_context(|| format!("Missing binary hash of component {component_name}"))?;
 
         let plugin_grants = self
             .ctx
@@ -2223,37 +2231,13 @@ impl ComponentCommandHandler {
                 .plugins
                 .iter()
                 .enumerate()
-                .map(|(idx, p)| {
-                    let grant = PluginGrantKey::resolve(
+                .map(|(idx, plugin)| {
+                    staging::plugin_installation_diff(
                         &plugin_grants,
-                        p.account.as_deref(),
-                        &p.name,
-                        &p.version,
-                    )?
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Plugin {}/{} is not available in this environment. \
-                                 Use 'golem plugin list' to see available plugins, \
-                                 or grant the plugin to this environment first.",
-                            p.name,
-                            p.version
-                        )
-                    })?;
-                    Ok((
-                        p.installation_name.clone(),
-                        diff::PluginInstallation {
-                            installation_name: p.installation_name.clone(),
-                            priority: idx as i32,
-                            name: p.name.clone(),
-                            version: p.version.clone(),
-                            grant_id: grant.id.0,
-                            parameters: p
-                                .parameters
-                                .iter()
-                                .map(|(k, v)| (k.clone(), v.clone()))
-                                .collect(),
-                        },
-                    ))
+                        processor_versions,
+                        idx,
+                        plugin,
+                    )
                 })
                 .collect::<anyhow::Result<_>>()?;
 
@@ -2354,30 +2338,12 @@ impl ComponentCommandHandler {
                 .iter()
                 .enumerate()
                 .map(|(index, plugin)| {
-                    let grant = PluginGrantKey::resolve(
+                    staging::plugin_installation_diff(
                         &plugin_grants,
-                        plugin.account.as_deref(),
-                        &plugin.name,
-                        &plugin.version,
-                    )?
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "Plugin {}/{} is not available in this environment. Use 'golem plugin list' to see available plugins, or grant the plugin to this environment first.",
-                                plugin.name,
-                                plugin.version
-                            )
-                        })?;
-                    Ok((
-                        plugin.installation_name.clone(),
-                        diff::PluginInstallation {
-                            installation_name: plugin.installation_name.clone(),
-                            priority: index as i32,
-                            name: plugin.name.clone(),
-                            version: plugin.version.clone(),
-                            grant_id: grant.id.0,
-                            parameters: plugin.parameters.clone().into_iter().collect(),
-                        },
-                    ))
+                        processor_versions,
+                        index,
+                        plugin,
+                    )
                 })
                 .collect::<anyhow::Result<_>>()?;
 
@@ -2431,26 +2397,7 @@ impl ComponentCommandHandler {
             .iter()
             .enumerate()
             .map(|(idx, plugin)| {
-                let grant = PluginGrantKey::resolve(
-                    &plugin_grants,
-                    plugin.account.as_deref(),
-                    &plugin.name,
-                    &plugin.version,
-                )?
-                .ok_or_else(|| {
-                    anyhow!("Plugin {}/{} is not available", plugin.name, plugin.version)
-                })?;
-                Ok((
-                    plugin.installation_name.clone(),
-                    diff::PluginInstallation {
-                        installation_name: plugin.installation_name.clone(),
-                        priority: idx as i32,
-                        name: plugin.name.clone(),
-                        version: plugin.version.clone(),
-                        grant_id: grant.id.0,
-                        parameters: plugin.parameters.clone().into_iter().collect(),
-                    },
-                ))
+                staging::plugin_installation_diff(&plugin_grants, processor_versions, idx, plugin)
             })
             .collect::<anyhow::Result<_>>()?;
         let middleware_by_name = properties
@@ -2506,30 +2453,12 @@ impl ComponentCommandHandler {
                 .iter()
                 .enumerate()
                 .map(|(index, plugin)| {
-                    let grant = PluginGrantKey::resolve(
+                    staging::plugin_installation_diff(
                         &plugin_grants,
-                        plugin.account.as_deref(),
-                        &plugin.name,
-                        &plugin.version,
-                    )?
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Plugin {}/{} is not available in this environment",
-                            plugin.name,
-                            plugin.version
-                        )
-                    })?;
-                    Ok((
-                        plugin.installation_name.clone(),
-                        diff::PluginInstallation {
-                            installation_name: plugin.installation_name.clone(),
-                            priority: index as i32,
-                            name: plugin.name.clone(),
-                            version: plugin.version.clone(),
-                            grant_id: grant.id.0,
-                            parameters: plugin.parameters.clone().into_iter().collect(),
-                        },
-                    ))
+                        processor_versions,
+                        index,
+                        plugin,
+                    )
                 })
                 .collect::<anyhow::Result<_>>()?;
             tool_middleware_deployment_configs.insert(
@@ -2546,7 +2475,7 @@ impl ComponentCommandHandler {
         }
 
         Ok(diff::Component {
-            wasm_hash: component_binary_hash.into(),
+            wasm_hash: component_binary_hash,
             package_metadata: properties.package_metadata.clone(),
             agent_types: properties
                 .agent_types
@@ -3537,10 +3466,15 @@ fn resolve_plugin_parameters(
                     continue;
                 }
                 validation.with_context(
-                    vec![
-                        ("plugin", plugin.name.clone()),
-                        ("version", plugin.version.clone()),
-                    ],
+                    vec![(
+                        "plugin",
+                        plugin
+                            .component
+                            .as_ref()
+                            .map(|component| component.0.clone())
+                            .or_else(|| plugin.name.clone())
+                            .unwrap_or_default(),
+                    )],
                     |validation| {
                         let mut resolved_parameters = HashMap::with_capacity(plugin.parameters.len());
                         for key in plugin.parameters.keys().sorted() {
@@ -3585,12 +3519,12 @@ fn resolve_plugin_parameters(
                                 }
                             }
                         }
+                        if let Err(err) = plugin.source() {
+                            validation.add_error(err.to_string());
+                        }
                         resolved_plugins.push(app_raw::PluginInstallation {
-                            installation_name: plugin.installation_name.clone(),
-                            account: plugin.account.clone(),
-                            name: plugin.name.clone(),
-                            version: plugin.version.clone(),
                             parameters: resolved_parameters,
+                            ..plugin.clone()
                         });
                     },
                 );

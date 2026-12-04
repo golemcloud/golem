@@ -22,20 +22,8 @@ runs:
       run: |
         npm ci --ignore-scripts --prefix .github/main-validation
         npm ci --ignore-scripts --prefix .validation-control/.github/main-validation
-    - uses: actions/setup-java@v5
-      with:
-        distribution: temurin
-        java-version: '21'
-    - uses: sbt/setup-sbt@v1
+    - uses: ./.validation-control/.github/actions/setup-sdk-toolchains
     - uses: ./.validation-control/.github/actions/setup-mill
-    - uses: hustcer/setup-moonbit@v1
-      with:
-        version: '1.0.0-rc1+3c0520448'
-        core-version: '1.0.0-rc1+3c0520448'
-    - uses: actions/setup-go@v5
-      with:
-        go-version-file: sdks/go/golem/go.mod
-        cache: 'false'
     - uses: shogo82148/actions-setup-redis@v1.49.0
       with:
         redis-version: latest

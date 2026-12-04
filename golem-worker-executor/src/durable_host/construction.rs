@@ -467,6 +467,8 @@ impl PrivateDurableWorkerState {
         resolved_names: sockets::resolved_names::SharedResolvedNames,
         secret_stand_ins: secrets::disguise::StandIns,
     ) -> Result<Self, WorkerExecutorError> {
+        // The replay cursor carries the mark of the owner, also into entity Stores.
+        let never_live = replay_state.is_never_live();
         let dropped_call_events = tokio::sync::mpsc::unbounded_channel();
         let entity_replay_wallet = match (&runtime, entity_execution_mode) {
             (
@@ -606,6 +608,7 @@ impl PrivateDurableWorkerState {
             p2_timer_deadlines: HashMap::new(),
             socket_entries: sockets::SocketEntries::default(),
             snapshotting_mode: false,
+            never_live,
             recovery_snapshot_load: false,
             last_state_change: None,
             component_metadata,

@@ -1380,8 +1380,10 @@ impl Walker<'_, '_> {
             PublicOplogEntry::Revert(RevertParams {
                 timestamp: _,
                 dropped_region,
+                restored_revision,
             }) => Fields::new()
                 .add("droppedRegion", oplog_region(dropped_region))
+                .add("restoredRevision", number(restored_revision.get()))
                 .build(),
             PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
                 timestamp: _,

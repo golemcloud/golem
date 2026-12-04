@@ -26,10 +26,11 @@ use golem_common::model::quota::{EnforcementAction, TimePeriod};
 use golem_common::schema::SchemaValue;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended, original_native_method_input};
+use golem_test_framework::dsl::{
+    TestDsl, TestDslExtended, original_native_method_input, poll_until,
+};
 use integration_tests::agents::lookup_keyed_agent;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use integration_tests::quota::{CallCounter, provision_rate_resource};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -37,6 +38,13 @@ inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
 
 const QUOTA_TOKEN_PLACEHOLDER: &str = "<redacted: quota-token>";
+
+/// How long the test waits for the HTTP calls of both agents.
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the test waits for an agent to become idle or suspended after its calls.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often the final call-count check reads the count.
+const CALL_COUNT_POLL: Duration = Duration::from_millis(10);
 
 /// Returns the externally redacted argument record of the first
 /// `AgentInvocationStarted` entry of the given agent method.
@@ -70,9 +78,9 @@ async fn quota_token_capability_round_trips_and_is_redacted(
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
     let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
-    crate::quota::provision_rate_resource(
+    provision_rate_resource(
         &client,
         &env.id.0,
         "cap-rpc-rate",
@@ -83,25 +91,7 @@ async fn quota_token_capability_round_trips_and_is_redacted(
     )
     .await?;
 
-    let received = Arc::new(AtomicU64::new(0));
-    let received_clone = received.clone();
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
-
-    let http_server = tokio::spawn(async move {
-        use axum::{Router, routing::get};
-        let route = Router::new().route(
-            "/call",
-            get(move || {
-                let cnt = received_clone.clone();
-                async move {
-                    cnt.fetch_add(1, Ordering::SeqCst);
-                    "ok"
-                }
-            }),
-        );
-        axum::serve(listener, route).await.unwrap();
-    });
+    let calls = CallCounter::start().await?;
 
     let component = user
         .component(&env.id, "golem_it_agent_sdk_rust_release")
@@ -121,7 +111,7 @@ async fn quota_token_capability_round_trips_and_is_redacted(
             4u64,
             2u64,
             "localhost".to_string(),
-            port,
+            calls.port(),
             // Each agent can make at most two calls, so reaching four requires
             // the receiver to use the transferred token. Expected-use is not a call cap.
             2u64
@@ -129,13 +119,12 @@ async fn quota_token_capability_round_trips_and_is_redacted(
     )
     .await?;
 
-    crate::quota::wait_for_http_request_count(received.as_ref(), 4, Duration::from_secs(60))
-        .await?;
+    calls.wait_for(4, CALL_TIMEOUT).await?;
 
     user.wait_for_statuses(
         &sender_sys,
         &[AgentStatus::Idle, AgentStatus::Suspended],
-        Duration::from_secs(60),
+        IDLE_TIMEOUT,
     )
     .await?;
 
@@ -148,24 +137,30 @@ async fn quota_token_capability_round_trips_and_is_redacted(
     user.wait_for_statuses(
         &receiver,
         &[AgentStatus::Idle, AgentStatus::Suspended],
-        Duration::from_secs(60),
+        IDLE_TIMEOUT,
     )
     .await?;
 
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while received.load(Ordering::SeqCst) < 4 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow!("timed out waiting for all quota-token HTTP calls"))?;
-
-    http_server.abort();
+    poll_until(
+        CALL_TIMEOUT,
+        CALL_COUNT_POLL,
+        "all quota-token HTTP calls",
+        || async {
+            let count = calls.count();
+            Ok(if count >= 4 {
+                Ok(())
+            } else {
+                Err(format!("received {count}"))
+            })
+        },
+    )
+    .await?;
 
     // Reconstruction on the receiver side: the split token was rebuilt into a
     // live lease, so the receiver could reserve and issue its HTTP calls. The
     // burst capacity of 4 is shared across both agents.
-    let total = received.load(Ordering::SeqCst);
+    let total = calls.count();
+    drop(calls);
     assert_eq!(
         total, 4,
         "expected 4 total HTTP calls from the shared, reconstructed quota token"

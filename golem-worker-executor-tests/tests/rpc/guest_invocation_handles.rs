@@ -10,7 +10,8 @@ use golem_common::model::agent::AgentTypeName;
 use golem_common::model::component::ComponentId;
 use golem_common::model::oplog::HostRequestGolemRpcInvocationHandle;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::oplog_shape::assert_settled_oplog;
+use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
+use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use pretty_assertions::assert_eq;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -609,7 +610,7 @@ async fn a_withdrawn_invocation_stays_cancelled_for_its_starter_across_a_restart
         "a cancelled await is answered once, without retries"
     );
     assert_eq!(ends_of(&caller_oplog, awaits[0]), 1);
-    assert_settled_oplog(&caller_oplog, &[], &[]);
+    OplogShape::of(&caller_oplog).assert_settled();
     Ok(())
 }
 
@@ -916,7 +917,7 @@ async fn a_kept_invocation_id_rebuilds_its_handle_after_a_snapshot_restore(
         started(&f.oplog(&target).await?, "inc_after_promise").len(),
         1
     );
-    assert_settled_oplog(&f.oplog(&caller).await?, &[], &[]);
+    OplogShape::of(&f.oplog(&caller).await?).assert_settled();
     Ok(())
 }
 
@@ -997,7 +998,7 @@ async fn a_replayed_status_read_returns_the_recorded_intermediate_status(
     );
     let fresh: HandleAnswer = f.call(&probe, "status", data_value!(id)).await?;
     assert_eq!(fresh, HandleAnswer::status("Completed"));
-    assert_settled_oplog(&f.oplog(&caller).await?, &[], &[]);
+    OplogShape::of(&f.oplog(&caller).await?).assert_settled();
     Ok(())
 }
 
@@ -1091,7 +1092,7 @@ async fn a_handle_await_recovers_from_committed_crash_prefixes(
             1,
             "checkpoint {checkpoint:?}"
         );
-        assert_settled_oplog(&recovered, &[], &[]);
+        OplogShape::of(&recovered).assert_settled();
         assert_eq!(
             started(&f.oplog(&target).await?, "inc_after_promise").len(),
             1,
@@ -1208,7 +1209,7 @@ async fn a_schedule_recovers_from_committed_crash_prefixes(
             1,
             "checkpoint {checkpoint:?}"
         );
-        assert_settled_oplog(&recovered, &[], &[]);
+        OplogShape::of(&recovered).assert_settled();
 
         let counter = executor
             .start_agent(&counter_component.id, counter_id.clone())
@@ -1363,7 +1364,7 @@ async fn two_concurrent_handle_awaits_keep_their_attribution_across_a_restart(
         recovered,
         "recovery keeps both original awaits"
     );
-    assert_settled_oplog(&oplog, &[], &[]);
+    OplogShape::of(&oplog).assert_settled();
     let end_a = oplog
         .iter()
         .find(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start_a))
@@ -1520,18 +1521,19 @@ async fn guest_handle_calls_keep_their_stream_and_read_only_restrictions(
         )
         .await;
     let error = cancel.expect_err("a read-only method cannot cancel");
+    let worker_error = error.worker_error();
     assert!(
-        error.chain().any(|cause| matches!(
-            cause.downcast_ref::<WorkerExecutorError>(),
+        matches!(
+            worker_error,
             Some(WorkerExecutorError::InvocationFailed {
                 error: golem_common::model::oplog::AgentError::ReadOnlyViolation(violation),
                 ..
             }) if violation.host_function == "golem::rpc::invocation::cancel"
         ) || matches!(
-            cause.downcast_ref::<WorkerExecutorError>(),
+            worker_error,
             Some(WorkerExecutorError::ReadOnlyViolation { host_function, .. })
                 if host_function == "golem::rpc::invocation::cancel"
-        )),
+        ),
         "a read-only cancel fails with a typed read-only violation: {error:?}"
     );
     let status: HandleAnswer = f.call(&probe, "held_status", data_value!()).await?;

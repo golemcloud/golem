@@ -1,4 +1,6 @@
+use crate::api::interruption::support::OPEN_CALL_TIMEOUT;
 use anyhow::{Context, ensure};
+use golem_test_framework::dsl::{GATE_TIMEOUT, within};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -7,6 +9,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
+
+/// How long `finish` waits for the accept loop to stop after the shutdown.
+const PEER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct Request {
     pub number: usize,
@@ -76,17 +81,23 @@ impl Peer {
     }
 
     pub async fn request(&mut self) -> anyhow::Result<Request> {
-        tokio::time::timeout(Duration::from_secs(15), self.requests.recv())
-            .await
-            .context("peer did not receive HTTP request headers")?
-            .context("peer stopped")?
+        within(
+            OPEN_CALL_TIMEOUT,
+            "peer did not receive HTTP request headers",
+            self.requests.recv(),
+        )
+        .await?
+        .context("peer stopped")?
     }
 
     pub async fn first_closed(&mut self) -> anyhow::Result<()> {
-        let number = tokio::time::timeout(Duration::from_secs(10), self.closed.recv())
-            .await
-            .context("HTTP socket stayed open without response headers")?
-            .context("peer stopped before socket closure")??;
+        let number = within(
+            GATE_TIMEOUT,
+            "HTTP socket stayed open without response headers",
+            self.closed.recv(),
+        )
+        .await?
+        .context("peer stopped before socket closure")??;
         ensure!(number == 1, "wrong socket closed: {number}");
         Ok(())
     }
@@ -117,12 +128,18 @@ impl Peer {
 
     pub async fn finish(&mut self) -> anyhow::Result<()> {
         self.shutdown.cancel();
-        match tokio::time::timeout(Duration::from_secs(5), &mut self.task).await {
+        match within(
+            PEER_SHUTDOWN_TIMEOUT,
+            "the peer accept loop to stop",
+            &mut self.task,
+        )
+        .await
+        {
             Ok(result) => result?,
             Err(error) => {
                 self.task.abort();
                 let _ = (&mut self.task).await;
-                Err(error.into())
+                Err(error)
             }
         }
     }

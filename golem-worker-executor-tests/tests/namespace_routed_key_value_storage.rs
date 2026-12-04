@@ -13,12 +13,10 @@
 // limitations under the License.
 
 use crate::WorkerExecutorTestDependencies;
-use crate::persistent_storage::PersistentStorage;
+use crate::persistent_storage::{PersistentStorage, isolated_redis_kvs};
 use futures::StreamExt;
-use golem_common::config::RedisConfig;
 use golem_common::model::AgentFingerprint;
 use golem_common::model::environment::EnvironmentId;
-use golem_common::redis::RedisPool;
 use golem_worker_executor::storage::keyvalue::namespace_routed::NamespaceRoutedKeyValueStorage;
 use golem_worker_executor::storage::keyvalue::redis::RedisKeyValueStorage;
 use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageNamespace};
@@ -28,42 +26,37 @@ use std::sync::Arc;
 use test_r::{define_matrix_dimension, inherit_test_dep, test};
 use uuid::{Uuid, uuid};
 
+const SVC: &str = "test";
+const API: &str = "api";
+const ENTITY: &str = "entity";
+
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
 inherit_test_dep!(#[tagged_as("durable_sqlite")] Arc<PersistentStorage>);
 inherit_test_dep!(#[tagged_as("durable_postgres")] Arc<PersistentStorage>);
 define_matrix_dimension!(durable_storage: Arc<PersistentStorage> -> "durable_sqlite", "durable_postgres");
 
+/// A namespace-routed storage and the two storages it routes to, so a test can check where a
+/// write landed.
+struct RoutedKvs {
+    routed: NamespaceRoutedKeyValueStorage,
+    redis: Arc<RedisKeyValueStorage>,
+    persistent: Arc<dyn KeyValueStorage + Send + Sync>,
+}
+
 async fn build_namespace_routed_kvs(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
     durable_storage: &PersistentStorage,
-) -> (
-    NamespaceRoutedKeyValueStorage,
-    std::sync::Arc<RedisKeyValueStorage>,
-    Arc<dyn KeyValueStorage + Send + Sync>,
-) {
-    let random_prefix = Uuid::new_v4();
-    let redis_pool = RedisPool::configured(&RedisConfig {
-        host: deps.redis.public_host(),
-        port: deps.redis.public_port(),
-        database: 0,
-        tracing: false,
-        pool_size: 1,
-        retries: Default::default(),
-        key_prefix: random_prefix.to_string(),
-        username: None,
-        password: None,
-        tls: false,
-    })
-    .await
-    .expect("Cannot create redis pool for routed kvs tests");
-
-    let redis_storage = std::sync::Arc::new(RedisKeyValueStorage::new(redis_pool.clone()));
-
+) -> RoutedKvs {
+    let redis = isolated_redis_kvs(deps.redis.public_host(), deps.redis.public_port()).await;
     let persistent = durable_storage.key_value(deps, context).await.unwrap();
-    let kvs = NamespaceRoutedKeyValueStorage::new(redis_storage.clone(), persistent.clone());
-    (kvs, redis_storage, persistent)
+    let routed = NamespaceRoutedKeyValueStorage::new(redis.clone(), persistent.clone());
+    RoutedKvs {
+        routed,
+        redis,
+        persistent,
+    }
 }
 
 #[test]
@@ -73,8 +66,11 @@ async fn routes_agent_namespaces_to_redis(
     #[dimension(durable_storage)] durable_storage: &Arc<PersistentStorage>,
 ) {
     let context = TestContext::new(last_unique_id);
-    let (kvs, redis, persistent) =
-        build_namespace_routed_kvs(deps, &context, durable_storage).await;
+    let RoutedKvs {
+        routed: kvs,
+        redis,
+        persistent,
+    } = build_namespace_routed_kvs(deps, &context, durable_storage).await;
 
     let agent_id = crate::fresh_owned_agent_id();
     let cases = [
@@ -88,7 +84,7 @@ async fn routes_agent_namespaces_to_redis(
         (
             KeyValueStorageNamespace::AgentInvocationResultIndex {
                 owned_agent_id: agent_id,
-                fingerprint: AgentFingerprint(uuid::Uuid::from_u128(1)),
+                fingerprint: AgentFingerprint(Uuid::from_u128(1)),
             },
             "result-index-route-key",
             b"result-index-route-value".as_slice(),
@@ -98,21 +94,28 @@ async fn routes_agent_namespaces_to_redis(
     let (kvs, redis, persistent) = (&kvs, &redis, &persistent);
     futures::stream::iter(cases)
         .for_each(|(namespace, key, value)| async move {
-            kvs.set("test", "api", "entity", namespace.clone(), key, value)
+            kvs.set(SVC, API, ENTITY, namespace.clone(), key, value)
                 .await
                 .unwrap();
 
             let redis_read = redis
-                .get("test", "api", "entity", namespace.clone(), key)
+                .get(SVC, API, ENTITY, namespace.clone(), key)
                 .await
                 .unwrap();
             let persistent_read = persistent
-                .get("test", "api", "entity", namespace, key)
+                .get(SVC, API, ENTITY, namespace, key)
                 .await
                 .unwrap();
 
-            assert_eq!(redis_read, Some(value.into()));
-            assert_eq!(persistent_read, None);
+            assert_eq!(
+                redis_read,
+                Some(value.into()),
+                "an agent namespace write lands in Redis"
+            );
+            assert_eq!(
+                persistent_read, None,
+                "an agent namespace write does not reach the persistent storage"
+            );
         })
         .await;
 }
@@ -124,8 +127,11 @@ async fn routes_non_worker_namespace_to_persistent_storage(
     #[dimension(durable_storage)] durable_storage: &Arc<PersistentStorage>,
 ) {
     let context = TestContext::new(last_unique_id);
-    let (kvs, redis, persistent) =
-        build_namespace_routed_kvs(deps, &context, durable_storage).await;
+    let RoutedKvs {
+        routed: kvs,
+        redis,
+        persistent,
+    } = build_namespace_routed_kvs(deps, &context, durable_storage).await;
 
     let ns = KeyValueStorageNamespace::UserDefined {
         environment_id: EnvironmentId(uuid!("2ae7a48f-84fc-4951-b9ec-87d09fcb0fa4")),
@@ -134,16 +140,23 @@ async fn routes_non_worker_namespace_to_persistent_storage(
     let key = "user-route-key";
     let value = b"user-route-value";
 
-    kvs.set("test", "api", "entity", ns.clone(), key, value)
+    kvs.set(SVC, API, ENTITY, ns.clone(), key, value)
         .await
         .unwrap();
 
     let persistent_read = persistent
-        .get("test", "api", "entity", ns.clone(), key)
+        .get(SVC, API, ENTITY, ns.clone(), key)
         .await
         .unwrap();
-    let redis_read = redis.get("test", "api", "entity", ns, key).await.unwrap();
+    let redis_read = redis.get(SVC, API, ENTITY, ns, key).await.unwrap();
 
-    assert_eq!(persistent_read, Some(value.as_slice().into()));
-    assert_eq!(redis_read, None);
+    assert_eq!(
+        persistent_read,
+        Some(value.as_slice().into()),
+        "a user-defined namespace write lands in the persistent storage"
+    );
+    assert_eq!(
+        redis_read, None,
+        "a user-defined namespace write does not reach Redis"
+    );
 }

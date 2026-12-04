@@ -14,28 +14,41 @@
 
 use crate::Tracing;
 use golem_client::api::RegistryServiceClient;
-use golem_common::model::agent::AgentTypeName;
-use golem_common::model::environment::EnvironmentId;
+use golem_common::model::domain_registration::Domain;
+use golem_common::model::environment::{Environment, EnvironmentId};
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
-use golem_common::model::http_api_deployment::{
-    HttpApiDeploymentAgentOptions, HttpApiDeploymentCreation,
-};
 use golem_common::model::invocation_context::{SpanId, TraceId};
 use golem_test_framework::components::jaeger::{DockerJaeger, Jaeger, JaegerQueryClient};
 use golem_test_framework::components::otel_collector::{
-    DockerOtelCollector, OtelCollector, OtlpKeyValue, OtlpTraceRecord, wait_for_otlp_logs_matching,
-    wait_for_otlp_metrics, wait_for_otlp_traces,
+    DockerOtelCollector, OtelCollector, OtlpKeyValue, OtlpLogRecord, OtlpMetricRecord,
+    OtlpTraceRecord, wait_for_otlp_logs_matching, wait_for_otlp_metrics, wait_for_otlp_traces,
 };
+use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended};
-use reqwest::Client;
+use golem_test_framework::dsl::{TestDsl, TestDslExtended, poll_until};
+use integration_tests::registry::deploy_http_agent;
+use reqwest::{Client, StatusCode};
 use std::collections::{BTreeMap, HashSet};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::Duration;
 use test_r::{inherit_test_dep, test, test_dep, timeout};
 use tracing::info;
 
 inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
+
+const AGENT: &str = "InvocationContextAgent";
+
+/// How long the test waits for Jaeger to return the complete trace.
+const TRACE_TIMEOUT: Duration = Duration::from_secs(90);
+const TRACE_POLL: Duration = Duration::from_secs(1);
+/// How long the test waits for the collector to write each exported signal.
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(90);
+/// The number of spans of a complete trace in Jaeger.
+const MIN_TRACE_SPANS: usize = 5;
+/// The invocation produces many metric records: from the agent creation, the invocation start
+/// and finish, the host calls, the memory growth and the log entries.
+const MIN_METRIC_RECORDS: usize = 5;
 
 #[test_dep(scope = PerWorker)]
 async fn create_jaeger(_tracing: &Tracing) -> DockerJaeger {
@@ -74,6 +87,52 @@ async fn find_otlp_plugin_grant(
     Ok(grant.id)
 }
 
+/// Stores the invocation-context component in `env`, with the granted OTLP exporter plugin
+/// installed with `parameters` on the [`AGENT`] agent type.
+async fn otlp_component(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    env: &Environment,
+    parameters: BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    let client = user.registry_service_client().await;
+    let otlp_grant_id = find_otlp_plugin_grant(&client, &env.id).await?;
+    info!("Found OTLP plugin grant: {otlp_grant_id:?}");
+
+    user.component(&env.id, "golem_it_agent_invocation_context_release")
+        .name("golem-it:agent-invocation-context")
+        .with_parametrized_plugin(AGENT, &otlp_grant_id, 0, parameters)
+        .store()
+        .await?;
+    Ok(())
+}
+
+/// Posts to `path` of the HTTP API on `domain`, in the trace `trace_id` under the external
+/// parent span `parent_span_id`, with `tracestate`. Returns the status and the body.
+pub async fn post_with_trace(
+    deps: &EnvBasedTestDependencies,
+    domain: &Domain,
+    path: &str,
+    trace_id: &TraceId,
+    parent_span_id: &SpanId,
+    tracestate: &str,
+) -> anyhow::Result<(StatusCode, String)> {
+    let response = Client::builder()
+        .build()?
+        .post(format!(
+            "http://localhost:{}{path}",
+            deps.worker_service().custom_request_port()
+        ))
+        .header("host", domain.0.clone())
+        .header("traceparent", format!("00-{trace_id}-{parent_span_id}-01"))
+        .header("tracestate", tracestate)
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await?;
+    info!("HTTP response: {status} - {body}");
+    Ok((status, body))
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -82,59 +141,26 @@ async fn otlp_basic_trace_export(
     jaeger: &DockerJaeger,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let client = user.registry_service_client().await;
     let (_, env) = user.app_and_env().await?;
-
-    let otlp_grant_id = find_otlp_plugin_grant(&client, &env.id).await?;
-    info!("Found OTLP plugin grant: {otlp_grant_id:?}");
-
-    let mut plugin_params = BTreeMap::new();
-    plugin_params.insert("endpoint".to_string(), jaeger.otlp_http_endpoint());
-
-    let _component = user
-        .component(&env.id, "golem_it_agent_invocation_context_release")
-        .name("golem-it:agent-invocation-context")
-        .with_parametrized_plugin("InvocationContextAgent", &otlp_grant_id, 0, plugin_params)
-        .store()
-        .await?;
-
-    let domain = user.register_domain(&env.id).await?;
-
-    let http_api_deployment_creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain: domain.clone(),
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("InvocationContextAgent".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
-
-    client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
-        .await?;
-
-    user.deploy_environment(env.id).await?;
+    otlp_component(
+        &user,
+        &env,
+        BTreeMap::from([("endpoint".to_string(), jaeger.otlp_http_endpoint())]),
+    )
+    .await?;
+    let domain = deploy_http_agent(&user, &env.id, AGENT).await?;
 
     let trace_id = TraceId::generate();
     let parent_span_id = SpanId::generate();
-
-    let http_client = Client::builder().build().unwrap();
-    let response = http_client
-        .post(format!(
-            "http://localhost:{}/otlp-test/test-path-1",
-            deps.worker_service().custom_request_port()
-        ))
-        .header("host", domain.0.clone())
-        .header("traceparent", format!("00-{trace_id}-{parent_span_id}-01"))
-        .header("tracestate", "test=value")
-        .send()
-        .await?;
-
-    let status = response.status();
-    let body = response.text().await?;
-    info!("HTTP response: {status} - {body}");
+    post_with_trace(
+        deps,
+        &domain,
+        "/otlp-test/test-path-1",
+        &trace_id,
+        &parent_span_id,
+        "test=value",
+    )
+    .await?;
 
     let jaeger_client = JaegerQueryClient::new(&jaeger.query_url());
 
@@ -143,25 +169,42 @@ async fn otlp_basic_trace_export(
 
     let parent_span_id_str = format!("{parent_span_id}");
     let external_parents = HashSet::from([parent_span_id_str.as_str()]);
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let mut complete_span_count = None;
-    let trace = loop {
-        if let Some(trace) = jaeger_client.get_trace(&jaeger_trace_id).await? {
-            let span_count = trace.spans.len();
-            if span_count >= 5 && trace.disconnected_spans(&external_parents).is_empty() {
-                if complete_span_count == Some(span_count) {
-                    break trace;
+    // A trace is complete when it has enough connected spans and two reads in a row return the
+    // same span count.
+    let complete_span_count = Mutex::new(None);
+    let trace = poll_until(
+        TRACE_TIMEOUT,
+        TRACE_POLL,
+        format!("complete trace {jaeger_trace_id}"),
+        || {
+            let (jaeger_client, jaeger_trace_id, external_parents, complete_span_count) = (
+                &jaeger_client,
+                &jaeger_trace_id,
+                &external_parents,
+                &complete_span_count,
+            );
+            async move {
+                let Some(trace) = jaeger_client.get_trace(jaeger_trace_id).await? else {
+                    return Ok(Err("no trace yet".to_string()));
+                };
+                let span_count = trace.spans.len();
+                let mut complete_span_count = complete_span_count.lock().unwrap();
+                if span_count >= MIN_TRACE_SPANS
+                    && trace.disconnected_spans(external_parents).is_empty()
+                {
+                    if *complete_span_count == Some(span_count) {
+                        return Ok(Ok(trace));
+                    }
+                    *complete_span_count = Some(span_count);
+                    Ok(Err(format!("{span_count} connected spans, not yet stable")))
+                } else {
+                    *complete_span_count = None;
+                    Ok(Err(format!("{span_count} spans, incomplete")))
                 }
-                complete_span_count = Some(span_count);
-            } else {
-                complete_span_count = None;
             }
-        }
-        if Instant::now() >= deadline {
-            anyhow::bail!("Timed out waiting for complete trace {jaeger_trace_id}");
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    };
+        },
+    )
+    .await?;
 
     info!("Found trace with {} spans", trace.spans.len());
 
@@ -211,61 +254,30 @@ async fn otlp_all_signals_export(
     otel_collector: &DockerOtelCollector,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let client = user.registry_service_client().await;
     let (_, env) = user.app_and_env().await?;
-
-    let otlp_grant_id = find_otlp_plugin_grant(&client, &env.id).await?;
-    info!("Found OTLP plugin grant: {otlp_grant_id:?}");
-
-    let mut plugin_params = BTreeMap::new();
-    plugin_params.insert("endpoint".to_string(), otel_collector.otlp_http_endpoint());
-    plugin_params.insert("signals".to_string(), "traces,logs,metrics".to_string());
-    plugin_params.insert("service-name-mode".to_string(), "agent-type".to_string());
-
-    let _component = user
-        .component(&env.id, "golem_it_agent_invocation_context_release")
-        .name("golem-it:agent-invocation-context")
-        .with_parametrized_plugin("InvocationContextAgent", &otlp_grant_id, 0, plugin_params)
-        .store()
-        .await?;
-
-    let domain = user.register_domain(&env.id).await?;
-
-    let http_api_deployment_creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain: domain.clone(),
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("InvocationContextAgent".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
-
-    client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
-        .await?;
-
-    user.deploy_environment(env.id).await?;
+    otlp_component(
+        &user,
+        &env,
+        BTreeMap::from([
+            ("endpoint".to_string(), otel_collector.otlp_http_endpoint()),
+            ("signals".to_string(), "traces,logs,metrics".to_string()),
+            ("service-name-mode".to_string(), "agent-type".to_string()),
+        ]),
+    )
+    .await?;
+    let domain = deploy_http_agent(&user, &env.id, AGENT).await?;
 
     let trace_id = TraceId::generate();
     let parent_span_id = SpanId::generate();
-
-    let http_client = Client::builder().build().unwrap();
-    let response = http_client
-        .post(format!(
-            "http://localhost:{}/otlp-test/test-path-1",
-            deps.worker_service().custom_request_port()
-        ))
-        .header("host", domain.0.clone())
-        .header("traceparent", format!("00-{trace_id}-{parent_span_id}-01"))
-        .header("tracestate", "test=value")
-        .send()
-        .await?;
-
-    let status = response.status();
-    let body = response.text().await?;
-    info!("HTTP response: {status} - {body}");
+    let (status, body) = post_with_trace(
+        deps,
+        &domain,
+        "/otlp-test/test-path-1",
+        &trace_id,
+        &parent_span_id,
+        "test=value",
+    )
+    .await?;
     assert!(
         status.is_success(),
         "HTTP invocation failed: {status} - {body}"
@@ -275,7 +287,7 @@ async fn otlp_all_signals_export(
 
     let trace_id = trace_id.to_string();
     let parent_span_id = parent_span_id.to_string();
-    let traces = wait_for_otlp_traces(output_dir, Duration::from_secs(90), |records| {
+    let traces = wait_for_otlp_traces(output_dir, EXPORT_TIMEOUT, |records| {
         invocation_context_trace_ready(records, &trace_id, &parent_span_id)
     })
     .await?;
@@ -287,11 +299,39 @@ async fn otlp_all_signals_export(
         .iter()
         .map(|record| record.span.span_id.as_str())
         .collect();
+    assert_trace_shape(&trace, &span_ids, &parent_span_id)?;
 
-    for record in &trace {
+    info!("Waiting for OTLP log records");
+    let logs = wait_for_otlp_logs_matching(output_dir, EXPORT_TIMEOUT, |records| {
+        records
+            .iter()
+            .filter(|record| log_body(record).is_some_and(|body| body.contains("Sending context")))
+            .count()
+            >= 3
+    })
+    .await?;
+    info!("Collected {} OTLP log records", logs.len());
+    assert_logs_correlated(&logs, &trace_id, &span_ids);
+
+    info!("Waiting for OTLP metric records");
+    let metrics = wait_for_otlp_metrics(output_dir, MIN_METRIC_RECORDS, EXPORT_TIMEOUT).await?;
+    info!("Collected {} OTLP metric records", metrics.len());
+    assert_expected_metrics(&metrics);
+
+    Ok(())
+}
+
+/// Checks the resource, status, duration, trace state and parent of every exported span of the
+/// trace, and the custom and RPC spans that the invocation creates.
+fn assert_trace_shape(
+    trace: &[&OtlpTraceRecord],
+    span_ids: &HashSet<&str>,
+    parent_span_id: &str,
+) -> anyhow::Result<()> {
+    for record in trace {
         assert_eq!(
             attribute(&record.resource.attributes, "service.name"),
-            Some("InvocationContextAgent")
+            Some(AGENT)
         );
         assert!(
             attribute(&record.resource.attributes, "golem.agent.id")
@@ -300,7 +340,7 @@ async fn otlp_all_signals_export(
         );
         assert_eq!(
             attribute(&record.resource.attributes, "golem.agent.type"),
-            Some("InvocationContextAgent")
+            Some(AGENT)
         );
         assert_ne!(
             record.span.status.as_ref().map(|status| status.code),
@@ -363,18 +403,12 @@ async fn otlp_all_signals_export(
         );
         assert!(attribute(&rpc.span.attributes, "function_name").is_some());
     }
+    Ok(())
+}
 
-    info!("Waiting for OTLP log records");
-    let logs = wait_for_otlp_logs_matching(output_dir, Duration::from_secs(90), |records| {
-        records
-            .iter()
-            .filter(|record| log_body(record).is_some_and(|body| body.contains("Sending context")))
-            .count()
-            >= 3
-    })
-    .await?;
-    info!("Collected {} OTLP log records", logs.len());
-
+/// Checks that the guest's stdout reaches the exported logs, and that each persisted
+/// "Sending context" log carries the trace and a span of it.
+fn assert_logs_correlated(logs: &[OtlpLogRecord], trace_id: &str, span_ids: &HashSet<&str>) {
     let has_sending_context = logs.iter().any(|r| {
         r.body
             .as_ref()
@@ -398,7 +432,7 @@ async fn otlp_all_signals_export(
         .iter()
         .filter(|record| log_body(record).is_some_and(|body| body.contains("Sending context")))
     {
-        assert_eq!(log.trace_id.as_deref(), Some(trace_id.as_str()));
+        assert_eq!(log.trace_id.as_deref(), Some(trace_id));
         assert!(
             log.span_id
                 .as_deref()
@@ -406,14 +440,10 @@ async fn otlp_all_signals_export(
             "persisted log was not correlated with its emit-time span: {log:?}"
         );
     }
+}
 
-    // Wait for metric records — the invocation produces many metrics from
-    // Create, AgentInvocationStarted/Finished, Start/End (real host calls),
-    // GrowMemory, Log entries.
-    info!("Waiting for OTLP metric records");
-    let metrics = wait_for_otlp_metrics(output_dir, 5, Duration::from_secs(90)).await?;
-    info!("Collected {} OTLP metric records", metrics.len());
-
+/// Checks that the invocation, host call and log metrics are exported.
+fn assert_expected_metrics(metrics: &[OtlpMetricRecord]) {
     let metric_names: HashSet<&str> = metrics.iter().map(|m| m.name.as_str()).collect();
     info!("Unique metric names: {metric_names:?}");
 
@@ -429,8 +459,6 @@ async fn otlp_all_signals_export(
             "Expected metric '{expected}' not found. Got: {metric_names:?}"
         );
     }
-
-    Ok(())
 }
 
 fn invocation_context_trace_ready(
@@ -535,8 +563,6 @@ fn attribute<'a>(attributes: &'a [OtlpKeyValue], key: &str) -> Option<&'a str> {
         .and_then(|value| value.string_value.as_deref())
 }
 
-fn log_body(
-    record: &golem_test_framework::components::otel_collector::OtlpLogRecord,
-) -> Option<&str> {
+fn log_body(record: &OtlpLogRecord) -> Option<&str> {
     record.body.as_ref()?.string_value.as_deref()
 }

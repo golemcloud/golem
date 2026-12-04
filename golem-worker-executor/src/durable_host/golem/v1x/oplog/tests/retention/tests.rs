@@ -59,12 +59,20 @@ async fn only_a_batch_that_read_moves_a_guest_search() {
             assert_eq!(search.last_oplog_index, None);
             assert_eq!(
                 guest_search_start(
-                    oplog.service.clone(),
-                    &oplog.owned_agent_id,
-                    AgentMode::Durable,
                     at(5),
                     search.next_oplog_index,
                     search.continued(),
+                    |start| async move {
+                        crate::model::public_oplog::find_component_revision_at(
+                            oplog.service.clone(),
+                            &oplog.owned_agent_id,
+                            AgentMode::Durable,
+                            at(5),
+                            start,
+                        )
+                        .await
+                        .map_err(|error| error.to_string())
+                    },
                 )
                 .await,
                 Ok((idx(5), ComponentRevision::INITIAL))
@@ -113,10 +121,12 @@ fn a_get_oplog_read_continues_from_a_revision_only_after_a_chunk() {
         10,
     );
     assert_eq!(entry.continued(), None);
-    entry.update(
-        OplogIndex::from_u64(4),
-        ComponentRevision::try_from(2u64).unwrap(),
-    );
+    entry.apply(&HostResponseGolemApiOplogChunk {
+        result: Ok(None),
+        next_oplog_index: OplogIndex::from_u64(4),
+        current_component_revision: ComponentRevision::try_from(2u64).unwrap(),
+        last_oplog_index: None,
+    });
     assert_eq!(
         entry.continued(),
         Some(ComponentRevision::try_from(2u64).unwrap())

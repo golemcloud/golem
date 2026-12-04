@@ -15,11 +15,12 @@
 //! Composite value types round-trip through the invocation wire for the Go SDK:
 //! a list + optional argument in, and a list out.
 
+use super::go_agent;
 use crate::Tracing;
-use golem_common::{agent_key, data_value};
+use golem_common::data_value;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, WorkerExecutorTestDependencies,
 };
 use std::collections::HashMap;
 use test_r::{inherit_test_dep, test, timeout};
@@ -41,55 +42,48 @@ async fn go_rich_types_round_trip(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("RichAgent", "go-rich-1");
-    executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let rich = go_agent(&test, "RichAgent", "go-rich-1", HashMap::new()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     // list + Some(option) in.
     let described = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<String>(
             &component,
-            &agent_id,
+            &rich.key,
             "describe",
             data_value!(
                 vec!["a".to_string(), "b".to_string()],
                 Some("hi".to_string())
             ),
         )
-        .await?
-        .into_typed::<String>()?;
+        .await?;
     assert_eq!(described, "tags=a,b note=hi");
 
     // empty list + None option.
     let empty = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<String>(
             &component,
-            &agent_id,
+            &rich.key,
             "describe",
             data_value!(Vec::<String>::new(), Option::<String>::None),
         )
-        .await?
-        .into_typed::<String>()?;
+        .await?;
     assert_eq!(empty, "tags= note=none");
 
     // list out.
     let repeated = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<String>>(
             &component,
-            &agent_id,
+            &rich.key,
             "repeat",
             data_value!("x".to_string(), 3i64),
         )
-        .await?
-        .into_typed::<Vec<String>>()?;
+        .await?;
     assert_eq!(
         repeated,
         vec!["x".to_string(), "x".to_string(), "x".to_string()]

@@ -23,23 +23,49 @@ use golem_common::model::oplog::{LogLevel, OplogEntry, OplogIndex};
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{AgentId, OwnedAgentId, RetryConfig, ScanCursor};
 use golem_service_base::config::{S3BlobStorageConfig, S3BlobStorageCredentialsConfig};
+use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use golem_service_base::storage::blob::{
-    BlobMetadata, BlobRangeStream, BlobStorage, BlobStorageBackend, BlobStorageNamespace,
-    ExistsResult, ListedBlob, NormalizedBlobPath, PutIfAbsent, agent_path_segment, s3,
+    BlobMetadata, BlobRangeStream, BlobStorage, BlobStorageNamespace, ExistsResult, ListedBlob,
+    NormalizedBlobPath, agent_path_segment, s3,
 };
 use golem_test_framework::components::s3::{DockerRustFs, S3Server};
 use golem_worker_executor::services::oplog::{BlobOplogArchiveService, OplogArchiveService};
+use golem_worker_executor::storage::indexed::IndexedStorage;
 use golem_worker_executor::storage::indexed::memory::InMemoryIndexedStorage;
-use golem_worker_executor_test_utils::WorkerExecutorTestDependencies;
+use golem_worker_executor_test_utils::{
+    BlobStorageDecorator, BlobStorageInner, DecoratedBlobStorage, WorkerExecutorTestDependencies,
+};
 use pretty_assertions::assert_eq;
 use std::collections::BTreeSet;
-use std::fmt::Debug;
+use std::fmt::{Debug, Formatter};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use test_r::{define_matrix_dimension, inherit_test_dep, test, test_dep};
 use tokio::sync::Mutex;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
+
+/// A scan page that holds every agent of a test.
+const PAGE: u64 = 100;
+
+fn log_entry(message: &str) -> OplogEntry {
+    OplogEntry::log(
+        None,
+        LogLevel::Debug,
+        "test".to_string(),
+        message.to_string(),
+        None,
+    )
+}
+
+fn archive_service(
+    blob_storage: Arc<dyn BlobStorage + Send + Sync>,
+    indexed_storage: Arc<dyn IndexedStorage + Send + Sync>,
+    level: usize,
+) -> BlobOplogArchiveService {
+    BlobOplogArchiveService::new(blob_storage, indexed_storage, level, RetryConfig::default())
+}
 
 #[async_trait]
 trait GetBlobStorage: Debug + Send + Sync {
@@ -49,7 +75,7 @@ trait GetBlobStorage: Debug + Send + Sync {
 struct InMemoryTest;
 
 impl Debug for InMemoryTest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "InMemoryTest")
     }
 }
@@ -57,7 +83,7 @@ impl Debug for InMemoryTest {
 #[async_trait]
 impl GetBlobStorage for InMemoryTest {
     async fn get_blob_storage(&self) -> Arc<dyn BlobStorage + Send + Sync> {
-        Arc::new(golem_service_base::storage::blob::memory::InMemoryBlobStorage::new())
+        Arc::new(InMemoryBlobStorage::new())
     }
 }
 
@@ -77,7 +103,7 @@ pub(crate) struct S3Test {
 }
 
 impl Debug for S3Test {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "S3Test")
     }
 }
@@ -199,16 +225,7 @@ async fn append_worker(
         .await
         .unwrap();
     archive
-        .append(&[(
-            OplogIndex::INITIAL,
-            OplogEntry::log(
-                None,
-                LogLevel::Debug,
-                "test".to_string(),
-                "test".to_string(),
-                None,
-            ),
-        )])
+        .append(&[(OplogIndex::INITIAL, log_entry("test"))])
         .await
         .unwrap();
 }
@@ -250,12 +267,7 @@ async fn blob_archive_scan_for_type_filters_by_mode(
     let blob_storage = storage.get_blob_storage().await;
 
     // `compressed_oplog_buckets[0]` ("oplog-archive-1") corresponds to level 0.
-    let service = BlobOplogArchiveService::new(
-        blob_storage,
-        Arc::new(InMemoryIndexedStorage::new()),
-        0,
-        RetryConfig::default(),
-    );
+    let service = archive_service(blob_storage, Arc::new(InMemoryIndexedStorage::new()), 0);
 
     let environment_id = EnvironmentId::new();
     let type_id = TypeId::try_from(7u32).unwrap();
@@ -288,7 +300,7 @@ async fn blob_archive_scan_for_type_filters_by_mode(
             &environment_id,
             type_id,
             Some(AgentMode::Ephemeral),
-            100
+            PAGE
         )
         .await,
         expected_ephemeral
@@ -299,72 +311,72 @@ async fn blob_archive_scan_for_type_filters_by_mode(
             &environment_id,
             type_id,
             Some(AgentMode::Durable),
-            100
+            PAGE
         )
         .await,
         expected_durable
     );
     assert_eq!(
-        drain(&service, &environment_id, type_id, None, 100).await,
+        drain(&service, &environment_id, type_id, None, PAGE).await,
         expected_both
     );
     assert_eq!(
         drain(&service, &environment_id, type_id, None, 2).await,
-        expected_both
+        expected_both,
+        "a scan in pages of two finds the same agents"
     );
 
     // A type with no archived workers yields an empty scan.
     let empty_type_id = TypeId::try_from(8u32).unwrap();
     assert_eq!(
-        drain(&service, &environment_id, empty_type_id, None, 100).await,
+        drain(&service, &environment_id, empty_type_id, None, PAGE).await,
         Vec::<OwnedAgentId>::new()
     );
 }
 
-/// A blob storage that counts the calls that read `inner`: reads of a blob or of its metadata,
+/// Counts the calls that read the S3 storage it decorates: reads of a blob or of its metadata,
 /// `exists`, and listings.
-#[derive(Debug)]
-struct ReadCounting<B> {
-    inner: B,
+#[derive(Debug, Default)]
+struct ReadCounter {
     reads: AtomicUsize,
 }
 
-impl<B> ReadCounting<B> {
-    fn read(&self) -> &B {
+impl ReadCounter {
+    fn read(&self) {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        &self.inner
     }
 }
 
 #[async_trait]
-impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
+impl BlobStorageDecorator<s3::S3BlobStorage> for ReadCounter {
     async fn get_raw_at(
         &self,
+        inner: &s3::S3BlobStorage,
         target_label: &'static str,
         op_label: &'static str,
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<Option<Vec<u8>>> {
-        self.read()
-            .get_raw_at(target_label, op_label, namespace, path)
-            .await
+        self.read();
+        BlobStorageInner::get_raw_at(inner, target_label, op_label, namespace, path).await
     }
 
     async fn get_stream_at(
         &self,
+        inner: &s3::S3BlobStorage,
         target_label: &'static str,
         op_label: &'static str,
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<Option<futures::stream::BoxStream<'static, anyhow::Result<bytes::Bytes>>>>
     {
-        self.read()
-            .get_stream_at(target_label, op_label, namespace, path)
-            .await
+        self.read();
+        BlobStorageInner::get_stream_at(inner, target_label, op_label, namespace, path).await
     }
 
     async fn get_range_stream_at(
         &self,
+        inner: &s3::S3BlobStorage,
         target_label: &'static str,
         op_label: &'static str,
         namespace: BlobStorageNamespace,
@@ -372,13 +384,22 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
         offset: u64,
         length: u64,
     ) -> anyhow::Result<Option<BlobRangeStream>> {
-        self.read()
-            .get_range_stream_at(target_label, op_label, namespace, path, offset, length)
-            .await
+        self.read();
+        BlobStorageInner::get_range_stream_at(
+            inner,
+            target_label,
+            op_label,
+            namespace,
+            path,
+            offset,
+            length,
+        )
+        .await
     }
 
     async fn get_raw_slice_at(
         &self,
+        inner: &s3::S3BlobStorage,
         target_label: &'static str,
         op_label: &'static str,
         namespace: BlobStorageNamespace,
@@ -386,152 +407,77 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
         start: u64,
         end: u64,
     ) -> anyhow::Result<Option<Vec<u8>>> {
-        self.read()
-            .get_raw_slice_at(target_label, op_label, namespace, path, start, end)
-            .await
+        self.read();
+        BlobStorageInner::get_raw_slice_at(
+            inner,
+            target_label,
+            op_label,
+            namespace,
+            path,
+            start,
+            end,
+        )
+        .await
     }
 
     async fn get_metadata_at(
         &self,
+        inner: &s3::S3BlobStorage,
         target_label: &'static str,
         op_label: &'static str,
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<Option<BlobMetadata>> {
-        self.read()
-            .get_metadata_at(target_label, op_label, namespace, path)
-            .await
-    }
-
-    async fn put_raw_at(
-        &self,
-        target_label: &'static str,
-        op_label: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-        data: &[u8],
-    ) -> anyhow::Result<()> {
-        self.inner
-            .put_raw_at(target_label, op_label, namespace, path, data)
-            .await
-    }
-
-    async fn put_raw_if_absent_at(
-        &self,
-        target_label: &'static str,
-        op_label: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-        data: &[u8],
-    ) -> anyhow::Result<PutIfAbsent> {
-        self.inner
-            .put_raw_if_absent_at(target_label, op_label, namespace, path, data)
-            .await
-    }
-
-    async fn delete_at(
-        &self,
-        target_label: &'static str,
-        op_label: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .delete_at(target_label, op_label, namespace, path)
-            .await
-    }
-
-    async fn delete_many_at(
-        &self,
-        target_label: &'static str,
-        op_label: &'static str,
-        namespace: BlobStorageNamespace,
-        paths: &[NormalizedBlobPath<'_>],
-    ) -> anyhow::Result<()> {
-        self.inner
-            .delete_many_at(target_label, op_label, namespace, paths)
-            .await
-    }
-
-    async fn create_dir_at(
-        &self,
-        target_label: &'static str,
-        op_label: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .create_dir_at(target_label, op_label, namespace, path)
-            .await
+        self.read();
+        BlobStorageInner::get_metadata_at(inner, target_label, op_label, namespace, path).await
     }
 
     async fn list_dir_at(
         &self,
+        inner: &s3::S3BlobStorage,
         target_label: &'static str,
         op_label: &'static str,
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
-    ) -> anyhow::Result<Vec<std::path::PathBuf>> {
-        self.read()
-            .list_dir_at(target_label, op_label, namespace, path)
-            .await
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        self.read();
+        BlobStorageInner::list_dir_at(inner, target_label, op_label, namespace, path).await
     }
 
     async fn list_blobs_below_at(
         &self,
+        inner: &s3::S3BlobStorage,
         target_label: &'static str,
         op_label: &'static str,
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<Box<[ListedBlob]>> {
-        self.read()
-            .list_blobs_below_at(target_label, op_label, namespace, path)
-            .await
-    }
-
-    async fn delete_dir_at(
-        &self,
-        target_label: &'static str,
-        op_label: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-    ) -> anyhow::Result<Option<u64>> {
-        self.inner
-            .delete_dir_at(target_label, op_label, namespace, path)
-            .await
+        self.read();
+        BlobStorageInner::list_blobs_below_at(inner, target_label, op_label, namespace, path).await
     }
 
     async fn exists_at(
         &self,
+        inner: &s3::S3BlobStorage,
         target_label: &'static str,
         op_label: &'static str,
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<ExistsResult> {
-        self.read()
-            .exists_at(target_label, op_label, namespace, path)
-            .await
+        self.read();
+        BlobStorageInner::exists_at(inner, target_label, op_label, namespace, path).await
     }
 
-    async fn copy_between_at(
+    /// The S3 backend deletes many objects in one request.
+    async fn delete_many_at(
         &self,
+        inner: &s3::S3BlobStorage,
         target_label: &'static str,
         op_label: &'static str,
-        from_namespace: BlobStorageNamespace,
-        from: &NormalizedBlobPath<'_>,
-        to_namespace: BlobStorageNamespace,
-        to: &NormalizedBlobPath<'_>,
-    ) -> anyhow::Result<bool> {
-        self.inner
-            .copy_between_at(
-                target_label,
-                op_label,
-                from_namespace,
-                from,
-                to_namespace,
-                to,
-            )
-            .await
+        namespace: BlobStorageNamespace,
+        paths: &[NormalizedBlobPath<'_>],
+    ) -> anyhow::Result<()> {
+        BlobStorageInner::delete_many_at(inner, target_label, op_label, namespace, paths).await
     }
 }
 
@@ -543,10 +489,10 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
 async fn an_unlisted_blob_object_is_never_read_on_s3() {
     // The test keeps the RustFS container of the storage until it ends.
     let s3 = new_s3_test();
-    let storage = Arc::new(ReadCounting {
-        inner: s3.s3_storage().await,
-        reads: AtomicUsize::new(0),
-    });
+    let storage = Arc::new(DecoratedBlobStorage::new(
+        Arc::new(ReadCounter::default()),
+        Arc::new(s3.s3_storage().await),
+    ));
     let owned_agent_id = crate::fresh_owned_agent_id();
     let environment_id = owned_agent_id.environment_id;
     let agent_id = owned_agent_id.agent_id;
@@ -560,17 +506,12 @@ async fn an_unlisted_blob_object_is_never_read_on_s3() {
                 agent_mode: AgentMode::Durable,
                 level: 0,
             },
-            &std::path::Path::new(&agent_path_segment(&agent_id)).join("2"),
+            &Path::new(&agent_path_segment(&agent_id)).join("2"),
             b"not-an-oplog-chunk",
         )
         .await
         .unwrap();
-    let service = BlobOplogArchiveService::new(
-        storage.clone(),
-        Arc::new(InMemoryIndexedStorage::new()),
-        0,
-        RetryConfig::default(),
-    );
+    let service = archive_service(storage.clone(), Arc::new(InMemoryIndexedStorage::new()), 0);
 
     let exists = service
         .exists(&owned_agent_id, AgentMode::Durable)
@@ -584,11 +525,10 @@ async fn an_unlisted_blob_object_is_never_read_on_s3() {
     let read = archive.read_source(OplogIndex::INITIAL, 2).await.unwrap();
     let reads_before_a_chunk = storage.reads.load(Ordering::SeqCst);
 
-    let log = || OplogEntry::log(None, LogLevel::Debug, "test".into(), "test".into(), None);
     archive
         .append(&[
-            (OplogIndex::INITIAL, log()),
-            (OplogIndex::from_u64(2), log()),
+            (OplogIndex::INITIAL, log_entry("test")),
+            (OplogIndex::from_u64(2), log_entry("test")),
         ])
         .await
         .unwrap();
@@ -601,18 +541,37 @@ async fn an_unlisted_blob_object_is_never_read_on_s3() {
         .unwrap();
 
     assert_eq!(
-        (
+        ArchiveProbe {
             exists,
             length,
-            read.len(),
+            read: read.len(),
             reads_before_a_chunk,
-            appended.len()
-        ),
-        (false, 0, 0, 0, 2)
+            appended: appended.len(),
+        },
+        ArchiveProbe {
+            exists: false,
+            length: 0,
+            read: 0,
+            reads_before_a_chunk: 0,
+            appended: 2,
+        },
+        "the unlisted object is neither found nor read, and an append after it is read back"
     );
     // The chunk that the manifest names is read through the same storage, so the count of zero
     // above is a count of the reads of the archive.
     assert!(storage.reads.load(Ordering::SeqCst) > 0);
+}
+
+/// What `an_unlisted_blob_object_is_never_read_on_s3` observes of the archive: whether it exists,
+/// its length, the entries read before and after an append, and the storage reads before the
+/// archive has a chunk.
+#[derive(Debug, PartialEq)]
+struct ArchiveProbe {
+    exists: bool,
+    length: u64,
+    read: usize,
+    reads_before_a_chunk: usize,
+    appended: usize,
 }
 
 /// Gives the messages of the first `count` log entries of the durable agent in the archive. A read
@@ -649,30 +608,14 @@ async fn each_level_of_the_compressed_oplog_keeps_its_own_chunks(
 ) {
     let blob_storage = storage.get_blob_storage().await;
     let indexed_storage = Arc::new(InMemoryIndexedStorage::new());
-    let level = |level| {
-        BlobOplogArchiveService::new(
-            blob_storage.clone(),
-            indexed_storage.clone(),
-            level,
-            RetryConfig::default(),
-        )
-    };
+    let level = |level| archive_service(blob_storage.clone(), indexed_storage.clone(), level);
     let (first, second) = (level(0), level(1));
     let owned_agent_id = crate::fresh_owned_agent_id();
-    let log = |message: &str| {
-        OplogEntry::log(
-            None,
-            LogLevel::Debug,
-            "test".to_string(),
-            message.to_string(),
-            None,
-        )
-    };
     first
         .open(&owned_agent_id, AgentMode::Durable, None)
         .await
         .unwrap()
-        .append(&[(OplogIndex::INITIAL, log("first"))])
+        .append(&[(OplogIndex::INITIAL, log_entry("first"))])
         .await
         .unwrap();
     second
@@ -680,8 +623,8 @@ async fn each_level_of_the_compressed_oplog_keeps_its_own_chunks(
         .await
         .unwrap()
         .append(&[
-            (OplogIndex::INITIAL, log("second")),
-            (OplogIndex::from_u64(2), log("other")),
+            (OplogIndex::INITIAL, log_entry("second")),
+            (OplogIndex::from_u64(2), log_entry("other")),
         ])
         .await
         .unwrap();
@@ -708,7 +651,8 @@ async fn each_level_of_the_compressed_oplog_keeps_its_own_chunks(
         (
             vec!["first".to_string()],
             vec!["second".to_string(), "other".to_string()]
-        )
+        ),
+        "each level reads back its own chunks"
     );
     assert_eq!(
         after_delete,
@@ -716,6 +660,7 @@ async fn each_level_of_the_compressed_oplog_keeps_its_own_chunks(
             Vec::<String>::new(),
             vec!["second".to_string(), "other".to_string()],
             true
-        )
+        ),
+        "a delete at level 0 keeps the chunks of level 1"
     );
 }

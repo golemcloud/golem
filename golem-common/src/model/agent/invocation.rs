@@ -683,7 +683,7 @@ pub enum AgentInvocationResult {
         error: Option<String>,
     },
     SaveSnapshot {
-        snapshot: RawSnapshotData,
+        snapshot: Result<RawSnapshotData, String>,
     },
     ProcessOplogEntries {
         error: Option<String>,

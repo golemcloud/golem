@@ -18,6 +18,7 @@
 use golem_client::api::InvocationClient;
 use golem_client::model::CompleteParameters;
 use golem_common::model::agent::AgentTypeName;
+use golem_common::model::api::error_code;
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::{AgentId, IdempotencyKey, PromiseId};
 use golem_common::{agent_key, data_value};
@@ -158,13 +159,14 @@ async fn a_denied_agent_id_gets_the_answer_of_an_unknown_agent_id(
     let unknown = AgentId::random(counter_type);
 
     let unknown_to_owner = get_agent(&owner, environment, &unknown).await?;
-    assert_eq!(unknown_to_owner.status, StatusCode::NOT_FOUND);
-
     let unknown_to_stranger = get_agent(&stranger, environment, &unknown).await?;
+    let denied = get_agent(&stranger, environment, &existing).await?;
+
+    // An unknown agent ID is not found, with the same answer to the owner and to a stranger.
+    assert_eq!(unknown_to_owner.status, StatusCode::NOT_FOUND);
     assert_eq!(unknown_to_stranger, unknown_to_owner);
 
     // The denied answer differs from the unknown one only in the ID that the request named.
-    let denied = get_agent(&stranger, environment, &existing).await?;
     let denied_with_the_unknown_id = Received {
         body: denied
             .body
@@ -217,21 +219,26 @@ async fn a_denied_invocation_id_gets_the_answer_of_an_unknown_invocation_id(
 
     for cancel in [false, true] {
         let unknown_to_owner = invocation(&owner, &environment, &unknown, cancel).await?;
+        let unknown_to_stranger = invocation(&stranger, &environment, &unknown, cancel).await?;
+        let denied = invocation(&stranger, &environment, &existing, cancel).await?;
+
+        // An unknown invocation ID is not found as an invocation, with the same answer to the
+        // owner and to a stranger.
         assert_eq!(
             unknown_to_owner.status,
             StatusCode::NOT_FOUND,
             "cancel={cancel}"
         );
         assert!(
-            unknown_to_owner.body.contains("INVOCATION_NOT_FOUND"),
+            unknown_to_owner
+                .body
+                .contains(error_code::INVOCATION_NOT_FOUND),
             "cancel={cancel}: {}",
             unknown_to_owner.body
         );
-        let unknown_to_stranger = invocation(&stranger, &environment, &unknown, cancel).await?;
         assert_eq!(unknown_to_stranger, unknown_to_owner, "cancel={cancel}");
 
         // The denied answer differs from the unknown one only in the ID that the request named.
-        let denied = invocation(&stranger, &environment, &existing, cancel).await?;
         let denied_with_the_unknown_id = Received {
             body: denied.body.replace(&existing, &unknown),
             ..denied
@@ -279,17 +286,22 @@ async fn a_denied_promise_id_gets_the_answer_of_an_unknown_promise_id(
     };
 
     let unknown_to_owner = complete(&owner, &environment, &unknown).await?;
+    let unknown_to_stranger = complete(&stranger, &environment, &unknown).await?;
+    let denied = complete(&stranger, &environment, &existing).await?;
+
+    // An unknown promise ID is not found as a promise, with the same answer to the owner and to
+    // a stranger.
     assert_eq!(unknown_to_owner.status, StatusCode::NOT_FOUND);
     assert!(
-        unknown_to_owner.body.contains("PROMISE_NOT_FOUND"),
+        unknown_to_owner
+            .body
+            .contains(error_code::PROMISE_NOT_FOUND),
         "{}",
         unknown_to_owner.body
     );
-    let unknown_to_stranger = complete(&stranger, &environment, &unknown).await?;
     assert_eq!(unknown_to_stranger, unknown_to_owner);
 
     // The denied answer differs from the unknown one only in the ID that the request named.
-    let denied = complete(&stranger, &environment, &existing).await?;
     let denied_with_the_unknown_id = Received {
         body: denied
             .body

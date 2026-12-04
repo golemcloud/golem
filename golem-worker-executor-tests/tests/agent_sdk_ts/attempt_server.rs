@@ -15,10 +15,9 @@
 use axum::Router;
 use axum::extract::State;
 use axum::routing::{get, post};
+use golem_test_framework::local_http::LocalHttpServer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::net::TcpListener;
-use tracing::Instrument;
 
 #[derive(Clone)]
 struct AttemptCounterState {
@@ -41,7 +40,15 @@ async fn attempt_handler(State(state): State<AttemptCounterState>) -> axum::resp
     }
 }
 
-pub(crate) async fn start_attempt_counter_server(fail_count: usize) -> (u16, Arc<AtomicUsize>) {
+/// A server whose `/attempt` and `/attempt-post` routes fail the first `fail_count` requests
+/// with 500 and then answer 200. `counter` counts the requests of both routes.
+pub(crate) struct AttemptCounterServer {
+    pub port: u16,
+    pub counter: Arc<AtomicUsize>,
+    _server: LocalHttpServer,
+}
+
+pub(crate) async fn start_attempt_counter_server(fail_count: usize) -> AttemptCounterServer {
     let counter = Arc::new(AtomicUsize::new(0));
     let state = AttemptCounterState {
         counter: counter.clone(),
@@ -51,15 +58,12 @@ pub(crate) async fn start_attempt_counter_server(fail_count: usize) -> (u16, Arc
         .route("/attempt", get(attempt_handler))
         .route("/attempt-post", post(attempt_post_handler))
         .with_state(state);
-    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(
-        async move {
-            axum::serve(listener, app).await.unwrap();
-        }
-        .in_current_span(),
-    );
-    (port, counter)
+    let server = LocalHttpServer::serve(app).await.unwrap();
+    AttemptCounterServer {
+        port: server.port(),
+        counter,
+        _server: server,
+    }
 }
 
 /// POST counterpart of `attempt_handler` that mirrors the user's

@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "agent_config/context.rs"]
+mod context;
 #[path = "agent_config/shared_agent_config_live_mutation.rs"]
 mod shared_agent_config_live_mutation;
 
-use convert_case::ccase;
+use context::{RustTestContext, TestContext, TsTestContext};
 use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use golem_test_framework::config::{
     DbType, EnvBasedTestDependencies, EnvBasedTestDependenciesConfig, TestDependencies,
@@ -41,77 +43,13 @@ matrix_suite!(
     EnvBasedTestDependencies
 );
 
-trait TestContext: std::fmt::Debug + Send + Sync {
-    fn test_component_file(&self) -> &'static str;
-    fn test_component_name(&self) -> &'static str;
-    fn agent_method_name(&self) -> &'static str;
-    fn create_replay_gate_method_name(&self) -> &'static str;
-    fn reveal_secret_then_await_replay_gate_method_name(&self) -> &'static str;
-    fn reveal_held_secret_across_replay_gates_method_name(&self) -> &'static str;
-    fn case_config_path_segment(&self, segment: &str) -> String;
-}
-
 #[test_dep(scope = PerWorker, tagged_as = "ts")]
 fn test_context_ts() -> Arc<dyn TestContext> {
-    #[derive(Debug)]
-    struct TsTestContext;
-
-    impl TestContext for TsTestContext {
-        fn test_component_file(&self) -> &'static str {
-            "golem_it_agent_sdk_ts"
-        }
-        fn test_component_name(&self) -> &'static str {
-            "golem-it:agent-sdk-ts"
-        }
-        fn agent_method_name(&self) -> &'static str {
-            "echoLocalConfig"
-        }
-        fn create_replay_gate_method_name(&self) -> &'static str {
-            "createReplayGate"
-        }
-        fn reveal_secret_then_await_replay_gate_method_name(&self) -> &'static str {
-            "revealSecretThenAwaitReplayGate"
-        }
-        fn reveal_held_secret_across_replay_gates_method_name(&self) -> &'static str {
-            "revealHeldSecretAcrossReplayGates"
-        }
-        fn case_config_path_segment(&self, segment: &str) -> String {
-            ccase!(kebab -> camel, segment)
-        }
-    }
-
     Arc::new(TsTestContext)
 }
 
 #[test_dep(scope = PerWorker, tagged_as = "rust")]
 fn test_context_rust() -> Arc<dyn TestContext> {
-    #[derive(Debug)]
-    struct RustTestContext;
-
-    impl TestContext for RustTestContext {
-        fn test_component_file(&self) -> &'static str {
-            "golem_it_agent_sdk_rust_release"
-        }
-        fn test_component_name(&self) -> &'static str {
-            "golem-it:agent-sdk-rust"
-        }
-        fn agent_method_name(&self) -> &'static str {
-            "echo_local_config"
-        }
-        fn create_replay_gate_method_name(&self) -> &'static str {
-            "create_replay_gate"
-        }
-        fn reveal_secret_then_await_replay_gate_method_name(&self) -> &'static str {
-            "reveal_secret_then_await_replay_gate"
-        }
-        fn reveal_held_secret_across_replay_gates_method_name(&self) -> &'static str {
-            "reveal_held_secret_across_replay_gates"
-        }
-        fn case_config_path_segment(&self, segment: &str) -> String {
-            ccase!(kebab -> snake, segment)
-        }
-    }
-
     Arc::new(RustTestContext)
 }
 

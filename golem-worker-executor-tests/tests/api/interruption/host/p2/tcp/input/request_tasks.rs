@@ -1,4 +1,6 @@
 use super::*;
+use anyhow::Context as _;
+use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, spin_until};
 
 pub(super) type RequestTask<T> = Option<AbortOnDropHandle<T>>;
 
@@ -8,7 +10,7 @@ pub(super) fn request_is_finished<T>(task: &RequestTask<T>) -> bool {
 
 pub(super) async fn join_request<T>(task: &mut RequestTask<T>, label: &str) -> anyhow::Result<T> {
     let joined = tokio::time::timeout(
-        Duration::from_secs(10),
+        GATE_TIMEOUT,
         task.as_mut().context("request task already joined")?,
     )
     .await
@@ -29,13 +31,19 @@ pub(super) async fn start_refresh(
         let limits = limits.clone();
         async move { limits.release_registry_reply().await }
     })));
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while limits.initialized_policy_revision_for_test(account).await != Some(revision) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("input-test policy refresh was not applied")?;
+    spin_until(
+        SETTLE_TIMEOUT,
+        "input-test policy refresh to be applied",
+        move || async move {
+            Ok(
+                match limits.initialized_policy_revision_for_test(account).await {
+                    Some(applied) if applied == revision => Ok(()),
+                    other => Err(format!("applied revision {other:?}")),
+                },
+            )
+        },
+    )
+    .await?;
     Ok(())
 }
 
@@ -76,7 +84,7 @@ pub(super) async fn finish_input_test<T>(
     let mut errors = Vec::new();
     if result.is_err() {
         match tokio::time::timeout(
-            Duration::from_secs(10),
+            GATE_TIMEOUT,
             executor.interrupt(&OwnedAgentId::new(
                 executor.context.default_environment_id,
                 id,
@@ -87,18 +95,11 @@ pub(super) async fn finish_input_test<T>(
             Ok(Ok(())) => {}
             other => errors.push(anyhow!("cleanup interrupt: {other:?}")),
         }
-        match tokio::time::timeout(
-            Duration::from_secs(10),
-            worker.join_accepted_stops_for_test(),
-        )
-        .await
-        {
+        match tokio::time::timeout(GATE_TIMEOUT, worker.join_accepted_stops_for_test()).await {
             Ok(Ok(())) => {}
             other => errors.push(anyhow!("cleanup accepted stops: {other:?}")),
         }
-        match tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test())
-            .await
-        {
+        match tokio::time::timeout(GATE_TIMEOUT, worker.retained_cleanup_for_test()).await {
             Ok(Ok(())) => {}
             other => errors.push(anyhow!("cleanup retained work: {other:?}")),
         }

@@ -18,15 +18,21 @@
 //! or repeated effects.
 
 use crate::Tracing;
+use crate::custom_durability_support::{
+    AgentUnderTest, History, PartialRecoveryServer, PartialRecoveryTimeouts, ReleaseRoute,
+    assert_no_revert, crash_with_one_sibling_incomplete,
+};
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::routing::get;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::schema::TypedSchemaValue;
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, within};
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    LastUniqueId, PrecompiledComponent, Teardown, TestContext, WorkerExecutorTestDependencies,
+    start,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -34,7 +40,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::{Notify, Semaphore};
-use tracing::Instrument;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -43,6 +48,9 @@ inherit_test_dep!(
     #[tagged_as("agent_sdk_go")]
     PrecompiledComponent
 );
+
+/// How long a scenario waits for one invocation, before and after the restart.
+const INVOCATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct ServerState {
     history: Mutex<Vec<String>>,
@@ -85,10 +93,14 @@ struct Params {
     payload: Option<String>,
 }
 
-async fn serve() -> anyhow::Result<(Arc<ServerState>, u16, tokio::task::JoinHandle<()>)> {
+/// The test server of `CdConcAgent` and the state its routes share.
+struct CdConcServer {
+    state: Arc<ServerState>,
+    server: LocalHttpServer,
+}
+
+async fn serve() -> anyhow::Result<CdConcServer> {
     let state = Arc::new(ServerState::new());
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
     let route = Router::new()
         .route(
             "/echo",
@@ -150,9 +162,23 @@ async fn serve() -> anyhow::Result<(Arc<ServerState>, u16, tokio::task::JoinHand
             }),
         )
         .with_state(state.clone());
-    let handle =
-        tokio::spawn(async move { axum::serve(listener, route).await.unwrap() }.in_current_span());
-    Ok((state, port, handle))
+    let server = LocalHttpServer::serve(route).await?;
+    Ok(CdConcServer { state, server })
+}
+
+/// The `/echo` route of the partial-recovery server, which records `echo:<v>` in `history`.
+fn echo_route(history: History) -> Router {
+    Router::new().route(
+        "/echo",
+        get(move |Query(p): Query<Params>| {
+            let history = history.clone();
+            async move {
+                let v = p.v.unwrap_or_default();
+                history.lock().unwrap().push(format!("echo:{v}"));
+                v
+            }
+        }),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -310,27 +336,22 @@ async fn run_then(
 ) -> anyhow::Result<Outcome> {
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
-    let (state, port, server) = serve().await?;
+    let CdConcServer { state, server } = serve().await?;
     let component = executor
         .component_dep(&context.default_environment_id, component)
         .store()
         .await?;
     let agent_id = agent_key!("CdConcAgent", name);
     let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
-        )
+        .start_agent_with(&component.id, agent_id.clone(), server.env(), Vec::new())
         .await?;
     let started = Instant::now();
-    let live = tokio::time::timeout(
-        Duration::from_secs(60),
+    let live = within(
+        INVOCATION_TIMEOUT,
+        format!("the live {method}"),
         executor.invoke_and_await_agent(&component, &agent_id, method, params),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("timed out"))
     .and_then(|r| r)
     .and_then(|r| r.into_typed::<String>())
     .map_err(|e| format!("{e:#}"));
@@ -339,20 +360,19 @@ async fn run_then(
     let calls = calls(&entries, method);
     let history = state.history();
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let replay = tokio::time::timeout(
-        Duration::from_secs(60),
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replay = within(
+        INVOCATION_TIMEOUT,
+        format!("{follow_up} after the restart"),
         executor.invoke_and_await_agent(&component, &agent_id, follow_up, data_value!()),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("timed out"))
     .and_then(|r| r)
     .and_then(|r| r.into_typed::<String>())
     .map_err(|e| format!("{e:#}"));
     let history_after_replay = state.history();
     drop(executor);
-    server.abort();
+    drop(server);
     Ok(Outcome {
         live,
         calls,
@@ -672,60 +692,55 @@ async fn go_custom_durability_recovers_with_one_completed_and_one_incomplete_sib
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    let server = PartialRecoveryServer::start_with(
+        ReleaseRoute::Path {
+            record: Some("release"),
+        },
+        "callback:",
+        echo_route,
+    )
+    .await?;
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
-    let (state, port, server) = serve().await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_go)
         .store()
         .await?;
     let agent_id = agent_key!("CdConcAgent", "partial");
     let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
-        )
+        .start_agent_with(&component.id, agent_id.clone(), server.env(), Vec::new())
         .await?;
     executor
         .invoke_and_await_agent(&component, &agent_id, "echo", data_value!())
         .await?;
-    let invocation = tokio::spawn({
-        let executor = executor.clone();
-        let component = component.clone();
-        let agent_id = agent_id.clone();
-        async move {
-            executor
-                .invoke_and_await_agent(&component, &agent_id, "partial", data_value!())
-                .await
-        }
-        .in_current_span()
-    });
-    tokio::time::timeout(Duration::from_secs(30), state.checkpoint.notified()).await?;
-    executor.commit_oplog(&worker_id.agent_id).await?;
-    let before = calls(
-        &executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?,
-        "partial",
-    );
-    print_calls("partial (before crash)", &before);
 
-    executor.simulated_crash(&worker_id).await?;
-    state.resume.close();
-    let result = tokio::time::timeout(Duration::from_secs(60), invocation).await;
-    let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let after = calls(&entries, "partial");
+    let recovery = crash_with_one_sibling_incomplete(
+        &AgentUnderTest {
+            executor: &executor,
+            component: &component,
+            agent_id: &agent_id,
+            worker_id: &worker_id,
+        },
+        &server,
+        "partial",
+        data_value!(),
+        PartialRecoveryTimeouts {
+            gate: SETTLE_TIMEOUT,
+            join: Some(INVOCATION_TIMEOUT),
+        },
+    )
+    .await?;
+    let before = calls(&recovery.before, "partial");
+    print_calls("partial (before crash)", &before);
+    let after = calls(&recovery.recovered, "partial");
     print_calls("partial (after recovery)", &after);
-    println!("  result: {result:?}");
-    println!("  server history: {:?}", state.history());
-    let result = result???.into_typed::<String>()?;
+    println!("  result: {:?}", recovery.result);
+    println!("  server history: {:?}", server.history());
+
+    let result = recovery.result?.into_typed::<String>()?;
     assert_eq!(result, "first,second");
-    let history = state.history();
-    assert_eq!(history.iter().filter(|e| *e == "callback:first").count(), 1);
-    assert_eq!(
-        history.iter().filter(|e| *e == "callback:second").count(),
-        2
-    );
+    assert_eq!(server.count("callback:first"), 1);
+    assert_eq!(server.count("callback:second"), 2);
     let ops = |calls: &[Call]| {
         let mut ops: Vec<_> = calls
             .iter()
@@ -740,14 +755,12 @@ async fn go_custom_durability_recovers_with_one_completed_and_one_incomplete_sib
         ops(&before),
         "recovery retains both logical identities"
     );
-    assert!(
-        entries
-            .iter()
-            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Revert(_))),
-        "call-local recovery does not roll back sibling history"
+    assert_no_revert(
+        &recovery.recovered,
+        "call-local recovery does not roll back sibling history",
     );
     drop(executor);
-    server.abort();
+    drop(server);
     Ok(())
 }
 

@@ -22,6 +22,9 @@ use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::{agent_key, data_value};
+use golem_test_framework::benchmark::languages::{
+    BenchmarkLanguage, LANGUAGE_GROUPS, RUST, TYPESCRIPT,
+};
 use golem_test_framework::benchmark::{
     Benchmark, BenchmarkRecorder, BenchmarkResultValue, RunConfig,
 };
@@ -36,7 +39,7 @@ use tracing::{Instrument, Level};
 pub struct ColdStartUnknownSmall {
     config: RunConfig,
 }
-pub struct ColdStartUnknownMedium {
+pub struct ColdStartUnknownMedium<const SDK: usize = 0> {
     config: RunConfig,
 }
 
@@ -67,8 +70,7 @@ impl Benchmark for ColdStartUnknownSmall {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(ColdStartUnknownBenchmark::new(
-            "benchmark_agent_rust_release",
-            "RustBenchmarkAgent",
+            &RUST,
             mode,
             verbosity,
             cluster_size,
@@ -126,12 +128,18 @@ impl Benchmark for ColdStartUnknownSmall {
 }
 
 #[async_trait]
-impl Benchmark for ColdStartUnknownMedium {
+impl<const SDK: usize> Benchmark for ColdStartUnknownMedium<SDK> {
     type BenchmarkContext = ColdStartUnknownBenchmark;
     type IterationContext = IterationContext;
 
     fn name() -> &'static str {
-        "cold-start-unknown-medium"
+        [
+            "cold-start-unknown-medium",
+            "cold-start-unknown-effect",
+            "cold-start-unknown-scala",
+            "cold-start-unknown-moonbit",
+            "cold-start-unknown-go",
+        ][SDK]
     }
 
     fn description() -> &'static str {
@@ -152,8 +160,11 @@ impl Benchmark for ColdStartUnknownMedium {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(ColdStartUnknownBenchmark::new(
-            "benchmark_agent_ts",
-            "BenchmarkAgent",
+            if SDK == 0 {
+                &TYPESCRIPT
+            } else {
+                &LANGUAGE_GROUPS[SDK][0]
+            },
             mode,
             verbosity,
             cluster_size,
@@ -175,8 +186,17 @@ impl Benchmark for ColdStartUnknownMedium {
     async fn setup_iteration(
         &self,
         benchmark_context: &Self::BenchmarkContext,
-        _recorder: BenchmarkRecorder,
+        recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue<Self::IterationContext> {
+        if let Err(error) = &benchmark_context.validation {
+            recorder.non_measurement(
+                &"invocation".into(),
+                golem_test_framework::benchmark::NonMeasurement::Invalid {
+                    reason: error.to_string(),
+                },
+            );
+            return Err(error.clone());
+        }
         Ok(benchmark_context.setup_iteration(&self.config).await)
     }
 
@@ -218,24 +238,36 @@ pub struct IterationContext {
 }
 
 pub struct ColdStartUnknownBenchmark {
-    component_name: String,
-    agent_type_name: String,
+    language: &'static BenchmarkLanguage,
     deps: BenchmarkTestDependencies,
+    validation: BenchmarkResultValue,
 }
 
 impl ColdStartUnknownBenchmark {
     pub async fn new(
-        component_name: &str,
-        agent_type_name: &str,
+        language: &'static BenchmarkLanguage,
         mode: &TestMode,
         verbosity: Level,
         cluster_size: usize,
         disable_compilation_cache: bool,
         otlp: bool,
     ) -> Self {
+        let validation =
+            if language.fixture == RUST.fixture || language.fixture == TYPESCRIPT.fixture {
+                Ok(())
+            } else {
+                crate::benchmarks::validate_sdk_component(
+                    mode,
+                    language,
+                    verbosity,
+                    disable_compilation_cache,
+                    otlp,
+                )
+                .await
+            };
         Self {
-            component_name: component_name.to_string(),
-            agent_type_name: agent_type_name.to_string(),
+            language,
+            validation,
             deps: BenchmarkTestDependencies::new(
                 mode,
                 verbosity,
@@ -263,13 +295,13 @@ impl ColdStartUnknownBenchmark {
             env_ids.push(env.id);
 
             let component = user
-                .component(&env.id, &self.component_name)
+                .component(&env.id, self.language.fixture)
                 .unique()
                 .store()
                 .await
                 .unwrap();
 
-            let agent_id = agent_key!(&self.agent_type_name, "test");
+            let agent_id = agent_key!(self.language.agent_type, "test");
             agents.push((component, agent_id));
         }
 

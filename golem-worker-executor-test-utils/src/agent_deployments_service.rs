@@ -19,7 +19,7 @@ use golem_common::model::agent_secret::{
     AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
-use golem_common::model::component::{ComponentId, ComponentRevision};
+use golem_common::model::component::{ComponentDto, ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::mcp_import::McpImportSource;
@@ -247,6 +247,27 @@ impl TestEnvironmentStateService {
                 deployments.remove(&key);
             }
         }
+    }
+
+    /// Publishes `deployment` as the tool deployment of `component`: its environment, ID and
+    /// revision.
+    pub fn deploy_tools(&self, component: &ComponentDto, deployment: ToolDeploymentState) {
+        self.set_tool_deployment(
+            component.environment_id,
+            component.id,
+            component.revision,
+            Some(deployment),
+        );
+    }
+
+    /// Removes the tool deployment of `component`.
+    pub fn remove_tools(&self, component: &ComponentDto) {
+        self.set_tool_deployment(
+            component.environment_id,
+            component.id,
+            component.revision,
+            None,
+        );
     }
 
     pub fn accessible_tools_calls(&self) -> usize {

@@ -39,10 +39,15 @@ pub mod transactions;
 pub mod websocket;
 
 use crate::Tracing;
+use golem_common::model::IdempotencyKey;
+use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
+use golem_common::model::component::ComponentDto;
+use golem_common::model::oplog::OplogIndex;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestWorkerExecutor,
+    WorkerExecutorTestDependencies,
 };
 use std::collections::HashMap;
 use test_r::{inherit_test_dep, test, timeout};
@@ -54,6 +59,64 @@ inherit_test_dep!(
     #[tagged_as("agent_sdk_go")]
     PrecompiledComponent
 );
+
+/// A started agent of the `agent_sdk_go` component: the key to invoke it with and its ID.
+pub(crate) struct GoAgent {
+    pub key: ParsedAgentKey,
+    pub id: OwnedAgentId,
+}
+
+/// Starts the agent of `agent_type` whose single constructor parameter is `name`, with the
+/// environment variables `env` and no agent config.
+pub(crate) async fn go_agent(
+    test: &ExecutorTest,
+    agent_type: &str,
+    name: &str,
+    env: HashMap<String, String>,
+) -> anyhow::Result<GoAgent> {
+    let key = agent_key!(agent_type, name);
+    let id = test
+        .executor
+        .start_agent_with(&test.component.id, key.clone(), env, Vec::new())
+        .await?;
+    Ok(GoAgent { key, id })
+}
+
+/// A `PromiseAgent` and the oplog index of the promise its `create` returned, which addresses
+/// the promise for completion.
+pub(crate) struct PromiseTarget {
+    pub agent: GoAgent,
+    pub oplog_idx: i64,
+}
+
+/// Starts the `PromiseAgent` named `name` and creates its promise.
+pub(crate) async fn create_promise(
+    test: &ExecutorTest,
+    name: &str,
+) -> anyhow::Result<PromiseTarget> {
+    let agent = go_agent(test, "PromiseAgent", name, HashMap::new()).await?;
+    let oplog_idx = test
+        .executor
+        .invoke_and_await_typed::<i64>(&test.component, &agent.key, "create", data_value!())
+        .await?;
+    Ok(PromiseTarget { agent, oplog_idx })
+}
+
+impl PromiseTarget {
+    /// Completes the promise with the JSON string `"approved"`, which the Go wrapper decodes
+    /// for a string `T`.
+    pub(crate) async fn approve(&self, executor: &TestWorkerExecutor) -> anyhow::Result<()> {
+        executor
+            .complete_promise(
+                &executor.context.default_environment_id,
+                &executor
+                    .promise_id(&self.agent.id, OplogIndex::from_u64(self.oplog_idx as u64))
+                    .await?,
+                b"\"approved\"".to_vec(),
+            )
+            .await
+    }
+}
 
 /// A durable Go counter agent registers, dispatches its methods, and keeps state
 /// across invocations — the smoke test that proves the agent-sdk-go guest builds
@@ -67,35 +130,27 @@ async fn go_counter_basic_invoke(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-
-    let agent_id = agent_key!("CounterAgent", "go-counter-1");
-    executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let counter = go_agent(&test, "CounterAgent", "go-counter-1", HashMap::new()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     let v1 = executor
-        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-        .await?
-        .into_typed::<i64>()?;
+        .invoke_and_await_typed::<i64>(&component, &counter.key, "increment", data_value!())
+        .await?;
     assert_eq!(v1, 1);
 
     let v2 = executor
-        .invoke_and_await_agent(&component, &agent_id, "add", data_value!(5i64))
-        .await?
-        .into_typed::<i64>()?;
+        .invoke_and_await_typed::<i64>(&component, &counter.key, "add", data_value!(5i64))
+        .await?;
     assert_eq!(v2, 6);
 
     let v3 = executor
-        .invoke_and_await_agent(&component, &agent_id, "value", data_value!())
-        .await?
-        .into_typed::<i64>()?;
+        .invoke_and_await_typed::<i64>(&component, &counter.key, "value", data_value!())
+        .await?;
     assert_eq!(v3, 6);
 
     Ok(())
@@ -112,31 +167,41 @@ async fn go_handler_panic_fails_only_its_invocation(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::IdempotencyKey;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let counter = go_agent(&test, "CounterAgent", "go-counter-panic-1", HashMap::new()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
+    let key = IdempotencyKey::fresh();
 
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let before = fail_live(&executor, &component, &counter, &key).await?;
+    let executor = executor.restart(Teardown::Release).await?;
+    look_up_failure_after_restart(&executor, &component, &counter, &key, before).await
+}
 
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-
-    let agent_id = agent_key!("CounterAgent", "go-counter-panic-1");
-    let worker = executor
-        .start_agent_with(&component.id, agent_id.clone(), HashMap::new(), Vec::new())
-        .await?;
-
+/// Fails `fail` under `key` on the live agent, checks that the counter keeps the mutation
+/// made before the panic and goes on counting, and returns the last oplog index.
+async fn fail_live(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    counter: &GoAgent,
+    key: &IdempotencyKey,
+) -> anyhow::Result<u64> {
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent_id, "declaredError", data_value!())
-            .await?
-            .into_typed::<Result<i64, String>>()?,
+            .invoke_and_await_typed::<Result<i64, String>>(
+                component,
+                &counter.key,
+                "declaredError",
+                data_value!()
+            )
+            .await?,
         Err("declared error".to_string())
     );
-    let key = IdempotencyKey::fresh();
     let result = executor
-        .invoke_and_await_agent_with_key(&component, &agent_id, &key, "fail", data_value!())
+        .invoke_and_await_agent_with_key(component, &counter.key, key, "fail", data_value!())
         .await;
     let err = format!(
         "{:#}",
@@ -149,42 +214,47 @@ async fn go_handler_panic_fails_only_its_invocation(
     );
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent_id, "value", data_value!())
-            .await?
-            .into_typed::<i64>()?,
+            .invoke_and_await_typed::<i64>(component, &counter.key, "value", data_value!())
+            .await?,
         7
     );
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?
-            .into_typed::<i64>()?,
+            .invoke_and_await_typed::<i64>(component, &counter.key, "increment", data_value!())
+            .await?,
         8
     );
-    let before = executor.get_oplog_last_index(&worker).await?;
-    executor.release().await?;
-    let executor = start(deps, &context).await?;
+    executor.get_oplog_last_index(&counter.id).await
+}
+
+/// After a restart, repeating `fail` under `key` is a cold lookup of the retained failure: it
+/// writes nothing to the oplog, and the counter goes on from its state before the restart.
+async fn look_up_failure_after_restart(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    counter: &GoAgent,
+    key: &IdempotencyKey,
+    before: u64,
+) -> anyhow::Result<()> {
     let failure = executor
-        .invoke_and_await_agent_with_key(&component, &agent_id, &key, "fail", data_value!())
+        .invoke_and_await_agent_with_key(component, &counter.key, key, "fail", data_value!())
         .await
         .expect_err("cold lookup must retain the handler failure");
     assert!(
         format!("{failure:#}").contains("counter gave up"),
         "{failure:#}"
     );
-    assert_eq!(executor.get_oplog_last_index(&worker).await?, before);
+    assert_eq!(executor.get_oplog_last_index(&counter.id).await?, before);
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent_id, "value", data_value!())
-            .await?
-            .into_typed::<i64>()?,
+            .invoke_and_await_typed::<i64>(component, &counter.key, "value", data_value!())
+            .await?,
         8
     );
     assert_eq!(
         executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?
-            .into_typed::<i64>()?,
+            .invoke_and_await_typed::<i64>(component, &counter.key, "increment", data_value!())
+            .await?,
         9
     );
     Ok(())

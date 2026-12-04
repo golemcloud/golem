@@ -2872,6 +2872,7 @@ fn revert_serialization_poem_serde_equivalence() {
             start: OplogIndex::from_u64(5),
             end: OplogIndex::from_u64(10),
         },
+        restored_revision: ComponentRevision::new(3).unwrap(),
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -3936,6 +3937,7 @@ fn remove_retry_policy_serialization_poem_serde_equivalence() {
 
 mod scope_projection {
     use crate::model::card::CardId;
+    use crate::model::component::ComponentRevision;
     use crate::model::invocation_context::SpanId;
     use crate::model::oplog::host_functions::HostFunctionName;
     use crate::model::oplog::raw_types::PayloadId;
@@ -4186,10 +4188,13 @@ mod scope_projection {
             ),
             (
                 12,
-                OplogEntry::revert(OplogRegion {
-                    start: idx(11),
-                    end: idx(11),
-                }),
+                OplogEntry::revert(
+                    OplogRegion {
+                        start: idx(11),
+                        end: idx(11),
+                    },
+                    ComponentRevision::INITIAL,
+                ),
             ),
             (
                 13,

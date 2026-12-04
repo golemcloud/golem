@@ -12,203 +12,202 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::standalone_fixture::rebind_to_baseline;
+use super::standalone_fixture::{
+    BaselineOwnerComponentService, BaselineOwnerPlugins, rebind_to_baseline,
+};
+use super::support::{
+    CALLER_AGENT_TYPE, ProbeEffectServer, RUST_MIDDLEWARE_RECORDED_NAME, RUST_MIDDLEWARE_WASM,
+    ReorderedToolActivationService, empty_middleware_parameters, extracted_metadata,
+    install_middleware_chain_from_source, parameterized_middleware_parameters,
+    rust_provider_deployment, start_native_order_http_server,
+};
 use super::*;
 use golem_api_grpc::proto::golem::worker::InvocationSessionResult;
-use golem_common::model::AgentInvocation;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    ActivatePluginRequest, DeactivatePluginRequest, activate_plugin_response,
+    deactivate_plugin_response,
+};
 use golem_common::model::agent::AgentInvocationPayload;
 use golem_common::model::agent::extraction::ExtractedComponentMetadata;
-use golem_common::model::component::{ComponentDto, InstalledPlugin, PluginPriority};
+use golem_common::model::component::{
+    ComponentDto, ComponentId, InstalledPlugin, PluginInstallationId, PluginPriority,
+};
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::plugin_registration::PluginRegistrationId;
 use golem_common::model::tool::ToolActivationSnapshot;
+use golem_common::model::type_id::TypeId;
+use golem_common::model::{AgentInvocation, InvocationRequestOperation};
+use golem_common::serialization::deserialize;
+use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
 use golem_worker_executor::services::oplog::OplogOps;
+use golem_worker_executor_test_utils::standalone_tool::AttachedToolSession;
+use golem_worker_executor_test_utils::{AgentInitializationEnqueueGateHandle, Teardown};
+use std::collections::HashSet;
 use test_r::test;
 
-inherit_test_dep!(WorkerExecutorTestDependencies);
-inherit_test_dep!(LastUniqueId);
-inherit_test_dep!(Tracing);
-inherit_test_dep!(
-    #[tagged_as("tool_streaming_rust_provider")]
-    PrecompiledComponent
-);
-inherit_test_dep!(
-    #[tagged_as("tool_streaming_rust_caller")]
-    PrecompiledComponent
-);
+/// The tool of the Rust provider that the lifecycle middleware wraps.
+const PROBE_TOOL_NAME: &str = "middleware-probe";
 
+/// The effect server of the probe middleware and the promise checkpoints of the middleware.
 struct MiddlewareServers {
-    effect_port: u16,
-    promise_port: u16,
-    effects: tokio::sync::mpsc::UnboundedReceiver<String>,
-    promises: tokio::sync::mpsc::UnboundedReceiver<PromiseCheckpointArrival>,
-    effect_server: tokio::task::JoinHandle<()>,
-    promise_server: tokio::task::JoinHandle<()>,
+    probe: ProbeEffectServer,
+    promises: PromiseCheckpointServer,
 }
 
 impl MiddlewareServers {
-    async fn start() -> Self {
-        let (effect_port, effects, effect_server) =
-            middleware_acceptance::start_probe_effect_server().await;
-        let (promise_port, promise_server, promises) = start_promise_checkpoint_server().await;
-        Self {
-            effect_port,
-            promise_port,
-            effects,
-            promises,
-            effect_server,
-            promise_server,
-        }
+    async fn start() -> anyhow::Result<Self> {
+        let probe = ProbeEffectServer::start().await?;
+        let promises = PromiseCheckpointServer::start().await?;
+        Ok(Self { probe, promises })
     }
 }
 
-#[test]
-#[timeout("3m")]
-async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
-    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment = Arc::new(TestEnvironmentStateService::default());
-    let baseline_plugins = Arc::new(std::sync::RwLock::new(BaselineOwnerPlugins::default()));
-    let mut processor_effects = ProcessorEffects::start().await?;
-    let MiddlewareServers {
-        effect_port,
-        promise_port,
-        mut effects,
-        mut promises,
-        effect_server,
-        promise_server: _promises,
-    } = MiddlewareServers::start().await;
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(environment.clone()),
-        wrap_component_service: Some(Arc::new({
-            let baseline_plugins = baseline_plugins.clone();
-            move |inner| {
-                Arc::new(BaselineOwnerComponentService {
-                    inner,
-                    owner_loads: Default::default(),
-                    http_port: 0,
-                    plugins: baseline_plugins.clone(),
-                    extra_env: BTreeMap::from([
-                        (
-                            "MIDDLEWARE_PROBE_EFFECT_PORT".into(),
-                            effect_port.to_string(),
-                        ),
-                        (
-                            "MIDDLEWARE_PROMISE_CHECKPOINT_PORT".into(),
-                            promise_port.to_string(),
-                        ),
-                    ]),
-                })
-            }
-        })),
-        configure: Some(Arc::new(|config| {
-            config.oplog.plugin_max_commit_count = 1;
-            config.oplog.plugin_max_elapsed_time = Duration::from_millis(100);
-        })),
-        ..Default::default()
-    }
-    .with_agent_sockets();
-    let mut executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let provider_component = executor
-        .component_dep(&context.default_environment_id, provider)
-        .store()
-        .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .name("virtual-native-policy")
-        .store()
-        .await?;
-    let middleware = executor
-        .component(
-            &context.default_environment_id,
-            "golem_it_tool_streaming_rust_middleware_release",
-        )
-        .store()
-        .await?;
-    let processor = executor
-        .component(&context.default_environment_id, "oplog_processor_release")
-        .store()
-        .await?;
-    let plugins: Vec<_> = ["a", "b", "c", "d", "x"]
-        .into_iter()
-        .map(|name| processor_effects.plugin(&context, &processor, name))
-        .collect();
-    let hosted_plugin = processor_effects.plugin(&context, &processor, "y");
-    *baseline_plugins.write().unwrap() = BaselineOwnerPlugins {
-        baseline: vec![plugins[4].clone()],
-        agent: vec![hosted_plugin.clone()],
-    };
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let middleware_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join("golem_it_tool_streaming_rust_middleware_release.wasm"),
-        false,
-        true,
-    )
-    .await?;
-    let agent_type = AgentTypeName("ToolStreamingCaller".into());
-    let tool_name = ToolName::try_from("middleware-probe").unwrap();
-    let mut deployment = deployment_state(
-        context.account_id,
-        provider_component.id,
-        provider_component.revision,
-        "golem-it:tool-streaming-rust-provider",
-        &agent_type.0,
-        metadata.tools,
-    );
-    let lifecycle = middleware_metadata
+/// Installs on `deployment` a chain of `tool_name` of the middleware `name` of the stored Rust
+/// middleware `middleware`, with empty parameters, for [`CALLER_AGENT_TYPE`], then moves the
+/// agent type's chains to the baseline of `component_id`.
+fn install_baseline_chain(
+    deployment: &mut ToolDeploymentState,
+    middleware: &ComponentDto,
+    metadata: &ExtractedComponentMetadata,
+    tool_name: &ToolName,
+    name: &str,
+    component_id: ComponentId,
+) {
+    let definition = metadata
         .tool_middlewares
         .iter()
-        .find(|definition| definition.name == "streaming-lifecycle")
-        .unwrap();
-    install_middleware_chain(
-        &mut deployment,
-        &agent_type,
-        &tool_name,
+        .find(|definition| definition.name == name)
+        .unwrap_or_else(|| panic!("the Rust middleware exports `{name}`"));
+    install_middleware_chain_from_source(
+        deployment,
+        &AgentTypeName(CALLER_AGENT_TYPE.into()),
+        tool_name,
         middleware.id,
         middleware.revision,
-        "golem-it:tool-streaming-rust-middleware",
-        &middleware_metadata.tool_middlewares,
+        RUST_MIDDLEWARE_RECORDED_NAME,
+        &metadata.tool_middlewares,
         vec![(
-            lifecycle.name.as_str(),
-            empty_middleware_parameters(lifecycle),
+            definition.name.as_str(),
+            empty_middleware_parameters(definition),
         )],
     );
-    let baseline = ToolBindingOwner::ComponentBaseline {
-        component_id: component.id,
+    let agent = ToolBindingOwner::AgentType {
+        agent_type_name: AgentTypeName(CALLER_AGENT_TYPE.into()),
     };
-    rebind_to_baseline(&mut deployment, component.id);
+    let baseline = ToolBindingOwner::ComponentBaseline { component_id };
+    let mut chains = deployment.tool_middleware_chains.remove(&agent).unwrap();
+    for chain in chains.values_mut() {
+        chain.owner = baseline.clone();
+    }
+    deployment.tool_middleware_chains.insert(baseline, chains);
+}
+
+/// Sets the parameters of the binding of `tool_name` of `owner` to `{"marker": marker}`.
+fn set_binding_marker(
+    deployment: &mut ToolDeploymentState,
+    owner: &ToolBindingOwner,
+    tool_name: &ToolName,
+    marker: &str,
+) {
     deployment
-        .registered_tools
-        .get_mut(&tool_name)
+        .tool_bindings
+        .get_mut(owner)
         .unwrap()
-        .registration
-        .provision
-        .plugins = plugins[..2].to_vec();
-    deployment
-        .registered_tools
-        .get_mut(&tool_name)
+        .get_mut(tool_name)
         .unwrap()
-        .registration
-        .provision
-        .env
-        .insert(
-            "MIDDLEWARE_PROBE_EFFECT_PORT".into(),
-            effect_port.to_string(),
+        .parameters = NormalizedJsonValue::new(serde_json::json!({ "marker": marker }));
+}
+
+/// The last oplog processor checkpoint of `installation_id` in `entries`.
+fn latest_processor_checkpoint(
+    entries: &[OplogEntry],
+    installation_id: PluginInstallationId,
+) -> Option<&OplogEntry> {
+    entries.iter().rev().find(|entry| {
+        matches!(entry,
+            OplogEntry::OplogProcessorCheckpoint { installation_id: id, .. }
+                if *id == installation_id
+        )
+    })
+}
+
+/// The caller component of the standalone middleware test, and the environment that deploys
+/// its tools.
+struct ChainScene<'a> {
+    context: &'a TestContext,
+    environment: &'a TestEnvironmentStateService,
+    component: &'a ComponentDto,
+}
+
+impl ChainScene<'_> {
+    fn deploy(&self, deployment: &ToolDeploymentState) {
+        self.environment.set_tool_deployment(
+            self.context.default_environment_id,
+            self.component.id,
+            self.component.revision,
+            Some(deployment.clone()),
         );
+    }
+}
+
+/// The components that the standalone middleware test stores, in store order.
+struct StoredComponents {
+    provider: ComponentDto,
+    component: ComponentDto,
+    middleware: ComponentDto,
+}
+
+/// The deployment of the standalone middleware test: the lifecycle middleware around
+/// [`PROBE_TOOL_NAME`] on the baseline, copied to the agent type for the hosted owner.
+struct BaselineChain {
+    deployment: ToolDeploymentState,
+    baseline: ToolBindingOwner,
+    tool_name: ToolName,
+    type_id: TypeId,
+    middleware_metadata: ExtractedComponentMetadata,
+    /// The processor plugins `a`, `b`, `c`, `d` and `x`.
+    plugins: Vec<InstalledPlugin>,
+}
+
+/// Builds the baseline chain: the tool provisions plugins `a` and `b`, the lifecycle occurrence
+/// provisions a repeated `a`, `c` and `d`, and the baseline binding carries the marker
+/// `accepted-before-redeploy`. The agent type gets copies of the baseline bindings and chains.
+async fn build_baseline_and_hosted_deployment(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    provider: &PrecompiledComponent,
+    stored: &StoredComponents,
+    plugins: Vec<InstalledPlugin>,
+    probe: &ProbeEffectServer,
+    processor_effects: &ProcessorEffects,
+) -> anyhow::Result<BaselineChain> {
+    let metadata = extracted_metadata(deps, &provider.wasm_name).await?;
+    let middleware_metadata = extracted_metadata(deps, RUST_MIDDLEWARE_WASM).await?;
+    let tool_name = ToolName::try_from(PROBE_TOOL_NAME).unwrap();
+    let mut deployment =
+        rust_provider_deployment(context.account_id, &stored.provider, metadata.tools)
+            .bound_to(CALLER_AGENT_TYPE)
+            .build();
+    install_baseline_chain(
+        &mut deployment,
+        &stored.middleware,
+        &middleware_metadata,
+        &tool_name,
+        "streaming-lifecycle",
+        stored.component.id,
+    );
+    let baseline = ToolBindingOwner::ComponentBaseline {
+        component_id: stored.component.id,
+    };
+    rebind_to_baseline(&mut deployment, stored.component.id);
+    let provision = &mut deployment
+        .registered_tools
+        .get_mut(&tool_name)
+        .unwrap()
+        .registration
+        .provision;
+    provision.plugins = plugins[..2].to_vec();
+    provision.env.extend(probe.env());
     let mut repeated_a = plugins[0].clone();
     repeated_a
         .parameters
@@ -222,17 +221,15 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
         .occurrences[0]
         .provision
         .plugins = vec![repeated_a, plugins[2].clone(), plugins[3].clone()];
-    deployment
-        .tool_bindings
-        .get_mut(&baseline)
-        .unwrap()
-        .get_mut(&tool_name)
-        .unwrap()
-        .parameters =
-        NormalizedJsonValue::new(serde_json::json!({"marker": "accepted-before-redeploy"}));
+    set_binding_marker(
+        &mut deployment,
+        &baseline,
+        &tool_name,
+        "accepted-before-redeploy",
+    );
     let type_id = deployment.registered_tools[&tool_name].type_id;
     let agent_owner = ToolBindingOwner::AgentType {
-        agent_type_name: agent_type.clone(),
+        agent_type_name: AgentTypeName(CALLER_AGENT_TYPE.into()),
     };
     let mut hosted_bindings = deployment.tool_bindings[&baseline].clone();
     for binding in hosted_bindings.values_mut() {
@@ -248,29 +245,40 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
     deployment
         .tool_middleware_chains
         .insert(agent_owner, hosted_chains);
-    environment.set_tool_deployment(
-        context.default_environment_id,
-        component.id,
-        component.revision,
-        Some(deployment.clone()),
-    );
+    Ok(BaselineChain {
+        deployment,
+        baseline,
+        tool_name,
+        type_id,
+        middleware_metadata,
+        plugins,
+    })
+}
+
+/// A hosted owner calls the tool through the agent type's chain: the leaf runs once, and only
+/// the agent plugin `y` processes the owner.
+async fn assert_hosted_owner_uses_agent_plugins(
+    executor: &TestWorkerExecutor,
+    scene: &ChainScene<'_>,
+    chain: &BaselineChain,
+    probe: &mut ProbeEffectServer,
+    processor_effects: &mut ProcessorEffects,
+    hosted_plugin: &InstalledPlugin,
+) -> anyhow::Result<()> {
     let hosted = executor
         .start_agent_with(
-            &component.id,
-            agent_key!("ToolStreamingCaller", "processor-hosted"),
-            HashMap::from([(
-                "MIDDLEWARE_PROBE_EFFECT_PORT".to_string(),
-                effect_port.to_string(),
-            )]),
+            &scene.component.id,
+            agent_key!(CALLER_AGENT_TYPE, "processor-hosted"),
+            probe.env(),
             Vec::new(),
         )
         .await?;
     let fingerprint = executor.get_worker_metadata(&hosted).await?.fingerprint;
     let hosted_key = IdempotencyKey::fresh();
     let hosted_call = executor.standalone_tool(
-        &component,
-        type_id,
-        "middleware-probe",
+        scene.component,
+        chain.type_id,
+        PROBE_TOOL_NAME,
         "apply",
         &hosted_key,
         ToolValueInput {
@@ -279,7 +287,7 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
         .into_typed_schema_value()?,
     )?;
     let mut hosted_request = hosted_call.request;
-    hosted_request.target = Some(crate::agent::id_target(&hosted));
+    hosted_request.target = Some(id_target(&hosted));
     hosted_request.idempotency_key = Some(hosted_key.into());
     hosted_request.expected_callee_fingerprint = Some(fingerprint.0.into());
     hosted_request.external_tool.as_mut().unwrap().fresh_owner = false;
@@ -289,9 +297,13 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
         SchemaValue::String("leaf(lifecycle-effect(hosted))".into())
     );
     assert_eq!(
-        tokio::time::timeout(CHECKPOINT_TIMEOUT, effects.recv())
-            .await?
-            .expect("hosted leaf effect"),
+        within(
+            SETTLE_TIMEOUT,
+            "the hosted leaf effect",
+            probe.effects.recv()
+        )
+        .await?
+        .expect("hosted leaf effect"),
         "lifecycle-effect(hosted)"
     );
     processor_effects.wait_for(&hosted, &["y"]).await?;
@@ -303,7 +315,7 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
         parameters.initial_active_plugins,
         [hosted_plugin.installation_id]
             .into_iter()
-            .collect::<std::collections::HashSet<_>>()
+            .collect::<HashSet<_>>()
     );
     assert!(
         processor_effects
@@ -312,15 +324,265 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
             .filter(|(_, body)| body["source_worker_id"] == hosted.agent_id.to_string())
             .all(|(label, _)| label == "y")
     );
+    Ok(())
+}
+
+/// Restarts the executor while the accepted middleware waits before and after its leaf. At the
+/// first checkpoint the leaf has not run, and the baseline is redeployed with the
+/// parameterized middleware, new processor callbacks, and no occurrence plugins; at the second
+/// checkpoint the leaf effect ran once. Returns the last executor.
+async fn survive_restarts_at_lifecycle_checkpoints(
+    mut executor: TestWorkerExecutor,
+    scene: &ChainScene<'_>,
+    owner: &OwnedAgentId,
+    chain: &mut BaselineChain,
+    servers: &mut MiddlewareServers,
+    processor_effects: &ProcessorEffects,
+) -> anyhow::Result<TestWorkerExecutor> {
+    for checkpoint_name in ["lifecycle-before-leaf", "lifecycle-after-leaf"] {
+        let promise = wait_for_accepted_middleware_to_suspend(
+            &executor,
+            owner,
+            &mut servers.promises,
+            checkpoint_name,
+        )
+        .await?;
+        executor = executor.restart(Teardown::Drop).await?;
+        if checkpoint_name == "lifecycle-before-leaf" {
+            // Before leaf, even after reconstruction → no external effect yet.
+            assert!(
+                servers.probe.effects.try_recv().is_err(),
+                "leaf has not run at the before-leaf checkpoint"
+            );
+            redeploy_parameterized_middleware(
+                &mut chain.deployment,
+                &chain.baseline,
+                &chain.tool_name,
+                &chain.middleware_metadata,
+            )?;
+            let provision = &mut chain
+                .deployment
+                .registered_tools
+                .get_mut(&chain.tool_name)
+                .unwrap()
+                .registration
+                .provision;
+            for plugin in &mut provision.plugins {
+                plugin.parameters.insert(
+                    "callback-url".into(),
+                    processor_effects.url(&format!("new-{}", plugin.installation_name)),
+                );
+            }
+            chain
+                .deployment
+                .tool_middleware_chains
+                .get_mut(&chain.baseline)
+                .unwrap()
+                .get_mut(&chain.tool_name)
+                .unwrap()
+                .occurrences[0]
+                .provision
+                .plugins
+                .clear();
+            scene.deploy(&chain.deployment);
+        } else {
+            // After leaf, even after reconstruction → exactly one observed effect.
+            assert_eq!(
+                servers.probe.effects.try_recv()?.as_str(),
+                "lifecycle-effect(suspend(standalone-73))"
+            );
+        }
+        executor
+            .complete_promise(&scene.context.default_environment_id, &promise, vec![])
+            .await?;
+    }
+    Ok(executor)
+}
+
+/// A new key after the redeployment uses the parameterized middleware, the new binding
+/// parameters and only the tool plugins `a` and `b`, with their new callbacks; the original
+/// owner keeps its pinned processors.
+async fn assert_fresh_key_uses_redeployed_middleware(
+    executor: &TestWorkerExecutor,
+    scene: &ChainScene<'_>,
+    chain: &BaselineChain,
+    owner: &OwnedAgentId,
+    input: TypedSchemaValue,
+    probe: &mut ProbeEffectServer,
+    processor_effects: &mut ProcessorEffects,
+) -> anyhow::Result<()> {
+    let new_key = IdempotencyKey::new("after-baseline-redeploy".into());
+    let fresh_call = executor.standalone_tool(
+        scene.component,
+        chain.type_id,
+        PROBE_TOOL_NAME,
+        "apply",
+        &new_key,
+        input,
+    )?;
+    let new_owner = fresh_call.owned.clone();
+    let fresh = fresh_call.result(executor).await?;
+    // New key after redeployment → new middleware and parameters, no old lifecycle effect.
+    assert_eq!(
+        tool_result_value(fresh)?,
+        SchemaValue::String("leaf(typed-prefix[first,second](suspend(standalone-73)))".into())
+    );
+    assert_eq!(
+        accepted_activation(executor, &new_owner)
+            .await?
+            .binding
+            .parameters
+            .0,
+        serde_json::json!({"marker": "fresh-after-redeploy"})
+    );
+    assert!(
+        probe.effects.try_recv().is_err(),
+        "the new configuration does not execute the lifecycle effect"
+    );
+    assert_eq!(
+        accepted_activation(executor, &new_owner)
+            .await?
+            .processor_plugins()
+            .count(),
+        2
+    );
+    let new_entries = executor.stored_oplog(&new_owner.agent_id).await;
+    let OplogEntry::Create { parameters, .. } = &new_entries[0] else {
+        panic!("missing new owner Create");
+    };
+    assert_eq!(
+        parameters.initial_active_plugins,
+        chain.plugins[..2]
+            .iter()
+            .map(|plugin| plugin.installation_id)
+            .collect::<HashSet<_>>()
+    );
+    processor_effects
+        .wait_for(&new_owner, &["new-a", "new-b"])
+        .await?;
+    assert!(
+        processor_effects
+            .observed
+            .iter()
+            .filter(|(_, body)| body["source_worker_id"] == new_owner.agent_id.to_string())
+            .all(|(label, _)| label == "new-a" || label == "new-b")
+    );
+    assert!(
+        processor_effects
+            .observed
+            .iter()
+            .filter(|(_, body)| body["source_worker_id"] == owner.agent_id.to_string())
+            .all(|(label, _)| ["a", "b", "c", "d"].contains(&label.as_str()))
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let environment = Arc::new(TestEnvironmentStateService::default());
+    let baseline_plugins = Arc::new(std::sync::RwLock::new(BaselineOwnerPlugins::default()));
+    let mut processor_effects = ProcessorEffects::start().await?;
+    let mut servers = MiddlewareServers::start().await?;
+    let extra_env: BTreeMap<String, String> = servers
+        .promises
+        .agent_env("MIDDLEWARE")
+        .into_iter()
+        .chain(servers.probe.env())
+        .collect();
+    let overrides = TestExecutorOverrides {
+        wrap_component_service: Some(Arc::new({
+            let baseline_plugins = baseline_plugins.clone();
+            move |inner| {
+                Arc::new(BaselineOwnerComponentService {
+                    inner,
+                    owner_loads: Default::default(),
+                    http_port: 0,
+                    plugins: baseline_plugins.clone(),
+                    extra_env: extra_env.clone(),
+                })
+            }
+        })),
+        ..TestExecutorOverrides::configured(|config| {
+            config.oplog.plugin_max_commit_count = 1;
+            config.oplog.plugin_max_elapsed_time = Duration::from_millis(100);
+        })
+    }
+    .with_environment_state(&environment)
+    .with_agent_sockets();
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let stored = StoredComponents {
+        provider: executor
+            .component_dep(&context.default_environment_id, provider)
+            .store()
+            .await?,
+        component: executor
+            .component_dep(&context.default_environment_id, caller)
+            .name("virtual-native-policy")
+            .store()
+            .await?,
+        middleware: executor
+            .component(&context.default_environment_id, RUST_MIDDLEWARE_WASM)
+            .store()
+            .await?,
+    };
+    let processor = executor
+        .component(&context.default_environment_id, "oplog_processor_release")
+        .store()
+        .await?;
+    let plugins: Vec<_> = ["a", "b", "c", "d", "x"]
+        .into_iter()
+        .map(|name| processor_effects.plugin(&context, &processor, name))
+        .collect();
+    let hosted_plugin = processor_effects.plugin(&context, &processor, "y");
+    *baseline_plugins.write().unwrap() = BaselineOwnerPlugins {
+        baseline: vec![plugins[4].clone()],
+        agent: vec![hosted_plugin.clone()],
+    };
+    let mut chain = build_baseline_and_hosted_deployment(
+        deps,
+        &context,
+        provider,
+        &stored,
+        plugins,
+        &servers.probe,
+        &processor_effects,
+    )
+    .await?;
+    let scene = ChainScene {
+        context: &context,
+        environment: &environment,
+        component: &stored.component,
+    };
+    scene.deploy(&chain.deployment);
+
+    assert_hosted_owner_uses_agent_plugins(
+        &executor,
+        &scene,
+        &chain,
+        &mut servers.probe,
+        &mut processor_effects,
+        &hosted_plugin,
+    )
+    .await?;
+
+    // The standalone call pins the tool and occurrence plugins at acceptance.
     let key = IdempotencyKey::fresh();
     let input = ToolValueInput {
         value: "suspend(standalone-73)".into(),
     }
     .into_typed_schema_value()?;
     let call = executor.standalone_tool(
-        &component,
-        type_id,
-        "middleware-probe",
+        &stored.component,
+        chain.type_id,
+        PROBE_TOOL_NAME,
         "apply",
         &key,
         input.clone(),
@@ -333,96 +595,40 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
             .processor_plugins()
             .cloned()
             .collect::<Vec<_>>(),
-        plugins[..4]
+        chain.plugins[..4]
     );
-    for checkpoint_name in ["lifecycle-before-leaf", "lifecycle-after-leaf"] {
-        let promise = wait_for_accepted_middleware_to_suspend(
-            &executor,
-            &owner,
-            &mut promises,
-            checkpoint_name,
-        )
-        .await?;
-        drop(executor);
-        executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-        if checkpoint_name == "lifecycle-before-leaf" {
-            // Before leaf, even after reconstruction → no external effect yet.
-            assert!(
-                effects.try_recv().is_err(),
-                "leaf has not run at the before-leaf checkpoint"
-            );
-            redeploy_parameterized_middleware(
-                &mut deployment,
-                &baseline,
-                &tool_name,
-                &middleware_metadata,
-            )?;
-            let provision = &mut deployment
-                .registered_tools
-                .get_mut(&tool_name)
-                .unwrap()
-                .registration
-                .provision;
-            for plugin in &mut provision.plugins {
-                plugin.parameters.insert(
-                    "callback-url".into(),
-                    processor_effects.url(&format!("new-{}", plugin.installation_name)),
-                );
-            }
-            deployment
-                .tool_middleware_chains
-                .get_mut(&baseline)
-                .unwrap()
-                .get_mut(&tool_name)
-                .unwrap()
-                .occurrences[0]
-                .provision
-                .plugins
-                .clear();
-            environment.set_tool_deployment(
-                context.default_environment_id,
-                component.id,
-                component.revision,
-                Some(deployment.clone()),
-            );
-        } else {
-            // After leaf, even after reconstruction → exactly one observed effect.
-            assert_eq!(
-                effects.try_recv()?.as_str(),
-                "lifecycle-effect(suspend(standalone-73))"
-            );
-        }
-        executor
-            .complete_promise(&context.default_environment_id, &promise, vec![])
-            .await?;
-    }
-    let completed = call.result(&executor).await?;
+
+    let executor = survive_restarts_at_lifecycle_checkpoints(
+        executor,
+        &scene,
+        &owner,
+        &mut chain,
+        &mut servers,
+        &processor_effects,
+    )
+    .await?;
+
     // Accepted middleware survives redeployment → original result/configuration, no repeated leaf.
+    let completed = call.result(&executor).await?;
     assert_eq!(
         tool_result_value(completed)?,
         SchemaValue::String("lifecycle(leaf(lifecycle-effect(suspend(standalone-73))))".into())
     );
     assert!(
-        effects.try_recv().is_err(),
+        servers.probe.effects.try_recv().is_err(),
         "replay must not repeat the leaf effect"
     );
     let oplog = executor.get_oplog(&owner, OplogIndex::INITIAL).await?;
+    assert_eq!(oplog.invocation_starts().len(), 1);
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-            .count(),
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
         1
     );
-    assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-            .count(),
-        1
-    );
-    assert!(incomplete_starts_before(&oplog, OplogIndex::from_u64(u64::MAX)).is_empty());
-    assert_settled_oplog(&oplog, &[], &[]);
+    OplogRules::of(&oplog)
+        .calls(Calls::all())
+        .each_has(Terminals::at_least(1).after_start())
+        .check();
+    OplogShape::of(&oplog).assert_settled();
     assert_eq!(accepted_activation(&executor, &owner).await?, original_pin);
     processor_effects
         .wait_for(&owner, &["a", "b", "c", "d"])
@@ -442,70 +648,18 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
             .0,
         serde_json::json!({"marker": "accepted-before-redeploy"})
     );
-    let new_key = IdempotencyKey::new("after-baseline-redeploy".into());
-    let fresh_call = executor.standalone_tool(
-        &component,
-        type_id,
-        "middleware-probe",
-        "apply",
-        &new_key,
+
+    assert_fresh_key_uses_redeployed_middleware(
+        &executor,
+        &scene,
+        &chain,
+        &owner,
         input,
-    )?;
-    let new_owner = fresh_call.owned.clone();
-    let fresh = fresh_call.result(&executor).await?;
-    // New key after redeployment → new middleware and parameters, no old lifecycle effect.
-    assert_eq!(
-        tool_result_value(fresh)?,
-        SchemaValue::String("leaf(typed-prefix[first,second](suspend(standalone-73)))".into())
-    );
-    assert_eq!(
-        accepted_activation(&executor, &new_owner)
-            .await?
-            .binding
-            .parameters
-            .0,
-        serde_json::json!({"marker": "fresh-after-redeploy"})
-    );
-    assert!(
-        effects.try_recv().is_err(),
-        "the new configuration does not execute the lifecycle effect"
-    );
-    assert_eq!(
-        accepted_activation(&executor, &new_owner)
-            .await?
-            .processor_plugins()
-            .count(),
-        2
-    );
-    let new_entries = executor.stored_oplog(&new_owner.agent_id).await;
-    let OplogEntry::Create { parameters, .. } = &new_entries[0] else {
-        panic!("missing new owner Create");
-    };
-    assert_eq!(
-        parameters.initial_active_plugins,
-        plugins[..2]
-            .iter()
-            .map(|plugin| plugin.installation_id)
-            .collect::<std::collections::HashSet<_>>()
-    );
-    processor_effects
-        .wait_for(&new_owner, &["new-a", "new-b"])
-        .await?;
-    assert!(
-        processor_effects
-            .observed
-            .iter()
-            .filter(|(_, body)| body["source_worker_id"] == new_owner.agent_id.to_string())
-            .all(|(label, _)| label == "new-a" || label == "new-b")
-    );
-    assert!(
-        processor_effects
-            .observed
-            .iter()
-            .filter(|(_, body)| body["source_worker_id"] == owner.agent_id.to_string())
-            .all(|(label, _)| ["a", "b", "c", "d"].contains(&label.as_str()))
-    );
-    effect_server.abort();
+        &mut servers.probe,
+        &mut processor_effects,
+    )
+    .await?;
+    drop(servers);
     Ok(())
 }
 
@@ -541,13 +695,7 @@ async fn standalone_concurrent_candidates_use_the_winning_create_for_body_and_pr
         component_id: fixture.tools.component.id,
     };
     let mut winner = fixture.tools.deployment.clone();
-    winner
-        .tool_bindings
-        .get_mut(&baseline)
-        .unwrap()
-        .get_mut(&tool)
-        .unwrap()
-        .parameters = NormalizedJsonValue::new(serde_json::json!({"marker": "winner"}));
+    set_binding_marker(&mut winner, &baseline, &tool, "winner");
     winner
         .registered_tools
         .get_mut(&tool)
@@ -556,15 +704,8 @@ async fn standalone_concurrent_candidates_use_the_winning_create_for_body_and_pr
         .provision
         .plugins = vec![winner_plugin.clone()];
     let loser_server = start_native_order_http_server(None).await;
-    let _loser_server = tokio_util::task::AbortOnDropHandle::new(loser_server.server);
     let mut loser = winner.clone();
-    loser
-        .tool_bindings
-        .get_mut(&baseline)
-        .unwrap()
-        .get_mut(&tool)
-        .unwrap()
-        .parameters = NormalizedJsonValue::new(serde_json::json!({"marker": "loser"}));
+    set_binding_marker(&mut loser, &baseline, &tool, "loser");
     let provision = &mut loser
         .registered_tools
         .get_mut(&tool)
@@ -585,6 +726,8 @@ async fn standalone_concurrent_candidates_use_the_winning_create_for_body_and_pr
         fixture.tools.component.revision,
         Some(winner),
     );
+
+    // The first candidate waits for the competing Create, then attaches to the winner.
     let call = fixture.call(&executor, "different-candidates-same-key", "native-order")?;
     let first = call.attach(&executor);
     tokio::pin!(first);
@@ -595,6 +738,8 @@ async fn standalone_concurrent_candidates_use_the_winning_create_for_body_and_pr
     let winning_result = call.result(&executor).await?;
     discovery.release_first_call();
     assert_eq!(first.await?.result().await?, winning_result);
+
+    // The body and the processors use the winning Create.
     let activation = accepted_activation(&executor, &call.owned).await?;
     assert_eq!(
         activation.binding.parameters.0,
@@ -674,16 +819,29 @@ async fn standalone_middleware_processor_admitted_batch_survives_unconfirmed_res
     .await
 }
 
-async fn admitted_processor_batch_survives_unconfirmed_restart(
-    last_unique_id: &LastUniqueId,
+/// The processor plugins of the admitted-batch test, in installation order.
+struct ProcessorPlugins {
+    tool: InstalledPlugin,
+    second_tool: InstalledPlugin,
+    middleware: InstalledPlugin,
+}
+
+/// The baseline deployment of `streaming` wrapped by the universal middleware, with the tool
+/// provisioning the `tool` and `tool-second` processors and the middleware occurrence the
+/// `middleware` processor.
+struct ProcessorDeployment {
+    deployment: ToolDeploymentState,
+    plugins: ProcessorPlugins,
+}
+
+/// Stores the processor and the middleware, in this order, builds the processor deployment,
+/// and deploys it.
+async fn deploy_processor_chain(
     deps: &WorkerExecutorTestDependencies,
-    provider: &PrecompiledComponent,
-    caller: &PrecompiledComponent,
-    held_recipient: &str,
-) -> anyhow::Result<()> {
-    let StandaloneSetup { fixture, executor } =
-        StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
-    let mut effects = ProcessorEffects::start().await?;
+    fixture: &StandaloneFixture,
+    executor: &TestWorkerExecutor,
+    effects: &ProcessorEffects,
+) -> anyhow::Result<ProcessorDeployment> {
     let processor = executor
         .component(
             &fixture.context.default_environment_id,
@@ -694,59 +852,36 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
     let middleware = executor
         .component(
             &fixture.context.default_environment_id,
-            "golem_it_tool_streaming_rust_middleware_release",
+            RUST_MIDDLEWARE_WASM,
         )
         .store()
         .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join("golem_it_tool_streaming_rust_middleware_release.wasm"),
-        false,
-        true,
-    )
-    .await?;
-    let definition = metadata
-        .tool_middlewares
-        .iter()
-        .find(|definition| definition.name == "streaming-universal-pass-through")
-        .expect("universal middleware fixture");
+    let metadata = extracted_metadata(deps, RUST_MIDDLEWARE_WASM).await?;
     let tool = ToolName::try_from("streaming").unwrap();
-    let agent = ToolBindingOwner::AgentType {
-        agent_type_name: AgentTypeName("ToolStreamingCaller".into()),
-    };
     let baseline = ToolBindingOwner::ComponentBaseline {
         component_id: fixture.tools.component.id,
     };
     let mut deployment = fixture.tools.deployment.clone();
-    install_middleware_chain(
+    install_baseline_chain(
         &mut deployment,
-        &AgentTypeName("ToolStreamingCaller".into()),
+        &middleware,
+        &metadata,
         &tool,
-        middleware.id,
-        middleware.revision,
-        "golem-it:tool-streaming-rust-middleware",
-        &metadata.tool_middlewares,
-        vec![(
-            definition.name.as_str(),
-            empty_middleware_parameters(definition),
-        )],
+        "streaming-universal-pass-through",
+        fixture.tools.component.id,
     );
-    let mut chains = deployment.tool_middleware_chains.remove(&agent).unwrap();
-    chains.get_mut(&tool).unwrap().owner = baseline.clone();
-    deployment
-        .tool_middleware_chains
-        .insert(baseline.clone(), chains);
-    let tool_plugin = effects.plugin(&fixture.context, &processor, "tool");
-    let second_tool_plugin = effects.plugin(&fixture.context, &processor, "tool-second");
-    let middleware_plugin = effects.plugin(&fixture.context, &processor, "middleware");
+    let plugins = ProcessorPlugins {
+        tool: effects.plugin(&fixture.context, &processor, "tool"),
+        second_tool: effects.plugin(&fixture.context, &processor, "tool-second"),
+        middleware: effects.plugin(&fixture.context, &processor, "middleware"),
+    };
     deployment
         .registered_tools
         .get_mut(&tool)
         .unwrap()
         .registration
         .provision
-        .plugins = vec![tool_plugin.clone(), second_tool_plugin.clone()];
+        .plugins = vec![plugins.tool.clone(), plugins.second_tool.clone()];
     deployment
         .tool_middleware_chains
         .get_mut(&baseline)
@@ -755,40 +890,84 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
         .unwrap()
         .occurrences[0]
         .provision
-        .plugins = vec![middleware_plugin.clone()];
+        .plugins = vec![plugins.middleware.clone()];
     fixture.environment.set_tool_deployment(
         fixture.context.default_environment_id,
         fixture.tools.component.id,
         fixture.tools.component.revision,
         Some(deployment.clone()),
     );
-    let plugin = if held_recipient == "tool" {
-        &tool_plugin
-    } else {
-        &middleware_plugin
-    };
+    Ok(ProcessorDeployment {
+        deployment,
+        plugins,
+    })
+}
 
+/// The processor batch that the target admitted and committed.
+struct AcceptedBatch {
+    target: OwnedAgentId,
+    invocation_id: InvocationId,
+    /// The stored codec form of the target's `PendingAgentInvocation`.
+    accepted_entry: OplogEntry,
+    accepted_payload: AgentInvocationPayload,
+    batch_start: OplogIndex,
+    batch_end: OplogIndex,
+    entry_count: u64,
+}
+
+/// The source call with a processor batch that the target admitted, with its receipt withheld,
+/// so that the source cannot confirm it.
+struct AdmittedBatch {
+    call: StandaloneToolCall,
+    /// The attached session of the source call.
+    session: AttachedToolSession,
+    /// The append gate that withholds the target's receipt.
+    admission: AgentInitializationEnqueueGateHandle,
+    /// The activation that the standalone Create pinned.
+    pin: ToolActivationSnapshot,
+    accepted: AcceptedBatch,
+}
+
+/// Holds the source in its native-order HTTP call until the processor owners exist, waits for
+/// the confirmed checkpoint of `plugin`, then admits the next batch at the target and withholds
+/// its receipt. Checks the pinned installations, that the acceptance is durable, that the
+/// source keeps the exact unconfirmed checkpoint, and that the batch has not executed.
+async fn admit_batch_without_receipt(
+    fixture: &StandaloneFixture,
+    executor: &TestWorkerExecutor,
+    effects: &mut ProcessorEffects,
+    plugins: &ProcessorPlugins,
+    plugin: &InstalledPlugin,
+) -> anyhow::Result<AdmittedBatch> {
     // Keep the source in a real HTTP call until both processor owners exist. This lets the
     // next batch's admission receipt be gated without predicting a random processor identity.
     fixture.effect_gate.hold_next.store(true, Ordering::SeqCst);
-    let call = fixture.call(&executor, "processor-unconfirmed-restart", "native-order")?;
-    let session = call.attach(&executor).await?;
-    tokio::time::timeout(CHECKPOINT_TIMEOUT, fixture.effect_gate.arrived.notified()).await?;
-    let pin = accepted_activation(&executor, &call.owned).await?;
+    let call = fixture.call(executor, "processor-unconfirmed-restart", "native-order")?;
+    let session = call.attach(executor).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the held native-order effect",
+        fixture.effect_gate.arrived.notified(),
+    )
+    .await?;
+    let pin = accepted_activation(executor, &call.owned).await?;
     assert_eq!(
         pin.processor_plugins().cloned().collect::<Vec<_>>(),
         vec![
-            tool_plugin.clone(),
-            second_tool_plugin.clone(),
-            middleware_plugin.clone()
+            plugins.tool.clone(),
+            plugins.second_tool.clone(),
+            plugins.middleware.clone()
         ],
         "the standalone Create pins all installations, even when they use the same grant"
     );
     effects
         .wait_for_any_batch(&call.owned, &["tool", "tool-second", "middleware"])
         .await?;
-    let target = tokio::time::timeout(CHECKPOINT_TIMEOUT, async {
-        loop {
+    let what = "a confirmed processor checkpoint of the held recipient";
+    let target = within(
+        SETTLE_TIMEOUT,
+        what,
+        spin_until(SETTLE_TIMEOUT, what, || async {
             let entries = executor.stored_oplog(&call.owned.agent_id).await;
             if let Some(OplogEntry::OplogProcessorCheckpoint {
                 target_agent_id,
@@ -796,36 +975,39 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
                 sending_up_to,
                 delivery,
                 ..
-            }) = entries.iter().rev().find(|entry| {
-                matches!(entry,
-                    OplogEntry::OplogProcessorCheckpoint { installation_id, .. }
-                        if *installation_id == plugin.installation_id
-                )
-            }) && confirmed_up_to == sending_up_to
+            }) = latest_processor_checkpoint(&entries, plugin.installation_id)
+                && confirmed_up_to == sending_up_to
                 && delivery.is_none()
             {
-                break OwnedAgentId::new(call.owned.environment_id, target_agent_id);
+                Ok(Ok(OwnedAgentId::new(
+                    call.owned.environment_id,
+                    target_agent_id,
+                )))
+            } else {
+                Ok(Err("no confirmed checkpoint yet".to_string()))
             }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+        }),
+    )
+    .await??;
     let mut admission = executor
         .gate_after_next_append(&target.agent_id, |entry| {
             matches!(entry, OplogEntry::PendingAgentInvocation { operation, .. }
-            if **operation == golem_common::model::InvocationRequestOperation::ProcessOplogEntries)
+            if **operation == InvocationRequestOperation::ProcessOplogEntries)
         })
         .await;
     fixture.effect_gate.release.notify_one();
-    tokio::time::timeout(CHECKPOINT_TIMEOUT, admission.entered()).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the target's processor admission",
+        admission.entered(),
+    )
+    .await?;
 
     // The existing append gate commits the target's Pending before withholding its receipt.
     // The real source forwarder is still awaiting enqueue, so it cannot confirm this batch.
     // Compare the stored codec form: oplog timestamps persist at millisecond precision.
-    let encoded =
-        golem_common::serialization::serialize(&admission.entry()).map_err(anyhow::Error::msg)?;
-    let accepted_entry: OplogEntry =
-        golem_common::serialization::deserialize(&encoded).map_err(anyhow::Error::msg)?;
+    let encoded = serialize(&admission.entry()).map_err(anyhow::Error::msg)?;
+    let accepted_entry: OplogEntry = deserialize(&encoded).map_err(anyhow::Error::msg)?;
     let OplogEntry::PendingAgentInvocation {
         invocation_id,
         operation,
@@ -858,17 +1040,10 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
         panic!("processor payload")
     };
     let batch_start = *first_entry_index;
-    let batch_end = batch_start.range_end(entries.len() as u64);
+    let entry_count = entries.len() as u64;
+    let batch_end = batch_start.range_end(entry_count);
     let source_before = executor.stored_oplog(&call.owned.agent_id).await;
-    let pending_checkpoint = source_before
-        .iter()
-        .rev()
-        .find(|entry| {
-            matches!(entry,
-                OplogEntry::OplogProcessorCheckpoint { installation_id, .. }
-                    if *installation_id == plugin.installation_id
-            )
-        })
+    let pending_checkpoint = latest_processor_checkpoint(&source_before, plugin.installation_id)
         .expect("source pre-send checkpoint")
         .clone();
     assert!(
@@ -886,27 +1061,42 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
         )),
         "the admitted batch has not executed yet"
     );
+    Ok(AdmittedBatch {
+        call,
+        session,
+        admission,
+        pin,
+        accepted: AcceptedBatch {
+            target,
+            invocation_id,
+            accepted_entry,
+            accepted_payload,
+            batch_start,
+            batch_end,
+            entry_count,
+        },
+    })
+}
 
-    drop(session);
-    drop(executor);
-    admission.abort();
-    drop(admission);
-    fixture.environment.set_tool_deployment(
-        fixture.context.default_environment_id,
-        fixture.tools.component.id,
-        fixture.tools.component.revision,
-        None,
-    );
-    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
-    call.result(&executor).await?;
-    assert_eq!(accepted_activation(&executor, &call.owned).await?, pin);
-    effects
-        .wait_for(&call.owned, &["tool", "tool-second", "middleware"])
-        .await?;
-    tokio::time::timeout(CHECKPOINT_TIMEOUT, async {
-        loop {
-            if executor
-                .stored_oplog(&call.owned.agent_id)
+/// Recovery confirms the batch only after the real target accepts the resend, and an explicit
+/// same-target, same-key, full-payload resend reuses the admitted key and executes once.
+async fn assert_resend_reuses_admitted_key(
+    executor: &TestWorkerExecutor,
+    source: &OwnedAgentId,
+    effects: &ProcessorEffects,
+    batch: &AcceptedBatch,
+    plugin: &InstalledPlugin,
+    held_recipient: &str,
+) -> anyhow::Result<()> {
+    let target = &batch.target;
+    let invocation_id = batch.invocation_id;
+    let what = "the resent batch to be confirmed";
+    within(
+        SETTLE_TIMEOUT,
+        what,
+        spin_until(SETTLE_TIMEOUT, what, || async {
+            let confirmed = executor
+                .stored_oplog(&source.agent_id)
                 .await
                 .iter()
                 .any(|entry| {
@@ -915,17 +1105,18 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
                             installation_id, target_agent_id, confirmed_up_to, sending_up_to,
                             last_batch_start, delivery: None, ..
                         } if *installation_id == plugin.installation_id
-                            && *target_agent_id == target.agent_id && *confirmed_up_to == batch_end
-                            && *sending_up_to == batch_end && *last_batch_start == batch_start
+                            && *target_agent_id == target.agent_id && *confirmed_up_to == batch.batch_end
+                            && *sending_up_to == batch.batch_end && *last_batch_start == batch.batch_start
                     )
-                })
-            {
-                break;
+                });
+            if confirmed {
+                Ok(Ok(()))
+            } else {
+                Ok(Err("the batch is not confirmed yet".to_string()))
             }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+        }),
+    )
+    .await??;
 
     // Recovery can confirm only after the real target accepts the resend. Its ordinary
     // request-equality check compares the entire payload, not just the idempotency key.
@@ -933,13 +1124,13 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
     // Worker admission API used by local processor delivery, rather than inferring it from
     // equal results. The callback ranges and execution records below count its effects.
     let repeated = executor
-        .active_agent(&target)
+        .active_agent(target)
         .await
         .expect("recovered processor")
         .primary()
         .invoke_and_await(AgentInvocation::from_parts(
             invocation_id,
-            accepted_payload.clone(),
+            batch.accepted_payload.clone(),
             InvocationContextStack::fresh(),
         ))
         .await?;
@@ -952,7 +1143,7 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
         OplogEntry::PendingAgentInvocation { invocation_id: key, .. } if *key == invocation_id
     )).count(), 1, "the resend must reuse the target's admitted key");
     assert!(
-        recovered.contains(&accepted_entry),
+        recovered.contains(&batch.accepted_entry),
         "the original target/key/payload must remain unchanged"
     );
     for is_finished in [false, true] {
@@ -975,12 +1166,12 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
     }
     let OplogEntry::PendingAgentInvocation {
         operation, payload, ..
-    } = accepted_entry
+    } = batch.accepted_entry.clone()
     else {
         unreachable!()
     };
     let recovered_payload = executor
-        .active_agent(&target)
+        .active_agent(target)
         .await
         .expect("recovered processor")
         .execution()
@@ -988,47 +1179,39 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
         .download_request(*operation, payload)
         .await
         .map_err(anyhow::Error::msg)?;
-    assert_eq!(recovered_payload, accepted_payload);
-    assert_processor_ranges_once(&effects, &call.owned);
+    assert_eq!(recovered_payload, batch.accepted_payload);
+    assert_processor_ranges_once(effects, source);
     assert_eq!(
         effects
             .observed
             .iter()
             .filter(|(label, body)| {
                 label == held_recipient
-                    && body["source_worker_id"] == call.owned.agent_id.to_string()
-                    && body["first_entry_index"] == batch_start.as_u64()
-                    && body["entry_count"] == entries.len() as u64
+                    && body["source_worker_id"] == source.agent_id.to_string()
+                    && body["first_entry_index"] == batch.batch_start.as_u64()
+                    && body["entry_count"] == batch.entry_count
             })
             .count(),
         1,
         "the real processor posts exactly one callback for the resent range"
     );
+    Ok(())
+}
 
-    // A fresh owner still makes progress through all independent pinned recipients.
-    fixture.environment.set_tool_deployment(
-        fixture.context.default_environment_id,
-        fixture.tools.component.id,
-        fixture.tools.component.revision,
-        Some(deployment),
-    );
-    let fresh = fixture.call(
-        &executor,
-        "processor-after-unconfirmed-restart",
-        "native-order",
-    )?;
-    fresh.result(&executor).await?;
-    effects
-        .wait_for(&fresh.owned, &["tool", "tool-second", "middleware"])
-        .await?;
+/// Each owner dispatches to its processors in installation order, one worker per installation.
+async fn assert_installation_order(
+    executor: &TestWorkerExecutor,
+    owners: [&OwnedAgentId; 2],
+    plugins: &ProcessorPlugins,
+) {
     let expected_order = [
-        tool_plugin.installation_id,
-        second_tool_plugin.installation_id,
-        middleware_plugin.installation_id,
+        plugins.tool.installation_id,
+        plugins.second_tool.installation_id,
+        plugins.middleware.installation_id,
     ];
-    for owner in [&call.owned, &fresh.owned] {
-        let mut targets = std::collections::HashSet::new();
-        let mut installations = std::collections::HashSet::new();
+    for owner in owners {
+        let mut targets = HashSet::new();
+        let mut installations = HashSet::new();
         let actual_order: Vec<_> = executor
             .stored_oplog(&owner.agent_id)
             .await
@@ -1053,13 +1236,83 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
             "source must dispatch in installation order"
         );
     }
+}
+
+async fn admitted_processor_batch_survives_unconfirmed_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    held_recipient: &str,
+) -> anyhow::Result<()> {
+    let StandaloneSetup { fixture, executor } =
+        StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let mut effects = ProcessorEffects::start().await?;
+    let ProcessorDeployment {
+        deployment,
+        plugins,
+    } = deploy_processor_chain(deps, &fixture, &executor, &effects).await?;
+    let plugin = if held_recipient == "tool" {
+        &plugins.tool
+    } else {
+        &plugins.middleware
+    };
+
+    let AdmittedBatch {
+        call,
+        session,
+        admission,
+        pin,
+        accepted: batch,
+    } = admit_batch_without_receipt(&fixture, &executor, &mut effects, &plugins, plugin).await?;
+
+    // Restart while the batch is admitted but unconfirmed, with no tool deployment.
+    drop(session);
+    drop(executor);
+    admission.abort();
+    drop(admission);
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        None,
+    );
+    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
+    call.result(&executor).await?;
+    assert_eq!(accepted_activation(&executor, &call.owned).await?, pin);
+    effects
+        .wait_for(&call.owned, &["tool", "tool-second", "middleware"])
+        .await?;
+    assert_resend_reuses_admitted_key(
+        &executor,
+        &call.owned,
+        &effects,
+        &batch,
+        plugin,
+        held_recipient,
+    )
+    .await?;
+
+    // A fresh owner still makes progress through all independent pinned recipients.
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        Some(deployment),
+    );
+    let fresh = fixture.call(
+        &executor,
+        "processor-after-unconfirmed-restart",
+        "native-order",
+    )?;
+    fresh.result(&executor).await?;
+    effects
+        .wait_for(&fresh.owned, &["tool", "tool-second", "middleware"])
+        .await?;
+    assert_installation_order(&executor, [&call.owned, &fresh.owned], &plugins).await;
     assert_processor_ranges_once(&effects, &call.owned);
     assert_processor_ranges_once(&effects, &fresh.owned);
-    assert_settled_oplog(
-        &executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?,
-        &[],
-        &[],
-    );
+    OplogShape::of(&executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?).assert_settled();
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 2);
     Ok(())
 }
@@ -1097,10 +1350,6 @@ async fn assert_standalone_plugin_mutation_refused(
     executor: &TestWorkerExecutor,
     owner: &OwnedAgentId,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        ActivatePluginRequest, DeactivatePluginRequest, activate_plugin_response,
-        deactivate_plugin_response,
-    };
     let before = executor.get_worker_metadata(owner).await?;
     let activated = executor
         .client
@@ -1244,10 +1493,10 @@ impl ProcessorEffects {
         InstalledPlugin {
             installation_id: Default::default(),
             installation_name: name.to_string(),
-            environment_plugin_grant_id: EnvironmentPluginGrantId(processor.id.0),
+            environment_plugin_grant_id: Some(EnvironmentPluginGrantId(processor.id.0)),
             priority: PluginPriority(0),
             parameters: BTreeMap::from([("callback-url".into(), self.url(name))]),
-            plugin_registration_id: PluginRegistrationId(processor.id.0),
+            plugin_registration_id: Some(PluginRegistrationId(processor.id.0)),
             plugin_name: "processor".into(),
             plugin_version: "1".into(),
             oplog_processor_component_id: Some(processor.id),
@@ -1258,22 +1507,26 @@ impl ProcessorEffects {
 
     async fn wait_for(&mut self, owner: &OwnedAgentId, labels: &[&str]) -> anyhow::Result<()> {
         let source = owner.agent_id.to_string();
-        tokio::time::timeout(CHECKPOINT_TIMEOUT, async {
-            while !labels.iter().all(|label| {
-                self.observed.iter().any(|(seen, body)| {
-                    seen == label
-                        && body["source_worker_id"] == source
-                        && body["invocations"].as_array().is_some_and(|invocations| {
-                            invocations
-                                .iter()
-                                .any(|invocation| invocation["fn_name"] == "external-tool")
-                        })
-                })
-            }) {
-                self.observed
-                    .push(self.callbacks.recv().await.expect("processor callbacks"));
-            }
-        })
+        within(
+            SETTLE_TIMEOUT,
+            format!("processor callbacks {labels:?}"),
+            async {
+                while !labels.iter().all(|label| {
+                    self.observed.iter().any(|(seen, body)| {
+                        seen == label
+                            && body["source_worker_id"] == source
+                            && body["invocations"].as_array().is_some_and(|invocations| {
+                                invocations
+                                    .iter()
+                                    .any(|invocation| invocation["fn_name"] == "external-tool")
+                            })
+                    })
+                }) {
+                    self.observed
+                        .push(self.callbacks.recv().await.expect("processor callbacks"));
+                }
+            },
+        )
         .await?;
         while let Ok(callback) = self.callbacks.try_recv() {
             self.observed.push(callback);
@@ -1286,16 +1539,20 @@ impl ProcessorEffects {
         owner: &OwnedAgentId,
         labels: &[&str],
     ) -> anyhow::Result<()> {
-        tokio::time::timeout(CHECKPOINT_TIMEOUT, async {
-            while !labels.iter().all(|label| {
-                self.observed.iter().any(|(seen, body)| {
-                    seen == label && body["source_worker_id"] == owner.agent_id.to_string()
-                })
-            }) {
-                self.observed
-                    .push(self.callbacks.recv().await.expect("processor callbacks"));
-            }
-        })
+        within(
+            SETTLE_TIMEOUT,
+            format!("processor batches {labels:?}"),
+            async {
+                while !labels.iter().all(|label| {
+                    self.observed.iter().any(|(seen, body)| {
+                        seen == label && body["source_worker_id"] == owner.agent_id.to_string()
+                    })
+                }) {
+                    self.observed
+                        .push(self.callbacks.recv().await.expect("processor callbacks"));
+                }
+            },
+        )
         .await?;
         Ok(())
     }
@@ -1307,14 +1564,7 @@ fn redeploy_parameterized_middleware(
     tool_name: &ToolName,
     metadata: &ExtractedComponentMetadata,
 ) -> anyhow::Result<()> {
-    deployment
-        .tool_bindings
-        .get_mut(baseline)
-        .unwrap()
-        .get_mut(tool_name)
-        .unwrap()
-        .parameters =
-        NormalizedJsonValue::new(serde_json::json!({"marker": "fresh-after-redeploy"}));
+    set_binding_marker(deployment, baseline, tool_name, "fresh-after-redeploy");
     let parameterized = metadata
         .tool_middlewares
         .iter()
@@ -1358,12 +1608,12 @@ fn redeploy_parameterized_middleware(
 async fn wait_for_accepted_middleware_to_suspend(
     executor: &TestWorkerExecutor,
     owner: &OwnedAgentId,
-    promises: &mut tokio::sync::mpsc::UnboundedReceiver<PromiseCheckpointArrival>,
+    promises: &mut PromiseCheckpointServer,
     checkpoint_name: &str,
 ) -> anyhow::Result<PromiseId> {
-    let checkpoint = next_promise_checkpoint(promises, checkpoint_name).await?;
+    let checkpoint = promises.reach(checkpoint_name).await?;
     executor
-        .wait_for_status(owner, AgentStatus::Suspended, CHECKPOINT_TIMEOUT)
+        .wait_for_status(owner, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
     let fingerprint = executor.get_worker_metadata(owner).await?.fingerprint;
     // Before each restart → acceptance pins the original baseline parameters.
@@ -1378,7 +1628,7 @@ async fn wait_for_accepted_middleware_to_suspend(
     Ok(PromiseId {
         agent_id: owner.agent_id,
         fingerprint,
-        oplog_idx: checkpoint.oplog_idx,
+        oplog_idx: checkpoint.oplog_index,
     })
 }
 

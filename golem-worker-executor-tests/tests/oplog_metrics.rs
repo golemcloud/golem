@@ -19,7 +19,7 @@ use golem_worker_executor::metrics::storage::{
     STORAGE_BYTES_WRITTEN_TOTAL, STORAGE_OBJECTS_WRITTEN_TOTAL, STORAGE_TYPE_OPLOG,
 };
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, WorkerExecutorTestDependencies,
 };
 use test_r::{inherit_test_dep, test};
 
@@ -31,6 +31,26 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
+/// The executor-wide oplog write counters.
+#[derive(Debug, Clone, Copy)]
+struct OplogWritten {
+    bytes: f64,
+    objects: f64,
+}
+
+impl OplogWritten {
+    fn read() -> Self {
+        Self {
+            bytes: STORAGE_BYTES_WRITTEN_TOTAL
+                .with_label_values(&[STORAGE_TYPE_OPLOG])
+                .get(),
+            objects: STORAGE_OBJECTS_WRITTEN_TOTAL
+                .with_label_values(&[STORAGE_TYPE_OPLOG])
+                .get(),
+        }
+    }
+}
+
 #[test]
 #[tracing::instrument]
 async fn worker_invocation_increments_oplog_bytes_written_metric(
@@ -39,22 +59,15 @@ async fn worker_invocation_increments_oplog_bytes_written_metric(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
     let agent_id = agent_key!("BlobStore", "oplog-metrics-test-1");
     let container_name = format!("{}-oplog-metrics-container", component.id);
 
-    let bytes_before = STORAGE_BYTES_WRITTEN_TOTAL
-        .with_label_values(&[STORAGE_TYPE_OPLOG])
-        .get();
-    let objects_before = STORAGE_OBJECTS_WRITTEN_TOTAL
-        .with_label_values(&[STORAGE_TYPE_OPLOG])
-        .get();
+    let before = OplogWritten::read();
 
     // Invoke a worker — each invocation writes oplog entries (Create + invocation entries)
     executor
@@ -68,20 +81,19 @@ async fn worker_invocation_increments_oplog_bytes_written_metric(
 
     drop(executor);
 
-    let bytes_after = STORAGE_BYTES_WRITTEN_TOTAL
-        .with_label_values(&[STORAGE_TYPE_OPLOG])
-        .get();
-    let objects_after = STORAGE_OBJECTS_WRITTEN_TOTAL
-        .with_label_values(&[STORAGE_TYPE_OPLOG])
-        .get();
+    let after = OplogWritten::read();
 
     assert!(
-        bytes_after > bytes_before,
-        "oplog bytes_written should have increased: before={bytes_before}, after={bytes_after}"
+        after.bytes > before.bytes,
+        "oplog bytes_written should have increased: before={}, after={}",
+        before.bytes,
+        after.bytes
     );
     assert!(
-        objects_after > objects_before,
-        "oplog objects_written should have increased: before={objects_before}, after={objects_after}"
+        after.objects > before.objects,
+        "oplog objects_written should have increased: before={}, after={}",
+        before.objects,
+        after.objects
     );
 
     Ok(())

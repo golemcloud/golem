@@ -5,6 +5,9 @@ use golem_common::model::oplog::{
     PublicDurableFunctionType, PublicOplogEntryWithIndex,
 };
 use golem_common::schema::FromSchema;
+use golem_test_framework::oplog::{
+    Calls, Count, Key, OplogRules, OplogShape, OplogView, Terminals,
+};
 
 pub(super) const SEND: &str = "http::client::send";
 const BODY: &str = "http::types::response::consume-body";
@@ -21,13 +24,9 @@ pub(super) struct PendingBody {
 
 pub(super) fn starts(entries: &[PublicOplogEntryWithIndex], name: &str) -> Vec<OplogIndex> {
     entries
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start) if start.function_name == name => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .starts_of(name)
+        .into_iter()
+        .map(|entry| entry.oplog_index)
         .collect()
 }
 
@@ -36,37 +35,21 @@ pub(super) fn assert_invocation(
     key: &golem_common::model::InvocationId,
     finished: usize,
 ) -> anyhow::Result<OplogIndex> {
-    let mut current = false;
-    let mut started = Vec::new();
-    let mut terminals = 0;
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(start) => {
-                current = matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if &method.invocation_id == key);
-                if current {
-                    started.push(entry.oplog_index);
-                }
-            }
-            PublicOplogEntry::AgentInvocationFinished(_) if current => terminals += 1,
-            _ => {}
-        }
-    }
-    ensure!(
-        started.len() == 1 && terminals == finished,
-        "invocation {key}: {started:?} Started/{terminals} Finished"
-    );
-    Ok(started[0])
-}
-
-fn terminal_count(entries: &[PublicOplogEntryWithIndex], start: OplogIndex) -> usize {
-    entries
+    OplogRules::of(entries)
+        .invocation(Key::Method(*key))
+        .started(Count::exactly(1))
+        .finished_in_segment(Count::exactly(finished))
+        .and()
+        .ensure()?;
+    let start = entries
         .iter()
-        .filter(|entry| match &entry.entry {
-            PublicOplogEntry::End(end) => end.start_index == start,
-            PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == start,
-            _ => false,
+        .find(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(start)
+                if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                    if &method.invocation_id == key))
         })
-        .count()
+        .expect("the rules require one Started of the invocation");
+    Ok(start.oplog_index)
 }
 
 fn end_and_delivery(
@@ -90,7 +73,7 @@ fn end_and_delivery(
         })
         .collect();
     ensure!(
-        terminal_count(entries, start) == 1 && ends.len() == 1 && deliveries.len() == 1,
+        entries.call(start).terminal_count() == 1 && ends.len() == 1 && deliveries.len() == 1,
         "Start {start} needs exactly one End and delivery: {entries:#?}"
     );
     ensure!(start < ends[0] && ends[0] < deliveries[0]);
@@ -120,7 +103,7 @@ fn chunk_response(
 
 fn assert_open(entries: &[PublicOplogEntryWithIndex], start: OplogIndex) -> anyhow::Result<()> {
     ensure!(
-        terminal_count(entries, start) == 0,
+        entries.call(start).terminal_count() == 0,
         "Start {start} must remain incomplete"
     );
     ensure!(
@@ -205,22 +188,22 @@ fn inspect_pending(
     for open in [pending.parent, pending.next] {
         assert_open(entries, open)?;
     }
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::Start(_)
-                if ![pending.parent, pending.next].contains(&entry.oplog_index) =>
-            {
-                ensure!(
-                    terminal_count(entries, entry.oplog_index) == 1,
-                    "unexpected additional open Start: {entry:?}"
-                );
-            }
-            PublicOplogEntry::Cancelled(_)
-            | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Interrupted(_) => anyhow::bail!("unexpected terminal: {entry:?}"),
-            _ => {}
-        }
-    }
+    OplogRules::of(entries)
+        .calls(Calls::all().except(pending.parent).except(pending.next))
+        .each_has(Terminals::exactly(1))
+        .count(
+            "Cancelled, CompletionDiscarded or Interrupted",
+            Count::exactly(0),
+            |entry| {
+                matches!(
+                    entry,
+                    PublicOplogEntry::Cancelled(_)
+                        | PublicOplogEntry::CompletionDiscarded(_)
+                        | PublicOplogEntry::Interrupted(_)
+                )
+            },
+        )
+        .ensure()?;
     Ok(Some(pending))
 }
 
@@ -353,27 +336,19 @@ pub(super) fn assert_settled_history(
     original: PendingBody,
 ) -> anyhow::Result<()> {
     assert_retained(entries, original)?;
-    let last_finished = entries
-        .iter()
-        .rev()
-        .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-        .context("missing invocation Finished")?
-        .oplog_index;
-    for entry in entries {
-        match &entry.entry {
-            PublicOplogEntry::Start(_) => {
-                ensure!(
-                    terminal_count(entries, entry.oplog_index) == 1,
-                    "unsettled/duplicate visible Start: {entry:?}"
-                );
-                ensure!(entry.oplog_index < last_finished);
-            }
-            PublicOplogEntry::End(_) => ensure!(entry.oplog_index < last_finished),
-            PublicOplogEntry::Cancelled(_)
-            | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Error(_) => anyhow::bail!("unexpected terminal: {entry:?}"),
-            _ => {}
-        }
-    }
-    Ok(())
+    OplogShape::of(entries)
+        .no_background_work()
+        .forbid(
+            "a failed invocation, cancellation, discard or error hint",
+            |entry| {
+                matches!(
+                    entry,
+                    PublicOplogEntry::AgentInvocationFailed(_)
+                        | PublicOplogEntry::Cancelled(_)
+                        | PublicOplogEntry::CompletionDiscarded(_)
+                        | PublicOplogEntry::Error(_)
+                )
+            },
+        )
+        .ensure_settled()
 }

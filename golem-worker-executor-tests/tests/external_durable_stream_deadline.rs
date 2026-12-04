@@ -12,21 +12,52 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use super::{Server, StreamFixture, bearer_secret};
+use crate::Tracing;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent_secret::{
-    AgentSecretOwner, AgentSecretReadMode, AgentSecretRevisionSelector,
+    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevisionSelector,
+    CanonicalAgentSecretPath,
 };
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::retry_policy::NamedRetryPolicy;
+use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::AgentDeploymentDetails;
+use golem_service_base::model::agent_secret::AgentSecret;
+use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::environment_state::EnvironmentStateService;
-use std::sync::atomic::AtomicBool;
+use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+use golem_worker_executor_test_utils::{
+    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
+    WorkerExecutorTestDependencies, start_with_overrides,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use test_r::test;
+use test_r::{inherit_test_dep, test, timeout};
+use tokio::sync::Notify;
 
+inherit_test_dep!(WorkerExecutorTestDependencies);
+inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(Tracing);
+inherit_test_dep!(
+    #[tagged_as("external_durable_streams")]
+    PrecompiledComponent
+);
+
+/// How long [`SlowOwner`] holds an owner lookup once it is armed: longer than the 30-second
+/// timeout of `ReadOptions::default()`.
+const SLOW_OWNER_LOOKUP: Duration = Duration::from_secs(32);
+
+/// How long the test waits for the read after the slow owner lookup started. A correct host
+/// may leave the SDK retrying timed-out attempts, so the read need not finish in this window.
+const READ_WINDOW: Duration = Duration::from_secs(35);
+
+/// An [`EnvironmentStateService`] whose owner lookups take [`SLOW_OWNER_LOOKUP`] once a secret
+/// revision was selected, so that only the send-time owner lookup is slow.
 struct SlowOwner {
     inner: TestEnvironmentStateService,
     armed: AtomicBool,
@@ -41,7 +72,7 @@ impl EnvironmentStateService for SlowOwner {
     ) -> Result<Option<EnvironmentOwnerPattern>, WorkerExecutorError> {
         if self.armed.load(Ordering::SeqCst) {
             self.started.notify_one();
-            tokio::time::sleep(Duration::from_secs(32)).await;
+            tokio::time::sleep(SLOW_OWNER_LOOKUP).await;
         }
         self.inner.get_environment_owner(id).await
     }
@@ -102,16 +133,10 @@ async fn whole_attempt_deadline_includes_current_owner_lookup(
         armed: AtomicBool::new(false),
         started: Notify::new(),
     });
-    secrets.inner.set_agent_secret(AgentSecret {
-        id: AgentSecretId::new(),
-        owner: AgentSecretOwner::Environment,
-        destinations: vec![],
-        environment_id: context.default_environment_id,
-        path: CanonicalAgentSecretPath(vec!["bearer".into()]),
-        revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String("test-ds-secret".into())),
-    });
+    secrets.inner.set_agent_secret(bearer_secret(
+        context.default_environment_id,
+        "test-ds-secret",
+    )?);
     let executor = start_with_overrides(
         deps,
         &context,
@@ -121,15 +146,24 @@ async fn whole_attempt_deadline_includes_current_owner_lookup(
         },
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    let agent = agent_key!("AuthenticatedDurableStreams", "slow-owner");
-    executor.start_agent(&component.id, agent.clone()).await?;
-    // This fixture uses ReadOptions::default(), whose timeout is 30 seconds.
-    // A correct host may leave the SDK retrying subsequent timed-out attempts.
-    // Neither that case nor an exhausted retry budget may send an expired attempt.
+    let StreamFixture {
+        server,
+        executor,
+        component,
+        agent,
+        ..
+    } = StreamFixture::with_executor(
+        server,
+        &context,
+        executor,
+        fixture,
+        agent_key!("AuthenticatedDurableStreams", "slow-owner"),
+    )
+    .await?;
+
+    // The read either fails, because each attempt expires during the slow owner lookup, or is
+    // still retrying when the window ends. Neither case nor an exhausted retry budget may send
+    // an expired attempt.
     tokio::select! {
         result = executor.invoke_and_await_agent(&component, &agent, "read", data_value!(server.url.clone())) => {
             let result = result?.into_typed::<Result<Vec<String>, String>>()?;
@@ -140,9 +174,13 @@ async fn whole_attempt_deadline_includes_current_owner_lookup(
         }
         () = async {
             secrets.started.notified().await;
-            tokio::time::sleep(Duration::from_secs(35)).await;
+            tokio::time::sleep(READ_WINDOW).await;
         } => {}
     }
-    assert_eq!(server.peer.authenticated_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        server.peer.authenticated_requests.load(Ordering::SeqCst),
+        0,
+        "no attempt reaches the server after its deadline"
+    );
     Ok(())
 }

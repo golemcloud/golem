@@ -97,24 +97,6 @@ fn build_service_name(
     }
 }
 
-pub(crate) fn build_resource_attributes(
-    config: &ExporterConfig,
-    agent_id: &AgentId,
-    metadata: &golem_rust::oplog_processor::host::AgentMetadata,
-    identity: Option<&ResourceIdentity>,
-) -> Vec<KeyValue> {
-    let mut attributes = build_resource_attributes_for_revision(
-        config,
-        agent_id,
-        metadata.agent_type_name.as_deref(),
-        metadata.component_revision,
-    );
-    if let Some(identity) = identity {
-        append_identity_attributes(&mut attributes, identity);
-    }
-    attributes
-}
-
 fn append_identity_attributes(attributes: &mut Vec<KeyValue>, identity: &ResourceIdentity) {
     for (key, value) in [
         (
@@ -137,13 +119,20 @@ fn append_identity_attributes(attributes: &mut Vec<KeyValue>, identity: &Resourc
     }
 }
 
-fn build_resource_attributes_for_revision(
+pub(crate) fn build_resource_attributes(
     config: &ExporterConfig,
     agent_id: &AgentId,
     agent_type_name: Option<&str>,
     component_revision: u64,
+    identity: Option<&ResourceIdentity>,
 ) -> Vec<KeyValue> {
     let service_name = build_service_name(config, agent_id, agent_type_name);
+    // The target that `golem invocation` accepts: the tool of a standalone tool invocation, else
+    // the agent.
+    let (target_key, target) = match identity.and_then(|identity| identity.tool_name.as_deref()) {
+        Some(tool_name) => ("golem.tool.name", tool_name.to_string()),
+        None => ("golem.agent.id", format_agent_id(agent_id)),
+    };
 
     let mut attributes = vec![
         KeyValue {
@@ -153,9 +142,9 @@ fn build_resource_attributes_for_revision(
             },
         },
         KeyValue {
-            key: "golem.agent.id".to_string(),
+            key: target_key.to_string(),
             value: OtlpValue {
-                string_value: format_agent_id(agent_id),
+                string_value: target,
             },
         },
         KeyValue {
@@ -172,6 +161,9 @@ fn build_resource_attributes_for_revision(
                 string_value: agent_type_name.to_string(),
             },
         });
+    }
+    if let Some(identity) = identity {
+        append_identity_attributes(&mut attributes, identity);
     }
     attributes
 }
@@ -344,11 +336,12 @@ mod tests {
 
     #[test]
     fn agent_id_service_name_and_agent_id_attribute_are_the_agent_id() {
-        let attributes = build_resource_attributes_for_revision(
+        let attributes = build_resource_attributes(
             &config(ServiceNameMode::AgentId),
             &agent_id(),
             Some("ShoppingCart"),
             7,
+            None,
         );
         let agent = "00112233-4455-8677-8899-aabbccddeeff";
 
@@ -373,6 +366,7 @@ mod tests {
                 environment_id: (0xffeeddccbbaa9988, 0x7766554433221100),
                 agent_mode: "ephemeral",
                 owner_kind: "ephemeral-external-tool",
+                tool_name: None,
             },
         );
 

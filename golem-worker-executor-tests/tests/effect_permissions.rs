@@ -13,46 +13,15 @@
 // limitations under the License.
 
 use crate::Tracing;
-use async_trait::async_trait;
-
-use futures::future::BoxFuture;
-use golem_api_grpc::proto::golem::worker::UpdateMode;
-use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    DeliverCardTransferRequest, deliver_card_transfer_response,
-};
-use golem_common::model::account::AccountId;
-use golem_common::model::agent::AgentTypeName;
-use golem_common::model::agent::{AgentConfigEntryDto, ResolvedRevert, RevertWorkerTarget};
-use golem_common::model::agent::{AgentInvocationMode, InvocationFreshnessDisposition};
-use golem_common::model::card::{
-    CardId, CardManagedByRuntimeDerived, PolymorphicPermissionPattern, ScopeCard, StoredCard,
-    parse_polymorphic_permission,
-};
-use golem_common::model::component::ComponentId;
-use golem_common::model::component::ComponentRevision;
-use golem_common::model::environment::EnvironmentId;
-use golem_common::model::invocation_context::InvocationContextStack;
-use golem_common::model::oplog::OplogIndex;
-use golem_common::model::{
-    AgentFingerprint, AgentId, AgentInvocationOutput, IdempotencyKey, OwnedAgentId, PromiseId,
-};
-use golem_common::schema::SchemaValue;
+use golem_common::model::card::{PolymorphicPermissionPattern, parse_polymorphic_permission};
 use golem_common::{agent_key, data_value};
-use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::TestDsl;
-use golem_worker_executor::services::card::{
-    CardRevokeResult, CardService, CardState, RuntimeCardCreation,
-};
-use golem_worker_executor::services::worker_proxy::{WorkerProxy, WorkerProxyError};
-use golem_worker_executor::worker::target::ResolvedTarget;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start_with_overrides,
+    EmulatedRegistryService, EmulatedWorkerService, LastUniqueId, PrecompiledComponent,
+    TestContext, TestExecutorOverrides, WorkerExecutorTestDependencies, WorkerServiceOptions,
+    initial_card, start_with_overrides,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, RwLock};
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -63,414 +32,6 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
-/// Card registry for the test: initial cards and runtime-derived cards are live until revoked,
-/// and revoking a card revokes every stored descendant.
-#[derive(Default)]
-struct CardRegistry {
-    cards: RwLock<HashMap<CardId, StoredCard>>,
-    revoked: RwLock<HashSet<CardId>>,
-}
-
-impl CardRegistry {
-    fn add(&self, card: StoredCard) {
-        self.cards.write().unwrap().insert(card.card_id(), card);
-    }
-
-    fn subtree(&self, root: CardId) -> Vec<CardId> {
-        let cards = self.cards.read().unwrap();
-        let mut subtree = vec![root];
-        let mut index = 0;
-        while index < subtree.len() {
-            let parent = subtree[index];
-            for card in cards.values() {
-                if card.parent_ids().contains(&parent) && !subtree.contains(&card.card_id()) {
-                    subtree.push(card.card_id());
-                }
-            }
-            index += 1;
-        }
-        subtree
-    }
-}
-
-struct RegistryCardService {
-    registry: Arc<CardRegistry>,
-}
-
-#[async_trait]
-impl CardService for RegistryCardService {
-    async fn record_revoked_cards(&self, card_ids: &[CardId]) {
-        self.registry
-            .revoked
-            .write()
-            .unwrap()
-            .extend(card_ids.iter().copied());
-    }
-
-    async fn check_cards(
-        &self,
-        card_ids: Vec<CardId>,
-    ) -> Result<HashMap<CardId, CardState>, WorkerExecutorError> {
-        let cards = self.registry.cards.read().unwrap();
-        let revoked = self.registry.revoked.read().unwrap();
-        Ok(card_ids
-            .into_iter()
-            .map(|card_id| {
-                let state = if revoked.contains(&card_id) {
-                    CardState::Revoked
-                } else if let Some(card) = cards.get(&card_id) {
-                    CardState::Live(Box::new(card.clone()))
-                } else {
-                    CardState::Unknown
-                };
-                (card_id, state)
-            })
-            .collect())
-    }
-
-    async fn create_runtime_card(
-        &self,
-        card: StoredCard,
-        _provenance: CardManagedByRuntimeDerived,
-    ) -> Result<RuntimeCardCreation, WorkerExecutorError> {
-        self.registry.add(card.clone());
-        Ok(RuntimeCardCreation::Created(Box::new(card)))
-    }
-
-    async fn revoke_card(&self, card_id: CardId) -> Result<CardRevokeResult, WorkerExecutorError> {
-        let subtree = self.registry.subtree(card_id);
-        self.registry
-            .revoked
-            .write()
-            .unwrap()
-            .extend(subtree.iter().copied());
-        Ok(CardRevokeResult::Revoked(subtree))
-    }
-
-    async fn live_ancestor_ids_including_self(
-        &self,
-        card: &StoredCard,
-    ) -> Result<Vec<CardId>, WorkerExecutorError> {
-        Ok(std::iter::once(card.card_id())
-            .chain(card.parent_ids().iter().copied())
-            .collect())
-    }
-}
-
-type CardTransferDelivery = dyn Fn(DeliverCardTransferRequest) -> BoxFuture<'static, Result<(), WorkerProxyError>>
-    + Send
-    + Sync;
-
-/// Delivers permission-card transfers to the executor under test instead of the worker service,
-/// and delegates every other operation.
-struct LoopbackCardTransferProxy {
-    inner: Arc<dyn WorkerProxy>,
-    delivery: Arc<Mutex<Option<Arc<CardTransferDelivery>>>>,
-    delivered: Arc<Mutex<Vec<(AgentId, CardId)>>>,
-}
-
-fn connect_card_transfer_delivery(
-    delivery: &Mutex<Option<Arc<CardTransferDelivery>>>,
-    executor: &TestWorkerExecutor,
-) {
-    let client = executor.client.clone();
-    *delivery.lock().unwrap() = Some(Arc::new(move |request| {
-        let mut client = client.clone();
-        Box::pin(async move {
-            let response = client.deliver_card_transfer(request).await?.into_inner();
-            match response.result {
-                Some(deliver_card_transfer_response::Result::Success(_)) => Ok(()),
-                Some(deliver_card_transfer_response::Result::Failure(error)) => {
-                    Err(WorkerProxyError::InternalError(
-                        WorkerExecutorError::try_from(error).map_err(|error| {
-                            WorkerProxyError::InternalError(WorkerExecutorError::unknown(error))
-                        })?,
-                    ))
-                }
-                None => Err(WorkerProxyError::InternalError(
-                    WorkerExecutorError::unknown("card transfer delivery returned no result"),
-                )),
-            }
-        })
-    }));
-}
-
-#[async_trait]
-impl WorkerProxy for LoopbackCardTransferProxy {
-    async fn invocation_handle(
-        &self,
-        request: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
-    ) -> Result<
-        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
-        WorkerProxyError,
-    > {
-        self.inner.invocation_handle(request).await
-    }
-
-    async fn prepare(
-        &self,
-        target: &ResolvedTarget,
-        method_name: &str,
-        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
-        caller_agent_id: &AgentId,
-        caller_env: HashMap<String, String>,
-        caller_stack: InvocationContextStack,
-        config: Vec<AgentConfigEntryDto>,
-        caller: golem_common::model::caller::Caller,
-        auth_ctx: &AuthCtx,
-        idempotency_key: Option<IdempotencyKey>,
-        freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
-    ) -> Result<AgentFingerprint, WorkerProxyError> {
-        self.inner
-            .prepare(
-                target,
-                method_name,
-                invocation,
-                caller_agent_id,
-                caller_env,
-                caller_stack,
-                config,
-                caller,
-                auth_ctx,
-                idempotency_key,
-                freshness_disposition,
-            )
-            .await
-    }
-
-    async fn create(
-        &self,
-        target: &ResolvedTarget,
-        exclusive: bool,
-        caller_agent_id: &AgentId,
-        caller_env: HashMap<String, String>,
-        caller_stack: InvocationContextStack,
-        config: Vec<AgentConfigEntryDto>,
-        caller: golem_common::model::caller::Caller,
-        auth_ctx: &AuthCtx,
-        idempotency_key: Option<IdempotencyKey>,
-    ) -> Result<AgentFingerprint, WorkerProxyError> {
-        self.inner
-            .create(
-                target,
-                exclusive,
-                caller_agent_id,
-                caller_env,
-                caller_stack,
-                config,
-                caller,
-                auth_ctx,
-                idempotency_key,
-            )
-            .await
-    }
-
-    async fn invoke_agent(
-        &self,
-        target: &ResolvedTarget,
-        method_name: String,
-        method_parameters: SchemaValue,
-        mode: AgentInvocationMode,
-        schedule_at: Option<jiff::Timestamp>,
-        idempotency_key: Option<IdempotencyKey>,
-        freshness_disposition: InvocationFreshnessDisposition,
-        expected_callee_fingerprint: Option<AgentFingerprint>,
-        caller_agent_id: AgentId,
-        caller_env: HashMap<String, String>,
-        caller_stack: InvocationContextStack,
-        config: Vec<AgentConfigEntryDto>,
-        caller: golem_common::model::caller::Caller,
-        environment_id: EnvironmentId,
-        auth_ctx: &AuthCtx,
-        scope_card: Option<ScopeCard>,
-        requires_own_record: bool,
-    ) -> Result<AgentInvocationOutput, WorkerProxyError> {
-        self.inner
-            .invoke_agent(
-                target,
-                method_name,
-                method_parameters,
-                mode,
-                schedule_at,
-                idempotency_key,
-                freshness_disposition,
-                expected_callee_fingerprint,
-                caller_agent_id,
-                caller_env,
-                caller_stack,
-                config,
-                caller,
-                environment_id,
-                auth_ctx,
-                scope_card,
-                requires_own_record,
-            )
-            .await
-    }
-
-    async fn deliver_card_transfer(
-        &self,
-        target_agent_id: &AgentId,
-        environment_id: EnvironmentId,
-        transfer_id: uuid::Uuid,
-        source_card_id: CardId,
-        card: &StoredCard,
-    ) -> Result<(), WorkerProxyError> {
-        let delivery = self.delivery.lock().unwrap().clone().ok_or_else(|| {
-            WorkerProxyError::InternalError(WorkerExecutorError::runtime(
-                "card transfer delivery is not connected",
-            ))
-        })?;
-        let request = DeliverCardTransferRequest {
-            target_agent_id: Some((*target_agent_id).into()),
-            environment_id: Some(environment_id.into()),
-            transfer_id: Some(transfer_id.into()),
-            card: desert_rust::serialize_to_byte_vec(card).map_err(|error| {
-                WorkerProxyError::InternalError(WorkerExecutorError::unknown(format!(
-                    "failed to serialize card transfer: {error}"
-                )))
-            })?,
-            auth_ctx: Some(AuthCtx::System.into()),
-            source_card_id: Some(source_card_id.0.into()),
-        };
-        delivery(request).await?;
-        self.delivered
-            .lock()
-            .unwrap()
-            .push((*target_agent_id, card.card_id()));
-        Ok(())
-    }
-
-    async fn update(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        target_revision: ComponentRevision,
-        mode: UpdateMode,
-        disable_wakeup: bool,
-        requester: golem_common::model::caller::Caller,
-        auth_ctx: &AuthCtx,
-    ) -> Result<(), WorkerProxyError> {
-        self.inner
-            .update(
-                owned_agent_id,
-                target_revision,
-                mode,
-                disable_wakeup,
-                requester,
-                auth_ctx,
-            )
-            .await
-    }
-
-    async fn resume(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        force: bool,
-        auth_ctx: &AuthCtx,
-    ) -> Result<(), WorkerProxyError> {
-        self.inner.resume(owned_agent_id, force, auth_ctx).await
-    }
-
-    async fn fork_worker(
-        &self,
-        source_agent_id: &OwnedAgentId,
-        target_agent_id: &AgentId,
-        oplog_index_cutoff: &OplogIndex,
-        caller: golem_common::model::caller::Caller,
-        auth_ctx: &AuthCtx,
-    ) -> Result<(), WorkerProxyError> {
-        self.inner
-            .fork_worker(
-                source_agent_id,
-                target_agent_id,
-                oplog_index_cutoff,
-                caller,
-                auth_ctx,
-            )
-            .await
-    }
-
-    async fn revert(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        target: RevertWorkerTarget,
-        resolved_revert: Option<ResolvedRevert>,
-        auth_ctx: &AuthCtx,
-    ) -> Result<(), WorkerProxyError> {
-        self.inner
-            .revert(owned_agent_id, target, resolved_revert, auth_ctx)
-            .await
-    }
-
-    async fn complete_promise(
-        &self,
-        environment_id: EnvironmentId,
-        promise_id: PromiseId,
-        data: Vec<u8>,
-        auth_ctx: &AuthCtx,
-    ) -> Result<bool, WorkerProxyError> {
-        self.inner
-            .complete_promise(environment_id, promise_id, data, auth_ctx)
-            .await
-    }
-
-    async fn cancel_invocation(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        idempotency_key: golem_common::model::InvocationId,
-        auth_ctx: &AuthCtx,
-    ) -> Result<bool, WorkerProxyError> {
-        self.inner
-            .cancel_invocation(owned_agent_id, idempotency_key, auth_ctx)
-            .await
-    }
-
-    async fn lookup_invocation_status(
-        &self,
-        agent_id: &AgentId,
-        idempotency_key: golem_common::model::InvocationId,
-        environment_id: Option<EnvironmentId>,
-        auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::InvocationStatus, WorkerProxyError> {
-        self.inner
-            .lookup_invocation_status(agent_id, idempotency_key, environment_id, auth_ctx)
-            .await
-    }
-
-    async fn process_oplog_entries(
-        &self,
-        target_agent_id: &AgentId,
-        environment_id: EnvironmentId,
-        component_id: ComponentId,
-        component_revision: ComponentRevision,
-        idempotency_key: golem_common::model::InvocationId,
-        account_id: AccountId,
-        config: Vec<(String, String)>,
-        metadata: golem_api_grpc::proto::golem::worker::AgentMetadata,
-        first_entry_index: OplogIndex,
-        entries: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
-        auth_ctx: &AuthCtx,
-        caller: &golem_common::model::caller::Caller,
-    ) -> Result<(), WorkerProxyError> {
-        self.inner
-            .process_oplog_entries(
-                target_agent_id,
-                environment_id,
-                component_id,
-                component_revision,
-                idempotency_key,
-                account_id,
-                config,
-                metadata,
-                first_entry_index,
-                entries,
-                auth_ctx,
-                caller,
-            )
-            .await
-    }
-}
-
 fn permission(pattern: &str) -> PolymorphicPermissionPattern {
     parse_polymorphic_permission(pattern).expect("valid test permission")
 }
@@ -479,84 +40,8 @@ fn probe(wallet_kinds: &[&str], inspect_allowed: bool) -> Value {
     json!({ "walletKinds": wallet_kinds, "inspectAllowed": inspect_allowed, "scopeExpiresAt": null })
 }
 
-#[test]
-#[timeout("4m")]
-#[tracing::instrument]
-async fn effect_sdk_manages_permission_cards_end_to_end(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("permissions_effect")] permissions_effect: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let registry = Arc::new(CardRegistry::default());
-    let delivered = Arc::new(Mutex::new(Vec::new()));
-    let delivery = Arc::new(Mutex::new(None));
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            wrap_worker_proxy: Some(Arc::new({
-                let delivered = delivered.clone();
-                let delivery = delivery.clone();
-                move |inner| {
-                    Arc::new(LoopbackCardTransferProxy {
-                        inner,
-                        delivery: delivery.clone(),
-                        delivered: delivered.clone(),
-                    })
-                }
-            })),
-            create_card_service: Some(Arc::new({
-                let registry = registry.clone();
-                move || {
-                    Arc::new(RegistryCardService {
-                        registry: registry.clone(),
-                    })
-                }
-            })),
-            ..Default::default()
-        },
-    )
-    .await?;
-    connect_card_transfer_delivery(&delivery, &executor);
-    let component = executor
-        .component_dep(&context.default_environment_id, permissions_effect)
-        .unique()
-        .update_agent_provision_config("EffectPermissionCaller", |config| {
-            config.initial_permissions.lower_bound.positive.extend([
-                permission("card(*) @ * : derive : *"),
-                permission("card(*) @ * : inspect : *"),
-                permission("card(*) @ * : revoke : *"),
-                permission("card(*) @ * : install : *"),
-            ]);
-        })
-        .without_default_host_permissions("EffectPermissionCallee")
-        .store()
-        .await?;
-    for agent_type in ["EffectPermissionCaller", "EffectPermissionCallee"] {
-        let card = component
-            .metadata
-            .agent_type_provision_configs
-            .get(&AgentTypeName(agent_type.to_string()))
-            .map(|config| &config.initial_permissions)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing initial card for {agent_type}"))?;
-        registry.add(StoredCard::Polymorphic(card));
-    }
-
-    let caller = agent_key!("EffectPermissionCaller", "caller");
-    let callee_name = "callee";
-    let callee = agent_key!("EffectPermissionCallee", callee_name);
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
-    let callee_worker = executor.start_agent(&component.id, callee.clone()).await?;
-
-    let result = executor
-        .invoke_and_await_agent(&component, &caller, "run", data_value!(callee_name))
-        .await?
-        .into_typed::<String>()?;
-    let result: Value = serde_json::from_str(&result)?;
-
+/// A derived card has the derived grant and its own expiry, and a template card derives.
+fn assert_derivation(result: &Value) {
     let inspect_grant = json!({
         "class": "card", "owner": "*", "recipient": "*", "verb": "inspect", "resourceId": "*"
     });
@@ -576,7 +61,11 @@ async fn effect_sdk_manages_permission_cards_end_to_end(
     assert_eq!(result["cardExpires"], json!(false), "{result:#}");
     assert_eq!(result["templateDerive"], json!("ok"), "{result:#}");
     assert_eq!(result["walletKinds"], json!(["Template"]), "{result:#}");
+}
 
+/// A scope card reaches the callee per call and as the default scope, the callee holds no scope
+/// after the scope ends, and the scope card stays usable.
+fn assert_scope(result: &Value) {
     assert_eq!(
         result["calleeBefore"],
         probe(&["Template"], false),
@@ -600,7 +89,10 @@ async fn effect_sdk_manages_permission_cards_end_to_end(
     assert_eq!(result["scopeCardStillUsable"], json!(true), "{result:#}");
 
     assert_eq!(result["scopeExpiresAt"], Value::Null, "{result:#}");
+}
 
+/// An expiring card keeps its expiry when it is installed on the caller and when it scopes a call.
+fn assert_expiry(result: &Value) {
     let expiring = result["expiringExpiresAt"].clone();
     assert!(expiring.is_string(), "{result:#}");
     let expires_in = result["expiringExpiresInSeconds"]
@@ -623,7 +115,10 @@ async fn effect_sdk_manages_permission_cards_end_to_end(
         }),
         "{result:#}"
     );
+}
 
+/// An installed card reaches the callee and cannot move again.
+fn assert_install(result: &Value) {
     assert_eq!(
         result["calleeAfterInstall"],
         probe(&["Concrete", "Template"], true),
@@ -634,7 +129,24 @@ async fn effect_sdk_manages_permission_cards_end_to_end(
         json!("PermissionsHostError"),
         "{result:#}"
     );
+}
 
+/// The callee receives a template card but cannot send it on.
+fn assert_template_transfer(result: &Value) {
+    assert_eq!(
+        result["calleeReceivedTemplate"],
+        json!({ "template": true, "concrete": false }),
+        "{result:#}"
+    );
+    assert_eq!(
+        result["templateSent"],
+        json!("PermissionsHostError"),
+        "{result:#}"
+    );
+}
+
+/// Revoking the cards removes them from the callee, and a revoked card cannot be used.
+fn assert_revoke(result: &Value) {
     assert_eq!(result["revokedCount"], json!(4), "{result:#}");
     assert_eq!(
         result["revokedCardReuse"],
@@ -646,7 +158,11 @@ async fn effect_sdk_manages_permission_cards_end_to_end(
         probe(&["Template"], false),
         "{result:#}"
     );
+}
 
+/// A call with a released scope card, an install for another recipient and an account-holder
+/// operation are refused.
+fn assert_refusals(result: &Value) {
     assert_eq!(
         result["releasedScopeCall"],
         json!("ScopeCardUnavailableError"),
@@ -662,6 +178,65 @@ async fn effect_sdk_manages_permission_cards_end_to_end(
         json!("not-permitted"),
         "{result:#}"
     );
+}
+
+#[test]
+#[timeout("4m")]
+#[tracing::instrument]
+async fn effect_sdk_manages_permission_cards_end_to_end(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("permissions_effect")] permissions_effect: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let registry = EmulatedRegistryService::start().await?;
+    let worker_service = EmulatedWorkerService::start(WorkerServiceOptions::default()).await?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::default()
+            .with_registry(&registry)
+            .with_worker_service(&worker_service),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, permissions_effect)
+        .unique()
+        .grant(
+            "EffectPermissionCaller",
+            [
+                permission("card(*) @ * : derive : *"),
+                permission("card(*) @ * : inspect : *"),
+                permission("card(*) @ * : revoke : *"),
+                permission("card(*) @ * : install : *"),
+            ],
+        )
+        .without_default_host_permissions("EffectPermissionCallee")
+        .store()
+        .await?;
+    for agent_type in ["EffectPermissionCaller", "EffectPermissionCallee"] {
+        registry.add_card(initial_card(&component, agent_type)?);
+    }
+
+    let caller = agent_key!("EffectPermissionCaller", "caller");
+    let callee_name = "callee";
+    let callee = agent_key!("EffectPermissionCallee", callee_name);
+    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let callee_worker = executor.start_agent(&component.id, callee.clone()).await?;
+
+    let result = executor
+        .invoke_and_await_agent(&component, &caller, "run", data_value!(callee_name))
+        .await?
+        .into_typed::<String>()?;
+    let result: Value = serde_json::from_str(&result)?;
+
+    assert_derivation(&result);
+    assert_scope(&result);
+    assert_expiry(&result);
+    assert_install(&result);
+    assert_revoke(&result);
+    assert_refusals(&result);
 
     let stale = executor
         .invoke_and_await_agent(
@@ -674,19 +249,13 @@ async fn effect_sdk_manages_permission_cards_end_to_end(
         .into_typed::<String>()?;
     assert_eq!(stale, "RpcCallError:denied");
 
-    assert_eq!(
-        result["calleeReceivedTemplate"],
-        json!({ "template": true, "concrete": false }),
-        "{result:#}"
-    );
-    assert_eq!(
-        result["templateSent"],
-        json!("PermissionsHostError"),
-        "{result:#}"
-    );
+    assert_template_transfer(&result);
 
-    let delivered = delivered.lock().unwrap().clone();
-    let targets: Vec<_> = delivered.iter().map(|(target, _)| *target).collect();
+    let targets: Vec<_> = worker_service
+        .card_transfers()
+        .iter()
+        .map(|transfer| transfer.target_agent_id)
+        .collect();
     assert_eq!(
         targets,
         vec![callee_worker.agent_id, caller_worker.agent_id],

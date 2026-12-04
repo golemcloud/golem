@@ -140,7 +140,7 @@ fn mcp_routes(
 
 /// The rmcp service for `handler`s behind [`ServedRevisions`]. It serves every request
 /// statelessly and has no event store, so `GET` and `DELETE` get `405`. Each request must carry
-/// its `Arc<McpDeployment>` and an `McpServing` extension.
+/// its authenticated deployment in a `StatelessServing` extension.
 fn stateless_transport<S, H>(
     handler: H,
     config: &crate::config::McpConfig,

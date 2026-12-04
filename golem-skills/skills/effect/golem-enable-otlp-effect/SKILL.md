@@ -45,8 +45,8 @@ golem deploy --yes
 ```
 
 New agents created from that component use the configured exporter. Existing plugin activation
-can also be managed per agent with `golem agent activate-plugin` and
-`golem agent deactivate-plugin`.
+can also be managed per agent with `golem agent activate-processor` and
+`golem agent deactivate-processor`.
 
 ## Add Effect Spans and Logs
 

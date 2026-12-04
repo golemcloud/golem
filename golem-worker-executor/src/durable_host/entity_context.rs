@@ -162,30 +162,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let invocation_id = running
             .then(|| self.state.invocations.loop_key().invocation_id())
             .flatten()
-            .map(|key| {
-                let metadata = self.public_state.worker().get_initial_worker_metadata();
-                let owner = if metadata.owner_kind
-                    == golem_common::model::agent::OwnerKind::StandaloneTool
-                {
-                    golem_common::model::InvocationOwner::Tool(
-                        metadata
-                            .standalone_tool
-                            .as_ref()
-                            .ok_or_else(|| {
-                                WorkerExecutorError::runtime(
-                                    "standalone owner is missing its Create identity",
-                                )
-                            })?
-                            .tool_name
-                            .clone(),
-                    )
-                } else {
-                    golem_common::model::InvocationOwner::Agent(self.state.owned_agent_id.agent_id)
-                };
-                Ok::<_, WorkerExecutorError>(golem_common::model::OwnedInvocationId::new(
-                    owner, key,
-                ))
-            })
+            .map(|key| self.public_state.worker().public_invocation_id(key))
             .transpose()?;
         self.state.loop_invocation_state_mut().invocation_id = invocation_id;
         Ok(())

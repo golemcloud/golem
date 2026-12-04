@@ -77,6 +77,11 @@ Discovery must return the expected value and the preinitialization clock of zero
 Without preinitialization, discovery captures the host's current clock instead.
 The arithmetic is a recognizable marker, not an arithmetic conformance test.
 
+Each application also initializes an agent and calls its snapshot save export.
+String and `Error` rejections must return declines with their messages. The Effect
+application also checks a defect. A subsequent save must succeed on the same
+instance, so a rejection that traps cannot pass this test.
+
 The compilation-cache tests compare cold, warm and uncached snapshots byte for
 byte. A JS edit must report a native compilation cache hit and discover the edited
 description. Parallel applications must match their uncached snapshots. Different

@@ -19,14 +19,22 @@
 //!
 //! Each tool command waits at a `GET /checkpoint` that the test holds and releases.
 
-use super::held_http_crash_recovery::{
-    CHECKPOINT_RESPONSE, HeldCheckpointServer, clock_race_input, external_tool_string,
+use super::external_tool_stdio::{
+    ExternalToolSession, RUN_MARKER, StdinClose, start_external_run_of, stdin_close_request,
+    stdout_of_a_successful_run,
 };
+use super::held_http_crash_recovery::{
+    CHECKPOINT_RESPONSE, HeldCheckpointServer, external_tool_string,
+};
+use super::support::canonical_command_input;
 use super::*;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{PublicAgentInvocation, PublicEntityInvocationOperation};
+use golem_test_framework::dsl::poll_until;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::callers;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use test_r::test;
 
@@ -41,6 +49,8 @@ inherit_test_dep!(
 const NO_WATCHDOG: u32 = 0;
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often a test reads the agent metadata while it waits for pending invocations.
+const PENDING_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const CONCURRENT_OWNER: &str = "ConcurrentNapFetchOwner";
 const SERIAL_OWNER: &str = "NapFetchOwner";
 
@@ -105,14 +115,11 @@ async fn fixture(
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("provider does not export clock-race"))?;
     let owner_state = |owner_type| {
-        deployment_state(
-            context.account_id,
-            component.id,
-            component.revision,
-            "golem-it:tool-streaming-rust-provider",
-            owner_type,
-            metadata.tools.clone(),
-        )
+        ToolDeployment::new(context.account_id, &component)
+            .provider_name("golem-it:tool-streaming-rust-provider")
+            .tools(metadata.tools.clone())
+            .bound_to(owner_type)
+            .build()
     };
     let mut state = owner_state(CONCURRENT_OWNER);
     state
@@ -157,7 +164,7 @@ impl Fixture {
         command: &str,
         values: Vec<(&str, SchemaValue)>,
     ) -> anyhow::Result<ToolCall> {
-        let input = clock_race_input(&self.clock_race, command, values)?;
+        let input = canonical_command_input(&self.clock_race, command, values)?;
         let executor = self.executor.clone();
         let worker_id = owner.worker_id.clone();
         let key = key.clone();
@@ -225,9 +232,10 @@ impl Fixture {
         key: &IdempotencyKey,
         server: &HeldCheckpointServer,
     ) -> anyhow::Result<String> {
-        tokio::time::timeout(
+        within(
             COMPLETION_TIMEOUT,
-            self.executor.invoke_and_await_agent_with_key(
+            "the held method to complete",
+            self.executor.invoke_and_await_typed_with_key::<String>(
                 &self.component,
                 &owner.agent,
                 key,
@@ -235,15 +243,14 @@ impl Fixture {
                 data_value!(0u32, server.authority(), NO_WATCHDOG),
             ),
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("the method did not complete"))??
-        .into_typed::<String>()
+        .await?
     }
 
     async fn follow_up(&self, owner: &Owner, key: &IdempotencyKey) -> anyhow::Result<String> {
-        tokio::time::timeout(
+        within(
             COMPLETION_TIMEOUT,
-            self.executor.invoke_and_await_agent_with_key(
+            "follow_up to complete",
+            self.executor.invoke_and_await_typed_with_key::<String>(
                 &self.component,
                 &owner.agent,
                 key,
@@ -251,26 +258,28 @@ impl Fixture {
                 data_value!(),
             ),
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("follow_up did not complete"))??
-        .into_typed::<String>()
+        .await?
     }
 
     /// Waits until `count` invocations of `owner` are pending: accepted, not started.
     async fn wait_for_pending(&self, owner: &Owner, count: u64) -> anyhow::Result<()> {
-        let deadline = tokio::time::Instant::now() + ARRIVAL_TIMEOUT;
-        loop {
-            let metadata = self.executor.get_worker_metadata(&owner.worker_id).await?;
-            if metadata.pending_invocation_count >= count {
-                return Ok(());
-            }
-            anyhow::ensure!(
-                tokio::time::Instant::now() < deadline,
-                "{count} pending invocations expected, found {}",
-                metadata.pending_invocation_count
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        poll_until(
+            ARRIVAL_TIMEOUT,
+            PENDING_POLL_INTERVAL,
+            format!("{count} pending invocations"),
+            || async {
+                let metadata = self.executor.get_worker_metadata(&owner.worker_id).await?;
+                Ok(if metadata.pending_invocation_count >= count {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "found {} pending invocations",
+                        metadata.pending_invocation_count
+                    ))
+                })
+            },
+        )
+        .await
     }
 
     async fn oplog(&self, owner: &Owner) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
@@ -281,9 +290,7 @@ impl Fixture {
 }
 
 async fn tool_string(call: ToolCall) -> anyhow::Result<String> {
-    let output = tokio::time::timeout(COMPLETION_TIMEOUT, call)
-        .await
-        .map_err(|_| anyhow::anyhow!("the tool invocation did not complete"))???;
+    let output = within(COMPLETION_TIMEOUT, "the tool invocation to complete", call).await???;
     external_tool_string(output)
 }
 
@@ -307,6 +314,93 @@ fn tool_starts(oplog: &[PublicOplogEntryWithIndex]) -> Vec<(OplogIndex, Invocati
         .collect()
 }
 
+/// Checks the settled history of an agent whose invocations overlap. `OplogShape` splits the
+/// oplog at each `AgentInvocationStarted`, which holds only when invocations do not overlap, so
+/// this check attributes each entry by position instead:
+///
+/// - no invocation has two `AgentInvocationFinished` entries;
+/// - every `Start` has exactly one terminal (`End` or `Cancelled`);
+/// - a `Start` that belongs to an invocation, through its invocation anchor or its parent
+///   `Start`, and its terminal come before the boundary of that invocation. The boundary is the
+///   last `AgentInvocationFinished`, `AgentInvocationFailed` or `AgentInvocationSettled` that
+///   follows the invocation as the most recent `AgentInvocationStarted`.
+fn assert_overlapping_history_settled(oplog: &[PublicOplogEntryWithIndex]) {
+    let mut finished = BTreeSet::new();
+    let mut current = None;
+    let mut boundaries = BTreeMap::new();
+    let mut roots = BTreeMap::new();
+    let mut starts = BTreeMap::new();
+    let mut terminals = BTreeMap::new();
+    for entry in oplog {
+        let index = entry.oplog_index;
+        match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(_) => {
+                current = Some(index);
+                roots.insert(index, index);
+            }
+            PublicOplogEntry::AgentInvocationFinished(params) => {
+                assert!(
+                    finished.insert(params.invocation_id),
+                    "duplicate Finished for {}",
+                    params.invocation_id
+                );
+                boundaries.insert(current.expect("Finished has an invocation Start"), index);
+            }
+            PublicOplogEntry::AgentInvocationFailed(_) => {
+                boundaries.insert(current.expect("Failed has an invocation Start"), index);
+            }
+            PublicOplogEntry::AgentInvocationSettled(_) => {
+                boundaries.insert(current.expect("Settled has an invocation Start"), index);
+            }
+            PublicOplogEntry::Start(params) => {
+                let root = params
+                    .invocation_id
+                    .and_then(|id| roots.get(&id.anchor).copied())
+                    .or_else(|| {
+                        params
+                            .parent_start_index
+                            .and_then(|parent| roots.get(&parent).copied())
+                    });
+                if let Some(root) = root {
+                    roots.insert(index, root);
+                }
+                starts.insert(index, root);
+            }
+            PublicOplogEntry::End(params) => {
+                assert!(
+                    terminals.insert(params.start_index, index).is_none(),
+                    "duplicate terminal for Start {}",
+                    params.start_index
+                );
+            }
+            PublicOplogEntry::Cancelled(params) => {
+                assert!(
+                    terminals.insert(params.start_index, index).is_none(),
+                    "duplicate terminal for Start {}",
+                    params.start_index
+                );
+            }
+            _ => {}
+        }
+    }
+    for (start, root) in starts {
+        let terminal = terminals.get(&start);
+        assert!(terminal.is_some(), "unexpected open Start at {start}");
+        if let Some(boundary) = root.and_then(|root| boundaries.get(&root)) {
+            assert!(
+                start < *boundary,
+                "positional Start {start} after invocation terminal {boundary}"
+            );
+            if let Some(terminal) = terminal {
+                assert!(
+                    *terminal < *boundary,
+                    "terminal {terminal} for positional Start {start} after invocation terminal {boundary}"
+                );
+            }
+        }
+    }
+}
+
 /// Checks the terminal of each external-tool invocation: one `AgentInvocationFinished` and no
 /// `AgentInvocationSettled`, and no entry of a tool's body after its terminal. The public oplog
 /// links a tool's root entity `Start` to its invocation only by position, so the body check
@@ -315,21 +409,23 @@ fn tool_starts(oplog: &[PublicOplogEntryWithIndex]) -> Vec<(OplogIndex, Invocati
 fn assert_tool_terminals(oplog: &[PublicOplogEntryWithIndex]) {
     let mut terminals = Vec::new();
     for (_, invocation_id) in tool_starts(oplog) {
-        let finished = oplog
+        let record = oplog.invocation(&invocation_id);
+        let finished = record
+            .terminals
             .iter()
-            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(params) if params.invocation_id == invocation_id))
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
             .map(|entry| entry.oplog_index)
             .collect::<Vec<_>>();
         let [finished] = finished.as_slice() else {
             panic!("tool invocation {invocation_id} has terminals at {finished:?}");
         };
         assert!(
-            !oplog.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationSettled(params) if params.invocation_id == invocation_id)),
+            record.settled.is_empty(),
             "tool invocation {invocation_id} records its terminal after its work and writes no AgentInvocationSettled"
         );
         terminals.push(*finished);
     }
-    let mut body_ends = std::collections::BTreeMap::<OplogIndex, OplogIndex>::new();
+    let mut body_ends = BTreeMap::<OplogIndex, OplogIndex>::new();
     for entry in oplog {
         if let PublicOplogEntryAttribution::Entity(context) = &entry.attribution {
             let root = context.ancestors.first().unwrap_or(&context.invocation);
@@ -606,7 +702,7 @@ async fn a_tool_and_a_method_in_flight_survive_a_restart(
         "completed replay sends nothing"
     );
     let oplog = fixture.oplog(&owner).await?;
-    assert_settled_oplog(&oplog, &[], &[]);
+    assert_overlapping_history_settled(&oplog);
     assert_tool_terminals(&oplog);
     Ok(())
 }
@@ -638,9 +734,7 @@ async fn a_failing_tool_fails_only_its_own_invocation(
             vec![("message", SchemaValue::String("expected".to_string()))],
         )
         .await?;
-    let failed = tokio::time::timeout(COMPLETION_TIMEOUT, failing)
-        .await
-        .map_err(|_| anyhow::anyhow!("the failing tool did not complete"))??;
+    let failed = within(COMPLETION_TIMEOUT, "the failing tool to complete", failing).await??;
     match failed {
         Ok(AgentInvocationResult::ExternalTool { result: Err(_) }) => {}
         other => panic!("the failing tool must end with its tool error, got {other:?}"),
@@ -706,7 +800,7 @@ async fn overlapping_hosted_tools_share_the_agents_files_across_a_restart(
     );
     assert_eq!(first_server.arrival_count(), 1);
     assert_eq!(second_server.arrival_count(), 1);
-    assert_settled_oplog(&fixture.oplog(&owner).await?, &[], &[]);
+    assert_overlapping_history_settled(&fixture.oplog(&owner).await?);
     Ok(())
 }
 
@@ -830,7 +924,11 @@ async fn a_streaming_tool_and_a_method_survive_a_restart_mid_stream(
     let mut method_server = HeldCheckpointServer::start().await?;
 
     // The tool writes its marker, then waits for its stdin to end.
-    let (sender, mut responses, accepted) = start_external_run_of(
+    let ExternalToolSession {
+        sender,
+        mut responses,
+        accepted,
+    } = start_external_run_of(
         &fixture.executor,
         &context,
         &owner.worker_id.agent_id,
@@ -840,23 +938,26 @@ async fn a_streaming_tool_and_a_method_survive_a_restart_mid_stream(
     .await?;
     let mut stdout = Vec::new();
     let mut cursor = None;
-    tokio::time::timeout(COMPLETION_TIMEOUT, async {
-        while stdout.len() < RUN_MARKER.len() {
-            match responses.message().await?.map(|response| response.response) {
-                Some(Some(invocation_response::Response::OutputItem(item))) => {
-                    cursor = Some(StreamCursor {
-                        stream_id: item.durable_stream_id,
-                        last_observed_offset: Some(item.durable_offset),
-                    });
-                    stdout.extend(item.packed_u8);
+    within(
+        COMPLETION_TIMEOUT,
+        "the marker on the tool's stdout",
+        async {
+            while stdout.len() < RUN_MARKER.len() {
+                match responses.message().await?.map(|response| response.response) {
+                    Some(Some(invocation_response::Response::OutputItem(item))) => {
+                        cursor = Some(StreamCursor {
+                            stream_id: item.durable_stream_id,
+                            last_observed_offset: Some(item.durable_offset),
+                        });
+                        stdout.extend(item.packed_u8);
+                    }
+                    other => anyhow::bail!("expected the marker on stdout, got {other:?}"),
                 }
-                other => anyhow::bail!("expected the marker on stdout, got {other:?}"),
             }
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("the tool wrote no marker"))??;
+            Ok::<_, anyhow::Error>(())
+        },
+    )
+    .await??;
     assert_eq!(stdout, RUN_MARKER);
     let method_key = IdempotencyKey::fresh();
     fixture
@@ -953,7 +1054,7 @@ async fn a_streaming_tool_and_a_method_survive_a_restart_mid_stream(
         "completed replay records no second stream terminal"
     );
     assert_eq!(tool_starts(&oplog).len(), 1, "the tool started once");
-    assert_settled_oplog(&oplog, &[], &[]);
+    assert_overlapping_history_settled(&oplog);
     assert_tool_terminals(&oplog);
     Ok(())
 }
@@ -984,15 +1085,18 @@ async fn a_tool_and_a_method_in_flight_resume_after_an_interrupt(
         .await?;
     method_server.wait_for_arrivals(1, ARRIVAL_TIMEOUT).await?;
 
-    tokio::time::timeout(
+    within(
         ARRIVAL_TIMEOUT,
+        "the interrupt to complete",
         fixture.executor.interrupt(&owner.worker_id),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the interrupt did not complete"))??;
-    let interrupted = tokio::time::timeout(COMPLETION_TIMEOUT, tool)
-        .await
-        .map_err(|_| anyhow::anyhow!("the tool kept waiting after the interrupt"))??;
+    .await??;
+    let interrupted = within(
+        COMPLETION_TIMEOUT,
+        "the tool invocation to end after the interrupt",
+        tool,
+    )
+    .await??;
     assert!(
         interrupted.is_err(),
         "the interrupt stops the tool invocation, got {interrupted:?}"
@@ -1024,7 +1128,7 @@ async fn a_tool_and_a_method_in_flight_resume_after_an_interrupt(
         "one resend of the method's GET"
     );
     let oplog = fixture.oplog(&owner).await?;
-    assert_settled_oplog(&oplog, &[], &[]);
+    assert_overlapping_history_settled(&oplog);
     assert_tool_terminals(&oplog);
     Ok(())
 }

@@ -2346,14 +2346,11 @@ async fn test_generated_streaming_bridges_end_to_end() {
     let moonbit_module = "streaming-rpc-target-client";
     let moonbit_main_pkg = formatdoc! {r#"
         import {{
-          "moonbitlang/async",
           "{moonbit_module}/client" @client,
           "{moonbit_module}/runtime" @runtime,
         }}
 
-        options(
-          "is-main": true,
-        )
+        pkgtype(kind: "executable")
         "#};
     let moonbit_driver = formatdoc! {r#"
         fn uint_input(values : Array[UInt]) -> @runtime.AgentStream[UInt] {{
@@ -2508,14 +2505,11 @@ async fn test_generated_streaming_bridges_end_to_end() {
     let moonbit_config_module = "configured-rpc-target-client";
     let moonbit_config_main_pkg = formatdoc! {r#"
         import {{
-          "moonbitlang/async",
           "{moonbit_config_module}/client" @client,
           "{moonbit_config_module}/runtime" @runtime,
         }}
 
-        options(
-          "is-main": true,
-        )
+        pkgtype(kind: "executable")
         "#};
     let moonbit_config_driver = formatdoc! {r#"
         async fn main {{
