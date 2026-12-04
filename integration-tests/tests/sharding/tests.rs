@@ -56,7 +56,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 use test_r::{flaky, test, test_dep, timeout};
 use tokio::sync::mpsc;
@@ -330,12 +330,18 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
 
 pub struct Tracing;
 
+// The global subscriber can be installed only once per process, and a retry of a failed test
+// creates its dependencies again in the same process.
+static TRACING_INIT: Once = Once::new();
+
 impl Tracing {
     pub fn init() -> Self {
-        crate::platform::enable_stack_overflow_backtrace();
-        init_tracing_with_default_debug_env_filter(
-            &TracingConfig::test("sharding-tests").with_env_overrides(),
-        );
+        TRACING_INIT.call_once(|| {
+            crate::platform::enable_stack_overflow_backtrace();
+            init_tracing_with_default_debug_env_filter(
+                &TracingConfig::test("sharding-tests").with_env_overrides(),
+            );
+        });
         Self
     }
 }
