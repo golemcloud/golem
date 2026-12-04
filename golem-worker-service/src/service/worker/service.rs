@@ -14270,7 +14270,7 @@ mod tests {
             ),
             (
                 "describe a tool of an agent",
-                agent(Op::ViewAgent, AgentVerb::View, R::Any),
+                AgentAccess::hosted_tool(ToolName::try_from("weather").unwrap()),
             ),
             (
                 "delete",
@@ -14279,6 +14279,10 @@ mod tests {
             (
                 "interrupt",
                 agent(Op::InterruptAgent, AgentVerb::Interrupt, R::Empty),
+            ),
+            (
+                "simulate a crash",
+                agent(Op::SimulateCrash, AgentVerb::Interrupt, R::Empty),
             ),
             (
                 "resume",
@@ -14401,9 +14405,13 @@ mod tests {
         for (part, part_checks) in parts.iter().zip(checks) {
             let PartChecks::Checks(part_checks) = part_checks else {
                 assert!(
-                    operation.name() == CatalogOperation::HostedExec
-                        && part.verb == Verb::Tool(ToolVerb::Invoke),
-                    "{site}: only the tool part of a hosted exec is not checked today"
+                    matches!(
+                        (operation.name(), part.verb),
+                        (CatalogOperation::HostedExec, Verb::Tool(ToolVerb::Invoke))
+                            | (CatalogOperation::ViewHostedTool, Verb::Tool(ToolVerb::View))
+                    ),
+                    "{site}: only the tool part of a hosted exec or a hosted tool's description \
+                     is not checked today"
                 );
                 continue;
             };
