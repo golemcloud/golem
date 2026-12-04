@@ -121,8 +121,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     /// in `NewestSnapshot` mode does this for an agent that can run, and a read in either mode for
     /// an agent that failed or exited, which gives `FilesNotReconstructible` without a snapshot.
     /// `None` leaves the read to the live files, which a start loads: the agent is starting, it is
-    /// loaded and has not failed, it is ephemeral or reserved, or it can run and has no snapshot to
-    /// read. A failed agent can stay loaded, but its instance refuses all work. As a start does,
+    /// loaded and has not failed, it is ephemeral or reserved, it can run and has no snapshot to
+    /// read, or it is never-live, which the start refuses. A failed agent can stay loaded, but its instance refuses all work. As a start does,
     /// the read skips a periodic record whose snapshot the store cannot restore and selects again;
     /// the skip holds for this read only.
     async fn read_file_without_start(
@@ -177,7 +177,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let status =
             Self::not_found_if_deleting(&worker, worker.try_get_last_known_status().await).await?;
         let failed = has_failed(status.status);
-        if worker.pending_startup_attempt().is_some()
+        if status.never_live
+            || worker.pending_startup_attempt().is_some()
             || (!failed && (mode == FileReadMode::Latest || worker.is_loaded().await))
         {
             return Ok(None);

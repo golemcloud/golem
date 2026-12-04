@@ -451,3 +451,72 @@ async fn a_read_skips_a_periodic_snapshot_that_does_not_restore_for_this_read_on
     })
     .await
 }
+
+/// A never-live fork refuses a file read as its start refuses it, also when it has a snapshot to
+/// read: an unloaded fork in either mode, and a fork of a failed agent.
+#[test]
+#[timeout("4m")]
+async fn a_never_live_fork_refuses_file_reads_also_with_a_snapshot(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            failing_without_retries(snapshotting(&store, CONFIRMATION_WAIT, None)),
+        )
+        .await?;
+        let agent =
+            Agent::start(&executor, &context, initial_file_system, "never-live", &[]).await?;
+        agent
+            .apply_all(&executor, &[Operation::Mkdir { path: "logs" }])
+            .await?;
+        agent
+            .apply_and_confirm(
+                &executor,
+                Operation::Write {
+                    path: "logs/a.txt",
+                    content: "saved",
+                },
+            )
+            .await?;
+        let unloaded = executor
+            .fork_worker_never_live(
+                &agent.worker_id,
+                crate::never_live::tip(&executor, &agent.worker_id).await?,
+            )
+            .await?;
+        agent
+            .fail_after_write(&executor, "logs/a.txt", "after the snapshot")
+            .await?;
+        let failed = executor
+            .fork_worker_never_live(
+                &agent.worker_id,
+                crate::never_live::tip(&executor, &agent.worker_id).await?,
+            )
+            .await?;
+
+        for fork in [&unloaded, &failed] {
+            for latest in [false, true] {
+                let error = executor
+                    .read_file(fork, "/logs/a.txt", latest)
+                    .await
+                    .expect_err("a never-live fork reads no file");
+                assert!(
+                    matches!(
+                        error.downcast_ref::<WorkerExecutorError>(),
+                        Some(WorkerExecutorError::AgentNeverLive { agent_id })
+                            if *agent_id == fork.agent_id
+                    ),
+                    "{fork}, latest: {latest}: {error:#}"
+                );
+            }
+        }
+        Ok(())
+    })
+    .await
+}
