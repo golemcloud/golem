@@ -37,6 +37,52 @@ pub mod schedule;
 use clap::ValueEnum;
 use std::fmt::{self, Display, Formatter};
 
+pub async fn record_invocation<T>(
+    recorder: &golem_test_framework::benchmark::BenchmarkRecorder,
+    route: &str,
+    work: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    use golem_test_framework::benchmark::{BenchmarkError, ResultKey};
+    let started = std::time::Instant::now();
+    match work.await {
+        Ok(value) => {
+            recorder.duration(
+                &ResultKey::secondary(format!("{route}-completed")),
+                started.elapsed(),
+            );
+            Ok(value)
+        }
+        Err(error) => {
+            let error = BenchmarkError::from_error(route, error);
+            recorder.record_error(&error);
+            Err(error.into())
+        }
+    }
+}
+
+pub async fn finish_cell(
+    recorder: &golem_test_framework::benchmark::BenchmarkRecorder,
+    phase: &str,
+    work: impl std::future::Future<Output = anyhow::Result<()>>,
+    cleanup: impl std::future::Future<Output = anyhow::Result<()>>,
+) {
+    use golem_test_framework::benchmark::BenchmarkError;
+    if let Err(error) = work.await {
+        let error = BenchmarkError::from_error(phase, error);
+        // Invocation errors are already recorded before their enclosing batch returns.
+        let recorded = recorder
+            .failures()
+            .get(&error.phase)
+            .is_some_and(|failures| failures.contains(&error.message));
+        if !recorded {
+            recorder.record_error(&error);
+        }
+    }
+    if let Err(error) = cleanup.await {
+        recorder.record_error(&BenchmarkError::new("cleanup", error));
+    }
+}
+
 /// Which density section a prep/run targets. Selects the component set and the
 /// account/app/env naming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -225,6 +271,79 @@ pub const DEFAULT_AGENT_RAMP: &[u32] = &[50, 100, 250, 500, 1000, 2000];
 mod tests {
     use super::*;
     use test_r::test;
+
+    #[test]
+    async fn cell_failure_retains_samples_and_cleans_a_partial_worker_pool() {
+        use golem_test_framework::benchmark::{
+            BenchmarkRecorder, BenchmarkRunResult, InvalidReason, ResultKey, RunConfig,
+        };
+        use std::sync::Mutex;
+        for invalid in [false, true] {
+            let recorder = BenchmarkRecorder::new();
+            let workers = Mutex::new(Vec::new());
+            let deleted = Mutex::new(Vec::new());
+            finish_cell(
+                &recorder,
+                "invoke",
+                async {
+                    workers.lock().unwrap().extend([7, 13]);
+                    recorder.duration(
+                        &ResultKey::primary("completed"),
+                        std::time::Duration::from_millis(29),
+                    );
+                    record_invocation(&recorder, "schedule/warm", async { Ok(()) }).await?;
+                    record_invocation(&recorder, "schedule/register", async {
+                        if invalid {
+                            Err(InvalidReason::Authentication {
+                                route: "/schedule".into(),
+                                status: 403,
+                            }
+                            .into())
+                        } else {
+                            anyhow::bail!("ordinary invocation failure")
+                        }
+                    })
+                    .await?;
+                    Ok::<(), anyhow::Error>(())
+                },
+                async {
+                    deleted
+                        .lock()
+                        .unwrap()
+                        .extend(workers.lock().unwrap().drain(..));
+                    anyhow::bail!("cleanup confirmation failed")
+                },
+            )
+            .await;
+            let mut run = BenchmarkRunResult::new(RunConfig {
+                cluster_size: 0,
+                size: 2,
+                length: 1,
+                disable_compilation_cache: false,
+            });
+            run.add_iteration(0, recorder);
+            let parsed: BenchmarkRunResult =
+                serde_json::from_value(serde_json::to_value(run).unwrap()).unwrap();
+            assert_eq!(*deleted.lock().unwrap(), vec![7, 13]);
+            assert!(workers.lock().unwrap().is_empty());
+            assert_eq!(
+                parsed.iteration_results[0].duration_samples[&ResultKey::primary("completed")],
+                vec![29.0]
+            );
+            assert_eq!(parsed.invalid_reasons.len(), usize::from(invalid));
+            assert_eq!(parsed.failure_count(), if invalid { 1 } else { 2 });
+            assert_eq!(
+                parsed.iteration_results[0].duration_samples
+                    [&ResultKey::secondary("schedule/warm-completed")]
+                    .len(),
+                1
+            );
+            assert!(
+                parsed.iteration_results[0].failures[&ResultKey::primary("cleanup")][0]
+                    .contains("cleanup confirmation")
+            );
+        }
+    }
 
     #[test]
     fn default_ramp_is_strictly_increasing() {
