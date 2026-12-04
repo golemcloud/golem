@@ -586,7 +586,12 @@ where
                         "'*' must be used as the whole {kind} scope, not as a list entry"
                     )));
                 }
-                crate::args::parse_agent_config_path(path).map_err(|error| {
+                let parsed = if kind == "secret" {
+                    crate::args::parse_secret_path(path).map(|path| path.0)
+                } else {
+                    crate::args::parse_agent_config_path(path)
+                };
+                parsed.map_err(|error| {
                     serde::de::Error::custom(format!("invalid {kind} path '{path}': {error}"))
                 })?;
             }
@@ -732,8 +737,8 @@ impl ToolMiddlewareInstallation {
                 ManifestSecretKeyScope::Keys(paths) => paths
                     .into_iter()
                     .map(|path| {
-                        crate::args::parse_agent_config_path(&path)
-                            .map(|segments| CanonicalAgentSecretPath::from_segments(&segments))
+                        crate::args::parse_secret_path(&path)
+                            .map(|path| CanonicalAgentSecretPath::from_segments(&path.0))
                             .map_err(|error| format!("invalid secret path '{path}': {error}"))
                     })
                     .collect::<Result<BTreeSet<_>, _>>()

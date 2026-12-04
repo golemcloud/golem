@@ -2175,7 +2175,7 @@ fn middleware_secret_scopes_preserve_omitted_empty_wildcard_and_concrete_values(
   secretKeysRevealable: "*"
 - name: audit
   secretKeysReadable: ['credentials.github\=token']
-  secretKeysRevealable: ['"database url".password']
+  secretKeysRevealable: ['"database url ".password']
 "#,
     )
     .unwrap();
@@ -2213,7 +2213,7 @@ fn middleware_secret_scopes_preserve_omitted_empty_wildcard_and_concrete_values(
         Some(golem_common::model::tool::SecretKeyScope::Keys(
             BTreeSet::from(
                 [golem_common::model::agent_secret::CanonicalAgentSecretPath(
-                    vec!["database url".to_string(), "password".to_string(),]
+                    vec!["database url ".to_string(), "password".to_string(),]
                 )]
             )
         ))
