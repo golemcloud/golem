@@ -251,13 +251,15 @@ impl CardService {
 
     /// The cards of `card_ids` that are live. A hidden card is not live.
     pub async fn existing(&self, card_ids: Vec<CardId>) -> Result<Vec<CardId>, CardError> {
-        Ok(self
-            .get_cards(card_ids)
-            .await?
-            .cards
-            .iter()
-            .map(StoredCard::card_id)
-            .collect())
+        let mut result = Vec::new();
+        for card_id in card_ids {
+            match self.materialized_card_unchecked(card_id).await {
+                Ok(card) => result.push(card.card.card_id()),
+                Err(CardError::CardNotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(result)
     }
 
     /// The live cards of `card_ids`, and the IDs of the hidden ones. A card that is not found is
