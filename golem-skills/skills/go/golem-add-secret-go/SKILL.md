@@ -20,7 +20,7 @@ Manage secrets per environment via the CLI. Use `secretDefaults` in `golem.yaml`
 
 ## Declaring a Secret Field
 
-A secret is any field of type `golem.Secret[T]`, at any depth of the config struct:
+A field of type `golem.Secret[T]` declares a secret. Use `golemConfig:"nested"` on a struct field to group separate config and secret declarations under its path:
 
 ```go
 // Package client is the DEFINITION of an API-client agent.
@@ -33,7 +33,7 @@ type ID struct{ Name string }
 type Config struct {
 	Endpoint string
 	APIKey   golem.Secret[string] // a secret leaf
-	DB       DBConfig
+	DB       DBConfig `golemConfig:"nested"`
 }
 
 type DBConfig struct {
@@ -49,9 +49,11 @@ var Agent = golem.DefineConfiguredAgent[ID, Config](golem.Spec{
 var Connect = Agent.Method[golem.Unit, string]("connect", golem.Description("Describe the connection using secret values"))
 ```
 
+This declares `endpoint`, `apiKey`, `db.host`, and `db.password`. Without the `golemConfig:"nested"` tag, `DB` would be one static record at `db`; the SDK rejects it because static data cannot contain a Secret. Secret fields cannot use `golemDefault`; code defaults supply static data only. Secret declaration paths and their value schemas use the same config-only lowerCamelCase projection as regular config (see `golem-add-config-go`).
+
 ## Reading a Secret at Runtime
 
-Read the config, then call `.MustGet()` on the config-backed secret field to reveal the current plaintext. Each config-backed read resolves a fresh handle, so live reads observe rotation; retry/replay uses the recorded revision. A received RPC handle instead stays pinned to its transferred revision. `.Get()` returns `(T, error)` instead, for a secret that may be unavailable:
+Read the config, then call `.MustGet()` on the config-backed secret field to reveal the current plaintext. The first `ctx.Config(...)` call materializes static fields and lazy secret handles without fetching the secrets; later calls reuse that config on the running instance. Each `.Get()` or `.MustGet()` on a config-backed secret resolves a fresh handle and reveals it, so live reads observe rotation; retry/replay uses the recorded revision. A received RPC handle instead stays pinned to its transferred revision. `.Get()` returns `(T, error)` instead, for a secret that may be unavailable:
 
 ```go
 // Package impl is the IMPLEMENTATION of the API-client agent.
@@ -74,7 +76,7 @@ func init() {
 		cfg := ctx.Config(client.Agent)
 
 		apiKey := cfg.APIKey.MustGet()      // reveals the current plaintext
-		dbPass := cfg.DB.Password.MustGet() // secret at any depth
+		dbPass := cfg.DB.Password.MustGet() // secret in an explicit nested config group
 
 		return fmt.Sprintf("connecting to %s (key len=%d, db host=%s, pw len=%d)",
 			cfg.Endpoint, len(apiKey), cfg.DB.Host, len(dbPass))
@@ -105,7 +107,7 @@ A transferred handle is pinned to one secret revision. Repeated `.Get()` calls o
 
 ## Secret Defaults in `golem.yaml` (development only recommended)
 
-For local development, set placeholder defaults under `secretDefaults.<environment>`. Keys are **camelCase** and follow the same path flattening as config; nested structs are nested maps. The CLI selects defaults by environment name, with no production exclusion. Keep defaults development-only and never commit real credentials:
+For local development, set placeholder defaults under `secretDefaults.<environment>`. Keys are **camelCase** and follow the declared paths. The explicit `golemConfig:"nested"` group above declares `db.password`, represented by a nested YAML map below; ordinary struct fields do not flatten implicitly. The CLI selects defaults by environment name, with no production exclusion. Keep defaults development-only and never commit real credentials:
 
 ```yaml
 secretDefaults:
