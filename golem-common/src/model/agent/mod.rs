@@ -522,6 +522,7 @@ pub enum ScheduledAction {
         account_id: AccountId,
         owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
+        target_worker_fingerprint: AgentFingerprint,
         last_oplog_index: OplogIndex,
         next_after: Duration,
     },

@@ -279,6 +279,49 @@ impl InMemoryBlobStorage {
 
 #[async_trait]
 impl BlobStorageBackend for InMemoryBlobStorage {
+    async fn reserve_archive_chunk_once_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        reservation: &[u8],
+    ) -> Result<String, Error> {
+        let outcome = self
+            .put_raw_if_absent_at(
+                "oplog_archive",
+                "reserve",
+                namespace.clone(),
+                path,
+                reservation,
+            )
+            .await?;
+        anyhow::ensure!(
+            outcome == PutIfAbsent::Written,
+            "Archive chunk key already exists"
+        );
+        Ok(hex::encode(reservation))
+    }
+
+    async fn replace_archive_chunk_reservation_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        validator: &str,
+        chunk: &[u8],
+    ) -> Result<bool, Error> {
+        let key = Self::blob_key(namespace.clone(), path)?;
+        let reservation = hex::decode(validator)?;
+        let mut data = self.data.write().await;
+        let Some(entry @ Entry::File { .. }) = data.get_mut(&key) else {
+            return Ok(false);
+        };
+        if matches!(entry, Entry::File { data, .. } if data.as_ref() == reservation.as_slice()) {
+            *entry = Self::file_entry(Bytes::copy_from_slice(chunk));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     async fn put_published_file_if_absent_at(
         &self,
         path: &NormalizedBlobPath<'_>,

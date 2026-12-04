@@ -17,6 +17,7 @@ use uuid::Uuid;
 use golem_common::model::InvocationId;
 
 use super::*;
+use crate::services::oplog::ArchiveClaim;
 use crate::services::oplog::multilayer::{
     MultiLayerOplogService, OplogArchiveResult, OplogArchiveService, new_transfer_fiber,
 };
@@ -122,6 +123,14 @@ impl OplogArchive for GatedArchive {
         Ok(chunk.len() as u64)
     }
 
+    async fn append_claimed(
+        &self,
+        chunk: &[(OplogIndex, OplogEntry)],
+        _claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        self.append(chunk).await
+    }
+
     async fn verify_persisted(
         &self,
         _entries: &[(OplogIndex, OplogEntry)],
@@ -147,6 +156,14 @@ impl OplogArchive for GatedArchive {
         let old = entries.len();
         entries.retain(|idx, _| *idx > last_dropped_id);
         Ok((old - entries.len()) as u64)
+    }
+
+    async fn drop_prefix_claimed(
+        &self,
+        last_dropped_id: OplogIndex,
+        _claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        self.drop_prefix(last_dropped_id).await
     }
 
     async fn length(&self) -> OplogArchiveResult<u64> {

@@ -17,6 +17,7 @@ use crate::storage::indexed::{
     ScanResume,
 };
 use async_trait::async_trait;
+use bytes::Bytes;
 use golem_common::model::ShardEpoch;
 use regex::Regex;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -32,6 +33,9 @@ pub struct InMemoryIndexedStorage {
     /// The writer generation recorded per key. An append that asserts an epoch holds this entry
     /// while it writes `data`, which is what makes the check and the insert one step.
     key_epochs: Arc<scc::HashMap<String, ShardEpoch>>,
+    /// Held by every change of an archive write claim and by every write guarded by one, so a
+    /// guarded write checks the claim and writes in one step.
+    archive_claims: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     read_count: Arc<AtomicU64>,
 }
@@ -47,8 +51,39 @@ impl InMemoryIndexedStorage {
         Self {
             data: Arc::new(scc::HashMap::new()),
             key_epochs: Arc::new(scc::HashMap::new()),
+            archive_claims: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             read_count: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Whether the archive write claim at `claim_key` holds exactly `claim`.
+    async fn holds_claim(&self, claim_key: &str, claim: &[u8]) -> bool {
+        self.data
+            .read_async(claim_key, |_, entries| {
+                entries.get(&0).map(Vec::as_slice) == Some(claim)
+            })
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Refuses as a write asserting `expected_epoch` on `namespace` would, so that a guarded write
+    /// reports a refused epoch before a changed claim, as the SQL backends do.
+    async fn check_epoch(
+        &self,
+        namespace: &IndexedStorageNamespace,
+        key: &str,
+        expected_epoch: Option<ShardEpoch>,
+    ) -> Result<(), IndexedStorageError> {
+        match expected_epoch {
+            None => Ok(()),
+            Some(expected) => {
+                let record = self
+                    .key_epochs
+                    .entry_async(Self::composite_key(namespace.clone(), key))
+                    .await;
+                self.check_record(key, expected, &record)
+            }
         }
     }
 
@@ -126,13 +161,17 @@ impl InMemoryIndexedStorage {
                 let mode = super::agent_mode_prefix(agent_mode);
                 format!("{mode}/staged-oplog/{key}")
             }
+            IndexedStorageNamespace::ArchiveWriteClaim { agent_mode, .. } => {
+                let mode = super::agent_mode_prefix(agent_mode);
+                format!("{mode}/archive-write-claim/{key}")
+            }
             IndexedStorageNamespace::CompressedOpLog {
                 agent_mode, level, ..
             } => {
                 let mode = super::agent_mode_prefix(agent_mode);
                 format!("{mode}/compressed-oplog/{level}/{key}")
             }
-            IndexedStorageNamespace::BlobOplogManifest {
+            IndexedStorageNamespace::BlobOplogFence {
                 agent_mode, level, ..
             } => {
                 let mode = super::agent_mode_prefix(agent_mode);
@@ -165,18 +204,6 @@ impl InMemoryIndexedStorage {
                     r"^{mode}/compressed-oplog/{level}/({}.*)$",
                     regex::escape(prefix)
                 );
-                let regex = Regex::new(&pattern).unwrap();
-
-                Box::new(move |key| {
-                    regex
-                        .captures(key)
-                        .map(|caps| caps.get(1).unwrap().as_str().to_string())
-                })
-            }
-            IndexedStorageMetaNamespace::BlobOplogManifest { agent_mode, level } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                let pattern: String =
-                    format!(r"^{mode}/blob-oplog/{level}/({}.*)$", regex::escape(prefix));
                 let regex = Regex::new(&pattern).unwrap();
 
                 Box::new(move |key| {
@@ -274,9 +301,7 @@ impl IndexedStorage for InMemoryIndexedStorage {
     ) -> Result<(), IndexedStorageError> {
         let conflict_on_held_index = matches!(
             &namespace,
-            IndexedStorageNamespace::OpLog { .. }
-                | IndexedStorageNamespace::StagedOpLog { .. }
-                | IndexedStorageNamespace::BlobOplogManifest { .. }
+            IndexedStorageNamespace::OpLog { .. } | IndexedStorageNamespace::StagedOpLog { .. }
         );
         let composite_key = Self::composite_key(namespace, key);
         self.append_checked(
@@ -305,9 +330,7 @@ impl IndexedStorage for InMemoryIndexedStorage {
         }
         let conflict_on_held_index = matches!(
             namespace,
-            IndexedStorageNamespace::OpLog { .. }
-                | IndexedStorageNamespace::StagedOpLog { .. }
-                | IndexedStorageNamespace::BlobOplogManifest { .. }
+            IndexedStorageNamespace::OpLog { .. } | IndexedStorageNamespace::StagedOpLog { .. }
         );
         let composite_key = Self::composite_key(namespace.clone(), key);
         let pairs: Vec<(u64, Vec<u8>)> = pairs
@@ -354,6 +377,102 @@ impl IndexedStorage for InMemoryIndexedStorage {
         }
     }
 
+    async fn compare_and_swap_archive_claim(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        expected: Option<&[u8]>,
+        replacement: Option<&[u8]>,
+        expected_epoch: Option<ShardEpoch>,
+    ) -> Result<bool, IndexedStorageError> {
+        let fence_namespace = namespace.archive_claim_fence(key)?;
+        let _claims = self.archive_claims.lock().await;
+        let _record = match expected_epoch {
+            None => None,
+            Some(expected) => {
+                let record = self
+                    .key_epochs
+                    .entry_async(Self::composite_key(fence_namespace, key))
+                    .await;
+                self.check_record(key, expected, &record)?;
+                Some(record)
+            }
+        };
+        let key = Self::composite_key(namespace, key);
+        match self.data.entry_async(key).await {
+            scc::hash_map::Entry::Vacant(entry) if expected.is_none() => {
+                if let Some(replacement) = replacement {
+                    entry.insert_entry(BTreeMap::from([(0, replacement.to_vec())]));
+                }
+                Ok(true)
+            }
+            scc::hash_map::Entry::Occupied(mut entry)
+                if entry.get().get(&0).map(Vec::as_slice) == expected =>
+            {
+                if let Some(replacement) = replacement {
+                    entry.get_mut().insert(0, replacement.to_vec());
+                } else {
+                    let _ = entry.remove();
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn append_if_archive_claim(
+        &self,
+        namespace: &IndexedStorageNamespace,
+        key: &str,
+        pairs: Arc<[(u64, Bytes)]>,
+        expected_epoch: Option<ShardEpoch>,
+        claim: &[u8],
+    ) -> Result<bool, IndexedStorageError> {
+        let claim_key = Self::composite_key(namespace.archive_claim_of_layer(key)?, key);
+        let _claims = self.archive_claims.lock().await;
+        self.check_epoch(namespace, key, expected_epoch).await?;
+        if !self.holds_claim(&claim_key, claim).await {
+            return Ok(false);
+        }
+        self.append_many(
+            "oplog_archive",
+            "append_if_archive_claim",
+            "entry",
+            namespace,
+            key,
+            pairs,
+            expected_epoch,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    async fn drop_prefix_if_archive_claim(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        last_dropped_id: u64,
+        expected_epoch: Option<ShardEpoch>,
+        claim: &[u8],
+    ) -> Result<bool, IndexedStorageError> {
+        let claim_key = Self::composite_key(namespace.archive_claim_of_layer(key)?, key);
+        let _claims = self.archive_claims.lock().await;
+        self.check_epoch(&namespace, key, expected_epoch).await?;
+        if !self.holds_claim(&claim_key, claim).await {
+            return Ok(false);
+        }
+        self.drop_prefix(
+            "oplog_archive",
+            "drop_prefix_if_archive_claim",
+            namespace,
+            key,
+            last_dropped_id,
+            expected_epoch,
+        )
+        .await?;
+        Ok(true)
+    }
+
     async fn delete_with_epoch(
         &self,
         _svc_name: &'static str,
@@ -362,6 +481,14 @@ impl IndexedStorage for InMemoryIndexedStorage {
         key: &str,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError> {
+        // The archive write claim goes with the oplog, under the gate of every claim change.
+        let claim_key = namespace
+            .archive_claim_of_oplog()
+            .map(|claim| Self::composite_key(claim, key));
+        let _claims = match &claim_key {
+            Some(_) => Some(self.archive_claims.lock().await),
+            None => None,
+        };
         let composite_key = Self::composite_key(namespace, key);
         // The record's guard first and held across the data removal, in the order an append takes
         // them, so nobody can record a new generation between the check and the deletes.
@@ -372,9 +499,15 @@ impl IndexedStorage for InMemoryIndexedStorage {
             if matches!(record, scc::hash_map::Entry::Vacant(_))
                 && !self.data.contains_async(&composite_key).await
             {
+                if let Some(claim_key) = &claim_key {
+                    self.data.remove_async(claim_key).await;
+                }
                 return Ok(());
             }
             self.check_record(key, expected, &record)?;
+        }
+        if let Some(claim_key) = &claim_key {
+            self.data.remove_async(claim_key).await;
         }
         self.data.remove_async(&composite_key).await;
         if let scc::hash_map::Entry::Occupied(occupied) = record {
@@ -564,11 +697,7 @@ impl IndexedStorage for InMemoryIndexedStorage {
         last_dropped_id: u64,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError> {
-        let delete_if_empty = matches!(
-            &namespace,
-            IndexedStorageNamespace::CompressedOpLog { .. }
-                | IndexedStorageNamespace::BlobOplogManifest { .. }
-        );
+        let delete_if_empty = matches!(&namespace, IndexedStorageNamespace::CompressedOpLog { .. });
         let composite_key = Self::composite_key(namespace, key);
         // The record's guard is held across the trim, in the order an append takes them, so
         // nobody can record a new generation between the check and the trim.

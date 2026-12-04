@@ -269,8 +269,8 @@ assert no epoch are never refused: a handle opened before this executor has an a
 fork stages and their publication. The archive transfer is fenced like the primary oplog (see
 "Resharding, revocation and the oplog epoch fence" below), and so is an ephemeral agent's oplog,
 which writes only through the compressed archive levels. The blob archive layer is fenced
-through its manifest in indexed storage, since blob storage has no conditional write. One write
-stays outside the fence: blob uploads of large payloads.
+through an epoch record in indexed storage and reserved chunk keys in blob storage (see "Blob
+archive layer" below). One write stays outside the fence: blob uploads of large payloads.
 
 A primary oplog read returns a decode error as `UnreadableOplog`, as an archive read does. A missing, unknown or unsupported codec version never means that an entry is absent. The diagnostic gives the agent ID, the entry index and the decode cause. It does not show the payload. A permanent failure of the agent's own history becomes `OplogFailed`. It fails only the agent of the oplog: the agent records its `Recovery` error and gets the `Failed` status. The stored entries stay as they are. A permanent failure of another agent's history is the error of the call that made the read. A temporary storage failure becomes `RecoveryRequired`, and the agent tries again later. `OplogReadError::is_transient()` is the only rule that separates the two kinds. This is also true during stream-index lineage discovery and scratch refolding. A suffix payload read failure returns typed `UnreadableOplog` instead of triggering full lineage discovery. When a commit report cannot read its missing prefix, it keeps the report watermark and clears the retained batches. The next report reads the whole unreported range, including the explicit commit. When a stream-index cache row does not decode, the reader rebuilds it from the oplog. When another writer wins the publication, the reader takes another snapshot and repairs it if necessary. Status reconstruction discards a cached baseline whose processor delivery snapshot does not decode. An unreadable delivery snapshot in retained oplog history gives `UnreadableOplog` with the index of its checkpoint.
 
@@ -1819,7 +1819,7 @@ owner leaves by:
   one retirement that fails the waiters and drops it.
 - **Archive transfer.** Opening the layered oplog records the owner's epoch on every archive
   level's own key (`services/oplog/fenced_stream.rs::FencedIndexedStream::opened`, used by the
-  compressed levels and by the blob layer's manifest) before the archive watermark is read, so
+  compressed levels and by the blob layer's fence) before the archive watermark is read, so
   an older owner's transfer either landed before the record,
   and the watermark covers it, or is refused after it. Each level asserts the epoch on its
   appends, trims and delete-when-empty, and the primary oplog asserts it on the trim that follows
@@ -1838,33 +1838,44 @@ owner leaves by:
   agent's archive back. An ephemeral oplog's writer task latches a refused batch, and the next add or commit fails with
   it; the open-oplog cache replaces an ephemeral handle for an opener at a newer epoch, as it
   replaces a primary one.
-- **Blob archive layer.** Blob storage has no conditional write, so a blob level's chunks exist
-  only as far as its manifest lists them: a per-agent key in indexed storage
-  (`IndexedStorageNamespace::BlobOplogManifest`) holding, per chunk, the object name and entry
-  count, fenced like a compressed level (`services/oplog/blob.rs`). An append stores the chunk
-  under an object name no other write uses, then appends its manifest entry. The rule for the
-  object is that it is deleted only when it is not listed and cannot become listed, which holds
-  in two cases. In the first, the storage answers the first attempt of the append that the
-  index is already held (`IndexedStorageError::Conflict`, which every backend reports for this
-  namespace as it does for a primary oplog insert): nothing was stored and nothing is on its
-  way, and the append counts as stored when the listed chunk holds the same entries, as it does
-  when a repeated transfer finds the chunk it listed before. In the second, the entry is refused
-  and the manifest does not list the object: no entry asserting the old epoch can be stored
-  after a refusal. A refused entry whose object the manifest lists keeps it, because an append
-  repeated after a lost reply is refused on its second run although its first run stored the
-  entry. A manifest append that fails in any other way keeps the object, because the entry may
-  still land, even under an index another chunk holds now, once a trim has freed it; that
-  includes a held index reported to a repeated attempt, since the attempt before it may have
-  been sent. Such an append is checked against the manifest: if this attempt's entry landed, or
-  another attempt listed a chunk holding the same entries, it counts as stored, and otherwise it
-  is a maintenance failure to retry. PostgreSQL and SQLite store oplogs and their epoch records. Redis holds only cache namespaces and cannot hold indexed storage or persistent key-value data. Losing Redis does not remove agent state.
+- **Blob archive layer.** A blob level holds what a listing of the agent's directory finds
+  (`services/oplog/blob.rs`, `blob/discovery.rs`): a chunk is the object
+  `{agent}/chunk-{first}-{last}-{uuid}`, and its name carries its index range, so a listing never
+  reads an object's bytes. The level's epoch record is a key in indexed storage
+  (`IndexedStorageNamespace::BlobOplogFence`) that holds no entries; a writer checks it with a
+  trim up to index 0 (`FencedIndexedStream::assert_epoch`), which passes only for exactly the
+  recorded epoch and refuses an absent record. An append publishes each chunk at a fresh key in
+  three steps: one request reserves the key with zero bytes
+  (`BlobStorage::reserve_archive_chunk_once`), the writer checks its epoch, and it replaces the
+  reservation only while the key still holds it (`replace_archive_chunk_reservation` with the
+  reservation's validator). A writer that records its epoch at an open first settles the level:
+  it retires every zero-byte reservation (replaces it with a one-byte marker, then deletes it),
+  so the replacement that a former owner may still send cannot land after the new owner reads
+  the archive. A writer whose check passed reserved its key before the newer record, so the
+  settling listing sees it. Deleting the agent removes the record, then the directory, which
+  removes any reservation still on its way. A replacement whose answer is lost is read back: the
+  chunk landed, or the writer retires its own reservation before it reports the failure. A
+  listing ignores objects of at most one byte and names that are not chunk keys. A repeated
+  transfer can publish the same entries twice; reads keep one entry per index. A trim checks the
+  epoch, then deletes the chunks that hold only entries up to its index; a failed delete fails
+  the trim, which is retried. PostgreSQL and SQLite store oplogs and their epoch records. Redis holds only cache namespaces and cannot hold indexed storage or persistent key-value data. Losing Redis does not remove agent state.
   Do not use a SQLite cache with `KVStoreSqlite` blob storage. This combination can store durable blobs in the cache database.
-  Reads, lengths and scans go through the manifest, never a directory listing. A trim removes
-  the manifest entries first and deletes their objects after, and never deletes the agent's
-  directory, which is recursive and unfenced. An object no manifest lists is left behind by a
-  crash after its upload, by a crash after its trim, and by a manifest append that failed
-  without an answer and whose entry never landed; nothing reads it, and deleting the agent
-  removes it.
+- **Archive write claim.** The epoch alone does not tell two incarnations apart: an agent deleted
+  and created again with the same ID can get the same shard epoch, and a request of the old
+  incarnation's transfer that lands late would then append its entries to the new incarnation's
+  compressed level, or trim the new incarnation's primary oplog. So a transfer from the primary
+  oplog, and a transfer between levels while the primary handle lives, first takes the agent's
+  archive write claim (`Oplog::acquire_archive_claim`), before it reads its source: fresh bytes
+  written to the `ArchiveWriteClaim` key with `compare_and_swap_archive_claim` under the primary
+  epoch, taking over any claim a stopped transfer left. Its appends into an indexed level
+  (`IndexedStorage::append_if_archive_claim`) and its source trims
+  (`drop_prefix_if_archive_claim`) check the epoch, the claim and the write in one atomic step,
+  and the transfer removes the claim at its end. A transfer that is aborted or crashes leaves its
+  claim until the next transfer takes it over or the agent is deleted. Deleting the primary oplog
+  (`delete_with_epoch` on its `OpLog` key) removes the claim in the same step, so a request still
+  on its way writes nothing. Blob chunks need no claim: a late replacement finds its reservation removed with
+  the directory. A transfer between levels after the primary handle is gone runs without a claim,
+  under the level fences alone.
 
 Recording a `ShardLost` retirement cancels `owner_retirement_requested`, so every owner write gate
 refuses at once, fences the durable stream producer, and stops the `AgentStatusFlusher` and

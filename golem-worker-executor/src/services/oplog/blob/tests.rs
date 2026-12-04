@@ -39,7 +39,7 @@ use test_r::test;
 
 const MODE: AgentMode = AgentMode::Durable;
 
-/// A blob archive at level 0 whose manifests are in a new in-memory indexed storage. A storage
+/// A blob archive at level 0 whose fences are in a new in-memory indexed storage. A storage
 /// call runs once, without a retry.
 fn blob_archive(storage: Arc<dyn BlobStorage + Send + Sync>) -> BlobOplogArchiveService {
     BlobOplogArchiveService::new(
@@ -226,9 +226,9 @@ async fn each_agent_gets_its_own_archive_on_the_sqlite_backend() {
     .await;
 }
 
-/// `drop_prefix` deletes the manifest of the archive that it empties. The next append on the same
-/// archive lists its chunk in the manifest again. So the archive exists, and the scan lists the
-/// agent again.
+/// `drop_prefix` deletes the last chunk of the archive that it empties. The next append on the
+/// same archive publishes a chunk again. So the archive exists, and the scan lists the agent
+/// again.
 #[test]
 async fn an_archive_that_drop_prefix_empties_comes_back_on_the_next_append() {
     let service = blob_archive(Arc::new(InMemoryBlobStorage::new()));
@@ -273,33 +273,38 @@ async fn an_archive_that_drop_prefix_empties_comes_back_on_the_next_append() {
     );
 }
 
-/// A process that stops after it stores the object of a chunk and before the manifest lists it
-/// leaves an object in the directory of the archive that no manifest entry refers to. The test
-/// makes such an object. The directory holds no archive: `exists` gives false, and the scan skips
-/// the agent. The next append lists its own chunk, although the object is there.
+/// A process that stops after it reserves the key of a chunk and before the chunk lands leaves a
+/// zero-byte reservation in the directory of the archive. The test makes such a reservation and
+/// an object whose name is not a chunk key. The directory holds no archive: `exists` gives false,
+/// and the scan skips the agent. The next append publishes its own chunk.
 #[test]
-async fn a_directory_without_a_manifest_holds_no_archive() {
+async fn a_directory_without_a_published_chunk_holds_no_archive() {
     let storage = Arc::new(InMemoryBlobStorage::new());
     let service = blob_archive(storage.clone());
     let environment_id = EnvironmentId::new();
     let agent = owned_agent_id(environment_id, 1);
     let entry = log_entry("entry");
 
-    storage
-        .put_raw(
-            "test",
-            "test",
-            BlobStorageNamespace::CompressedOplog {
-                environment_id,
-                type_tag: agent.agent_id.type_tag(),
-                agent_mode: MODE,
-                level: 0,
-            },
-            &Path::new(&agent_path_segment(&agent.agent_id)).join("0-unlisted"),
-            b"not-an-oplog-chunk",
-        )
-        .await
-        .unwrap();
+    for (name, bytes) in [
+        ("0-unlisted".to_string(), &b"not-an-oplog-chunk"[..]),
+        (format!("chunk-1-1-{}", uuid::Uuid::new_v4()), &b""[..]),
+    ] {
+        storage
+            .put_raw(
+                "test",
+                "test",
+                BlobStorageNamespace::CompressedOplog {
+                    environment_id,
+                    type_tag: agent.agent_id.type_tag(),
+                    agent_mode: MODE,
+                    level: 0,
+                },
+                &Path::new(&agent_path_segment(&agent.agent_id)).join(name),
+                bytes,
+            )
+            .await
+            .unwrap();
+    }
     let before = (
         service.exists(&agent, MODE).await.unwrap(),
         scan(&service, environment_id).await,

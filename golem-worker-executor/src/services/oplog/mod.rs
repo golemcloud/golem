@@ -510,6 +510,23 @@ impl OplogFence {
     }
 }
 
+/// The archive write claim one archive transfer holds: fresh bytes for each acquisition, stored
+/// on the agent's claim key. A write guarded by it lands only while the key still holds these
+/// bytes, so a request of a transfer that outlived the agent's delete, or a takeover, writes
+/// nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveClaim(Arc<[u8]>);
+
+impl ArchiveClaim {
+    pub fn fresh() -> Self {
+        Self(Arc::from(uuid::Uuid::new_v4().as_bytes().as_slice()))
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Why an oplog operation failed without taking the executor down.
 ///
 /// A `Fenced` write is not a storage failure - the storage is healthy and refused the write on
@@ -799,8 +816,31 @@ pub trait Oplog: Any + Debug + Send + Sync {
     /// Returns the number of dropped entries.
     async fn drop_prefix(&self, last_dropped_id: OplogIndex) -> u64;
 
-    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, String> {
+    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError> {
         Ok(self.drop_prefix(last_dropped_id).await)
+    }
+
+    /// Takes the archive write claim of this oplog for one archive transfer, replacing a claim
+    /// that a stopped transfer left. `None` when this oplog keeps no claim: it writes without an
+    /// epoch, or it is not a primary oplog.
+    async fn acquire_archive_claim(&self) -> Result<Option<ArchiveClaim>, OplogError> {
+        Ok(None)
+    }
+
+    /// Removes `claim` if this oplog's claim key still holds it. Best effort: the next transfer
+    /// takes over a claim left behind.
+    async fn release_archive_claim(&self, _claim: &ArchiveClaim) {}
+
+    /// `try_drop_prefix`, only while `claim`, which this oplog's `acquire_archive_claim` gave,
+    /// still holds. An oplog that gives no claim refuses: an unguarded trim would drop the guard.
+    async fn try_drop_prefix_claimed(
+        &self,
+        _last_dropped_id: OplogIndex,
+        _claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        Err(OplogError::Maintenance(
+            "this oplog keeps no archive write claim".to_string(),
+        ))
     }
 
     /// Commits buffered entries at the requested level and reports the committed entries.

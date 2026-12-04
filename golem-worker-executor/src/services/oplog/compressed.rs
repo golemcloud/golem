@@ -17,7 +17,7 @@ use crate::services::oplog::multilayer::{
     OplogArchive, OplogArchiveError, OplogArchiveResult, OplogArchiveService,
 };
 use crate::services::oplog::reader::{OplogReadError, OplogReadSource, verify_persisted_entries};
-use crate::services::oplog::{OplogError, OplogFence};
+use crate::services::oplog::{ArchiveClaim, OplogError, OplogFence};
 use crate::storage::indexed::{
     IndexedStorage, IndexedStorageMetaNamespace, IndexedStorageNamespace,
 };
@@ -408,6 +408,75 @@ impl OplogArchive for CompressedOplogArchive {
     }
 
     async fn append(&self, chunk: &[(OplogIndex, OplogEntry)]) -> Result<u64, OplogError> {
+        self.append_with(chunk, None).await
+    }
+
+    async fn append_claimed(
+        &self,
+        chunk: &[(OplogIndex, OplogEntry)],
+        claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        self.append_with(chunk, Some(claim)).await
+    }
+
+    async fn verify_persisted(
+        &self,
+        entries: &[(OplogIndex, OplogEntry)],
+    ) -> OplogArchiveResult<()> {
+        let Some((start, _)) = entries.first() else {
+            return Ok(());
+        };
+        let uncached = Self::new(
+            self.owned_agent_id.clone(),
+            self.agent_mode,
+            self.indexed_storage.clone(),
+            self.level,
+            self.retry_config.clone(),
+        );
+        let actual = uncached
+            .read_source(*start, entries.len() as u64)
+            .await
+            .map_err(OplogArchiveError::from)?;
+        verify_persisted_entries(OplogReadSource::Archive(self.level), entries, actual)
+            .map_err(OplogArchiveError::from)
+    }
+
+    async fn current_oplog_index(&self) -> OplogArchiveResult<OplogIndex> {
+        self.stream.last_id().await
+    }
+
+    async fn drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError> {
+        self.drop_prefix_with(last_dropped_id, None).await
+    }
+
+    async fn drop_prefix_claimed(
+        &self,
+        last_dropped_id: OplogIndex,
+        claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        self.drop_prefix_with(last_dropped_id, Some(claim)).await
+    }
+
+    async fn length(&self) -> OplogArchiveResult<u64> {
+        self.stream.length().await
+    }
+
+    async fn get_last_index(&self) -> OplogArchiveResult<OplogIndex> {
+        self.current_oplog_index().await
+    }
+
+    fn fence(&self) -> Option<OplogFence> {
+        self.stream.fence()
+    }
+}
+
+impl CompressedOplogArchive {
+    /// With `claim`, every chunk lands only while the agent's archive write claim still holds it.
+    async fn append_with(
+        &self,
+        chunk: &[(OplogIndex, OplogEntry)],
+        claim: Option<&ArchiveClaim>,
+    ) -> Result<u64, OplogError> {
         if chunk.is_empty() {
             return Ok(0);
         }
@@ -427,7 +496,7 @@ impl OplogArchive for CompressedOplogArchive {
 
             total_bytes += compressed_chunk.compressed_data.len() as u64;
 
-            match self.stream.append(last_id, &compressed_chunk).await {
+            match self.stream.append(last_id, &compressed_chunk, claim).await {
                 Ok(()) => {}
                 // A refused append wrote nothing, so there is nothing to reconcile: the shard's
                 // new owner decides what this level holds.
@@ -470,53 +539,20 @@ impl OplogArchive for CompressedOplogArchive {
         Ok(total_bytes)
     }
 
-    async fn verify_persisted(
+    /// With `claim`, the trim lands only while the agent's archive write claim still holds it.
+    async fn drop_prefix_with(
         &self,
-        entries: &[(OplogIndex, OplogEntry)],
-    ) -> OplogArchiveResult<()> {
-        let Some((start, _)) = entries.first() else {
-            return Ok(());
-        };
-        let uncached = Self::new(
-            self.owned_agent_id.clone(),
-            self.agent_mode,
-            self.indexed_storage.clone(),
-            self.level,
-            self.retry_config.clone(),
-        );
-        let actual = uncached
-            .read_source(*start, entries.len() as u64)
-            .await
-            .map_err(OplogArchiveError::from)?;
-        verify_persisted_entries(OplogReadSource::Archive(self.level), entries, actual)
-            .map_err(OplogArchiveError::from)
-    }
-
-    async fn current_oplog_index(&self) -> OplogArchiveResult<OplogIndex> {
-        self.stream.last_id().await
-    }
-
-    async fn drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError> {
+        last_dropped_id: OplogIndex,
+        claim: Option<&ArchiveClaim>,
+    ) -> Result<u64, OplogError> {
         self.stream.refuse_if_fenced()?;
         let before = self
             .length()
             .await
             .map_err(|error| OplogError::Maintenance(error.to_string()))?;
-        let remaining = self.stream.drop_prefix(last_dropped_id).await?;
+        let remaining = self.stream.drop_prefix(last_dropped_id, claim).await?;
         // Ephemeral writers may append newer chunks while this maintenance operation is in flight.
         Ok(before.saturating_sub(remaining))
-    }
-
-    async fn length(&self) -> OplogArchiveResult<u64> {
-        self.stream.length().await
-    }
-
-    async fn get_last_index(&self) -> OplogArchiveResult<OplogIndex> {
-        self.current_oplog_index().await
-    }
-
-    fn fence(&self) -> Option<OplogFence> {
-        self.stream.fence()
     }
 }
 

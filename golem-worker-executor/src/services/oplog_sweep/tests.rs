@@ -19,9 +19,9 @@ use crate::model::ExecutionStatus;
 
 use crate::services::oplog::OplogArchiveResult;
 use crate::services::oplog::{
-    BlobOplogArchiveService, CommitLevel, CompressedOplogArchiveService, EphemeralOplog,
-    MultiLayerOplog, MultiLayerOplogService, OplogArchive, OplogError, OplogReadError,
-    OplogService, PrimaryOplogService,
+    ArchiveClaim, BlobOplogArchiveService, CommitLevel, CompressedOplogArchiveService,
+    EphemeralOplog, MultiLayerOplog, MultiLayerOplogService, OplogArchive, OplogError,
+    OplogReadError, OplogService, PrimaryOplogService,
 };
 use crate::services::shard::ShardServiceDefault;
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
@@ -524,6 +524,39 @@ struct FixedPages {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl IndexedStorage for FixedPages {
+    async fn compare_and_swap_archive_claim(
+        &self,
+        _namespace: IndexedStorageNamespace,
+        _key: &str,
+        _expected: Option<&[u8]>,
+        _replacement: Option<&[u8]>,
+        _expected_epoch: Option<golem_common::model::ShardEpoch>,
+    ) -> Result<bool, IndexedStorageError> {
+        unreachable!("the sweep never takes an archive write claim")
+    }
+
+    async fn append_if_archive_claim(
+        &self,
+        _namespace: &IndexedStorageNamespace,
+        _key: &str,
+        _pairs: Arc<[(u64, bytes::Bytes)]>,
+        _expected_epoch: Option<golem_common::model::ShardEpoch>,
+        _claim: &[u8],
+    ) -> Result<bool, IndexedStorageError> {
+        unreachable!("the sweep never writes under an archive write claim")
+    }
+
+    async fn drop_prefix_if_archive_claim(
+        &self,
+        _namespace: IndexedStorageNamespace,
+        _key: &str,
+        _last_dropped_id: u64,
+        _expected_epoch: Option<golem_common::model::ShardEpoch>,
+        _claim: &[u8],
+    ) -> Result<bool, IndexedStorageError> {
+        unreachable!("the sweep never trims under an archive write claim")
+    }
+
     async fn number_of_replicas(
         &self,
         svc_name: &'static str,
@@ -954,6 +987,7 @@ impl SchedulerWorkerAccess for DirectAccess {
     async fn archive_oplog(
         &self,
         owned_agent_id: &OwnedAgentId,
+        _expected_fingerprint: Option<AgentFingerprint>,
         _last_oplog_index: OplogIndex,
         wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError> {
@@ -2156,6 +2190,14 @@ impl OplogArchive for MiscountingArchive {
         }
     }
 
+    async fn append_claimed(
+        &self,
+        chunk: &[(OplogIndex, OplogEntry)],
+        _claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        self.append(chunk).await
+    }
+
     async fn verify_persisted(
         &self,
         entries: &[(OplogIndex, OplogEntry)],
@@ -2177,6 +2219,14 @@ impl OplogArchive for MiscountingArchive {
         } else {
             self.inner.drop_prefix(last_dropped_id).await
         }
+    }
+
+    async fn drop_prefix_claimed(
+        &self,
+        last_dropped_id: OplogIndex,
+        _claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        self.drop_prefix(last_dropped_id).await
     }
 
     async fn length(&self) -> OplogArchiveResult<u64> {

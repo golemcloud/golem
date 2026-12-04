@@ -15,10 +15,11 @@
 use crate::config::S3BlobStorageConfig;
 use crate::replayable_stream::ErasedReplayableStream;
 use crate::storage::blob::{
-    BLOB_STREAM_CHUNK_SIZE, BlobMetadata, BlobNameError, BlobRangeError, BlobRangeStream,
-    BlobRefusal, BlobRefusedError, BlobStorage, BlobStorageBackend, BlobStorageNamespace,
-    DIR_MARKER, ExistsResult, ListedBlob, NormalizedBlobPath, PutIfAbsent, agent_path_segment,
-    blob_positions, check_blob_name, join_blob_key, namespace_segments, validate_range,
+    BLOB_STREAM_CHUNK_SIZE, BlobListCursor, BlobListPage, BlobMetadata, BlobNameError,
+    BlobRangeError, BlobRangeStream, BlobRefusal, BlobRefusedError, BlobStorage,
+    BlobStorageBackend, BlobStorageNamespace, DIR_MARKER, ExistsResult, ListedBlob,
+    NormalizedBlobPath, PutIfAbsent, agent_path_segment, blob_positions, check_blob_name,
+    join_blob_key, namespace_segments, normalized_blob_path, validate_range,
 };
 use anyhow::{Context, Error, anyhow, ensure};
 use async_trait::async_trait;
@@ -44,6 +45,8 @@ use bytes::{Buf, Bytes};
 use futures::stream::BoxStream;
 use futures::{Stream, TryFutureExt, TryStreamExt};
 use golem_common::model::Timestamp;
+use golem_common::model::agent::AgentMode;
+use golem_common::model::environment::EnvironmentId;
 use golem_common::retries::with_retries_customized;
 use http_body::SizeHint;
 use http_body_util::BodyExt;
@@ -53,7 +56,9 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tracing::info;
+use uuid::Uuid;
 
 /// The largest number of keys that S3 accepts in one `DeleteObjects` request.
 const MAX_KEYS_PER_DELETE_OBJECTS: usize = 1_000;
@@ -415,9 +420,16 @@ impl S3BlobStorageFactory for ConfiguredS3BlobStorageFactory {
         config: S3BlobStorageConfig,
         startup_namespaces: &[S3StartupNamespace],
     ) -> Result<Arc<dyn BlobStorage>, Error> {
-        Ok(Arc::new(
-            S3BlobStorage::with_config_loader(config, startup_namespaces, self.loader).await?,
-        ))
+        let storage =
+            S3BlobStorage::with_config_loader(config, startup_namespaces, self.loader).await?;
+        // A compressed oplog level publishes its chunks with conditional writes, and has no
+        // fallback for a store that ignores them.
+        for namespace in startup_namespaces {
+            if let S3StartupNamespace::CompressedOplog(level) = namespace {
+                storage.check_archive_write_capability(*level).await?;
+            }
+        }
+        Ok(Arc::new(storage))
     }
 }
 
@@ -664,6 +676,189 @@ impl S3BlobStorage {
             })
             .await?;
         Ok(storage)
+    }
+
+    /// Checks the conditional writes needed by the compressed oplog at `level`, in a synthetic
+    /// durable archive namespace. This is an explicit check, separate from startup reachability.
+    /// It needs permission to put and delete the probe object with the archive client credentials.
+    /// It does not check permissions on worker keys or prove atomicity against concurrent writes.
+    ///
+    /// Wait for the check to finish so it can delete its exact, never-reused key on failure.
+    /// A failed cleanup or a late write can leave a probe object. In a versioned bucket, deletion
+    /// hides the object but does not remove its version history.
+    pub async fn check_archive_write_capability(&self, level: usize) -> Result<(), Error> {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let bucket = self
+            .config
+            .compressed_oplog_buckets
+            .get(level)
+            .with_context(|| {
+                format!("No S3 bucket configured for compressed oplog level {level}")
+            })?;
+        let namespace = BlobStorageNamespace::CompressedOplog {
+            environment_id: EnvironmentId(Uuid::nil()),
+            agent_mode: AgentMode::Durable,
+            type_tag: 0,
+            level,
+        };
+        // Real archive objects are below an agent directory, not at the namespace root.
+        let name = format!("golem-archive-write-probe-{}", Uuid::new_v4());
+        let path = normalized_blob_path(Path::new(&name))?;
+        let key = self.key_of(&namespace, &path)?;
+        let delete = || self.client.delete_object().bucket(bucket).key(&key).send();
+
+        let check = async {
+            let etag = self
+                .reserve_archive_chunk_once(&namespace, &path, name.as_bytes())
+                .await
+                .context("Failed to create the probe reservation")?;
+            ensure!(
+                self.replace_archive_chunk_reservation(&namespace, &path, &etag, b"current")
+                    .await
+                    .context("Failed to test replacement with the current ETag")?,
+                "S3 refused If-Match with the current ETag"
+            );
+            // The replacement changed the body, so the reservation ETag is stale.
+            ensure!(
+                !self
+                    .replace_archive_chunk_reservation(&namespace, &path, &etag, b"stale")
+                    .await
+                    .context("Failed to test replacement with a stale ETag")?,
+                "S3 accepted If-Match with a stale ETag"
+            );
+            delete()
+                .await
+                .context("Failed to delete the probe object")?;
+            ensure!(
+                !self
+                    .replace_archive_chunk_reservation(&namespace, &path, &etag, b"deleted")
+                    .await
+                    .context("Failed to test replacement of a deleted object")?,
+                "S3 accepted If-Match on a deleted object"
+            );
+            Ok(())
+        };
+        let result = tokio::time::timeout(TIMEOUT, check)
+            .await
+            .context("Timed out checking S3 archive writes")
+            .flatten();
+        if let Err(mut error) = result {
+            let cleanup = tokio::time::timeout(TIMEOUT, delete())
+                .await
+                .context("Timed out deleting the probe key")
+                .and_then(|result| result.map_err(Error::from));
+            if let Err(cleanup) = cleanup {
+                error = error.context(format!("Probe cleanup also failed: {cleanup:#}"));
+            }
+            return Err(error.context(format!(
+                "S3 archive write capability check failed for level {level}, bucket {bucket}, key {key}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Creates a reservation at a fresh key and returns its ETag. This sends one request:
+    /// retrying creation at the same key could restore the ETag after a delete. An error can
+    /// leave a reservation behind; abandon the key rather than sending another create.
+    async fn reserve_archive_chunk_once(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        reservation: &[u8],
+    ) -> Result<String, Error> {
+        let key = self.key_of(namespace, path)?;
+        let result = self
+            .client
+            .put_object()
+            .bucket(self.bucket_of(namespace))
+            .key(key)
+            .if_none_match("*")
+            .body(ByteStream::from(Bytes::copy_from_slice(reservation)))
+            .customize()
+            .config_override(
+                aws_sdk_s3::config::Builder::new()
+                    .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled()),
+            )
+            .send()
+            .await?;
+        let etag = result
+            .e_tag()
+            .context("S3 did not return a reservation ETag")?;
+        Self::validate_archive_reservation_etag(etag)?;
+        Ok(etag.to_owned())
+    }
+
+    /// Replaces the exact reservation. A missing or superseded reservation refuses the write.
+    /// An uncertain result must be reconciled by reading the key, not by refreshing the ETag.
+    /// An empty `etag` names the zero-byte reservation: the key is read for its current ETag,
+    /// and is replaced only while it still holds no bytes.
+    async fn replace_archive_chunk_reservation(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        etag: &str,
+        chunk: &[u8],
+    ) -> Result<bool, Error> {
+        let key = self.key_of(namespace, path)?;
+        let current;
+        let etag = if etag.is_empty() {
+            let bucket = self.bucket_of(namespace);
+            let op_id = format!("{bucket} - {key:?}");
+            let Some(head) = self
+                .head_object("oplog_archive", "reservation", bucket, key.clone(), op_id)
+                .await?
+            else {
+                return Ok(false);
+            };
+            if head.content_length() != Some(0) {
+                return Ok(false);
+            }
+            current = head
+                .e_tag()
+                .context("S3 did not return a reservation ETag")?
+                .to_owned();
+            &current
+        } else {
+            etag
+        };
+        Self::validate_archive_reservation_etag(etag)?;
+        let result = self
+            .client
+            .put_object()
+            .bucket(self.bucket_of(namespace))
+            .key(key)
+            .if_match(etag)
+            .body(ByteStream::from(Bytes::copy_from_slice(chunk)))
+            .customize()
+            .config_override(
+                aws_sdk_s3::config::Builder::new()
+                    .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled()),
+            )
+            .send()
+            .await;
+        match result {
+            Ok(_) => Ok(true),
+            Err(SdkError::ServiceError(error))
+                if Self::is_precondition_failed(error.raw())
+                    || error.err().code() == Some(NO_SUCH_KEY_CODE) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn validate_archive_reservation_etag(etag: &str) -> Result<(), Error> {
+        // Do not allow a wildcard, weak validator, or list in an exact replacement.
+        ensure!(
+            etag.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .is_some_and(|tag| {
+                    !tag.is_empty() && tag.bytes().all(|b| b == b'!' || (b'#'..=b'~').contains(&b))
+                }),
+            "S3 archive reservation requires a single strong ETag"
+        );
+        Ok(())
     }
 
     /// Makes a blob storage that sends its requests through a client with the given S3 settings.
@@ -1471,6 +1666,27 @@ impl S3BlobStorage {
 
 #[async_trait]
 impl BlobStorageBackend for S3BlobStorage {
+    async fn reserve_archive_chunk_once_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        reservation: &[u8],
+    ) -> Result<String, Error> {
+        self.reserve_archive_chunk_once(namespace, path, reservation)
+            .await
+    }
+
+    async fn replace_archive_chunk_reservation_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        validator: &str,
+        chunk: &[u8],
+    ) -> Result<bool, Error> {
+        self.replace_archive_chunk_reservation(namespace, path, validator, chunk)
+            .await
+    }
+
     async fn put_published_file_if_absent_at(
         &self,
         path: &NormalizedBlobPath<'_>,
@@ -2122,6 +2338,92 @@ impl BlobStorageBackend for S3BlobStorage {
                 })
             })
             .collect()
+    }
+
+    async fn list_page_at(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        prefix: &NormalizedBlobPath<'_>,
+        start_after: Option<&BlobListCursor>,
+        max_keys: u32,
+    ) -> Result<BlobListPage, Error> {
+        let bucket = self.bucket_of(&namespace);
+        let namespace_prefix = Self::prefix_with_slash(&self.prefix_of(&namespace));
+        let prefix = Self::prefix_with_slash(&self.key_of(&namespace, prefix)?);
+        let after = start_after
+            .map(|cursor| Self::checked_length(format!("{namespace_prefix}{}", cursor.0)))
+            .transpose()?;
+        let response = with_retries_customized(
+            target_label,
+            op_label,
+            Some(format!("{bucket} - {prefix}")),
+            &self.config.retries,
+            &(self.client.clone(), bucket, &prefix, &after),
+            |(client, bucket, prefix, after)| {
+                Box::pin(async move {
+                    client
+                        .list_objects_v2()
+                        .bucket(*bucket)
+                        .prefix(prefix.as_str())
+                        .set_start_after((*after).clone())
+                        .max_keys(max_keys as i32)
+                        .send()
+                        .await
+                })
+            },
+            Self::is_list_objects_v2_error_retriable,
+            Self::sdk_error_as_loggable_string,
+            false,
+        )
+        .await
+        .map_err(read_error)?;
+        ensure!(
+            response.contents().len() <= max_keys as usize,
+            "S3 listing exceeded MaxKeys"
+        );
+        let mut blobs = Vec::new();
+        let mut last = None;
+        for object in response.contents() {
+            let key = object
+                .key()
+                .ok_or_else(|| anyhow!("S3 listing returned no key"))?;
+            ensure!(
+                key.starts_with(&prefix),
+                "S3 listed the key {key} outside {prefix}"
+            );
+            ensure!(
+                last.or(after.as_deref()).is_none_or(|last| key > last),
+                "S3 listing did not advance its key cursor"
+            );
+            last = Some(key);
+            if key.ends_with('/') || Self::is_dir_marker(key) {
+                continue;
+            }
+            let path = Path::new(&key[namespace_prefix.len()..]);
+            ensure!(
+                normalized_blob_path(path)?.text()? == key[namespace_prefix.len()..],
+                "S3 listing returned a non-normalized key: {key}"
+            );
+            let size = object
+                .size()
+                .ok_or_else(|| anyhow!("S3 gave no size for the key {key}"))?;
+            blobs.push(ListedBlob {
+                path: path.into(),
+                size: u64::try_from(size)?,
+            });
+        }
+        let next_cursor = if response.is_truncated().unwrap_or(false) {
+            // Keep the last raw key, including any trailing slash. Normalizing it as a blob
+            // path would change its position in the listing and could repeat the same page.
+            let key = last.ok_or_else(|| anyhow!("S3 truncated listing returned no keys"))?;
+            let relative = &key[namespace_prefix.len()..];
+            Some(BlobListCursor(relative.to_owned()))
+        } else {
+            None
+        };
+        Ok(BlobListPage { blobs, next_cursor })
     }
 
     async fn delete_dir_at(

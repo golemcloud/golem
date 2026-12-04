@@ -191,6 +191,14 @@ struct DatabaseRoot {
     root_dir: PathBuf,
     max_connections: u32,
     foreign_keys: bool,
+    /// The exclusive lock on the root, held while this process uses it. Every guard of the root
+    /// lives in this process, so a second process must not open the same root.
+    process_lock: std::fs::File,
+    /// Held by every change of an archive write claim and by every write guarded by one. The
+    /// claim lives in the agent's oplog file and a guarded write may go to another file, so this
+    /// process-wide gate, not a transaction, makes the check and the write one step; the root
+    /// lock keeps every writer in this process.
+    archive_claims: tokio::sync::Mutex<()>,
     #[cfg(test)]
     snapshot_failure: AtomicUsize,
 }
@@ -208,6 +216,13 @@ enum Access {
     Read,
     Move,
     PlainDelete,
+    ArchiveClaim {
+        namespace: String,
+        key: String,
+        expected: Option<ShardEpoch>,
+        insert: bool,
+        release: bool,
+    },
     Delete {
         namespace: String,
         key: String,
@@ -238,7 +253,10 @@ impl Access {
     fn reclaims(&self) -> bool {
         matches!(
             self,
-            Self::PlainDelete | Self::Delete { .. } | Self::DropPrefix { .. }
+            Self::PlainDelete
+                | Self::ArchiveClaim { release: true, .. }
+                | Self::Delete { .. }
+                | Self::DropPrefix { .. }
         )
     }
 
@@ -258,6 +276,12 @@ impl Access {
                 namespace,
                 key,
                 expected,
+            }
+            | Self::ArchiveClaim {
+                namespace,
+                key,
+                expected,
+                ..
             } => (namespace, key, expected),
             Self::SetEpoch {
                 namespace,
@@ -290,7 +314,9 @@ impl Access {
                     "source index is missing, empty, gapped, or has an unexpected tip".into(),
                 ));
             }
-            Self::Read | Self::Create | Self::PlainDelete => return Ok(()),
+            Self::Read | Self::Create | Self::PlainDelete => {
+                return Ok(());
+            }
         };
         let stored = epochs
             .iter()
@@ -317,6 +343,21 @@ impl Access {
     }
 }
 
+impl Drop for DatabaseRoot {
+    /// Leaves the registry and unlocks the root under the registry's mutex, so an open of the same
+    /// root in this process either shares this root or finds the lock free.
+    fn drop(&mut self) {
+        let mut roots = ROOTS.get_or_init(Default::default).lock().unwrap();
+        if roots
+            .get(&self.root_dir)
+            .is_some_and(|root| root.strong_count() == 0)
+        {
+            roots.remove(&self.root_dir);
+        }
+        let _ = self.process_lock.unlock();
+    }
+}
+
 impl MultiSqliteIndexedStorage {
     pub fn new(root_dir: &Path, max_connections: u32, foreign_keys: bool) -> Self {
         std::fs::create_dir_all(root_dir)
@@ -324,32 +365,118 @@ impl MultiSqliteIndexedStorage {
         let root_dir = std::fs::canonicalize(root_dir)
             .expect("Failed to resolve root directory for sqlite storage");
         let mut roots = ROOTS.get_or_init(Default::default).lock().unwrap();
-        let root = roots
-            .get(&root_dir)
-            .and_then(Weak::upgrade)
-            .unwrap_or_else(|| {
-                let root = Arc::new(DatabaseRoot {
-                    epochs: OnceCell::new(),
-                    cache: Cache::new(
-                        Some(1024),
-                        FullCacheEvictionMode::LeastRecentlyUsed(1),
-                        BackgroundEvictionMode::OlderThan {
-                            ttl: Duration::from_secs(21600),
-                            period: Duration::from_secs(60),
-                        },
-                        "multi-sqlite-indexed",
-                    ),
-                    listing_cache: Mutex::new(HashMap::new()),
-                    root_dir: root_dir.clone(),
-                    max_connections,
-                    foreign_keys,
-                    #[cfg(test)]
-                    snapshot_failure: AtomicUsize::new(0),
-                });
-                roots.insert(root_dir, Arc::downgrade(&root));
-                root
-            });
+        if let Some(root) = roots.get(&root_dir).and_then(Weak::upgrade) {
+            return Self { root };
+        }
+        let process_lock = match Self::lock_root(&root_dir) {
+            Ok(file) => file,
+            Err(message) => {
+                drop(roots);
+                panic!("{message}");
+            }
+        };
+        let root = Arc::new(DatabaseRoot {
+            epochs: OnceCell::new(),
+            cache: Cache::new(
+                Some(1024),
+                FullCacheEvictionMode::LeastRecentlyUsed(1),
+                BackgroundEvictionMode::OlderThan {
+                    ttl: Duration::from_secs(21600),
+                    period: Duration::from_secs(60),
+                },
+                "multi-sqlite-indexed",
+            ),
+            listing_cache: Mutex::new(HashMap::new()),
+            root_dir: root_dir.clone(),
+            max_connections,
+            foreign_keys,
+            process_lock,
+            archive_claims: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            snapshot_failure: AtomicUsize::new(0),
+        });
+        roots.insert(root_dir, Arc::downgrade(&root));
         Self { root }
+    }
+
+    /// Locks the root for this process, and explains the failure when another process holds it.
+    /// The lock file is never removed, so every process locks the same file.
+    fn lock_root(root_dir: &Path) -> Result<std::fs::File, String> {
+        let path = root_dir.join(".indexed-storage.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| {
+                format!(
+                    "Failed to open the MultiSQLite lock file {}: {error}",
+                    path.display()
+                )
+            })?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+                "Another process uses the MultiSQLite indexed storage root {}. MultiSQLite \
+                 supports one process per root; give each process its own root directory",
+                root_dir.display()
+            )),
+            Err(std::fs::TryLockError::Error(error)) => Err(format!(
+                "Failed to lock the MultiSQLite indexed storage root {}: {error}",
+                root_dir.display()
+            )),
+        }
+    }
+
+    /// Refuses as a write asserting `expected_epoch` on `key` in `namespace` would, writing
+    /// nothing, so that a guarded write reports a refused epoch before a changed claim. A missing
+    /// file is checked against its epoch snapshot, as a trim is, and not revived.
+    async fn refuse_unless_epoch(
+        &self,
+        namespace: &IndexedStorageNamespace,
+        key: &str,
+        expected_epoch: Option<ShardEpoch>,
+    ) -> Result<(), IndexedStorageError> {
+        let Some(expected) = expected_epoch else {
+            return Ok(());
+        };
+        let db = Self::namespace_to_db(namespace);
+        let access = Access::DropPrefix {
+            namespace: SqliteIndexedStorage::namespace(namespace.clone()),
+            key: key.to_string(),
+            expected: Some(expected),
+        };
+        let checked_namespace = namespace.clone();
+        let checked_key = key.to_string();
+        self.with_access(db, access, move |s| async move {
+            s.refuse_unless_epoch(&checked_namespace, &checked_key, expected)
+                .await
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Whether the archive write claim of `key` in `claim_namespace` holds exactly `claim`. The
+    /// caller holds the archive claim gate.
+    async fn holds_claim(
+        &self,
+        claim_namespace: IndexedStorageNamespace,
+        key: &str,
+        claim: &[u8],
+    ) -> Result<bool, IndexedStorageError> {
+        let stored = self
+            .read(
+                "oplog_archive",
+                "archive_claim",
+                "claim",
+                claim_namespace,
+                key,
+                0,
+                0,
+            )
+            .await?;
+        Ok(matches!(stored.as_slice(), [(0, stored)] if stored.as_slice() == claim))
     }
 
     fn namespace_to_db(namespace: &IndexedStorageNamespace) -> String {
@@ -359,6 +486,10 @@ impl MultiSqliteIndexedStorage {
                 agent_mode,
             }
             | IndexedStorageNamespace::StagedOpLog {
+                owned_agent_id,
+                agent_mode,
+            }
+            | IndexedStorageNamespace::ArchiveWriteClaim {
                 owned_agent_id,
                 agent_mode,
             } => {
@@ -376,7 +507,7 @@ impl MultiSqliteIndexedStorage {
                     Self::file_key(owned_agent_id)
                 )
             }
-            IndexedStorageNamespace::BlobOplogManifest {
+            IndexedStorageNamespace::BlobOplogFence {
                 owned_agent_id,
                 agent_mode,
                 level,
@@ -408,10 +539,6 @@ impl MultiSqliteIndexedStorage {
             IndexedStorageMetaNamespace::CompressedOplog { agent_mode, level } => {
                 let mode = super::agent_mode_prefix(*agent_mode);
                 format!("{mode}-compressed-oplog-l{}-", level)
-            }
-            IndexedStorageMetaNamespace::BlobOplogManifest { agent_mode, level } => {
-                let mode = super::agent_mode_prefix(*agent_mode);
-                format!("{mode}-blob-oplog-l{}-", level)
             }
         }
     }
@@ -545,6 +672,7 @@ impl MultiSqliteIndexedStorage {
                 complete: false,
             };
             let mut authority_transfer = false;
+            let mut operation_completed = false;
             let work = async {
                 let mut cached = root.cache.get(&db).await;
                 if cached.is_none() && exclusive.is_none() {
@@ -561,7 +689,7 @@ impl MultiSqliteIndexedStorage {
                         // Wait before registering the new generation, including generations from old roots.
                         file.wait_retired().await;
                         let metadata = root.epoch_storage().await?;
-                        let snapshot = metadata.database_epoch_snapshot(&db).await?;
+                        let mut snapshot = metadata.database_epoch_snapshot(&db).await?;
                         let has_snapshot = snapshot.is_some();
                         let existed = tokio::fs::try_exists(&file.path).await.map_err(|e| {
                             IndexedStorageError::Other(format!(
@@ -569,7 +697,11 @@ impl MultiSqliteIndexedStorage {
                             ))
                         })?;
                         if snapshot.is_some() || !existed {
-                            if !matches!(access, Access::Create)
+                            if matches!(access, Access::ArchiveClaim { insert: true, .. }) {
+                                // Check the epoch in the ledger while the file is still absent.
+                                // Refused work must not revive an empty database file.
+                                access.absent(snapshot.as_mut().unwrap_or(&mut Vec::new()))?;
+                            } else if !matches!(access, Access::Create)
                                 && !(matches!(access, Access::SetEpoch { .. })
                                     && snapshot.is_none())
                             {
@@ -639,6 +771,7 @@ impl MultiSqliteIndexedStorage {
                     reader = Some(writer.downgrade());
                 }
                 let value = operation(storage.clone()).await?;
+                operation_completed = true;
                 if access.reclaims()
                     && !file.is_poisoned()
                     && let Some(epochs) = storage.empty_database_epochs().await?
@@ -676,7 +809,11 @@ impl MultiSqliteIndexedStorage {
                 }
             }
             completion.complete = true;
-            result
+            if operation_completed && matches!(access, Access::ArchiveClaim { release: true, .. }) {
+                result.map_err(|error| IndexedStorageError::Indeterminate(error.to_string()))
+            } else {
+                result
+            }
         });
         task.await
             .map_err(|e| IndexedStorageError::Other(format!("Database operation failed: {e}")))?
@@ -764,6 +901,97 @@ impl Debug for MultiSqliteIndexedStorage {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl IndexedStorage for MultiSqliteIndexedStorage {
+    async fn compare_and_swap_archive_claim(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        expected: Option<&[u8]>,
+        replacement: Option<&[u8]>,
+        expected_epoch: Option<ShardEpoch>,
+    ) -> Result<bool, IndexedStorageError> {
+        let access = Access::ArchiveClaim {
+            namespace: SqliteIndexedStorage::namespace(namespace.archive_claim_fence(key)?),
+            key: key.to_owned(),
+            expected: expected_epoch,
+            insert: expected.is_none() && replacement.is_some(),
+            release: expected.is_some() && replacement.is_none(),
+        };
+        let db = Self::namespace_to_db(&namespace);
+        let key = key.to_owned();
+        let expected = expected.map(<[u8]>::to_vec);
+        let replacement = replacement.map(<[u8]>::to_vec);
+        let if_absent = expected.is_none();
+        let _claims = self.root.archive_claims.lock().await;
+        self.with_access(db, access, move |storage| async move {
+            storage
+                .compare_and_swap_archive_claim(
+                    namespace,
+                    &key,
+                    expected.as_deref(),
+                    replacement.as_deref(),
+                    expected_epoch,
+                )
+                .await
+        })
+        .await
+        .map(|result| result.unwrap_or(if_absent))
+    }
+
+    async fn append_if_archive_claim(
+        &self,
+        namespace: &IndexedStorageNamespace,
+        key: &str,
+        pairs: Arc<[(u64, Bytes)]>,
+        expected_epoch: Option<ShardEpoch>,
+        claim: &[u8],
+    ) -> Result<bool, IndexedStorageError> {
+        let claim_namespace = namespace.archive_claim_of_layer(key)?;
+        let _claims = self.root.archive_claims.lock().await;
+        self.refuse_unless_epoch(namespace, key, expected_epoch)
+            .await?;
+        if !self.holds_claim(claim_namespace, key, claim).await? {
+            return Ok(false);
+        }
+        self.append_many(
+            "oplog_archive",
+            "append_if_archive_claim",
+            "entry",
+            namespace,
+            key,
+            pairs,
+            expected_epoch,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    async fn drop_prefix_if_archive_claim(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        last_dropped_id: u64,
+        expected_epoch: Option<ShardEpoch>,
+        claim: &[u8],
+    ) -> Result<bool, IndexedStorageError> {
+        let claim_namespace = namespace.archive_claim_of_layer(key)?;
+        let _claims = self.root.archive_claims.lock().await;
+        self.refuse_unless_epoch(&namespace, key, expected_epoch)
+            .await?;
+        if !self.holds_claim(claim_namespace, key, claim).await? {
+            return Ok(false);
+        }
+        self.drop_prefix(
+            "oplog_archive",
+            "drop_prefix_if_archive_claim",
+            namespace,
+            key,
+            last_dropped_id,
+            expected_epoch,
+        )
+        .await?;
+        Ok(true)
+    }
+
     async fn set_key_epoch(
         &self,
         svc_name: &'static str,
@@ -795,6 +1023,12 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         key: &str,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError> {
+        // The delete of an oplog removes its archive write claim, which lives in the same file,
+        // under the gate of every claim change.
+        let _claims = match namespace.archive_claim_of_oplog() {
+            Some(_) => Some(self.root.archive_claims.lock().await),
+            None => None,
+        };
         let db = Self::namespace_to_db(&namespace);
         let key = key.to_string();
         let access = Access::Delete {

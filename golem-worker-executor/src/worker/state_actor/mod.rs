@@ -1731,6 +1731,7 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
                         account_id: self.created_by,
                         owned_agent_id: self.owned_agent_id.clone(),
                         agent_mode: self.agent_mode,
+                        target_worker_fingerprint: self.fingerprint,
                         last_oplog_index,
                         next_after: archive_interval,
                     },

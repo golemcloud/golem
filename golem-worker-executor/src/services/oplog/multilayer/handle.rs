@@ -157,7 +157,7 @@ impl MultiLayerOplog {
                                 primary.clone(),
                                 lower.clone(),
                             );
-                            let result = transfer.run().await;
+                            let result = transfer.run(Some(&primary)).await;
                             let _ = keep_alive.take();
 
                             match &result {
@@ -215,11 +215,14 @@ impl MultiLayerOplog {
                         );
                         debug!("Reading entries from oplog layer {source}");
 
-                        let result = transfer_between_lower_layers(
+                        // The transfer takes an archive write claim through the primary oplog
+                        // while its handle lives; without it, the layer fences alone guard it.
+                        let result = BackgroundTransferBetweenLowers::new(
                             source,
                             last_transferred_idx,
                             lower.clone(),
                         )
+                        .run(primary.upgrade().as_ref())
                         .await;
                         let _ = keep_alive.take();
 
@@ -498,8 +501,29 @@ impl Oplog for MultiLayerOplog {
         dropped_entries
     }
 
-    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, String> {
+    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError> {
         let dropped_entries = self.primary.try_drop_prefix(last_dropped_id).await?;
+        self.last_transfer_point.max(last_dropped_id);
+        Ok(dropped_entries)
+    }
+
+    async fn acquire_archive_claim(&self) -> Result<Option<ArchiveClaim>, OplogError> {
+        self.primary.acquire_archive_claim().await
+    }
+
+    async fn release_archive_claim(&self, claim: &ArchiveClaim) {
+        self.primary.release_archive_claim(claim).await
+    }
+
+    async fn try_drop_prefix_claimed(
+        &self,
+        last_dropped_id: OplogIndex,
+        claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        let dropped_entries = self
+            .primary
+            .try_drop_prefix_claimed(last_dropped_id, claim)
+            .await?;
         self.last_transfer_point.max(last_dropped_id);
         Ok(dropped_entries)
     }

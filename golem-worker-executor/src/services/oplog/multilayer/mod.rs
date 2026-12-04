@@ -23,8 +23,8 @@ use crate::services::oplog::multilayer::BackgroundTransferMessage::{
 };
 use crate::services::oplog::reader::{OplogRead, OplogReadError, OplogReadSource, UnreadableOplog};
 use crate::services::oplog::{
-    CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, OpenOplogs, Oplog,
-    OplogAddReceipt, OplogCloseCompletion, OplogConstructor, OplogError, OplogFence,
+    ArchiveClaim, CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, OpenOplogs,
+    Oplog, OplogAddReceipt, OplogCloseCompletion, OplogConstructor, OplogError, OplogFence,
     OplogLifecycleGuard, OplogService, OrderedOplogStart, RawOplogPayloadDownloadError,
     ReservedRawStartBuilder, ScanPage, StagePublication, decode_scan_cursor, downcast_oplog,
     first_scan_cursor,
@@ -279,6 +279,15 @@ pub trait OplogArchive: Debug {
     /// handle is refused too.
     async fn append(&self, chunk: &[(OplogIndex, OplogEntry)]) -> Result<u64, OplogError>;
 
+    /// `append` for an archive transfer that holds `claim`: a write that could land after the
+    /// claim changed, as a request still on its way when the agent is deleted and created again
+    /// at the same epoch, writes nothing.
+    async fn append_claimed(
+        &self,
+        chunk: &[(OplogIndex, OplogEntry)],
+        claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError>;
+
     /// Verifies that transferred entries can be read from persistent storage without consulting
     /// this archive handle's cache.
     async fn verify_persisted(
@@ -294,6 +303,14 @@ pub trait OplogArchive: Debug {
     ///
     /// This should only be called _after_ `append` succeeded in the archive below this one
     async fn drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError>;
+
+    /// `drop_prefix` for an archive transfer that holds `claim`, removing nothing once the claim
+    /// changed.
+    async fn drop_prefix_claimed(
+        &self,
+        last_dropped_id: OplogIndex,
+        claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError>;
 
     /// Gets the total number of entries in this oplog archive
     async fn length(&self) -> OplogArchiveResult<u64>;

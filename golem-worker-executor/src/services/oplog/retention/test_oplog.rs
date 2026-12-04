@@ -438,7 +438,7 @@ impl Oplog for RecordingOplog {
         last_dropped_id.as_u64() * 2
     }
 
-    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, String> {
+    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError> {
         self.record(format!("try_drop_prefix({last_dropped_id})"));
         Ok(last_dropped_id.as_u64())
     }

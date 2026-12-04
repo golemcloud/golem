@@ -12,15 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::services::oplog::fenced_stream::{FencedIndexedStream, StreamLabels, scan_type_streams};
+use crate::services::oplog::fenced_stream::{FencedIndexedStream, StreamLabels};
 use crate::services::oplog::multilayer::{OplogArchive, OplogArchiveError, OplogArchiveResult};
 use crate::services::oplog::reader::{OplogReadError, OplogReadSource, verify_persisted_entries};
-use crate::services::oplog::{CompressedOplogChunk, OplogArchiveService, OplogError, OplogFence};
-use crate::storage::indexed::{
-    IndexedStorage, IndexedStorageMetaNamespace, IndexedStorageNamespace,
+use crate::services::oplog::{
+    ArchiveClaim, CompressedOplogChunk, OplogArchiveService, OplogError, OplogFence,
 };
+use crate::storage::indexed::{IndexedStorage, IndexedStorageNamespace};
 use async_trait::async_trait;
-use desert_rust::BinaryCodec;
 use evicting_cache_map::EvictingCacheMap;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
@@ -29,29 +28,32 @@ use golem_common::model::type_id::TypeId;
 use golem_common::model::{OwnedAgentId, RetryConfig, ScanCursor, ShardEpoch};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::storage::blob::{
-    BlobStorage, BlobStorageLabelledApi, BlobStorageNamespace, agent_path_segment, join_blob_key,
+    BlobStorage, BlobStorageLabelledApi, BlobStorageNamespace, agent_path_segment,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::warn;
-use uuid::Uuid;
 
-const MANIFEST_LABELS: StreamLabels = StreamLabels {
+mod discovery;
+
+const FENCE_LABELS: StreamLabels = StreamLabels {
     svc: "blob_oplog",
-    entity: "blob_chunk",
-    op: "blob_manifest",
-    what: "blob oplog manifest",
+    entity: "blob_fence",
+    op: "blob_fence",
+    what: "blob oplog fence",
 };
 
 /// An oplog archive implementation that stores compressed chunks of the oplog in the configured
 /// blob storage.
 ///
-/// Blob storage has no conditional write, so which chunks belong to the oplog is not decided by
-/// the objects present: a manifest in indexed storage lists them, and is written as the owner of
-/// the agent's shard epoch like every other archive level. An object only its writer knows about
-/// (a former owner's refused write, or one whose manifest entry a crash kept from landing) is
-/// never read.
+/// The objects in the agent's directory are the archive: a listing finds the chunks by their
+/// names, which carry their index ranges. A writer publishes a chunk at a fresh key in three
+/// steps: it reserves the key with zero bytes, checks that its epoch is still the one recorded on
+/// the level's fence in indexed storage, and replaces the reservation only while it is unchanged.
+/// A writer that records a newer epoch first retires every reservation that still holds zero
+/// bytes, so a former owner's upload that is still on its way cannot land after the new owner
+/// has read the archive.
 #[derive(Debug)]
 pub struct BlobOplogArchiveService {
     blob_storage: Arc<dyn BlobStorage + Send + Sync>,
@@ -78,19 +80,23 @@ impl BlobOplogArchiveService {
         }
     }
 
-    /// The level's manifest for an agent, asserting no epoch.
-    fn manifest(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        agent_mode: AgentMode,
-    ) -> FencedIndexedStream {
+    /// The level's fence for an agent, asserting no epoch.
+    fn fence(&self, owned_agent_id: &OwnedAgentId, agent_mode: AgentMode) -> FencedIndexedStream {
         FencedIndexedStream::new(
             owned_agent_id.clone(),
-            BlobOplogArchive::manifest_namespace(owned_agent_id, agent_mode, self.level),
-            MANIFEST_LABELS,
+            BlobOplogArchive::fence_namespace(owned_agent_id, agent_mode, self.level),
+            FENCE_LABELS,
             self.indexed_storage.clone(),
             self.retry_config.clone(),
         )
+    }
+
+    fn namespace(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> BlobStorageNamespace {
+        BlobOplogArchive::blob_namespace(owned_agent_id, agent_mode, self.level)
     }
 }
 
@@ -126,20 +132,21 @@ impl OplogArchiveService for BlobOplogArchiveService {
         self.open(owned_agent_id, agent_mode, shard_epoch).await
     }
 
-    /// Removes the manifest with its recorded generation, then every object of the agent. Runs
-    /// after the fenced delete of the agent's primary oplog, as for the compressed levels. The
-    /// manifest goes first, so a failure in between leaves objects nothing lists, not a manifest
-    /// listing objects that are gone.
+    /// Removes the fence with its recorded generation, then every object of the agent. Runs after
+    /// the fenced delete of the agent's primary oplog, as for the compressed levels. A writer
+    /// checks the fence after it reserves a key, so a writer whose check passed reserved its key
+    /// before the fence went, and the directory delete removes the reservation: its replacement
+    /// can no longer land.
     async fn delete(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> OplogArchiveResult<()> {
-        self.manifest(owned_agent_id, agent_mode).delete().await?;
+        self.fence(owned_agent_id, agent_mode).delete().await?;
         self.blob_storage
             .with("blob_oplog", "delete")
             .delete_dir(
-                BlobOplogArchive::blob_namespace(owned_agent_id, agent_mode, self.level),
+                self.namespace(owned_agent_id, agent_mode),
                 Path::new(&agent_path_segment(&owned_agent_id.agent_id)),
             )
             .await
@@ -176,7 +183,12 @@ impl OplogArchiveService for BlobOplogArchiveService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> OplogArchiveResult<bool> {
-        self.manifest(owned_agent_id, agent_mode).exists().await
+        discovery::exists(
+            self.blob_storage.as_ref(),
+            &self.namespace(owned_agent_id, agent_mode),
+            &owned_agent_id.agent_id,
+        )
+        .await
     }
 
     async fn scan_for_type(
@@ -187,17 +199,14 @@ impl OplogArchiveService for BlobOplogArchiveService {
         cursor: ScanCursor,
         count: u64,
     ) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError> {
-        let level = self.level;
-        scan_type_streams(
-            &self.indexed_storage,
-            &self.retry_config,
-            MANIFEST_LABELS,
+        discovery::scan_for_type(
+            self.blob_storage.as_ref(),
+            self.level,
             environment_id,
             type_id,
             modes,
             cursor,
             count,
-            |agent_mode| IndexedStorageMetaNamespace::BlobOplogManifest { agent_mode, level },
         )
         .await
     }
@@ -207,17 +216,13 @@ impl OplogArchiveService for BlobOplogArchiveService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> OplogArchiveResult<OplogIndex> {
-        self.manifest(owned_agent_id, agent_mode).last_id().await
+        discovery::last_index(
+            self.blob_storage.as_ref(),
+            &self.namespace(owned_agent_id, agent_mode),
+            &owned_agent_id.agent_id,
+        )
+        .await
     }
-}
-
-/// A chunk's entry in the manifest: the object holding its bytes, and how many oplog entries it
-/// holds. The manifest keys it by the chunk's last oplog index.
-#[derive(Debug, Clone, BinaryCodec)]
-#[desert(evolution())]
-struct BlobChunkRef {
-    object: String,
-    count: u64,
 }
 
 #[derive(Debug)]
@@ -228,8 +233,8 @@ struct BlobOplogArchive {
     indexed_storage: Arc<dyn IndexedStorage + Send + Sync>,
     level: usize,
     retry_config: RetryConfig,
-    /// The chunks of this level, the only record of which objects belong to the oplog.
-    manifest: FencedIndexedStream,
+    /// The level's epoch record, which every publication checks.
+    fence: FencedIndexedStream,
     /// `cache` is guarded by a `std` mutex rather than an async lock: the archive is used both by
     /// wasmtime store-polled futures (durable host calls) and by independent tokio tasks. Tokio's
     /// fair locks hand ownership to a queued waiter at wake time, before it is polled, so a
@@ -248,9 +253,11 @@ struct BlobOplogArchive {
 }
 
 impl BlobOplogArchive {
-    /// A handle that writes as the owner of `shard_epoch`, recorded on the manifest; `None`
-    /// records and asserts nothing, for reads and executors without a shard assignment. A record
-    /// that fails for another reason than a newer owner's fails the open.
+    /// A handle that writes as the owner of `shard_epoch`, recorded on the level's fence; `None`
+    /// records and asserts nothing, for reads and executors without a shard assignment. A handle
+    /// that records its epoch settles the reservations of earlier writers before it is returned,
+    /// so it reads the archive only after no former owner's upload can land. A record that fails
+    /// for another reason than a newer owner's fails the open.
     async fn opened(
         owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
@@ -260,10 +267,10 @@ impl BlobOplogArchive {
         retry_config: RetryConfig,
         shard_epoch: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Self> {
-        let manifest = FencedIndexedStream::opened(
+        let fence = FencedIndexedStream::opened(
             owned_agent_id.clone(),
-            Self::manifest_namespace(&owned_agent_id, agent_mode, level),
-            MANIFEST_LABELS,
+            Self::fence_namespace(&owned_agent_id, agent_mode, level),
+            FENCE_LABELS,
             indexed_storage.clone(),
             retry_config.clone(),
             shard_epoch,
@@ -273,28 +280,37 @@ impl BlobOplogArchive {
             OplogArchiveError::of_indexed(
                 &error,
                 format!(
-                    "failed to record the owning epoch of the blob oplog manifest of {owned_agent_id} at level {level}: {error}"
+                    "failed to record the owning epoch of the blob oplog of {owned_agent_id} at level {level}: {error}"
                 ),
             )
         })?;
-        Ok(BlobOplogArchive {
+        let archive = BlobOplogArchive {
             owned_agent_id,
             agent_mode,
             blob_storage,
             indexed_storage,
             level,
             retry_config,
-            manifest,
+            fence,
             cache: Mutex::new(EvictingCacheMap::new()),
-        })
+        };
+        if shard_epoch.is_some() && archive.fence.fence().is_none() {
+            discovery::settle(
+                archive.blob_storage.as_ref(),
+                &archive.namespace(),
+                &archive.owned_agent_id.agent_id,
+            )
+            .await?;
+        }
+        Ok(archive)
     }
 
-    fn manifest_namespace(
+    fn fence_namespace(
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         level: usize,
     ) -> IndexedStorageNamespace {
-        IndexedStorageNamespace::BlobOplogManifest {
+        IndexedStorageNamespace::BlobOplogFence {
             owned_agent_id: owned_agent_id.clone(),
             agent_mode,
             level,
@@ -318,22 +334,91 @@ impl BlobOplogArchive {
         Self::blob_namespace(&self.owned_agent_id, self.agent_mode, self.level)
     }
 
-    /// A name no other write uses, so no writer can overwrite an object the manifest refers to.
-    /// The objects of an agent are in the directory of its agent ID.
-    fn new_object(&self, last_idx: OplogIndex) -> String {
-        join_blob_key(
-            &agent_path_segment(&self.owned_agent_id.agent_id),
-            &format!("{last_idx}-{}", Uuid::new_v4()),
-        )
+    fn maintenance(&self, action: &str, error: impl std::fmt::Display) -> OplogError {
+        OplogError::Maintenance(format!(
+            "failed to {action} blob oplog chunk for {}: {error}",
+            self.owned_agent_id.agent_id
+        ))
     }
 
-    /// Deletes objects no manifest entry refers to. Best effort: an object left behind is never
-    /// read, and goes when the agent is deleted.
-    async fn delete_objects(&self, objects: Vec<String>) {
-        if objects.is_empty() {
+    /// The bytes at `path`, or `None` when the object is gone.
+    async fn fetch(&self, path: &Path) -> Result<Option<Vec<u8>>, anyhow::Error> {
+        self.blob_storage
+            .with("blob_oplog", "read")
+            .get_raw(self.namespace(), path)
+            .await
+    }
+
+    /// The entries of the chunk `first..=last` at `path`, or `None` when its object is gone, as
+    /// after a concurrent trim.
+    async fn load_chunk(
+        &self,
+        first: OplogIndex,
+        last: OplogIndex,
+        path: &Path,
+    ) -> Result<Option<Vec<(OplogIndex, OplogEntry)>>, OplogReadError> {
+        let source = OplogReadSource::Archive(self.level);
+        // The bytes are fetched first and decoded apart, so that a failed storage call is
+        // classified by the storage and a container that does not decode is corrupt data.
+        let Some(bytes) = self.fetch(path).await.map_err(|error| {
+            OplogReadError::of_archive(
+                source,
+                OplogArchiveError::of_blob(
+                    &error,
+                    format!(
+                        "failed to read compressed oplog for worker {} in blob storage: {error}",
+                        self.owned_agent_id
+                    ),
+                ),
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        let chunk: CompressedOplogChunk = golem_common::serialization::decode(&bytes).map_err(|error| {
+            OplogReadError::corruption(
+                source,
+                format!(
+                    "failed to decode the compressed oplog chunk ending at {last} in blob storage: {error}"
+                ),
+            )
+        })?;
+        if chunk.count != last.as_u64() - first.as_u64() + 1 {
+            return Err(OplogReadError::corruption(
+                source,
+                format!(
+                    "compressed oplog chunk {first}..={last} holds {} entries",
+                    chunk.count
+                ),
+            ));
+        }
+        chunk.decode(source, last).map(Some)
+    }
+
+    /// Retires this writer's own reservation, so its replacement cannot land later. Answers
+    /// whether the key held the reservation; `false` means the chunk landed or the key is gone.
+    async fn retire(&self, path: &Path, validator: &str) -> Result<bool, anyhow::Error> {
+        let retired = self
+            .blob_storage
+            .replace_archive_chunk_reservation(
+                &self.namespace(),
+                path,
+                validator,
+                discovery::RETIRED_RESERVATION,
+            )
+            .await?;
+        if retired {
+            self.delete_objects(vec![path.to_path_buf()]).await;
+        }
+        Ok(retired)
+    }
+
+    /// Deletes objects that are not part of the archive. Best effort: listings ignore a retired
+    /// reservation, and the agent's delete removes whatever is left.
+    async fn delete_objects(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
             return;
         }
-        let paths = objects.into_iter().map(PathBuf::from).collect::<Vec<_>>();
         if let Err(error) = self
             .blob_storage
             .with("blob_oplog", "delete_objects")
@@ -343,180 +428,99 @@ impl BlobOplogArchive {
             warn!(
                 agent_id = %self.owned_agent_id,
                 error = %error,
-                "Failed to delete blob oplog objects no longer in the manifest"
+                "Failed to delete blob oplog objects"
             );
         }
     }
 
-    /// The chunk the manifest lists as ending at `last_idx`.
-    async fn listed(
+    /// Publishes one chunk at a fresh key: reserves the key, checks the epoch, then replaces the
+    /// reservation. An answer that does not tell whether the replacement landed is settled by
+    /// reading the key back, before the append reports anything.
+    async fn publish(
         &self,
-        last_idx: OplogIndex,
-    ) -> Result<Option<BlobChunkRef>, OplogArchiveError> {
-        Ok(self
-            .manifest
-            .closest::<BlobChunkRef>(last_idx)
-            .await?
-            .filter(|(idx, _)| *idx == last_idx)
-            .map(|(_, chunk_ref)| chunk_ref))
-    }
-
-    /// The entries of the chunk a manifest entry refers to, or `None` when its object is gone.
-    async fn load_chunk(
-        &self,
-        last_idx: OplogIndex,
-        chunk_ref: &BlobChunkRef,
-    ) -> Result<Option<Vec<(OplogIndex, OplogEntry)>>, OplogReadError> {
-        let source = OplogReadSource::Archive(self.level);
-        // The bytes are fetched first and decoded apart, so that a failed storage call is
-        // classified by the storage and a container that does not decode is corrupt data.
-        let Some(bytes) = self
+        first: OplogIndex,
+        last: OplogIndex,
+        bytes: &[u8],
+    ) -> Result<(), OplogError> {
+        let key = PathBuf::from(discovery::chunk_key(
+            &self.owned_agent_id.agent_id,
+            first,
+            last,
+        ));
+        // One request: a repeat at the same key could restore a reservation that a new owner
+        // has already settled. A failure abandons the key, which settlement retires later.
+        let validator = self
             .blob_storage
-            .with("blob_oplog", "read")
-            .get_raw(self.namespace(), Path::new(&chunk_ref.object))
+            .reserve_archive_chunk_once(&self.namespace(), &key, b"")
             .await
-            .map_err(|error| {
-                OplogReadError::of_archive(
-                    source,
-                    OplogArchiveError::of_blob(
-                        &error,
-                        format!(
-                            "failed to read compressed oplog for worker {} in blob storage: {error}",
-                            self.owned_agent_id
-                        ),
-                    ),
-                )
-            })?
-        else {
-            return Ok(None);
-        };
-        let chunk: CompressedOplogChunk = golem_common::serialization::decode(&bytes).map_err(|error| {
-            OplogReadError::corruption(
-                source,
-                format!(
-                    "failed to decode the compressed oplog chunk ending at {last_idx} in blob storage: {error}"
-                ),
-            )
-        })?;
-        if chunk.count != chunk_ref.count {
-            return Err(OplogReadError::corruption(
-                source,
-                format!(
-                    "compressed oplog chunk ending at {last_idx} holds {} entries but the manifest lists {}",
-                    chunk.count, chunk_ref.count
-                ),
-            ));
+            .map_err(|error| self.maintenance("reserve", error))?;
+        if let Err(error) = self.fence.assert_epoch().await {
+            if let Err(retire_error) = self.retire(&key, &validator).await {
+                warn!(
+                    agent_id = %self.owned_agent_id,
+                    error = %retire_error,
+                    "Failed to retire a blob oplog reservation after its epoch check failed"
+                );
+            }
+            return Err(error);
         }
-        chunk.decode(source, last_idx).map(Some)
+        let replaced = self
+            .blob_storage
+            .replace_archive_chunk_reservation(&self.namespace(), &key, &validator, bytes)
+            .await;
+        match replaced {
+            Ok(true) => Ok(()),
+            // Only a writer that recorded a newer epoch, or the agent's delete, removes a
+            // reservation. The fence tells which.
+            Ok(false) => match self.fence.assert_epoch().await {
+                Err(error) => Err(error),
+                Ok(()) => Err(self.maintenance(
+                    "publish",
+                    "its reservation was removed before the chunk landed",
+                )),
+            },
+            Err(error) => self.reconcile(&key, &validator, bytes, error).await,
+        }
     }
 
-    // Fetch a range of entries from the storage. At most one chunk of data will be returned,
-    // but it will always begin with the end of the range. So a given prefix of the of the oplog might be missing,
-    // but the suffix will always be correct if it is returned. Returns None if there is no chunk containing any matching data.
-    async fn fetch_and_cache_range(
+    /// Settles a replacement whose answer was lost: the chunk landed, or the reservation is
+    /// retired so that the replacement cannot land later.
+    async fn reconcile(
         &self,
-        beginning_of_range: OplogIndex,
-        end_of_range: OplogIndex,
-    ) -> Result<Option<Vec<(OplogIndex, OplogEntry)>>, OplogReadError> {
-        let source = OplogReadSource::Archive(self.level);
-        let manifest_failure = |error: OplogArchiveError| {
-            OplogReadError::of_archive(
-                source,
-                error.map_details(|error| {
-                    format!(
-                        "failed to read the blob oplog manifest for worker {} in indexed storage: {error}",
-                        self.owned_agent_id
-                    )
-                }),
-            )
-        };
-        let Some((last_idx, chunk_ref)) = self
-            .manifest
-            .closest::<BlobChunkRef>(end_of_range)
+        key: &Path,
+        validator: &str,
+        bytes: &[u8],
+        replace_error: anyhow::Error,
+    ) -> Result<(), OplogError> {
+        let landed = |found: Option<Vec<u8>>| found.as_deref() == Some(bytes);
+        let found = self
+            .fetch(key)
             .await
-            .map_err(manifest_failure)?
-        else {
-            return Ok(None);
-        };
-
-        let Some(entries) = self.load_chunk(last_idx, &chunk_ref).await? else {
-            // The chunk may have been dropped by a concurrent `drop_prefix` between reading its
-            // manifest entry and fetching it. If the entry is gone from the manifest, treat it
-            // as the layer boundary; otherwise the storage is inconsistent.
-            let still_listed = self
-                .manifest
-                .closest::<BlobChunkRef>(last_idx)
-                .await
-                .map_err(manifest_failure)?
-                .is_some_and(|(idx, listed)| idx == last_idx && listed.object == chunk_ref.object);
-            return if still_listed {
-                Err(OplogReadError::corruption(
-                    source,
-                    format!("compressed chunk ending at {last_idx} is missing"),
-                ))
-            } else {
-                Ok(None)
-            };
-        };
-
-        let mut cache = self.cache.lock().unwrap();
-
-        let mut collected = Vec::new();
-
-        for (oplog_index, entry) in entries {
-            cache.insert(oplog_index, entry.clone());
-
-            if oplog_index >= beginning_of_range && oplog_index <= end_of_range {
-                collected.push((oplog_index, entry));
+            .map_err(|error| self.maintenance("reconcile", format!("{replace_error}; {error}")))?;
+        if landed(found) {
+            return Ok(());
+        }
+        let retired = self
+            .retire(key, validator)
+            .await
+            .map_err(|error| self.maintenance("reconcile", format!("{replace_error}; {error}")))?;
+        if !retired {
+            let found = self.fetch(key).await.map_err(|error| {
+                self.maintenance("reconcile", format!("{replace_error}; {error}"))
+            })?;
+            if landed(found) {
+                return Ok(());
             }
         }
-
-        if collected.is_empty() {
-            // The closest chunk did not include any of the data were looking for
-            return Ok(None);
-        }
-
-        Ok(Some(collected))
-    }
-
-    /// Checks that the chunk `listed` under `sub_chunk`'s last index holds the same oplog
-    /// entries, as it does when an earlier attempt of the same transfer listed it.
-    async fn covers(
-        &self,
-        listed: &BlobChunkRef,
-        sub_chunk: &[(OplogIndex, OplogEntry)],
-    ) -> Result<(), String> {
-        let last_idx = sub_chunk.last().unwrap().0;
-        let Some(existing) = self
-            .load_chunk(last_idx, listed)
-            .await
-            .map_err(|error| error.to_string())?
-        else {
-            return Err(format!(
-                "the blob oplog manifest lists a missing chunk ending at {last_idx}"
-            ));
-        };
-        let incoming_start = sub_chunk.first().unwrap().0;
-        if existing
-            .first()
-            .is_none_or(|(existing_start, _)| *existing_start > incoming_start)
-        {
-            return Err(format!(
-                "the blob oplog manifest lists a shorter chunk ending at {last_idx}"
-            ));
-        }
-        let actual = existing
-            .into_iter()
-            .filter(|(idx, _)| *idx >= incoming_start)
-            .collect();
-        verify_persisted_entries(OplogReadSource::Archive(self.level), sub_chunk, actual)
-            .map_err(|error| error.to_string())
+        Err(self.maintenance("publish", replace_error))
     }
 }
 
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl OplogArchive for BlobOplogArchive {
+    /// Every entry of `idx..idx + n` that a published chunk holds. Chunks of the same oplog that
+    /// cover the same index hold the same entry, so the first one read is kept.
     async fn read_source(
         &self,
         idx: OplogIndex,
@@ -525,157 +529,87 @@ impl OplogArchive for BlobOplogArchive {
         if n == 0 {
             return Ok(BTreeMap::new());
         }
-        let mut result = BTreeMap::new();
-        let mut last_idx = idx.range_end(n);
+        let end = OplogIndex::from_u64(idx.as_u64().saturating_add(n - 1));
+        let source = OplogReadSource::Archive(self.level);
+        let mut chunks = discovery::list_chunks(
+            self.blob_storage.as_ref(),
+            &self.namespace(),
+            &self.owned_agent_id.agent_id,
+            "read",
+            |first, last| first <= end && last >= idx,
+        )
+        .await
+        .map_err(|error| OplogReadError::of_archive(source, error))?;
+        chunks.sort_by_key(|(_, last, _)| std::cmp::Reverse(*last));
 
-        while last_idx >= idx {
+        let mut result = BTreeMap::new();
+        for (first, last, path) in chunks {
+            let from = first.max(idx);
+            let to = last.min(end);
             {
                 let mut cache = self.cache.lock().unwrap();
-
-                while let Some(entry) = cache.get(&last_idx) {
-                    result.insert(last_idx, entry.clone());
-                    if last_idx == idx {
-                        break;
-                    } else {
-                        last_idx = last_idx.previous();
+                let mut index = from;
+                while index <= to {
+                    if let std::collections::btree_map::Entry::Vacant(vacant) = result.entry(index)
+                    {
+                        let Some(entry) = cache.get(&index) else {
+                            break;
+                        };
+                        vacant.insert(entry.clone());
                     }
+                    index = index.next();
                 }
-                drop(cache);
-            }
-
-            if result.len() as u64 == n {
-                // We are done fetching all the results
-                break;
-            }
-
-            // we encountered an entry that is not in our cache. fetch the chunk that contains the entry and use as much as we can from it.
-            // after the end of the chunk
-            if let Some(chunk) = self.fetch_and_cache_range(idx, last_idx).await? {
-                last_idx = last_idx.subtract(chunk.len() as u64);
-                for (index, entry) in chunk {
-                    result.insert(index, entry);
+                if index > to {
+                    continue;
                 }
-            } else {
-                // We never go towards older entries so if we didn't fetch the chunk we reached the
-                // boundary of this layer
-                break;
+            }
+            let Some(entries) = self.load_chunk(first, last, &path).await? else {
+                continue;
+            };
+            let mut cache = self.cache.lock().unwrap();
+            for (index, entry) in entries {
+                cache.insert(index, entry.clone());
+                if index >= idx && index <= end {
+                    result.entry(index).or_insert(entry);
+                }
             }
         }
-
         Ok(result)
     }
 
-    /// Stores each sub-chunk as an object, then lists it in the manifest as the owner of the
-    /// shard epoch. An object is deleted again only when it can never be listed: its listing met
-    /// an index the manifest already holds, or was refused while the manifest does not list it.
-    /// After any other failure it is kept, because its entry may still land.
+    /// Publishes each sub-chunk as its own object. The level holds what a listing finds, so a
+    /// published chunk is part of the oplog at once.
     async fn append(&self, chunk: &[(OplogIndex, OplogEntry)]) -> Result<u64, OplogError> {
         if chunk.is_empty() {
             return Ok(0);
         }
-        self.manifest.refuse_if_fenced()?;
+        self.fence.refuse_if_fenced()?;
 
         let mut total_bytes = 0u64;
-
         for sub_chunk in chunk.chunks(BlobOplogArchiveService::MAX_CHUNK_SIZE) {
-            let last_idx = sub_chunk.last().unwrap().0;
-            let object = self.new_object(last_idx);
-
+            let first = sub_chunk.first().unwrap().0;
+            let last = sub_chunk.last().unwrap().0;
             let entries: Vec<OplogEntry> =
                 sub_chunk.iter().map(|(_, entry)| entry.clone()).collect();
-
             let compressed_chunk = CompressedOplogChunk::compress(entries).map_err(|error| {
                 OplogError::Maintenance(format!("failed to compress oplog chunk: {error}"))
             })?;
-
-            self.blob_storage
-                .with("blob_oplog", "append")
-                .put(self.namespace(), Path::new(&object), &compressed_chunk)
-                .await
-                .map_err(|error| {
-                    OplogError::Maintenance(format!(
-                        "failed to store compressed oplog chunk for worker {} in blob storage: {error}",
-                        self.owned_agent_id.agent_id
-                    ))
-                })?;
-
-            let chunk_ref = BlobChunkRef {
-                object: object.clone(),
-                count: compressed_chunk.count,
-            };
-            match self.manifest.append_unless_held(last_idx, &chunk_ref).await {
-                Ok(true) => total_bytes += compressed_chunk.compressed_data.len() as u64,
-                // The storage answered that the index is held. This attempt stored nothing and
-                // nothing of it is still on its way, so its object can never be listed. The
-                // append counts as stored when the listed chunk holds the same entries, as it
-                // does when an earlier attempt of the same transfer listed it.
-                Ok(false) => {
-                    self.delete_objects(vec![object]).await;
-                    let listed = self.listed(last_idx).await.map_err(|error| {
-                        OplogError::Maintenance(format!(
-                            "failed to read the blob oplog manifest for {} after an append met a held index: {error}",
-                            self.owned_agent_id.agent_id
-                        ))
-                    })?;
-                    let Some(listed) = listed else {
-                        return Err(OplogError::Maintenance(format!(
-                            "the blob oplog manifest for {} does not accept a chunk ending at {last_idx}",
-                            self.owned_agent_id.agent_id
-                        )));
-                    };
-                    self.covers(&listed, sub_chunk).await.map_err(|error| {
-                        OplogError::Maintenance(format!(
-                            "failed to append blob oplog chunk for {}: {error}",
-                            self.owned_agent_id.agent_id
-                        ))
-                    })?;
-                }
-                // The shard's new owner decides what this level holds, and no entry that asserts
-                // this epoch can be stored any more. The object is deleted unless the manifest
-                // lists it: an append repeated after a lost reply is refused on its second run
-                // although its first run stored the entry.
-                Err(refused @ OplogError::Fenced(_)) => {
-                    if matches!(
-                        self.listed(last_idx).await,
-                        Ok(listed) if listed.as_ref().is_none_or(|listed| listed.object != object)
-                    ) {
-                        self.delete_objects(vec![object]).await;
-                    }
-                    return Err(refused);
-                }
-                // The append failed without a verdict: this attempt's entry may have landed, may
-                // still land, or another attempt listed the chunk first. The object stays in
-                // every case. Even where another object is listed now, an entry that arrives
-                // after a trim has removed that listing is stored under the index it freed.
-                Err(append_error) => {
-                    let listed = self.listed(last_idx).await.map_err(|error| {
-                        OplogError::Maintenance(format!(
-                            "failed to reconcile blob oplog append for {} after {append_error}: {error}",
-                            self.owned_agent_id.agent_id
-                        ))
-                    })?;
-                    match listed {
-                        // This attempt's entry landed after all.
-                        Some(listed) if listed.object == object => {
-                            total_bytes += compressed_chunk.compressed_data.len() as u64
-                        }
-                        // Another object is listed for this chunk. The append counts as stored
-                        // when that object holds the same entries.
-                        Some(listed) => {
-                            self.covers(&listed, sub_chunk).await.map_err(|error| {
-                                OplogError::Maintenance(format!(
-                                    "failed to append blob oplog chunk for {} after {append_error}: {error}",
-                                    self.owned_agent_id.agent_id
-                                ))
-                            })?;
-                        }
-                        None => return Err(append_error),
-                    }
-                }
-            }
+            let bytes = golem_common::serialization::serialize(&compressed_chunk)
+                .map_err(|error| self.maintenance("encode", error))?;
+            self.publish(first, last, &bytes).await?;
+            total_bytes += compressed_chunk.compressed_data.len() as u64;
         }
-
         Ok(total_bytes)
+    }
+
+    /// A chunk lands only by replacing its own reservation, which the agent's delete removes
+    /// with the directory and a new owner retires, so the claim adds nothing here.
+    async fn append_claimed(
+        &self,
+        chunk: &[(OplogIndex, OplogEntry)],
+        _claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        self.append(chunk).await
     }
 
     async fn verify_persisted(
@@ -704,29 +638,63 @@ impl OplogArchive for BlobOplogArchive {
     }
 
     async fn current_oplog_index(&self) -> OplogArchiveResult<OplogIndex> {
-        self.manifest.last_id().await
+        discovery::last_index(
+            self.blob_storage.as_ref(),
+            &self.namespace(),
+            &self.owned_agent_id.agent_id,
+        )
+        .await
     }
 
-    /// Trims the manifest as the owner of the shard epoch, and only then deletes the objects it
-    /// no longer lists. The agent's directory is not deleted here: that delete is recursive and
-    /// unfenced, and could remove objects a newer owner or a concurrent writer has just stored.
+    /// Checks the epoch, then deletes every chunk that holds only entries up to
+    /// `last_dropped_id`. A chunk that also holds later entries stays.
     async fn drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError> {
-        self.manifest.refuse_if_fenced()?;
-        let dropped = self
-            .manifest
-            .read::<BlobChunkRef>(OplogIndex::NONE, last_dropped_id)
-            .await
-            .map_err(|error| OplogError::Maintenance(error.to_string()))?;
-        self.manifest.drop_prefix(last_dropped_id).await?;
+        self.fence.assert_epoch().await?;
+        let dropped = discovery::list_chunks(
+            self.blob_storage.as_ref(),
+            &self.namespace(),
+            &self.owned_agent_id.agent_id,
+            "drop_prefix",
+            |_, last| last <= last_dropped_id,
+        )
+        .await
+        .map_err(|error| OplogError::Maintenance(error.to_string()))?;
+        let count = dropped.len() as u64;
+        let paths = dropped
+            .into_iter()
+            .map(|(_, _, path)| path.into_path_buf())
+            .collect::<Vec<_>>();
+        if !paths.is_empty() {
+            self.blob_storage
+                .with("blob_oplog", "drop_prefix")
+                .delete_many(self.namespace(), &paths)
+                .await
+                .map_err(|error| self.maintenance("drop", error))?;
+        }
         *self.cache.lock().unwrap() = EvictingCacheMap::new();
-        let drop_count = dropped.len() as u64;
-        self.delete_objects(dropped.into_iter().map(|(_, chunk)| chunk.object).collect())
-            .await;
-        Ok(drop_count)
+        Ok(count)
+    }
+
+    /// A trim deletes chunks by their keys, which hold a fresh UUID per publication, so a late
+    /// trim never deletes a chunk of the agent created again; the claim adds nothing here.
+    async fn drop_prefix_claimed(
+        &self,
+        last_dropped_id: OplogIndex,
+        _claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        self.drop_prefix(last_dropped_id).await
     }
 
     async fn length(&self) -> OplogArchiveResult<u64> {
-        self.manifest.length().await
+        Ok(discovery::list_chunks(
+            self.blob_storage.as_ref(),
+            &self.namespace(),
+            &self.owned_agent_id.agent_id,
+            "length",
+            |_, _| true,
+        )
+        .await?
+        .len() as u64)
     }
 
     async fn get_last_index(&self) -> OplogArchiveResult<OplogIndex> {
@@ -734,7 +702,7 @@ impl OplogArchive for BlobOplogArchive {
     }
 
     fn fence(&self) -> Option<OplogFence> {
-        self.manifest.fence()
+        self.fence.fence()
     }
 }
 

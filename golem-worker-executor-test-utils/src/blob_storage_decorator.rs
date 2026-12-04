@@ -48,6 +48,21 @@ pub type WrappedBlobStorage = dyn BlobStorage;
 /// concrete [`BlobStorageBackend`], through its `_at` operations.
 #[async_trait]
 pub trait BlobStorageInner: Debug + Send + Sync {
+    async fn reserve_archive_chunk_once_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        reservation: &[u8],
+    ) -> Result<String, Error>;
+
+    async fn replace_archive_chunk_reservation_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        validator: &str,
+        chunk: &[u8],
+    ) -> Result<bool, Error>;
+
     async fn get_raw_at(
         &self,
         target_label: &'static str,
@@ -188,6 +203,27 @@ pub trait BlobStorageInner: Debug + Send + Sync {
 
 #[async_trait]
 impl BlobStorageInner for dyn BlobStorage {
+    async fn reserve_archive_chunk_once_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        reservation: &[u8],
+    ) -> Result<String, Error> {
+        self.reserve_archive_chunk_once(namespace, path, reservation)
+            .await
+    }
+
+    async fn replace_archive_chunk_reservation_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        validator: &str,
+        chunk: &[u8],
+    ) -> Result<bool, Error> {
+        self.replace_archive_chunk_reservation(namespace, path, validator, chunk)
+            .await
+    }
+
     async fn get_raw_at(
         &self,
         target_label: &'static str,
@@ -390,6 +426,28 @@ impl BlobStorageInner for dyn BlobStorage {
 
 #[async_trait]
 impl<B: BlobStorageBackend> BlobStorageInner for B {
+    async fn reserve_archive_chunk_once_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        reservation: &[u8],
+    ) -> Result<String, Error> {
+        BlobStorageBackend::reserve_archive_chunk_once_at(self, namespace, path, reservation).await
+    }
+
+    async fn replace_archive_chunk_reservation_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        validator: &str,
+        chunk: &[u8],
+    ) -> Result<bool, Error> {
+        BlobStorageBackend::replace_archive_chunk_reservation_at(
+            self, namespace, path, validator, chunk,
+        )
+        .await
+    }
+
     async fn get_raw_at(
         &self,
         target_label: &'static str,
@@ -620,6 +678,19 @@ fn blob_range(blob: &[u8], start: u64, end: u64) -> Result<Vec<u8>, BlobRangeErr
 pub trait BlobStorageDecorator<I: BlobStorageInner + ?Sized = WrappedBlobStorage>:
     Debug + Send + Sync + 'static
 {
+    async fn replace_archive_chunk_reservation_at(
+        &self,
+        inner: &I,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        validator: &str,
+        chunk: &[u8],
+    ) -> Result<bool, Error> {
+        inner
+            .replace_archive_chunk_reservation_at(namespace, path, validator, chunk)
+            .await
+    }
+
     /// The value of `TestExecutorOverrides::wrap_blob_storage` that runs this decorator over the
     /// executor's blob storage.
     fn wrap_blob_storage(self: Arc<Self>) -> Arc<crate::WrapBlobStorageFn>
@@ -920,6 +991,29 @@ where
     D: BlobStorageDecorator<I>,
     I: BlobStorageInner + ?Sized + 'static,
 {
+    async fn reserve_archive_chunk_once_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        reservation: &[u8],
+    ) -> Result<String, Error> {
+        self.inner
+            .reserve_archive_chunk_once_at(namespace, path, reservation)
+            .await
+    }
+
+    async fn replace_archive_chunk_reservation_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        validator: &str,
+        chunk: &[u8],
+    ) -> Result<bool, Error> {
+        self.decorator
+            .replace_archive_chunk_reservation_at(&self.inner, namespace, path, validator, chunk)
+            .await
+    }
+
     async fn get_raw_at(
         &self,
         target_label: &'static str,
