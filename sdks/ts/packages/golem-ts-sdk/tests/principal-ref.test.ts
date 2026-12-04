@@ -132,15 +132,29 @@ describe('s.principalRef()', () => {
     }
   });
 
-  it('refuses a plain union whose first capability member accepts every value of a later one', () => {
-    expect(() =>
-      compileSchema(
-        z.union([
-          z.object({ kind: z.literal('a'), key: s.secret(z.string()) }),
-          z.object({ kind: z.literal('b'), key: s.secret(z.string()) }),
-        ]),
-      ),
-    ).toThrow('cannot choose between them');
+  it('refuses a plain union that has a capability member and another member', () => {
+    const secret = s.secret(z.string());
+    const zodSecret = secret as unknown as z.ZodType<unknown>;
+    const vbSecret = secret as unknown as vb.GenericSchema<unknown>;
+    for (const schema of [
+      z.union([
+        z.object({ kind: z.literal('a'), key: secret }),
+        z.object({ kind: z.literal('b'), key: secret }),
+      ]),
+      z.union([
+        z.object({ key: secret }),
+        z.object({ other: z.string(), key: z.object({}).optional() }),
+      ]),
+      z.union([z.object({ key: secret }), z.record(z.string(), z.object({ v: z.string() }))]),
+      z.union([z.object({ key: secret }), z.string()]),
+      z.union([zodSecret, z.object({ v: z.string() })]),
+      z.union([z.array(zodSecret), z.array(z.object({ v: z.string() }))]),
+      z.union([z.object({ key: z.object({}) }), z.object({ key: secret })]),
+      vb.union([vb.object({ key: vb.object({}) }), vb.object({ key: vbSecret })]),
+    ]) {
+      expect(() => compileSchema(schema)).toThrow('Plain union member');
+    }
+    expect(() => compileSchema(z.union([z.object({ key: secret })]))).not.toThrow();
   });
 
   it('is accepted in an agent definition as a parameter, a result and a nested field', async () => {

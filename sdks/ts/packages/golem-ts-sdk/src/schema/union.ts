@@ -69,10 +69,10 @@ export function matchesStandard(schema: StandardSchemaV1, value: unknown): boole
  * a nested SDK marker, so a member that contains one must match structurally
  * with {@link matchesSchemaType}, and must encode and decode `value` without a
  * difference, so that a literal tag selects its own member. A member that holds
- * a capability skips that trial, because its encode adopts owned handles; two
- * such object members whose required keys would make the first one accept
- * every value of the second are refused. Every other member runs its own
- * validator.
+ * a capability is refused when the union has another member, because a
+ * capability handle is an opaque object that no shape check can tell apart, and
+ * its encode adopts owned handles, so it cannot run the trial. Every other
+ * member runs its own validator.
  */
 export function standardMemberPicker(
   members: readonly StandardSchemaV1[],
@@ -82,7 +82,15 @@ export function standardMemberPicker(
   const capability = memberCodecs.map((codec) =>
     holdsCapability(codec.graph.defs, codec.graph.root),
   );
-  refuseShadowedCapabilityMembers(memberCodecs, marked, capability);
+  const holder = capability.indexOf(true);
+  if (members.length > 1 && holder >= 0) {
+    throw new Error(
+      `Plain union member ${holder} holds a capability (a secret, a quota token, a permission ` +
+        'card, a future or a stream). A plain union chooses its member by shape, and a ' +
+        'capability handle has no shape that tells it apart from a plain object. Use a ' +
+        'discriminated union.',
+    );
+  }
   return (value) =>
     members.findIndex((member, index) => {
       if (!marked[index]) return matchesStandard(member, value);
@@ -137,43 +145,6 @@ function holdsCapability(
       return visit(body.ok) || visit(body.err);
     default:
       return false;
-  }
-}
-
-/** The required (non-`option`) field names of a member whose root is a record. */
-function requiredRecordFields(codec: SchemaCodec): Set<string> | undefined {
-  let type = codec.graph.root;
-  const seen = new Set<TypeId>();
-  while (type.body.tag === 'ref' && !seen.has(type.body.id)) {
-    seen.add(type.body.id);
-    const def = codec.graph.defs.get(type.body.id);
-    if (def === undefined) return undefined;
-    type = def.body;
-  }
-  if (type.body.tag !== 'record') return undefined;
-  return new Set(type.body.fields.filter((f) => f.body.body.tag !== 'option').map((f) => f.name));
-}
-
-function refuseShadowedCapabilityMembers(
-  memberCodecs: readonly SchemaCodec[],
-  marked: readonly boolean[],
-  capability: readonly boolean[],
-): void {
-  const required = memberCodecs.map(requiredRecordFields);
-  for (let first = 0; first < memberCodecs.length; first++) {
-    const shadowing = required[first];
-    if (!marked[first] || !capability[first] || shadowing === undefined) continue;
-    for (let later = first + 1; later < memberCodecs.length; later++) {
-      const shadowed = required[later];
-      if (!capability[later] || shadowed === undefined) continue;
-      if ([...shadowing].every((name) => shadowed.has(name))) {
-        throw new Error(
-          `Plain union member ${first} holds a capability and accepts every value of member ` +
-            `${later}, so the SDK cannot choose between them. Give the members different ` +
-            'required keys, or use a discriminated union.',
-        );
-      }
-    }
   }
 }
 
