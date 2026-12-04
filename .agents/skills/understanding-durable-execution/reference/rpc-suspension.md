@@ -14,13 +14,20 @@ The owner policy in `RuntimeStore::drive` rechecks after `wait_suspend_check_int
 
 Once eligible, and before anything is persisted, each eligible RPC wait on an invocation registers
 the waiting agent with the invocation's owner, at every attempt (`RpcWaitTarget`, the
-`RegisterWaiter` invocation handle operation, `services/rpc_waiters.rs`). The target stores the
-waiter in its `RpcWaiters` key-value namespace, then reads the invocation's state, so either the
-registration sees the committed result or the terminal's `publish_completion` sees the registration
-and wakes the waiter through `resume_worker` with `wake` (only a `Suspended` or `Running` agent of
-the same incarnation starts; nothing is created). A registered wait resumes by itself only after
-`rpc_wake_fallback_after` (default 10m), which covers a lost wake. The target retries a wake that
-fails a few times with a short backoff, because it took the registrations before the wake. A wait
+`RegisterWaiter` invocation handle operation, `Worker::register_rpc_waiter` in
+`worker/outcome/mod.rs`). The target looks up the invocation's result; when there is none, it
+appends and commits a `RpcWaiterRegistered` hint, unless its status already holds the waiter, then
+looks up the result again. The status fold keeps the waiters per invocation (`rpc_waiters`) and ignores
+a registration after a result it still holds. So either the registration sees the committed
+result or the terminal's `publish_completion` finds the registration in the folded status and
+wakes the waiter through `resume_worker` with `wake` (only a `Suspended` or `Running` agent of
+the same incarnation starts; nothing is created), then appends `RpcWaitersWoken`. A publish that
+is not a result (an interrupt, a lost shard) wakes nobody. A start of the target wakes the waiters
+of every invocation that has a result, so a crash before `RpcWaitersWoken` repeats the wake at the
+target's next start; until then the waiter's fallback covers it. A fork turns a copied registration into `RpcWaitersWoken`. A registered wait
+resumes by itself only after `rpc_wake_fallback_after` (default 10m), which covers a lost wake.
+The target retries a wake that fails a few times with a short backoff; when a wake still fails, it
+does not record `RpcWaitersWoken`, so the next start of the target repeats the wake. A wait
 whose registration was refused (an ephemeral or tool target, no authority), failed, or did not
 answer within 5s polls every `rpc_poll_after` (default 5s), so a slow or unreachable target delays
 the suspension by at most 5s. A registration that finds the result committed holds off the

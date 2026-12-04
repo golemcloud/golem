@@ -136,9 +136,11 @@ qualify after `rpc_suspend_after`, but every owner participant must also be elig
 runtime-blocked. Active work and borrowed synchronous RPC/preparation veto automatic suspension. The
 coordinator rechecks after `wait_suspend_check_interval`. Before it suspends the owner, each
 eligible RPC wait on an invocation (an awaited call's task, a handle `await`) registers the waiting
-agent with the invocation's owner (`RegisterWaiter`), again at every attempt. That owner wakes the
-registered agent when the invocation's result is committed (`publish_completion`), and retries a
-wake that fails a few times, so a registered wait schedules its wakeup only
+agent with the invocation's owner (`RegisterWaiter`), again at every attempt. That owner records the
+waiter in its oplog (`RpcWaiterRegistered`, folded into the status), wakes it when the invocation
+has a result (`publish_completion`, and every start of the owner for results whose wake is not
+recorded), retries a wake that fails a few times, and records the wake (`RpcWaitersWoken`). The
+registry has no other storage. So a registered wait schedules its wakeup only
 `rpc_wake_fallback_after` later, a fallback for a lost wake; a wait that did not register, or whose
 registration did not answer within the registration timeout (5 s), polls every `rpc_poll_after`, so
 a slow target delays the suspension by at most that timeout. A registration that finds the result

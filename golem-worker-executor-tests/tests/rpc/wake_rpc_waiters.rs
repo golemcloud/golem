@@ -1,11 +1,12 @@
 // A caller that suspends while it waits on another agent's invocation registers with that
-// agent, and the agent wakes it when the invocation's completion is published. Every test sets
-// the wake fallback to minutes, and every test but the one whose registration does not answer
-// also the poll interval, so only a wake resumes the caller within `WOKEN_WITHIN`. Covered: an
-// awaited call; handle awaits by the starter and by a manager; a schedule; a long wait; a lost
-// wake; a failed wake; a registration that does not answer; failed and cancelled outcomes;
-// waiters that no longer wait; a restart between the registration and the terminal; an
-// interrupt of the target.
+// agent, which records the registration in its oplog, and the agent wakes it when the
+// invocation has a result. Every test but the lost wake and the repeated registrations sets the
+// wake fallback to minutes, and every test but the one whose registration does not answer also the
+// poll interval, so only a wake resumes the caller within `WOKEN_WITHIN`.
+// Covered: an awaited call; handle awaits by the starter and by a manager; a schedule; a long
+// wait; a lost wake; a failed wake; a registration that does not answer; failed and cancelled
+// outcomes; waiters that no longer wait; a restart between the registration and the terminal; an
+// interrupt of the target; one registration per waiter; a fork of the target.
 
 use super::guest_invocation_handles::{HandleAnswer, RpcCallOutcome, ends_of, started, starts_of};
 use super::*;
@@ -89,6 +90,27 @@ impl Fixture {
         overrides: TestExecutorOverrides,
     ) -> anyhow::Result<Self> {
         let executor = start_with_overrides(deps, context, overrides.clone()).await?;
+        Self::with_executor(executor, context, fixture, overrides).await
+    }
+
+    /// As [`Self::start`], with an executor whose fork activation stays local.
+    async fn start_with_local_resume(
+        deps: &WorkerExecutorTestDependencies,
+        context: &TestContext,
+        fixture: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+    ) -> anyhow::Result<Self> {
+        let executor =
+            crate::fork::start_with_local_resume_and(deps, context, overrides.clone()).await?;
+        Self::with_executor(executor, context, fixture, overrides).await
+    }
+
+    async fn with_executor(
+        executor: TestWorkerExecutor,
+        context: &TestContext,
+        fixture: &PrecompiledComponent,
+        overrides: TestExecutorOverrides,
+    ) -> anyhow::Result<Self> {
         let component = executor
             .component_dep(&context.default_environment_id, fixture)
             .store()
@@ -212,6 +234,37 @@ impl Fixture {
 
     async fn oplog(&self, agent: &OwnedAgentId) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
         self.executor.get_oplog(agent, OplogIndex::INITIAL).await
+    }
+
+    /// The waiters that the agent's oplog records as registered, and the number of
+    /// `RpcWaitersWoken` entries in it.
+    async fn waiter_entries(&self, agent: &OwnedAgentId) -> anyhow::Result<(Vec<AgentId>, usize)> {
+        let oplog = self.oplog(agent).await?;
+        let registered = oplog
+            .iter()
+            .filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::RpcWaiterRegistered(params) => Some(params.waiter_agent_id),
+                _ => None,
+            })
+            .collect();
+        let woken = oplog
+            .iter()
+            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::RpcWaitersWoken(_)))
+            .count();
+        Ok((registered, woken))
+    }
+
+    /// Waits until the agent's oplog holds a `RpcWaitersWoken` entry. The target records the
+    /// wake after it was sent.
+    async fn wake_recorded(&self, agent: &OwnedAgentId) -> anyhow::Result<()> {
+        tokio::time::timeout(WOKEN_WITHIN, async {
+            while self.waiter_entries(agent).await?.1 == 0 {
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the target did not record the wake"))?
     }
 
     /// The number of `inc_after_promise` invocations the counter started.
@@ -781,6 +834,11 @@ async fn a_restart_between_registration_and_terminal_keeps_the_wake(
     let waiting = f.spawn(&caller_key, &key, "await_counter", input.clone());
     f.suspended(&caller).await?;
     waiting.abort();
+    assert_eq!(
+        f.waiter_entries(&counter).await?,
+        (vec![caller.agent_id], 0),
+        "the target's oplog holds the registration before the restart"
+    );
 
     let f = f.restart(deps, &context).await?;
     assert_eq!(f.status(&caller).await?, AgentStatus::Suspended);
@@ -804,6 +862,11 @@ async fn a_restart_between_registration_and_terminal_keeps_the_wake(
     assert_eq!(value, 7);
     assert_eq!(wakes.sent(), 1);
     assert_eq!(f.target_runs(&counter).await?, 1);
+    f.wake_recorded(&counter).await?;
+    assert_eq!(
+        f.waiter_entries(&counter).await?,
+        (vec![caller.agent_id], 1)
+    );
     let caller_oplog = f.oplog(&caller).await?;
     let calls = starts_of(&caller_oplog, AWAITED_CALL);
     assert_eq!(calls.len(), 1, "the caller records the call once");
@@ -811,12 +874,11 @@ async fn a_restart_between_registration_and_terminal_keeps_the_wake(
     Ok(())
 }
 
-/// An interrupt of the target publishes a completion that is not the result, and its wake takes
-/// the caller's registration. The woken caller still waits, registers again before it suspends
-/// again, and is woken by the result of the resumed target.
+/// An interrupt of the target publishes a completion that is not the result: it wakes nobody,
+/// and the registration stays for the result of the resumed target, which wakes the caller once.
 #[test]
 #[timeout("3 minutes")]
-async fn an_interrupt_of_the_target_does_not_lose_the_wake(
+async fn an_interrupt_of_the_target_wakes_nobody_and_the_result_does(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
@@ -835,22 +897,125 @@ async fn an_interrupt_of_the_target_does_not_lose_the_wake(
         data_value!("wake-interrupt-counter", promise.clone()),
     );
     f.suspended(&caller).await?;
+    let loads = f.loads(&caller);
 
     f.executor.interrupt(&counter).await?;
     f.executor
         .wait_for_status(&counter, AgentStatus::Interrupted, WOKEN_WITHIN)
         .await?;
-    wakes.returned_after(0).await?;
-    f.suspensions(&caller, 2).await?;
-    let loads = f.loads(&caller);
     f.executor.resume(&counter, false).await?;
     f.complete(&promise).await?;
     let value: u64 = woken(waiting, WOKEN_WITHIN).await?;
 
     assert_eq!(value, 7);
-    // The caller's repeated call starts the interrupted target again through the executor's
-    // own RPC, which the wrapper does not see, so the second wake shows as the caller's load.
-    assert_eq!(f.loads(&caller), loads + 1, "the result wakes the caller");
+    assert_eq!(wakes.sent(), 1, "only the result wakes the caller");
+    assert_eq!(f.loads(&caller), loads + 1, "the caller loads once more");
+    let suspends = f
+        .oplog(&caller)
+        .await?
+        .iter()
+        .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Suspend(_)))
+        .count();
+    assert_eq!(suspends, 1, "the interrupt did not resume the caller");
     assert_eq!(f.target_runs(&counter).await?, 1);
+    Ok(())
+}
+
+/// A caller that the fallback resumes and that suspends again registers at every suspension, but
+/// the target records the waiter once, and records one wake for the result.
+#[test]
+#[timeout("3 minutes")]
+async fn repeated_registrations_of_a_waiter_are_recorded_once(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let wakes = Wakes::default();
+    let fallback = Duration::from_secs(1);
+    let f = Fixture::start(deps, &context, fixture, wakes.overrides(NEVER, fallback)).await?;
+    let (counter, promise) = f.counter("wake-repeat-counter").await?;
+    let caller_key = agent_key!("CancelTester", "wake-repeat-caller");
+    let caller = f.start_agent(&caller_key).await?;
+    let waiting = f.spawn(
+        &caller_key,
+        &IdempotencyKey::fresh(),
+        "await_counter",
+        data_value!("wake-repeat-counter", promise.clone()),
+    );
+    f.suspensions(&caller, 3).await?;
+
+    f.complete(&promise).await?;
+    let value: u64 = woken(waiting, WOKEN_WITHIN).await?;
+    f.wake_recorded(&counter).await?;
+
+    assert_eq!(value, 7);
+    assert_eq!(
+        f.waiter_entries(&counter).await?,
+        (vec![caller.agent_id], 1),
+        "one registration for the waiter and one wake"
+    );
+    assert_eq!(f.target_runs(&counter).await?, 1);
+    Ok(())
+}
+
+/// A fork of the target does not carry its registrations: at the position of a registration
+/// the fork's oplog holds `RpcWaitersWoken`, so the fork never wakes the source's waiters.
+#[test]
+#[timeout("3 minutes")]
+async fn a_fork_of_the_target_carries_no_registration(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let wakes = Wakes::default();
+    let f =
+        Fixture::start_with_local_resume(deps, &context, fixture, wakes.overrides(NEVER, NEVER))
+            .await?;
+    let (counter, promise) = f.counter("wake-fork-counter").await?;
+    let caller_key = agent_key!("CancelTester", "wake-fork-caller");
+    let caller = f.start_agent(&caller_key).await?;
+    let waiting = f.spawn(
+        &caller_key,
+        &IdempotencyKey::fresh(),
+        "await_counter",
+        data_value!("wake-fork-counter", promise.clone()),
+    );
+    f.suspended(&caller).await?;
+    let source_oplog = f.oplog(&counter).await?;
+    let registration = source_oplog
+        .iter()
+        .find(|entry| matches!(&entry.entry, PublicOplogEntry::RpcWaiterRegistered(_)))
+        .map(|entry| entry.oplog_index)
+        .expect("the target records the registration");
+    let cut = source_oplog
+        .last()
+        .expect("the oplog is not empty")
+        .oplog_index;
+
+    let fork = f.executor.fork_worker(&counter, cut).await?;
+
+    let fork_oplog = f.oplog(&fork).await?;
+    assert!(
+        !fork_oplog
+            .iter()
+            .any(|entry| matches!(&entry.entry, PublicOplogEntry::RpcWaiterRegistered(_))),
+        "the fork carries no registration"
+    );
+    let at_registration = fork_oplog
+        .iter()
+        .find(|entry| entry.oplog_index == registration)
+        .expect("the fork keeps the source's positions");
+    assert!(matches!(
+        &at_registration.entry,
+        PublicOplogEntry::RpcWaitersWoken(_)
+    ));
+    f.complete(&promise).await?;
+    let value: u64 = woken(waiting, WOKEN_WITHIN).await?;
+    assert_eq!(value, 7);
+    assert_eq!(wakes.sent(), 1, "the source's result wakes the caller once");
     Ok(())
 }
