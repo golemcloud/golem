@@ -364,7 +364,7 @@ wasmtime-wasi = { git = "https://github.com/golemcloud/wasmtime.git", branch = "
 wasmtime-wasi-http = { git = "https://github.com/golemcloud/wasmtime.git", branch = "golem-wasmtime-v46.0.1-p3" }
 wasmtime-wizer = { git = "https://github.com/golemcloud/wasmtime.git", branch = "golem-wasmtime-v46.0.1-p3" }
 # Windows read-only metadata support on the fork's `fix-windows-permissions` branch.
-rustic_core = { git = "https://github.com/golemcloud/rustic_core", rev = "c6be342c65e58e020609ab1b740db4ae695a6013" }
+rustic_core = { git = "https://github.com/golemcloud/rustic_core", rev = "a7001daf3f9e7230c4ad77c0c1395b38a3a602f6" }
 
 [profile.dev]
 panic = "abort"

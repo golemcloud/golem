@@ -149,6 +149,19 @@ impl AgentConnection {
         self.stop.clone()
     }
 
+    pub(super) async fn finish_invocation<T>(
+        result: anyhow::Result<T>,
+        listener: Option<(
+            tokio::task::JoinHandle<anyhow::Result<()>>,
+            CancellationToken,
+        )>,
+    ) -> anyhow::Result<T> {
+        if let Some((handle, stop)) = listener {
+            Self::finish_listener(handle, &stop).await;
+        }
+        result
+    }
+
     pub(super) async fn finish_listener(
         mut handle: tokio::task::JoinHandle<anyhow::Result<()>>,
         stop: &CancellationToken,
@@ -542,6 +555,64 @@ mod tests {
     use test_r::test;
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
+
+    #[test]
+    async fn failed_invocation_sends_a_close_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let connection = AgentConnection::new(
+            url,
+            TokenSecret::new(),
+            &ComponentId(Uuid::new_v4()),
+            "test-agent".into(),
+            AgentLogStreamOptions {
+                colors: false,
+                show_timestamp: false,
+                show_level: false,
+                logs_only: false,
+            },
+            false,
+            Format::Json,
+            Duration::from_secs(60),
+            None,
+        )
+        .await
+        .unwrap();
+        let stop = connection.stop_token();
+        let run = tokio::spawn(connection.run_forever());
+        let (connected, wait_for_connection) = tokio::sync::oneshot::channel();
+        let (result, ()) = time::timeout(Duration::from_secs(6), async {
+            tokio::join!(
+                async {
+                    wait_for_connection.await.unwrap();
+                    AgentConnection::finish_invocation(
+                        Err::<(), _>(anyhow!("invocation request failed")),
+                        Some((run, stop.clone())),
+                    )
+                    .await
+                },
+                async {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut websocket = accept_async(socket).await.unwrap();
+                    connected.send(()).unwrap();
+                    loop {
+                        match websocket.next().await {
+                            Some(Ok(Message::Close(_))) => break,
+                            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                            other => {
+                                panic!("expected a close after invocation failure, got {other:?}")
+                            }
+                        }
+                    }
+                    websocket.flush().await.unwrap();
+                }
+            )
+        })
+        .await
+        .expect("a failed invocation must close the connected socket before returning");
+        assert_eq!(result.unwrap_err().to_string(), "invocation request failed");
+        assert!(stop.is_cancelled());
+    }
 
     #[test]
     async fn trigger_stream_timeout_sends_a_close_handshake() {

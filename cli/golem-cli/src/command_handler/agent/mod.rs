@@ -615,10 +615,7 @@ impl AgentCommandHandler {
             )
             .await;
 
-            if let Some((handle, stop)) = connect_handle.take() {
-                AgentConnection::finish_listener(handle, &stop).await;
-            }
-            return result;
+            return AgentConnection::finish_invocation(result, connect_handle.take()).await;
         }
 
         let source_language = SourceLanguage::from(agent_type.source_language.as_str());
@@ -683,11 +680,8 @@ impl AgentCommandHandler {
             .map_service_error()
             .map_err(|error| {
                 self.with_previous_invocation_failed_hint(error.into(), &agent_id_match)
-            })?;
-
-        if let Some((handle, stop)) = connect_handle.take() {
-            AgentConnection::finish_listener(handle, &stop).await;
-        }
+            });
+        let result = AgentConnection::finish_invocation(result, connect_handle.take()).await?;
 
         if trigger {
             log_action("Triggered", "invocation");
