@@ -1346,7 +1346,11 @@ impl TestDsl for TestWorkerExecutor {
                 Ok(Vec::new())
             }
             Some(workerexecutor::v1::get_file_system_node_response::Result::Failure(error)) => {
-                Err(anyhow!("Error getting file system node: {error:?}"))
+                let message = format!("Error getting file system node: {error:?}");
+                Err(anyhow::Error::new(
+                    WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+                )
+                .context(message))
             }
             None => Err(anyhow!(
                 "No response from golem-worker-executor list-directory call"

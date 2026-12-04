@@ -10,7 +10,7 @@ The `<AGENT_ID>` format depends on the agent's language — refer to the languag
 golem agent files <AGENT_ID> [PATH]
 ```
 
-Lists the files and directories in the given agent's virtual filesystem. If `[PATH]` is omitted it defaults to `/` (the root directory).
+Lists the files and directories in the given agent's virtual filesystem. If `[PATH]` is omitted it defaults to `/` (the root directory). A never-live agent, such as a sandbox fork, is never started for a listing and gives the error `AGENT_NEVER_LIVE`.
 
 ### Arguments
 
