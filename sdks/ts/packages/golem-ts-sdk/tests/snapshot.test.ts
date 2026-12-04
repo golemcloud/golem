@@ -641,6 +641,49 @@ describe('snapshot — typed state', () => {
     expect(wire.caseIndex).toBe(1);
   });
 
+  it('restores a PrincipalRef inside a lazy plain union member', async () => {
+    const creator = new PrincipalRef('https://login.example/', 'Subject-1');
+    const name = 'PrincipalSnapshotLazyUnion';
+    let seen: unknown;
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({
+          owner: z.union([z.lazy(() => z.object({ creator: s.principalRef() })), z.string()]),
+        }),
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    }).implement({
+      init: () => ({ owner: { creator } }),
+      methods: {
+        check() {
+          seen = typeof this.owner === 'string' ? this.owner : this.owner.creator;
+        },
+      },
+    });
+    const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+    const restored = await restore(name, snapshot.data);
+    await restored.invoke('check', schemaValueToWit(v.record([])), anonymousContext);
+    expect(seen).toBeInstanceOf(PrincipalRef);
+    expect((seen as PrincipalRef).equals(creator)).toBe(true);
+  });
+
+  it('refuses at registration a lazy state with a PrincipalRef and a field type the SDK cannot snapshot', () => {
+    const name = 'PrincipalSnapshotLazyDate';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.lazy(() => z.object({ at: z.date(), creator: s.principalRef() })) as never,
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    });
+    expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
+      expect.stringContaining("Zod schema of kind 'date' is not yet supported"),
+    ]);
+  });
+
   it('refuses at save a state with a marker that holds a key its schema drops', async () => {
     const name = 'PrincipalSnapshotExtraKey';
     defineAgent({
