@@ -197,7 +197,7 @@ fn agent_verb(verb: decision::AgentVerb) -> Option<AgentVerb> {
         Part::Create | Part::Invoke => Some(AgentVerb::Invoke),
         Part::View => Some(AgentVerb::View),
         Part::Delete => Some(AgentVerb::Delete),
-        Part::Interrupt => Some(AgentVerb::Interrupt),
+        Part::Interrupt | Part::SimulateCrash => Some(AgentVerb::Interrupt),
         Part::Resume => Some(AgentVerb::Resume),
         Part::UpdateRevision => Some(AgentVerb::UpdateRevision),
         Part::Fork => Some(AgentVerb::Fork),

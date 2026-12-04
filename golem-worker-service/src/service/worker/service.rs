@@ -1976,16 +1976,19 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<()> {
+        // An interrupt that recovers immediately is a simulated crash, which today's interrupt
+        // check allows.
+        let operation = if recover_immediately {
+            CatalogOperation::SimulateCrash
+        } else {
+            CatalogOperation::InterruptAgent
+        };
         let agent = self
             .managed_agent(
                 agent_id,
                 expected_fingerprint,
                 &auth_ctx,
-                &AgentAccess::agent(
-                    CatalogOperation::InterruptAgent,
-                    AgentVerb::Interrupt,
-                    AgentResourcePattern::Empty,
-                ),
+                &AgentAccess::agent(operation, AgentVerb::Interrupt, AgentResourcePattern::Empty),
                 surface,
             )
             .await?;
@@ -13406,6 +13409,41 @@ mod tests {
                     .unwrap()
                     .contains(&"interrupt")
             );
+        }
+
+        #[test]
+        async fn a_simulated_crash_writes_one_record_of_its_own_operation() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+            // Today's check of a simulated crash is the interrupt check.
+            let auth_ctx = auth_ctx_with_permissions(vec![agent_target(
+                &agent_id,
+                AgentVerb::Interrupt,
+                AgentResourcePattern::Empty,
+            )]);
+
+            harness
+                .worker_service
+                .interrupt(
+                    &harness.owned(&agent_id),
+                    true,
+                    None,
+                    auth_ctx,
+                    Surface::Rest,
+                )
+                .await
+                .unwrap();
+
+            let records = sink.records();
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!(records[0].operation, CatalogOperation::SimulateCrash.name());
+            assert_eq!(records[0].parts[0].verb, "simulate-crash");
+            assert_eq!(records[0].outcome, AuditOutcome::Allowed);
         }
 
         fn is_type_not_found(error: &WorkerServiceError) -> bool {
