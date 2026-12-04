@@ -1299,6 +1299,7 @@ async fn the_error_count_reads_from_the_retry_point_or_the_retained_start() {
     let oplog = RetainedOplog::new().await;
     oplog
         .add((1..=10).map(|index| match index {
+            1 => oplog.create_entry(),
             3 | 5 | 9 => error(index, 2),
             // The last entry is an error, as when the count follows the write of an error.
             7 | 10 => error(index, 6),

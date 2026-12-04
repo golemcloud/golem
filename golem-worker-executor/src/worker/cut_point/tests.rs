@@ -42,6 +42,83 @@ fn deleted(regions: Vec<(u64, u64)>) -> DeletedRegions {
     .build()
 }
 
+#[test]
+fn fork_requires_a_terminal_of_each_copied_awaited_call() {
+    use golem_common::model::oplog::DurableFunctionType;
+
+    let start = |function_name, parent_start_index| OplogEntry::Start {
+        timestamp: Timestamp::from(1),
+        parent_start_index,
+        function_name,
+        invocation_id: None,
+        observational_owner: None,
+        request: None,
+        durable_function_type: DurableFunctionType::WriteRemote,
+        span_started: None,
+        denial: None,
+    };
+    let mut entries = BTreeMap::from([
+        (
+            idx(2),
+            start(HostFunctionName::GolemRpcWasmRpcTrigger, None),
+        ),
+        (
+            idx(3),
+            start(HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult, None),
+        ),
+        // A completed child does not finish the awaited parent.
+        (
+            idx(4),
+            start(HostFunctionName::GolemRpcWasmRpcTrigger, Some(idx(3))),
+        ),
+        (idx(5), OplogEntry::end(idx(4), None, false, None, None)),
+        (idx(7), OplogEntry::end(idx(3), None, false, None, None)),
+        (
+            idx(8),
+            start(HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult, None),
+        ),
+        (
+            idx(9),
+            OplogEntry::Cancelled {
+                timestamp: Timestamp::from(9),
+                start_index: idx(8),
+                partial: None,
+                span_finished: None,
+                awaited_rpc_binding: None,
+            },
+        ),
+    ]);
+    for (cut, allowed) in [
+        (1, true),
+        (2, true),
+        (3, false),
+        (5, false),
+        (6, false),
+        (7, true),
+        (8, false),
+        (9, true),
+    ] {
+        let prefix = entries
+            .range(..=idx(cut))
+            .map(|(i, e)| (*i, e.clone()))
+            .collect();
+        assert_eq!(
+            validate_forked_awaited_calls(&prefix, &deleted(vec![])).is_ok(),
+            allowed,
+            "cut {cut}: no binding is needed to refuse incomplete repair"
+        );
+    }
+    entries.remove(&idx(7));
+    assert!(
+        validate_forked_awaited_calls(&entries, &deleted(vec![(3, 5)])).is_ok(),
+        "a genuine reverted Start is not repaired"
+    );
+    assert!(
+        validate_forked_awaited_calls(&entries, &deleted(vec![])).is_err(),
+        "a replay skip is not a deletion"
+    );
+}
+
 async fn scan(
     entries: &HashMap<u64, OplogEntry>,
     cut: u64,

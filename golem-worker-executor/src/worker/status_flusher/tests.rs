@@ -82,6 +82,15 @@ impl MockWorkerService {
 
 #[async_trait]
 impl WorkerService for MockWorkerService {
+    async fn protect_awaited_rpc_history(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
+        _fingerprint: golem_common::model::AgentFingerprint,
+    ) -> Result<(), WorkerExecutorError> {
+        unimplemented!()
+    }
+
     fn cancellation_recovery_index(
         &self,
     ) -> Arc<crate::services::worker::recovery_index::RecoveryIndex> {

@@ -15,8 +15,8 @@
 use crate::services::oplog::{InvocationResultReader, read_invocation_returned};
 use desert_rust::BinaryCodec;
 use golem_common::model::oplog::{
-    FinishedResult, OplogEntry, OplogIndex, OplogPayload, PayloadId, RawOplogPayload,
-    UpdateDescription,
+    AwaitedRpcRecord, FinishedResult, OplogEntry, OplogIndex, OplogPayload, PayloadId,
+    RawOplogPayload, UpdateDescription,
 };
 use std::fmt::Debug;
 use std::future::Future;
@@ -81,8 +81,11 @@ where
         OplogEntry::StreamItems { record, .. } => copy_payload(record, &mut copy).await?,
         OplogEntry::StreamTerminal { record, .. } => copy_payload(record, &mut copy).await?,
         OplogEntry::StreamSession { record, .. } => copy_payload(record, &mut copy).await?,
-        OplogEntry::AwaitedRpc { .. } => {
-            return Err("Cannot fork history containing awaited RPC protection".into());
+        OplogEntry::AwaitedRpc { record, .. } => {
+            if !matches!(record, OplogPayload::Inline(record) if matches!(record.as_ref(), AwaitedRpcRecord::Forked { .. }))
+            {
+                return Err("Cannot fork history containing awaited RPC protection".into());
+            }
         }
         // Keep exhaustive so additions to the oplog require an ownership audit.
         OplogEntry::Create { .. }

@@ -26,6 +26,67 @@ pub(crate) struct PendingRpcCancellation {
 }
 
 impl<Ctx: WorkerCtx> StatusState<Ctx> {
+    /// Owner writers have drained before preflight. The status queue also excludes cancellation
+    /// acknowledgements while the cut and its recovery membership become durable.
+    pub(super) async fn revert(
+        &self,
+        expected_tail: OplogIndex,
+        entries: Vec<crate::services::oplog::DurableStreamOplogRecord>,
+        pending_cancellation: bool,
+    ) -> Result<(), WorkerExecutorError> {
+        let index = self.deps.worker_service().cancellation_recovery_index();
+        let mut guard = if self.agent_mode == AgentMode::Durable {
+            let (shard, epoch) = self.cancellation_epoch()?;
+            let guard = index
+                .lock(&self.owned_agent_id, self.fingerprint, shard, epoch)
+                .await;
+            index.claim(shard, epoch).await?;
+            self.cancellation_epoch()?;
+            Some(guard)
+        } else {
+            None
+        };
+        let actual_tail = self.oplog.current_oplog_index().await;
+        if actual_tail != expected_tail {
+            return Err(WorkerExecutorError::invalid_request(format!(
+                "Oplog changed while validating revert: expected oplog index {expected_tail}, found {actual_tail}"
+            )));
+        }
+        if pending_cancellation {
+            guard
+                .as_mut()
+                .ok_or_else(|| {
+                    WorkerExecutorError::invalid_request(
+                        "Ephemeral revert cannot restore a durable RPC cancellation",
+                    )
+                })?
+                .register()
+                .await?;
+        }
+        self.oplog
+            .add_durable_stream_batch(Box::new(move |_| entries))
+            .await?;
+        self.commit_and_update_state(CommitLevel::Always, None)
+            .await?;
+        if let Some(guard) = &mut guard {
+            guard
+                .remove_if(async {
+                    self.cancellation_epoch()?;
+                    Ok(
+                        read_awaited_rpc_state(&self.deps, &self.owned_agent_id, self.fingerprint)
+                            .await?
+                            .is_none_or(|state| state.pending_cancellations.is_empty()),
+                    )
+                })
+                .await?;
+        }
+        drop(guard);
+        if pending_cancellation {
+            index.notify();
+        }
+        Ok(())
+    }
+
     fn cancellation_epoch(&self) -> Result<(ShardId, ShardEpoch), WorkerExecutorError> {
         let shard_service = self.deps.shard_service();
         shard_service.check_admission(&self.owned_agent_id.agent_id)?;
@@ -221,16 +282,17 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
                 ));
             }
             self.cancellation_epoch()?;
-            self.oplog
-                .add(OplogEntry::awaited_rpc(OplogPayload::Inline(Box::new(
-                    AwaitedRpcRecord::Acknowledged {
-                        invocation_id: pending.binding.invocation_id(),
-                        cancelled_index,
-                        binding_index,
-                        disposition,
-                    },
-                ))))
-                .await?;
+            let record = self
+                .oplog
+                .upload_payload_owned(AwaitedRpcRecord::Acknowledged {
+                    invocation_id: pending.binding.invocation_id(),
+                    cancelled_index,
+                    binding_index,
+                    disposition,
+                })
+                .await
+                .map_err(WorkerExecutorError::runtime)?;
+            self.oplog.add(OplogEntry::awaited_rpc(record)).await?;
             self.commit_and_update_state(CommitLevel::Always, None)
                 .await?;
         }
