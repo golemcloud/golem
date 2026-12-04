@@ -538,6 +538,10 @@ where
         let result = match tx.state {
             RdbmsTransactionState::Reconstructed(_) if confirmed => Ok(()),
             RdbmsTransactionState::Reconstructed(ref id) if pre => {
+                // Never-live replay ends before an incomplete terminal queries the database.
+                if access.with_ctx(|ctx| ctx.state.never_live()) {
+                    access.publish_direct_replay_tail(begin).await?;
+                }
                 let status = service
                     .get_transaction_status(&tx.pool_key, &agent_id, id)
                     .await;

@@ -15,6 +15,7 @@
 package engine
 
 import (
+	"fmt"
 	"reflect"
 	"sort"
 
@@ -29,14 +30,16 @@ import (
 
 type GraphBuilder struct {
 	Nodes []types.SchemaTypeNode
-	// seen deduplicates by Go type, so a type used by several methods yields one
-	// node. Sharing is legal: a consumer tracks cycles along the current path
-	// only, so the same node reached twice by sibling paths is fine.
-	seen map[reflect.Type]int32
+	// seen deduplicates by Go type and config view, so a type used by several
+	// methods yields one ordinary node. Sharing is legal: a consumer tracks cycles
+	// along the current path only, so two sibling paths may reach the same node.
+	seen map[graphKey]int32
 	// refs maps a recursive type to its ref-type node, and defs holds the named
 	// definitions those nodes point at.
-	refs map[reflect.Type]int32
-	defs []types.SchemaTypeDef
+	refs    map[graphKey]int32
+	defs    []types.SchemaTypeDef
+	config  bool
+	origins map[int32]*Codec
 	// Invalids collects the types this graph references that could not be
 	// compiled (see [Codec.Invalid]), so buildAgentType can attribute them to
 	// the agent being built.
@@ -46,6 +49,11 @@ type GraphBuilder struct {
 	E *Engine
 }
 
+type graphKey struct {
+	typ    reflect.Type
+	config bool
+}
+
 // Node returns the index of c's type Node, adding it if absent.
 //
 // The index is reserved and recorded *before* the body is built, because
@@ -53,6 +61,23 @@ type GraphBuilder struct {
 // makes recursive types (a record reachable from its own fields) produce a
 // finite graph instead of overflowing the stack.
 func (g *GraphBuilder) Node(c *Codec) int32 {
+	if c.record && !g.config {
+		seen := map[string]string{}
+		for i := range c.Typ.NumField() {
+			field := c.Typ.Field(i)
+			if !field.IsExported() {
+				continue
+			}
+			name := SchemaName(field.Name)
+			if first, ok := seen[name]; ok {
+				if g.Invalids == nil {
+					g.Invalids = map[reflect.Type]string{}
+				}
+				g.Invalids[c.Typ] = fmt.Sprintf("%s: fields %s and %s have the same schema name %q; rename one", c.Typ, first, field.Name, name)
+			}
+			seen[name] = field.Name
+		}
+	}
 	if c.Invalid != "" {
 		if g.Invalids == nil {
 			g.Invalids = map[reflect.Type]string{}
@@ -63,19 +88,21 @@ func (g *GraphBuilder) Node(c *Codec) int32 {
 		return g.refNode(c)
 	}
 	if g.seen == nil {
-		g.seen = map[reflect.Type]int32{}
+		g.seen = map[graphKey]int32{}
 	}
-	if idx, ok := g.seen[c.Typ]; ok {
+	key := graphKey{c.Typ, g.config}
+	if idx, ok := g.seen[key]; ok {
 		return idx
 	}
 	idx := int32(len(g.Nodes))
 	g.Nodes = append(g.Nodes, types.SchemaTypeNode{})
-	g.seen[c.Typ] = idx
+	g.seen[key] = idx
+	g.recordOrigin(idx, c)
 
 	// Sequenced deliberately: c.body may append nodes and reallocate g.nodes,
 	// so the destination must be indexed only after it returns.
 	body := c.Body(g)
-	g.Nodes[idx].Body = body
+	g.Nodes[idx].Body = g.configBody(c, body)
 	if c.Metadata != nil {
 		g.Nodes[idx].Metadata = *c.Metadata
 	}
@@ -88,10 +115,16 @@ func (g *GraphBuilder) Node(c *Codec) int32 {
 // which is what keeps the flat node list acyclic.
 func (g *GraphBuilder) refNode(c *Codec) int32 {
 	if g.refs == nil {
-		g.refs = map[reflect.Type]int32{}
+		g.refs = map[graphKey]int32{}
 	}
-	if idx, ok := g.refs[c.Typ]; ok {
+	key := graphKey{c.Typ, g.config}
+	if idx, ok := g.refs[key]; ok {
 		return idx
+	}
+	id := g.E.TypeID(c.Typ)
+	if g.config {
+		// Both views can share a graph but have different field and case names.
+		id = "golem:config:" + id
 	}
 
 	defIdx := int32(len(g.defs))
@@ -99,18 +132,23 @@ func (g *GraphBuilder) refNode(c *Codec) int32 {
 		// Resolved here, at schema-build time (get-definition) — not at compile
 		// time — so a NameType pin registered during package init is honored
 		// regardless of whether the type's codec compiled first.
-		Id:   g.E.TypeID(c.Typ),
+		Id:   id,
 		Name: witTypes.Some(c.Typ.String()),
 	})
 
 	refIdx := int32(len(g.Nodes))
 	g.Nodes = append(g.Nodes, types.SchemaTypeNode{Body: types.MakeSchemaTypeBodyRefType(defIdx)})
-	g.refs[c.Typ] = refIdx
+	g.refs[key] = refIdx
+	g.recordOrigin(refIdx, c)
 
 	bodyIdx := int32(len(g.Nodes))
 	g.Nodes = append(g.Nodes, types.SchemaTypeNode{})
+	g.recordOrigin(bodyIdx, c)
 	body := c.Body(g)
-	g.Nodes[bodyIdx].Body = body
+	g.Nodes[bodyIdx].Body = g.configBody(c, body)
+	if c.Metadata != nil {
+		g.Nodes[bodyIdx].Metadata = *c.Metadata
+	}
 	g.defs[defIdx].Body = bodyIdx
 
 	return refIdx
@@ -150,7 +188,9 @@ func (g *GraphBuilder) Build() types.SchemaGraph {
 		g.Nodes = append(g.Nodes, types.SchemaTypeNode{Body: types.MakeSchemaTypeBodyBoolType()})
 	}
 	g.sortDefs()
-	return types.SchemaGraph{TypeNodes: g.Nodes, Defs: g.defs, Root: 0}
+	graph := types.SchemaGraph{TypeNodes: g.Nodes, Defs: g.defs, Root: 0}
+	g.projectConfigExamples(graph)
+	return graph
 }
 
 // CarriesStream reports whether a stream is reachable anywhere in t's schema,

@@ -2473,8 +2473,11 @@ fn classify_guest_call_settlement<R>(
             })
         } else if let Some(error) = error.chain().find_map(|cause| {
             let error = cause.downcast_ref::<WorkerExecutorError>()?;
-            (matches!(error, WorkerExecutorError::RecoveryRequired { .. })
-                || crate::durable_host::is_tool_attachment_live_admission_rejection(error))
+            (matches!(
+                error,
+                WorkerExecutorError::RecoveryRequired { .. }
+                    | WorkerExecutorError::NeverLiveEffectRefused { .. }
+            ) || crate::durable_host::is_tool_attachment_live_admission_rejection(error))
             .then(|| error.clone())
         }) {
             GuestCallSettlementError::Infrastructure(error)
@@ -3014,6 +3017,7 @@ async fn spawn_export<Ctx: WorkerCtx>(
         stdout,
         stderr,
         caller,
+        env_overlay,
     } = call
     {
         // The tool's body runs in its own entity Store; the task that drives it is host code,
@@ -3031,6 +3035,7 @@ async fn spawn_export<Ctx: WorkerCtx>(
             stdout,
             stderr,
             caller,
+            env_overlay,
         };
         let (sender, receiver) = futures::channel::oneshot::channel();
         store
@@ -3704,6 +3709,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
             stdout,
             stderr,
             caller,
+            env_overlay,
         } => {
             let _usage = store.data().durable_ctx().begin_guest_resource_usage();
             store.data().durable_ctx().activate_live_resource_usage();
@@ -3718,6 +3724,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
                 stdout,
                 stderr,
                 caller,
+                env_overlay,
             )
             .await;
             let consumed_fuel =
@@ -3842,14 +3849,16 @@ fn replay_divergence_from_trap(
     error: &anyhow::Error,
     is_live: bool,
 ) -> Option<WorkerExecutorError> {
-    (!is_live)
-        .then(|| {
-            error
-                .chain()
-                .find_map(|error| error.downcast_ref::<WorkerExecutorError>())
+    error
+        .chain()
+        .filter_map(|error| error.downcast_ref::<WorkerExecutorError>())
+        .find(|error| match error {
+            WorkerExecutorError::UnexpectedOplogEntry { .. } => !is_live,
+            // A refused peer effect of a never-live agent keeps its type in every phase,
+            // including a snapshot load, which counts as live.
+            WorkerExecutorError::NeverLiveEffectRefused { .. } => true,
+            _ => false,
         })
-        .flatten()
-        .filter(|error| matches!(error, WorkerExecutorError::UnexpectedOplogEntry { .. }))
         .cloned()
 }
 
@@ -4351,6 +4360,7 @@ enum LoweredCall {
         stdout: bool,
         stderr: bool,
         caller: golem_common::model::caller::Caller,
+        env_overlay: golem_common::model::entity::EnvOverlay,
     },
 }
 
@@ -4397,6 +4407,7 @@ enum PreparedCall {
         stdout: bool,
         stderr: bool,
         caller: golem_common::model::caller::Caller,
+        env_overlay: golem_common::model::entity::EnvOverlay,
     },
 }
 
@@ -4519,6 +4530,7 @@ fn materialize_call<Ctx: WorkerCtx>(
             stdout,
             stderr,
             caller,
+            env_overlay,
         } => PreparedCall::ExternalTool {
             activation: std::sync::Arc::from(activation),
             tool_name,
@@ -4528,6 +4540,7 @@ fn materialize_call<Ctx: WorkerCtx>(
             stdout,
             stderr,
             caller,
+            env_overlay,
         },
     })
 }
@@ -4678,6 +4691,7 @@ pub fn lower_invocation(
             stderr,
             activation,
             caller,
+            env_overlay,
             ..
         } => Ok(LoweredInvocation {
             display_name: format!("{tool_name}:{}", command_path.join("/")),
@@ -4691,6 +4705,7 @@ pub fn lower_invocation(
                 stdout,
                 stderr,
                 caller,
+                env_overlay,
             },
         }),
         AgentInvocation::ManualUpdate { .. } => Err(WorkerExecutorError::invalid_request(
@@ -5276,6 +5291,20 @@ mod tests {
 
         assert_eq!(replay_divergence_from_trap(&error, false), Some(divergence));
         assert_eq!(replay_divergence_from_trap(&error, true), None);
+    }
+
+    #[test]
+    fn never_live_refusal_trap_keeps_its_type_in_every_phase() {
+        let refusal = WorkerExecutorError::NeverLiveEffectRefused {
+            boundary: "golem::keyvalue::eventual::get".to_string(),
+        };
+        let error = anyhow::Error::new(refusal.clone()).context("guest call failed");
+
+        assert_eq!(
+            replay_divergence_from_trap(&error, false),
+            Some(refusal.clone())
+        );
+        assert_eq!(replay_divergence_from_trap(&error, true), Some(refusal));
     }
 
     #[test]
@@ -6149,6 +6178,7 @@ mod tests {
                 stdout: true,
                 stderr: true,
                 caller: Caller::anonymous(),
+                env_overlay: Default::default(),
             },
         };
         assert!(!lowered.records_result_at_return());

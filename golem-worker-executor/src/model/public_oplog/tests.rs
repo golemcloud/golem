@@ -710,7 +710,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
                 component.revision = revision;
                 component.metadata = component
                     .metadata
-                    .with_component_config(Default::default(), ComponentProvisionConfig::default());
+                    .with_component_provision_config(ComponentProvisionConfig::default());
             }
             Ok(component)
         }
@@ -767,13 +767,10 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
             Vec::new(),
             BTreeMap::new(),
         )
-        .with_component_config(
-            Default::default(),
-            ComponentProvisionConfig {
-                plugins: vec![plugin.clone()],
-                ..Default::default()
-            },
-        ),
+        .with_component_provision_config(ComponentProvisionConfig {
+            plugins: vec![plugin.clone()],
+            ..Default::default()
+        }),
         created_at: jiff::Timestamp::now(),
         wasm_hash: golem_common::model::diff::Hash::empty(),
         package_metadata: None,
@@ -960,25 +957,22 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             Vec::new(),
             BTreeMap::new(),
         )
-        .with_component_config(
-            Default::default(),
-            ComponentProvisionConfig {
-                plugins: vec![InstalledPlugin {
-                    installation_id: grant_id,
-                    installation_name: "test-installation".to_string(),
-                    environment_plugin_grant_id: Default::default(),
-                    priority: golem_common::model::component::PluginPriority(0),
-                    parameters: BTreeMap::new(),
-                    plugin_registration_id: Some(PluginRegistrationId::new()),
-                    plugin_name: "component-plugin".to_string(),
-                    plugin_version: "1.0".to_string(),
-                    oplog_processor_component_id: Some(ComponentId::new()),
-                    oplog_processor_component_revision: Some(revision),
-                    installed_by: golem_common::model::account::AccountId::new(),
-                }],
-                ..Default::default()
-            },
-        ),
+        .with_component_provision_config(ComponentProvisionConfig {
+            plugins: vec![InstalledPlugin {
+                installation_id: grant_id,
+                installation_name: "test-installation".to_string(),
+                environment_plugin_grant_id: Default::default(),
+                priority: golem_common::model::component::PluginPriority(0),
+                parameters: BTreeMap::new(),
+                plugin_registration_id: Some(PluginRegistrationId::new()),
+                plugin_name: "component-plugin".to_string(),
+                plugin_version: "1.0".to_string(),
+                oplog_processor_component_id: Some(ComponentId::new()),
+                oplog_processor_component_revision: Some(revision),
+                installed_by: golem_common::model::account::AccountId::new(),
+            }],
+            ..Default::default()
+        }),
         created_at: jiff::Timestamp::now(),
         wasm_hash: golem_common::model::diff::Hash::empty(),
         package_metadata: None,
@@ -1224,6 +1218,7 @@ fn test_entity_request(
     call_mode: EntityCallMode,
     operation: Option<EntityInvocationDescriptor>,
     input: TypedSchemaValue,
+    env_overlay: golem_common::model::entity::EnvOverlay,
 ) -> HostRequest {
     let activation = test_entity_activation(&entity);
     let plan = match &entity {
@@ -1274,6 +1269,7 @@ fn test_entity_request(
         caller: crate::test_callers::agent_caller(owner.agent_id),
         plan: EntityInvocationPlanReference::Root { plan },
         authority_wallet: Vec::new(),
+        env_overlay,
     };
     HostRequestEntityInvocation {
         metadata: desert_rust::serialize_to_byte_vec(&metadata).unwrap(),
@@ -1422,6 +1418,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
         EntityCallMode::Synchronous,
         None,
         middleware_input.clone(),
+        Default::default(),
     );
     let middleware_start = oplog
         .add(OplogEntry::Start {
@@ -1503,6 +1500,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             },
         })),
         tool_input.clone(),
+        [("COLUMNS".to_string(), "132".to_string())].into(),
     );
     let tool_start = oplog
         .add(OplogEntry::Start {
@@ -1843,9 +1841,14 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
         };
         assert_eq!(context.invocation.entity.name, "lookup");
         assert_eq!(context.invocation.start_index, tool_start);
+        assert_eq!(
+            context.invocation.env_overlay,
+            Some([("COLUMNS".to_string(), "132".to_string())].into())
+        );
         assert_eq!(context.ancestors.len(), 1);
         assert_eq!(context.ancestors[0].entity.name, "audit");
         assert_eq!(context.ancestors[0].start_index, middleware_start);
+        assert_eq!(context.ancestors[0].env_overlay, None);
     }
     for index in [child_start, child_end, middleware_end] {
         let entry = &chunk.entries[index.as_u64() as usize - 1];
@@ -2242,6 +2245,7 @@ async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start(
             EntityCallMode::Synchronous,
             None,
             "input".to_string().into_typed_schema_value().unwrap(),
+            Default::default(),
         )))),
         durable_function_type: DurableFunctionType::WriteLocal,
         span_started: None,
@@ -2370,6 +2374,7 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
         EntityCallMode::Synchronous,
         None,
         "input".to_string().into_typed_schema_value().unwrap(),
+        Default::default(),
     );
     let entity_start = oplog
         .add(OplogEntry::Start {
@@ -4492,17 +4497,17 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
         replacement.plugin_name = "replacement-processor".to_string();
         replacement.plugin_version = "2.0".to_string();
         replacement.parameters.clear();
-        component.metadata = component.metadata.with_component_config(
-            Default::default(),
-            ComponentProvisionConfig {
-                plugins: if changed_installation {
-                    vec![replacement]
-                } else {
-                    Vec::new()
-                },
-                ..Default::default()
-            },
-        );
+        component.metadata =
+            component
+                .metadata
+                .with_component_provision_config(ComponentProvisionConfig {
+                    plugins: if changed_installation {
+                        vec![replacement]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                });
         let components = Arc::new(MetadataComponentService(component));
         for claims in [ClaimVisibility::Hidden, ClaimVisibility::Shown] {
             let page = get_public_oplog_page(
@@ -4674,6 +4679,7 @@ fn invocation_payloads_with_caller(
             activation: Box::new(external_tool_activation(&tool_name)),
             caller: caller.clone(),
             scope_card: None,
+            env_overlay: Default::default(),
         },
         AgentInvocationPayload::ProcessOplogEntries {
             account_id: AccountId::new(),
@@ -6194,6 +6200,7 @@ impl RetainedAttribution {
             EntityCallMode::Synchronous,
             None,
             "input".to_string().into_typed_schema_value().unwrap(),
+            Default::default(),
         );
         self.oplog
             .add(OplogEntry::Start {

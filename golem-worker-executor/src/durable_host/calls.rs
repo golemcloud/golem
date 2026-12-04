@@ -184,6 +184,12 @@ pub(crate) async fn begin_transaction_function<Ctx: WorkerCtx, Tx>(
     owner: TransactionScopeOwner,
     handler: impl RemoteTransactionHandler<Tx, crate::services::rdbms::RdbmsError>,
 ) -> anyhow::Result<(OplogIndex, Tx)> {
+    let scope_name = HostFunctionName::Custom("<scope:transaction>".to_string());
+    // Snapshot hooks also must refuse a never-live owner before opening a native transaction.
+    access.with_ctx(|ctx| {
+        ctx.state
+            .check_never_live_execution(&scope_name.to_string())
+    })?;
     let (suppressed, oplog, worker) = access.with_ctx(|ctx| {
         (
             ctx.state.durability_is_suppressed(),
@@ -203,7 +209,6 @@ pub(crate) async fn begin_transaction_function<Ctx: WorkerCtx, Tx>(
         return Ok((begin_index, tx));
     }
 
-    let scope_name = HostFunctionName::Custom("<scope:transaction>".to_string());
     let durable_call_is_live = access.with_ctx(|ctx| {
         ctx.state
             .refuse_on_bootstrap_cursor(&scope_name)

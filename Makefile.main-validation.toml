@@ -417,7 +417,7 @@ writefile ${MAIN_VALIDATION_REPORT_DIR}/cli.status ${failed}
 
 [tasks.main-validation-exclusive]
 private = true
-env = { MAIN_VALIDATION_TASKS = "check-configs diff-openapi check-docs-openapi check-docs-skills check-reflection-conformance check-ai-contract check-builtin-artifacts check-clippy check-clippy-javascript-tool-process-bridge main-validation-schema main-validation-embedded check-rustfmt check-rustfmt-dev-tools check-rustfmt-javascript-tool-process-bridge check-wit test-javascript-tool-process-backend check-shared-crates-versioning validate-sdk-rust-check validate-sdk-rust-tool validate-sdk-rust-ui test-component-middleware-unit-tests main-validation-bash dev-tools-tests check-clippy-dev-tools validate-sdk-go validate-skill-harness validate-sdk-scala validate-sdk-ts validate-sdk-effect validate-sdk-moonbit main-validation-scala main-validation-latency main-validation-xfs main-validation-docker" }
+env = { MAIN_VALIDATION_TASKS = "check-configs diff-openapi check-docs-openapi check-docs-skills check-schema-conformance check-ai-contract check-builtin-artifacts check-clippy check-clippy-javascript-tool-process-bridge main-validation-schema main-validation-embedded check-rustfmt check-rustfmt-dev-tools check-rustfmt-javascript-tool-process-bridge check-wit test-javascript-tool-process-backend check-shared-crates-versioning validate-sdk-rust-check validate-sdk-rust-tool validate-sdk-rust-ui test-component-middleware-unit-tests main-validation-bash dev-tools-tests check-clippy-dev-tools validate-sdk-go validate-skill-harness validate-sdk-scala validate-sdk-ts validate-sdk-effect validate-sdk-moonbit main-validation-scala main-validation-latency main-validation-xfs main-validation-docker" }
 run_task = { name = ["main-validation-final-parallel", "main-validation-privileged"] }
 
 [tasks.main-validation-final-parallel]
@@ -429,7 +429,7 @@ run_task = [
 
 [tasks.main-validation-root-checks]
 private = true
-env = { MAIN_VALIDATION_TASKS = "check-configs diff-openapi check-docs-openapi check-docs-skills check-reflection-conformance check-ai-contract check-builtin-artifacts check-clippy check-clippy-javascript-tool-process-bridge main-validation-schema main-validation-embedded", MAIN_VALIDATION_CHECK_LANE = "root-checks", MAIN_VALIDATION_REQUIRES = "main-validation-general-native main-validation-builtins" }
+env = { MAIN_VALIDATION_TASKS = "check-configs diff-openapi check-docs-openapi check-docs-skills check-schema-conformance check-ai-contract check-builtin-artifacts check-clippy check-clippy-javascript-tool-process-bridge main-validation-schema main-validation-embedded", MAIN_VALIDATION_CHECK_LANE = "root-checks", MAIN_VALIDATION_REQUIRES = "main-validation-general-native main-validation-builtins" }
 run_task = "main-validation-check-tasks"
 
 [tasks.main-validation-source-checks]

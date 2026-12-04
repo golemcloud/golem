@@ -751,6 +751,37 @@ impl TestWorkerExecutor {
         caller: Caller,
         scope_card: Option<golem_common::model::card::ScopeCard>,
     ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
+        self.invoke_external_tool_with_env_overlay(
+            environment_id,
+            agent_id,
+            expected_fingerprint,
+            idempotency_key,
+            tool_name,
+            command_path,
+            input,
+            invocation_context,
+            caller,
+            scope_card,
+            Default::default(),
+        )
+        .await
+    }
+
+    /// Starts an external tool invocation on an existing agent with an env overlay.
+    pub async fn invoke_external_tool_with_env_overlay(
+        &self,
+        environment_id: EnvironmentId,
+        agent_id: &AgentId,
+        expected_fingerprint: AgentFingerprint,
+        idempotency_key: IdempotencyKey,
+        tool_name: ToolName,
+        command_path: Vec<String>,
+        input: TypedSchemaValue,
+        invocation_context: InvocationContextStack,
+        caller: Caller,
+        scope_card: Option<golem_common::model::card::ScopeCard>,
+        env_overlay: golem_common::model::entity::EnvOverlay,
+    ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
         let services = self
             .services
             .as_ref()
@@ -777,6 +808,7 @@ impl TestWorkerExecutor {
                 invocation_context,
                 caller,
                 scope_card,
+                env_overlay,
             )
             .await
     }
@@ -2024,6 +2056,22 @@ impl TestWorkerExecutor {
         (entered_rx, release_tx)
     }
 
+    /// Activates the cached worker for the automatic update that the `PendingUpdate` at
+    /// `admission_index` admitted, as an update request does after its admission.
+    pub async fn activate_admitted_update(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        admission_index: OplogIndex,
+    ) -> anyhow::Result<()> {
+        let worker = self
+            .additional_test_deps
+            .try_get_worker(owned_agent_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("{owned_agent_id} is not cached"))?;
+        Worker::activate_admitted_update(worker, admission_index).await?;
+        Ok(())
+    }
+
     /// Appends a buffered lifecycle hint after the next source commit has flushed.
     pub fn append_after_next_oplog_commit(&self, agent_id: &AgentId) {
         self.additional_test_deps
@@ -2468,6 +2516,52 @@ impl TestWorkerExecutor {
             .gate_next_append(*agent_id, |entry| matches!(entry, OplogEntry::End { .. }))
             .await;
         handle.gate.after_append.store(after_end, Ordering::SeqCst);
+        handle.gate.commit_prefix.store(true, Ordering::SeqCst);
+        handle
+    }
+
+    /// Pauses at the next update outcome append, committing the retained prefix first. In
+    /// after-append mode the outcome is committed too, so a crash at the pause keeps it; in
+    /// before-append mode it never reaches the oplog.
+    pub async fn gate_next_update_outcome_append(
+        &self,
+        agent_id: &AgentId,
+        after_append: bool,
+    ) -> AgentInitializationEnqueueGateHandle {
+        let handle = self
+            .additional_test_deps
+            .gate_next_append(*agent_id, |entry| {
+                matches!(
+                    entry,
+                    OplogEntry::SuccessfulUpdate { .. } | OplogEntry::FailedUpdate { .. }
+                )
+            })
+            .await;
+        handle
+            .gate
+            .after_append
+            .store(after_append, Ordering::SeqCst);
+        handle.gate.commit_prefix.store(true, Ordering::SeqCst);
+        handle
+    }
+
+    /// Pauses before the next remote transaction terminal append (`CommittedRemoteTransaction`
+    /// or `RolledBackRemoteTransaction`), committing the retained prefix first, so the oplog ends
+    /// with the transaction's pre-commit or pre-rollback marker and no terminal.
+    pub async fn gate_next_remote_transaction_terminal_append(
+        &self,
+        agent_id: &AgentId,
+    ) -> AgentInitializationEnqueueGateHandle {
+        let handle = self
+            .additional_test_deps
+            .gate_next_append(*agent_id, |entry| {
+                matches!(
+                    entry,
+                    OplogEntry::CommittedRemoteTransaction { .. }
+                        | OplogEntry::RolledBackRemoteTransaction { .. }
+                )
+            })
+            .await;
         handle.gate.commit_prefix.store(true, Ordering::SeqCst);
         handle
     }
