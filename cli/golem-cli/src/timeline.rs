@@ -24,7 +24,7 @@
 //! custom durable invocation, whose own anchor leads further up. The timeline reads an anchor
 //! that is not on the page by its index.
 
-use crate::error::service::MapServiceError;
+use crate::error::service::{MapServiceError, ServiceError};
 use golem_client::api::WorkerClient;
 use golem_common::base_model::api::error_code;
 use golem_common::model::caller::PublicCaller;
@@ -365,39 +365,63 @@ fn invocation_id_of(invocation: &PublicAgentInvocation) -> Option<InvocationId> 
     }
 }
 
-/// Builds the timeline entries of `entries`, the full entries of one page in oplog order. With
-/// `invocation`, only the entries of that invocation.
-async fn timeline_entries(
-    agent_id: AgentId,
-    invocation: Option<InvocationId>,
-    entries: Vec<(OplogIndex, PublicOplogEntry)>,
-    mut read: impl AsyncFnMut(OplogIndex) -> anyhow::Result<Option<PublicOplogEntry>>,
-) -> anyhow::Result<Vec<TimelineEntry>> {
-    let mut anchors = Anchors::default();
-    for (index, entry) in &entries {
-        anchors.learn(*index, entry);
-    }
-    let mut timeline = Vec::new();
-    for (index, entry) in entries {
-        let Some((event, owner)) = classify(&entry) else {
-            continue;
-        };
-        let owner = match owner {
-            Owner::Agent => None,
-            Owner::Invocation(id) => Some(id),
-            Owner::Anchor(anchor) => anchors.invocation_of(anchor, &mut read).await?,
-        };
-        if invocation.is_some() && owner != invocation {
-            continue;
+/// The entries of one page that a timeline shows, before their invocations are resolved. It
+/// keeps only what the timeline needs of each oplog entry, so that a large entry is dropped as
+/// soon as it is added.
+#[derive(Default)]
+struct PageEntries {
+    anchors: Anchors,
+    shown: Vec<(OplogIndex, Timestamp, TimelineEvent, Owner)>,
+}
+
+impl PageEntries {
+    /// Adds the next entry of the page, in oplog order.
+    fn add(&mut self, index: OplogIndex, entry: &PublicOplogEntry) {
+        self.anchors.learn(index, entry);
+        if let Some((event, owner)) = classify(entry) {
+            self.shown.push((index, entry.timestamp(), event, owner));
         }
-        timeline.push(TimelineEntry {
-            oplog_index: index,
-            timestamp: entry.timestamp(),
-            invocation_id: owner.map(|id| OwnedInvocationId::new(agent_id, id).to_string()),
-            event,
-        });
     }
-    Ok(timeline)
+
+    /// The timeline entries of the page. With `invocation`, only the entries of that invocation.
+    async fn into_timeline(
+        self,
+        agent_id: AgentId,
+        invocation: Option<InvocationId>,
+        mut read: impl AsyncFnMut(OplogIndex) -> anyhow::Result<Option<PublicOplogEntry>>,
+    ) -> anyhow::Result<Vec<TimelineEntry>> {
+        let Self { mut anchors, shown } = self;
+        let mut timeline = Vec::new();
+        for (index, timestamp, event, owner) in shown {
+            let owner = match owner {
+                Owner::Agent => None,
+                Owner::Invocation(id) => Some(id),
+                Owner::Anchor(anchor) => anchors.invocation_of(anchor, &mut read).await?,
+            };
+            if invocation.is_some() && owner != invocation {
+                continue;
+            }
+            timeline.push(TimelineEntry {
+                oplog_index: index,
+                timestamp,
+                invocation_id: owner.map(|id| OwnedInvocationId::new(agent_id, id).to_string()),
+                event,
+            });
+        }
+        Ok(timeline)
+    }
+}
+
+/// The entry that a read of an anchor returned: `None` when the anchor is below the retained
+/// start of the oplog.
+fn retained(
+    read: Result<PublicOplogEntry, ServiceError>,
+) -> anyhow::Result<Option<PublicOplogEntry>> {
+    match read {
+        Ok(entry) => Ok(Some(entry)),
+        Err(error) if error.error_code() == Some(error_code::OPLOG_EXPIRED) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Reads one page of the timeline of `agent_id`, or of its invocation `invocation`: one page of
@@ -427,10 +451,10 @@ pub async fn read_timeline_page(
         )
         .await
         .map_service_error()?;
-    let mut entries = Vec::with_capacity(page.entries.len());
+    let mut entries = PageEntries::default();
     for entry in page.entries {
         match entry {
-            PublicOplogPageEntry::Included(entry) => entries.push((entry.oplog_index, entry.entry)),
+            PublicOplogPageEntry::Included(entry) => entries.add(entry.oplog_index, &entry.entry),
             PublicOplogPageEntry::Omitted(omitted) => {
                 let entry = client
                     .get_oplog_entry(
@@ -443,29 +467,28 @@ pub async fn read_timeline_page(
                     )
                     .await
                     .map_service_error()?;
-                entries.push((entry.oplog_index, entry.entry));
+                entries.add(entry.oplog_index, &entry.entry);
             }
         }
     }
-    let entries = timeline_entries(*agent_id, invocation, entries, async |index| {
-        match client
-            .get_oplog_entry(
-                &environment_id.0,
-                &agent_id.0,
-                index.as_u64(),
-                None,
-                None,
-                None,
+    let entries = entries
+        .into_timeline(*agent_id, invocation, async |index| {
+            retained(
+                client
+                    .get_oplog_entry(
+                        &environment_id.0,
+                        &agent_id.0,
+                        index.as_u64(),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map_service_error()
+                    .map(|entry| entry.entry),
             )
-            .await
-            .map_service_error()
-        {
-            Ok(entry) => Ok(Some(entry.entry)),
-            Err(error) if error.error_code() == Some(error_code::OPLOG_EXPIRED) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    })
-    .await?;
+        })
+        .await?;
     Ok(TimelinePage {
         entries,
         cursor: page.next,
@@ -639,13 +662,19 @@ mod tests {
         oplog: Vec<(OplogIndex, PublicOplogEntry)>,
     ) -> (Vec<TimelineEntry>, Vec<OplogIndex>) {
         let oplog = oplog.into_iter().collect::<BTreeMap<_, _>>();
+        let mut entries = PageEntries::default();
+        for (index, entry) in &page {
+            entries.add(*index, entry);
+        }
         let mut reads = Vec::new();
-        let timeline = timeline_entries(AGENT, invocation, page, async |index| {
-            reads.push(index);
-            Ok(oplog.get(&index).cloned())
-        })
-        .await
-        .unwrap();
+        let timeline = entries
+            .into_timeline(AGENT, invocation, async |index| {
+                assert!(!reads.contains(&index), "{index} is read twice");
+                reads.push(index);
+                Ok(oplog.get(&index).cloned())
+            })
+            .await
+            .unwrap();
         (timeline, reads)
     }
 
