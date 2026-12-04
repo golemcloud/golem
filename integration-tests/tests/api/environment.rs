@@ -17,10 +17,6 @@ use golem_common::model::api::error_code;
 use golem_common::model::environment::{
     Environment, EnvironmentCreation, EnvironmentId, EnvironmentUpdate,
 };
-use golem_common::model::permission_share::{
-    PermissionShareCreation, PermissionShareData, PermissionShareName,
-};
-use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDslExtended, environment_update};
 use integration_tests::api_error::assert_api_error;
@@ -687,7 +683,25 @@ async fn restore_needs_the_view_and_the_delete_permission(
     let stranger = deps.user().await?;
     let owner_client = deps.registry_service().client(&owner.token).await;
     let (app, env) = owner.app_and_env().await?;
-    share_view(&owner, &owner_client, &viewer, &app.name.0, &env.name.0).await?;
+    share_permissions(
+        &owner,
+        &viewer,
+        "restore-view-access",
+        vec![
+            format!(
+                "application({}/{}) @ {} : view :",
+                owner.account_email.as_str(),
+                app.name.0,
+                viewer.account_email.as_str(),
+            ),
+            format!(
+                "environment({}) @ {} : view :",
+                env_path(&owner, &env),
+                viewer.account_email.as_str(),
+            ),
+        ],
+    )
+    .await?;
     let revision = delete(&owner_client, &env).await?;
     // A live environment holds the name, so a restore that passes the checks of the caller
     // is refused for the name conflict.
@@ -728,42 +742,5 @@ async fn restore_needs_the_view_and_the_delete_permission(
             .deleted
     );
 
-    Ok(())
-}
-
-/// Gives `grantee` the view permission on the environment and its application.
-async fn share_view(
-    owner: &TestUserContext<EnvBasedTestDependencies>,
-    owner_client: &impl RegistryServiceClient,
-    grantee: &TestUserContext<EnvBasedTestDependencies>,
-    application_name: &str,
-    environment_name: &str,
-) -> anyhow::Result<()> {
-    owner_client
-        .create_permission_share(
-            &owner.account_id.0,
-            &PermissionShareCreation {
-                target_account_email: grantee.account_email.clone(),
-                name: PermissionShareName("restore-view-access".to_string()),
-                data: PermissionShareData {
-                    lower_positive: vec![
-                        format!(
-                            "application({}/{application_name}) @ {} : view :",
-                            owner.account_email.as_str(),
-                            grantee.account_email.as_str(),
-                        ),
-                        format!(
-                            "environment({}/{application_name}/{environment_name}) @ {} : view :",
-                            owner.account_email.as_str(),
-                            grantee.account_email.as_str(),
-                        ),
-                    ],
-                    lower_negative: Vec::new(),
-                    upper_positive: Vec::new(),
-                    upper_negative: Vec::new(),
-                },
-            },
-        )
-        .await?;
     Ok(())
 }
