@@ -216,12 +216,17 @@ pub trait OplogArchiveService: Debug + Send + Sync {
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>>;
 
     /// Deletes the oplog archive for a worker completely, together with any writer generation
-    /// recorded for it.
+    /// recorded for it. With `Some(expected_epoch)` the level first checks that its writer
+    /// generation is exactly that epoch, and removes the `Create` entry it holds while the check
+    /// still holds: a newer owner's record, or a writable open that pinned the `Create` entry
+    /// since, refuses with `OplogError::Fenced` and removes nothing. `None` deletes whatever
+    /// epoch recorded the level.
     async fn delete(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-    ) -> OplogArchiveResult<()>;
+        expected_epoch: Option<ShardEpoch>,
+    ) -> Result<(), OplogError>;
 
     /// Reads the entries physically present in this archive within the requested range.
     async fn read_source(

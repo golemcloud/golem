@@ -133,17 +133,62 @@ impl OplogArchiveService for BlobOplogArchiveService {
         self.open(owned_agent_id, agent_mode, shard_epoch).await
     }
 
-    /// Removes the fence with its recorded generation, then every object of the agent. Runs after
-    /// the fenced delete of the agent's primary oplog, as for the compressed levels. A writer
-    /// checks the fence after it reserves a key, so a writer whose check passed reserved its key
-    /// before the fence went, and the directory delete removes the reservation: its replacement
-    /// can no longer land.
+    /// Retires the `Create` chunks, then removes the fence with its recorded generation, then
+    /// every object of the agent. A writer checks the fence after it reserves a key, so a writer
+    /// whose check passed reserved its key before the fence went, and the directory delete
+    /// removes the reservation: its replacement can no longer land.
+    ///
+    /// With `Some(expected_epoch)`, a level that holds `Create` gives it up only to that epoch.
+    /// The delete reads each `Create` chunk with its validator before it checks the epoch, and
+    /// replaces the chunk with a retired marker only while it still holds those bytes. A writable
+    /// open records its epoch before it pins `Create` with a rewrite, so an open that pinned
+    /// after the read fails the replacement, and an open that pinned before it fails the check.
     async fn delete(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-    ) -> OplogArchiveResult<()> {
-        self.fence(owned_agent_id, agent_mode).delete().await?;
+        expected_epoch: Option<ShardEpoch>,
+    ) -> Result<(), OplogError> {
+        let namespace = self.namespace(owned_agent_id, agent_mode);
+        let fence = self.fence(owned_agent_id, agent_mode);
+        let maintenance = |action: &str, error: &dyn std::fmt::Display| {
+            OplogError::Maintenance(format!(
+                "failed to {action} the blob oplog of {}: {error}",
+                owned_agent_id.agent_id
+            ))
+        };
+        if let Some(expected_epoch) = expected_epoch {
+            // The delete records its epoch as an open does (a release removed the record with the
+            // rows), so a newer owner's record refuses it before it touches the level.
+            fence.record_epoch(expected_epoch).await?;
+            fence.check_epoch(expected_epoch).await?;
+            let anchors = read_anchors(self.blob_storage.as_ref(), &namespace, owned_agent_id)
+                .await
+                .map_err(|error| maintenance("read the anchor of", &error))?;
+            for (path, validator, _) in anchors {
+                let retired = self
+                    .blob_storage
+                    .replace_archive_chunk_reservation(
+                        &namespace,
+                        &path,
+                        &validator,
+                        discovery::RETIRED_RESERVATION,
+                    )
+                    .await
+                    .map_err(|error| maintenance("retire the anchor of", &error))?;
+                if !retired {
+                    // A newer owner's open pinned it; its record refuses the check.
+                    fence.check_epoch(expected_epoch).await?;
+                    return Err(maintenance(
+                        "retire the anchor of",
+                        &"the `Create` chunk changed",
+                    ));
+                }
+            }
+        }
+        // A newer owner that recorded its epoch since refuses the removal of its record, and the
+        // directory stays.
+        fence.delete(expected_epoch).await?;
         self.blob_storage
             .with("blob_oplog", "delete")
             .delete_dir(
@@ -152,15 +197,7 @@ impl OplogArchiveService for BlobOplogArchiveService {
             )
             .await
             .map(|_| ())
-            .map_err(|error| {
-                OplogArchiveError::of_blob(
-                    &error,
-                    format!(
-                        "failed to drop compressed oplog for worker {} in blob storage: {error}",
-                        owned_agent_id.agent_id
-                    ),
-                )
-            })
+            .map_err(|error| maintenance("drop", &error))
     }
 
     async fn read_source(
@@ -259,6 +296,36 @@ impl OplogArchiveService for BlobOplogArchiveService {
     }
 }
 
+/// The `Create` chunks of the agent with the validator and the bytes that each holds, without
+/// the chunks that a delete retired since the listing.
+async fn read_anchors(
+    storage: &(dyn BlobStorage + Send + Sync),
+    namespace: &BlobStorageNamespace,
+    owned_agent_id: &OwnedAgentId,
+) -> OplogArchiveResult<Vec<(Box<Path>, String, Vec<u8>)>> {
+    let mut anchors = Vec::new();
+    for path in discovery::anchor_chunks(storage, namespace, &owned_agent_id.agent_id).await? {
+        let read = storage
+            .get_archive_chunk(namespace, &path)
+            .await
+            .map_err(|error| {
+                OplogArchiveError::of_blob(
+                    &error,
+                    format!(
+                        "failed to read the `Create` chunk of {} in blob storage: {error}",
+                        owned_agent_id.agent_id
+                    ),
+                )
+            })?;
+        if let Some((bytes, validator)) = read
+            && bytes.len() > discovery::RETIRED_RESERVATION.len()
+        {
+            anchors.push((path, validator, bytes));
+        }
+    }
+    Ok(anchors)
+}
+
 #[derive(Debug)]
 struct BlobOplogArchive {
     owned_agent_id: OwnedAgentId,
@@ -335,8 +402,63 @@ impl BlobOplogArchive {
                 &archive.owned_agent_id.agent_id,
             )
             .await?;
+            archive.pin_anchor().await?;
         }
         Ok(archive)
+    }
+
+    /// Rewrites each `Create` chunk with a higher pin count, after this handle recorded its
+    /// epoch. A delete that read a chunk before the rewrite can no longer retire it, and a delete
+    /// that reads it after the rewrite fails its epoch check. A chunk that changed since the read
+    /// was retired by a delete, or pinned by a newer owner, whose record refuses this handle's
+    /// writes.
+    async fn pin_anchor(&self) -> OplogArchiveResult<()> {
+        let namespace = self.namespace();
+        let anchors =
+            read_anchors(self.blob_storage.as_ref(), &namespace, &self.owned_agent_id).await?;
+        for (path, validator, bytes) in anchors {
+            let mut chunk: CompressedOplogChunk = golem_common::serialization::decode(&bytes)
+                .map_err(|error| {
+                    OplogArchiveError::Corruption(format!(
+                        "failed to decode the `Create` chunk of {} in blob storage: {error}",
+                        self.owned_agent_id.agent_id
+                    ))
+                })?;
+            chunk.pin += 1;
+            let pinned = golem_common::serialization::serialize(&chunk).map_err(|error| {
+                OplogArchiveError::Failed(format!(
+                    "failed to encode the `Create` chunk of {}: {error}",
+                    self.owned_agent_id.agent_id
+                ))
+            })?;
+            let pinned = self
+                .blob_storage
+                .replace_archive_chunk_reservation(&namespace, &path, &validator, &pinned)
+                .await
+                .map_err(|error| {
+                    OplogArchiveError::of_blob(
+                        &error,
+                        format!(
+                            "failed to pin the `Create` chunk of {} in blob storage: {error}",
+                            self.owned_agent_id.agent_id
+                        ),
+                    )
+                })?;
+            // The chunk changed since it was read: another open pinned it, which pins it for this
+            // one too, or a delete retired it, and then the agent this open read is gone.
+            if !pinned
+                && !read_anchors(self.blob_storage.as_ref(), &namespace, &self.owned_agent_id)
+                    .await?
+                    .iter()
+                    .any(|(anchor, _, _)| *anchor == path)
+            {
+                return Err(OplogArchiveError::Failed(format!(
+                    "a delete retired the `Create` chunk of {} while an open pinned it",
+                    self.owned_agent_id.agent_id
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn fence_namespace(
@@ -619,8 +741,18 @@ impl OplogArchive for BlobOplogArchive {
         }
         self.fence.refuse_if_fenced()?;
 
+        // `Create` goes alone into its own chunk, the anchor that a writable open pins and a
+        // delete retires.
+        let (anchor, rest) = if chunk[0].0 == OplogIndex::INITIAL {
+            chunk.split_at(1)
+        } else {
+            chunk.split_at(0)
+        };
         let mut total_bytes = 0u64;
-        for sub_chunk in chunk.chunks(BlobOplogArchiveService::MAX_CHUNK_SIZE) {
+        for sub_chunk in std::iter::once(anchor)
+            .filter(|anchor| !anchor.is_empty())
+            .chain(rest.chunks(BlobOplogArchiveService::MAX_CHUNK_SIZE))
+        {
             let first = sub_chunk.first().unwrap().0;
             let last = sub_chunk.last().unwrap().0;
             let entries: Vec<OplogEntry> =

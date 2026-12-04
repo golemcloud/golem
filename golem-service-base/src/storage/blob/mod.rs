@@ -171,6 +171,15 @@ pub trait BlobStorage: sealed::Sealed + Debug + Send + Sync {
         chunk: &[u8],
     ) -> Result<bool, Error>;
 
+    /// The bytes of an object in a compressed oplog namespace, with the validator that
+    /// [`Self::replace_archive_chunk_reservation`] compares to replace exactly these bytes, or
+    /// `None` when the key holds nothing.
+    async fn get_archive_chunk(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &Path,
+    ) -> Result<Option<(Vec<u8>, String)>, Error>;
+
     /// Verifies the bytes even on a deduplication hit. A failed stream or digest mismatch
     /// never publishes an object. The digest is of the bytes, not of metadata inside them.
     async fn store_published_blob(
@@ -560,6 +569,14 @@ pub trait BlobStorageBackend: Debug + Send + Sync {
         anyhow::bail!("Archive chunk reservations are not supported by this backend")
     }
 
+    async fn get_archive_chunk_at(
+        &self,
+        _namespace: &BlobStorageNamespace,
+        _path: &NormalizedBlobPath<'_>,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
+        anyhow::bail!("Archive chunk reservations are not supported by this backend")
+    }
+
     /// The default uses the process temp directory. Set TMPDIR to a disk-backed directory when the
     /// standard temp directory is in memory.
     async fn create_published_staging_file(&self) -> Result<NamedTempFile, Error> {
@@ -882,6 +899,19 @@ impl<B: BlobStorageBackend> BlobStorage for B {
         let path = written_blob_path(path)?;
         self.replace_archive_chunk_reservation_at(namespace, &path, validator, chunk)
             .await
+    }
+
+    async fn get_archive_chunk(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &Path,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
+        anyhow::ensure!(
+            matches!(namespace, BlobStorageNamespace::CompressedOplog { .. }),
+            "Archive chunk reservations require a compressed oplog namespace"
+        );
+        let path = written_blob_path(path)?;
+        self.get_archive_chunk_at(namespace, &path).await
     }
 
     async fn stage_published_blob(

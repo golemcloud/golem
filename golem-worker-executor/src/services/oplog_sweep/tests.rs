@@ -1816,6 +1816,7 @@ async fn a_completed_pass_drops_the_agents_that_left_the_layer() {
         .delete(
             &OwnedAgentId::new(environment_id, &transient),
             AgentMode::Ephemeral,
+            None,
         )
         .await
         .unwrap();
@@ -2112,8 +2113,11 @@ impl OplogArchiveService for Miscounting {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-    ) -> OplogArchiveResult<()> {
-        self.inner.delete(owned_agent_id, agent_mode).await
+        expected_epoch: Option<golem_common::model::ShardEpoch>,
+    ) -> Result<(), crate::services::oplog::OplogError> {
+        self.inner
+            .delete(owned_agent_id, agent_mode, expected_epoch)
+            .await
     }
 
     async fn read_source(

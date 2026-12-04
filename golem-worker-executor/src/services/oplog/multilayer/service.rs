@@ -43,6 +43,62 @@ impl MultiLayerOplogService {
         self
     }
 
+    /// Removes what a stopped delete left of an earlier incarnation of the agent: entries or
+    /// chunks without the `Create` entry. Runs before a create appends its `Create`, so the new
+    /// incarnation shares no index with them. With `Some(shard_epoch)` it records the epoch on
+    /// every layer first and removes under it, so a newer owner's record refuses it. An agent
+    /// that holds `Create` is left to the create's own checks.
+    pub(super) async fn remove_debris(
+        &self,
+        lifecycle: &mut OplogLifecycleGuard,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        shard_epoch: Option<ShardEpoch>,
+    ) -> Result<(), OplogError> {
+        let unreadable = |error: String| OplogError::Maintenance(error);
+        let mut debris = self
+            .primary
+            .try_exists(owned_agent_id, agent_mode)
+            .await
+            .map_err(unreadable)?;
+        for layer in &self.lower {
+            debris |= layer
+                .exists(owned_agent_id, agent_mode)
+                .await
+                .map_err(|error| unreadable(error.to_string()))?;
+        }
+        if !debris
+            || self
+                .try_exists(owned_agent_id, agent_mode)
+                .await
+                .map_err(unreadable)?
+        {
+            return Ok(());
+        }
+        if let Some(epoch) = shard_epoch {
+            self.primary
+                .assert_owning_epoch(owned_agent_id, agent_mode, epoch)
+                .await?;
+            for layer in &self.lower {
+                let opened = layer
+                    .open(owned_agent_id, agent_mode, Some(epoch))
+                    .await
+                    .map_err(|error| unreadable(error.to_string()))?;
+                if let Some(fence) = opened.fence() {
+                    return Err(OplogError::Fenced(fence));
+                }
+            }
+        }
+        for layer in self.lower.iter().rev() {
+            layer
+                .delete(owned_agent_id, agent_mode, shard_epoch)
+                .await?;
+        }
+        self.primary
+            .delete(lifecycle, owned_agent_id, agent_mode, shard_epoch)
+            .await
+    }
+
     pub(crate) fn begin_archive_attempt(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -542,6 +598,20 @@ impl OplogService for MultiLayerOplogService {
     ) -> Result<(), OplogError> {
         lifecycle.assert_agent(&owned_agent_id.agent_id);
         self.abort_transfer(&owned_agent_id.agent_id).await;
+        // The lowest level with entries holds `Create`, the anchor of the agent's existence: the
+        // delete removes it first, under the epoch, and a writable open that pinned it since, or a
+        // newer owner's record, refuses the delete before it removed anything. What the delete
+        // removes after the anchor belongs to a deleted incarnation.
+        for (level, layer) in self.lower.iter().enumerate().rev() {
+            if let Err(error) = layer
+                .delete(owned_agent_id, agent_mode, expected_epoch)
+                .await
+            {
+                crate::metrics::oplog::record_archive_maintenance_failure("delete");
+                warn!(agent_id = %owned_agent_id, level, error = %error, "Failed to delete archived oplog storage; deletion remains fenced for retry");
+                return Err(error);
+            }
+        }
         if let Err(error) = self
             .primary
             .delete(lifecycle, owned_agent_id, agent_mode, expected_epoch)
@@ -550,13 +620,6 @@ impl OplogService for MultiLayerOplogService {
             crate::metrics::oplog::record_archive_maintenance_failure("delete");
             warn!(agent_id = %owned_agent_id, error = %error, "Failed to delete primary oplog storage; deletion remains fenced for retry");
             return Err(error);
-        }
-        for (level, layer) in self.lower.iter().enumerate() {
-            if let Err(error) = layer.delete(owned_agent_id, agent_mode).await {
-                crate::metrics::oplog::record_archive_maintenance_failure("delete");
-                warn!(agent_id = %owned_agent_id, level, error = %error, "Failed to delete archived oplog storage; deletion remains fenced for retry");
-                return Err(OplogError::Maintenance(error.to_string()));
-            }
         }
         self.archive_failures
             .lock()
@@ -632,28 +695,35 @@ impl OplogService for MultiLayerOplogService {
         Ok(result)
     }
 
+    /// The agent exists while some layer holds its `Create` entry, the anchor that a delete
+    /// removes first. Entries without it are what a stopped delete left, which the next create
+    /// removes.
     async fn exists(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> Result<bool, UnreadableOplog> {
-        if self.primary.exists(owned_agent_id, agent_mode).await? {
+        if !self
+            .primary
+            .read_source(owned_agent_id, agent_mode, OplogIndex::INITIAL, 1)
+            .await?
+            .is_empty()
+        {
             return Ok(true);
         }
-
-        for (level, layer) in self.lower.iter().enumerate() {
+        for layer in &self.lower {
             if agent_mode == AgentMode::Ephemeral {
                 crate::metrics::ephemeral::record_lower_oplog_existence_read();
             }
-            if layer
-                .exists(owned_agent_id, agent_mode)
+            if !layer
+                .read_source(owned_agent_id, agent_mode, OplogIndex::INITIAL, 1)
                 .await
-                .map_err(|error| unreadable_archive(owned_agent_id, level, error))?
+                .map_err(|error| UnreadableOplog::new(&owned_agent_id.agent_id, error))?
+                .is_empty()
             {
                 return Ok(true);
             }
         }
-
         Ok(false)
     }
 
@@ -662,22 +732,9 @@ impl OplogService for MultiLayerOplogService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> Result<bool, String> {
-        if self.primary.try_exists(owned_agent_id, agent_mode).await? {
-            return Ok(true);
-        }
-        for layer in &self.lower {
-            if agent_mode == AgentMode::Ephemeral {
-                crate::metrics::ephemeral::record_lower_oplog_existence_read();
-            }
-            if layer
-                .exists(owned_agent_id, agent_mode)
-                .await
-                .map_err(|error| error.to_string())?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.exists(owned_agent_id, agent_mode)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn scan_for_type(

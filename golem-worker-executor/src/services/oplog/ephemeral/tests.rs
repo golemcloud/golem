@@ -201,7 +201,12 @@ impl OplogArchiveService for SingletonArchiveService {
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
         Ok(self.0.clone())
     }
-    async fn delete(&self, _: &OwnedAgentId, _: AgentMode) -> OplogArchiveResult<()> {
+    async fn delete(
+        &self,
+        _: &OwnedAgentId,
+        _: AgentMode,
+        _: Option<golem_common::model::ShardEpoch>,
+    ) -> Result<(), crate::services::oplog::OplogError> {
         Ok(())
     }
     async fn read_source(

@@ -109,12 +109,16 @@ impl OplogArchiveService for CompressedOplogArchiveService {
         self.open(owned_agent_id, agent_mode, shard_epoch).await
     }
 
+    /// One step removes the entries, `Create` among them, and the epoch record.
     async fn delete(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-    ) -> OplogArchiveResult<()> {
-        self.stream(owned_agent_id, agent_mode).delete().await
+        expected_epoch: Option<ShardEpoch>,
+    ) -> Result<(), OplogError> {
+        self.stream(owned_agent_id, agent_mode)
+            .delete(expected_epoch)
+            .await
     }
 
     async fn read_source(
@@ -565,6 +569,10 @@ impl CompressedOplogArchive {
 pub struct CompressedOplogChunk {
     pub count: u64,
     pub compressed_data: Vec<u8>,
+    /// Counts the writable opens that pinned this chunk, when it is the blob chunk that holds
+    /// the `Create` entry alone: a pin rewrites the chunk with other bytes, so a delete that read
+    /// the chunk before the pin can no longer replace it. 0 elsewhere.
+    pub pin: u64,
 }
 
 impl CompressedOplogChunk {
@@ -580,6 +588,7 @@ impl CompressedOplogChunk {
         Ok(Self {
             count,
             compressed_data,
+            pin: 0,
         })
     }
 

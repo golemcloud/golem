@@ -1854,14 +1854,40 @@ owner leaves by:
   it retires every zero-byte reservation (replaces it with a one-byte marker, then deletes it),
   so the replacement that a former owner may still send cannot land after the new owner reads
   the archive. A writer whose check passed reserved its key before the newer record, so the
-  settling listing sees it. Deleting the agent removes the record, then the directory, which
-  removes any reservation still on its way. A replacement whose answer is lost is read back: the
+  settling listing sees it. Deleting the agent retires the `Create` chunk (see the existence
+  anchor below), removes the record, then the directory, which removes any reservation still on
+  its way. A replacement whose answer is lost is read back: the
   chunk landed, or the writer retires its own reservation before it reports the failure. A
   listing ignores objects of at most one byte and names that are not chunk keys. A repeated
   transfer can publish the same entries twice; reads keep one entry per index. A trim checks the
   epoch, then deletes the chunks that hold only entries up to its index; a failed delete fails
   the trim, which is retried. PostgreSQL and SQLite store oplogs and their epoch records. Redis holds only cache namespaces and cannot hold indexed storage or persistent key-value data. Losing Redis does not remove agent state.
   Do not use a SQLite cache with `KVStoreSqlite` blob storage. This combination can store durable blobs in the cache database.
+- **Existence anchor.** The agent exists while some layer can read its `Create` entry, index 1
+  (`MultiLayerOplogService::exists` reads it); entries without it do not make an agent. A blob
+  level stores `Create` alone in its own chunk `{agent}/chunk-1-1-{uuid}`, which carries a pin
+  counter (`CompressedOplogChunk::pin`). A delete works from the lowest layer up, so the first
+  layer it removes holds `Create` (a transfer moves the oldest entries down). Every level first
+  records the delete's epoch, as an open does (`FencedIndexedStream::delete`; a release, or an
+  executor that never opened the level at that epoch, left no such record), so a newer owner's
+  record refuses the delete before it touches the level. A compressed level then removes its key
+  with `delete_with_epoch` at that epoch. The blob level checks the epoch with a check that
+  writes nothing, replaces each `Create` chunk with the retired marker only while the chunk holds
+  the bytes that the delete read with their validator (`BlobStorage::get_archive_chunk`), and
+  removes its fence record at that epoch before it removes the directory. A writable open of the
+  blob level pins the anchor after it settles reservations: it rewrites each `Create` chunk with
+  its pin counter raised, so its bytes and validator change (an S3 ETag is the MD5 of the
+  bytes). An older owner's delete that passed its check before a newer owner's open therefore
+  finds the anchor changed, checks the epoch again and is refused with `Fenced`, having removed
+  nothing. When the delete's retirement lands between the open's read of the chunk and its pin,
+  the pin finds the chunk retired and fails the open, and the delete stops at the newer record
+  with the rest of the level in place. A delete that retired the anchor first, and stopped, leaves debris of a deleted
+  incarnation: an open finds no agent, and a create of a durable agent that finds entries or
+  chunks but no anchor removes them first (`MultiLayerOplogService::remove_debris`), under its
+  epoch recorded on every layer, so the new incarnation shares no index with them. First
+  admission after a delete is open to any epoch, as before: a constructor of an older owner
+  creates a new incarnation, and the newer owner's next open reads it and fences the older one
+  from then on.
 - **Archive write claim.** The epoch alone does not tell two incarnations apart: an agent deleted
   and created again with the same ID can get the same shard epoch, and a request of the old
   incarnation's transfer that lands late would then append its entries to the new incarnation's

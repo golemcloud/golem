@@ -6759,6 +6759,7 @@ async fn a_stream_index_rebuild_over_an_undecodable_later_chunk_keeps_the_unread
         &CompressedOplogChunk {
             count: 2,
             compressed_data: zstd::encode_all(&encoded[..encoded.len() / 2], 0).unwrap(),
+            pin: 0,
         },
     )
     .await;
@@ -6887,6 +6888,7 @@ async fn store_undecodable_chunk(
         &crate::services::oplog::CompressedOplogChunk {
             count,
             compressed_data: zstd::encode_all(&encoded[..encoded.len() / 2], 0).unwrap(),
+            pin: 0,
         },
     )
     .await;

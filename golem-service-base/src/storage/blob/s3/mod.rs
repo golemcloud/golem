@@ -1687,6 +1687,55 @@ impl BlobStorageBackend for S3BlobStorage {
             .await
     }
 
+    async fn get_archive_chunk_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
+        let bucket = self.bucket_of(namespace);
+        let key = self.key_of(namespace, path)?;
+        let result = with_retries_customized(
+            "oplog_archive",
+            "read_chunk",
+            Some(format!("{bucket} - {key:?}")),
+            &self.config.retries,
+            &(self.client.clone(), bucket, key),
+            |(client, bucket, key)| {
+                Box::pin(async move {
+                    client
+                        .get_object()
+                        .bucket(*bucket)
+                        .key(key.clone())
+                        .send()
+                        .await
+                })
+            },
+            Self::is_get_object_error_retriable,
+            Self::get_object_error_as_loggable,
+            false,
+        )
+        .await;
+        match result {
+            Ok(response) => {
+                let etag = response
+                    .e_tag()
+                    .context("S3 did not return an archive chunk ETag")?
+                    .to_owned();
+                let expected = response
+                    .content_length
+                    .and_then(|length| u64::try_from(length).ok());
+                let bytes = read_body(body_chunks(response.body), expected).await?;
+                Ok(Some((bytes, etag)))
+            }
+            Err(SdkError::ServiceError(service_error))
+                if matches!(service_error.err(), NoSuchKey(_)) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(read_error(err)),
+        }
+    }
+
     async fn put_published_file_if_absent_at(
         &self,
         path: &NormalizedBlobPath<'_>,

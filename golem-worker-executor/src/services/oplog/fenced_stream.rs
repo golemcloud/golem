@@ -193,9 +193,15 @@ impl FencedIndexedStream {
     /// without an epoch asserts nothing.
     pub async fn assert_epoch(&self) -> Result<(), OplogError> {
         self.refuse_if_fenced()?;
-        let Some(shard_epoch) = self.shard_epoch else {
-            return Ok(());
-        };
+        match self.shard_epoch {
+            Some(shard_epoch) => self.check_epoch(shard_epoch).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Confirms, writing nothing, that the key's writer generation is exactly `epoch`; an absent
+    /// record refuses. A refusal latches.
+    pub async fn check_epoch(&self, shard_epoch: ShardEpoch) -> Result<(), OplogError> {
         let labels = self.labels;
         let checked = retry_storage_op(
             &self.retry_config,
@@ -508,9 +514,15 @@ impl FencedIndexedStream {
         }
     }
 
-    /// Deletes the key and its recorded generation, whatever epoch recorded it. For deleting the
-    /// agent, which runs after the fenced delete of its primary oplog.
-    pub async fn delete(&self) -> Result<(), OplogArchiveError> {
+    /// Deletes the key and its recorded generation. With `Some(epoch)` it first records the epoch
+    /// (the monotonic compare-and-set of an open; a release or an executor that never opened the
+    /// key at this epoch left no such record), then deletes only while the record is exactly that
+    /// epoch; a newer owner's record refuses with `OplogError::Fenced`, deleting nothing. `None`
+    /// deletes whatever epoch recorded it.
+    pub async fn delete(&self, expected_epoch: Option<ShardEpoch>) -> Result<(), OplogError> {
+        if let Some(shard_epoch) = expected_epoch {
+            self.record_epoch(shard_epoch).await?;
+        }
         let labels = self.labels;
         retry_storage_op(
             &self.retry_config,
@@ -522,13 +534,30 @@ impl FencedIndexedStream {
                 let key = self.key.clone();
                 async move {
                     is.with(labels.svc, "delete")
-                        .delete_with_epoch(ns, &key, None)
+                        .delete_with_epoch(ns, &key, expected_epoch)
                         .await
                 }
             },
         )
         .await
-        .map_err(|error| self.read_error("delete", error))
+        .map_err(|error| self.write_error("delete", error))
+    }
+
+    /// Records `shard_epoch` on the key as an open does; a newer record refuses and latches.
+    pub async fn record_epoch(&self, shard_epoch: ShardEpoch) -> Result<(), OplogError> {
+        let svc_name = epoch_record_service(&self.namespace);
+        retry_storage_op(&self.retry_config, "set_key_epoch", &self.key, || {
+            let storage = self.indexed_storage.clone();
+            let namespace = self.namespace.clone();
+            let key = self.key.clone();
+            async move {
+                storage
+                    .set_key_epoch(svc_name, "set_key_epoch", namespace, &key, shard_epoch)
+                    .await
+            }
+        })
+        .await
+        .map_err(|error| self.write_error("record the epoch of", error))
     }
 
     /// A guarded write that found the agent's archive write claim changed, by a takeover or the

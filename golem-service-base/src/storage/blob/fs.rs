@@ -342,6 +342,21 @@ impl BlobStorageBackend for FileSystemBlobStorage {
         .await
     }
 
+    /// The validator of a local backend is the hex form of the bytes it compares.
+    async fn get_archive_chunk_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
+        Ok(self
+            .get_raw_at("oplog_archive", "read_chunk", namespace.clone(), path)
+            .await?
+            .map(|bytes| {
+                let validator = hex::encode(&bytes);
+                (bytes, validator)
+            }))
+    }
+
     async fn create_published_staging_file(&self) -> Result<tempfile::NamedTempFile, Error> {
         let staging = self.root.join(STAGING_DIRECTORY);
         Ok(tokio::task::spawn_blocking(move || {

@@ -87,6 +87,20 @@ impl OplogConstructor for CreateOplogConstructor {
                         Err(error) => return failed(close, error.into()),
                     },
                 };
+                if self.initial_entry.is_some()
+                    && !self.fresh
+                    && let Err(error) = self
+                        .service
+                        .remove_debris(
+                            lifecycle,
+                            &self.owned_agent_id,
+                            agent_mode,
+                            self.shard_epoch,
+                        )
+                        .await
+                {
+                    return failed(close, error.into());
+                }
                 let primary = if let Some(initial_entry) = self.initial_entry {
                     if self.fresh {
                         self.primary

@@ -63,6 +63,12 @@ pub trait BlobStorageInner: Debug + Send + Sync {
         chunk: &[u8],
     ) -> Result<bool, Error>;
 
+    async fn get_archive_chunk_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> Result<Option<(Vec<u8>, String)>, Error>;
+
     async fn get_raw_at(
         &self,
         target_label: &'static str,
@@ -222,6 +228,14 @@ impl BlobStorageInner for dyn BlobStorage {
     ) -> Result<bool, Error> {
         self.replace_archive_chunk_reservation(namespace, path, validator, chunk)
             .await
+    }
+
+    async fn get_archive_chunk_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
+        self.get_archive_chunk(namespace, path).await
     }
 
     async fn get_raw_at(
@@ -446,6 +460,14 @@ impl<B: BlobStorageBackend> BlobStorageInner for B {
             self, namespace, path, validator, chunk,
         )
         .await
+    }
+
+    async fn get_archive_chunk_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
+        BlobStorageBackend::get_archive_chunk_at(self, namespace, path).await
     }
 
     async fn get_raw_at(
@@ -1012,6 +1034,14 @@ where
         self.decorator
             .replace_archive_chunk_reservation_at(&self.inner, namespace, path, validator, chunk)
             .await
+    }
+
+    async fn get_archive_chunk_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
+        self.inner.get_archive_chunk_at(namespace, path).await
     }
 
     async fn get_raw_at(

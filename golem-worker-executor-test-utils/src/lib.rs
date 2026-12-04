@@ -3557,6 +3557,7 @@ pub async fn truncate_archived_oplog_chunk(
     let truncated = CompressedOplogChunk {
         count: chunk.count,
         compressed_data: zstd::encode_all(&encoded[..encoded.len() / 2], 0)?,
+        pin: chunk.pin,
     };
 
     let storage = sqlite_indexed_storage(deps, context).await?;

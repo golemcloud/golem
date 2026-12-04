@@ -202,6 +202,24 @@ pub async fn list_chunks(
     Ok(chunks)
 }
 
+/// The published chunks that hold the `Create` entry alone: the anchor of the agent's existence
+/// in this level. A repeated transfer can publish more than one.
+pub async fn anchor_chunks(
+    storage: &dyn BlobStorage,
+    namespace: &BlobStorageNamespace,
+    agent_id: &AgentId,
+) -> OplogArchiveResult<Vec<Box<Path>>> {
+    Ok(
+        list_chunks(storage, namespace, agent_id, "anchor", |first, last| {
+            first == OplogIndex::INITIAL && last == OplogIndex::INITIAL
+        })
+        .await?
+        .into_iter()
+        .map(|(_, _, path)| path)
+        .collect(),
+    )
+}
+
 /// The last index any published chunk of the agent holds, or `OplogIndex::NONE`.
 pub async fn last_index(
     storage: &dyn BlobStorage,
