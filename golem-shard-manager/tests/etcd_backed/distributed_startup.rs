@@ -633,7 +633,7 @@ async fn a_request_timeout_that_could_outlast_the_lease_is_refused_at_startup(
 
 #[test]
 #[tracing::instrument(skip_all)]
-// Every replica reads the same stored state, so catching it after the campaign would have each
+// Every replica reads the same stored state, so catching a mismatch after the campaign would have each
 // winner exit still holding the lease - a deployment-wide crash loop at lease cadence.
 async fn a_stored_shard_count_mismatch_is_refused_before_campaigning(etcd: &Arc<DockerEtcd>) {
     wipe_state(etcd).await;
