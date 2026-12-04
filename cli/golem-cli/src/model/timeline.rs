@@ -16,6 +16,7 @@ use crate::log::logln;
 use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::*;
 use crate::timeline::{TimelineEntry, TimelineEvent, TimelinePage};
+use golem_common::model::caller::PublicCaller;
 use serde::Serialize;
 
 /// One page of a timeline, as `agent timeline` and `invocation timeline` print it.
@@ -85,7 +86,7 @@ fn describe(event: &TimelineEvent) -> String {
                 text.push_str(&format!(" {operation}"));
             }
             if let Some(caller) = caller {
-                text.push_str(&format!(" by {}", caller.original));
+                text.push_str(&format!(" by {}", principals(caller)));
             }
             if let Some(error) = error {
                 text.push_str(&format!(": {error}"));
@@ -95,9 +96,19 @@ fn describe(event: &TimelineEvent) -> String {
         TimelineEvent::Wait { function } => format!("wait {function}"),
         TimelineEvent::Call { function } => format!("call {function}"),
         TimelineEvent::Control { action, actor } => {
-            format!("control {action} by {}", actor.original)
+            format!("control {action} by {}", principals(actor))
         }
         TimelineEvent::Error { error } => format!("error: {error}"),
+    }
+}
+
+/// The principal that made the call, and the principal that started the chain when it is
+/// another one.
+fn principals(caller: &PublicCaller) -> String {
+    if caller.immediate == caller.original {
+        caller.immediate.to_string()
+    } else {
+        format!("{} on behalf of {}", caller.immediate, caller.original)
     }
 }
 
@@ -128,5 +139,60 @@ impl StructuredOutput for InvocationTimelineView {
 impl TextOutput for InvocationTimelineView {
     fn log(&self) {
         self.0.log()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timeline::InvocationPhase;
+    use golem_common::model::account::AccountId;
+    use golem_common::model::caller::{
+        AccountAuthentication, Pair, PublicAccountPrincipal, PublicPrincipal,
+    };
+    use pretty_assertions::assert_eq;
+    use test_r::test;
+    use uuid::Uuid;
+
+    fn account(n: u128) -> PublicPrincipal {
+        PublicPrincipal::Account(PublicAccountPrincipal {
+            pair: Pair::new("https://golem.example", format!("account:{n}")),
+            account_id: AccountId(Uuid::from_u128(n)),
+            authentication: AccountAuthentication::ApiToken,
+        })
+    }
+
+    fn caller(original: u128, immediate: u128) -> PublicCaller {
+        PublicCaller {
+            original: account(original),
+            immediate: account(immediate),
+            tokens: vec![],
+        }
+    }
+
+    /// The text names the principal that made the call, and the principal that started the
+    /// chain only when it is another one.
+    #[test]
+    fn the_text_names_the_acting_principal_and_on_whose_behalf_it_acted() {
+        let relayed = TimelineEvent::Control {
+            action: "interrupt".to_string(),
+            actor: caller(1, 2),
+        };
+        let direct = TimelineEvent::Invocation {
+            phase: InvocationPhase::Started,
+            operation: Some("run".to_string()),
+            caller: Some(caller(3, 3)),
+            error: None,
+        };
+
+        assert_eq!(
+            describe(&relayed),
+            format!(
+                "control interrupt by {} on behalf of {}",
+                account(2),
+                account(1)
+            )
+        );
+        assert_eq!(describe(&direct), format!("started run by {}", account(3)));
     }
 }
