@@ -78,7 +78,12 @@ impl<F: Future<Output = Result<Option<AgentStatusRecord>, WorkerExecutorError>>>
                 status.oplog_idx, self.last_index
             )));
         }
-        Ok(decoding_revision_at(&status, start).unwrap_or(self.create_revision))
+        decoding_revision_at(&status, start).ok_or_else(|| {
+            WorkerExecutorError::oplog_failed(
+                owned_agent_id.agent_id,
+                format!("agent {owned_agent_id} has no decoding revision at oplog index {start}"),
+            )
+        })
     }
 }
 
@@ -1591,6 +1596,10 @@ mod read_error_tests {
                 status: async {
                     Ok(Some(AgentStatusRecord {
                         oplog_idx: last_index,
+                        component_revision_switches: vec![(
+                            OplogIndex::INITIAL,
+                            ComponentRevision::INITIAL,
+                        )],
                         ..Default::default()
                     }))
                 },
@@ -1629,6 +1638,39 @@ mod read_error_tests {
             WorkerExecutorError::RecoveryRequired { details, .. }
                 if details.contains("retry the read")
         ));
+    }
+
+    #[test]
+    async fn a_remote_page_refuses_a_missing_prior_revision_switch() {
+        let agent_id = crate::test_agent_id("public-oplog-missing-revision");
+        let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &agent_id);
+        let start = OplogIndex::from_u64(3);
+        let error = oplog_page_start(
+            &owned_agent_id,
+            OplogRetention::FULL,
+            None,
+            OplogRange::new(Some(start), None).unwrap(),
+            RemoteOplogStart {
+                last_index: start,
+                create_revision: ComponentRevision::new(7).unwrap(),
+                status: async {
+                    Ok(Some(AgentStatusRecord {
+                        oplog_idx: start,
+                        component_revision_switches: vec![(start, ComponentRevision::INITIAL)],
+                        ..Default::default()
+                    }))
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            WorkerExecutorError::oplog_failed(
+                agent_id,
+                format!("agent {owned_agent_id} has no decoding revision at oplog index {start}"),
+            )
+        );
     }
 
     /// The error is `OplogFailed` for the agent that owns the oplog, and names entry 6 and the

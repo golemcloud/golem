@@ -3806,7 +3806,10 @@ async fn oplog_pages_omit_entries_larger_than_the_entry_limit() {
         snapshot_index,
         None,
         ClaimVisibility::Hidden,
-        test_read(large_log_index, vec![]),
+        test_read(
+            large_log_index,
+            vec![(OplogIndex::INITIAL, ComponentRevision::INITIAL)],
+        ),
     )
     .await
     .unwrap()
@@ -3933,7 +3936,10 @@ async fn oplog_searches_read_only_their_range_and_clamp_its_end_to_the_oplog() {
         "needle",
         ScanBudget::default(),
         ClaimVisibility::Hidden,
-        test_read(indices[4], vec![]),
+        test_read(
+            indices[4],
+            vec![(OplogIndex::INITIAL, ComponentRevision::INITIAL)],
+        ),
     )
     .await
     .unwrap();
@@ -3956,7 +3962,10 @@ async fn oplog_searches_read_only_their_range_and_clamp_its_end_to_the_oplog() {
         "needle",
         ScanBudget::default(),
         ClaimVisibility::Hidden,
-        test_read(indices[4], vec![]),
+        test_read(
+            indices[4],
+            vec![(OplogIndex::INITIAL, ComponentRevision::INITIAL)],
+        ),
     )
     .await
     .unwrap();
@@ -6867,8 +6876,9 @@ async fn public_reads_seed_conversion_from_the_revision_before_the_retained_star
             timestamp: Timestamp::now_utc(),
             installation_id,
         },
+        log_entry(5),
         update(later_revision),
-        log_entry(6),
+        log_entry(7),
     ] {
         retained.oplog.add(entry).await.unwrap();
     }
@@ -6901,17 +6911,18 @@ async fn public_reads_seed_conversion_from_the_revision_before_the_retained_star
         create_revision: created_revision,
         status: async { panic!("the retained start must not acquire status") },
     };
+    let folded = || RemoteOplogStart {
+        last_index,
+        create_revision: created_revision,
+        status: std::future::ready(Ok(Some(status.clone()))),
+    };
     let page_start = |retention, from: Option<u64>| {
         oplog_page_start(
             &retained.owned_agent_id,
             retention,
             None,
             OplogRange::from_indices(from, None).unwrap(),
-            RemoteOplogStart {
-                last_index,
-                create_revision: created_revision,
-                status: std::future::ready(Ok(Some(status.clone()))),
-            },
+            folded(),
         )
     };
     assert_eq!(
@@ -6953,8 +6964,8 @@ async fn public_reads_seed_conversion_from_the_revision_before_the_retained_star
         crate::worker::status::decoding_revision_at(&status, retained_start),
     );
     assert_eq!(
-        page_start(retention, Some(6)).await,
-        Ok((OplogIndex::from_u64(6), later_revision))
+        page_start(retention, Some(7)).await,
+        Ok((OplogIndex::from_u64(7), later_revision))
     );
 
     let range = get_public_oplog_range_page(
@@ -6994,8 +7005,38 @@ async fn public_reads_seed_conversion_from_the_revision_before_the_retained_star
     assert_eq!(activation.plugin.installation_id, installation_id);
     assert_eq!(activation.plugin.plugin_name, "historical-plugin");
 
+    let before_update = get_public_oplog_range_page(
+        Arc::new(PanicComponentService),
+        retained.oplog_service.clone(),
+        &retained.owned_agent_id,
+        AgentMode::Durable,
+        retention,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        Some(&agent_type),
+        None,
+        OplogRange::from_indices(Some(5), Some(6)).unwrap(),
+        page_limits(4096, 4096),
+        Some(OplogScanAllowance {
+            entries: 1,
+            millis: 600_000,
+        }),
+        search_scan_budget(100, std::time::Duration::from_secs(600)),
+        ClaimVisibility::Hidden,
+        folded(),
+    )
+    .await
+    .expect("the read at index 5 needs the revision switch below the retained start");
+    assert_eq!(
+        page_indices(&before_update.entries),
+        vec![(OplogIndex::from_u64(5), true)]
+    );
+    let next = before_update.next.unwrap();
+    assert_eq!(next.next_oplog_index, 6);
+    assert_eq!(next.current_component_revision, u64::from(expired_revision));
+
     // The next boundary is an update. It must not enter the seed until it is read.
-    let at_update = OplogIndex::from_u64(5);
+    let at_update = OplogIndex::from_u64(6);
     use crate::services::oplog::retention::advance_oplog_retention;
     use crate::storage::keyvalue::fault_injecting::{
         FaultInjectingKeyValueStorage, KeyValueStorageFaults,
@@ -7744,6 +7785,10 @@ async fn a_remote_page_keeps_the_storage_tail_sampled_before_status_lookup() {
                 oplog.commit(CommitLevel::Always).await.unwrap();
                 Ok(Some(AgentStatusRecord {
                     oplog_idx: appended,
+                    component_revision_switches: vec![(
+                        OplogIndex::INITIAL,
+                        ComponentRevision::INITIAL,
+                    )],
                     ..Default::default()
                 }))
             },

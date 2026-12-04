@@ -41,6 +41,7 @@ use golem_common::base_model::caller::ClaimVisibility;
 use golem_common::model::AgentId;
 use golem_common::model::OplogIndex;
 use golem_common::model::OwnedAgentId;
+use golem_common::model::agent::AgentStatusRecord;
 use golem_common::model::agent::OwnerKind;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::DeniablePair;
@@ -417,10 +418,10 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
 
 /// The lookup of the component revision at the start of a guest read without a previous batch:
 /// the revision of the last revision switch before the start in the latest status of the agent,
-/// also a switch in a region that a revert deleted, or else the revision of its `Create` entry. A
-/// guest batch does not scan the entries before its start for the revision, because the grant
-/// check of the batch covers only the indexes that the batch reads. The lookup reads the status
-/// only for a read without a previous batch (`continued` is `None`).
+/// also a switch in a region that a revert deleted. Index 1 uses the `Create` revision directly.
+/// A guest batch does not scan before its start because its grant covers only the indexes it
+/// reads. The lookup reads the status only for a read without a previous batch (`continued` is
+/// `None`).
 async fn status_revision_lookup<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     identity: &ResolvedAgentIdentity,
@@ -440,11 +441,31 @@ async fn status_revision_lookup<Ctx: WorkerCtx>(
                 .ok_or_else(|| format!("agent {owned_agent_id} does not exist"))?,
         ),
     };
-    Ok(move |start: OplogIndex| {
-        std::future::ready(Ok(status
-            .and_then(|status| decoding_revision_at(&status, start))
-            .unwrap_or(create_revision)))
+    let owned_agent_id = owned_agent_id.clone();
+    Ok(move |start| {
+        std::future::ready(guest_decoding_revision_at(
+            &owned_agent_id,
+            status.as_ref(),
+            create_revision,
+            start,
+        ))
     })
+}
+
+fn guest_decoding_revision_at(
+    owned_agent_id: &OwnedAgentId,
+    status: Option<&AgentStatusRecord>,
+    create_revision: ComponentRevision,
+    start: OplogIndex,
+) -> Result<ComponentRevision, String> {
+    if start == OplogIndex::INITIAL {
+        return Ok(create_revision);
+    }
+    status
+        .and_then(|status| decoding_revision_at(status, start))
+        .ok_or_else(|| {
+            format!("agent {owned_agent_id} has no decoding revision at oplog index {start}")
+        })
 }
 
 /// The agent identity of a guest oplog read, and the lookup of the component revision at its
@@ -1204,6 +1225,34 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use test_r::test;
+
+    #[test]
+    fn a_guest_read_refuses_a_missing_prior_revision_switch() {
+        let agent_id = AgentId::from_parts(7, 1);
+        let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &agent_id);
+        let start = OplogIndex::from_u64(3);
+        let create_revision = ComponentRevision::new(7).unwrap();
+        let status = AgentStatusRecord {
+            oplog_idx: start,
+            component_revision_switches: vec![(start, ComponentRevision::INITIAL)],
+            ..Default::default()
+        };
+        assert_eq!(
+            guest_decoding_revision_at(
+                &owned_agent_id,
+                Some(&status),
+                create_revision,
+                OplogIndex::INITIAL,
+            ),
+            Ok(create_revision)
+        );
+        assert_eq!(
+            guest_decoding_revision_at(&owned_agent_id, Some(&status), create_revision, start),
+            Err(format!(
+                "agent {owned_agent_id} has no decoding revision at oplog index {start}"
+            ))
+        );
+    }
 
     fn installation(
         grant: u128,
