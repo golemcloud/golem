@@ -537,6 +537,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if let Some(GetWorkerMetadataResult {
             mut initial_worker_metadata,
             last_known_status,
+            ..
         }) = deps.worker_service().get(owned_agent_id).await?
         {
             // update with latest data from oplog
@@ -1409,6 +1410,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let GetWorkerMetadataResult {
             initial_worker_metadata,
             last_known_status,
+            status_is_cached,
         } = metadata;
         if initial_worker_metadata.owner_kind == OwnerKind::OplogProcessor
             && (initial_worker_metadata.agent_mode != AgentMode::Durable
@@ -1420,7 +1422,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ));
         }
         let component_id = initial_worker_metadata.component_id;
-        let persisted_status = last_known_status.clone();
+        // A status folded on a cache miss was not written back, so the flusher's first write is
+        // a full one.
+        let persisted_status = last_known_status.clone().filter(|_| status_is_cached);
         let agent_mode = initial_worker_metadata.agent_mode;
         let current_status = calculate_last_known_status_with_checkpoint(
             this,

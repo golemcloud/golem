@@ -33,6 +33,49 @@ use std::fmt::{Debug, Display, Formatter};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How often the SQL backends remove expired namespaces, and how many each statement removes.
+const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const EXPIRY_SWEEP_BATCH: i64 = 1000;
+
+/// The Unix time in milliseconds at which a namespace refreshed now with `expiry` expires.
+pub fn expiry_deadline_millis(expiry: Duration) -> i64 {
+    now_millis().saturating_add(i64::try_from(expiry.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// Runs `remove_expired` (the removal of up to a batch of namespaces expired at the given time)
+/// in batches every [`EXPIRY_SWEEP_INTERVAL`]. A failed sweep is logged and repeated at the next
+/// interval; the loop never ends.
+pub async fn run_expiry_sweep_loop<F, Fut>(remove_expired: F) -> anyhow::Result<()>
+where
+    F: Fn(i64, i64) -> Fut,
+    Fut: Future<Output = Result<u64, KeyValueStorageError>>,
+{
+    let mut interval = tokio::time::interval(EXPIRY_SWEEP_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let now = now_millis();
+        loop {
+            match remove_expired(now, EXPIRY_SWEEP_BATCH).await {
+                Ok(removed) if removed as i64 >= EXPIRY_SWEEP_BATCH => continue,
+                Ok(_) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "Failed to remove expired key-value namespaces");
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Error returned by every [`KeyValueStorage`] operation.
 ///
 /// The variants classify how a failure may be *retried* rather than mirroring any one backend's
@@ -1064,6 +1107,20 @@ pub enum KeyValueStorageNamespace {
         environment_id: EnvironmentId,
         bucket: Arc<str>,
     },
+}
+
+impl KeyValueStorageNamespace {
+    /// Whether the namespace is one agent's derived cache, whose expiry covers the whole
+    /// namespace. The SQL backends record and sweep expiry only for these.
+    pub fn expires_as_a_whole(&self) -> bool {
+        matches!(
+            self,
+            Self::AgentStatus { .. }
+                | Self::AgentInvocationResultIndex { .. }
+                | Self::AgentStatusCheckpoint { .. }
+                | Self::AgentDurableStreamSessionIndex { .. }
+        )
+    }
 }
 
 #[cfg(test)]

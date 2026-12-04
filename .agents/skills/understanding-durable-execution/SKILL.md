@@ -133,8 +133,12 @@ the current `Create.instance_id` (`AgentFingerprint`). Readers select them only 
 authoritative `Create` entry, while resident workers carry that fingerprint directly. A delayed
 writer from a deleted incarnation therefore cannot mix fields into its replacement's derived state.
 These namespaces have a renewable expiry and are rebuilt from the oplog after expiry or cache loss;
-metadata compare-and-mutate operations make each multi-field publication atomic. The flat cached
-agent mode only chooses which oplog namespace to probe first and never proves existence or identity.
+metadata compare-and-mutate operations make each multi-field publication atomic. The PostgreSQL
+and SQLite key-value backends keep the expiry per namespace (`kv_namespace_expiry`), only for
+these four namespaces (`KeyValueStorageNamespace::expires_as_a_whole`), and a periodic sweep
+(`storage/keyvalue/mod.rs::run_expiry_sweep_loop`) deletes an expired namespace with its rows.
+Resolution keeps no per-agent record: it reads the durable oplog's `Create`, then the ephemeral
+one's.
 `RunningWorkers` entries also include the fingerprint, so shard recovery admits only the recorded
 incarnation and removes only an exact stale member. A member is stale when its agent has no oplog,
 or when the oplog of the agent belongs to another incarnation (`stale_reason` in
@@ -343,8 +347,8 @@ Rules that follow from it:
   ID (the indexed oplog by `OwnedAgentId::storage_key`, `{environment}/{agent}`; the blob archive
   by a namespace with the environment and type tag, and a directory per agent ID). The shard comes
   from `AgentId::routing_hash` (top 63 bits of H, never the tag). No key → ID table exists, and
-  resolving an agent needs no record outside the oplog: the agent-mode hint only picks which mode's
-  oplog to read first. Do not add a record that resolution needs.
+  resolving an agent needs no record outside the oplog: it reads the durable oplog first, then the
+  ephemeral one. Do not add a record that resolution needs.
 - **Resolution** (`worker/target.rs::resolve_target`). A key target canonicalizes the key against
   the implementing component's constructor schema and derives the keyed ID; upsert records
   `CreateRequestKind::GetOrCreate`, keyed create `Exclusive`. An ID target with a constructor
@@ -357,11 +361,15 @@ Rules that follow from it:
   reach the successor carries the fingerprint: expected callee fingerprints, `PromiseId` and
   webhook IDs, pinned RPC, scheduled actions, stream sessions, export forks, ETags and session
   tokens.
-- **Derived caches are disposable.** The cached status, its checkpoint and the invocation-result
-  index are scoped by fingerprint; the agent-mode hint has one key per agent and carries the
-  fingerprint in its value. Archiving removes all four once the whole oplog is in the last layer
-  (`worker/persistence.rs` → `WorkerService::remove_cached_status`). The next load folds the status
-  caches from the oplog, and the next resolution writes the hint again. Test:
+- **Derived caches are disposable.** The cached status, its checkpoint, the invocation-result
+  index and the durable-stream session index are scoped by fingerprint. Archiving removes all four
+  once the whole oplog is in the last layer (`worker/persistence.rs` →
+  `WorkerService::remove_cached_status`), and the resident flusher and checkpointer write nothing
+  until the status changes again; their next write is a full one
+  (`AgentStatusFlusher::remove_cached`, `StatusCheckpointer::remove_cached`). A cold read
+  (`WorkerService::get`) folds the status from the oplog and writes no status back
+  (`GetWorkerMetadataResult::status_is_cached` is false). A cold catch-up of the session index
+  still writes it; the namespace expiry removes it. Test:
   `oplog_unreadable.rs::archived_keyed_agents_resolve_by_key_and_by_id_from_their_oplog`.
 
 ## Component map

@@ -519,7 +519,7 @@ async fn get_recovers_non_agent_external_tool_owner() {
 }
 
 #[test]
-async fn unreadable_status_cache_is_refolded_and_replaced() {
+async fn unreadable_status_cache_is_refolded_and_not_written_back() {
     let storage = Arc::new(InMemoryKeyValueStorage::new());
     let owned_agent_id = test_owned_agent_id("unreadable-status-cache");
     let fingerprint = AgentFingerprint::new();
@@ -548,15 +548,19 @@ async fn unreadable_status_cache_is_refolded_and_replaced() {
         .unwrap();
 
     let metadata = service.get(&owned_agent_id).await.unwrap().unwrap();
+    assert!(!metadata.status_is_cached);
     let status = metadata.last_known_status.unwrap();
     assert_eq!(status.status, AgentStatus::Exited);
     assert_eq!(status.oplog_idx, OplogIndex::from_u64(2));
     assert_eq!(
-        service
-            .read_split_status(&owned_agent_id, namespace)
+        storage
+            .with_entity("test", "read", "status")
+            .get_raw(namespace, status::STATUS_CORE_FIELD)
             .await
-            .unwrap(),
-        Some(status)
+            .unwrap()
+            .as_deref(),
+        Some(b"\xffprivate payload".as_slice()),
+        "a cold read writes no status back"
     );
 }
 
@@ -2038,17 +2042,6 @@ async fn deletion_without_current_oplog_cleans_only_the_requested_incarnation() 
             .await
             .unwrap();
     }
-    service
-        .write_cached_agent_mode(
-            &owned_agent_id,
-            &CachedAgentMode {
-                agent_mode: AgentMode::Durable,
-                fingerprint: second,
-            },
-        )
-        .await
-        .unwrap();
-
     // The second call is an in-process retry of the delete: it requests the delete of all
     // snapshots of the deleted incarnation again.
     let requested = std::sync::Mutex::new(Vec::new());
@@ -2117,32 +2110,11 @@ async fn deletion_without_current_oplog_cleans_only_the_requested_incarnation() 
         );
     }
     assert_eq!(
-        service
-            .read_cached_agent_mode(&owned_agent_id)
-            .await
-            .unwrap(),
-        Some(CachedAgentMode {
-            agent_mode: AgentMode::Durable,
-            fingerprint: second,
-        })
-    );
-    assert_eq!(
         assignment_tracking_members(&storage, &owned_agent_id, number_of_shards).await,
         vec![RunningWorker {
             owned_agent_id: owned_agent_id.clone(),
             fingerprint: second,
         }]
-    );
-    service
-        .remove_cached_agent_mode_if_fingerprint(&owned_agent_id, second)
-        .await
-        .unwrap();
-    assert_eq!(
-        service
-            .read_cached_agent_mode(&owned_agent_id)
-            .await
-            .unwrap(),
-        None
     );
 }
 
@@ -2939,46 +2911,6 @@ async fn recovery_scan_skips_workers_whose_oplog_is_gone_and_names_them_as_stale
 }
 
 #[test]
-async fn deletion_identity_classification_does_not_mutate_an_unrelated_hint() {
-    let storage = Arc::new(InMemoryKeyValueStorage::new());
-    let owned_agent_id = test_owned_agent_id("ephemeral-replacement");
-    let current = AgentFingerprint(Uuid::from_u128(2));
-    let unrelated_hint = AgentFingerprint(Uuid::from_u128(3));
-    let oplog = FakeOplogService {
-        initial_entries: HashMap::from([(
-            (owned_agent_id.clone(), AgentMode::Ephemeral),
-            test_create_entry(&owned_agent_id, AgentMode::Ephemeral, current),
-        )]),
-        ..FakeOplogService::default()
-    };
-    let service = test_worker_service(storage, Arc::new(oplog));
-    let hint = CachedAgentMode {
-        agent_mode: AgentMode::Durable,
-        fingerprint: unrelated_hint,
-    };
-    service
-        .write_cached_agent_mode(&owned_agent_id, &hint)
-        .await
-        .unwrap();
-
-    let identity = service
-        .read_agent_identity_for_deletion(&owned_agent_id, AgentMode::Durable)
-        .await
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(identity.agent_mode, AgentMode::Ephemeral);
-    assert_eq!(identity.fingerprint, current);
-    assert_eq!(
-        service
-            .read_cached_agent_mode(&owned_agent_id)
-            .await
-            .unwrap(),
-        Some(hint)
-    );
-}
-
-#[test]
 async fn stale_recovery_cleanup_removes_only_the_observed_incarnation() {
     let storage = Arc::new(InMemoryKeyValueStorage::new());
     let shard_key = DefaultWorkerService::running_in_shard_key(&ShardId::new(0));
@@ -3110,7 +3042,7 @@ async fn recovery_scan_fails_rather_than_stranding_a_worker_it_cannot_read() {
     let shard_key = DefaultWorkerService::running_in_shard_key(&ShardId::new(0));
     let stranded = test_owned_agent_id("running-but-unreadable");
     let stranded_member = RunningWorker {
-        owned_agent_id: stranded,
+        owned_agent_id: stranded.clone(),
         fingerprint: AgentFingerprint(Uuid::new_v4()),
     };
     // The index itself still answers; every read of the worker behind it does not.
@@ -3127,9 +3059,22 @@ async fn recovery_scan_fails_rather_than_stranding_a_worker_it_cannot_read() {
     let faults = KeyValueStorageFaults::default();
     faults.fail_all_except(&["enum"], unreachable());
 
-    let service = test_worker_service(
+    // The worker's oplog answers; its cached status does not.
+    let oplog = FakeOplogService {
+        initial_entries: HashMap::from([(
+            (stranded.clone(), AgentMode::Durable),
+            test_create_entry(&stranded, AgentMode::Durable, stranded_member.fingerprint),
+        )]),
+        ..FakeOplogService::default()
+    };
+    let shard_service = Arc::new(ShardServiceDefault::new());
+    shard_service.install_unexpiring(1, &HashMap::from([(ShardId::new(0), ShardEpoch(0))]));
+    let service = DefaultWorkerService::new(
         Arc::new(FaultInjectingKeyValueStorage::new(storage, faults)),
-        Arc::new(FakeOplogService::default()),
+        shard_service,
+        Arc::new(oplog),
+        Arc::new(IndexTestComponentService),
+        Arc::new(GolemConfig::default()),
     );
 
     let requested = StaleRequests::default();

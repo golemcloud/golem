@@ -141,6 +141,9 @@ pub struct GetWorkerMetadataResult {
     pub initial_worker_metadata: AgentMetadata,
     // Last known cached status of the worker. Might be outdated
     pub last_known_status: Option<AgentStatusRecord>,
+    /// Whether `last_known_status` is the one in the status cache. A status folded from the oplog
+    /// on a cache miss is not written back.
+    pub status_is_cached: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -157,12 +160,6 @@ impl ResolvedAgentIdentity {
             _ => unreachable!("resolved identity requires an authoritative Create entry"),
         }
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, desert_rust::BinaryCodec)]
-struct CachedAgentMode {
-    agent_mode: AgentMode,
-    fingerprint: AgentFingerprint,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, desert_rust::BinaryCodec)]
@@ -237,8 +234,10 @@ pub trait WorkerService: Send + Sync {
         operation: BoxFuture<'a, Result<bool, WorkerExecutorError>>,
     ) -> Result<bool, WorkerExecutorError>;
 
-    /// Deletes every cached status blob for the worker (live cache, clean checkpoint, the legacy
-    /// key and the dedicated `agent_mode` key), leaving the oplog untouched.
+    /// Deletes every derived cache of the incarnation: the status, its clean checkpoint, the
+    /// invocation result index and the durable stream-session index, leaving the oplog untouched.
+    /// Deletion removes them, and so does the archival of the oplog, so that an archived agent
+    /// keeps nothing in the key-value storage.
     async fn remove_cached_status(
         &self,
         owned_agent_id: &OwnedAgentId,

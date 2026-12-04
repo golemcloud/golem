@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use crate::storage::keyvalue::sqlite::SqliteKeyValueStorage;
-use crate::storage::keyvalue::{KeyValueStorage, KeyValueStorageError, KeyValueStorageNamespace};
+use crate::storage::keyvalue::{
+    KeyValueStorage, KeyValueStorageError, KeyValueStorageNamespace, run_expiry_sweep_loop,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
@@ -82,6 +84,58 @@ impl MultiSqliteKeyValueStorage {
             .get_or_insert_simple(&db, async move || {
                 Self::init_storage(max_connections, foreign_keys, db_path).await
             })
+            .await
+    }
+
+    /// Removes, in every agent database under the root, up to `limit` namespaces whose expiry is
+    /// at or before `now_millis`, with their rows, and answers how many it removed. A database
+    /// that fails is logged and skipped, so that the others are still swept.
+    pub async fn remove_expired_namespaces(
+        &self,
+        now_millis: i64,
+        limit: i64,
+    ) -> Result<u64, KeyValueStorageError> {
+        let root_dir = self.root_dir.clone();
+        let databases = tokio::task::spawn_blocking(move || {
+            std::fs::read_dir(root_dir).map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .filter(|name| name.starts_with("kv-worker-") && name.ends_with(".db"))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .await
+        .map_err(|error| KeyValueStorageError::Other(error.to_string()))?
+        .map_err(|error| KeyValueStorageError::Other(error.to_string()))?;
+        let mut removed = 0;
+        for db in databases {
+            let max_connections = self.max_connections;
+            let foreign_keys = self.foreign_keys;
+            let db_path = self.root_dir.join(&db).to_string_lossy().to_string();
+            let result = match self
+                .cache
+                .get_or_insert_simple(&db, async move || {
+                    Self::init_storage(max_connections, foreign_keys, db_path).await
+                })
+                .await
+            {
+                Ok(storage) => storage.remove_expired_namespaces(now_millis, limit).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(count) => removed += count,
+                Err(error) => {
+                    tracing::warn!(database = %db, %error, "Failed to remove expired key-value namespaces")
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Removes expired namespaces periodically, as Redis expires its keys.
+    pub async fn run_expiry_sweep_loop(&self) -> anyhow::Result<()> {
+        run_expiry_sweep_loop(|now_millis, limit| self.remove_expired_namespaces(now_millis, limit))
             .await
     }
 

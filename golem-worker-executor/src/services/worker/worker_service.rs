@@ -198,6 +198,7 @@ impl WorkerService for DefaultWorkerService {
                 };
 
                 let fingerprint = AgentFingerprint(instance_id);
+                let mut status_is_cached = true;
                 let last_known_status = match self
                     .read_cached_status(owned_agent_id, fingerprint)
                     .await?
@@ -251,26 +252,21 @@ impl WorkerService for DefaultWorkerService {
                                 return Ok(Some(GetWorkerMetadataResult {
                                     initial_worker_metadata,
                                     last_known_status: None,
+                                    status_is_cached: false,
                                 }));
                             }
                         };
 
-                        // Cold path: no in-memory previous, reconcile against stored fields.
                         // The persisted result index is a cache of the same oplog, so it goes
                         // with the status it was caught up to and is rebuilt from the oplog.
-                        // Ephemeral agents have no persisted index.
+                        // Ephemeral agents have no persisted index. A cold read writes no status:
+                        // an archived agent keeps none, and a worker that loads writes it with
+                        // its first flush.
                         if agent_mode != AgentMode::Ephemeral {
                             self.clear_invocation_result_index(owned_agent_id, fingerprint)
                                 .await?;
                         }
-                        self.write_cached_status(
-                            owned_agent_id,
-                            fingerprint,
-                            None,
-                            last_known_status.clone(),
-                        )
-                        .await?;
-
+                        status_is_cached = false;
                         Some(last_known_status)
                     }
                 };
@@ -278,6 +274,7 @@ impl WorkerService for DefaultWorkerService {
                 Ok(Some(GetWorkerMetadataResult {
                     initial_worker_metadata,
                     last_known_status,
+                    status_is_cached,
                 }))
             }
             Some(_) => panic!("Encountered malformed oplog without create oplog entry"),
@@ -353,10 +350,6 @@ impl WorkerService for DefaultWorkerService {
 
         self.remove_cached_status(owned_agent_id, fingerprint)
             .await?;
-        self.stream_session_index
-            .clear(owned_agent_id, fingerprint)
-            .await
-            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
 
         // Only this incarnation's oplog: a recreated agent's is not the deleting one's to remove.
         if delete_current_oplog {
@@ -427,8 +420,10 @@ impl WorkerService for DefaultWorkerService {
             Self::checkpoint_namespace(owned_agent_id, fingerprint),
         )
         .await?;
-        self.remove_cached_agent_mode_if_fingerprint(owned_agent_id, fingerprint)
+        self.stream_session_index
+            .clear(owned_agent_id, fingerprint)
             .await
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))
     }
 
     async fn lookup_durable_stream_session(
@@ -860,56 +855,18 @@ impl WorkerService for DefaultWorkerService {
         owned_agent_id: &OwnedAgentId,
     ) -> Result<Option<ResolvedAgentIdentity>, WorkerExecutorError> {
         record_worker_call("resolve_agent_identity");
-        let hint = self.read_cached_agent_mode(owned_agent_id).await?;
-        record_agent_identity_resolution(if hint.is_some() { "hint" } else { "no_hint" });
-        let first_mode = hint
-            .as_ref()
-            .map_or(AgentMode::Durable, |hint| hint.agent_mode);
-        let second_mode = match first_mode {
-            AgentMode::Durable => AgentMode::Ephemeral,
-            AgentMode::Ephemeral => AgentMode::Durable,
-        };
-        let resolved = match self
-            .read_agent_identity_in_mode(owned_agent_id, first_mode)
+        // Durable agents are probed first; the oplog is the only record of the mode.
+        match self
+            .read_agent_identity_in_mode(owned_agent_id, AgentMode::Durable)
             .await?
         {
-            Some(identity) => Some(identity),
+            Some(identity) => Ok(Some(identity)),
             None => {
                 record_agent_identity_resolution("alternate_mode_fallback");
-                self.read_agent_identity_in_mode(owned_agent_id, second_mode)
-                    .await?
+                self.read_agent_identity_in_mode(owned_agent_id, AgentMode::Ephemeral)
+                    .await
             }
-        };
-
-        match &resolved {
-            Some(identity) if identity.agent_mode == AgentMode::Durable => {
-                let actual = CachedAgentMode {
-                    agent_mode: identity.agent_mode,
-                    fingerprint: identity.fingerprint,
-                };
-                if hint.as_ref() != Some(&actual) {
-                    match self.write_cached_agent_mode(owned_agent_id, &actual).await {
-                        Ok(()) if hint.is_some() => {
-                            record_agent_identity_resolution("stale_hint_replacement");
-                        }
-                        Ok(()) => {}
-                        Err(err) => {
-                            error!("Failed to cache the agent mode for {owned_agent_id}: {err}");
-                        }
-                    }
-                }
-            }
-            Some(_) if hint.is_some() => {
-                match self.remove_cached_agent_mode(owned_agent_id).await {
-                    Ok(()) => record_agent_identity_resolution("stale_hint_replacement"),
-                    Err(err) => {
-                        error!("Failed to remove stale agent mode for {owned_agent_id}: {err}");
-                    }
-                }
-            }
-            _ => {}
         }
-        Ok(resolved)
     }
 
     async fn write_cached_status(
