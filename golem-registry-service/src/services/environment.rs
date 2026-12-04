@@ -44,7 +44,7 @@ use golem_common::model::environment::{
 use golem_common::model::plugin_registration::PluginRegistrationId;
 use golem_common::{IntoAnyhow, SafeDisplay, error_forwarding};
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
-use golem_service_base::repo::RepoError;
+use golem_service_base::repo::{RepoError, SqlDateTime};
 use std::fmt::Debug;
 use std::sync::Arc;
 use tap::Pipe;
@@ -379,32 +379,17 @@ impl EnvironmentService {
         let environment_deleted = target.environment_deleted_at.is_some();
         let mut environment: Environment = target.environment.try_into()?;
 
-        authorize_environment_model(auth, &environment, EnvironmentVerb::View)
-            .map_err(|_| EnvironmentError::EnvironmentNotFound(environment_id))?;
-        authorize_environment_model(auth, &environment, EnvironmentVerb::Delete)?;
-
-        if !environment_deleted {
-            return Err(EnvironmentError::EnvironmentNotDeleted(environment_id));
-        }
-        if current_revision != environment.revision {
-            return Err(EnvironmentError::ConcurrentModification);
-        }
-        if account_deleted {
-            return Err(EnvironmentError::AccountOfEnvironmentDeleted(
-                environment_id,
-            ));
-        }
-        if application_deleted {
-            return Err(EnvironmentError::ApplicationOfEnvironmentDeleted(
-                environment_id,
-            ));
-        }
-
         let audit = DeletableRevisionAuditFields::new(auth.actor_account_id().0);
-        if restore_deadline.is_none_or(|deadline| *audit.created_at.as_utc() >= *deadline.as_utc())
-        {
-            return Err(EnvironmentError::RestoreDeadlinePassed(environment_id));
-        }
+        restore_refusal(
+            auth,
+            &environment,
+            environment_deleted,
+            account_deleted,
+            application_deleted,
+            restore_deadline.as_ref(),
+            current_revision,
+            &audit.created_at,
+        )?;
 
         environment.revision = current_revision.next()?;
         let application_name = environment.application_name.clone();
@@ -738,6 +723,46 @@ pub(crate) fn environment_permission_target(
         },
         resource: EnvironmentResourcePattern::Any,
     })
+}
+
+/// Decides whether a restore of `environment` at `now` is refused, and with which error. The
+/// checks run in this order: the view permission, the delete permission, the deleted state, the
+/// revision, the deleted account, the deleted application and the deadline.
+fn restore_refusal(
+    auth: &AuthCtx,
+    environment: &Environment,
+    environment_deleted: bool,
+    account_deleted: bool,
+    application_deleted: bool,
+    restore_deadline: Option<&SqlDateTime>,
+    current_revision: EnvironmentRevision,
+    now: &SqlDateTime,
+) -> Result<(), EnvironmentError> {
+    let environment_id = environment.id;
+    authorize_environment_model(auth, environment, EnvironmentVerb::View)
+        .map_err(|_| EnvironmentError::EnvironmentNotFound(environment_id))?;
+    authorize_environment_model(auth, environment, EnvironmentVerb::Delete)?;
+
+    if !environment_deleted {
+        return Err(EnvironmentError::EnvironmentNotDeleted(environment_id));
+    }
+    if current_revision != environment.revision {
+        return Err(EnvironmentError::ConcurrentModification);
+    }
+    if account_deleted {
+        return Err(EnvironmentError::AccountOfEnvironmentDeleted(
+            environment_id,
+        ));
+    }
+    if application_deleted {
+        return Err(EnvironmentError::ApplicationOfEnvironmentDeleted(
+            environment_id,
+        ));
+    }
+    if restore_deadline.is_none_or(|deadline| *now.as_utc() >= *deadline.as_utc()) {
+        return Err(EnvironmentError::RestoreDeadlinePassed(environment_id));
+    }
+    Ok(())
 }
 
 fn authorize_environment_model(
