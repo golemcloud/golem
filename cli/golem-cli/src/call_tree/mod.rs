@@ -18,7 +18,9 @@
 //! One step reads one node in the oplog of its agent: the `Create` entry, which gives the agent's
 //! fingerprint; one search for the `AgentInvocationStarted` entry of the invocation; and one range
 //! read from that entry within one scan allowance of the server, which collects the calls that the
-//! invocation made (the `Start` entries numbered under its index, see `DurableInvocationId`).
+//! invocation made (the `Start` entries numbered under its index, see `DurableInvocationId`). The
+//! read ends at the invocation's terminal entry, or at its `AgentInvocationSettled` when the
+//! terminal awaits a settlement.
 //!
 //! An awaited call gives its callee's invocation ID from the call's request key and the callee's
 //! fingerprint; a `trigger` and a `schedule` record the callee's invocation ID in their `End`
@@ -343,10 +345,11 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             for page_entry in &page.entries {
                 let needed = match page_entry {
                     PublicOplogPageEntry::Included(_) => true,
-                    PublicOplogPageEntry::Omitted(omitted) => {
-                        omitted.entry_type == "Start"
-                            || (omitted.entry_type == "End" && !unresolved.is_empty())
-                    }
+                    PublicOplogPageEntry::Omitted(omitted) => match omitted.entry_type.as_str() {
+                        "Start" | "AgentInvocationFinished" | "AgentInvocationFailed" => true,
+                        "End" => !unresolved.is_empty(),
+                        _ => false,
+                    },
                 };
                 if !needed {
                     continue;
@@ -421,6 +424,25 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                 None => slots[child].target = Target::Unaccepted,
                             }
                         }
+                    }
+                    // A terminal that awaits no settlement comes after all the work of the
+                    // invocation. An entity body records its own failure, which is not the
+                    // terminal of the invocation.
+                    PublicOplogEntry::AgentInvocationFinished(finished)
+                        if finished.invocation_id == invocation_id.id()
+                            && !finished.awaits_settlement =>
+                    {
+                        return Ok(Ok(CallTreeNodeState::Read));
+                    }
+                    PublicOplogEntry::AgentInvocationFailed(failed)
+                        if failed.invocation_id == invocation_id.id()
+                            && !failed.awaits_settlement
+                            && matches!(
+                                entry.attribution,
+                                PublicOplogEntryAttribution::Agent(_)
+                            ) =>
+                    {
+                        return Ok(Ok(CallTreeNodeState::Read));
                     }
                     PublicOplogEntry::AgentInvocationSettled(settled)
                         if settled.invocation_id == invocation_id.id() =>

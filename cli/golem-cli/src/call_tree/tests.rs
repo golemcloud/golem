@@ -34,13 +34,15 @@ use golem_common::model::oplog::host_functions::{
 };
 use golem_common::model::oplog::payload::types::SerializableRpcError;
 use golem_common::model::oplog::public_oplog_entry::{
-    AgentInvocationSettledParams, AgentInvocationStartedParams, CreateParams, EndParams,
-    StartParams,
+    AgentInvocationFailedParams, AgentInvocationFinishedParams, AgentInvocationSettledParams,
+    AgentInvocationStartedParams, CreateParams, EndParams, StartParams,
 };
 use golem_common::model::oplog::{
-    AgentMethodInvocationParameters, DurableInvocationId, ExternalToolInvocationParameters,
-    HostRequest, HostRequestGolemRpcInvoke, HostResponse, HostResponseGolemRpcInvocationAccepted,
-    OplogScan, PublicDurableFunctionType,
+    AgentInvocationOutputParameters, AgentMethodInvocationParameters, DurableInvocationId,
+    ExternalToolInvocationParameters, HostRequest, HostRequestGolemRpcInvoke, HostResponse,
+    HostResponseGolemRpcInvocationAccepted, OmittedOplogEntry, OplogScan, PublicAgentEntity,
+    PublicAgentInvocationResult, PublicDurableFunctionType, PublicEntityCallMode,
+    PublicEntityInvocation, PublicEntityInvocationContext,
 };
 use golem_common::model::{
     IdempotencyKey, InvocationId, InvocationRequestKey, OplogIndex, Timestamp,
@@ -87,6 +89,8 @@ struct Oplog {
     /// entry gives it; then the agent is deleted and created again with this oplog.
     earlier_fingerprint: Option<Uuid>,
     create_reads: AtomicUsize,
+    /// The indices of the entries that a range read omits because they are too large.
+    omitted: Vec<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -103,6 +107,7 @@ impl Oplog {
             refused: None,
             earlier_fingerprint: None,
             create_reads: AtomicUsize::new(0),
+            omitted: vec![],
         };
         oplog.push(PublicOplogEntry::Create(CreateParams {
             timestamp: Timestamp::from(0),
@@ -198,6 +203,53 @@ impl Oplog {
                 },
             },
         ))
+    }
+
+    fn finished(&mut self, invocation_id: Uuid, awaits_settlement: bool) -> u64 {
+        self.push(PublicOplogEntry::AgentInvocationFinished(
+            AgentInvocationFinishedParams {
+                timestamp: Timestamp::from(0),
+                invocation_id: InvocationId(invocation_id),
+                result: PublicAgentInvocationResult::AgentMethod(AgentInvocationOutputParameters {
+                    output: empty_input(),
+                }),
+                method_name: None,
+                consumed_fuel: 0,
+                component_revision: ComponentRevision::new(0).unwrap(),
+                awaits_settlement,
+            },
+        ))
+    }
+
+    fn failed(&mut self, invocation_id: Uuid, awaits_settlement: bool) -> u64 {
+        self.push(PublicOplogEntry::AgentInvocationFailed(
+            AgentInvocationFailedParams {
+                timestamp: Timestamp::from(0),
+                invocation_id: InvocationId(invocation_id),
+                error: "failed".to_string(),
+                start_index: OplogIndex::from_u64(1),
+                awaits_settlement,
+            },
+        ))
+    }
+
+    /// An `AgentInvocationFailed` that the tool body that started at `tool_start` recorded.
+    fn tool_failed(&mut self, invocation_id: Uuid, tool_start: u64) -> u64 {
+        let index = self.failed(invocation_id, false);
+        self.entries[(index - 1) as usize].attribution =
+            PublicOplogEntryAttribution::entity(PublicEntityInvocationContext {
+                invocation: PublicEntityInvocation {
+                    entity: PublicAgentEntity {
+                        kind: PublicAgentEntityKind::Tool,
+                        name: "tool".to_string(),
+                    },
+                    start_index: OplogIndex::from_u64(tool_start),
+                    call_mode: PublicEntityCallMode::Synchronous,
+                    operation: None,
+                },
+                ancestors: vec![],
+            });
+        index
     }
 
     fn settled(&mut self, invocation_id: Uuid) -> u64 {
@@ -491,8 +543,20 @@ impl WorkerClient for FakeServer {
         Ok(page(
             entries_from(start)
                 .take(read as usize)
-                .cloned()
-                .map(PublicOplogPageEntry::Included)
+                .map(|entry| {
+                    if oplog.omitted.contains(&entry.oplog_index.as_u64()) {
+                        PublicOplogPageEntry::Omitted(OmittedOplogEntry {
+                            oplog_index: entry.oplog_index,
+                            attribution: entry.attribution.clone(),
+                            timestamp: entry.entry.timestamp(),
+                            entry_type: entry.entry.entry_type().to_string(),
+                            size: 1 << 20,
+                            component_revision: ComponentRevision::new(0).unwrap(),
+                        })
+                    } else {
+                        PublicOplogPageEntry::Included(entry.clone())
+                    }
+                })
                 .collect(),
             (!complete).then(|| cursor_at(end, None)),
             prefix + read,
@@ -1096,6 +1160,158 @@ async fn the_calls_of_the_tool_body_of_an_external_tool_invocation_are_in_the_tr
         )
     );
     let children: Vec<_> = tool
+        .children
+        .iter()
+        .map(|child| (child.invocation_id.clone(), child.state))
+        .collect();
+    assert_eq!(
+        children,
+        vec![(
+            Some(awaited_id(billing, "charge", 0x20).to_string()),
+            CallTreeNodeState::Read
+        )]
+    );
+}
+
+#[test]
+async fn a_streaming_method_call_is_read_at_its_terminal_although_a_long_history_follows() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let invocation = Uuid::from_u128(0x10);
+    let other = Uuid::from_u128(0x11);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started(invocation, "stream");
+    // Another invocation of the agent ends before the call; its terminal does not end the read.
+    oplog.started(other, "ping");
+    oplog.finished(other, false);
+    oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+    // A method whose result type contains a stream records its terminal after its work and
+    // writes no `AgentInvocationSettled`. The page omits the terminal, as it omits a large result.
+    let terminal = oplog.finished(invocation, false);
+    oplog.omitted.push(terminal);
+    for _ in 0..20 {
+        oplog.host_call(Owner::Anchor(1), "later work");
+    }
+    let mut server = FakeServer::new([
+        (root_agent, oplog),
+        (billing, callee_oplog(billing, "charge", 0x20)),
+    ]);
+    // The allowance reaches the terminal, and ends long before the end of the oplog.
+    server.scan_entries = 8;
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    assert!(tree.complete);
+    assert_eq!(tree.root.state, CallTreeNodeState::Read);
+    let children: Vec<_> = tree
+        .root
+        .children
+        .iter()
+        .map(|child| (child.invocation_id.clone(), child.state))
+        .collect();
+    assert_eq!(
+        children,
+        vec![(
+            Some(awaited_id(billing, "charge", 0x20).to_string()),
+            CallTreeNodeState::Read
+        )]
+    );
+}
+
+#[test]
+async fn an_external_tool_invocation_is_read_at_its_terminal_although_a_long_history_follows() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let receipt = agent(3);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started_external_tool(invocation, "checkout");
+    let body = oplog.start(
+        GolemEntityInvoke::FQFN,
+        Owner::Scope(started),
+        "tool".to_string().into_typed_schema_value().unwrap(),
+    );
+    oplog.awaited_call(Owner::Anchor(body), billing, "charge", 0x20);
+    // The tool body records its own failure; only the terminal of the agent ends the read.
+    oplog.tool_failed(invocation, body);
+    oplog.awaited_call(Owner::Anchor(started), receipt, "send", 0x21);
+    // An external tool invocation records its terminal after its work and writes no
+    // `AgentInvocationSettled`.
+    oplog.failed(invocation, false);
+    for _ in 0..20 {
+        oplog.host_call(Owner::Anchor(1), "later work");
+    }
+    let mut server = FakeServer::new([
+        (root_agent, oplog),
+        (billing, callee_oplog(billing, "charge", 0x20)),
+        (receipt, callee_oplog(receipt, "send", 0x21)),
+    ]);
+    // The allowance reaches the terminal, and ends long before the end of the oplog.
+    server.scan_entries = 8;
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    assert!(tree.complete);
+    assert_eq!(tree.root.state, CallTreeNodeState::Read);
+    let children: Vec<_> = tree
+        .root
+        .children
+        .iter()
+        .map(|child| (child.call, child.invocation_id.clone(), child.state))
+        .collect();
+    assert_eq!(
+        children,
+        vec![
+            (Some(CallTreeCall::Tool), None, CallTreeNodeState::Read),
+            (
+                Some(CallTreeCall::Await),
+                Some(awaited_id(receipt, "send", 0x21).to_string()),
+                CallTreeNodeState::Read
+            ),
+        ]
+    );
+    assert_eq!(tree.root.children[0].children.len(), 1);
+}
+
+#[test]
+async fn an_invocation_that_awaits_its_settlement_and_has_none_is_partial() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started(invocation, "run");
+    oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+    // The result was recorded at the return: background work of the invocation can follow.
+    oplog.finished(invocation, true);
+    for _ in 0..20 {
+        oplog.host_call(Owner::Anchor(1), "later work");
+    }
+    let mut server = FakeServer::new([
+        (root_agent, oplog),
+        (billing, callee_oplog(billing, "charge", 0x20)),
+    ]);
+    server.scan_entries = 8;
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    assert_eq!(tree.root.state, CallTreeNodeState::Partial);
+    let children: Vec<_> = tree
+        .root
         .children
         .iter()
         .map(|child| (child.invocation_id.clone(), child.state))
