@@ -1631,6 +1631,14 @@ impl IndexedStorage for ReadCountingIndexedStorage {
     }
 }
 
+#[derive(Debug)]
+struct PausedBlobRead {
+    namespace: Option<BlobStorageNamespace>,
+    path: Option<std::path::PathBuf>,
+    started: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
 /// `BlobStorage` decorator counting read-type operations and optionally failing a raw write.
 #[derive(Debug)]
 pub(crate) struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
@@ -1663,14 +1671,7 @@ pub(crate) struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
-    pause_read: std::sync::Mutex<
-        Option<(
-            Option<BlobStorageNamespace>,
-            Option<std::path::PathBuf>,
-            tokio::sync::oneshot::Sender<()>,
-            tokio::sync::oneshot::Receiver<()>,
-        )>,
-    >,
+    pause_read: std::sync::Mutex<Option<PausedBlobRead>>,
     pause_chunk_get: std::sync::Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
@@ -1916,7 +1917,12 @@ impl<B> ReadCountingBlobStorage<B> {
     ) {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        *self.pause_read.lock().unwrap() = Some((namespace, path, started_tx, release_rx));
+        *self.pause_read.lock().unwrap() = Some(PausedBlobRead {
+            namespace,
+            path,
+            started: started_tx,
+            release: release_rx,
+        });
         (started_rx, release_tx)
     }
 
@@ -1981,25 +1987,24 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         self.count_read();
         let pause = {
             let mut pause = self.pause_read.lock().unwrap();
-            if pause
-                .as_ref()
-                .is_some_and(|(selected, selected_path, _, _)| {
-                    selected
-                        .as_ref()
-                        .is_none_or(|selected| selected == &namespace)
-                        && selected_path
-                            .as_deref()
-                            .is_none_or(|selected| selected == &**path)
-                })
-            {
+            if pause.as_ref().is_some_and(|selected| {
+                selected
+                    .namespace
+                    .as_ref()
+                    .is_none_or(|selected| selected == &namespace)
+                    && selected
+                        .path
+                        .as_deref()
+                        .is_none_or(|selected| selected == &**path)
+            }) {
                 pause.take()
             } else {
                 None
             }
         };
-        if let Some((_, _, started, release)) = pause {
-            let _ = started.send(());
-            let _ = release.await;
+        if let Some(pause) = pause {
+            let _ = pause.started.send(());
+            let _ = pause.release.await;
         }
         let read = self
             .inner
@@ -11835,14 +11840,14 @@ async fn public_oplog_pages_report_a_gap_and_an_unavailable_archive_as_runtime_e
         (gapped.service.clone(), "missing oplog entries"),
         (Arc::new(unavailable), "archive outage"),
     ];
-    let read = |service| {
+    let read = |service, owner: OwnedAgentId, component_id| async move {
         get_public_oplog_page(
             Arc::new(UnusedComponentService),
             service,
-            &gapped.owned_agent_id,
+            &owner,
             AgentMode::Durable,
             OplogRetention::FULL,
-            gapped.component_id,
+            component_id,
             OwnerKind::ComponentAgent,
             None,
             ComponentRevision::INITIAL,
@@ -11854,21 +11859,38 @@ async fn public_oplog_pages_report_a_gap_and_an_unavailable_archive_as_runtime_e
             },
             ClaimVisibility::Hidden,
         )
+        .await
     };
     for (service, detail) in cases {
-        let error = read(service).await.err().unwrap();
+        let error = read(service, gapped.owned_agent_id.clone(), gapped.component_id)
+            .await
+            .err()
+            .unwrap();
         let decoded = WorkerExecutorError::try_from(WorkerExecutionError::from(error)).unwrap();
         assert!(
             matches!(decoded, WorkerExecutorError::Runtime { details } if details.contains(detail))
         );
     }
 
-    // The page still uses the old start, but the service reads the new one.
-    gapped.advance(3).await;
-    let error = read(gapped.service.clone()).await.err().unwrap();
+    // Expiry requires a readable incarnation; the missing Create above is corruption even
+    // when a retention record exists. The page uses the old start on an intact oplog instead.
+    let expired = RetainedOplog::new().await;
+    expired.with_jumps(3).await;
+    expired.advance(3).await;
+    let error = read(
+        expired.service.clone(),
+        expired.owned_agent_id.clone(),
+        expired.component_id,
+    )
+    .await
+    .err()
+    .unwrap();
     assert_eq!(
         WorkerExecutorError::try_from(WorkerExecutionError::from(error)).unwrap(),
-        WorkerExecutorError::oplog_expired(gapped.owned_agent_id.agent_id, OplogIndex::from_u64(3)),
+        WorkerExecutorError::oplog_expired(
+            expired.owned_agent_id.agent_id,
+            OplogIndex::from_u64(3)
+        ),
     );
 }
 
@@ -12079,7 +12101,14 @@ async fn retained_length_keeps_an_unavailable_archive_tail_transient(_tracing: &
     let (_, owner, mut metadata) = archive_open_agent("retained-archive-tail-outage");
     let mode = AgentMode::Ephemeral;
     metadata.agent_mode = mode;
-    store_retention_fixture(kv.as_ref(), &owner, mode, OplogIndex::from_u64(2)).await;
+    store_retention_fixture(
+        kv.as_ref(),
+        &owner,
+        mode,
+        metadata.fingerprint,
+        OplogIndex::from_u64(2),
+    )
+    .await;
     let mut lifecycle = service.lock_lifecycle(&owner.agent_id).await;
     let oplog = service
         .open(

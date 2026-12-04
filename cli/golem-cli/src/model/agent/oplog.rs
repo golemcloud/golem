@@ -860,6 +860,18 @@ impl TextOutput for PublicOplogEntry {
                     logln(format!("{pad}removal reason:    {}", format_id(&reason)));
                 }
             }
+            PublicOplogEntry::AwaitedRpc(params) => {
+                logln(format_message_highlight("AWAITED RPC"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id)
+                ));
+                logln(format!("{pad}record kind:       {}", params.record_kind));
+            }
             PublicOplogEntry::InvocationCancelRequested(params) => {
                 logln(format_message_highlight("INVOCATION CANCEL REQUESTED"));
                 logln(format!(

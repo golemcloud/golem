@@ -103,6 +103,7 @@ impl MultiLayerOplog {
         let result = Arc::new(Self {
             owned_agent_id: owned_agent_id.clone(),
             agent_mode,
+            fingerprint,
             primary: primary.clone(),
             lower: lower.clone(),
             retired: Arc::new(AtomicBool::new(false)),
@@ -449,6 +450,7 @@ impl Drop for MultiLayerOplog {
         let service = self.multi_layer_oplog_service.clone();
         let owned_agent_id = self.owned_agent_id.clone();
         let agent_mode = self.agent_mode;
+        let fingerprint = self.fingerprint;
         let span = tracing::info_span!(
             "oplog_release",
             agent_id = %owned_agent_id.agent_id,
@@ -462,6 +464,7 @@ impl Drop for MultiLayerOplog {
                     &service,
                     &owned_agent_id,
                     agent_mode,
+                    fingerprint,
                     &primary,
                     &lower,
                 )
@@ -504,6 +507,7 @@ impl MultiLayerOplog {
         service: &MultiLayerOplogService,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
         primary: &Arc<dyn Oplog>,
         lower: &NEVec<Arc<dyn OplogArchive + Send + Sync>>,
     ) -> Result<bool, String> {
@@ -523,10 +527,14 @@ impl MultiLayerOplog {
         if bottom.length().await.map_err(|error| error.to_string())? == 0 {
             return Ok(false);
         }
-        let retention =
-            read_stored_oplog_retention(retention_storage.as_ref(), owned_agent_id, agent_mode)
-                .await
-                .map_err(|error| error.to_string())?;
+        let retention = read_stored_oplog_retention(
+            retention_storage.as_ref(),
+            owned_agent_id,
+            agent_mode,
+            fingerprint,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         // The bottom level confirms, writing nothing, that its epoch record is still this
         // handle's: a handle that a newer owner replaced, or whose agent was deleted, leaves the
         // rows alone. The check runs before the retention record moves, which no epoch guards.
@@ -540,6 +548,7 @@ impl MultiLayerOplog {
                 retention_storage.as_ref(),
                 owned_agent_id,
                 agent_mode,
+                fingerprint,
                 retention,
             )
             .await
@@ -561,6 +570,7 @@ impl MultiLayerOplog {
                     retention_storage.as_ref(),
                     owned_agent_id,
                     agent_mode,
+                    fingerprint,
                     retention,
                 )
                 .await

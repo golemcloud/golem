@@ -63,7 +63,7 @@ use super::{
 use crate::services::agent_filesystem_snapshots::ConfirmOutcome;
 use crate::services::linear_memory::LinearMemoryTracker;
 use crate::services::oplog::{
-    CommitLevel, Oplog, OplogError, OplogFence, OplogRefusal, UnreadableOplog,
+    CommitLevel, Oplog, OplogError, OplogFence, OplogOps, OplogRefusal, UnreadableOplog,
 };
 use crate::services::rpc::awaited_rpc::{VerifiedAwaitedRpc, VerifiedDroppedRpc};
 use crate::services::worker::DefaultWorkerService;
@@ -81,7 +81,7 @@ use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentMode, FinishedTarget, WebhookState};
 use golem_common::model::oplog::{
     AwaitedRpcBinding, AwaitedRpcRecord, DroppedRpcCancelDisposition, DurableStreamEventSummary,
-    FilesystemSnapshotName, OplogEntry, OplogIndex, OplogPayload,
+    FilesystemSnapshotName, OplogEntry, OplogIndex,
 };
 use golem_common::model::{
     AgentFingerprint, AgentInvocation, AgentInvocationOutput, AgentStatus, AgentStatusRecord,
@@ -465,6 +465,12 @@ enum StatusJob {
     AcknowledgeDroppedRpc {
         pending: PendingRpcCancellation,
         disposition: DroppedRpcCancelDisposition,
+        done: oneshot::Sender<Result<(), WorkerExecutorError>>,
+    },
+    Revert {
+        expected_tail: OplogIndex,
+        entries: Vec<crate::services::oplog::DurableStreamOplogRecord>,
+        pending_cancellation: bool,
         done: oneshot::Sender<Result<(), WorkerExecutorError>>,
     },
     CancelAwaitedRpc {
@@ -851,15 +857,28 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 ));
                             }
                             drop(status);
+                            state
+                                .deps
+                                .worker_service()
+                                .protect_awaited_rpc_history(
+                                    &state.owned_agent_id,
+                                    state.agent_mode,
+                                    state.fingerprint,
+                                )
+                                .await?;
+                            let record = state
+                                .oplog
+                                .upload_payload_owned(AwaitedRpcRecord::Reserved {
+                                    binding,
+                                    fenced: false,
+                                })
+                                .await
+                                .map_err(WorkerExecutorError::runtime)?;
                             let index = state
                                 .oplog
-                                .add(OplogEntry::awaited_rpc(OplogPayload::Inline(Box::new(
-                                    AwaitedRpcRecord::Reserved {
-                                        binding,
-                                        fenced: false,
-                                    },
-                                ))))
-                                .await?;
+                                .add(OplogEntry::awaited_rpc(record))
+                                .await
+                                .inspect_err(|error| state.retire_if_fenced(error))?;
                             state
                                 .commit_and_update_state(CommitLevel::Always, None)
                                 .await?;
@@ -916,14 +935,27 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     }
                                     drop(status);
                                     state
-                                        .oplog
-                                        .add(OplogEntry::awaited_rpc(OplogPayload::Inline(
-                                            Box::new(AwaitedRpcRecord::Reserved {
-                                                binding: evidence.binding,
-                                                fenced: true,
-                                            }),
-                                        )))
+                                        .deps
+                                        .worker_service()
+                                        .protect_awaited_rpc_history(
+                                            &state.owned_agent_id,
+                                            state.agent_mode,
+                                            state.fingerprint,
+                                        )
                                         .await?;
+                                    let record = state
+                                        .oplog
+                                        .upload_payload_owned(AwaitedRpcRecord::Reserved {
+                                            binding: evidence.binding,
+                                            fenced: true,
+                                        })
+                                        .await
+                                        .map_err(WorkerExecutorError::runtime)?;
+                                    state
+                                        .oplog
+                                        .add(OplogEntry::awaited_rpc(record))
+                                        .await
+                                        .inspect_err(|error| state.retire_if_fenced(error))?;
                                     state
                                         .commit_and_update_state(CommitLevel::Always, None)
                                         .await?;
@@ -983,13 +1015,16 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                             }
                             let reservation_index = reservation.index;
                             drop(status);
-                            let receipt = OplogEntry::awaited_rpc(OplogPayload::Inline(Box::new(
-                                AwaitedRpcRecord::Disposition {
+                            let record = state
+                                .oplog
+                                .upload_payload_owned(AwaitedRpcRecord::Disposition {
                                     invocation_id: id,
                                     reservation_index,
                                     disposition,
-                                },
-                            )));
+                                })
+                                .await
+                                .map_err(WorkerExecutorError::runtime)?;
+                            let receipt = OplogEntry::awaited_rpc(record);
                             if let Some(cancellation) = cancellation {
                                 let mut entries = Vec::new();
                                 for key in &withdrawn {
@@ -1001,9 +1036,17 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 }
                                 entries.push(cancellation);
                                 entries.push(receipt);
-                                state.oplog.add_atomic_batch(entries).await?;
+                                state
+                                    .oplog
+                                    .add_atomic_batch(entries)
+                                    .await
+                                    .inspect_err(|error| state.retire_if_fenced(error))?;
                             } else {
-                                state.oplog.add(receipt).await?;
+                                state
+                                    .oplog
+                                    .add(receipt)
+                                    .await
+                                    .inspect_err(|error| state.retire_if_fenced(error))?;
                             }
                             state
                                 .commit_and_update_state(CommitLevel::Always, None)
@@ -1032,6 +1075,21 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                     } => {
                         let _ =
                             done.send(state.acknowledge_dropped_rpc(pending, disposition).await);
+                    }
+                    StatusJob::Revert {
+                        expected_tail,
+                        entries,
+                        pending_cancellation,
+                        done,
+                    } => {
+                        let result = state
+                            .revert(expected_tail, entries, pending_cancellation)
+                            .await;
+                        queue_status_notification(
+                            &status_lifecycle_jobs,
+                            &status_notification_queued,
+                        );
+                        let _ = done.send(result);
                     }
                     StatusJob::BindAwaitedRpc { binding, done } => {
                         let result = async {
@@ -1062,12 +1120,25 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 };
                             }
                             drop(status);
+                            state
+                                .deps
+                                .worker_service()
+                                .protect_awaited_rpc_history(
+                                    &state.owned_agent_id,
+                                    state.agent_mode,
+                                    state.fingerprint,
+                                )
+                                .await?;
+                            let record = state
+                                .oplog
+                                .upload_payload_owned(AwaitedRpcRecord::Bound { binding })
+                                .await
+                                .map_err(WorkerExecutorError::runtime)?;
                             let index = state
                                 .oplog
-                                .add(OplogEntry::awaited_rpc(OplogPayload::Inline(Box::new(
-                                    AwaitedRpcRecord::Bound { binding },
-                                ))))
-                                .await?;
+                                .add(OplogEntry::awaited_rpc(record))
+                                .await
+                                .inspect_err(|error| state.retire_if_fenced(error))?;
                             state
                                 .commit_and_update_state(CommitLevel::Always, None)
                                 .await?;
@@ -1129,16 +1200,20 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                             let reservation_index = grant.reservation_index;
                             drop(status);
                             if let Some(reservation_index) = reservation_index {
+                                let record = state
+                                    .oplog
+                                    .upload_payload_owned(AwaitedRpcRecord::Observed {
+                                        invocation_id: id,
+                                        reservation_index,
+                                        output: output.clone(),
+                                    })
+                                    .await
+                                    .map_err(WorkerExecutorError::runtime)?;
                                 state
                                     .oplog
-                                    .add(OplogEntry::awaited_rpc(OplogPayload::Inline(Box::new(
-                                        AwaitedRpcRecord::Observed {
-                                            invocation_id: id,
-                                            reservation_index,
-                                            output: output.clone(),
-                                        },
-                                    ))))
-                                    .await?;
+                                    .add(OplogEntry::awaited_rpc(record))
+                                    .await
+                                    .inspect_err(|error| state.retire_if_fenced(error))?;
                                 state
                                     .commit_and_update_state(CommitLevel::Always, None)
                                     .await?;
@@ -1970,6 +2045,22 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
     pub async fn status(&self) -> Arc<AgentStatusRecord> {
         self.commit
             .run_status_job(|done| StatusJob::Status { done })
+            .await
+    }
+
+    pub(super) async fn revert(
+        &self,
+        expected_tail: OplogIndex,
+        entries: Vec<crate::services::oplog::DurableStreamOplogRecord>,
+        pending_cancellation: bool,
+    ) -> Result<(), WorkerExecutorError> {
+        self.commit
+            .run_status_job(|done| StatusJob::Revert {
+                expected_tail,
+                entries,
+                pending_cancellation,
+                done,
+            })
             .await
     }
 
