@@ -206,14 +206,16 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
           timestamp = ts(),
           invocationId = invocationUuidJs,
           error = "method gave up",
-          startIndex = js.BigInt("17")
+          startIndex = js.BigInt("17"),
+          awaitsSettlement = true
         )
       )
       val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.AgentInvocationFailed]
       assertTrue(
         parsed.params.invocationId == invocationUuid,
         parsed.params.error == "method gave up",
-        parsed.params.startIndex == BigInt(17)
+        parsed.params.startIndex == BigInt(17),
+        parsed.params.awaitsSettlement
       )
     },
     test("AgentInvocationSettled with invocation ID and consumed fuel from dynamic") {
@@ -465,7 +467,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
             `val` = js.Dynamic.literal(output = sampleTypedJs)
           ),
           consumedFuel = js.BigInt("1000"),
-          componentRevision = js.BigInt("1")
+          componentRevision = js.BigInt("1"),
+          awaitsSettlement = true
         )
       )
       val parsed = OplogEntry.fromJs(raw)
@@ -475,7 +478,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         c.params.response.isDefined == true,
         c.params.response.map(_.value).contains(SchemaValue.S32Value(42)),
         c.params.consumedFuel == 1000L,
-        c.params.invocationId == invocationUuid
+        c.params.invocationId == invocationUuid,
+        c.params.awaitsSettlement
       )
     },
     test("AgentInvocationFinished without response from dynamic (manual-update result)") {
@@ -486,13 +490,15 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
           invocationId = invocationUuidJs,
           result = js.Dynamic.literal(tag = "manual-update"),
           consumedFuel = js.BigInt("0"),
-          componentRevision = js.BigInt("1")
+          componentRevision = js.BigInt("1"),
+          awaitsSettlement = false
         )
       )
       val parsed = OplogEntry.fromJs(raw)
       assertTrue(
         parsed.isInstanceOf[OplogEntry.AgentInvocationFinished],
-        parsed.asInstanceOf[OplogEntry.AgentInvocationFinished].params.response == None
+        parsed.asInstanceOf[OplogEntry.AgentInvocationFinished].params.response == None,
+        !parsed.asInstanceOf[OplogEntry.AgentInvocationFinished].params.awaitsSettlement
       )
     },
     test("HostCall from dynamic") {

@@ -1803,6 +1803,7 @@ fn agent_invocation_finished_serialization_poem_serde_equivalence() {
         method_name: Some("test".to_string()),
         consumed_fuel: 100,
         component_revision: ComponentRevision::INITIAL,
+        awaits_settlement: true,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -1912,6 +1913,7 @@ fn agent_invocation_failed_contract_roundtrips() {
         invocation_id,
         error: "method gave up".into(),
         start_index: OplogIndex::from_u64(17),
+        awaits_settlement: true,
     });
     assert_eq!(
         serde_json::from_str::<PublicOplogEntry>(&public.to_json_string()).unwrap(),
@@ -2600,6 +2602,7 @@ fn invocation_terminals_carry_their_invocation_id_through_public_roundtrips() {
         method_name: None,
         consumed_fuel: 7,
         component_revision: ComponentRevision::INITIAL,
+        awaits_settlement: true,
     });
     let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
         finished.clone().try_into().unwrap();

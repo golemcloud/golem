@@ -3338,6 +3338,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 100,
             component_revision: ComponentRevision::new(1).unwrap(),
+            awaits_settlement: true,
         }),
         PublicOplogEntry::Suspend(SuspendParams {
             timestamp: timestamp(),
@@ -3357,6 +3358,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             invocation_id: InvocationId(Uuid::from_u128(7)),
             error: "method error".to_string(),
             start_index: OplogIndex::from_u64(2),
+            awaits_settlement: false,
         }),
         PublicOplogEntry::AgentInvocationSettled(AgentInvocationSettledParams {
             timestamp: timestamp(),
@@ -3660,6 +3662,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 101,
             component_revision: ComponentRevision::new(4).unwrap(),
+            awaits_settlement: true,
         }),
         PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
             timestamp: timestamp(),
@@ -3703,6 +3706,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 102,
             component_revision: ComponentRevision::new(5).unwrap(),
+            awaits_settlement: false,
         }),
         PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
             timestamp: timestamp(),
@@ -3713,6 +3717,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 103,
             component_revision: ComponentRevision::new(6).unwrap(),
+            awaits_settlement: true,
         }),
         PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
             timestamp: timestamp(),
@@ -3721,6 +3726,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             method_name: Some("generated-method".to_string()),
             consumed_fuel: 104,
             component_revision: ComponentRevision::new(7).unwrap(),
+            awaits_settlement: false,
         }),
         PublicOplogEntry::PendingUpdate(PendingUpdateParams {
             timestamp: timestamp(),

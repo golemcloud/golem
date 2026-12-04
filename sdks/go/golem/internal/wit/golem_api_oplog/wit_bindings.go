@@ -452,6 +452,10 @@ type AgentInvocationFailedParameters struct {
 	InvocationId golem_core_types.Uuid
 	Error        string
 	StartIndex   uint64
+	// The error was recorded at the export's return: the invocation's background work
+	// drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+	// When false, this entry closes the invocation.
+	AwaitsSettlement bool
 }
 
 type AgentInvocationSettledParameters struct {
@@ -1361,6 +1365,10 @@ type AgentInvocationFinishedParameters struct {
 	MethodName        witTypes.Option[string]
 	ConsumedFuel      int64
 	ComponentRevision uint64
+	// The result was recorded at the export's return: the invocation's background work
+	// drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+	// When false, this entry closes the invocation.
+	AwaitsSettlement bool
 }
 
 type PendingAgentInvocationParameters struct {
@@ -5606,7 +5614,7 @@ func wasm_lift_1_t381(src unsafe.Pointer) AgentInvocationFinishedParameters {
 		panic("unreachable")
 	}
 
-	return AgentInvocationFinishedParameters{Timestamp: result, InvocationId: result0, Result: result1, MethodName: option, ConsumedFuel: *(*int64)(unsafe.Add(unsafe.Pointer(src), (40 + 16*4))), ComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (48 + 16*4))))}
+	return AgentInvocationFinishedParameters{Timestamp: result, InvocationId: result0, Result: result1, MethodName: option, ConsumedFuel: *(*int64)(unsafe.Add(unsafe.Pointer(src), (40 + 16*4))), ComponentRevision: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (48 + 16*4)))), AwaitsSettlement: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (56 + 16*4)))) != 0)}
 }
 
 //go:noinline
@@ -5636,7 +5644,7 @@ func wasm_lift_1_t283(src unsafe.Pointer) AgentInvocationFailedParameters {
 	result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 16))
 	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 32))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (32 + 1*4))))
 
-	return AgentInvocationFailedParameters{Timestamp: result, InvocationId: result0, Error: value1, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (32 + 2*4))))}
+	return AgentInvocationFailedParameters{Timestamp: result, InvocationId: result0, Error: value1, StartIndex: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (32 + 2*4)))), AwaitsSettlement: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (40 + 2*4)))) != 0)}
 }
 
 //go:noinline
