@@ -120,7 +120,7 @@ For manual testing in temporary apps, pass `0` directly as `golem server run` fl
 rm -f .golem/ports.json
 ```
 
-Then start the server:
+Start the server only if `rm` exits with status 0:
 
 ```shell
 golem server run \
