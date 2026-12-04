@@ -22,6 +22,10 @@ pub(all) enum ValueTypeKind {
   Record(Array[(String, ParamType)])
   SimpleEnum(Array[ValueCase])
   VariantEnum(Array[(ValueCase, VariantPayload)])
+  UnionEnum(
+    Array[(ValueCase, VariantPayload)],
+    Array[(String, String, String?)],
+  )
 }
 
 ///|
@@ -118,6 +122,7 @@ pub fn parse_value_types(
         TopTypeDef(type_decl) => {
           let mut is_schema = false
           let inline = Ref(false)
+          let selected_kind : Ref[String?] = Ref(None)
           let attr_arr = type_decl.attrs.to_array()
           for attr in attr_arr {
             match derive_props(attr, "golem_schema") {
@@ -127,6 +132,8 @@ pub fn parse_value_types(
                   match prop {
                     @attribute.Prop::Labeled("inline", Bool(value)) =>
                       inline.val = value
+                    @attribute.Prop::Labeled("kind", String(value)) if selected_kind.val
+                      is None => selected_kind.val = Some(value)
                     _ =>
                       raise AgentParseError(
                         "Malformed or unknown #derive.golem_schema property on '\{type_decl.tycon}'",
@@ -139,13 +146,17 @@ pub fn parse_value_types(
           }
           if is_schema {
             let name = type_decl.tycon
-            let kind = parse_type_desc(name, type_decl.components)
+            let kind = parse_type_desc(
+              name,
+              type_decl.components,
+              selected_kind.val,
+            )
             if inline.val && kind is Record(_) {
               raise AgentParseError(
                 "#derive.golem_schema(inline=true) is only supported on enums",
               )
             }
-            if inline.val && kind is VariantEnum(_) {
+            if inline.val && (kind is VariantEnum(_) || kind is UnionEnum(_, _)) {
               raise AgentParseError(
                 "#derive.golem_schema(inline=true) is only supported on unit-case enums",
               )
@@ -167,9 +178,13 @@ pub fn parse_value_types(
 fn parse_type_desc(
   name : String,
   desc : @syntax.TypeDesc,
+  selected_kind : String?,
 ) -> ValueTypeKind raise AgentParseError {
   match desc {
     Record(fields~) => {
+      if selected_kind is Some(_) {
+        raise AgentParseError("The schema kind can only be selected on an enum")
+      }
       let result : Array[(String, ParamType)] = []
       let field_arr = fields.to_array()
       for field in field_arr {
@@ -181,6 +196,7 @@ fn parse_type_desc(
     }
     Variant(constrs) => {
       let cases : Array[(ValueCase, VariantPayload)] = []
+      let rules : Array[(String, String, String?)] = []
       let constr_arr = constrs.to_array()
       for constr in constr_arr {
         let source_name = constr.name.name
@@ -214,6 +230,46 @@ fn parse_type_desc(
           }
         }
         let payload = parse_constr_payload(source_name, constr.args)
+        let rule : Ref[(String, String, String?)?] = Ref(None)
+        for attr in constr.attrs {
+          if derive_props(attr, "union_case") is Some(props) {
+            let literal : Ref[String?] = Ref(None)
+            let selection : Ref[(String, String)?] = Ref(None)
+            for prop in props {
+              match prop_string(prop) {
+                Some((Some("literal"), value)) if literal.val is None =>
+                  literal.val = Some(value)
+                Some((Some(key), value)) if selection.val is None &&
+                  [
+                    "prefix", "suffix", "contains", "regex", "field_equals", "field_absent",
+                  ].contains(key) => selection.val = Some((key, value))
+                _ =>
+                  raise AgentParseError(
+                    "Malformed #derive.union_case on '\{source_name}'",
+                  )
+              }
+            }
+            guard selection.val is Some((key, value)) && rule.val is None else {
+              raise AgentParseError(
+                "Each Union case requires exactly one discriminator rule",
+              )
+            }
+            if literal.val is Some(_) && key != "field_equals" {
+              raise AgentParseError("literal requires field_equals")
+            }
+            rule.val = Some((key, value, literal.val))
+          }
+        }
+        if selected_kind == Some("union") {
+          guard rule.val is Some(value) && !(payload is VariantPayload::None) else {
+            raise AgentParseError(
+              "Each Union case requires a body and #derive.union_case",
+            )
+          }
+          rules.push(value)
+        } else if rule.val is Some(_) {
+          raise AgentParseError("#derive.union_case requires kind=\"union\"")
+        }
         cases.push(
           (
             { source_name, name: case_name.val.unwrap_or(source_name), },
@@ -231,7 +287,16 @@ fn parse_type_desc(
           }
         }
       }
-      if all_unit {
+      if selected_kind == Some("union") {
+        return UnionEnum(cases, rules)
+      }
+      if selected_kind is Some(kind) && kind != "enum" && kind != "variant" {
+        raise AgentParseError("Unknown schema kind '\{kind}'")
+      }
+      if selected_kind == Some("enum") && !all_unit {
+        raise AgentParseError("An explicit Enum cannot have payloads")
+      }
+      if all_unit && selected_kind != Some("variant") {
         let names : Array[ValueCase] = []
         for pair in cases {
           names.push(pair.0)
@@ -319,7 +384,7 @@ fn validate_no_multimodal_in_value_kind(
         check(f.0, f.1)
       }
     SimpleEnum(_) => ()
-    VariantEnum(cases) =>
+    VariantEnum(cases) | UnionEnum(cases, _) =>
       for c in cases {
         match c.1 {
           None => ()
@@ -353,7 +418,7 @@ fn validate_no_live_value_in_value_kind(
         check(f.0, f.1)
       }
     SimpleEnum(_) => ()
-    VariantEnum(cases) =>
+    VariantEnum(cases) | UnionEnum(cases, _) =>
       for c in cases {
         match c.1 {
           None => ()

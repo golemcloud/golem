@@ -17,6 +17,7 @@ import {
 } from '../src/internal/schema-model';
 import { SchemaRef, SchemaRenderError, type JsonValue } from '../src/schema/ref';
 import { fromCanonicalJson } from '../src/schema/render';
+import { validateSchemaGraph } from '../src/internal/schema-model/validation';
 
 interface ConformanceCase {
   id: string;
@@ -29,6 +30,11 @@ interface ConformanceCase {
 }
 
 interface ConformanceCorpus {
+  metadataExamples: {
+    valid: string[];
+    invalid: string[];
+    paired: { child: string[]; field: string[]; accepted: boolean; childFirst?: JsonValue }[];
+  };
   version: string;
   schemaKinds: string[];
   restrictionKinds: string[];
@@ -38,7 +44,7 @@ interface ConformanceCorpus {
 
 const corpus = JSON.parse(
   readFileSync(
-    new URL('../../../../../test-data/reflection-conformance/v1.json', import.meta.url),
+    new URL('../../../../../test-data/schema-conformance/model-v1.json', import.meta.url),
     'utf8',
   ),
 ) as ConformanceCorpus;
@@ -314,6 +320,49 @@ function executeCase(testCase: ConformanceCase): void {
 }
 
 describe('reflection conformance corpus', () => {
+  it('validates both child and field examples before preserving child precedence', () => {
+    for (const pair of corpus.metadataExamples.paired) {
+      const graph = {
+        defs: new Map(),
+        root: t.record([
+          field('name', schemaType({ tag: 'string' }, { aliases: [], examples: pair.child }), {
+            aliases: [],
+            examples: pair.field,
+          }),
+        ]),
+      };
+      expect(validateSchemaGraph(graph).length === 0).toBe(pair.accepted);
+      const render = () => new SchemaRef(graph).toJsonSchema();
+      if (!pair.accepted) expect(render).toThrow();
+      else expect(render()).toHaveProperty('properties.name.examples', pair.childFirst);
+    }
+  });
+  it('rejects malformed metadata examples and preserves valid JSON values', () => {
+    for (const [examples, accepted] of [
+      [corpus.metadataExamples.valid, true],
+      [corpus.metadataExamples.invalid, false],
+    ] as const) {
+      for (const example of examples) {
+        const metadata = { aliases: [], examples: [example] };
+        for (const root of [
+          schemaType({ tag: 'string' }, metadata),
+          t.record([field('name', t.string(), metadata)]),
+        ]) {
+          const graph = { defs: new Map(), root };
+          expect(validateSchemaGraph(graph).length === 0).toBe(accepted);
+          const render = () => new SchemaRef(graph).toJsonSchema();
+          if (!accepted) expect(render).toThrow();
+          else {
+            const rendered = render() as {
+              examples: JsonValue;
+              properties?: { name: { examples: JsonValue } };
+            };
+            expect((rendered.properties?.name ?? rendered).examples).toEqual([JSON.parse(example)]);
+          }
+        }
+      }
+    }
+  });
   it('has a valid version, unique declared case IDs, and recognized operations', () => {
     expect(corpus.version).toBe('1.0.0');
     const ids = corpus.cases.map((testCase) => testCase.id);

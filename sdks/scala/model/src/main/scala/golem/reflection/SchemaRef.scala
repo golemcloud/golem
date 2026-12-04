@@ -22,7 +22,7 @@ import scala.util.control.NonFatal
 final case class SchemaIssue(message: String, path: List[String] = Nil)
 
 /**
- * A schema root in a schema graph. A schema whose root is a record may carry
+ * A host-independent schema root in a schema graph. A record root may carry
  * JSON defaults for root fields: its JSON surface (JSON packing, JSON
  * validation and JSON Schema rendering) uses a default when the JSON object
  * omits that field, while its value surface keeps the record unchanged.
@@ -267,7 +267,7 @@ private[reflection] object CanonicalJson {
       case RefType(id)             => graph.defs.get(id).exists(definition => isOption(definition.body, seen + id))
       case _                       => false
     }
-    schema.body match {
+    val rendered = schema.body match {
       case RefType(id)              => Json.Object("$ref" -> Json.String(s"#/$$defs/${id.replace("~", "~0").replace("/", "~1")}"))
       case BoolType                 => typed("boolean")
       case S8Type(r)                => integer(-128, 127, r)
@@ -286,15 +286,17 @@ private[reflection] object CanonicalJson {
       case RecordType(recordFields) =>
         Json.Object(
           "type"       -> Json.String("object"),
-          "properties" -> Json.Object(recordFields.map(field => field.name -> schemaJson(graph, field.body)): _*),
-          "required"   -> Json.Array(
+          "properties" -> Json.Object(
+            recordFields.map(field => field.name -> withExamples(schemaJson(graph, field.body), field.metadata)): _*
+          ),
+          "required" -> Json.Array(
             recordFields.filterNot(field => isOption(field.body)).map(field => Json.String(field.name)): _*
           ),
           "additionalProperties" -> Json.Boolean(false)
         )
       case VariantType(cases) =>
         Json.Object("oneOf" -> Json.Array(cases.map { entry =>
-          entry.payload match {
+          val renderedCase = entry.payload match {
             case None          => Json.Object("const" -> Json.String(entry.name))
             case Some(payload) =>
               Json.Object(
@@ -304,6 +306,7 @@ private[reflection] object CanonicalJson {
                 "additionalProperties" -> Json.Boolean(false)
               )
           }
+          withExamples(renderedCase, entry.metadata)
         }: _*))
       case EnumType(cases)  => typed("string", "enum" -> Json.Array(cases.map(Json.String): _*))
       case FlagsType(names) =>
@@ -418,12 +421,34 @@ private[reflection] object CanonicalJson {
         )
       case UnionType(branches) =>
         Json.Object("oneOf" -> Json.Array(branches.map { branch =>
-          Json.Object("allOf" -> Json.Array(schemaJson(graph, branch.body), discriminatorJson(branch.discriminator)))
+          withExamples(
+            Json.Object("allOf" -> Json.Array(schemaJson(graph, branch.body), discriminatorJson(branch.discriminator))),
+            branch.metadata
+          )
         }: _*))
       case SecretType(_) | QuotaTokenType(_) | PermissionCardType(_) | FutureType(_) | StreamType(_) =>
         Json.Object("not" -> Json.Object())
     }
+    withExamples(rendered, schema.metadata)
   }
+
+  private def withExamples(rendered: Json, metadata: MetadataEnvelope): Json =
+    if (metadata.examples.isEmpty) rendered
+    else
+      Json.Object(
+        fields(rendered)
+          .updated(
+            "examples",
+            Json.Array(
+              metadata.examples.map(text =>
+                NativeJson
+                  .parse(text)
+                  .fold(error => throw new IllegalArgumentException(s"invalid JSON example: $error"), identity)
+              ): _*
+            )
+          )
+          .toList: _*
+      )
 
   private def discriminatorJson(rule: DiscriminatorRule): Json = {
     def regexLiteral(value: String): String =

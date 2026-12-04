@@ -2710,7 +2710,7 @@ fn reflection_corpus_drives_generated_runtime_wire_regressions() {
         &std::fs::read_to_string(
             workspace_root()
                 .unwrap()
-                .join("test-data/reflection-conformance/v1.json"),
+                .join("test-data/schema-conformance/model-v1.json"),
         )
         .unwrap(),
     )

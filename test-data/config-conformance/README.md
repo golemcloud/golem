@@ -4,6 +4,24 @@
 generated from an SDK, extracted metadata or the resolver. A producer must match
 these expectations, not regenerate them to match its output.
 
+## Schema values through manifest config
+
+Ordinary data types belong to the [schema conformance corpora](../schema-conformance/README.md).
+The CLI is a config-specific consumer of their `types-v1.json` vectors. It loads
+each authored YAML value through `Application::from_yaml_str` as an agent's config
+field, compares it with canonical JSON, and resolves both through the config
+resolver. Invalid values must also fail config resolution. Generic schema
+validation, JSON decoding and structural expectations run in `golem-schema`.
+
+Run this consumer from the repository root:
+
+```sh
+cargo test -p golem-cli --lib -- schema_type_corpus_resolves_manifest_config --report-time
+```
+
+Config projection or resolution does not qualify an SDK's ordinary schema API.
+These local checks do not build or invoke SDK guests or make HTTP requests.
+
 ## Executable static contract
 
 `schemas` uses the native `SchemaGraph` and `AgentConfigDeclarationSchema` JSON
@@ -34,14 +52,17 @@ From the repository root, run:
 
 ```sh
 cargo test -p golem-cli --lib -- model::config::conformance --report-time
-RUST_MIN_STACK=33554432 cargo test -p golem-worker-executor-tests --test integration -- static_config_defaults_and_creation_overrides_survive_reconstruction --report-time
+RUST_MIN_STACK=33554432 cargo test -p golem-worker-executor-tests --test integration -- static_config_defaults_and_creation_overrides_survive_reconstruction rust_static_corpus_values_survive_reconstruction --report-time
 ```
 
 The CLI runner checks all static cases and compares actual guest metadata
 with the reference graph using cross-graph type equivalence. The executor test
 deploys that component, reads through the guest host API, destroys and recreates
 the executor over the same storage, and checks the static result and settled
-oplog. Neither test builds components or launches external tools.
+oplog. The executor corpus test supplies independently expected resolved values
+for the fields present in the layers and leaves absent fields to metadata
+defaults. Manifest resolution and rejected inputs belong to the CLI runner.
+Neither test builds components or launches external tools.
 
 ## Source forms are not managed runtime acceptance
 

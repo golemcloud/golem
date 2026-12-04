@@ -31,6 +31,7 @@ import {
   RemoteOutputError,
 } from '../src/client';
 import { compileSchema } from '../src/schema/adapter';
+import { SchemaRef } from '../src/schema/ref';
 import type { StandardSchemaV1 } from '../src/schema/standardSchema';
 import { s } from '../src/schema/markers';
 import { Uuid } from '../src/uuid';
@@ -42,6 +43,7 @@ import { AgentInitiatorRegistry } from '../src/internal/registry/agentInitiatorR
 import {
   schemaValueFromWit,
   schemaValueToWit,
+  typedSchemaValueFromWit,
   typedSchemaValueToWit,
   v,
   validateSchemaRoot,
@@ -222,9 +224,9 @@ describe('Zod walker', () => {
     const nullable = compileSchema(z.number().nullable());
     expect(nullable.fromValue(nullable.toValue(null))).toBeNull();
 
-    const nested = compileSchema(z.number().nullable().optional());
-    expect(nested.fromValue(nested.toValue(undefined))).toBeUndefined();
-    expect(nested.fromValue(nested.toValue(null))).toBeNull();
+    const nullish = compileSchema(z.number().nullable().optional());
+    expect(nullish.toValue(null)).toEqual({ tag: 'option', value: undefined });
+    expect(nullish.fromValue(nullish.toValue(null))).toBeUndefined();
     // `.default()` is transparent at the wire level.
     expect(compileSchema(z.number().int().default(1)).graph.root.body).toMatchObject({
       tag: 'f64',
@@ -302,34 +304,26 @@ describe('Zod walker', () => {
     expect(du.fromValue(du.toValue(b))).toEqual(b);
   });
 
-  it('maps a plain (non-discriminated) union to a variant and round-trips by case', () => {
-    const u = compileSchema(z.union([z.string(), z.number(), z.boolean()]));
-    expect(u.graph.root.body).toMatchObject({ tag: 'variant' });
-    // Auto-named cases, structurally compatible with a discriminated union.
-    expect(
-      (u.graph.root.body as { tag: 'variant'; cases: { name: string }[] }).cases.map((c) => c.name),
-    ).toEqual(['case0', 'case1', 'case2']);
-    // Encode by structural disambiguation; decode by caseIndex.
-    for (const [val, idx] of [['hi', 0] as const, [5, 1] as const, [true, 2] as const]) {
-      expect(u.toValue(val)).toMatchObject({ tag: 'variant', caseIndex: idx });
-      expect(u.fromValue(u.toValue(val))).toEqual(val);
-    }
+  it('rejects unnamed primitive sums', () => {
+    expect(() => compileSchema(z.union([z.string(), z.number(), z.boolean()]))).toThrow(
+      /explicit|names/,
+    );
   });
 
-  it('picks the right union-of-objects case by structure', () => {
-    const u = compileSchema(z.union([z.object({ a: z.string() }), z.object({ b: z.number() })]));
-    expect(u.graph.root.body).toMatchObject({ tag: 'variant' });
-    const va = { a: 'x' };
-    const vb = { b: 7 };
-    expect(u.toValue(va)).toMatchObject({ tag: 'variant', caseIndex: 0 });
-    expect(u.fromValue(u.toValue(va))).toEqual(va);
-    expect(u.toValue(vb)).toMatchObject({ tag: 'variant', caseIndex: 1 });
-    expect(u.fromValue(u.toValue(vb))).toEqual(vb);
+  it('rejects object sums without distinct literal names', () => {
+    expect(() =>
+      compileSchema(z.union([z.object({ a: z.string() }), z.object({ b: z.number() })])),
+    ).toThrow(/explicit|names/);
   });
 
   it('throws a clear error when no union member accepts the value', () => {
-    const u = compileSchema(z.union([z.string(), z.number()]));
-    expect(() => u.toValue(true)).toThrow(/no ?.*member accepts|none matched/i);
+    const u = compileSchema(
+      z.discriminatedUnion('kind', [
+        z.object({ kind: z.literal('text'), value: z.string() }),
+        z.object({ kind: z.literal('count'), value: z.number() }),
+      ]),
+    );
+    expect(() => u.toValue({ kind: 'other' })).toThrow(/unknown.*case/i);
   });
 
   it('rejects non-Standard-Schema values', () => {
@@ -707,11 +701,12 @@ describe('numeric restrictions', () => {
   });
 
   it('z.number() publishes the tightest inclusive bounds', () => {
-    const body = compileSchema(z.number().min(5).min(2).max(3).max(9)).graph.root.body as {
+    expect(() => compileSchema(z.number().min(5).max(3))).toThrow(/invalid-numeric-restriction/);
+    const body = compileSchema(z.number().min(5).min(2).max(8).max(9)).graph.root.body as {
       restrictions?: { min?: unknown; max?: unknown };
     };
     expect(body.restrictions?.min).toEqual(f64(5));
-    expect(body.restrictions?.max).toEqual(f64(3));
+    expect(body.restrictions?.max).toEqual(f64(8));
   });
 
   it('plain z.number() has no restrictions', () => {
@@ -1308,6 +1303,63 @@ describe('RPC client', () => {
     await def.client.create({}, { config: {} });
 
     expect(vi.mocked(WasmRpc.create).mock.calls.at(-1)![2].agentConfig).toEqual([]);
+  });
+
+  it('accepts native creation override names and emits canonical paths and record fields', async () => {
+    const def = defineAgent({
+      name: 'NativeConfigOverrideAgent',
+      id: {},
+      config: {
+        max_chars: s.u32(),
+        display_record: z.object({ display_name: z.string(), display_limit: s.u32() }),
+        nested_group: z.object({ min_chars: s.u32(), api_key: s.secret(z.string()) }),
+      },
+      methods: {},
+    });
+
+    await def.client.create(
+      {},
+      {
+        config: {
+          nested_group: { min_chars: 0 },
+          display_record: { display_name: 'native record', display_limit: 13 },
+          max_chars: 7,
+        },
+      },
+    );
+
+    const entries = vi.mocked(WasmRpc.create).mock.calls.at(-1)![2].agentConfig;
+    expect(
+      entries.map((entry) => {
+        const { graph, value } = typedSchemaValueFromWit(entry.value);
+        return { path: entry.path, value: new SchemaRef(graph).unpackJson(value) };
+      }),
+    ).toEqual([
+      { path: ['maxChars'], value: 7 },
+      { path: ['displayRecord'], value: { displayName: 'native record', displayLimit: 13 } },
+      { path: ['nestedGroup', 'minChars'], value: 0 },
+    ]);
+    await expect(
+      def.client.create(
+        {},
+        {
+          config: { display_record: { display_name: 'incomplete' } } as never,
+        },
+      ),
+    ).rejects.toThrow();
+    await expect(def.client.create({}, { config: { maxChars: 8 } as never })).rejects.toThrow(
+      "Unknown config path 'maxChars'",
+    );
+    await expect(
+      def.client.create(
+        {},
+        {
+          config: {
+            nested_group: { api_key: 'blocked' },
+          } as never,
+        },
+      ),
+    ).rejects.toThrow("Cannot override secret config field 'nestedGroup.apiKey'");
   });
 
   it('rejects undeclared config override paths before creating the RPC', async () => {

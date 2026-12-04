@@ -317,3 +317,446 @@ fn quantity_schema_round_trip() {
 fn quantity_rejects_disallowed_unit() {
     assert!(Quantity::<TestBytes>::new(1, 0, "kg").is_err());
 }
+
+mod schema_type_conformance {
+    use super::{
+        FromSchema, IntoSchema, Schema, decode_typed_schema_value, encode_typed_schema_value,
+        try_into_schema_graph,
+    };
+    use golem_rust::schema::render::{from_untrusted_json_value, to_json_value};
+    use golem_rust::schema::validation::{is_equivalent_cross_graph, validate_value};
+    use golem_rust::schema::wit::direct::{self, FromWire, IntoWire, WireSchema};
+    use golem_rust::{SchemaGraph, SchemaType, SchemaValue};
+    use serde::Deserialize;
+    use serde_json::Value;
+    use std::collections::{BTreeMap, BTreeSet};
+    use test_r::test;
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(rename_all = "camelCase")]
+    enum Delivery {
+        Disabled,
+        Mail { address: String },
+        Retry(u32),
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    struct Mail {
+        kind: String,
+        address: String,
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(rename_all = "camelCase")]
+    struct Queue {
+        kind: String,
+        queue_name: String,
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(union, rename_all = "camelCase")]
+    enum DeliveryUnion {
+        #[schema(field_equals(field = "kind", literal = "mail"))]
+        Mail(Mail),
+        #[schema(field_equals(field = "kind", literal = "queue"))]
+        Queue(Queue),
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(rename_all = "camelCase")]
+    enum Enabled {
+        Disabled,
+        Enabled,
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(kind = "variant", rename_all = "camelCase")]
+    enum UnitVariant {
+        Disabled,
+        Enabled,
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(rename_all = "camelCase")]
+    enum PayloadVariant {
+        None,
+        Scalar(i32),
+        Record { value: i32 },
+        EmptyRecord {},
+        EmptyTuple(()),
+        Tuple((i32,)),
+        Pair(i32, String),
+        Other(i32),
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    struct NestedMail {
+        kind: String,
+        delivery: Delivery,
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(union, rename_all = "camelCase")]
+    enum NestedUnion {
+        #[schema(field_equals(field = "kind", literal = "mail"))]
+        Mail(NestedMail),
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(rename_all = "camelCase")]
+    struct Node {
+        display_name: String,
+        next: Option<Box<Node>>,
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(rename_all = "camelCase")]
+    struct Settings {
+        display_name: String,
+        delivery: Delivery,
+        fallback: Option<DeliveryUnion>,
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(union, rename_all = "camelCase")]
+    enum Prefix {
+        #[schema(prefix = "mail:")]
+        Mail(String),
+        #[schema(prefix = "queue:")]
+        Queue(String),
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(union, rename_all = "camelCase")]
+    enum Suffix {
+        #[schema(suffix = ".queue")]
+        Queue(String),
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(union, rename_all = "camelCase")]
+    enum Contains {
+        #[schema(contains = ":cache:")]
+        Cache(String),
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(union, rename_all = "camelCase")]
+    enum Regex {
+        #[schema(regex = "^job-[0-9]+$")]
+        Job(String),
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(union, rename_all = "camelCase")]
+    enum Overlap {
+        #[schema(regex = "^mail:.*$")]
+        Mail(String),
+        #[schema(suffix = ".queue")]
+        Queue(String),
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    struct Configured {
+        timeout: Option<u32>,
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    struct Inherited {}
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(union, rename_all = "camelCase")]
+    enum Presence {
+        #[schema(field_equals(field = "timeout"))]
+        Configured(Configured),
+        #[schema(field_absent = "timeout")]
+        Inherited(Inherited),
+    }
+
+    #[derive(Deserialize)]
+    struct Corpus {
+        version: u32,
+        defs: Vec<golem_rust::schema::SchemaTypeDef>,
+        types: BTreeMap<String, SchemaType>,
+        values: Vec<Case>,
+        errors: Vec<ErrorCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct Case {
+        id: String,
+        #[serde(rename = "type")]
+        type_name: String,
+        json: Value,
+        wire: Value,
+    }
+
+    #[derive(Deserialize)]
+    struct ErrorCase {
+        id: String,
+        #[serde(rename = "type")]
+        type_name: String,
+        json: Value,
+    }
+
+    fn structural_value(mut wire: Value) -> SchemaValue {
+        // REST quotes wide integers; SchemaValue's internal serde form uses numbers.
+        fn restore_integers(value: &mut Value) {
+            match value {
+                Value::Object(fields) => {
+                    if matches!(
+                        fields.get("kind").and_then(Value::as_str),
+                        Some("s64" | "u64")
+                    ) {
+                        fields.insert(
+                            "value".into(),
+                            serde_json::from_str(fields["value"].as_str().unwrap()).unwrap(),
+                        );
+                    }
+                    fields.values_mut().for_each(restore_integers);
+                }
+                Value::Array(values) => values.iter_mut().for_each(restore_integers),
+                _ => {}
+            }
+        }
+        restore_integers(&mut wire);
+        serde_json::from_value(wire).unwrap()
+    }
+
+    fn check<
+        T: IntoSchema + FromSchema + WireSchema + IntoWire + FromWire + std::fmt::Debug + PartialEq,
+    >(
+        corpus: &Corpus,
+        id: &str,
+        native: T,
+        checked: &mut BTreeSet<String>,
+    ) {
+        assert!(checked.insert(id.into()), "duplicate native case {id}");
+        let case = corpus.values.iter().find(|case| case.id == id).unwrap();
+        let expected_graph = SchemaGraph {
+            defs: corpus.defs.clone(),
+            root: corpus.types[&case.type_name].clone(),
+        };
+        let graph = try_into_schema_graph::<T>().unwrap();
+        assert!(
+            is_equivalent_cross_graph(&graph, &graph.root, &expected_graph, &expected_graph.root),
+            "{id}: native schema differs from the common contract"
+        );
+        let direct_graph = golem_rust::decode_schema_graph(&direct::schema::<T>()).unwrap();
+        assert!(
+            is_equivalent_cross_graph(
+                &direct_graph,
+                &direct_graph.root,
+                &expected_graph,
+                &expected_graph.root
+            ),
+            "{id}: direct WIT schema differs from the common contract"
+        );
+        let expected_value = structural_value(case.wire.clone());
+        let encoded = native.to_value();
+        assert_eq!(
+            encoded, expected_value,
+            "{id}: independently specified value"
+        );
+        assert_eq!(
+            golem_rust::decode_schema_value(direct::encode(&native).unwrap()).unwrap(),
+            expected_value,
+            "{id}: direct WIT encoding"
+        );
+        assert_eq!(
+            direct::decode::<T>(golem_rust::encode_schema_value(&expected_value).unwrap()).unwrap(),
+            native,
+            "{id}: direct WIT decoding"
+        );
+        validate_value(&graph, &graph.root, &encoded).unwrap();
+        assert_eq!(
+            to_json_value(&graph, &graph.root, &encoded).unwrap(),
+            case.json,
+            "{id}"
+        );
+        let decoded = from_untrusted_json_value(&graph, &graph.root, &case.json).unwrap();
+        assert_eq!(decoded, encoded, "{id}: structural value");
+        assert_eq!(
+            T::from_value(&decoded).unwrap(),
+            native,
+            "{id}: native value"
+        );
+        for error in corpus
+            .errors
+            .iter()
+            .filter(|error| error.type_name == case.type_name)
+        {
+            assert!(
+                from_untrusted_json_value(&graph, &graph.root, &error.json).is_err(),
+                "{}: accepted invalid corpus value",
+                error.id
+            );
+        }
+
+        let typed = golem_rust::TypedSchemaValue::new(graph, encoded);
+        let wire = encode_typed_schema_value(&typed).unwrap();
+        let received = decode_typed_schema_value(&wire).unwrap();
+        assert_eq!(
+            T::from_value(received.value()).unwrap(),
+            native,
+            "{id}: WIT value"
+        );
+        assert!(
+            is_equivalent_cross_graph(
+                received.graph(),
+                received.root_type(),
+                &expected_graph,
+                &expected_graph.root
+            ),
+            "{id}: WIT schema"
+        );
+    }
+
+    #[test]
+    fn schema_type_corpus_matches_native_rust_values() {
+        let corpus: Corpus = serde_json::from_str(include_str!(
+            "../../../../test-data/schema-conformance/types-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(corpus.version, 1);
+        let mut checked = BTreeSet::new();
+        macro_rules! case {
+            ($id:literal, $native:expr) => {
+                check(&corpus, $id, $native, &mut checked)
+            };
+        }
+        case!("bool/false", false);
+        case!("s8/min", -128_i8);
+        case!("s16/max", 32767_i16);
+        case!("s32/min", -2147483648_i32);
+        case!("s64/beyond-js-integer", -9007199254740993_i64);
+        case!("u8/max", 255_u8);
+        case!("u16/max", 65535_u16);
+        case!("u32/max", 4294967295_u32);
+        case!("u64/max", 18446744073709551615_u64);
+        case!("f32/fraction", 1.25_f32);
+        case!("f64/fraction", -19.625_f64);
+        case!("char/unicode", '中');
+        case!("string/yaml-boolean-looking", String::from("true"));
+        case!("string/empty", String::new());
+        case!("variant/unit", Delivery::Disabled);
+        case!(
+            "variant/record",
+            Delivery::Mail {
+                address: "ops@example.test".into()
+            }
+        );
+        case!("variant/zero", Delivery::Retry(0));
+        case!(
+            "union/mail",
+            DeliveryUnion::Mail(Mail {
+                kind: "mail".into(),
+                address: "ops@example.test".into()
+            })
+        );
+        case!(
+            "union/queue",
+            DeliveryUnion::Queue(Queue {
+                kind: "queue".into(),
+                queue_name: "jobs".into()
+            })
+        );
+        case!("enum/second", Enabled::Enabled);
+        case!("unit-variant/second", UnitVariant::Enabled);
+        case!("payload-variant/none", PayloadVariant::None);
+        case!("payload-variant/scalar", PayloadVariant::Scalar(3));
+        case!(
+            "payload-variant/record",
+            PayloadVariant::Record { value: 5 }
+        );
+        case!(
+            "payload-variant/empty-record",
+            PayloadVariant::EmptyRecord {}
+        );
+        case!(
+            "payload-variant/empty-tuple",
+            PayloadVariant::EmptyTuple(())
+        );
+        case!("payload-variant/tuple", PayloadVariant::Tuple((7,)));
+        case!(
+            "payload-variant/pair",
+            PayloadVariant::Pair(-2, "retained".into())
+        );
+        case!("payload-variant/other", PayloadVariant::Other(3));
+        case!(
+            "nested-union/variant",
+            NestedUnion::Mail(NestedMail {
+                kind: "mail".into(),
+                delivery: Delivery::Retry(13),
+            })
+        );
+        case!(
+            "tuple/absent-first-slot",
+            (None::<u32>, String::from("retained"))
+        );
+        case!(
+            "list/optional-slots",
+            vec![Some(Delivery::Disabled), None, Some(Delivery::Retry(7))]
+        );
+        case!("list/empty", Vec::<Option<Delivery>>::new());
+        case!("optional-list/absent", None::<Vec<String>>);
+        case!("optional-list/present-empty", Some(Vec::<String>::new()));
+        case!("map/entry", BTreeMap::from([(String::from("jobs"), 7_u32)]));
+        case!("result/ok", Ok::<String, u32>("ready".into()));
+        case!("result/err", Err::<String, u32>(7));
+        case!(
+            "recursive/finite",
+            Node {
+                display_name: "outer".into(),
+                next: Some(Box::new(Node {
+                    display_name: "inner".into(),
+                    next: None
+                }))
+            }
+        );
+        case!("union/prefix-mail", Prefix::Mail("mail:ops".into()));
+        case!("union/prefix-queue", Prefix::Queue("queue:jobs".into()));
+        case!("union/suffix", Suffix::Queue("jobs.queue".into()));
+        case!(
+            "union/contains",
+            Contains::Cache("app:cache:primary".into())
+        );
+        case!("union/regex", Regex::Job("job-17".into()));
+        case!("union/overlap-mail-only", Overlap::Mail("mail:ops".into()));
+        case!(
+            "union/overlap-queue-only",
+            Overlap::Queue("jobs.queue".into())
+        );
+        case!(
+            "union/presence-null",
+            Presence::Configured(Configured { timeout: None })
+        );
+        case!(
+            "union/presence-zero",
+            Presence::Configured(Configured { timeout: Some(0) })
+        );
+        case!("union/field-absent", Presence::Inherited(Inherited {}));
+        case!(
+            "record/nested-sums",
+            Settings {
+                display_name: "nested".into(),
+                delivery: Delivery::Retry(9),
+                fallback: Some(DeliveryUnion::Queue(Queue {
+                    kind: "queue".into(),
+                    queue_name: "backup".into()
+                }))
+            }
+        );
+
+        // No native flags or fixed-list conversion is provided by the current Rust SDK.
+        // Their host vectors remain in the corpus; this is not full SDK qualification.
+        let host_only = BTreeSet::from(["flags/asymmetric", "fixed-list/positions"]);
+        let expected = corpus
+            .values
+            .iter()
+            .filter(|case| !host_only.contains(case.id.as_str()))
+            .map(|case| case.id.clone())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(checked, expected, "a native corpus case is missing");
+    }
+}

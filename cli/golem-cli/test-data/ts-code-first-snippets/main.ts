@@ -31,9 +31,9 @@ import {
 // Shared schema fragments
 // ---------------------------------------------------------------------------
 
-// `string | number` and its nullable form (`string | number | null`).
-const StringOrNumber = z.union([z.string(), z.number()]);
-const StringOrNumberNullable = StringOrNumber.nullable();
+// Named string/number cases and their optional form.
+const StringOrNumber = s.variant({ text: z.string(), number: z.number() });
+const StringOrNumberOptional = s.option(StringOrNumber);
 
 // The built-in `Multimodal` payload: a list whose elements are either an
 // unstructured-text or unstructured-binary reference.
@@ -50,14 +50,14 @@ const MultimodalAdvanced = s.multimodal([
 ]);
 
 // Return shape of `funOptional` (mirrors the object the handler assembles).
-const FunOptionalReturn = z.object({
-  param1: StringOrNumberNullable,
+const FunOptionalReturn = s.record({
+  param1: StringOrNumberOptional,
   param2: z.string().optional(),
-  param3: StringOrNumber.optional(),
-  param4: StringOrNumber.optional(),
+  param3: s.option(StringOrNumber),
+  param4: s.option(StringOrNumber),
   param5: z.string().optional(),
   param6: z.string().optional(),
-  param7: UnionType.optional(),
+  param7: s.option(UnionType),
 });
 
 // Return shape of `funOptionalQMark`.
@@ -95,26 +95,26 @@ const sharedMethods = {
       objectType: ObjectType,
       resultLike: ResultLike,
       resultLikeWithNoTag: ResultLikeWithNoTag,
-      unionWithNull: StringOrNumberNullable,
+      unionWithNull: StringOrNumberOptional,
       objectWithUnionWithUndefined1: ObjectWithUnionWithUndefined1,
       objectWithUnionWithUndefined2: ObjectWithUnionWithUndefined2,
       objectWithUnionWithUndefined3: ObjectWithUnionWithUndefined3,
       objectWithUnionWithUndefined4: ObjectWithUnionWithUndefined4,
       optionalStringType: z.string().optional(),
-      optionalUnionType: UnionType.optional(),
+      optionalUnionType: s.option(UnionType),
       taggedUnionType: TaggedUnion,
     },
     returns: z.string(),
   }),
   funOptional: method({
     input: {
-      param1: StringOrNumberNullable,
+      param1: StringOrNumberOptional,
       param2: ObjectWithUnionWithUndefined1,
       param3: ObjectWithUnionWithUndefined2,
       param4: ObjectWithUnionWithUndefined3,
       param5: ObjectWithUnionWithUndefined4,
       param6: z.string().optional(),
-      param7: UnionType.optional(),
+      param7: s.option(UnionType),
     },
     returns: FunOptionalReturn,
   }),
@@ -126,7 +126,10 @@ const sharedMethods = {
     },
     returns: FunOptionalQMarkReturn,
   }),
-  funObjectComplexType: method({ input: { text: ObjectComplexType }, returns: ObjectComplexType }),
+  funObjectComplexType: method({
+    input: { text: ObjectComplexType },
+    returns: ObjectComplexType,
+  }),
   funUnionType: method({ input: { unionType: UnionType }, returns: UnionType }),
   funUnionComplexType: method({
     input: { unionComplexType: UnionComplexType },
@@ -134,7 +137,10 @@ const sharedMethods = {
   }),
   funNumber: method({ input: { numberType: NumberType }, returns: NumberType }),
   funString: method({ input: { stringType: StringType }, returns: StringType }),
-  funBoolean: method({ input: { booleanType: BooleanType }, returns: BooleanType }),
+  funBoolean: method({
+    input: { booleanType: BooleanType },
+    returns: BooleanType,
+  }),
   funTupleComplexType: method({
     input: { complexType: TupleComplexType },
     returns: TupleComplexType,
@@ -144,7 +150,10 @@ const sharedMethods = {
     input: { listComplexType: ListComplexType },
     returns: ListComplexType,
   }),
-  funObjectType: method({ input: { objectType: ObjectType }, returns: ObjectType }),
+  funObjectType: method({
+    input: { objectType: ObjectType },
+    returns: ObjectType,
+  }),
   funRecursive: method({ input: { tree: Tree }, returns: Tree }),
   funUnionWithLiterals: method({
     input: { unionWithLiterals: UnionWithLiterals },
@@ -154,25 +163,44 @@ const sharedMethods = {
     input: { unionWithLiterals: UnionWithOnlyLiterals },
     returns: UnionWithOnlyLiterals,
   }),
-  funTaggedUnion: method({ input: { taggedUnionType: TaggedUnion }, returns: TaggedUnion }),
+  funTaggedUnion: method({
+    input: { taggedUnionType: TaggedUnion },
+    returns: TaggedUnion,
+  }),
   funVoidReturn: method({ input: { text: z.string() }, returns: z.void() }),
   funNullReturn: method({ input: { text: z.string() }, returns: z.void() }),
-  funUndefinedReturn: method({ input: { text: z.string() }, returns: z.void() }),
+  funUndefinedReturn: method({
+    input: { text: z.string() },
+    returns: z.void(),
+  }),
   funUnstructuredText: method({
     input: { unstructuredText: s.unstructuredText() },
     returns: z.string(),
   }),
   funUnstructuredBinary: method({
-    input: { unstructuredText: s.unstructuredBinary({ mimeTypes: ['application/json'] }) },
+    input: {
+      unstructuredText: s.unstructuredBinary({
+        mimeTypes: ['application/json'],
+      }),
+    },
     returns: z.string(),
   }),
-  funMultimodal: method({ input: { multimodal: Multimodal }, returns: Multimodal }),
+  funMultimodal: method({
+    input: { multimodal: Multimodal },
+    returns: Multimodal,
+  }),
   funMultimodalAdvanced: method({
     input: { multimodal: MultimodalAdvanced },
     returns: MultimodalAdvanced,
   }),
-  funResultExact: method({ input: { either: ResultExact }, returns: ResultExact }),
-  funResultLike: method({ input: { eitherOneOptional: ResultLike }, returns: ResultLike }),
+  funResultExact: method({
+    input: { either: ResultExact },
+    returns: ResultExact,
+  }),
+  funResultLike: method({
+    input: { eitherOneOptional: ResultLike },
+    returns: ResultLike,
+  }),
   funResultLikeWithVoid: method({
     input: { resultLikeWithVoid: ResultLikeWithVoid },
     returns: ResultLikeWithVoid,
@@ -203,7 +231,7 @@ export const BarAgent = defineAgent({
   description: 'TS Code First BarAgent',
   id: {
     optionalStringType: z.string().nullable(),
-    optionalUnionType: UnionType.nullable(),
+    optionalUnionType: s.option(UnionType),
   },
   methods: {
     ...sharedMethods,
@@ -343,11 +371,13 @@ export const FooAgent = defineAgent({
 });
 
 export const FooAgentImpl = FooAgent.implement({
-  // Build the typed RPC client for BarAgent, mirroring `BarAgent.upsert("foooo", 1)`
-  // (constructor params optionalStringType = "foooo", optionalUnionType = 1).
+  // The forwarded agent has fixed constructor parameters.
   init: ({ id }) => ({
     input: id.input,
-    barAgent: BarAgent.client.upsert({ optionalStringType: 'foooo', optionalUnionType: 1 }),
+    barAgent: BarAgent.client.upsert({
+      optionalStringType: 'foooo',
+      optionalUnionType: { tag: 'number', val: 1 },
+    }),
   }),
   methods: {
     funAll(input) {

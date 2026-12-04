@@ -184,11 +184,7 @@ pub fn AgentTypeDef::to_agent_type(
       source: decl.source,
       path: decl.path,
       value_type: encoder.encode_type(decl.value_type.root),
-      default_value: decl.default_value.map(value => {
-        @model.schema_value_to_wit(value) catch {
-          error => abort("invalid config default: " + repr(error))
-        }
-      }),
+      default_value: decl.default_value.map(@model.schema_value_to_wit),
     })
   }
   let schema = encoder.finish()
