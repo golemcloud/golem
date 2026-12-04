@@ -176,6 +176,18 @@ impl FileAgent {
             .map(|_| ())
     }
 
+    async fn delete(&self) -> Result<(), golem_client::Error<WorkerError>> {
+        self.client(&self.owner)
+            .await
+            .delete_worker(
+                &self.agent_id.environment_id.0,
+                &self.agent_id.agent_id.0,
+                None,
+            )
+            .await
+            .map(|_| ())
+    }
+
     /// The account token that authenticates the owner's requests.
     async fn owner_token(&self) -> anyhow::Result<Uuid> {
         let tokens = self
@@ -300,22 +312,39 @@ async fn a_read_a_denied_read_a_control_and_a_file_read_each_write_one_record(
 async fn a_control_whose_record_cannot_be_written_fails_and_changes_nothing(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
+    // A delete is the control: its effect, an agent that no longer exists, is visible at once.
     let agent = FileAgent::new(deps, "audit-control-refused").await?;
-    let before = agent.owner.get_worker_metadata(&agent.agent_id).await?;
     let last_index_before = agent.owner.get_oplog_last_index(&agent.agent_id).await?;
 
     agent.staging.refuse(agent.agent_id.environment_id).await?;
-    let interrupted = agent.interrupt().await;
+    let refused = agent.delete().await;
     agent.staging.accept(agent.agent_id.environment_id).await?;
-    let after = agent.owner.get_worker_metadata(&agent.agent_id).await?;
 
-    // The interrupt fails as retryable, and the agent keeps its status and its oplog.
-    assert_api_error(&interrupted, 503, error_code::AUDIT_UNAVAILABLE);
-    assert_eq!(after.status, before.status);
+    // The delete fails as retryable, and the agent keeps its existence and its oplog.
+    assert_api_error(&refused, 503, error_code::AUDIT_UNAVAILABLE);
+    assert!(
+        agent
+            .owner
+            .get_worker_metadata_opt(&agent.agent_id)
+            .await?
+            .is_some(),
+        "the refused delete left the agent"
+    );
     assert_eq!(
         agent.owner.get_oplog_last_index(&agent.agent_id).await?,
         last_index_before,
-        "the interrupt added no oplog entry"
+        "the refused delete added no oplog entry"
+    );
+
+    // With the sink back, the same delete removes the agent.
+    agent.delete().await?;
+    assert!(
+        agent
+            .owner
+            .get_worker_metadata_opt(&agent.agent_id)
+            .await?
+            .is_none(),
+        "the accepted delete removed the agent"
     );
     Ok(())
 }
