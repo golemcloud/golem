@@ -57,7 +57,14 @@ private[wire] object ConcreteCodecMacro {
         if (tpe.typeSymbol != TypeRepr.of[C].typeSymbol)
           report.errorAndAbort(s"Unsupported wire type ${tpe.show}: use $what instead")
 
+      val mapping                      = golem.schema.WrapperMappingMacro.representation(tpe)
       val body: Expr[ConcreteCodec[?]] = Type.of[T] match {
+        case _ if mapping.nonEmpty =>
+          mapping.get.asType match {
+            case '[r] =>
+              val conversion = Expr.summon[golem.schema.WrapperMapping[T, r]].get
+              '{ ${ build[r](registry, next) }.xmap[T]($conversion.wrap, $conversion.unwrap) }
+          }
         case _ if handWritten(tpe) =>
           Expr.summon[ConcreteCodec[T]].getOrElse {
             report.errorAndAbort(s"Missing the concrete wire codec of ${tpe.show}")

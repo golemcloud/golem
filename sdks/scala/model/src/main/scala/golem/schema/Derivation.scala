@@ -63,6 +63,17 @@ private[golem] object Derivation {
   private val uriTypeId: TypeId[URI]               = TypeId.of[URI]
   private val jsonTypeId: TypeId[Json]             = TypeId.of[Json]
 
+  private[golem] val nativeValueTypeNames: Set[String] = Set(
+    PathFqn,
+    TextFqn,
+    QuantityFqn,
+    Unstructured.TextFqn,
+    Unstructured.BinaryFqn,
+    StandardShapes.MultimodalFqn,
+    StandardShapes.TaskUpdateFqn
+  ) ++ List(ubyteTypeId, ushortTypeId, uintTypeId, ulongTypeId, instantTypeId, durationTypeId, uriTypeId, jsonTypeId)
+    .map(id => TypeId.normalize(id).fullName)
+
   // Inclusive upper bounds of the WIT unsigned ranges.
   private final val MaxU8: Long  = 0xffL
   private final val MaxU16: Long = 0xffffL
