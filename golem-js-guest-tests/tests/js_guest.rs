@@ -93,6 +93,18 @@ async fn snapshot_rejections(component: &Path, rejections: &[&str]) -> anyhow::R
         "[method]invocation-context.trace-context-headers",
         |_, (_context,): (Resource<()>,)| Ok((Vec::<(String, String)>::new(),)),
     )?;
+    // The TypeScript SDK reads the caller to build the context of `initialize`.
+    linker
+        .instance("golem:agent/invocation-context@2.0.0")?
+        .func_new("caller", |_, _, _, results| {
+            let anonymous = || Val::Variant("anonymous".into(), None);
+            results[0] = Val::Record(vec![
+                ("original".into(), anonymous()),
+                ("immediate".into(), anonymous()),
+                ("tokens".into(), Val::List(vec![])),
+            ]);
+            Ok(())
+        })?;
     linker.define_unknown_imports_as_traps(&component)?;
     let (wasi, io) = WasiCtx::builder()
         .env("GOLEM_AGENT_TYPE", "JsGuestSmoke")

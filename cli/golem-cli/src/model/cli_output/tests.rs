@@ -197,9 +197,9 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         arb_agent_oplog_page_result
     ),
     registry_entry!(
-        "AgentPluginToggleResult",
-        "agent.plugin-toggle",
-        arb_agent_plugin_toggle_result
+        "AgentProcessorToggleResult",
+        "agent.processor-toggle",
+        arb_agent_processor_toggle_result
     ),
     registry_entry!(
         "AgentRedeployResult",
@@ -529,6 +529,13 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "RetryPolicyUpdateView",
         "retry-policy.update",
         arb_retry_policy_update_result
+    ),
+    registry_entry!("VolumeEntryView", "volume.entry", arb_volume_entry_result),
+    registry_entry!("VolumeListView", "volume.list", arb_volume_list_result),
+    registry_entry!(
+        "VolumeDeleteView",
+        "volume.delete",
+        arb_volume_delete_result
     ),
     registry_entry!(
         "SecretCreateView",
@@ -1324,19 +1331,21 @@ fn sample_component_view() -> crate::model::component::ComponentView {
                 plugins: vec![golem_common::model::component::InstalledPlugin {
                     installation_id: Default::default(),
                     installation_name: "test-installation".to_string(),
-                    environment_plugin_grant_id:
+                    environment_plugin_grant_id: Some(
                         golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(
                             uuid::Uuid::nil(),
                         ),
+                    ),
                     priority: golem_common::model::component::PluginPriority(1),
                     parameters: BTreeMap::from_iter([(
                         "apiKey".to_string(),
                         "component-plugin-secret".to_string(),
                     )]),
-                    plugin_registration_id:
+                    plugin_registration_id: Some(
                         golem_common::model::plugin_registration::PluginRegistrationId(
                             uuid::Uuid::nil(),
                         ),
+                    ),
                     plugin_name: "plugin".to_string(),
                     plugin_version: "1.0.0".to_string(),
                     oplog_processor_component_id: None,
@@ -1592,8 +1601,9 @@ fn sample_component_layer_properties() -> crate::model::app::ComponentLayerPrope
             vec![crate::model::app_raw::PluginInstallation {
                 installation_name: "test-installation".to_string(),
                 account: None,
-                name: "plugin".to_string(),
-                version: "1.0.0".to_string(),
+                name: Some("plugin".to_string()),
+                version: Some("1.0.0".to_string()),
+                component: None,
                 parameters: std::collections::HashMap::from_iter([(
                     "apiKey".to_string(),
                     "manifest-plugin-secret".to_string(),
@@ -3564,6 +3574,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 start: OplogIndex::from_u64(5),
                 end: OplogIndex::from_u64(10),
             },
+            restored_revision: ComponentRevision::new(3).unwrap(),
         }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: timestamp(),
@@ -6218,7 +6229,7 @@ fn arb_agent_revert_result() -> OutputDocumentStrategy {
     )
 }
 
-fn arb_agent_plugin_toggle_result() -> OutputDocumentStrategy {
+fn arb_agent_processor_toggle_result() -> OutputDocumentStrategy {
     serialized_output(
         (
             any::<bool>(),
@@ -6226,11 +6237,11 @@ fn arb_agent_plugin_toggle_result() -> OutputDocumentStrategy {
             arb_small_string(),
             0i32..1000,
         )
-            .prop_map(|(activated, agent, plugin, priority)| {
-                crate::model::agent::action_result::AgentPluginToggleResult {
+            .prop_map(|(activated, agent, processor, priority)| {
+                crate::model::agent::action_result::AgentProcessorToggleResult {
                     activated,
                     agent_id: generated_agent_id(&agent),
-                    plugin,
+                    processor,
                     priority,
                 }
             }),
@@ -7213,8 +7224,9 @@ fn arb_manifest_plugin_installation() -> BoxedStrategy<crate::model::app_raw::Pl
             crate::model::app_raw::PluginInstallation {
                 installation_name: "test-installation".to_string(),
                 account,
-                name,
-                version,
+                name: Some(name),
+                version: Some(version),
+                component: None,
                 parameters,
             }
         })
@@ -7372,16 +7384,20 @@ fn arb_installed_plugin() -> BoxedStrategy<golem_common::model::component::Insta
                 golem_common::model::component::InstalledPlugin {
                     installation_id: Default::default(),
                     installation_name: "test-installation".to_string(),
-                    environment_plugin_grant_id:
+                    // An installation from a component of the application has neither a grant nor
+                    // a registration.
+                    environment_plugin_grant_id: (priority % 2 == 1).then_some(
                         golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(
                             environment_plugin_grant_id,
                         ),
+                    ),
                     priority: golem_common::model::component::PluginPriority(priority),
                     parameters,
-                    plugin_registration_id:
+                    plugin_registration_id: (priority % 2 == 1).then_some(
                         golem_common::model::plugin_registration::PluginRegistrationId(
                             plugin_registration_id,
                         ),
+                    ),
                     plugin_name,
                     plugin_version,
                     oplog_processor_component_id: oplog_processor_component_id
@@ -9203,6 +9219,46 @@ fn arb_retry_policy_list_result() -> OutputDocumentStrategy {
         proptest::collection::vec(arb_retry_policy(), 0..5).prop_map(|retry_policies| {
             crate::model::retry_policy::RetryPolicyListView { retry_policies }
         }),
+    )
+}
+
+fn arb_volume() -> impl Strategy<Value = golem_common::base_model::volume::Volume> {
+    use golem_common::base_model::agent_secret::AgentSecretPath;
+    use golem_common::base_model::volume::{
+        Volume, VolumeAuthPath, VolumeConfig, VolumeId, VolumeKind, VolumeRevision,
+    };
+    (arb_uuid(), arb_uuid(), arb_small_u64(), any::<bool>()).prop_map(
+        |(id, environment_id, revision, custom)| Volume {
+            id: VolumeId(id),
+            environment_id: golem_common::model::environment::EnvironmentId(environment_id),
+            name: "corpus".to_owned(),
+            revision: VolumeRevision::new(revision).unwrap(),
+            config: VolumeConfig {
+                kind: VolumeKind::S3,
+                endpoint: custom.then(|| "https://store.example".to_owned()),
+                bucket: "customer-corpus".to_owned(),
+                prefix: "reports/".to_owned(),
+                region: "us-west-2".to_owned(),
+                auth: VolumeAuthPath(AgentSecretPath(vec!["aws".into(), "corpus-reader".into()])),
+            },
+        },
+    )
+}
+
+fn arb_volume_entry_result() -> OutputDocumentStrategy {
+    serialized_output(arb_volume().prop_map(crate::model::volume::VolumeEntryView))
+}
+
+fn arb_volume_list_result() -> OutputDocumentStrategy {
+    serialized_output(
+        proptest::collection::vec(arb_volume(), 0..4)
+            .prop_map(|volumes| crate::model::volume::VolumeListView { volumes }),
+    )
+}
+
+fn arb_volume_delete_result() -> OutputDocumentStrategy {
+    serialized_output(
+        arb_small_string().prop_map(|name| crate::model::volume::VolumeDeleteView { name }),
     )
 }
 

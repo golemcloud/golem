@@ -56,10 +56,9 @@ use golem_worker_executor::services::golem_config::{
 use golem_worker_executor::services::key_value::KeyValueService;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    BlobStorageDecorator, BlobStorageInner, ComponentServiceOutage, EmulatedWorkerService,
-    ExecutorTest, FetchGate, LastUniqueId, PrecompiledComponent, TestContext,
-    TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
-    WorkerServiceOptions, WrappedBlobStorage, assert_snapshot_recovery_failed,
+    BlobStorageDecorator, BlobStorageInner, ComponentServiceOutage, ExecutorTest, FetchGate,
+    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, WrappedBlobStorage, assert_snapshot_recovery_failed,
     assert_snapshot_recovery_loaded, start, start_customized, start_with_overrides,
     start_with_snapshot_policy,
 };
@@ -97,6 +96,10 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("constructor_parameter_echo")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_rust")]
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);

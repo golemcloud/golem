@@ -47,6 +47,8 @@ beforeEach(async () => {
       "cli/golem-cli/src/lib.rs",
       "sdks/anything/runtime",
       "wit/interface.wit",
+      "dev-tools/go-bindgen/Cargo.lock",
+      "dev-tools/Cargo.lock",
       "test-components/example/golem.yaml",
       "test-components/other/source",
       "test-components/shared.yaml"
@@ -136,6 +138,8 @@ test("source invalidation is per application and language independent; skills re
       "sdks/anything/runtime",
       "cli/golem-cli/src/lib.rs",
       "wit/interface.wit",
+      "dev-tools/go-bindgen/Cargo.lock",
+      "dev-tools/Cargo.lock",
       "test-components/example/golem.yaml",
       "test-components/shared.yaml",
       "golem-skills/skills/common/example/SKILL.md"
@@ -148,6 +152,7 @@ test("source invalidation is per application and language independent; skills re
   }
   await write("test-components/other/source", "changed sibling")
   await write("golem-worker-executor/src/lib.rs", "unrelated")
+  await write("dev-tools/dir-mirror/src/main.rs", "unrelated")
   await track()
   expect(await key()).toBe(baseline)
   expect(await key("example", "quick")).not.toBe(baseline)
@@ -400,6 +405,7 @@ fi
       "bin/cargo",
       `#!/bin/bash
 set -eu
+if [[ "$*" == *generate-sdk-go-bindings* ]]; then printf 'generate\n' >> "$EVENTS.bindings"; fi
 if [ "$1" = metadata ]; then printf '{"target_directory":"%s"}' "$CARGO_MAKE_CRATE_TARGET_DIRECTORY"; fi
 if [ "$1" = build ]; then
  mkdir -p "$CARGO_MAKE_CRATE_TARGET_DIRECTORY/wasm32-wasip2/release"
@@ -433,6 +439,7 @@ fi
   await execute(run(root, cache, "begin"))
   await shell("rebuild")
   await shell("benchmarks", "rebuild")
+  expect(await fs.readFile(`${events}.bindings`, "utf8")).toBe("generate\ngenerate\n")
   const cold = await exports()
   expect(Object.keys(cold).length).toBeGreaterThan(30)
   expect(cold["golem_it_agent_sdk_moonbit.wasm"]).toBe("compiled")
@@ -452,6 +459,7 @@ fi
   expect(await exports()).toEqual(cold)
   await shell("check")
   await shell("benchmarks", "check")
+  expect(await fs.readFile(`${events}.bindings`, "utf8")).toBe("generate\ngenerate\ngenerate\ngenerate\n")
   const lines = (await fs.readFile(events, "utf8")).trim().split("\n")
   expect(lines.length).toBe(declarations.flat().length + 9)
   expect(lines.every((line) => line.includes("--step check"))).toBe(true)

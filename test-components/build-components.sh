@@ -3,7 +3,7 @@ set -euo pipefail
 IFS=$'\n\t'
 
 # Spread the multi-component applications across chunks to balance compilation cost.
-rust_test_apps=("tool-streaming" "external-durable-streams" "agent-counters-v2" "trapped-leaf-observer" "agent-updates-v1" "agent-mcp" "agent-updates-v4" "tool-runtime-bypass" "agent-sdk-rust" "agent-counters" "agent-updates-v3" "initial-file-system" "scalability" "output-redaction" "host-api-tests" "agent-updates-v2" "oplog-processor" "audit-middleware" "agent-invocation-context" "http-tests" "fault-matrix-rust" "gc-heap" "snapshot-decline")
+rust_test_apps=("tool-streaming" "agent-initializer" "external-durable-streams" "agent-counters-v2" "trapped-leaf-observer" "agent-updates-v1" "agent-mcp" "agent-updates-v4" "tool-runtime-bypass" "agent-sdk-rust" "agent-counters" "agent-updates-v3" "initial-file-system" "scalability" "output-redaction" "host-api-tests" "agent-updates-v2" "oplog-processor" "audit-middleware" "agent-invocation-context" "http-tests" "fault-matrix-rust" "gc-heap" "snapshot-decline")
 ts_test_apps=("agent-constructor-parameter-echo" "agent-promise" "agent-sdk-ts" "agent-self-rpc" "agent-rpc" "tool-streaming-ts" "git-network-probe" "fault-matrix-ts")
 effect_test_apps=("tool-streaming-effect" "snapshot-sqlite-effect" "permissions-effect" "http-update-effect" "custom-durability-effect" "fault-matrix-effect")
 scala_test_apps=("tool-streaming-scala" "fault-matrix-scala")
@@ -247,6 +247,13 @@ if [ "$clean_only" = true ] && [ "$single_group" = false ]; then
     exit 1
   fi
   exit 0
+fi
+
+if [ "$clean_only" = false ] && [ "$check_only" = false ] &&
+  { [ "$single_group" = false ] || [[ "$group" == go || "$group" == go-* || "$group" == benchmarks ]]; }; then
+  # Git does not track the SDK's generated WIT bindings, and builds below skip the CLI check
+  # that refuses stale bindings. The generation uses the SDK's synchronized wit/ copy.
+  (cd "$REPO_ROOT" && cargo make --disable-check-for-updates --skip-tasks '^wit$' generate-sdk-go-bindings)
 fi
 
 build_rust_apps() {

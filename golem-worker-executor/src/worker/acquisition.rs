@@ -126,6 +126,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         status: &AgentStatusRecord,
     ) -> Result<(), WorkerExecutorError> {
         match &status.status {
+            // A never-live fork copies the status of its source. It refuses work because of its
+            // mark, not because of the failure or exit of the source.
+            AgentStatus::Failed | AgentStatus::Exited if status.never_live => {
+                Err(WorkerExecutorError::AgentNeverLive {
+                    agent_id: owned_agent_id.agent_id,
+                })
+            }
             AgentStatus::Failed => {
                 // An unreadable history gives its read error, not a prior failure.
                 let error_and_retry_count =
@@ -944,7 +951,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             .into()),
                         };
                         if published.is_ok() {
-                            Self::start_durable_stream_attachment_reconciler(&worker);
+                            // A never-live agent runs no stream maintenance: it would send
+                            // cancellations and append repairs.
+                            if !worker.never_live() {
+                                Self::start_durable_stream_attachment_reconciler(&worker);
+                            }
                             worker
                                 .retire_if_environment_deleted_during_construction(instance)
                                 .await;
@@ -1321,6 +1332,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if let Some(agent_id) = worker.owner_context.agent()
             && last_oplog_idx <= OplogIndex::from_u64(2)
             && !reconstructed_ephemeral
+            && !worker.initial_worker_metadata.last_known_status.never_live
         {
             let create_request = &worker.initial_worker_metadata.create_request;
             let invocation_context = create_request.invocation_context();
