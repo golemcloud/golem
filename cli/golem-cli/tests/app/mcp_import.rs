@@ -27,6 +27,10 @@ async fn standalone_host_result_is_readable_on_tag_zero() {
             server: local
             tools:
               defaults: []
+        secretDefaults:
+          local:
+            secret: fixture
+            tool_secret: fixture
         components:
           tag-zero-results:owner:
             componentWasm: {wasm}

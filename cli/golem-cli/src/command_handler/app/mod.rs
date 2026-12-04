@@ -117,9 +117,9 @@ use golem_common::model::tool_middleware_release::{
     ToolMiddlewareReleaseReference,
 };
 use golem_common::model::tool_release::{ToolPublication, ToolReleaseReference};
-use golem_common::schema::agent::agent_secret_value_schema;
+use golem_common::schema::agent::{AgentConfigDeclarationSchema, agent_secret_value_schema};
 use golem_common::schema::graph::SchemaGraph;
-use golem_common::schema::schema_type::SchemaType;
+use golem_common::schema::validation::is_equivalent_cross_graph;
 use itertools::Itertools;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -2105,10 +2105,32 @@ impl AppCommandHandler {
             .application()
             .deployment_agent_secret_defaults(&deploy_diff.environment.environment_name);
 
-        let declared_secret_types = collect_declared_agent_secret_types(deploy_diff)?;
-        let declared_secret_paths = declared_secret_types
+        let declarations = deploy_diff
+            .deployable_manifest
+            .components
+            .values()
+            .flat_map(|component| {
+                let component_configs = component
+                    .config_schema
+                    .declarations
+                    .iter()
+                    .map(move |config| (&component.config_schema.schema, config));
+                let agent_configs = component.agent_types.iter().flat_map(|agent| {
+                    agent
+                        .config
+                        .iter()
+                        .map(move |config| (&agent.schema, config))
+                });
+                component_configs.chain(agent_configs)
+            });
+        let declared_secret_value_schemas = collect_declared_secret_value_schemas(declarations)?;
+        let declared_secret_paths = declared_secret_value_schemas
             .keys()
-            .map(|path| path.split('.').map(str::to_string).collect())
+            .map(|path| path.0.clone())
+            .collect();
+        let declared_secret_types = declared_secret_value_schemas
+            .iter()
+            .map(|(path, schema)| (path.clone(), schema.root.clone()))
             .collect();
 
         let (agent_secret_defaults, unused_secret_default_paths) =
@@ -2157,15 +2179,13 @@ impl AppCommandHandler {
         let secret_paths_with_value = current_agent_secrets
             .iter()
             .filter(|secret| secret.has_value)
-            .map(|secret| secret.path.to_string())
+            .map(|secret| secret.path.clone())
             .collect::<BTreeSet<_>>();
         let agent_secret_defaults = resolve_agent_secret_defaults_without_value(
             agent_secret_defaults,
             &secret_paths_with_value,
             &EnvVarRenderer::new(),
         )?;
-        let declared_secret_value_schemas =
-            collect_declared_agent_secret_value_schemas(deploy_diff);
         let current_retry_policies = clients
             .retry_policies
             .list_environment_retry_policies(&deploy_diff.environment.environment_id.0)
@@ -4491,13 +4511,13 @@ impl AppCommandHandler {
 /// environment variables to be set.
 fn resolve_agent_secret_defaults_without_value(
     defaults: Vec<DeploymentAgentSecretDefault>,
-    secret_paths_with_value: &BTreeSet<String>,
+    secret_paths_with_value: &BTreeSet<CanonicalAgentSecretPath>,
     renderer: &EnvVarRenderer,
 ) -> anyhow::Result<Vec<DeploymentAgentSecretDefault>> {
     defaults
         .into_iter()
         .map(|default| {
-            let path = CanonicalAgentSecretPath::from(default.path.clone()).to_string();
+            let path = CanonicalAgentSecretPath::from(default.path.clone());
             if secret_paths_with_value.contains(&path) {
                 Ok(default)
             } else {
@@ -4535,78 +4555,33 @@ fn resolve_secret_default(
     })
 }
 
-fn collect_declared_agent_secret_types(
-    deploy_diff: &DeployDiff,
-) -> anyhow::Result<BTreeMap<String, SchemaType>> {
-    let mut declared_secret_types = BTreeMap::<Vec<String>, (SchemaType, String)>::new();
-
-    for component in deploy_diff.deployable_manifest.components.values() {
-        for agent_type in &component.agent_types {
-            for config in &agent_type.config {
-                if config.source != AgentConfigSource::Secret {
-                    continue;
-                }
-
-                if let Some((existing_type, existing_agent_type)) =
-                    declared_secret_types.get(&config.path)
-                {
-                    if existing_type != &config.value_type {
-                        bail!(
-                            "Conflicting secret declaration for path '{}' across agents '{}' and '{}': declared types differ ({:?} vs {:?}).",
-                            config.path.join(".").log_color_error_highlight(),
-                            existing_agent_type.log_color_highlight(),
-                            agent_type.type_name.0.log_color_highlight(),
-                            existing_type,
-                            config.value_type,
-                        );
-                    }
-                } else {
-                    declared_secret_types.insert(
-                        config.path.clone(),
-                        (config.value_type.clone(), agent_type.type_name.0.clone()),
+fn collect_declared_secret_value_schemas<'a>(
+    declarations: impl IntoIterator<Item = (&'a SchemaGraph, &'a AgentConfigDeclarationSchema)>,
+) -> anyhow::Result<BTreeMap<CanonicalAgentSecretPath, SchemaGraph>> {
+    let mut schemas = BTreeMap::new();
+    for (graph, config) in declarations {
+        if config.source != AgentConfigSource::Secret {
+            continue;
+        }
+        let path = CanonicalAgentSecretPath::from_segments(&config.path);
+        let schema = agent_secret_value_schema(graph, &config.value_type)
+            .ok_or_else(|| anyhow!("Invalid secret declaration for path '{path}'."))?;
+        match schemas.entry(path) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(schema);
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let existing: &SchemaGraph = entry.get();
+                if !is_equivalent_cross_graph(existing, &existing.root, &schema, &schema.root) {
+                    bail!(
+                        "Conflicting secret declaration for path '{}': declared types differ.",
+                        entry.key()
                     );
                 }
             }
         }
     }
-
-    Ok(declared_secret_types
-        .into_iter()
-        .map(|(path, (typ, _))| {
-            (
-                CanonicalAgentSecretPath::from(AgentSecretPath(path))
-                    .0
-                    .join("."),
-                typ,
-            )
-        })
-        .collect())
-}
-
-/// Value schemas of the declared secrets by canonical path, in the form the server stores
-/// and compares them with the environment's existing secrets.
-fn collect_declared_agent_secret_value_schemas(
-    deploy_diff: &DeployDiff,
-) -> BTreeMap<String, SchemaGraph> {
-    let mut schemas = BTreeMap::new();
-    for component in deploy_diff.deployable_manifest.components.values() {
-        for agent_type in &component.agent_types {
-            for config in &agent_type.config {
-                if config.source != AgentConfigSource::Secret {
-                    continue;
-                }
-                let path = CanonicalAgentSecretPath::from(AgentSecretPath(config.path.clone()))
-                    .0
-                    .join(".");
-                if let Some(schema) =
-                    agent_secret_value_schema(&agent_type.schema, &config.value_type)
-                {
-                    schemas.entry(path).or_insert(schema);
-                }
-            }
-        }
-    }
-    schemas
+    Ok(schemas)
 }
 
 fn materialize_agent_secret_defaults(
@@ -4726,6 +4701,51 @@ mod tests {
     use jiff::Timestamp;
     use std::collections::{BTreeSet, HashMap};
     use test_r::test;
+
+    #[test]
+    fn secret_defaults_use_exact_paths_and_the_shared_plaintext_type() {
+        use super::{
+            AgentConfigDeclarationSchema, AgentConfigSource, WithSource,
+            collect_declared_secret_value_schemas, materialize_agent_secret_defaults,
+        };
+        use golem_common::schema::schema_type::{SchemaType, SecretSpec};
+        use serde_json::json;
+
+        let plaintext = SchemaType::string();
+        let secret = SchemaType::secret(SecretSpec {
+            inner: Box::new(plaintext.clone()),
+            category: None,
+        });
+        let component_config = AgentConfigDeclarationSchema {
+            source: AgentConfigSource::Secret,
+            path: vec!["api_key".into()],
+            value_type: SchemaType::option(secret.clone()),
+        };
+        let agent_config = AgentConfigDeclarationSchema {
+            value_type: secret,
+            ..component_config.clone()
+        };
+        let graph = SchemaGraph::empty();
+        let schemas = collect_declared_secret_value_schemas([
+            (&graph, &component_config),
+            (&graph, &agent_config),
+        ])
+        .unwrap();
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas.values().next().unwrap().root, plaintext);
+
+        let defaults = json!({"api_key": "fixture", "apiKey": "wrong spelling"});
+        let (used, unused) = materialize_agent_secret_defaults(
+            Some(&WithSource::new(
+                Default::default(),
+                defaults.as_object().unwrap().clone(),
+            )),
+            &schemas.into_keys().map(|path| path.0).collect(),
+        );
+        assert_eq!(used.len(), 1);
+        assert_eq!(used[0].path, AgentSecretPath(vec!["api_key".into()]));
+        assert_eq!(unused, vec![vec!["apiKey".to_string()]]);
+    }
 
     #[test]
     fn mcp_resolution_is_skipped_when_ambient_tools_satisfy_explicit_requests() {
@@ -5309,11 +5329,8 @@ mod tests {
         }
     }
 
-    fn canonical_secret_path(path: &[&str]) -> String {
-        CanonicalAgentSecretPath::from(AgentSecretPath(
-            path.iter().map(|s| s.to_string()).collect(),
-        ))
-        .to_string()
+    fn canonical_secret_path(path: &[&str]) -> CanonicalAgentSecretPath {
+        CanonicalAgentSecretPath(path.iter().map(|s| s.to_string()).collect())
     }
 
     fn renderer(vars: &[(&str, &str)]) -> EnvVarRenderer {

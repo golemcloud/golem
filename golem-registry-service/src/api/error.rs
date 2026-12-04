@@ -155,6 +155,9 @@ fn deployment_validation_subcode(error: &DeployValidationError) -> &'static str 
         DeployValidationError::AgentSecretTypeConflict { .. } => {
             api::error_code::deployment_validation::AGENT_SECRET_TYPE_CONFLICT
         }
+        DeployValidationError::AgentSecretReferenceNotFound { .. } => {
+            api::error_code::deployment_validation::AGENT_SECRET_REFERENCE_NOT_FOUND
+        }
         DeployValidationError::AgentSecretDefaultTypeMismatch { .. } => {
             api::error_code::deployment_validation::AGENT_SECRET_DEFAULT_TYPE_MISMATCH
         }

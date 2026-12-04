@@ -3284,11 +3284,10 @@ fn resolve_secret_scope(
                         ));
                         continue;
                     }
-                    match crate::args::parse_agent_config_path(raw_path) {
-                        Ok(segments) => {
-                            canonical_paths.insert(
-                                CanonicalAgentSecretPath::from_path_in_unknown_casing(&segments),
-                            );
+                    match crate::args::parse_secret_path(raw_path) {
+                        Ok(path) => {
+                            canonical_paths
+                                .insert(CanonicalAgentSecretPath::from_segments(&path.0));
                         }
                         Err(error) => issues.push(ToolValidationIssue::error(
                             ToolValidationPhase::BindingSemantics,

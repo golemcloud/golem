@@ -83,7 +83,7 @@ pub fn ensure_required_agent_secrets_are_configured(
         }
 
         let canonical_agent_secret_path =
-            CanonicalAgentSecretPath::from_path_in_unknown_casing(&config_entry.path);
+            CanonicalAgentSecretPath::from_segments(&config_entry.path);
 
         // The declared type's refs resolve against the agent's shared `defs`, so
         // pass the agent graph plus the borrowed `value_type` directly instead of
@@ -391,11 +391,11 @@ mod tests {
         );
         let mut agent_secrets = HashMap::new();
         agent_secrets.insert(
-            CanonicalAgentSecretPath::from_path_in_unknown_casing(&config_path),
+            CanonicalAgentSecretPath::from_segments(&config_path),
             AgentSecret {
                 id: AgentSecretId::new(),
                 environment_id: EnvironmentId::new(),
-                path: CanonicalAgentSecretPath::from_path_in_unknown_casing(&config_path),
+                path: CanonicalAgentSecretPath::from_segments(&config_path),
                 revision: AgentSecretRevision::INITIAL,
                 secret_type,
                 secret_value: Some(SchemaValue::String("present".to_string())),
@@ -475,11 +475,11 @@ mod tests {
         );
         let mut agent_secrets = HashMap::new();
         agent_secrets.insert(
-            CanonicalAgentSecretPath::from_path_in_unknown_casing(&config_path),
+            CanonicalAgentSecretPath::from_segments(&config_path),
             AgentSecret {
                 id: AgentSecretId::new(),
                 environment_id: EnvironmentId::new(),
-                path: CanonicalAgentSecretPath::from_path_in_unknown_casing(&config_path),
+                path: CanonicalAgentSecretPath::from_segments(&config_path),
                 revision: AgentSecretRevision::INITIAL,
                 secret_type,
                 secret_value: Some(SchemaValue::Bool(true)),
@@ -575,11 +575,11 @@ mod tests {
         );
         let mut agent_secrets = HashMap::new();
         agent_secrets.insert(
-            CanonicalAgentSecretPath::from_path_in_unknown_casing(&config_path),
+            CanonicalAgentSecretPath::from_segments(&config_path),
             AgentSecret {
                 id: AgentSecretId::new(),
                 environment_id: EnvironmentId::new(),
-                path: CanonicalAgentSecretPath::from_path_in_unknown_casing(&config_path),
+                path: CanonicalAgentSecretPath::from_segments(&config_path),
                 revision: AgentSecretRevision::INITIAL,
                 secret_type,
                 secret_value: Some(SchemaValue::Url {

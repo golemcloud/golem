@@ -48,7 +48,7 @@ pub fn parse_agent_config(s: &str) -> anyhow::Result<AgentConfigEntryDto> {
 }
 
 pub fn parse_secret_path(input: &str) -> anyhow::Result<AgentSecretPath> {
-    Ok(AgentSecretPath(parse_agent_config_path(input)?))
+    Ok(AgentSecretPath(parse_path(input, false)?))
 }
 
 pub fn parse_secret_destination(input: &str) -> Result<String, SecretDestinationParseError> {
@@ -84,6 +84,10 @@ fn split_agent_config_path_and_value(input: &str) -> anyhow::Result<(&str, &str)
 }
 
 pub(crate) fn parse_agent_config_path(input: &str) -> anyhow::Result<Vec<String>> {
+    parse_path(input, true)
+}
+
+fn parse_path(input: &str, trim_segments: bool) -> anyhow::Result<Vec<String>> {
     let mut keys = Vec::new();
     let mut buf = String::new();
 
@@ -103,7 +107,7 @@ pub(crate) fn parse_agent_config_path(input: &str) -> anyhow::Result<Vec<String>
             }
 
             '.' if !in_quotes => {
-                push_agent_config_path_segment(&mut keys, &mut buf)?;
+                push_path_segment(&mut keys, &mut buf, trim_segments)?;
             }
 
             _ => buf.push(c),
@@ -114,13 +118,21 @@ pub(crate) fn parse_agent_config_path(input: &str) -> anyhow::Result<Vec<String>
         return Err(anyhow!("unterminated quote"));
     }
 
-    push_agent_config_path_segment(&mut keys, &mut buf)?;
+    push_path_segment(&mut keys, &mut buf, trim_segments)?;
 
     Ok(keys)
 }
 
-fn push_agent_config_path_segment(keys: &mut Vec<String>, buf: &mut String) -> anyhow::Result<()> {
-    let segment = buf.trim();
+fn push_path_segment(
+    keys: &mut Vec<String>,
+    buf: &mut String,
+    trim_segments: bool,
+) -> anyhow::Result<()> {
+    let segment = if trim_segments {
+        buf.trim()
+    } else {
+        buf.as_str()
+    };
 
     if segment.is_empty() {
         return Err(anyhow!("empty path segment"));
