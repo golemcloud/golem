@@ -974,8 +974,8 @@ impl ManagedAgent {
 /// Why a request asks whether its caller may see the agents of a type.
 #[derive(Clone, Copy, Debug)]
 enum TypeQuestion {
-    /// The request lists agents. The listing decides itself, so its decision has its audit
-    /// record, allowed or denied.
+    /// The request lists agents. The listing makes one decision of its own, whatever the number
+    /// of registrations of the type, so it has one audit record, allowed or denied.
     Listing(Surface),
     /// A lookup before another operation, which decides and records itself. The lookup writes
     /// nothing; its caller records the refusal that answers the request, and only that one.
@@ -1090,13 +1090,13 @@ impl WorkerService {
     }
 
     /// Whether the caller may list the agents of `agent_type`, which `component` implements, as
-    /// today's type-wide `agent : view` check answers. A listing asks it before it scans.
+    /// today's type-wide `agent : view` check answers. It writes no record: a listing and a
+    /// lookup ask it for each registration of the type, and record their own answer.
     async fn may_list_agent_type(
         &self,
         auth: &AuthCtx,
         component: &Component,
         agent_type: &AgentTypeName,
-        question: TypeQuestion,
     ) -> WorkerResult<bool> {
         if auth.is_system() {
             return Ok(true);
@@ -1104,34 +1104,44 @@ impl WorkerService {
         let Ok(operation) = list_agents(component) else {
             return Ok(false);
         };
-        let check = agent_type_check(component, agent_type);
-        match question {
-            TypeQuestion::Listing(surface) => {
-                match self
-                    .decide_with(
-                        &self.audit,
-                        auth,
-                        self.entry_request(auth, operation),
-                        vec![vec![check].into()],
-                        surface,
-                    )
-                    .await
-                {
-                    Ok(_) => Ok(true),
-                    Err(error @ AuthorizationError::AuditUnavailable(_)) => Err(error.into()),
-                    Err(_) => Ok(false),
-                }
-            }
-            TypeQuestion::Lookup(_) => {
-                let authorizer = CompatibilityAuthorizer::new(auth, Vec::new())
-                    .with_type_checks([(agent_type.clone(), vec![check])]);
-                let request = self.entry_request(auth, operation);
-                Ok(authorizer
-                    .scope(&request)
-                    .await
-                    .agent_types
-                    .contains(agent_type))
-            }
+        let authorizer = CompatibilityAuthorizer::new(auth, Vec::new()).with_type_checks([(
+            agent_type.clone(),
+            vec![agent_type_check(component, agent_type)],
+        )]);
+        let request = self.entry_request(auth, operation);
+        Ok(authorizer
+            .scope(&request)
+            .await
+            .agent_types
+            .contains(agent_type))
+    }
+
+    /// Decides the listing of the agents of `agent_type`, which `component` implements, with
+    /// the same type-wide check and its audit record. A listing makes this one decision, whatever
+    /// the number of registrations of the type.
+    async fn decide_type_listing(
+        &self,
+        auth: &AuthCtx,
+        component: &Component,
+        agent_type: &AgentTypeName,
+        surface: Surface,
+    ) -> WorkerResult<bool> {
+        let Ok(operation) = list_agents(component) else {
+            return Ok(false);
+        };
+        match self
+            .decide_with(
+                &self.audit,
+                auth,
+                self.entry_request(auth, operation),
+                vec![vec![agent_type_check(component, agent_type)].into()],
+                surface,
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error @ AuthorizationError::AuditUnavailable(_)) => Err(error.into()),
+            Err(_) => Ok(false),
         }
     }
 
@@ -1572,12 +1582,7 @@ impl WorkerService {
             return Err(not_found());
         }
         if !self
-            .may_list_agent_type(
-                auth_ctx,
-                &component,
-                agent_type_name,
-                TypeQuestion::Lookup(surface),
-            )
+            .may_list_agent_type(auth_ctx, &component, agent_type_name)
             .await?
         {
             self.record_type_refusal(auth_ctx, &component, agent_type_name, surface)
@@ -1589,8 +1594,9 @@ impl WorkerService {
 
     /// Authorizes the retained namespace before scanning agents, without requiring its
     /// current implementer. Every returned agent still needs its recorded owner's permission.
-    /// A lookup that the caller may make on no registration is not found, and its first refusal
-    /// is the answer that gets a record.
+    /// A listing makes one decision, on the first registration that the caller may see, else on
+    /// the first registration. A lookup that the caller may make on no registration is not
+    /// found, and its first refusal is the answer that gets a record.
     async fn retained_agent_types(
         &self,
         environment_id: EnvironmentId,
@@ -1598,31 +1604,43 @@ impl WorkerService {
         auth: &AuthCtx,
         question: TypeQuestion,
     ) -> WorkerResult<Vec<(RegisteredAgentType, Component)>> {
+        let not_found =
+            || RegistryServiceError::NotFound(format!("Agent type {name} not found")).into();
         let (allowed, refused) = self
-            .split_retained_agent_types(environment_id, name, auth, question)
+            .split_retained_agent_types(environment_id, name, auth)
             .await?;
-        if allowed.is_empty() {
-            if let (TypeQuestion::Lookup(surface), Some((_, component))) =
-                (question, refused.first())
-            {
-                self.record_type_refusal(auth, component, name, surface)
-                    .await;
+        match question {
+            TypeQuestion::Listing(surface) => {
+                if let Some((_, component)) = allowed.first().or(refused.first())
+                    && !self
+                        .decide_type_listing(auth, component, name, surface)
+                        .await?
+                {
+                    return Err(not_found());
+                }
             }
-            return Err(
-                RegistryServiceError::NotFound(format!("Agent type {name} not found")).into(),
-            );
+            TypeQuestion::Lookup(surface) => {
+                if allowed.is_empty()
+                    && let Some((_, component)) = refused.first()
+                {
+                    self.record_type_refusal(auth, component, name, surface)
+                        .await;
+                }
+            }
+        }
+        if allowed.is_empty() {
+            return Err(not_found());
         }
         Ok(allowed)
     }
 
     /// The retained registrations of the type that the caller may see, and the ones it may not
-    /// see. A lookup records no refusal here: its caller records the one that answers it.
+    /// see. It records nothing: its caller records the decision that answers the request.
     async fn split_retained_agent_types(
         &self,
         environment_id: EnvironmentId,
         name: &AgentTypeName,
         auth: &AuthCtx,
-        question: TypeQuestion,
     ) -> WorkerResult<(
         Vec<(RegisteredAgentType, Component)>,
         Vec<(RegisteredAgentType, Component)>,
@@ -1637,10 +1655,7 @@ impl WorkerService {
                     registered.implemented_by.component_revision,
                 )
                 .await?;
-            if self
-                .may_list_agent_type(auth, &component, name, question)
-                .await?
-            {
+            if self.may_list_agent_type(auth, &component, name).await? {
                 allowed.push((registered, component));
             } else {
                 refused.push((registered, component));
@@ -5501,12 +5516,7 @@ impl WorkerService {
             match (request.agent_id, request.parameters) {
                 (Some(agent_id), None) => {
                     let (retained, refused) = self
-                        .split_retained_agent_types(
-                            environment_id,
-                            agent_type_name,
-                            &auth,
-                            TypeQuestion::Lookup(surface),
-                        )
+                        .split_retained_agent_types(environment_id, agent_type_name, &auth)
                         .await
                         .map_err(|error| match error {
                             WorkerServiceError::RegistryServiceError(
@@ -14085,6 +14095,66 @@ mod tests {
                 ),
             ]);
             (harness, auth)
+        }
+
+        #[test]
+        async fn a_listing_of_a_type_with_two_registrations_writes_one_record() {
+            let sink = TestAuditSink::keeping();
+            let (harness, sees_current) =
+                harness_with_a_hidden_older_registration(sink.clone()).await;
+            let older = harness
+                .worker_service
+                .component_service
+                .get_revision(
+                    ComponentId(Uuid::from_u128(0x01d)),
+                    harness.component_revision,
+                )
+                .await
+                .unwrap();
+            let current = harness
+                .worker_service
+                .component_service
+                .get_revision(harness.component_id, harness.component_revision)
+                .await
+                .unwrap();
+            let sees_both = auth_ctx_with_permissions(vec![
+                super::super::agent_type_check(&current, &harness.agent_type_name),
+                super::super::agent_type_check(&older, &harness.agent_type_name),
+            ]);
+            let sees_none = auth_ctx_with_permissions(Vec::new());
+
+            for (caller, auth, allowed) in [
+                ("a caller that sees one registration", sees_current, true),
+                ("a caller that sees both registrations", sees_both, true),
+                ("a caller that sees no registration", sees_none, false),
+            ] {
+                let before = sink.records().len();
+                let listed = harness
+                    .worker_service
+                    .find_metadata(
+                        harness.environment_id,
+                        &harness.agent_type_name,
+                        None,
+                        None,
+                        ScanCursor::default(),
+                        10,
+                        false,
+                        None,
+                        auth,
+                        Surface::Rest,
+                    )
+                    .await;
+
+                assert_eq!(listed.is_ok(), allowed, "{caller}: {listed:?}");
+                let records = sink.records().split_off(before);
+                assert_eq!(records.len(), 1, "{caller}: {records:?}");
+                assert_eq!(records[0].operation, CatalogOperation::ListAgents.name());
+                assert_eq!(
+                    records[0].outcome == AuditOutcome::Allowed,
+                    allowed,
+                    "{caller}: {records:?}"
+                );
+            }
         }
 
         #[test]
