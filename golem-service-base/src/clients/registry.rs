@@ -244,8 +244,7 @@ pub trait RegistryService: Send + Sync {
     }
 
     /// The live cards of `card_ids`, and the IDs of the requested cards that are hidden. A card
-    /// in neither list is not found. A card that exists but does not match, for example an old
-    /// default card, is in neither list.
+    /// in neither list is not found.
     async fn batch_get_cards(
         &self,
         _card_ids: Vec<CardId>,
