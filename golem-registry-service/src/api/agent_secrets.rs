@@ -12,14 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::ApiResult;
+use super::{ApiError, ApiResult};
 use crate::services::agent_secret::AgentSecretService;
 use crate::services::auth::AuthService;
 use golem_common::model::Page;
 use golem_common::model::agent_secret::{
     AgentSecretDto as DomainAgentSecretDto, AgentSecretId, AgentSecretRevision,
-    CanonicalAgentSecretPath,
+    CanonicalAgentSecretPath, SecretDestination,
 };
+use golem_common::model::api::error_code;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::external_agent_secret::{
     AgentSecretCreation, AgentSecretDto, AgentSecretUpdate,
@@ -37,6 +38,21 @@ use tracing::Instrument;
 pub struct AgentSecretsApi {
     agent_secret_service: Arc<AgentSecretService>,
     auth_service: Arc<AuthService>,
+}
+
+fn parse_destinations(destinations: &[String]) -> ApiResult<Vec<SecretDestination>> {
+    destinations
+        .iter()
+        .enumerate()
+        .map(|(index, destination)| {
+            destination.parse::<SecretDestination>().map_err(|error| {
+                ApiError::bad_request(
+                    error_code::AGENT_SECRET_INVALID_DESTINATION,
+                    format!("Secret destination at position {}: {error}", index + 1),
+                )
+            })
+        })
+        .collect()
 }
 
 #[OpenApi(
@@ -89,13 +105,13 @@ impl AgentSecretsApi {
         payload: AgentSecretCreation,
         auth: AuthCtx,
     ) -> ApiResult<Json<AgentSecretDto>> {
+        let destinations = parse_destinations(&payload.destinations)?;
         let result = self
             .agent_secret_service
-            .create(environment_id, payload.into(), vec![], &auth)
+            .create(environment_id, payload.into(), destinations, &auth)
             .await?;
 
-        let result = AgentSecretDto::try_from(DomainAgentSecretDto::from(result))
-            .map_err(anyhow::Error::msg)?;
+        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
         Ok(Json(result))
     }
 
@@ -138,9 +154,8 @@ impl AgentSecretsApi {
 
         let converted = result
             .into_iter()
-            .map(|value| AgentSecretDto::try_from(DomainAgentSecretDto::from(value)))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(anyhow::Error::msg)?;
+            .map(|value| AgentSecretDto::from(DomainAgentSecretDto::from(value)))
+            .collect();
 
         Ok(Json(Page { values: converted }))
     }
@@ -177,8 +192,7 @@ impl AgentSecretsApi {
             .get_in_environment(environment_id, path, &auth)
             .await?;
 
-        let result = AgentSecretDto::try_from(DomainAgentSecretDto::from(result))
-            .map_err(anyhow::Error::msg)?;
+        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
         Ok(Json(result))
     }
 
@@ -217,8 +231,7 @@ impl AgentSecretsApi {
             .agent_secret_service
             .get(agent_secret_id, &auth)
             .await?;
-        let result = AgentSecretDto::try_from(DomainAgentSecretDto::from(result))
-            .map_err(anyhow::Error::msg)?;
+        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
         Ok(Json(result))
     }
 
@@ -255,12 +268,16 @@ impl AgentSecretsApi {
         data: AgentSecretUpdate,
         auth: AuthCtx,
     ) -> ApiResult<Json<AgentSecretDto>> {
+        let destinations = data
+            .destinations
+            .as_deref()
+            .map(parse_destinations)
+            .transpose()?;
         let result = self
             .agent_secret_service
-            .update(agent_secret_id, data.into(), &auth)
+            .update(agent_secret_id, data.into(), destinations, &auth)
             .await?;
-        let result = AgentSecretDto::try_from(DomainAgentSecretDto::from(result))
-            .map_err(anyhow::Error::msg)?;
+        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
         Ok(Json(result))
     }
 
@@ -301,8 +318,7 @@ impl AgentSecretsApi {
             .agent_secret_service
             .delete(agent_secret_id, current_revision, &auth)
             .await?;
-        let result = AgentSecretDto::try_from(DomainAgentSecretDto::from(result))
-            .map_err(anyhow::Error::msg)?;
+        let result = AgentSecretDto::from(DomainAgentSecretDto::from(result));
         Ok(Json(result))
     }
 }
@@ -318,14 +334,37 @@ mod tests {
     use test_r::test;
 
     #[test]
+    fn agent_secret_destination_errors_do_not_log_credentials() {
+        for destination in [
+            "https://api.example.com/private-path?token=private-query",
+            "https://private-user:private-password@api.example.com",
+        ] {
+            let error = parse_destinations(&[destination.to_string()]).unwrap_err();
+            let logged = format!("{error:?}");
+            assert!(!logged.contains(destination));
+            for credential in [
+                "private-path",
+                "private-query",
+                "private-user",
+                "private-password",
+            ] {
+                assert!(!logged.contains(credential));
+            }
+            assert!(logged.contains("position 1"));
+            assert!(logged.contains("expected * or an http, https, ws or wss origin"));
+        }
+    }
+
+    #[test]
     fn agent_secret_api_rejects_forged_host_managed_values() {
         let creation = DomainAgentSecretCreation {
             path: AgentSecretPath(vec!["credential".to_string()]),
             secret_type: SchemaGraph::anonymous(SchemaType::string()),
             secret_value: Some(SchemaValue::Secret(SecretValuePayload {
                 secret_id: uuid::Uuid::nil(),
+                environment_id: uuid::Uuid::nil().into(),
+                owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                 config_key: None,
-                version: 1,
                 resolved_at: Timestamp::new(0, 0).unwrap(),
                 category: None,
             })),

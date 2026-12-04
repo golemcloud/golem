@@ -27,32 +27,38 @@ test "shared mapping corpus compiles ordered structural metadata" {
     let expected = case.value("expect").unwrap()
     try @lib.compile_http_file_mappings(pairs) catch {
       @lib.AgentParseError(category) =>
-        assert_eq(Some(category.to_json()), expected.value("error"), msg=id)
+        assert_eq(
+          Some(ToJson::to_json(category)),
+          expected.value("error"),
+          msg=id,
+        )
     } noraise {
       actual => {
-        let projection = actual
-          .map(m => {
-            match m {
-              @lib.Exact(path, target) =>
-                (
-                  {
-                    "Exact": {
-                      "public_path": path.to_json(),
-                      "file_path": target.to_json(),
-                    },
-                  } : Json)
-              @lib.Subtree(path, target) =>
-                (
-                  {
-                    "Subtree": {
-                      "public_prefix": path.to_json(),
-                      "filesystem_root": target.to_json(),
-                    },
-                  } : Json)
-            }
-          })
-          .to_json()
-        assert_eq(Some(projection), expected.value("compiled"), msg=id)
+        let projection = actual.map(m => {
+          match m {
+            @lib.Exact(path, target) =>
+              (
+                {
+                  "Exact": {
+                    "public_path": ToJson::to_json(path),
+                    "file_path": ToJson::to_json(target),
+                  },
+                } : Json)
+            @lib.Subtree(path, target) =>
+              (
+                {
+                  "Subtree": {
+                    "public_prefix": ToJson::to_json(path),
+                    "filesystem_root": ToJson::to_json(target),
+                  },
+                } : Json)
+          }
+        })
+        assert_eq(
+          Some(ToJson::to_json(projection)),
+          expected.value("compiled"),
+          msg=id,
+        )
       }
     }
   }
@@ -350,7 +356,7 @@ test "shared metadata corpus exercises parser emitter and route validation" {
     source.write_string(params.join(", ") + ") -> Site { Site::{} }\n")
     for method in corpus_array(corpus_field(input, "methods")) {
       let name = corpus_string(corpus_field(method, "name"))
-      if corpus_field(input, "provider") == name.to_json() {
+      if corpus_field(input, "provider") == ToJson::to_json(name) {
         source.write_string("#derive.openapi_provider\n")
       }
       for binding in corpus_array(corpus_field(method, "bindings")) {
@@ -459,7 +465,7 @@ test "shared tooling corpus keeps router provisioning and excludes clients" {
       output.contains("type_name: \"Site\"")
     }
     assert_eq(
-      included.to_json(),
+      ToJson::to_json(included),
       corpus_field(corpus_field(case, "expect"), "included"),
       msg=corpus_string(corpus_field(case, "id")),
     )

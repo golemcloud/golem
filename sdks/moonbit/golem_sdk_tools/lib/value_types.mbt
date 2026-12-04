@@ -1,40 +1,45 @@
 ///|
 /// Represents the payload of an enum variant: no payload, single type, or multiple named fields.
+#derive(Debug, Eq)
 pub(all) enum VariantPayload {
   None
   Single(ParamType)
   Multi(Array[(String, ParamType)], Bool)
-} derive(Debug, Eq)
+}
 
 ///|
 /// A MoonBit enum constructor and its independently authored schema case name.
+#derive(Debug, Eq)
 pub(all) struct ValueCase {
   source_name : String
   name : String
-} derive(Debug, Eq)
+}
 
 ///|
 /// Discriminates between the three supported custom type shapes: record, simple enum, and variant enum.
+#derive(Debug, Eq)
 pub(all) enum ValueTypeKind {
   Record(Array[(String, ParamType)])
   SimpleEnum(Array[ValueCase])
   VariantEnum(Array[(ValueCase, VariantPayload)])
-} derive(Debug, Eq)
+}
 
 ///|
 /// Parsed information about a custom data type annotated with `#derive.golem_schema`.
+#derive(Debug, Eq)
 pub(all) struct ValueTypeInfo {
   name : String
   kind : ValueTypeKind
   inline : Bool
-} derive(Debug, Eq)
+}
 
 ///|
 /// Parsed information about a multimodal enum annotated with `#derive.multimodal`.
+#derive(Debug)
 pub(all) struct MultimodalEnumInfo {
   name : String
   variants : Array[(String, ParamType)]
-} derive(Debug)
+}
 
 ///|
 /// Parses `#derive.multimodal` annotated enum types from source files.

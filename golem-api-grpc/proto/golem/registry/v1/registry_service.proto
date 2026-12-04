@@ -28,6 +28,8 @@ service RegistryService {
   // auth api
   rpc AuthenticateToken (AuthenticateTokenRequest) returns (AuthenticateTokenResponse);
   rpc AuthorizeEnvironment (AuthorizeEnvironmentRequest) returns (AuthorizeEnvironmentResponse);
+  // Stores the audit record of one authorization decision in the registry's staging table.
+  rpc RecordAudit (RecordAuditRequest) returns (RecordAuditResponse);
 
   // installation api
   rpc GetGolemIssuer (GetGolemIssuerRequest) returns (GetGolemIssuerResponse);
@@ -67,6 +69,8 @@ service RegistryService {
   rpc GetActiveRoutesForDomain (GetActiveRoutesForDomainRequest) returns (GetActiveRoutesForDomainResponse);
   rpc GetActiveMcpForDomain (GetActiveMcpForDomainRequest) returns (GetActiveMcpForDomainResponse);
   rpc GetCurrentEnvironmentState (GetCurrentEnvironmentStateRequest) returns (GetCurrentEnvironmentStateResponse);
+  // Internal metadata for subsequent resource authorization, without an environment View grant.
+  rpc GetEnvironmentOwner (GetEnvironmentOwnerRequest) returns (GetEnvironmentOwnerResponse);
   rpc GetAgentSecretRevision (GetAgentSecretRevisionRequest) returns (GetAgentSecretRevisionResponse);
 
   // quotas api
@@ -109,6 +113,18 @@ message AuthenticateTokenResponse {
 
 message AuthenticateTokenSuccessResponse {
     golem.auth.AuthCtx auth_ctx = 1;
+}
+
+message RecordAuditRequest {
+  // The record in its JSON form; a record whose event is already stored is kept as it is.
+  string record = 1;
+}
+
+message RecordAuditResponse {
+  oneof result {
+    golem.common.Empty success = 1;
+    RegistryServiceError error = 2;
+  }
 }
 
 message GetGolemIssuerRequest {
@@ -585,6 +601,23 @@ message GetCurrentEnvironmentStateResponse {
 
 message GetCurrentEnvironmentStateSuccessResponse {
   EnvironmentState environment_state = 1;
+}
+
+message GetEnvironmentOwnerRequest {
+  golem.common.EnvironmentId environment_id = 1;
+}
+
+message GetEnvironmentOwnerResponse {
+  oneof result {
+    GetEnvironmentOwnerSuccessResponse success = 1;
+    RegistryServiceError error = 2;
+  }
+}
+
+message GetEnvironmentOwnerSuccessResponse {
+  string account = 1;
+  string application = 2;
+  string environment = 3;
 }
 
 message GetAgentSecretRevisionRequest {

@@ -20,17 +20,37 @@
 
 use super::*;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use futures::StreamExt as _;
+use axum::routing::{get, post, put};
 use futures::stream;
-use golem_common::model::oplog::PublicOplogEntryWithIndex;
+use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::payload::{HostRequestP3HttpClientRequestBodyFrame, OplogPayload};
+use golem_common::model::oplog::types::{
+    SerializableP3HttpBodyChunk, SerializableP3HttpRequestBodyFrame,
+};
+use golem_common::model::oplog::{
+    HostResponse, HostResponseP3HttpClientConsumeBodyChunk, HostStreamKind, OplogEntry,
+    OplogErrorKind, PublicOplogEntryWithIndex,
+};
+use golem_common::schema::FromSchema;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, within};
+use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::services::golem_config::GolemConfig;
+use golem_worker_executor_test_utils::{Teardown, TestExecutorOverrides, start_with_overrides};
+use http_body_util::BodyExt;
 use pretty_assertions::assert_eq;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use test_r::test;
-use tokio::sync::watch;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::spawn;
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
+use tokio_util::task::AbortOnDropHandle;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -46,6 +66,8 @@ const DELIVERED_BEFORE_CRASH: usize = "chunk-0;chunk-1;chunk-2;".len();
 const CHANGED_INFERENCE_BODY: &str =
     "CHUNK-0;CHUNK-1;CHUNK-2;CHUNK-3;CHUNK-4;CHUNK-5;CHUNK-6;CHUNK-7;";
 const SIBLING_BODY: &str = "sibling-ok";
+/// How long the test waits for an invocation that runs after a crash or a reconstruction.
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn expected_request_body() -> Vec<u8> {
     (0..8)
@@ -178,11 +200,13 @@ impl InferenceServer {
     }
 }
 
-async fn spawn_inference_server(
-    mode: InferenceMode,
-) -> anyhow::Result<(Arc<InferenceServer>, u16, tokio::task::JoinHandle<()>)> {
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
+/// A running [`InferenceServer`]: its state, and the server that serves its routes.
+struct StartedInferenceServer {
+    state: Arc<InferenceServer>,
+    http_server: LocalHttpServer,
+}
+
+async fn spawn_inference_server(mode: InferenceMode) -> anyhow::Result<StartedInferenceServer> {
     let server = Arc::new(InferenceServer {
         mode,
         post_count: AtomicUsize::new(0),
@@ -197,20 +221,15 @@ async fn spawn_inference_server(
         .route("/sibling", get(InferenceServer::sibling))
         .route("/allow-body-read", get(InferenceServer::allow_body_read))
         .with_state(server.clone());
-    let handle = spawn(
-        async move {
-            axum::serve(listener, router).await.unwrap();
-        }
-        .in_current_span(),
-    );
-    Ok((server, port, handle))
+    let http_server = LocalHttpServer::serve(router).await?;
+    Ok(StartedInferenceServer {
+        state: server,
+        http_server,
+    })
 }
 
-fn jump_count(oplog: &[PublicOplogEntryWithIndex]) -> usize {
-    oplog
-        .iter()
-        .filter(|entry| matches!(entry.entry, PublicOplogEntry::Jump(_)))
-        .count()
+fn revert_count(oplog: &[PublicOplogEntryWithIndex]) -> usize {
+    oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Revert(_)))
 }
 
 /// What the inference server saw at one point of a run.
@@ -263,40 +282,37 @@ async fn recover_concurrent_post(
     let before_first_chunk = mode == InferenceMode::BeforeFirstChunkWithCorruptRecording;
     let corrupt_recording =
         mode == InferenceMode::MidBodyWithCorruptRecording || before_first_chunk;
-    let overrides = || golem_worker_executor_test_utils::TestExecutorOverrides {
+    let overrides = TestExecutorOverrides {
         configure: inject_payload_outage.then(|| {
-            Arc::new(
-                |config: &mut golem_worker_executor::services::golem_config::GolemConfig| {
-                    config.oplog.max_payload_size = 0;
-                },
-            ) as _
+            Arc::new(|config: &mut GolemConfig| {
+                config.oplog.max_payload_size = 0;
+            }) as _
         }),
         ..Default::default()
     };
-    let executor =
-        golem_worker_executor_test_utils::start_with_overrides(deps, &context, overrides()).await?;
-    let (server, port, http_server) = spawn_inference_server(mode).await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let StartedInferenceServer {
+        state: server,
+        http_server,
+    } = spawn_inference_server(mode).await?;
 
-    let component = executor
-        .component_dep(&context.default_environment_id, http_tests)
-        .store()
-        .await?;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), port.to_string());
+    let mut env = http_server.env();
     if before_first_chunk {
         env.insert("WAIT_BEFORE_RESPONSE_READ".to_string(), "true".to_string());
     }
-    let agent_id = agent_key!("HttpClient4");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
+    let HttpClient {
+        component,
+        agent_id,
+        worker_id,
+    } = start_http_client(&executor, &context, http_tests, "HttpClient4", env).await?;
     let key = IdempotencyKey::fresh();
 
     executor
         .invoke_agent_with_key(&component, &agent_id, &key, method, data_value!())
         .await?;
-    timeout(
-        Duration::from_secs(20),
+    within(
+        CALL_TIMEOUT,
+        "the first inference request",
         server
             .first_post_arrived
             .subscribe()
@@ -307,55 +323,45 @@ async fn recover_concurrent_post(
     // is incomplete and the guest has observed a committed prefix under it. The next read's
     // Start may still be buffered, so it cannot synchronize a crash through the public oplog.
     // The sibling GET (send and body) is complete either way.
-    let before_crash = wait_for_oplog(
-        &executor,
-        &worker_id,
-        "a completed sibling send next to the incomplete inference request",
+    let before_crash = executor.wait_for_committed_oplog(&worker_id, CALL_TIMEOUT, "a completed sibling send next to the incomplete inference request",
         |oplog| {
             let sends = partition_starts(oplog, "http::client::send");
             let bodies = partition_starts(oplog, "http::types::response::consume-body");
             let chunks = partition_starts(oplog, "http::types::response::consume-body-chunk");
-            if !sends.ended.iter().all(|start| {
-                oplog.iter().any(|entry| {
-                    matches!(&entry.entry, PublicOplogEntry::CompletionDelivered(delivered)
-                        if delivered.start_index == *start)
-                })
-            }) {
+            if !sends
+                .ended
+                .iter()
+                .all(|start| !oplog.call(*start).deliveries.is_empty())
+            {
                 return false;
             }
             if before_first_chunk {
-                sends.counts() == (0, 2, 1) && bodies.counts() == (0, 1, 1)
+                sends.counts() == TerminalCounts::new(0, 2, 1) && bodies.counts() == TerminalCounts::new(0, 1, 1)
                     && !oplog.iter().any(|entry| matches!(&entry.entry,
                         PublicOplogEntry::Start(start) if start.parent_start_index == bodies.incomplete.first().copied()))
             } else if mode.holds_mid_body() {
-                sends.counts() == (0, 2, 0)
-                    && bodies.counts() == (0, 1, 1)
+                sends.counts() == TerminalCounts::new(0, 2, 0)
+                    && bodies.counts() == TerminalCounts::new(0, 1, 1)
                     && oplog.iter().any(|entry| {
                         let PublicOplogEntry::Start(start) = &entry.entry else {
                             return false;
                         };
                         start.parent_start_index == bodies.incomplete.first().copied()
                             && chunks.ended.contains(&entry.oplog_index)
-                            && oplog.iter().any(|delivery| {
-                                matches!(
-                                    &delivery.entry,
-                                    PublicOplogEntry::CompletionDelivered(delivered)
-                                        if delivered.start_index == entry.oplog_index
-                                )
-                            })
+                            && !oplog.call(entry.oplog_index).deliveries.is_empty()
                     })
             } else {
-                sends.counts() == (0, 1, 1) && bodies.counts() == (0, 1, 0)
+                sends.counts() == TerminalCounts::new(0, 1, 1) && bodies.counts() == TerminalCounts::new(0, 1, 0)
             }
         },
     )
     .await?;
     assert_eq!(server.post_count.load(Ordering::SeqCst), 1);
     assert_eq!(server.get_count.load(Ordering::SeqCst), 1);
-    assert_eq!(jump_count(&before_crash), 0);
+    assert_eq!(revert_count(&before_crash), 0);
 
     if corrupt_recording && !before_first_chunk {
-        timeout(Duration::from_secs(20), async {
+        within(CALL_TIMEOUT, "an incomplete body chunk Start", async {
             loop {
                 executor.commit_oplog(&worker_id.agent_id).await?;
                 let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -372,12 +378,6 @@ async fn recover_concurrent_post(
     }
 
     let outage_payload = if inject_payload_outage {
-        use golem_common::model::oplog::payload::{
-            HostRequestP3HttpClientRequestBodyFrame, OplogPayload,
-        };
-        use golem_common::model::oplog::types::SerializableP3HttpRequestBodyFrame;
-        use golem_common::model::oplog::{HostStreamKind, OplogEntry};
-        use golem_common::schema::FromSchema;
         let parent = before_crash
             .iter()
             .find_map(|entry| match &entry.entry {
@@ -414,9 +414,7 @@ async fn recover_concurrent_post(
     } else {
         None
     };
-    drop(executor);
-    let executor =
-        golem_worker_executor_test_utils::start_with_overrides(deps, &context, overrides()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     if let Some(payload) = outage_payload {
         if corrupt_recording {
             executor.set_oplog_download_corruption(&worker_id.agent_id, payload);
@@ -443,7 +441,7 @@ async fn recover_concurrent_post(
                 }
             };
             tokio::select! {
-                hit = timeout(Duration::from_secs(20), hit) => hit?,
+                hit = within(CALL_TIMEOUT, "a payload download outage hit", hit) => hit?,
                 result = &mut invocation => panic!("payload outage must recover without completing the invocation: {result:?}"),
             }
             assert_eq!(
@@ -453,14 +451,18 @@ async fn recover_concurrent_post(
             );
             executor.set_oplog_download_outage(&worker_id.agent_id, false);
         }
-        timeout(Duration::from_secs(60), &mut invocation)
-            .await?
-            .map_err(|error| error.to_string())
-            .and_then(|value| {
-                value
-                    .into_typed::<String>()
-                    .map_err(|error| error.to_string())
-            })
+        within(
+            RECOVERY_TIMEOUT,
+            "the interrupted invocation",
+            &mut invocation,
+        )
+        .await?
+        .map_err(|error| error.to_string())
+        .and_then(|value| {
+            value
+                .into_typed::<String>()
+                .map_err(|error| error.to_string())
+        })
     };
     let executor = if corrupt_recording {
         drop(executor);
@@ -470,9 +472,13 @@ async fn recover_concurrent_post(
     };
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     if inject_payload_outage {
-        assert!(oplog.iter().all(|entry| !matches!(&entry.entry,
-            PublicOplogEntry::Error(params) if params.kind == golem_common::model::oplog::OplogErrorKind::Invocation
-        )), "storage outages must not charge semantic retries");
+        assert_eq!(
+            oplog.count_of(|entry| matches!(entry,
+                PublicOplogEntry::Error(params) if params.kind == OplogErrorKind::Invocation
+            )),
+            0,
+            "storage outages must not charge semantic retries"
+        );
     }
     executor.check_oplog_is_queryable(&worker_id).await?;
     let recovered = ServerCounts::snapshot(&server);
@@ -481,8 +487,9 @@ async fn recover_concurrent_post(
         drop(executor);
         let executor = start(deps, &context).await?;
         let next_key = IdempotencyKey::fresh();
-        let result = timeout(
-            Duration::from_secs(60),
+        let result = within(
+            RECOVERY_TIMEOUT,
+            "a fresh invocation after reconstruction",
             executor.invoke_and_await_agent_with_key(
                 &component,
                 &agent_id,
@@ -504,7 +511,7 @@ async fn recover_concurrent_post(
         drop(executor);
         Err("replay verification was not requested".to_string())
     };
-    http_server.abort();
+    drop(http_server);
     Ok(RecoveredRun {
         result,
         oplog,
@@ -523,28 +530,19 @@ fn assert_call_local_recovery(run: &RecoveredRun) {
     assert!(!transmissions.ended.is_empty());
     for start in transmissions.ended {
         assert!(
-            run.oplog.iter().any(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::CompletionDelivered(delivered) if delivered.start_index == start
-            )),
+            !run.oplog.call(start).deliveries.is_empty(),
             "the guest-observed upload result must retain its delivery boundary at {start}"
         );
     }
     assert_eq!(
-        jump_count(&run.oplog),
+        revert_count(&run.oplog),
         0,
         "call-local recovery must not roll back any history"
     );
-    assert_eq!(
-        partition_starts(&run.oplog, "http::client::send").counts(),
-        (0, 2, 0),
-        "both sends complete under their recorded Starts; no send is recorded twice"
-    );
-    assert_eq!(
-        partition_starts(&run.oplog, "http::types::response::consume-body").counts(),
-        (0, 2, 0),
-        "each of the two response bodies is consumed under one recorded scope"
-    );
+    OplogRules::of(&run.oplog)
+        .ended_calls("http::client::send", 2)
+        .ended_calls("http::types::response::consume-body", 2)
+        .check();
     assert_eq!(
         run.recovered.gets, 1,
         "the sibling GET keeps its recorded outcome and is not re-issued"
@@ -572,7 +570,7 @@ async fn reconstruct_upload_completion(
     let retain = method == "retain_response_after_cancelling_completion" || recipient;
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+    let listener = TcpListener::bind("0.0.0.0:0").await?;
     let port = listener.local_addr()?.port();
     let requests = Arc::new(AtomicUsize::new(0));
     let received = requests.clone();
@@ -619,19 +617,18 @@ async fn reconstruct_upload_completion(
             );
         axum::serve(listener, router).await.unwrap();
     });
-    let component = executor
-        .component_dep(&context.default_environment_id, http_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("HttpClient4");
-    let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
-        )
-        .await?;
+    let HttpClient {
+        component,
+        agent_id,
+        worker_id,
+    } = start_http_client(
+        &executor,
+        &context,
+        http_tests,
+        "HttpClient4",
+        HashMap::from([("PORT".to_string(), port.to_string())]),
+    )
+    .await?;
     let expected = if cancel {
         "cancelled-upload"
     } else if retain {
@@ -649,30 +646,37 @@ async fn reconstruct_upload_completion(
         tokio::pin!(invocation);
         if cancel {
             tokio::select! {
-            entries = wait_for_oplog(&executor, &worker_id, "a completed upload before dropping its reader", |entries| {
+            entries = executor.wait_for_committed_oplog(&worker_id, CALL_TIMEOUT, "a completed upload before dropping its reader", |entries| {
                 !partition_starts(entries, "http::types::request::body-transmission").ended.is_empty()
             }) => { entries?; },
             result = &mut invocation => panic!("the upload reader must remain alive until its End: {result:?}"),
             }
             permission.send_replace(true);
         }
-        timeout(Duration::from_secs(60), &mut invocation)
-            .await??
-            .into_typed::<String>()?
+        within(
+            RECOVERY_TIMEOUT,
+            format!("the {method} invocation"),
+            &mut invocation,
+        )
+        .await??
+        .into_typed::<String>()?
     };
     assert_eq!(result, expected);
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let uploads = partition_starts(&oplog, "http::types::request::body-transmission");
     if retain {
-        assert_eq!(
-            uploads.counts(),
-            (0, 0, 0),
-            "polling a completion blocked on an unconsumed response must not start durable transmission work"
-        );
+        // Polling a completion blocked on an unconsumed response starts no durable transmission
+        // work.
+        OplogRules::of(&oplog)
+            .no_calls("http::types::request::body-transmission")
+            .check();
     } else {
         assert!(!uploads.ended.is_empty());
-        assert!(uploads.incomplete.is_empty());
+        OplogRules::of(&oplog)
+            .calls(Calls::named("http::types::request::body-transmission"))
+            .each_has(Terminals::exactly(1))
+            .check();
     }
     if cancel {
         assert!(oplog.iter().any(|entry| matches!(&entry.entry,
@@ -687,9 +691,9 @@ async fn reconstruct_upload_completion(
             3,
             "the source and both recipients complete durably"
         );
-        let deliveries = oplog.iter().filter(|entry| matches!(&entry.entry,
+        let deliveries = oplog.count_of(|entry| matches!(entry,
             PublicOplogEntry::CompletionDelivered(delivered) if uploads.ended.contains(&delivered.start_index)
-        )).count();
+        ));
         assert_eq!(deliveries, 1, "only the final recipient reaches the guest");
         assert!(!oplog.iter().any(|entry| matches!(&entry.entry,
             PublicOplogEntry::CompletionDiscarded(discarded) if uploads.ended.contains(&discarded.start_index)
@@ -697,14 +701,14 @@ async fn reconstruct_upload_completion(
     }
     // Reconstruct while the response (and optionally its reader) is still guest-owned.
     let executor = if retain {
-        drop(executor);
-        start(deps, &context).await?
+        executor.restart(Teardown::Drop).await?
     } else {
         executor
     };
     let expected = if retain {
-        let released = timeout(
-            Duration::from_secs(60),
+        let released = within(
+            RECOVERY_TIMEOUT,
+            "the release_retained_response invocation",
             executor.invoke_and_await_agent(
                 &component,
                 &agent_id,
@@ -721,23 +725,21 @@ async fn reconstruct_upload_completion(
     };
     if recipient {
         let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+        OplogRules::of(&oplog)
+            .ended_calls("http::types::request::body-transmission", 1)
+            .check();
         let uploads = partition_starts(&oplog, "http::types::request::body-transmission");
-        assert_eq!(
-            uploads.counts(),
-            (0, 1, 0),
-            "the demanded recipient completes durably after its source is released"
-        );
-        let deliveries = oplog.iter().filter(|entry| matches!(&entry.entry,
+        let deliveries = oplog.count_of(|entry| matches!(entry,
             PublicOplogEntry::CompletionDelivered(delivered) if uploads.ended.contains(&delivered.start_index)
-        )).count();
+        ));
         assert_eq!(
             deliveries,
             usize::from(retain_reader),
             "only a retained recipient reader receives a durable completion after source release"
         );
-        let discards = oplog.iter().filter(|entry| matches!(&entry.entry,
+        let discards = oplog.count_of(|entry| matches!(entry,
             PublicOplogEntry::CompletionDiscarded(discarded) if uploads.ended.contains(&discarded.start_index)
-        )).count();
+        ));
         assert_eq!(
             discards,
             usize::from(!retain_reader),
@@ -749,8 +751,9 @@ async fn reconstruct_upload_completion(
     http_server.abort();
     let _ = http_server.await;
     let executor = start(deps, &context).await?;
-    let stored = timeout(
-        Duration::from_secs(60),
+    let stored = within(
+        RECOVERY_TIMEOUT,
+        "the replayed stored_full_response invocation",
         executor.invoke_and_await_agent(
             &component,
             &agent_id,
@@ -876,7 +879,7 @@ async fn retained_upload_reader_reconstructs_after_delivery_in_later_invocation(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+    let listener = TcpListener::bind("0.0.0.0:0").await?;
     let port = listener.local_addr()?.port();
     let requests = Arc::new(AtomicUsize::new(0));
     let received = requests.clone();
@@ -893,22 +896,22 @@ async fn retained_upload_reader_reconstructs_after_delivery_in_later_invocation(
         );
         axum::serve(listener, router).await.unwrap();
     });
-    let component = executor
-        .component_dep(&context.default_environment_id, http_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("HttpClient4");
-    let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
-        )
-        .await?;
+    let HttpClient {
+        component,
+        agent_id,
+        worker_id,
+    } = start_http_client(
+        &executor,
+        &context,
+        http_tests,
+        "HttpClient4",
+        HashMap::from([("PORT".to_string(), port.to_string())]),
+    )
+    .await?;
 
-    let retained = timeout(
-        Duration::from_secs(60),
+    let retained = within(
+        RECOVERY_TIMEOUT,
+        "the retain_completed_upload_reader invocation",
         executor.invoke_and_await_agent(
             &component,
             &agent_id,
@@ -919,8 +922,9 @@ async fn retained_upload_reader_reconstructs_after_delivery_in_later_invocation(
     .await??
     .into_typed::<String>()?;
     assert_eq!(retained, "retained-upload=200");
-    let consumed = timeout(
-        Duration::from_secs(60),
+    let consumed = within(
+        RECOVERY_TIMEOUT,
+        "the consume_retained_upload_reader invocation",
         executor.invoke_and_await_agent(
             &component,
             &agent_id,
@@ -934,22 +938,21 @@ async fn retained_upload_reader_reconstructs_after_delivery_in_later_invocation(
     assert_eq!(requests.load(Ordering::SeqCst), 1);
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    OplogRules::of(&oplog)
+        .ended_calls("http::types::request::body-transmission", 1)
+        .check();
     let uploads = partition_starts(&oplog, "http::types::request::body-transmission");
-    assert_eq!(uploads.counts(), (0, 1, 0));
     let upload = uploads.ended[0];
-    let position = |matches: &dyn Fn(&PublicOplogEntry) -> bool| {
-        oplog
-            .iter()
-            .find(|entry| matches(&entry.entry))
-            .map(|entry| entry.oplog_index)
-    };
-    let end =
-        position(&|entry| matches!(entry, PublicOplogEntry::End(end) if end.start_index == upload))
-            .expect("the upload completes durably");
-    let delivered = position(&|entry| {
-        matches!(entry, PublicOplogEntry::CompletionDelivered(delivered) if delivered.start_index == upload)
-    })
-    .expect("the later invocation observes the upload result");
+    let end = oplog
+        .first_index_of(
+            |entry| matches!(entry, PublicOplogEntry::End(end) if end.start_index == upload),
+        )
+        .expect("the upload completes durably");
+    let delivered = oplog
+        .first_index_of(|entry| {
+            matches!(entry, PublicOplogEntry::CompletionDelivered(delivered) if delivered.start_index == upload)
+        })
+        .expect("the later invocation observes the upload result");
     let retaining_finish = oplog
         .iter()
         .find(|entry| {
@@ -968,8 +971,9 @@ async fn retained_upload_reader_reconstructs_after_delivery_in_later_invocation(
     http_server.abort();
     let _ = http_server.await;
     let executor = start(deps, &context).await?;
-    let stored = timeout(
-        Duration::from_secs(60),
+    let stored = within(
+        RECOVERY_TIMEOUT,
+        "the replayed stored_full_response invocation",
         executor.invoke_and_await_agent(
             &component,
             &agent_id,
@@ -1020,7 +1024,7 @@ async fn retained_upload_reader_resumes_in_the_consuming_invocation_and_replays(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+    let listener = TcpListener::bind("0.0.0.0:0").await?;
     let port = listener.local_addr()?.port();
     let requests = Arc::new(AtomicUsize::new(0));
     let posted = requests.clone();
@@ -1037,22 +1041,22 @@ async fn retained_upload_reader_resumes_in_the_consuming_invocation_and_replays(
         );
         axum::serve(listener, router).await.unwrap();
     });
-    let component = executor
-        .component_dep(&context.default_environment_id, http_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("HttpClient4");
-    let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
-        )
-        .await?;
+    let HttpClient {
+        component,
+        agent_id,
+        worker_id,
+    } = start_http_client(
+        &executor,
+        &context,
+        http_tests,
+        "HttpClient4",
+        HashMap::from([("PORT".to_string(), port.to_string())]),
+    )
+    .await?;
 
-    let retained = timeout(
-        Duration::from_secs(60),
+    let retained = within(
+        RECOVERY_TIMEOUT,
+        "the retain_response_after_cancelling_recipient_completion invocation",
         executor.invoke_and_await_agent(
             &component,
             &agent_id,
@@ -1063,8 +1067,9 @@ async fn retained_upload_reader_resumes_in_the_consuming_invocation_and_replays(
     .await??
     .into_typed::<String>()?;
     assert_eq!(retained, "200 uploaded;retained-response");
-    let released = timeout(
-        Duration::from_secs(60),
+    let released = within(
+        RECOVERY_TIMEOUT,
+        "the release_retained_response invocation",
         executor.invoke_and_await_agent(
             &component,
             &agent_id,
@@ -1079,8 +1084,8 @@ async fn retained_upload_reader_resumes_in_the_consuming_invocation_and_replays(
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let started: Vec<OplogIndex> = oplog
+        .invocation_starts()
         .iter()
-        .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
         .map(|entry| entry.oplog_index)
         .collect();
     let (retaining, releasing) = (started[started.len() - 2], started[started.len() - 1]);
@@ -1096,8 +1101,9 @@ async fn retained_upload_reader_resumes_in_the_consuming_invocation_and_replays(
     http_server.abort();
     let _ = http_server.await;
     let executor = start(deps, &context).await?;
-    let stored = timeout(
-        Duration::from_secs(60),
+    let stored = within(
+        RECOVERY_TIMEOUT,
+        "the replayed stored_full_response invocation",
         executor.invoke_and_await_agent(
             &component,
             &agent_id,
@@ -1379,20 +1385,13 @@ async fn post_crash_corrupt_recording_completes_original_scope_with_typed_loss(
         (1, 1),
         "owner loss must not repeat either effect"
     );
-    assert_eq!(
-        partition_starts(&run.oplog, "http::client::send").counts(),
-        (0, 2, 0)
-    );
-    assert_eq!(
-        partition_starts(&run.oplog, "http::types::response::consume-body").counts(),
-        (0, 2, 0)
-    );
-    assert!(
-        partition_starts(&run.oplog, "http::types::response::consume-body-chunk")
-            .incomplete
-            .is_empty()
-    );
-    assert_eq!(jump_count(&run.oplog), 0);
+    OplogRules::of(&run.oplog)
+        .ended_calls("http::client::send", 2)
+        .ended_calls("http::types::response::consume-body", 2)
+        .calls(Calls::named("http::types::response::consume-body-chunk"))
+        .each_has(Terminals::exactly(1))
+        .check();
+    assert_eq!(revert_count(&run.oplog), 0);
     assert_eq!(run.result_after_replay, Ok(full_success()));
     assert_eq!((run.after_replay.posts, run.after_replay.gets), (2, 2));
     Ok(())
@@ -1423,16 +1422,12 @@ async fn post_crash_corrupt_recording_delivers_loss_through_a_new_first_child(
         ))
     );
     assert_eq!((run.recovered.posts, run.recovered.gets), (1, 1));
-    assert_eq!(
-        partition_starts(&run.oplog, "http::client::send").counts(),
-        (0, 3, 0)
-    );
-    assert!(
-        partition_starts(&run.oplog, "http::types::response::consume-body")
-            .incomplete
-            .is_empty()
-    );
-    assert_eq!(jump_count(&run.oplog), 0);
+    OplogRules::of(&run.oplog)
+        .ended_calls("http::client::send", 3)
+        .calls(Calls::named("http::types::response::consume-body"))
+        .each_has(Terminals::exactly(1))
+        .check();
+    assert_eq!(revert_count(&run.oplog), 0);
     assert_eq!(run.result_after_replay, Ok(full_success()));
     assert_eq!((run.after_replay.posts, run.after_replay.gets), (2, 2));
     Ok(())
@@ -1450,60 +1445,47 @@ async fn incomplete_send_resumes_a_body_kept_open_until_response_read(
     let executor = start(deps, &context).await?;
     let requests = Arc::new(AtomicUsize::new(0));
     let (arrived, mut received) = watch::channel(false);
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
-    let server = tokio::spawn({
+    let route = {
         let requests = requests.clone();
-        async move {
-            let route = Router::new().route(
-                "/early-response",
-                axum::routing::put(move |request: axum::extract::Request| {
-                    let requests = requests.clone();
-                    let arrived = arrived.clone();
-                    async move {
-                        let mut body = request.into_body();
-                        let frame = http_body_util::BodyExt::frame(&mut body)
-                            .await
-                            .unwrap()
-                            .unwrap();
-                        assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"hello"));
-                        if requests.fetch_add(1, Ordering::SeqCst) == 0 {
-                            arrived.send_replace(true);
-                            std::future::pending::<()>().await;
-                        }
-                        "early-body"
+        Router::new().route(
+            "/early-response",
+            put(move |request: Request| {
+                let requests = requests.clone();
+                let arrived = arrived.clone();
+                async move {
+                    let mut body = request.into_body();
+                    let frame = body.frame().await.unwrap().unwrap();
+                    assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"hello"));
+                    if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                        arrived.send_replace(true);
+                        std::future::pending::<()>().await;
                     }
-                }),
-            );
-            axum::serve(listener, route).await.unwrap();
-        }
-    });
-    let component = executor
-        .component_dep(&context.default_environment_id, http_tests)
-        .store()
-        .await?;
-    let agent_id = agent_key!("HttpClient4");
-    let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
+                    "early-body"
+                }
+            }),
         )
-        .await?;
+    };
+    let server = LocalHttpServer::serve(route).await?;
+    let HttpClient {
+        component,
+        agent_id,
+        worker_id,
+    } = start_http_client(&executor, &context, http_tests, "HttpClient4", server.env()).await?;
     let key = IdempotencyKey::fresh();
     let method = "put_with_p3_body_open_until_response_read";
     executor
         .invoke_agent_with_key(&component, &agent_id, &key, method, data_value!())
         .await?;
-    timeout(
-        Duration::from_secs(20),
+    within(
+        CALL_TIMEOUT,
+        "the first PUT request",
         received.wait_for(|arrived| *arrived),
     )
     .await??;
     executor.simulated_crash(&worker_id).await?;
-    let result = timeout(
-        Duration::from_secs(60),
+    let result = within(
+        RECOVERY_TIMEOUT,
+        "the interrupted PUT invocation",
         executor.invoke_and_await_agent_with_key(
             &component,
             &agent_id,
@@ -1517,13 +1499,12 @@ async fn incomplete_send_resumes_a_body_kept_open_until_response_read(
     assert_eq!(result, "200 early-body transmit=Ok(())");
     assert_eq!(requests.load(Ordering::SeqCst), 2);
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        partition_starts(&oplog, "http::client::send").counts(),
-        (0, 1, 0)
-    );
-    assert_eq!(jump_count(&oplog), 0);
+    OplogRules::of(&oplog)
+        .ended_calls("http::client::send", 1)
+        .check();
+    assert_eq!(revert_count(&oplog), 0);
     drop(executor);
-    server.abort();
+    drop(server);
     Ok(())
 }
 
@@ -1535,14 +1516,11 @@ async fn parent_only_response_repair_reports_loss_after_delivered_eof(
     _tracing: &Tracing,
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::host_functions::HostFunctionName;
-    use golem_common::model::oplog::payload::OplogPayload;
-    use golem_common::model::oplog::{HostStreamKind, OplogEntry};
     let context = TestContext::new(last_unique_id);
-    let executor = golem_worker_executor_test_utils::start_with_overrides(
+    let executor = start_with_overrides(
         deps,
         &context,
-        golem_worker_executor_test_utils::TestExecutorOverrides {
+        TestExecutorOverrides {
             configure: Some(Arc::new(|config| config.oplog.max_payload_size = 0)),
             ..Default::default()
         },
@@ -1550,93 +1528,73 @@ async fn parent_only_response_repair_reports_loss_after_delivered_eof(
     .await?;
     let posts = Arc::new(AtomicUsize::new(0));
     let gets = Arc::new(AtomicUsize::new(0));
-    let release_headers = Arc::new(tokio::sync::Semaphore::new(0));
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
-    let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+    let release_headers = Arc::new(Semaphore::new(0));
+    let router = {
         let posts = posts.clone();
         let gets = gets.clone();
         let release_headers = release_headers.clone();
-        async move {
-            let router = Router::new()
-                .route(
-                    "/inference",
-                    post(move |_: Bytes| {
-                        let posts = posts.clone();
-                        let release_headers = release_headers.clone();
-                        async move {
-                            if posts.fetch_add(1, Ordering::SeqCst) == 0 {
-                                release_headers.acquire().await.unwrap().forget();
-                            }
-                            INFERENCE_BODY
+        Router::new()
+            .route(
+                "/inference",
+                post(move |_: Bytes| {
+                    let posts = posts.clone();
+                    let release_headers = release_headers.clone();
+                    async move {
+                        if posts.fetch_add(1, Ordering::SeqCst) == 0 {
+                            release_headers.acquire().await.unwrap().forget();
                         }
-                    }),
-                )
-                .route(
-                    "/sibling",
-                    get(move || {
-                        gets.fetch_add(1, Ordering::SeqCst);
-                        async { SIBLING_BODY }
-                    }),
-                );
-            axum::serve(listener, router).await.unwrap();
-        }
-    }));
-    let component = executor
-        .component_dep(&context.default_environment_id, http_tests)
-        .store()
-        .await?;
-    let agent = agent_key!("HttpClient4");
-    let worker = executor
-        .start_agent_with(
-            &component.id,
-            agent.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
-        )
-        .await?;
+                        INFERENCE_BODY
+                    }
+                }),
+            )
+            .route(
+                "/sibling",
+                get(move || {
+                    gets.fetch_add(1, Ordering::SeqCst);
+                    async { SIBLING_BODY }
+                }),
+            )
+    };
+    let server = LocalHttpServer::serve(router).await?;
+    let HttpClient {
+        component,
+        agent_id: agent,
+        worker_id: worker,
+    } = start_http_client(&executor, &context, http_tests, "HttpClient4", server.env()).await?;
     let key = IdempotencyKey::fresh();
     let method = "post_with_concurrent_get";
     executor
         .invoke_agent_with_key(&component, &agent, &key, method, data_value!())
         .await?;
-    wait_for_oplog(&executor, &worker, "completed sibling body", |entries| {
-        partition_starts(entries, "http::types::response::consume-body").counts() == (0, 1, 0)
-    })
-    .await?;
+    executor
+        .wait_for_committed_oplog(&worker, CALL_TIMEOUT, "completed sibling body", |entries| {
+            partition_starts(entries, "http::types::response::consume-body").counts()
+                == TerminalCounts::new(0, 1, 0)
+        })
+        .await?;
     let (entered, release_end) = executor.gate_next_oplog_function_end(
         &worker.agent_id,
         HostFunctionName::P3HttpClientConsumeBody,
         true,
     );
     release_headers.add_permits(1);
-    timeout(Duration::from_secs(20), entered).await??;
+    within(CALL_TIMEOUT, "the gated consume-body End", entered).await??;
     executor.commit_oplog(&worker.agent_id).await?;
     let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     let parent = partition_starts(&before, "http::types::response::consume-body").incomplete[0];
     let last_child = before
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start) if start.parent_start_index == Some(parent) => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
+        .last_index_of(|entry| {
+            matches!(entry, PublicOplogEntry::Start(start) if start.parent_start_index == Some(parent))
         })
-        .next_back()
         .unwrap();
-    assert!(before.iter().any(|entry| matches!(&entry.entry,
-        PublicOplogEntry::CompletionDelivered(delivered) if delivered.start_index == last_child)));
-    assert!(
-        partition_starts(&before, "http::types::response::consume-body-chunk")
-            .incomplete
-            .is_empty()
-    );
+    assert!(!before.call(last_child).deliveries.is_empty());
+    OplogRules::of(&before)
+        .calls(Calls::named("http::types::response::consume-body-chunk"))
+        .each_has(Terminals::exactly(1))
+        .check();
     let send_start = before
         .iter()
         .find_map(|entry| {
-            use golem_common::model::oplog::payload::HostRequestP3HttpClientRequestBodyFrame;
-            use golem_common::model::oplog::types::SerializableP3HttpRequestBodyFrame;
-            use golem_common::schema::FromSchema;
             let PublicOplogEntry::HostStreamFrame(frame) = &entry.entry else {
                 return None;
             };
@@ -1671,9 +1629,10 @@ async fn parent_only_response_repair_reports_loss_after_delivered_eof(
     // Signal the crash first, so the refused End is observed as process loss, not as a trap.
     let crashed = executor.signal_simulated_crash(&worker.agent_id).await?;
     release_end.send(()).unwrap();
-    timeout(Duration::from_secs(20), crashed).await??;
-    let result = timeout(
-        Duration::from_secs(30),
+    within(CALL_TIMEOUT, "the simulated crash", crashed).await??;
+    let result = within(
+        SETTLE_TIMEOUT,
+        "the interrupted invocation",
         executor.invoke_and_await_agent_with_key(&component, &agent, &key, method, data_value!()),
     )
     .await??
@@ -1691,13 +1650,22 @@ async fn parent_only_response_repair_reports_loss_after_delivered_eof(
     drop(executor);
     let executor = start(deps, &context).await?;
     let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert!(
-        partition_starts(&entries, "http::types::response::consume-body")
-            .ended
-            .contains(&parent)
-    );
-    let result = timeout(
-        Duration::from_secs(30),
+    // The parent is a consume-body Start completed by one End, and no consume-body Start has
+    // more than one terminal.
+    let bodies = Calls::named("http::types::response::consume-body");
+    OplogRules::of(&entries)
+        .calls(bodies.clone())
+        .each_has(Terminals::at_most(1))
+        .calls(bodies.and(Calls::matching("the parent", move |entry, _| {
+            entry.oplog_index == parent
+        })))
+        .count(Count::at_least(1))
+        .calls(Calls::at(&[parent]))
+        .each_has(Terminals::exactly(1).ends_only().no_cancelled())
+        .check();
+    let result = within(
+        SETTLE_TIMEOUT,
+        "a fresh invocation after reconstruction",
         executor.invoke_and_await_agent(&component, &agent, method, data_value!()),
     )
     .await??
@@ -1722,18 +1690,18 @@ async fn cancelling_response_reconstruction_does_not_wait_for_peer_headers(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+    let listener = TcpListener::bind("0.0.0.0:0").await?;
     let port = listener.local_addr()?.port();
     let requests = Arc::new(AtomicUsize::new(0));
     let signals = Arc::new(AtomicUsize::new(0));
-    let cancel = Arc::new(tokio::sync::Semaphore::new(0));
+    let cancel = Arc::new(Semaphore::new(0));
     let (arrived_tx, mut arrived) = mpsc::unbounded_channel();
     let (closed_tx, mut closed) = mpsc::unbounded_channel();
-    let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+    let server = AbortOnDropHandle::new(spawn({
         let requests = requests.clone();
         let cancel = cancel.clone();
         async move {
-            let mut connections = tokio::task::JoinSet::new();
+            let mut connections = JoinSet::new();
             while let Ok((mut socket, _)) = listener.accept().await {
                 let requests = requests.clone();
                 let signals = signals.clone();
@@ -1775,29 +1743,28 @@ async fn cancelling_response_reconstruction_does_not_wait_for_peer_headers(
             }
         }
     }));
-    let component = executor
-        .component_dep(&context.default_environment_id, http_tests)
-        .store()
-        .await?;
-    let agent = agent_key!("HttpClient4");
-    let worker = executor
-        .start_agent_with(
-            &component.id,
-            agent.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
-        )
-        .await?;
+    let HttpClient {
+        component,
+        agent_id: agent,
+        worker_id: worker,
+    } = start_http_client(
+        &executor,
+        &context,
+        http_tests,
+        "HttpClient4",
+        HashMap::from([("PORT".to_string(), port.to_string())]),
+    )
+    .await?;
     let method = "get_and_cancel_body_read_after_signal";
     let key = IdempotencyKey::fresh();
     executor
         .invoke_agent_with_key(&component, &agent, &key, method, data_value!())
         .await?;
     assert_eq!(
-        timeout(Duration::from_secs(20), arrived.recv()).await?,
+        within(CALL_TIMEOUT, "the first gated-body request", arrived.recv()).await?,
         Some(1)
     );
-    timeout(Duration::from_secs(20), async {
+    within(CALL_TIMEOUT, "an incomplete body chunk Start", async {
         loop {
             executor.commit_oplog(&worker.agent_id).await?;
             let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
@@ -1805,7 +1772,8 @@ async fn cancelling_response_reconstruction_does_not_wait_for_peer_headers(
                 .incomplete
                 .len()
                 == 1
-                && partition_starts(&entries, "http::client::send").counts() == (0, 1, 1)
+                && partition_starts(&entries, "http::client::send").counts()
+                    == TerminalCounts::new(0, 1, 1)
             {
                 break anyhow::Ok(());
             }
@@ -1813,48 +1781,51 @@ async fn cancelling_response_reconstruction_does_not_wait_for_peer_headers(
         }
     })
     .await??;
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let invocation =
         executor.invoke_and_await_agent_with_key(&component, &agent, &key, method, data_value!());
     let coordinate = async {
         assert_eq!(
-            timeout(Duration::from_secs(20), arrived.recv()).await?,
+            within(
+                CALL_TIMEOUT,
+                "the resent gated-body request",
+                arrived.recv()
+            )
+            .await?,
             Some(2)
         );
         cancel.add_permits(1);
         anyhow::Ok(())
     };
-    let (result, coordinated) = timeout(Duration::from_secs(30), async {
-        tokio::join!(invocation, coordinate)
-    })
+    let (result, coordinated) = within(
+        SETTLE_TIMEOUT,
+        "the interrupted invocation and the cancel signal",
+        async { tokio::join!(invocation, coordinate) },
+    )
     .await?;
     coordinated?;
     assert_eq!(
         result?.into_typed::<String>()?,
         "cancelled-after-signal(200, 200) done=200"
     );
-    timeout(Duration::from_secs(10), async {
-        while closed.recv().await != Some(2) {}
-    })
+    within(
+        EVENT_TIMEOUT,
+        "the close of the resent gated-body connection",
+        async { while closed.recv().await != Some(2) {} },
+    )
     .await?;
     assert_eq!(requests.load(Ordering::SeqCst), 2);
     let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        partition_starts(&entries, "http::client::send").counts(),
-        (0, 3, 0)
-    );
-    assert_eq!(
-        partition_starts(&entries, "http::types::response::consume-body").counts(),
-        (0, 1, 0)
-    );
+    OplogRules::of(&entries)
+        .ended_calls("http::client::send", 3)
+        .ended_calls("http::types::response::consume-body", 1)
+        .ended_calls("http::types::response::consume-body-chunk", 1)
+        .check();
     let chunks = partition_starts(&entries, "http::types::response::consume-body-chunk");
-    assert_eq!(chunks.counts(), (0, 1, 0));
-    let expected: golem_common::model::oplog::HostResponse =
-        golem_common::model::oplog::HostResponseP3HttpClientConsumeBodyChunk {
-            chunk: golem_common::model::oplog::types::SerializableP3HttpBodyChunk::Cancelled,
-        }
-        .into();
+    let expected: HostResponse = HostResponseP3HttpClientConsumeBodyChunk {
+        chunk: SerializableP3HttpBodyChunk::Cancelled,
+    }
+    .into();
     let expected = expected.into_typed_schema_value().unwrap();
     assert!(entries.iter().any(|entry| matches!(&entry.entry,
         PublicOplogEntry::End(end) if end.start_index == chunks.ended[0] && end.response.as_ref() == Some(&expected))));

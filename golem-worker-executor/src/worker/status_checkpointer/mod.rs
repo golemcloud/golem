@@ -16,7 +16,7 @@
 //!
 //! The live cached status blob (see [`crate::worker::status_flusher`]) is written in the background
 //! and is allowed to advance into replay/deleted oplog regions. That makes it useless as a fold
-//! baseline after a jump: a replay-time `Jump` deletes the region the cached status' own oplog index
+//! baseline after a revert: a `Revert` drops the region the cached status' own oplog index
 //! sits in, so the status recompute can no longer fold forward and has to re-read the whole oplog
 //! from index 1.
 //!

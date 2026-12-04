@@ -19,6 +19,7 @@ use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::{agent_key, data_value};
+use golem_test_framework::benchmark::languages::ALL_LANGUAGES;
 use golem_test_framework::benchmark::{
     Benchmark, BenchmarkRecorder, BenchmarkResultValue, RunConfig,
 };
@@ -29,7 +30,7 @@ use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use indoc::indoc;
 use tracing::{Instrument, Level, info};
 
-pub struct Sleep {
+pub struct Sleep<const SDK: usize = 0> {
     config: RunConfig,
 }
 
@@ -45,12 +46,19 @@ pub struct SleepIterationContext {
 }
 
 #[async_trait]
-impl Benchmark for Sleep {
+impl<const SDK: usize> Benchmark for Sleep<SDK> {
     type BenchmarkContext = SleepBenchmarkContext;
     type IterationContext = SleepIterationContext;
 
     fn name() -> &'static str {
-        "sleep"
+        [
+            "sleep",
+            "sleep-ts",
+            "sleep-effect",
+            "sleep-scala",
+            "sleep-moonbit",
+            "sleep-go",
+        ][SDK]
     }
 
     fn description() -> &'static str {
@@ -100,15 +108,15 @@ impl Benchmark for Sleep {
 
         info!("Registering component");
         let component = user
-            .component(&env.id, "benchmark_agent_rust_release")
-            .name("benchmark:agent-rust")
+            .component(&env.id, ALL_LANGUAGES[SDK].fixture)
+            .name(ALL_LANGUAGES[SDK].component)
             .store()
             .await
             .unwrap();
 
         let mut agent_ids = vec![];
         for n in 0..self.config.size {
-            let agent_id = agent_key!("RustBenchmarkAgent", format!("test-{n}"));
+            let agent_id = agent_key!(ALL_LANGUAGES[SDK].agent_type, format!("test-{n}"));
             agent_ids.push(agent_id);
         }
 

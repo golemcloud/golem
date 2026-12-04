@@ -26,10 +26,10 @@ import scala.scalajs.js.typedarray.Uint8Array
 // golem:api/oplog@1.5.0  –  JS facade traits
 // ---------------------------------------------------------------------------
 
-// --- EnvironmentPluginGrantId ---
+// --- PluginInstallationId ---
 
 @js.native
-sealed trait JsEnvironmentPluginGrantId extends js.Object {
+sealed trait JsPluginInstallationId extends js.Object {
   def uuid: JsUuid = js.native
 }
 
@@ -45,11 +45,12 @@ sealed trait JsLocalAgentConfigEntry extends js.Object {
 
 @js.native
 sealed trait JsPluginInstallationDescription extends js.Object {
-  def environmentPluginGrantId: JsEnvironmentPluginGrantId = js.native
-  def pluginPriority: Int                                  = js.native
-  def pluginName: String                                   = js.native
-  def pluginVersion: String                                = js.native
-  def parameters: js.Array[js.Tuple2[String, String]]      = js.native
+  def installationId: JsPluginInstallationId          = js.native
+  def installationName: String                        = js.native
+  def pluginPriority: Int                             = js.native
+  def pluginName: String                              = js.native
+  def pluginVersion: String                           = js.native
+  def parameters: js.Array[js.Tuple2[String, String]] = js.native
 }
 
 // --- CreateParameters ---
@@ -224,14 +225,6 @@ sealed trait JsErrorParameters extends js.Object {
 sealed trait JsOplogRegion extends js.Object {
   def start: js.BigInt = js.native
   def end: js.BigInt   = js.native
-}
-
-// --- JumpParameters ---
-
-@js.native
-sealed trait JsJumpParameters extends js.Object {
-  def timestamp: JsDatetime = js.native
-  def jump: JsOplogRegion   = js.native
 }
 
 // --- SetRetryPolicyParameters ---
@@ -664,6 +657,7 @@ sealed trait JsDeactivatePluginParameters extends js.Object {
 sealed trait JsRevertParameters extends js.Object {
   def timestamp: JsDatetime        = js.native
   def droppedRegion: JsOplogRegion = js.native
+  def restoredRevision: js.BigInt  = js.native
 }
 
 // --- CancelPendingInvocationParameters ---
@@ -713,6 +707,14 @@ sealed trait JsSnapshotParameters extends js.Object {
 sealed trait JsSnapshotConfirmedParameters extends js.Object {
   def timestamp: JsDatetime      = js.native
   def filesystemSnapshot: String = js.native
+}
+
+// --- SecretStandInCreatedParameters ---
+
+@js.native
+sealed trait JsSecretStandInCreatedParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def secret: String        = js.native
 }
 
 // --- SpanClosedParameters ---

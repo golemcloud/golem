@@ -23,6 +23,7 @@ use crate::repo::account_resource_override::{
 use crate::repo::account_usage::{AccountUsageRepo, DbAccountUsageRepo};
 use crate::repo::agent_secret::{AgentSecretRepo, DbAgentSecretRepo};
 use crate::repo::application::{ApplicationRepo, DbApplicationRepo};
+use crate::repo::audit_staging::{AuditStagingRepo, DbAuditStagingRepo};
 use crate::repo::card::{CardRepo, DbCardRepo};
 use crate::repo::component::{ComponentRepo, DbComponentRepo};
 use crate::repo::deployment::{DbDeploymentRepo, DeploymentRepo};
@@ -54,11 +55,13 @@ use crate::repo::tool_middleware_release::{
     DbToolMiddlewareReleaseRepo, ToolMiddlewareReleaseRepo,
 };
 use crate::repo::tool_release::{DbToolReleaseRepo, ToolReleaseRepo};
+use crate::repo::volume::{DbVolumeRepo, LoggedVolumeRepo, VolumeRepo};
 use crate::services::account::AccountService;
 use crate::services::account_resource_override::AccountResourceOverrideService;
 use crate::services::account_usage::AccountUsageService;
 use crate::services::agent_secret::AgentSecretService;
 use crate::services::application::ApplicationService;
+use crate::services::audit_sink::RegistryAuditSink;
 use crate::services::auth::AuthService;
 use crate::services::card::CardService;
 use crate::services::component::{ComponentService, ComponentWriteService};
@@ -92,6 +95,7 @@ use crate::services::security_scheme::SecuritySchemeService;
 use crate::services::token::TokenService;
 use crate::services::tool_middleware_release::ToolMiddlewareReleaseService;
 use crate::services::tool_release::ToolReleaseService;
+use crate::services::volume::VolumeService;
 use crate::startup::StartupProgress;
 use anyhow::{Context, anyhow};
 use golem_common::IntoAnyhow;
@@ -102,6 +106,7 @@ use golem_service_base::db;
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::migration::{IncludedMigrationsDir, Migrations};
+use golem_service_base::model::auth::audit::{AuditSink, DecisionAudit};
 use golem_service_base::service::initial_agent_files::InitialAgentFilesService;
 use golem_service_base::storage::blob::BlobStorage;
 use golem_service_base::storage::blob::s3::{
@@ -141,6 +146,7 @@ pub struct Services {
     pub http_api_deployment_service: Arc<HttpApiDeploymentService>,
     /// The installation's Golem issuer: configured, stored, or generated and stored.
     pub golem_issuer: GolemIssuer,
+    pub audit_sink: Arc<dyn AuditSink>,
     pub mcp_deployment_service: Arc<McpDeploymentService>,
     pub mcp_oauth_service: Arc<McpOAuthService>,
     pub mcp_import_resolver: Arc<McpImportResolver>,
@@ -151,6 +157,7 @@ pub struct Services {
     pub plugin_registration_service: Arc<PluginRegistrationService>,
     pub resource_definition_service: Arc<ResourceDefinitionService>,
     pub retry_policy_service: Arc<RetryPolicyService>,
+    pub volume_service: Arc<VolumeService>,
     pub reports_service: Arc<ReportsService>,
     pub security_scheme_service: Arc<SecuritySchemeService>,
     pub token_service: Arc<TokenService>,
@@ -174,6 +181,7 @@ struct Repos {
     environment_tool_middleware_grant_repo: Arc<dyn EnvironmentToolMiddlewareGrantRepo>,
     environment_repo: Arc<dyn EnvironmentRepo>,
     http_api_deployment_repo: Arc<dyn HttpApiDeploymentRepo>,
+    audit_staging_repo: Arc<dyn AuditStagingRepo>,
     installation_repo: Arc<dyn InstallationRepo>,
     mcp_deployment_repo: Arc<dyn McpDeploymentRepo>,
     mcp_oauth_grant_repo: Arc<dyn McpOAuthGrantRepo>,
@@ -184,6 +192,7 @@ struct Repos {
     plugin_repo: Arc<dyn PluginRepo>,
     resource_definition_repo: Arc<dyn ResourceDefinitionRepo>,
     retry_policy_repo: Arc<dyn RetryPolicyRepo>,
+    volume_repo: Arc<dyn VolumeRepo>,
     reports_repo: Arc<dyn ReportRepo>,
     security_scheme_repo: Arc<dyn SecuritySchemeRepo>,
     token_repo: Arc<dyn TokenRepo>,
@@ -241,7 +250,12 @@ impl Services {
             config.golem_issuer.clone(),
         )
         .await?;
-        let decisions = crate::services::decision::Decisions::new(golem_issuer.clone());
+        let audit_sink: Arc<dyn AuditSink> =
+            Arc::new(RegistryAuditSink::new(repos.audit_staging_repo.clone()));
+        let decisions = crate::services::decision::Decisions::new(
+            golem_issuer.clone(),
+            DecisionAudit::new(audit_sink.clone(), config.audit.retry_after),
+        );
 
         let blob_storage = make_blob_storage(&config.blob_storage, blob_storage_factory).await?;
 
@@ -540,6 +554,10 @@ impl Services {
             environment_service.clone(),
             registry_change_notifier.clone(),
         ));
+        let volume_service = Arc::new(VolumeService::new(
+            repos.volume_repo,
+            environment_service.clone(),
+        ));
 
         let deployment_write_service = Arc::new(DeploymentWriteService::new(
             environment_service.clone(),
@@ -658,6 +676,7 @@ impl Services {
 
         Ok(Self {
             golem_issuer,
+            audit_sink,
             account_service,
             account_usage_service,
             account_resource_override_service,
@@ -675,6 +694,7 @@ impl Services {
             registry_change_repo: repos.registry_change_repo,
             resource_definition_service,
             retry_policy_service,
+            volume_service,
             deployment_service,
             deployment_write_service,
             domain_registration_service,
@@ -751,6 +771,7 @@ async fn make_repos(
             let security_scheme_repo = Arc::new(DbSecuritySchemeRepo::logged(db_pool.clone()));
             let http_api_deployment_repo =
                 Arc::new(DbHttpApiDeploymentRepo::logged(db_pool.clone()));
+            let audit_staging_repo = Arc::new(DbAuditStagingRepo::logged(db_pool.clone()));
             let installation_repo = Arc::new(DbInstallationRepo::logged(db_pool.clone()));
             let mcp_deployment_repo = Arc::new(DbMcpDeploymentRepo::logged(db_pool.clone()));
             let mcp_oauth_grant_repo = Arc::new(DbMcpOAuthGrantRepo::new(db_pool.clone()));
@@ -775,6 +796,7 @@ async fn make_repos(
                 environment_tool_middleware_grant_repo,
                 environment_repo,
                 http_api_deployment_repo,
+                audit_staging_repo,
                 installation_repo,
                 mcp_deployment_repo,
                 mcp_oauth_grant_repo,
@@ -785,6 +807,7 @@ async fn make_repos(
                 plugin_repo,
                 resource_definition_repo,
                 retry_policy_repo,
+                volume_repo: Arc::new(LoggedVolumeRepo::new(DbVolumeRepo::new(db_pool.clone()))),
                 reports_repo,
                 security_scheme_repo,
                 token_repo,
@@ -832,6 +855,7 @@ async fn make_repos(
             let security_scheme_repo = Arc::new(DbSecuritySchemeRepo::logged(db_pool.clone()));
             let http_api_deployment_repo =
                 Arc::new(DbHttpApiDeploymentRepo::logged(db_pool.clone()));
+            let audit_staging_repo = Arc::new(DbAuditStagingRepo::logged(db_pool.clone()));
             let installation_repo = Arc::new(DbInstallationRepo::logged(db_pool.clone()));
             let mcp_deployment_repo = Arc::new(DbMcpDeploymentRepo::logged(db_pool.clone()));
             let mcp_oauth_grant_repo = Arc::new(DbMcpOAuthGrantRepo::new(db_pool.clone()));
@@ -856,6 +880,7 @@ async fn make_repos(
                 environment_tool_middleware_grant_repo,
                 environment_repo,
                 http_api_deployment_repo,
+                audit_staging_repo,
                 installation_repo,
                 mcp_deployment_repo,
                 mcp_oauth_grant_repo,
@@ -866,6 +891,7 @@ async fn make_repos(
                 plugin_repo,
                 resource_definition_repo,
                 retry_policy_repo,
+                volume_repo: Arc::new(LoggedVolumeRepo::new(DbVolumeRepo::new(db_pool.clone()))),
                 reports_repo,
                 security_scheme_repo,
                 token_repo,

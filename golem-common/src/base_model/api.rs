@@ -25,6 +25,8 @@ pub mod error_code {
     // --- Authentication / Authorization ---
     pub const AUTH_FORBIDDEN: &str = "AUTH_FORBIDDEN";
     pub const AUTH_UNAUTHORIZED: &str = "AUTH_UNAUTHORIZED";
+    /// The audit record of an allowed management read or control cannot be written; retry later.
+    pub const AUDIT_UNAVAILABLE: &str = "AUDIT_UNAVAILABLE";
     pub const BUILTIN_PLUGIN_GRANT_CANNOT_BE_DELETED: &str =
         "BUILTIN_PLUGIN_GRANT_CANNOT_BE_DELETED";
     pub const FEATURE_DISABLED: &str = "FEATURE_DISABLED";
@@ -48,6 +50,7 @@ pub mod error_code {
     pub const AGENT_SECRET_NOT_FOUND: &str = "AGENT_SECRET_NOT_FOUND";
     pub const AGENT_TYPE_NOT_FOUND: &str = "AGENT_TYPE_NOT_FOUND";
     pub const APPLICATION_NOT_FOUND: &str = "APPLICATION_NOT_FOUND";
+    pub const ARTIFACT_NOT_FOUND: &str = "ARTIFACT_NOT_FOUND";
     pub const CARD_NOT_FOUND: &str = "CARD_NOT_FOUND";
     pub const COMPONENT_NOT_FOUND: &str = "COMPONENT_NOT_FOUND";
     pub const DEPLOYMENT_NOT_FOUND: &str = "DEPLOYMENT_NOT_FOUND";
@@ -60,6 +63,7 @@ pub mod error_code {
     pub const PLAN_NOT_FOUND: &str = "PLAN_NOT_FOUND";
     pub const PLUGIN_REGISTRATION_NOT_FOUND: &str = "PLUGIN_REGISTRATION_NOT_FOUND";
     pub const PERMISSION_SHARE_NOT_FOUND: &str = "PERMISSION_SHARE_NOT_FOUND";
+    pub const PROMISE_NOT_FOUND: &str = "PROMISE_NOT_FOUND";
     pub const REFERENCED_TOOL_RELEASE_NOT_FOUND: &str = "REFERENCED_TOOL_RELEASE_NOT_FOUND";
     pub const REFERENCED_TOOL_MIDDLEWARE_RELEASE_NOT_FOUND: &str =
         "REFERENCED_TOOL_MIDDLEWARE_RELEASE_NOT_FOUND";
@@ -69,6 +73,8 @@ pub mod error_code {
     pub const INVOCATION_NOT_FOUND: &str = "INVOCATION_NOT_FOUND";
     pub const ROUTE_NOT_FOUND: &str = "ROUTE_NOT_FOUND";
     pub const SECURITY_SCHEME_NOT_FOUND: &str = "SECURITY_SCHEME_NOT_FOUND";
+    pub const STREAM_NOT_FOUND: &str = "STREAM_NOT_FOUND";
+    pub const TASK_NOT_FOUND: &str = "TASK_NOT_FOUND";
     pub const TOKEN_NOT_FOUND: &str = "TOKEN_NOT_FOUND";
     pub const TOOL_NOT_FOUND: &str = "TOOL_NOT_FOUND";
     pub const TOOL_MIDDLEWARE_RELEASE_NOT_FOUND: &str = "TOOL_MIDDLEWARE_RELEASE_NOT_FOUND";
@@ -76,12 +82,15 @@ pub mod error_code {
         "TOOL_MIDDLEWARE_PUBLICATION_MIDDLEWARE_NOT_FOUND";
     pub const TOOL_PUBLICATION_TOOL_NOT_FOUND: &str = "TOOL_PUBLICATION_TOOL_NOT_FOUND";
     pub const TOOL_RELEASE_NOT_FOUND: &str = "TOOL_RELEASE_NOT_FOUND";
+    pub const WEBHOOK_NOT_FOUND: &str = "WEBHOOK_NOT_FOUND";
 
     // --- Already exists / conflicts ---
     pub const IDEMPOTENCY_CONFLICT: &str = "IDEMPOTENCY_CONFLICT";
     pub const ACCOUNT_EMAIL_ALREADY_IN_USE: &str = "ACCOUNT_EMAIL_ALREADY_IN_USE";
+    pub const ACCOUNT_DELETION_HELD: &str = "ACCOUNT_DELETION_HELD";
     pub const AGENT_ALREADY_EXISTS: &str = "AGENT_ALREADY_EXISTS";
     pub const AGENT_KEY_COLLISION: &str = "AGENT_KEY_COLLISION";
+    pub const AGENT_NEVER_LIVE: &str = "AGENT_NEVER_LIVE";
     pub const CREATE_IDEMPOTENCY_KEY_CONFLICT: &str = "CREATE_IDEMPOTENCY_KEY_CONFLICT";
     pub const INVOCATION_CANCELLED: &str = "INVOCATION_CANCELLED";
     pub const CANNOT_CANCEL_RUNNING_INVOCATION: &str = "CANNOT_CANCEL_RUNNING_INVOCATION";
@@ -119,7 +128,7 @@ pub mod error_code {
         "ENVIRONMENT_TOOL_MIDDLEWARE_GRANT_CONFLICT";
     pub const ENVIRONMENT_TOOL_MIDDLEWARE_GRANT_PROTECTED: &str =
         "ENVIRONMENT_TOOL_MIDDLEWARE_GRANT_PROTECTED";
-    pub const ENVIRONMENT_PLUGIN_GRANT_CONFLICT: &str = "ENVIRONMENT_PLUGIN_GRANT_CONFLICT";
+    pub const PLUGIN_INSTALLATION_NAME_CONFLICT: &str = "PLUGIN_INSTALLATION_NAME_CONFLICT";
     pub const ENVIRONMENT_SHARE_ALREADY_EXISTS: &str = "ENVIRONMENT_SHARE_ALREADY_EXISTS";
     pub const HTTP_API_DEPLOYMENT_ALREADY_EXISTS: &str = "HTTP_API_DEPLOYMENT_ALREADY_EXISTS";
     pub const MCP_DEPLOYMENT_ALREADY_EXISTS: &str = "MCP_DEPLOYMENT_ALREADY_EXISTS";
@@ -147,6 +156,7 @@ pub mod error_code {
         "TOOL_MIDDLEWARE_RELEASE_STRICT_FOLLOWING_GRANT_CONFLICT";
 
     // --- Validation ---
+    pub const AGENT_SECRET_INVALID_DESTINATION: &str = "AGENT_SECRET_INVALID_DESTINATION";
     pub const AGENT_TYPE_NOT_DECLARED: &str = "AGENT_TYPE_NOT_DECLARED";
     pub const NEW_AGENT_TYPE_MISSING_INITIAL_PERMISSIONS: &str =
         "NEW_AGENT_TYPE_MISSING_INITIAL_PERMISSIONS";
@@ -229,6 +239,7 @@ pub mod error_code {
     pub const INVALID_DOMAIN: &str = "INVALID_DOMAIN";
     pub const ENVIRONMENT_PLUGIN_NOT_FOUND: &str = "ENVIRONMENT_PLUGIN_NOT_FOUND";
     pub const INITIAL_COMPONENT_FILE_NOT_FOUND: &str = "INITIAL_COMPONENT_FILE_NOT_FOUND";
+    pub const INVALID_ACCOUNT_DELETION_HOLD: &str = "INVALID_ACCOUNT_DELETION_HOLD";
     pub const INVALID_AGENT_FILTER: &str = "INVALID_AGENT_FILTER";
     pub const INVALID_COMPONENT_FILE_PATH: &str = "INVALID_COMPONENT_FILE_PATH";
     pub const INVALID_COMPONENT_NAME: &str = "INVALID_COMPONENT_NAME";
@@ -281,6 +292,9 @@ pub mod error_code {
     /// An oplog read refuses its cursor: the cursor points past the end of the agent's oplog, or
     /// it came from the pages of another query. The caller starts again without a cursor.
     pub const STALE_CURSOR: &str = "STALE_CURSOR";
+    /// An oplog read reaches below the retained start of the agent's oplog, and the oplog keeps no
+    /// entry before that start. The error names where the oplog starts.
+    pub const OPLOG_EXPIRED: &str = "OPLOG_EXPIRED";
     pub const TYPE_CHECKER_ERROR: &str = "TYPE_CHECKER_ERROR";
     pub const UNKNOWN_OIDC_STATE: &str = "UNKNOWN_OIDC_STATE";
     pub const VALIDATION_ERROR: &str = "VALIDATION_ERROR";

@@ -515,6 +515,14 @@ struct RecordingWorkerClient {
 
 #[async_trait]
 impl WorkerClient for RecordingWorkerClient {
+    async fn invocation_handle(
+        &self,
+        _: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
+    ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess>
+    {
+        unreachable!("this test does not observe invocation handles")
+    }
+
     async fn prepare(
         &self,
         target: &RoutedTarget,
@@ -626,6 +634,7 @@ impl WorkerClient for RecordingWorkerClient {
         &self,
         agent_id: &AgentId,
         _: EnvironmentId,
+        _: bool,
         _: AuthCtx,
     ) -> WorkerResult<ExistingAgent> {
         self.metadata_reads.lock().unwrap().push(*agent_id);
@@ -638,6 +647,7 @@ impl WorkerClient for RecordingWorkerClient {
                 state_oplog_index: metadata.last_oplog_index,
                 metadata,
                 component_id: self.component_id,
+                retained_start: None,
             })
             .ok_or(WorkerServiceError::AgentNotFound(*agent_id))
     }
@@ -684,7 +694,7 @@ impl WorkerClient for RecordingWorkerClient {
     async fn get_oplog(
         &self,
         _: &AgentId,
-        _: OplogIndex,
+        _: Option<OplogIndex>,
         _: Option<OplogCursor>,
         _: u64,
         _: Option<crate::service::worker::OplogRangeRead>,
@@ -837,7 +847,6 @@ impl WorkerClient for RecordingWorkerClient {
         _: &golem_common::model::InvocationId,
         _: EnvironmentId,
         _: AuthCtx,
-        _: Option<golem_api_grpc::proto::golem::worker::ScheduledInvocationCancellation>,
         _: Option<AgentFingerprint>,
     ) -> WorkerResult<bool> {
         unimplemented!()
@@ -848,9 +857,9 @@ impl WorkerClient for RecordingWorkerClient {
         _: &AgentId,
         _: &golem_common::model::InvocationId,
         _: EnvironmentId,
+        _: crate::service::worker::InvocationCallerRead,
         _: AuthCtx,
-    ) -> WorkerResult<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>
-    {
+    ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess> {
         unimplemented!()
     }
 
@@ -868,6 +877,7 @@ impl WorkerClient for RecordingWorkerClient {
     async fn lookup_invocations(
         &self,
         _: &AgentId,
+        _: &golem_common::model::IdempotencyScope,
         _: &IdempotencyKey,
         _: Option<String>,
         _: EnvironmentId,
@@ -895,6 +905,7 @@ impl WorkerClient for RecordingWorkerClient {
         caller: golem_api_grpc::proto::golem::component::Caller,
         _: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
         _: Option<AgentFingerprint>,
+        _requires_own_record: bool,
     ) -> WorkerResult<AgentInvocationOutput> {
         self.agent_ids.lock().unwrap().push(target.agent_id);
         self.targets.lock().unwrap().push(target.clone());
@@ -1233,6 +1244,7 @@ impl InvocationHarness {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
             config: vec![],
+            a2a: None,
         };
         Self::with_agent_type(
             invocation_output,
@@ -1366,6 +1378,7 @@ impl InvocationHarness {
                     Duration::from_secs(60),
                 )),
                 "https://golem.test".parse().unwrap(),
+                crate::service::worker::test_audit::test_audit(),
             )),
             component_id,
             environment_id,

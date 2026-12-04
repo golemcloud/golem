@@ -40,9 +40,10 @@ import scala.util.control.NonFatal
  * The engine is host-agnostic and has no `js.*` imports.
  *
  * Rich types with a dedicated schema node (path, url, text, datetime, duration,
- * quantity, and the role-marked [[UnstructuredText]] / [[UnstructuredBinary]]
- * variants) are recognized by their `TypeId` before structural unwrapping.
- * `golem.config.Secret` is rejected loudly rather than silently unwrapped.
+ * quantity, the role-marked [[UnstructuredText]] / [[UnstructuredBinary]]
+ * variants, and the role-marked [[Multimodal]] / [[TaskUpdate]]) are recognized
+ * by their `TypeId` before structural unwrapping. `golem.config.Secret` is
+ * rejected loudly rather than silently unwrapped.
  */
 private[golem] object Derivation {
 
@@ -231,6 +232,8 @@ private[golem] object Derivation {
   private def isUnstructuredText(reflect: Reflect.Bound[?]): Boolean   = normalizedName(reflect) == Unstructured.TextFqn
   private def isUnstructuredBinary(reflect: Reflect.Bound[?]): Boolean =
     normalizedName(reflect) == Unstructured.BinaryFqn
+  private def isMultimodal(reflect: Reflect.Bound[?]): Boolean                     = normalizedName(reflect) == StandardShapes.MultimodalFqn
+  private def isTaskUpdate(reflect: Reflect.Bound[?]): Boolean                     = normalizedName(reflect) == StandardShapes.TaskUpdateFqn
   private def unstructuredAllowed(reflect: Reflect.Bound[?]): Option[List[String]] =
     Unstructured.restrictionFromModifiers(reflect.modifiers)
 
@@ -356,6 +359,8 @@ private[golem] object Derivation {
 
     if (isUnstructuredText(reflect)) Unstructured.textType(unstructuredAllowed(reflect))
     else if (isUnstructuredBinary(reflect)) Unstructured.binaryType(unstructuredAllowed(reflect))
+    else if (isMultimodal(reflect)) StandardShapes.multimodalType
+    else if (isTaskUpdate(reflect)) StandardShapes.taskUpdateType
     else reflectToSchemaNonUnstructured(reflect, ctx)
   }
 
@@ -474,6 +479,8 @@ private[golem] object Derivation {
       Unstructured.textToSchemaValue(Unstructured.textFromDynamic(d), unstructuredAllowed(reflect))
     else if (isUnstructuredBinary(reflect))
       Unstructured.binaryToSchemaValue(Unstructured.binaryFromDynamic(d), unstructuredAllowed(reflect))
+    else if (isMultimodal(reflect)) StandardShapes.fromDynamic(StandardShapes.multimodalType, d)
+    else if (isTaskUpdate(reflect)) StandardShapes.fromDynamic(StandardShapes.taskUpdateType, d)
     else dynamicToSchemaValueNonUnstructured(reflect, d)
   }
 
@@ -791,6 +798,16 @@ private[golem] object Derivation {
     else if (isUnstructuredBinary(reflect))
       Unstructured.binaryToDynamic(
         Unstructured.binaryFromSchemaValue(value, unstructuredAllowed(reflect)).fold(e => throw e, identity)
+      )
+    else if (isMultimodal(reflect))
+      StandardShapes.toDynamic(
+        StandardShapes.multimodalType,
+        StandardShapes.multimodalToValue(StandardShapes.multimodalFromValue(value))
+      )
+    else if (isTaskUpdate(reflect))
+      StandardShapes.toDynamic(
+        StandardShapes.taskUpdateType,
+        StandardShapes.taskUpdateToValue(StandardShapes.taskUpdateFromValue(value))
       )
     else schemaValueToDynamicNonUnstructured(reflect, value)
   }

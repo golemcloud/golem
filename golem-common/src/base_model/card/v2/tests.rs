@@ -98,7 +98,7 @@ fn spec_grants_round_trip_and_match_the_golden_file() {
         writeln!(file, "{grant}").unwrap();
     }
     let grant: Grant = GRANTS[0].parse().unwrap();
-    assert_eq!(grant.verb, Some(AgentVerb::Invoke.into()));
+    assert_eq!(grant.verb(), Some(AgentVerb::Invoke.into()));
 }
 
 #[test]
@@ -107,8 +107,8 @@ fn structured_tool_owners_are_not_recipient_selectors() {
         let text = format!("tool({{ field: \"{path}\" }}) @ ?agent : invoke : *");
         let grant: Grant = text.parse().unwrap();
         assert_eq!(
-            grant.owner,
-            OwnerPattern::ToolField(path.split('.').map(str::to_owned).collect())
+            grant.owner(),
+            &OwnerPattern::ToolField(path.split('.').map(str::to_owned).collect())
         );
         assert_eq!(grant.to_string(), text);
         assert!(
@@ -118,7 +118,7 @@ fn structured_tool_owners_are_not_recipient_selectors() {
         );
     }
     let grant: Grant = "principal-secret({ self }) @ * : hold : *".parse().unwrap();
-    assert_eq!(grant.owner, OwnerPattern::ToolSelf);
+    assert_eq!(grant.owner(), &OwnerPattern::ToolSelf);
     assert!(
         "tool(?env/pdf) @ { self } : invoke : *"
             .parse::<Grant>()
@@ -182,6 +182,17 @@ fn malformed_and_removed_forms_have_named_errors() {
     ] {
         assert_eq!(text.parse::<Grant>().unwrap_err(), expected, "{text}");
     }
+    let path = |segments: usize| {
+        format!(
+            "filesystem(?agent) @ * : read : /{}x",
+            "**/".repeat(segments - 1)
+        )
+    };
+    assert!(path(256).parse::<Grant>().is_ok());
+    assert_eq!(
+        path(257).parse::<Grant>().unwrap_err(),
+        ParseError::PathTooLong
+    );
     for text in [
         "agent(acme/shop/prod/component/Support(*)) @ * : invoke : *",
         "agent(/acme/-/shop/prod/component/Support(*)) @ * : invoke : *",
@@ -201,34 +212,6 @@ fn malformed_and_removed_forms_have_named_errors() {
     ] {
         assert!(text.parse::<Grant>().is_err(), "{text}");
     }
-}
-
-#[test]
-fn decoders_refuse_grants_that_the_parser_refuses() {
-    let valid: Grant = "principal-secret(?agent) @ ?agent : hold : tokens.*"
-        .parse()
-        .unwrap();
-    let mut wrong_owner = valid.clone();
-    wrong_owner.class = crate::base_model::authority::Class::Secret;
-    let mut empty_recipient = valid.clone();
-    empty_recipient.recipient = Recipient::Set(vec![]);
-    for grant in [wrong_owner, empty_recipient] {
-        assert!(
-            serde_json::from_str::<Grant>(&serde_json::to_string(&grant).unwrap()).is_err(),
-            "{grant:?}"
-        );
-        assert!(
-            desert_rust::deserialize::<Grant>(&desert_rust::serialize_to_byte_vec(&grant).unwrap())
-                .is_err(),
-            "{grant:?}"
-        );
-    }
-    let empty = Recipient::Set(vec![]);
-    assert!(serde_json::from_str::<Recipient>(&serde_json::to_string(&empty).unwrap()).is_err());
-    assert!(
-        desert_rust::deserialize::<Recipient>(&desert_rust::serialize_to_byte_vec(&empty).unwrap())
-            .is_err()
-    );
 }
 
 #[test]
@@ -584,6 +567,18 @@ fn card_records_keep_metadata_outside_grant_text() {
             .to_string(),
         "192.0.2.0/24"
     );
+    for (text, printed) in [
+        ("::ffff:10.0.0.5/104", "10.0.0.0/8"),
+        ("::ffff:192.0.2.1/128", "192.0.2.1/32"),
+        ("::fffe:0:0/96", "::fffe:0:0/96"),
+        ("::/0", "::/0"),
+    ] {
+        assert_eq!(
+            text.parse::<SourceNetwork>().unwrap().to_string(),
+            printed,
+            "{text}"
+        );
+    }
     assert!("192.0.2.1/33".parse::<SourceNetwork>().is_err());
     assert!(serde_json::from_str::<Condition>(r#"{"unknown": []}"#).is_err());
 }
@@ -619,8 +614,9 @@ fn limits_refuse_recipients_in_positive_and_except_grants() {
     assert_eq!(limit.grants(), std::slice::from_ref(&grant));
     assert_eq!(limit.except(), std::slice::from_ref(&grant));
     assert_json_and_binary_round_trip(&limit);
-    let mut restricted = grant.clone();
-    restricted.recipient = "?agent".parse().unwrap();
+    let restricted: Grant = "filesystem(?agent) @ ?agent : read : /data/**"
+        .parse()
+        .unwrap();
     for (grants, except) in [
         (vec![restricted.clone()], vec![grant.clone()]),
         (vec![grant], vec![restricted]),
@@ -641,5 +637,407 @@ fn limits_refuse_recipients_in_positive_and_except_grants() {
             )
             .is_err()
         );
+    }
+}
+
+fn verb_names() -> std::collections::BTreeSet<&'static str> {
+    crate::base_model::authority::Class::ALL
+        .iter()
+        .flat_map(|class| class.verbs())
+        .map(|verb| verb.name())
+        .collect()
+}
+
+#[test]
+fn each_class_accepts_exactly_its_catalog_verbs() {
+    use crate::base_model::authority::Class;
+    for class in Class::ALL.iter().copied() {
+        let own: Vec<_> = class.verbs().iter().map(|verb| verb.name()).collect();
+        for verb in verb_names() {
+            let text = format!("{}(/acme/**) @ * : {verb} : *", class.name());
+            let unknown = matches!(text.parse::<Grant>(), Err(ParseError::UnknownVerb { .. }));
+            assert_eq!(unknown, !own.contains(&verb), "{text}");
+        }
+    }
+    for text in [
+        "package(/acme) @ * : deploy :",
+        "card(?env) @ * : derive : *",
+        "secret(?env) @ * : mint : *",
+        "agent(?env) @ * : cancel-invocation : *",
+        "agent(?env) @ * : activate-plugin : *",
+        "agent(?env) @ * : deactivate-plugin : *",
+        "tool(?env) @ * : replay :",
+        "tool(?env) @ * : exec :",
+    ] {
+        assert!(
+            matches!(text.parse::<Grant>(), Err(ParseError::UnknownVerb { .. })),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn removed_classes_do_not_parse() {
+    for class in [
+        "env",
+        "config",
+        "system",
+        "account.token",
+        "account.usage",
+        "account.plugin",
+        "account.tool-release",
+        "account.tool-middleware-release",
+        "account.oauth2-identity",
+        "environment.plugin-grant",
+        "environment.tool-grant",
+        "environment.tool-middleware-grant",
+        "environment.security-scheme",
+        "environment.http-api-deployment",
+        "environment.mcp-deployment",
+        "environment.retry-policy",
+        "environment.agent-secret",
+        "environment.resource-definition",
+    ] {
+        assert_eq!(
+            format!("{class}(/acme/**) @ * : view : *")
+                .parse::<Grant>()
+                .unwrap_err(),
+            ParseError::UnknownClass(class.into())
+        );
+    }
+}
+
+#[test]
+fn star_names_every_verb_except_the_named_only_verbs() {
+    use crate::base_model::authority::{
+        Class, NetworkVerb, PrincipalSecretVerb, SecretVerb, ToolVerb, Verb,
+    };
+    let named_only: Vec<Verb> = vec![
+        NetworkVerb::ProveIdentity.into(),
+        SecretVerb::View.into(),
+        SecretVerb::Create.into(),
+        SecretVerb::Update.into(),
+        SecretVerb::Delete.into(),
+        PrincipalSecretVerb::Update.into(),
+        ToolVerb::View.into(),
+    ];
+    for class in Class::ALL.iter().copied() {
+        for verb in class.verbs() {
+            let expected = verb.name() != "limit" && !named_only.contains(&verb);
+            assert_eq!(star_covers(verb), expected, "{verb}");
+        }
+    }
+
+    let covered = |text: &str| -> Vec<&'static str> {
+        let grant: Grant = text.parse().unwrap();
+        grant
+            .class()
+            .verbs()
+            .into_iter()
+            .filter(|verb| grant.covers_verb(*verb))
+            .map(|verb| verb.name())
+            .collect()
+    };
+    assert_eq!(covered("network(?account) @ ?agent : * : *"), ["connect"]);
+    assert_eq!(
+        covered("principal-secret(?env) @ * : * : *"),
+        ["hold", "reveal"]
+    );
+    assert_eq!(covered("secret(?env) @ ?agent : * : *"), ["hold", "reveal"]);
+    assert_eq!(
+        covered("tool(?env) @ * : * : *"),
+        ["invoke", "interrupt", "resume", "close-webhook"]
+    );
+    assert!(covered("filesystem(?agent) @ ?agent : * : *").contains(&"mount"));
+    assert!(!covered("agent(?env) @ ?agent : * : *").contains(&"limit"));
+    assert!(covered("agent(?env) @ ?agent : * : *").contains(&"replay"));
+    assert_eq!(
+        covered("artifact(artifact-123) @ * : * :"),
+        ["read", "unpublish"]
+    );
+    assert_eq!(covered("artifact(?env) @ * : * :"), ["unpublish", "view"]);
+
+    let named: Grant = "network(?account) @ ?agent : prove-identity : *"
+        .parse()
+        .unwrap();
+    assert!(named.covers_verb(NetworkVerb::ProveIdentity.into()));
+    assert!(!named.covers_verb(NetworkVerb::Connect.into()));
+    assert!(!named.covers_verb(ToolVerb::Invoke.into()));
+}
+
+fn owner_error(text: &str) -> bool {
+    matches!(
+        text.parse::<Grant>(),
+        Err(ParseError::InvalidOwnerForClass { .. })
+    )
+}
+
+#[test]
+fn classes_take_only_their_owner_forms() {
+    let agent = AgentId::from_parts(7, 19).to_string();
+    let promise = format!("{agent}/00000000-0000-0000-0000-000000000025/81");
+    let invocation = "01890a5d-ac96-774b-bcce-b302099a8057";
+    for text in [
+        "package(/acme) @ * : publish :".to_string(),
+        "package(?account) @ * : publish :".into(),
+        "package(acme-tools/pdf) @ * : read :".into(),
+        "package(acme-tools/pdf) @ * : attach-card :".into(),
+        "package(/acme/**) @ * : de-publish :".into(),
+        "card(?env) @ * : install : *".into(),
+        "card(/acme/**) @ * : inspect : *".into(),
+        format!("card({promise}) @ * : install : *"),
+        format!("card({invocation}) @ * : install : *"),
+        format!("invocation({invocation}) @ * : read :"),
+        format!("invocation({agent}) @ * : cancel : *"),
+        "invocation(?env/Support(*)) @ * : read : *".into(),
+        "invocation(?env/pdf) @ * : read : *".into(),
+        "invocation(?env) @ * : read : *".into(),
+        "invocation(/acme/**) @ * : read : *".into(),
+        "artifact(artifact-123) @ * : read :".into(),
+        "artifact(?env) @ * : unpublish :".into(),
+        "artifact(?env) @ * : view :".into(),
+        "account.domain-registration(/acme) @ * : create : apps.example.com".into(),
+        "account.domain-registration(?account) @ * : view : *".into(),
+        "environment.domain-registration(/acme/**) @ * : create : shop.example.com".into(),
+        "account(/) @ * : view-installation :".into(),
+        "account(/**) @ * : view-installation :".into(),
+        "oplog(?env/pdf) @ * : read : *".into(),
+        "tool({ field: \"tools.search\" }) @ * : interrupt :".into(),
+    ] {
+        assert!(text.parse::<Grant>().is_ok(), "{text}");
+    }
+    for text in [
+        "package(acme-tools/pdf) @ * : publish :",
+        "package(/acme) @ * : read :",
+        "package(?env) @ * : read :",
+        "card(?agent) @ * : install : *",
+        "card(?env/Support(*)) @ * : install : *",
+        "invocation(/acme) @ * : read : *",
+        "invocation({ self }) @ * : read : *",
+        "artifact(artifact-123) @ * : view :",
+        "artifact(?env) @ * : read :",
+        "account.domain-registration(?env) @ * : create : apps.example.com",
+        "account.domain-registration(/acme/-/shop/prod) @ * : create : apps.example.com",
+        "account.domain-registration(?env/Support(*)) @ * : view : *",
+        "environment.domain-registration(/acme) @ * : create : shop.example.com",
+        "account(/acme) @ * : view-installation :",
+        "account(/acme/**) @ * : view-installation :",
+        "account(?account) @ * : view-installation :",
+        "network(?env) @ * : connect : *",
+        "secret(?agent) @ * : hold : *",
+        "agent(?env/pdf) @ * : invoke : *",
+        "tool(?env/Support(*)) @ * : invoke : *",
+        "kv(?agent) @ * : read : *",
+    ] {
+        assert!(owner_error(text), "{text}");
+    }
+
+    for text in [
+        "card(hook-1) @ * : install : *",
+        "card(artifact-123) @ * : install : *",
+        "invocation(01890A5D-AC96-774B-BCCE-B302099A8057) @ * : read :",
+        "invocation({01890a5d-ac96-774b-bcce-b302099a8057}) @ * : read :",
+    ] {
+        assert!(
+            matches!(text.parse::<Grant>(), Err(ParseError::InvalidOwner(_))),
+            "{text}"
+        );
+    }
+
+    let installation = crate::base_model::authority::AccountVerb::ViewInstallation.into();
+    for (text, covers) in [
+        ("account(/acme/**) @ * : * :", false),
+        ("account(/acme) @ * : * :", false),
+        ("account(/**) @ * : * :", true),
+        ("account(/) @ * : * :", true),
+    ] {
+        let grant: Grant = text.parse().unwrap();
+        assert_eq!(grant.covers_verb(installation), covers, "{text}");
+    }
+}
+
+#[test]
+fn the_tool_field_owner_belongs_only_to_the_tool_class() {
+    use crate::base_model::authority::Class;
+    for class in Class::ALL.iter().copied() {
+        let text = format!("{}({{ field: \"orders\" }}) @ * : * : *", class.name());
+        if class == Class::Tool {
+            assert!(text.parse::<Grant>().is_ok(), "{text}");
+        } else {
+            assert!(owner_error(&text), "{text}");
+        }
+    }
+    for verb in Class::Tool.verbs() {
+        let text = format!(
+            "tool({{ field: \"orders\" }}) @ ?agent : {} : *",
+            verb.name()
+        );
+        assert!(text.parse::<Grant>().is_ok(), "{text}");
+    }
+}
+
+#[test]
+fn card_and_domain_resources_have_one_form_per_verb() {
+    let card = CardId::Stored(Uuid::from_u128(23));
+    let pair = "(\"https://login.acme.example\",\"subject-123\")";
+    for (verb, resource, ok) in [
+        ("revoke", card.to_string(), true),
+        ("revoke", "*".to_string(), true),
+        ("revoke", pair.to_string(), false),
+        ("revoke", String::new(), false),
+        ("revoke", "card-123".to_string(), false),
+        ("inspect", card.to_string(), true),
+        ("inspect", "*".to_string(), true),
+        ("inspect", pair.to_string(), false),
+        ("install", pair.to_string(), true),
+        ("install", "*".to_string(), true),
+        ("install", card.to_string(), false),
+        ("install", String::new(), false),
+        ("*", "*".to_string(), true),
+        ("*", card.to_string(), false),
+    ] {
+        let text = format!("card(?env) @ * : {verb} : {resource}");
+        let text = text.trim_end();
+        match text.parse::<Grant>() {
+            Ok(grant) => {
+                assert!(ok, "{text}");
+                assert_eq!(grant.to_string(), text);
+            }
+            Err(error) => assert!(
+                !ok && matches!(error, ParseError::InvalidResource { .. }),
+                "{text}: {error}"
+            ),
+        }
+    }
+    for (resource, ok) in [
+        ("apps.example.com", true),
+        ("*", true),
+        ("*.apps.example.com", false),
+        ("Apps.example.com", false),
+        ("apps..example.com", false),
+        ("-apps.example.com", false),
+        ("localhost", false),
+        ("10.0.0.1", false),
+        ("", false),
+    ] {
+        let text = format!("account.domain-registration(/acme) @ * : create : {resource}");
+        assert_eq!(text.trim_end().parse::<Grant>().is_ok(), ok, "{text}");
+    }
+    for prefix in [
+        "environment.domain-registration(/acme/**) @ * : create",
+        "domain(/acme/customer-1/**) @ * : publish",
+    ] {
+        for (resource, ok) in [
+            ("api.example.com", true),
+            ("*.shops.acme.com", true),
+            ("localhost:9006", true),
+            ("127.0.0.1", true),
+            ("*", true),
+            ("API.Example.com", false),
+            ("api.example.com.", false),
+            ("localhost:09006", false),
+            ("localhost:99999", false),
+        ] {
+            let text = format!("{prefix} : {resource}");
+            assert_eq!(text.parse::<Grant>().is_ok(), ok, "{text}");
+        }
+    }
+}
+
+#[test]
+fn agent_and_tool_resources_are_validated_for_each_verb() {
+    use crate::base_model::authority::Class;
+    for class in [Class::Agent, Class::Tool] {
+        let names = class.verbs().into_iter().map(|verb| verb.name());
+        for verb in names.chain(["*"]) {
+            let selects = matches!(
+                (class, verb),
+                (Class::Agent, "invoke" | "create") | (Class::Tool, "invoke")
+            );
+            let named = verb != "*";
+            for (resource, ok) in [("*", true), ("render", selects), ("", named && !selects)] {
+                let text = format!("{}(?env) @ * : {verb} : {resource}", class.name());
+                let text = text.trim_end();
+                match text.parse::<Grant>() {
+                    Ok(grant) => {
+                        assert!(ok, "{text}");
+                        assert_eq!(grant.to_string(), text);
+                    }
+                    Err(error) => assert!(
+                        !ok && matches!(error, ParseError::InvalidResource { .. }),
+                        "{text}: {error}"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn grant_new_refuses_an_empty_recipient_set() {
+    use crate::base_model::authority::{Class, ToolVerb};
+    let grant = |recipient| {
+        Grant::new(
+            Class::Tool,
+            "?env".parse().unwrap(),
+            recipient,
+            Some(ToolVerb::Invoke.into()),
+            ResourcePattern::Any,
+        )
+    };
+    assert_eq!(
+        grant(Recipient::Set(vec![])),
+        Err(ParseError::InvalidRecipient("[]".into()))
+    );
+    for recipient in [Recipient::Any, "?agent".parse().unwrap()] {
+        let grant = grant(recipient.clone()).unwrap();
+        assert_eq!(grant.recipient(), &recipient);
+    }
+}
+
+#[test]
+fn grants_from_new_decode_or_new_refuses() {
+    use crate::base_model::authority::{
+        CardVerb, Class, EntityIdText, InvocationVerb, ToolVerb, Verb,
+    };
+    let invocation = "01890a5d-ac96-774b-bcce-b302099a8057";
+    for (class, owner, verb, valid) in [
+        (
+            Class::Card,
+            OwnerPattern::Entity(EntityIdText("wh_0123".into())),
+            Some(Verb::Card(CardVerb::Inspect)),
+            false,
+        ),
+        (
+            Class::Invocation,
+            OwnerPattern::Entity(EntityIdText("not-an-invocation".into())),
+            Some(Verb::Invocation(InvocationVerb::Read)),
+            false,
+        ),
+        (Class::Tool, OwnerPattern::ToolField(vec![]), None, false),
+        (
+            Class::Invocation,
+            OwnerPattern::Entity(EntityIdText(invocation.into())),
+            Some(Verb::Invocation(InvocationVerb::Read)),
+            true,
+        ),
+        (
+            Class::Tool,
+            OwnerPattern::ToolField(vec!["tools".into(), "search".into()]),
+            Some(Verb::Tool(ToolVerb::Invoke)),
+            true,
+        ),
+    ] {
+        let label = format!("{class:?} {owner:?}");
+        match Grant::new(class, owner, Recipient::Any, verb, ResourcePattern::Any) {
+            Ok(grant) => {
+                assert!(valid, "{label}");
+                assert_json_and_binary_round_trip(&grant);
+            }
+            Err(error) => assert!(
+                !valid && matches!(error, ParseError::InvalidOwner(_)),
+                "{label}: {error}"
+            ),
+        }
     }
 }

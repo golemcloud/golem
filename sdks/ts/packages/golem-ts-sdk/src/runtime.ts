@@ -22,6 +22,7 @@ import {
   AgentConstructor,
   AgentDependency,
   AgentError,
+  A2aDetails,
   AgentMethod,
   AgentType,
   InputSchema,
@@ -37,6 +38,7 @@ import {
   resolveShapeType,
   SchemaGraph,
   SchemaType,
+  schemaContainsStream,
   schemaShapesMatch,
   schemaValueFromWit,
   schemaValueToWit,
@@ -64,6 +66,7 @@ import { compileSchema } from './schema/adapter';
 import { SchemaCodec, SchemaValueWriter, invocationSchemaValueReader } from './schema/codec';
 import { StandardSchemaV1 } from './schema/standardSchema';
 import type {
+  A2aSpec,
   AgentImplementation,
   AgentMetadataSpec,
   IdRecord,
@@ -95,48 +98,6 @@ import {
 } from 'golem:agent/common@2.0.0';
 
 const reservedStateFields = new Set(['config', 'getId']);
-
-function containsStream(graph: SchemaGraph): boolean {
-  const seen = new Set<SchemaType>();
-  const visit = (type: SchemaType): boolean => {
-    if (seen.has(type)) return false;
-    seen.add(type);
-    const body = type.body;
-    switch (body.tag) {
-      case 'stream':
-        return true;
-      case 'ref': {
-        const definition = graph.defs.get(body.id);
-        return definition !== undefined && visit(definition.body);
-      }
-      case 'record':
-        return body.fields.some((field) => visit(field.body));
-      case 'variant':
-        return body.cases.some((entry) => entry.payload !== undefined && visit(entry.payload));
-      case 'tuple':
-        return body.elements.some(visit);
-      case 'list':
-      case 'fixed-list':
-      case 'option':
-        return visit(body.element);
-      case 'map':
-        return visit(body.key) || visit(body.value);
-      case 'result':
-        return (
-          (body.ok !== undefined && visit(body.ok)) || (body.err !== undefined && visit(body.err))
-        );
-      case 'union':
-        return body.branches.some((branch) => visit(branch.body));
-      case 'secret':
-        return visit(body.inner);
-      case 'future':
-        return body.element !== undefined && visit(body.element);
-      default:
-        return false;
-    }
-  };
-  return visit(graph.root);
-}
 
 /**
  * Resolve a method's `readOnly` option to the WIT `read-only-config`, or
@@ -524,8 +485,8 @@ function validateHttpConsistency(
               ep.queryVars.some((q) => q.queryParamName === selectorName)) ||
             (selector.tag === 'path' && pathVariableNames(ep.pathSuffix).has(selectorName)) ||
             ((ep.mode ??
-              (mc.inputCodecs.some((input) => containsStream(input.codec.graph)) ||
-              (mc.output.tag === 'single' && containsStream(mc.output.codec.graph))
+              (mc.inputCodecs.some((input) => schemaContainsStream(input.codec.graph)) ||
+              (mc.output.tag === 'single' && schemaContainsStream(mc.output.codec.graph))
                 ? 'durable-streams'
                 : 'plain')) === 'durable-streams' &&
               selector.tag === 'query' &&
@@ -679,12 +640,6 @@ function assembleAgentType(
 
   const constructorInput = encodeInput(idCodecs);
 
-  if (metadata.serial === false) {
-    throw new Error(
-      `Agent "${name}": non-serial agents are not supported yet; remove serial: false`,
-    );
-  }
-
   // Compile the HTTP mount (if any), then validate mount + endpoint variable
   // consistency against the id record / method inputs (registry-free checks;
   // the decorator-era validators are param-registry coupled and unusable here).
@@ -802,6 +757,7 @@ function assembleAgentType(
     }
   }
   validateHttpConsistency(name, httpMount, idCodecs, methodCodecs);
+  const a2a = metadata.a2a ? compileA2a(name, metadata.a2a, methodCodecs) : undefined;
 
   const methods: AgentMethod[] = [];
   for (const mc of methodCodecs.values()) {
@@ -844,13 +800,52 @@ function assembleAgentType(
     methods,
     dependencies: resolveDependencies(name, metadata.dependencies ?? []),
     mode: metadata.mode ?? 'durable',
-    serial: true,
+    serial: metadata.serial ?? true,
     httpMount,
     snapshotting: toWitSnapshotting(metadata.snapshotting),
     config: configDeclarations.map((d) => ({
       source: d.source,
       path: d.path,
       valueType: encoder.encodeType(d.graph.root),
+    })),
+    a2a,
+  };
+}
+
+/**
+ * Check what the SDK sees of an A2A handler: the method exists and takes one
+ * `s.multimodal()` input. The host checks the rest of the handler's shape when
+ * the component is deployed.
+ */
+function compileA2a(
+  name: string,
+  spec: A2aSpec,
+  methodCodecs: Map<string, MethodCodec>,
+): A2aDetails {
+  const method = methodCodecs.get(spec.handler);
+  if (method === undefined) {
+    throw new Error(
+      `Agent "${name}" declares A2A handler "${spec.handler}", but it has no method with that name`,
+    );
+  }
+  if (
+    method.inputCodecs.length !== 1 ||
+    method.inputCodecs[0].codec.graph.root.metadata.role?.tag !== 'standard-multimodal'
+  ) {
+    throw new Error(
+      `Agent "${name}" A2A handler "${spec.handler}" must take exactly one s.multimodal() input`,
+    );
+  }
+  return {
+    handler: spec.handler,
+    accepts: [...(spec.accepts ?? [])],
+    produces: [...(spec.produces ?? [])],
+    skills: (spec.skills ?? []).map((skill) => ({
+      id: skill.id,
+      name: skill.name,
+      description: skill.description,
+      tags: [...(skill.tags ?? [])],
+      examples: [...(skill.examples ?? [])],
     })),
   };
 }
@@ -1198,10 +1193,14 @@ export function registerAgentInitiator(
           if (databases === undefined) {
             throw new SnapshotError("typed snapshot missing 'fileDatabases' field");
           }
-          if (impl.snapshot?.load) {
-            const snapshot = impl.snapshot as NonNullable<
-              AgentImplementation<IdRecord, MethodsRecord, ConfigSpec, object, boolean>['snapshot']
-            >;
+          const snapshot = impl.snapshot as AgentImplementation<
+            IdRecord,
+            MethodsRecord,
+            ConfigSpec,
+            object,
+            boolean
+          >['snapshot'];
+          if (snapshot?.load) {
             const load = snapshot.load;
             state = await load(
               bytes,
@@ -1220,7 +1219,11 @@ export function registerAgentInitiator(
             throw new Error('snapshot restoration is not configured');
           }
 
-          restoreDatabases(state as Record<string, unknown>, databases);
+          restoreDatabases(
+            state as Record<string, unknown>,
+            databases,
+            snapshot?.warmDatabases === true,
+          );
         }
         return { tag: 'ok', val: complete(state, resolved.val) as never };
       } catch (e) {

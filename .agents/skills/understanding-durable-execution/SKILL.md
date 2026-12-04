@@ -55,7 +55,8 @@ and entity bodies), `retries.md` (in-function versus trap-based retries), and
 
 3. **Durable agent RPC is exactly-once at the logical callee-invocation level.** Dispatch attempts
    (replay, transport retry, incomplete-call repair) share a durable key. An executing target persists one
-   invocation and result; read-only cache hits/followers persist neither. Attempts are not executions. Owner:
+   invocation and result; read-only cache hits/followers persist neither, except that a trigger
+   (`requires_own_record`) skips the cache hit because its handle observes the invocation by ID. Attempts are not executions. Owner:
    `durable_host/rpc/mod.rs`
    (`IdempotencyKeyPosition::derive(start_index)`), `worker/mod.rs::enqueue_worker_invocation_with_effect`
    (`lookup_invocation_result` dedupe before appending `PendingAgentInvocation`).
@@ -189,24 +190,31 @@ Delivery requires the scheduled entry still to exist and be due, then starts an 
 notifies its resident loop. It never appends another invocation. The recovery index follows status
 changes, and the entry was future at the last one, so delivery adds a durable target to
 `RunningWorkers` before the start: the wake is acknowledged once the start begins, and a crash
-before `AgentInvocationStarted` must still be recovered. Token cancellation validates the
-incarnation-bound receipt and recorded scheduling owner, commits pending removal before removing
-the wake, and shares the instance mutex with the committed pending-to-started transition. If
-cancellation wins, selected-but-not-started work is skipped without executing. The
+before `AgentInvocationStarted` must still be recovered. Cancellation through the invocation
+handle (`golem::rpc::invocation::cancel`, `Rpc::invocation_handle`) authorizes the persisted
+starter of the invocation or a caller with the `CancelInvocation` permission. The starter check
+compares the immediate principal; for a tool starter it also compares the original principal,
+because every user of a tool shares the tool's principal. An anonymous original equals no
+principal, so such a tool starter is reached only with management permission. Cancellation
+commits pending removal before removing the wake, and shares the instance mutex with the
+committed pending-to-started transition. If cancellation wins, selected-but-not-started work is
+skipped without executing. The
 `CancelPendingInvocation` entry retains the key in invocation-result membership, so a same-key
 schedule retry cannot restore the pending entry, even after restart or recent-index eviction.
 Result lookup reports cancellation rather than a successful execution. Cancelling an invocation
-that is no longer pending does not replace its completed result. If start wins, token cancellation
-returns false. A delayed wake cannot recreate cancelled work.
+that is no longer pending does not replace its completed result. If start wins, handle
+cancellation reports `cannot-cancel-running`. A delayed wake cannot recreate cancelled work.
 An ephemeral target is created at schedule time (`create_demand`, then `schedule_invocation`), so
 its pending entry is committed like a durable target's. Its first start waits for the due wake; an
 ephemeral wake that finds the agent inactive is acknowledged. Ephemeral targets are not in
 `RunningWorkers` and the wake is acknowledged once the start begins, so an executor lost before the
 start commits `Restart` loses the scheduled invocation, as fail-stop allows. Cancelling a scheduled
-invocation on a never-started ephemeral target, through either its token or the public cancellation
-endpoint, also withdraws its constructor reservation under the instance mutex. A later resume or
-reconstruction runs neither the constructor nor the cancelled method. Token cancellation returns
-false once execution has begun; ordinary public cancellation keeps its existing pending-work rules.
+invocation on a never-started ephemeral target, through either its handle or the public
+cancellation endpoint, also withdraws its constructor reservation under the instance mutex. A later resume or
+reconstruction runs neither the constructor nor the cancelled method. Once an ephemeral target's
+execution has begun, handle, public and export-stream session cancellation answer
+`cannot-cancel-running`, because withdrawing its one method would leave a constructor that ran
+for nothing.
 When an owner finishes construction, it registers the wake of every folded future entry
 again. Scheduler storage keeps an existing entry for the same schedule id, so this only restores a
 wake lost between the pending commit and the wake insert. A cancellation that commits during
@@ -1132,7 +1140,7 @@ crash may have reached the peer, and the guest sees only the loss.
 P3 HTTP monthly tests in `tests/api/interruption/host/p3/http/` withhold response headers or the
 body suffix at the peer. Recovery retains the original send, consume-body parent and chunk Starts.
 It verifies an already-delivered prefix before appending the suffix. There is no synthetic batched
-scope or recovery Jump. The assertions require exact output, HTTP key, invocation count, terminals,
+scope or revert. The assertions require exact output, HTTP key, invocation count, terminals,
 delivery markers and the full committed raw prefix. P2 HTTP producers and their dedicated tests
 were removed with that unsupported API.
 
@@ -1408,6 +1416,76 @@ or rewrites the unreadable data. The `try_*` reads of `Oplog` and `OplogService`
 maintenance reads: they return every storage failure as text for the transfer and the sweep to
 retry.
 
+The retained start of an agent oplog is the first index that the oplog keeps
+(`services/oplog/retention/`). It is a key-value record in the persistent namespace
+`AgentOplogRetention`, with one field for each agent mode. An absent record means index 1. Oplog
+indexes never renumber, and the start only moves forward. `advance_oplog_retention` folds the raw
+revision changes strictly before the new start. It writes the start and revision together with a
+compare-and-set. If another advance wins, it reads the new boundary and folds again. Only tests
+write the record, so in production every oplog starts at
+index 1. `RetentionOplogService` sits directly on the base oplog service, below the plugin
+forwarding layer, and it is the only layer that reads the record. A staged oplog
+(`create_staged`) is the handle of the inner service. `create` and `create_fresh` read no record,
+so a new oplog starts at index 1; a later `open` reads the record. `Oplog::retention` and
+`OplogService::retention` give the plain `OplogRetention` value. Its pure rules give the reads:
+a walk in chunks reads with `chunk`, and a public page reads with `page`; `range`, `clamp`,
+`retains`, `create_read` and the agent checks give the rest. A walk with a fixed start, such as a
+fold from a status baseline, a replay cursor walk, `max_issued_epoch` or the creation receipt of
+a fork export, counts its reads itself and does not move its start. The lookup of the component
+revision of a fresh public read (`scan_component_revision`) uses the revision before the retained
+start, then folds the retained entries before the page's start. It charges each scanned batch to
+its allowance. An update at the retained start still applies when the reader reads that entry.
+The replay cursor reads each deleted region from the
+retained start (`deleted_region_contains_start`), because a snapshot recovery skips the region
+from index 2 to the snapshot. Some walks need the
+whole history, because a walk from the start gives a wrong result: the full status rebuild, the
+revert preflight, the epoch fence of a stream fork revert (`max_issued_epoch`) and the creation
+receipt of a fork export. The full status rebuild, the revert preflight and `max_issued_epoch`
+with no earlier fork cut read more than the `Create` entry from index 1, so they fail as expired at
+any start above 1. Only the creation receipt reads the `Create` entry alone and then from index 2,
+so it reads with no error at a start of 2. A read below the start returns
+`OplogReadError::Expired { retained_start }`. The exceptions are an empty read and a read of the
+`Create` entry alone at index 1, because that entry is the identity of the agent. A read of more
+than the `Create` entry from index 1 is expired. This includes a page and a guest chunk, because a
+page has no fixed end. `range` and `chunk` do not refuse such a start: they move it to the retained
+start. When a public page has no `from` or cursor, the worker service asks the internal metadata
+RPC for the retained start. It authorizes the page window before dispatch and passes that start
+explicitly. A concurrent advance past the authorized start returns expiry. The service does not
+retry at a new start. A new guest search starts at or after the retained start. The host parses the query
+before resolving the start. If the start is after the authorized window, the batch moves the cursor
+to the start without scanning candidates. The revision lookup can still read metadata such as
+`Create`. The search leaves its cursor unchanged if the query is invalid, the read fails or the grant
+denies the batch (`SearchOplogEntry::apply`),
+so its next batch still starts at the retained start. The count-based revert walk
+(`cut_point::cut_before_last_invocations`) takes the retention and ends at the retained start. The
+single entry read of the public oplog serves the `Create` entry. A `Gap` that ends below
+the start becomes the same error, and a gap that ends at or after the start stays a read error.
+At full retention, `length` keeps the underlying count. After a cut it counts from the retained
+start through the committed tail and still returns an error if a layer cannot count its storage.
+The last index does not change. A range page checks its
+`to` and its cursor against the start before it checks the range, so a range without `from` whose
+`to` or cursor is below the start is expired. When the walk of the last error reaches the start
+with no invocation boundary and no error while the agent is failed or retrying, the last error is
+the expired error. The revert walk gives no cut when the last index is below the start. The stream readers keep
+the expired error typed: the consumer probe and attachment check the record that introduced the
+reader, the consumer journal scans the retained suffix, and the producer index uses
+`unknown_local_stream` to distinguish an expired
+local stream reference from corrupt history. A nested registration whose parent is below the
+start gives `CorruptHistory`. A handle of a stream that the index does not know is expired when
+the start is above 1, and a cursor below the start is expired. A producer request keeps only the
+expired read error typed (`DurableStreamRemoteError::from_producer`). The expired error becomes
+`WorkerExecutorError::OplogFailed` with the cause `OplogFailure::Expired`. It crosses gRPC as
+`OplogExpired` and REST as HTTP 400 `OPLOG_EXPIRED`, and the guest oplog API gives it as
+`internal-error` whose text names the expired cause and the retained start
+(`guest_oplog_read_error`). A status fold from a cached status that is two or more entries below the
+retained start, so that its fold reads below it, is expired, and the status goes on to the clean
+status checkpoint. An initialization whose result is below the
+start is answered from the status while the status holds that result (its exact membership or its
+recent results): a completed constructor result in `invocation_results` proves
+that the agent was initialized, and the status names the key of the initialization of a fork. A recovery that has no usable restore source at or after the start fails with this
+error and keeps the oplog. `delete` removes the record only after the delete of the oplog returns
+`Ok` (fenced for a durable oplog), so a refused delete keeps the start.
+
 Opening an oplog can fail (`OplogService::open`/`create`, `OplogConstructor::create_oplog`): an
 archive level whose last index does not read, or whose owning-epoch record fails after its
 retries, fails the open, and the open-oplog cache keeps nothing. The open fails with
@@ -1545,7 +1623,7 @@ carries no caller or context. Tests:
 `tests/rpc/held_response_restart.rs`.
 
 `CreateParameters.never_live` is the never-live mark of a sandbox agent. Agent creation writes
-`false`, and nothing sets it yet. The status fold copies it into `AgentStatusRecord.never_live`
+`false`; only a fork sets it, from `ForkWorkerRequest.never_live` or from a marked source. The status fold copies it into `AgentStatusRecord.never_live`
 and never changes it. `AgentStatusRecord::reported_status()` gives `Sandboxed` for a marked agent
 and the folded `status` otherwise; the folded `status` never holds `Sandboxed`, and control code
 decides by it, never by the reported status. Every outward view reads the reported status: the
@@ -1555,10 +1633,32 @@ status metrics. Tests: `the_never_live_mark_survives_folds_and_reports_sandboxed
 in `worker/status/tests.rs` and `ordinary_agent_is_not_never_live_after_restart` in
 `tests/observability.rs`.
 
+A marked agent never runs guest code live and never reaches a peer. It starts only for a pending
+update: `start_if_needed`, the recovery rules and generation admission at the top of the outer
+loop refuse it otherwise, and `Worker::stop_marked_unless_update_pending` is the one locked
+recheck-and-stop for it. An activated automatic update, also to its current revision, replays
+the history and writes one `SuccessfulUpdate` or `FailedUpdate`; an exited agent refuses it, and
+`disable_wakeup` only queues it. Ingress refuses new work and update dispatch refuses a manual
+update with `AgentNeverLive`, because a manual update runs the save hook as a live invocation.
+Its replay cursor never publishes Live: settling
+ends in `ReplayTransitionPhase::Ended`, which releases the replay events, and every consumer of
+`FinishReplayToLive::Ended` stops with `InterruptKind::NeverLive`, which writes nothing. Ordinary
+replay executes no new call: a call without a recorded result executes only in the snapshot load
+hook of the update's baseline, and there it is admitted only if it is `ReadLocal` and not `Custom`
+(`durable_host/never_live/mod.rs::admits`), at the five bootstrap-refusal sites, before
+read-only strictness; a refused call traps with `NeverLiveEffectRefused`, which every classifier
+keeps typed up to the outcome table, where it is `NotReplayable` / `UPDATE_NOT_REPLAYABLE`.
+Native peer boundaries (P2 TCP connect, a native DNS lookup, a P3 HTTP send, an incomplete
+transaction terminal, a quota throttle, whose `Resume` and suspension a recorded throttle
+reaches on replay) are refused before the native call. Stream maintenance, the oplog processors and the constructor
+re-enqueue do not run for a marked agent. Tests: `durable_host/never_live/mod.rs` and
+`tests/never_live.rs`, and the `*_load_hook*_replay*_on_a_never_live_fork` cases in
+`tests/filesystem_snapshots.rs`.
+
 Lifecycle operations acquire the cached or persisted `Worker` through an existing-only path, so
 interrupt, delete, resume, update, revert, plugin changes, file reads and listings, wallet
 reads, cancel and connect never create an absent agent.
-Management mutations carry the fingerprint of the metadata authorized by the worker service through every routing retry, even when the caller omitted `expectedFingerprint`. Delete compares it under the instance mutex before claiming deletion. Interrupt, resume, update, revert, plugin changes and public cancellation check the acquired worker under the same mutex, then operate only on that pinned worker. Fork carries the authorized source fingerprint into the source-oplog lifecycle guard. A retry cannot capture the fingerprint of a replacement at the same ID. Scheduled token cancellation and promise completion retain their separate incarnation-bound authority.
+Management mutations carry the fingerprint of the metadata authorized by the worker service through every routing retry, even when the caller omitted `expectedFingerprint`. Delete compares it under the instance mutex before claiming deletion. Interrupt, resume, update, revert, plugin changes and public cancellation check the acquired worker under the same mutex, then operate only on that pinned worker. Fork carries the authorized source fingerprint into the source-oplog lifecycle guard. A retry cannot capture the fingerprint of a replacement at the same ID. Invocation-handle operations and promise completion retain their separate incarnation-bound authority.
 `ActiveAgents::get_existing_with_fingerprint` is the one exact-incarnation guard: with an expected
 `AgentFingerprint` it answers `AgentNotFound` for an absent agent and for another incarnation,
 whether the worker was resident or loaded cold. A caller that joined another caller's load loads
@@ -2154,6 +2254,14 @@ failure. External peers must deduplicate ambiguous writes. Preview 2 HTTP is not
 Rust uses `golem_rust::http`.
 Tests: `tests/http/concurrent_recovery.rs`.
 
+**Guest request writes have their own observation boundary.** In primary Agent Stores outside observational owners, `request.new` prepares contents and trailers recorders (`p3/http/request_write.rs`). `client.send` installs their interceptors synchronously, contents then trailers, before its first await or native body construction. A write already pending at installation reserves its identity there; later writes reserve at synchronous native issue, never at first poll. Each identified write takes a distinct ordinal in the guest import order under the invocation anchor and prevents earlier imports from reserving lazily after it. Writes inside a custom invocation body or observational owner, during snapshotting or outside an invocation remain unidentified. A request handle whose send or writes cross a completed custom invocation boundary is unsupported: replay skips that body's guest state. Pre-send consume-body and request drop discard uninstalled interceptors, preserving guest-to-guest reads and cancellation. Host-produced contents bypass both interceptors because recovering a native HTTP body can close its trailers reader. `HostStreamFrame` records transmitted data, not the guest's accepted count. Each write's Start records its identity, sequence, offered count and accepted Completed/Dropped/Cancelled outcome; its End is empty. Replay forwards exactly the recorded prefix and delivers the acknowledgement at the recorded completion boundary. Entity Stores, observational owners and requests with host-produced contents retain native acknowledgement behavior, including for guest-written trailers; their existing live/replay acknowledgement divergence remains a limitation.
+
+Native acceptance waits before Start, parked without a live-call permit: a later guest action can be needed to make the consumer accept. Start and End then append as active work. Repair of an incomplete Start takes the accepted outcome from Start rather than waiting for native acceptance again. An observation claim waits for cursor progress when other guest calls precede its Start; an unaccepted observation may remain absent through the replay tail. A different function or parent with the same identity is indexed divergence, including a new contents write at the ordinal of recorded trailers. Sequence and offered-count mismatches retain the write Start's index. A genuinely absent write whose guest now awaits it before reaching later ordinals can still wait; identities do not prove global quiescence. Ordinary host-call claims remain strict. A pending canonical guest write keeps its invocation alive, so this claim does not park across invocation finishes. The Wasmtime placeholder consumer preserves canonical queued cancellation and EOF when the guest drops an unwritten stream before installation.
+
+Each write takes its ordinal from the issuing invocation's `ImportOrdinals` and captures that invocation's attribution and tail-work tracker at the same synchronous issue boundary. The recorder creates the write's activity only when it receives the write at the first poll, so an issued write that the consumer has not polled holds neither settlement nor idle. Its recorder runs under that capture, not the invocation that created the request. A request retained across agent invocations therefore records and settles each write for the invocation that issues it. A deferred observation whose Start was reverted waits for the natural replay tail before recording a new outcome; deleted history does not release it ahead of surviving history.
+
+Request construction and `consume-body` classify their transmission pipes as relays, as response construction and consumption do: they wait for guest action and cannot keep the owner busy. These scopes end before send, but a pipe keeps its relay classification after send. A guest that needs upload completion must await the transmission result. If the server responds early and the guest never demands that result, the remaining upload does not hold the owner's idle: the invocation can settle and the next invocation can start while it continues. A live transmission relay still vetoes automatic suspension. Relay classification makes no completion guarantee for an undemanded upload across Store loss.
+
 The outgoing request's `body-transmission` result is also a guest input. Its Store task uses
 deferred completion and the transmission `FutureReader` retains the delivery token until its
 terminal observer confirms consumption or discard. Live and replay both use the fresh-block
@@ -2506,6 +2614,8 @@ entitled to nothing it did not record. Kind and owner are validated before consu
   other classes (or of none) do not suppress the charge. The charging sites name their class
   (HTTP for P3 HTTP, MCP dispatch and external durable streams; RPC for `golem:rpc` invokes).
 
+Resource quotas are separate from these per-call quotas. `services/quota/mod.rs` checks the local monotonic deadline on each reservation grant, including waiters already queued. Both reply variants carry a duration. The executor counts that duration from the successful RPC attempt's send time. An unused amount can still return to a retained bounded lease with the same epoch. A renewal error at or after the holder deadline can mark that lease lost earlier than under the former grantor deadline, so a later commit can skip the refund.
+
 Tests: `replay_state/tests.rs` (`positional_reader_waits_for_a_retained_entity_start_to_be_claimed`,
 `interleaved_positional_markers_are_consumed_only_by_the_recording_store`,
 `request_matching_claim_adopts_retained_start_behind_its_own_delivery_marker`,
@@ -2582,14 +2692,17 @@ input to the ID; the raw key is not stored.
 A request carries an `InvocationRequestKey`, and admission finalizes it with
 `finalize(agent_id, fingerprint, operation)` once the target's fingerprint is known
 (`grpc/invocation_session/admission.rs`, `services/rpc/direct.rs`, `durable_host/rpc/target.rs`,
-`durable_host/rpc/schedule.rs`):
+`durable_host/rpc/schedule/mod.rs`):
 
 | Variant | Source | Unique part |
 |---|---|---|
-| `External { scope, key }` | an authenticated caller's key; `IdempotencyScope` is `user:`, `agent:` or `admin:…:as:` (`AuthCtx::idempotency_scope`) | UUIDv5 of (fingerprint, scope, operation, key) |
+| `External { scope, key }` | a key from a caller with a scope. `IdempotencyScope` is the pair of the original caller (`Pair`), an admin that acts as another account (`AdminImpersonation`), or the token IDs of an anonymous caller (`Tokens`). Entry points build it with `IdempotencyScope::of(caller)` or `AuthCtx::idempotency_scope(caller)`; the HTTP create and call routes use the session caller. The IDs hash `IdempotencyScope::encoded`: a tag byte, then length-prefixed fields | UUIDv5 of (fingerprint, scope, operation, key) |
 | `Internal(key)` | a key Golem derived, such as `derive_idempotency_key` of the parent ID and the call's `Start` index | the same, with the fixed scope `internal` |
 | `RouteSession { scope, key }` | a Durable Streams session, scoped to the route for every caller | the same, with `route:<scope>` |
-| `Unkeyed(uuid)` | no key, or a caller without a scope: `AuthCtx::System`, and the HTTP route (`custom_api`) and MCP paths, which pass no scope | the retained random UUID |
+| `Unkeyed(uuid)` | no key, or a caller without a scope: an anonymous caller without a token, and the raw HTTP router, the OpenAPI handler and MCP, which pass no scope | the retained random UUID |
+
+A lookup by key carries the scope that the worker service builds from the verified authority of the
+request. The executor uses that scope, and a lookup without a scope finds no invocation.
 
 `InvocationRequestKey::external` turns a key from a caller without a scope into `Unkeyed`: such a
 key is ignored, never rejected or deduped. The operation is the method name, or
@@ -2824,8 +2937,8 @@ a `CancelInvocationOutcome`: `Withdrawn`, `Running` (REST 409; a running invocat
 cancelled yet) or `NotPending` (finished or unknown). `withdraw_pending_invocation` commits
 `CancelPendingInvocation`, then publishes the completion, so callers that wait on the key wake with
 `cancelled`. A reused key, invoke-and-await, lookup mode (`InvocationStatus::Cancelled`) and RPC all
-answer the same outcome; RPC maps it to a permanent error with the detail `invocation-cancelled`,
-so a caller never retries a cancelled callee.
+answer the same outcome; RPC maps it to the permanent `rpc-error.cancelled`, so a caller never
+retries a cancelled callee.
 
 Each result position (`InvocationResultPosition`) also records how the invocation ended
 (`InvocationEnd`), its operation (the method name or `tool:<tool>/<command path>`, at most
@@ -2856,6 +2969,8 @@ ephemeral agent whose instance is gone is reconstructed for observation, and its
 read from the oplog, since it has no persisted index. The executor RPCs `GetInvocation`,
 `ListInvocations` and `LookupInvocations` (`grpc/invocations.rs`) expose them; the list cursor is
 bound to the agent and its fingerprint.
+
+Full invocation reads use the accepted request index to retrieve the recorded caller, including payloads stored in blob storage. List and lookup responses remain summaries. Unknown request entries produce no caller field. Claims stay hidden unless the reader requests them and can read that request entry. The claims-bearing read names the authorized request index; when the request entry changed in between, it returns no caller and the current index, which the worker service authorizes before it reads again. Summary reads for cancel and lookup skip the request entry. These reads do not start the agent or change its oplog.
 
 The agent lookup mode of an invocation session returns the stored output of a completed
 invocation (the method value or the tool result, with the component revision that produced it),
@@ -3027,20 +3142,27 @@ agent. `Settled` is committed on its own when nothing is queued, for ephemeral a
 `Settled`: replay reaches the replay tail with the anchor open and settles it live. Only the
 constructor and agent methods whose declared result contains no stream can record at the return
 (`records_result_at_return`): methods whose declared result contains a stream, snapshot save and load
-(including a manual update's), oplog-processor batches and external-tool invocations keep the
-settled path: their work settles before their terminal, and they write no
-`AgentInvocationSettled`. On an agent that is not serial, methods that use streams do not take
-the settled path, which runs the whole Store until every guest task exited: they run in the busy
-period. After the export's return, `InFlightPhase::Draining` waits until the
-invocation's own work ended (its export task group, which holds the guest tasks that produce its
-streams, and its own store tasks) or the agent is idle; an agent error waits there first, so the
-producers of streams in the error run before it is mapped. `InFlightPhase::Materializing` then
-materializes the result in the invocation's streaming session as a task of the Store, and a result
-with streams produces again before `settle_after_own_work` settles the invocation's own schema
-producers and checks its schema outputs. The producers and output tasks are per invocation
-(`InvocationStreams` in `InvocationExecutionState`), so one invocation's settlement never settles a
-sibling's. A trap stops every invocation in flight, so it settles the producers of each of them as
-trapped, and the producers that agent-level work registered settle with the next settlement of an
+(including a manual update's), oplog-processor batches and, on a serial agent, external-tool
+invocations keep the settled path: their work settles before their terminal, and they write no
+`AgentInvocationSettled`. On an agent that is not serial, methods that use streams and
+external-tool invocations do not take the settled path, which runs the whole Store until every
+guest task exited: they run in the busy period, under the running bound. An external-tool
+invocation's task runs the tool's body under the invocation's own attribution (not an armed
+export call: host code starts no task group); after the body returned it waits in
+`InFlightPhase::Draining` for its own work, ends its tool parent (`AfterOwnWork::EndToolParent`)
+and records its terminal, read in replay with `TerminalRead::AfterOwnWork`. Snapshot save and
+load and oplog-processor batches still run alone: admission waits for the end of the busy period
+before them (`AgentStart::WaitsForIdle`). After the export's return, `InFlightPhase::Draining`
+waits until the invocation's own work ended (its export task group, which holds the guest tasks
+that produce its streams, and its own store tasks) or the agent is idle; an agent error waits
+there first, so the producers of streams in the error run before it is mapped.
+`InFlightPhase::Materializing` then materializes the result in the invocation's streaming session
+as a task of the Store, and a result with streams produces again before `settle_after_own_work`
+settles the invocation's own schema producers and checks its schema outputs. The producers and
+output tasks are per invocation (`InvocationStreams` in `InvocationExecutionState`), so one
+invocation's settlement never settles a sibling's. A trap stops every invocation in flight, so it
+settles the producers of each of them as trapped, and the producers that agent-level work
+registered settle with the next settlement of an
 invocation (`Invocations::settle_producers`). In replay the terminal is read at that point
 (`ReplayState::get_oplog_entry_agent_invocation_terminal_in_open_anchor` with
 `TerminalRead::AfterOwnWork`), which waits while the head belongs to another open invocation. That
@@ -3229,9 +3351,11 @@ repairs, retain admission without re-authorizing.
    (`golem::rpc::wasm-rpc.activate`, live or repaired) is the only step that may create the
    target. Re-activating a replayed `ReplayPending` target (`activate_rpc_target` with the
    recorded fingerprint) builds a `ReplayedDemand` and sends no create request. Every scalar
-   `invoke` / `invoke-and-await` dispatch then carries `expected_callee_fingerprint`; ephemeral
-   targets carry none. Pinned local dispatch (`services/rpc/direct.rs`) resolves the callee only
-   through `get_existing_with_fingerprint` and never creates it, and the local streaming path uses
+   `trigger` / `invoke-and-await` dispatch then carries `expected_callee_fingerprint`; ephemeral
+   targets carry none. `schedule` always pins its target: for an ephemeral target, the
+   fingerprint of the instance its `create_demand` prepares at schedule time. Pinned local
+   dispatch (`services/rpc/direct.rs`) resolves the callee only through
+   `get_existing_with_fingerprint` and never creates it, and the local streaming path uses
    the exact-existing lookup too. An unpinned ephemeral call may still create its instance, keyed by
    the owner key of its `request_key`. Pinned local dispatch holds no task-scope bind, so a deletion
    can still finish between the lookup and the enqueue; a refusal before admission is therefore
@@ -3244,6 +3368,32 @@ repairs, retain admission without re-authorizing.
    and recorded in the call's `End`; a call that meets a deletion still running gets the
    refusal an unpinned caller gets. The method never runs on another incarnation, and an
    executor restart does not create the deleted child again.
+
+`trigger` and `schedule` (`golem::rpc::wasm-rpc`) return an `invocation` handle only after the
+target durably accepts the invocation; their `End` records the accepted invocation ID
+(`GolemRpcInvocationAccepted`), and completed replay rebuilds the handle from that ID without
+contacting the target. The `End` records an error only when no invocation was admitted: a
+permanent refusal, or an exhausted failure to prepare an ephemeral `trigger` target (preparation
+never starts execution). A transient failure of the dispatch may come after the target committed
+the invocation, so it is never recorded: `trigger` retries it in the call, and once the retries
+are exhausted it traps (`permanent_refusal`) and leaves the `Start` incomplete; `schedule` traps
+at once. The in-call retries and the trap share one retry state (the trap's `retry_from`), so a
+policy that the in-call retries exhausted stays exhausted and the calling agent fails; a repair,
+when a trap policy or a resume allows one, sends the same key. The guest never gets an error for
+an invocation that the target holds. The handle's own operations live in
+`durable_host/rpc/invocation/mod.rs`.
+`get`, `id` and dropping a handle are local and record nothing; dropping a handle, or
+abandoning its `await`, releases only the observation and never cancels the invocation.
+`status` and `await` are `ReadRemote` calls (`golem::rpc::invocation`), so replay returns the
+recorded status or result rather than the current one. `cancel` is a `WriteRemote` call.
+Repairing an incomplete handle call sends the same ID-addressed request again and never
+resubmits the invocation: an incomplete `await` attaches to the same existing invocation, and a
+repaired `cancel` that the first attempt already withdrew answers `false`. The target
+authorizes every handle operation (recorded immediate caller or management permission) before
+it discloses the invocation. An operational failure (an unreachable or rerouted target, an
+unestablished owner) is asked again in the call under the agent's retry policy, which appends an
+in-call retry `Error` (with `retrying_start_index`) per attempt; once the retries are exhausted it
+traps and leaves the `Start` incomplete. It is never recorded as the call's answer.
 
 ### Pending RPC waits and proactive suspension
 `OwnerExecution` shares one `OwnerSuspension` authority across the primary, entity and native
@@ -3289,6 +3439,15 @@ supported"); an entity body's synchronous call into its owner must pass
 Snapshot save/load runs guest code in a third mode: it neither appends nor consumes durable-call
 oplog entries (`DurableCallSession` executes with `CallRecording::Unrecorded`; `durability_is_suppressed`
 is exactly `snapshotting_mode`).
+For now, both hooks also run read-only: `lower_invocation` gives `save-snapshot` and
+`load-snapshot` a `read_only_method`, so every `WriteLocal`/`WriteRemote` call (outgoing HTTP,
+RPC, promise and wallet writes) is refused with `AgentError::ReadOnlyViolation` before it opens a
+call. The tool-attachment constructors (`create-stdin`, `create-stdin-from-stream`,
+`create-output`) open no durable call in snapshotting mode, so they check `check_read_only_allows`
+themselves before they create anything. A refused save gives no snapshot: a periodic save emits a
+`save-snapshot` log event with the error and restarts the agent, and a manual update fails. This
+is an interim restriction, not the permanent contract of the hooks: tool calls from snapshot
+functions are still open work, and the load hook is planned to gain scheduling.
 
 Which history the new instance replays is decided in `Worker` construction (`worker/mod.rs`,
 `create_instance`, through `Worker::decide_start`, which loads the persisted rejections and calls
@@ -3425,7 +3584,7 @@ replays the target's calls. A snapshot-assisted attempt appends no target entry.
 point but not its whole range.
 
 Tests: `tests/durability.rs::automatic_snapshot_every_2nd_invocation` (the initializer seed hash
-survives periodic recovery), and in `tests/hot_update.rs` the
+survives periodic recovery), and in `tests/hot_update/initializer.rs` the
 `a_snapshot_based_update_*`, `a_snapshot_assisted_update_*` (among them
 `a_snapshot_assisted_update_replays_a_source_tail_that_depends_on_the_initializer_seed`),
 `a_restart_right_after_a_snapshot_based_update_recovers_the_target_initializer_state`, `a_failed_snapshot_*_update_keeps_the_source_and_its_initializer_state`,
@@ -3454,6 +3613,11 @@ update. The codes are `pub(crate) const` items of `start_outcome`:
   (`SnapshotFault::Incompatible`; `S` is not rejected, and the next request for the same target
   from the same source is a full replay).
 - `UPDATE_REPLAY_FAILED`: a plain automatic update (full replay) failed in the load or the replay.
+- `UPDATE_NOT_REPLAYABLE`: the update of a never-live agent cannot finish its replay, because it
+  needs an effect that the mark refuses (`NeverLiveEffectRefused`) or would continue live before
+  its replay ends, for example in a load hook or the core initializer
+  (`Interrupted { kind: NeverLive }`); see `is_never_live_refusal`. The failure class is
+  `NotReplayable`.
 - `UPDATE_RESTORE_NEEDS_FILESYSTEM_SNAPSHOTS`, `UPDATE_SNAPSHOT_RESTORE_FAILED` (also for a full
   local disk, `RestoreClass::DiskFull`): the filesystem snapshot of a pending manual or assisted
   update cannot come back on this executor.
@@ -3545,7 +3709,7 @@ failure for `AssistedUpdate`, a rejection or a pass-through for `PeriodicRecover
 For an idle agent it stays `Idle`, and `worker/lifecycle.rs::interrupt_decision` ignores an API
 interrupt (`Attempted interrupting worker which is idle`): nothing reaches the replay, no
 `Interrupted` entry and no `FailedUpdate` are written, and the update completes without a resume
-(`tests/hot_update.rs::an_interrupt_during_the_full_replay_of_a_pending_automatic_update_of_an_idle_agent_is_ignored_and_the_update_completes`).
+(`tests/hot_update/automatic.rs::an_interrupt_during_the_full_replay_of_a_pending_automatic_update_of_an_idle_agent_is_ignored_and_the_update_completes`).
 Only a status of `Running`, `Suspended` or `Retrying` lets the interrupt through; then the
 invocation loop records the request after the start as at the end of any generation
 (`InvocationLoop::record_retry_interrupt_failure`). A lost shard writes nothing, and the new owner
@@ -3920,6 +4084,8 @@ agent: a boundary that writes no record is not replayed. A start from the initia
 source revision of a manual update counts as an install, not a restore of saved times
 (`RestoreTree::gives_saved_times`), so the check after it can still find a tree of initial files.
 
+The guest `save` returns `result<snapshot, string>`. An `err(message)` deliberately declines: warn with the agent and message and increment the label-free `golem_agent_snapshot_declined_total`. An automatic decline writes no snapshot, keeps the instance and any older usable snapshot, and retries at the next due point. Traps and host errors still request immediate reconstruction on the automatic path. A manual decline writes one `FailedUpdate` containing the message and keeps the source revision. Automatic updates select an existing snapshot or full replay; they do not call the source save hook. Tests: `declined_snapshots_continue_until_the_next_due_point`, `manual_update_declined_snapshot_fails_once_and_keeps_the_source_running`, and `automatic_update_replays_when_declines_leave_no_snapshot`.
+
 A failed save of a manual update writes `FailedUpdate`, except after a lost shard, and the agent
 stays on its source revision and on its instance: a deterministic trap, a guest error or an exit
 in the save hook would repeat on a new instance. The one failure that restarts the agent is a save
@@ -3928,7 +4094,7 @@ traps at once with `deadlock detected: event loop cannot make further progress`,
 `snapshot_guest_for_update` leaves the inner loop with `RetryDecision::ReacquirePermits`, as after
 an out-of-memory invocation, and the next request of the update saves on a new instance with new
 memory permits. A pending interrupt still decides how the loop stops. Tests:
-`tests/hot_update.rs::a_manual_update_after_a_save_hook_ran_out_of_memory_succeeds` and
+`tests/hot_update/manual.rs::a_manual_update_after_a_save_hook_ran_out_of_memory_succeeds` and
 `a_manual_update_whose_save_hook_threw_keeps_the_instance`.
 
 `SnapshotBoundaryConditions` lists what blocks taking a snapshot: replaying,
@@ -4102,8 +4268,8 @@ scanned for the links: the status fold keeps them in `AgentStatusRecord::resolve
 for A and AAAA records (an answer holds only the queried type), loads external lookup payloads
 before the fold as it does for `StreamSession` records (the revert fold too), and leaves out
 entity bodies, observational calls
-and history that no replay runs (`RegionFold::unreplayed`: deleted, jumped and failed update
-attempts; a `Jump`, `Revert` or `FailedUpdate` over folded history refolds the status from the
+and history that no replay runs (`RegionFold::unreplayed`: deleted history and failed update
+attempts; a `Revert` or `FailedUpdate` over folded history refolds the status from the
 start). The index uses `im` collections, so a status clone shares it. The status cache keeps the
 links in their own `resolved-names` field and the lookups and entity scopes that the fold still
 follows in `followed-lookups`; each is written only when it changes, so a call that links nothing
@@ -4209,7 +4375,7 @@ delivery must be the tail operation of a host function. Tests: `tests/concurrent
 is not — the properties replay relies on), `replay_state` unit tests
 `switch_to_live_wakes_parked_awaiter_as_incomplete`, `await_natural_tail_end_returns_once_tail_drains`.
 
-P3 TCP `send` and `receive` record their one-shot stream acquisition before creating the guest-facing handles. The acquisition's `CompletionDelivery` stays deferred while the host starts the send call or spawns the receive task. `CompletionDelivery::continue_with` suppresses the token if this setup returns a host error, including while constructing handles for an acquisition error; cancelling the setup still drops the armed token and records a discard. Only a successful final host return arms its terminal observer, including when acquisition failed. Replay restores the recorded taken flag before building the handles, then delivers at that same boundary. The built-in `node:net` regression `builtin_node_tcp_replays_after_restart` checks successful traffic with sockets enabled, denial with sockets disabled, and completed tool replay without reconnecting in both cases.
+P3 TCP `send` and `receive` record their one-shot stream acquisition before creating the guest-facing handles. The acquisition's `CompletionDelivery` stays deferred while the host starts the send call or spawns the receive task. `CompletionDelivery::continue_with` suppresses the token if this setup returns a host error, including while constructing handles for an acquisition error; cancelling the setup still drops the armed token and records a discard. Only a successful final host return arms its terminal observer, including when acquisition failed. Replay restores the recorded taken flag before building the handles, then delivers at that same boundary. The built-in `node:net` regressions `builtin_node_tcp_connects_with_agent_sockets_and_replays` and `builtin_node_tcp_is_denied_without_agent_sockets_and_replays` check successful traffic with sockets enabled, denial with sockets disabled, and completed tool replay without reconnecting in both cases.
 
 P3 TCP `send` is a `DurableDemandStream`, like `receive`. The host owns the reader of the guest stream (`DurableTcpSendConsumer`): each non-empty guest write, up to 64 KiB, is one demand. The durable task records it as one `send-chunk` child whose response is the write's result and the byte count the native sink accepted, never the bytes, and replies only after the child `End`, so the guest observes exactly the recorded count. The `send` parent `Start` is committed before the first byte. The parent waits for the next write at a safe park point (`TailActivity::park`), so an open send with nothing in flight leaves the agent idle and a pooled connection does not hold its invocation. Only a parent that started live in this Store owns a native sink; on replay the recorded children answer the writes, and the first write without a recorded child, or a child left incomplete by a crash, completes with `connection-broken`, closes the guest stream, and is never written. Closing the guest writer shuts the native write side down and records the parent terminal last. Tests: `p3_tcp_completed_conversation_replays_without_contacting_the_peer`, `p3_tcp_send_kept_across_invocations_is_lost_after_replay`, `p3_tcp_send_open_at_a_crash_refuses_live_writes` in `socket_replay.rs`.
 
@@ -4456,9 +4622,7 @@ mechanics and crash windows: `reference/streams.md`.
 
 External Durable Streams use reader/writer resources in `durable_host/external_durable_stream/`,
 not a new native stream source or session journal. Serialized `ReadLocal` constructors record
-immutable descriptors and pinned secrets; replay validates and restores those descriptors.
-Content-based resource identities survive snapshot initialization and exclude diagnostic secret
-resolution timestamps, not pinned revisions. Resources own no cursor or producer progress.
+immutable options and an operation-selected auth revision or typed refusal; replay restores that descriptor without another lookup. Each read/append request also records the options and auth, so an incomplete operation can recover its revision after a snapshot skipped its constructor. Resource identity includes that selected revision, not diagnostic resolution time. Resources own no cursor or producer progress.
 Finite async reads record a complete payload/checkpoint as `ReadRemote`; appends record the
 resource ID and immutable sequence/body/close as `WriteRemote`. SDKs own pending buffers,
 producer progress and durable retry timers. Methods use exact request claims and the existing
@@ -4467,7 +4631,13 @@ Completed replay performs no HTTP or secret fetch. Golem forks retain external U
 identities; they do not issue DS-level forks. See `reference/streams.md` for protocol, auth and
 memory boundaries.
 
-Secret handles pin an environment-owned secret revision. A new reveal reads that fixed revision in `Live` mode, so a handle held across secret or environment deletion returns `VersionNotFound` on its next reveal. The durable reveal records the error without plaintext. Replay returns a recorded error without a registry read; a recorded success re-materializes its fixed revision in `Historical` mode and traps if that revision is gone. Rotation does not change a held handle's revision. External durable-stream authentication also uses `Historical` reads. Owners, revision selectors and read modes pass explicitly through `EnvironmentStateService` to the registry; the environment catalog contains only environment-owned secrets. The held-handle deletion/reconstruction regression runs in `integration-tests/tests/agent_config/shared_agent_config_live_mutation.rs` for both SDKs and databases.
+Recovery snapshot loads defer stream auth selection, including loads whose cursor is already live. `PrivateDurableWorkerState::is_recovery_snapshot_load` combines suppressed durability with the explicit recovery-load marker or a non-live cursor. Read/append during that load return typed `InvalidRequest` without a lookup or send. Completed operation replay uses its recorded result; incomplete repair validates stable identity and all operation inputs before using the recorded auth. The first new live operation authorizes and selects Current before Start; replayed suffix descriptors do not initialize that new resource's selection. Manual-update loads remain distinct: their constructors authorize and select Current, and their operations run live. Do not widen the existing suppressed-and-not-live authorization bypass to manual updates.
+
+Secret handles carry stable environment, typed owner and secret ID, not a revision (`durable_host/secrets/types.rs`). Synchronous metadata reports `version: none`. Each new reveal authorizes against the handle environment's uncached current owner before a Current+Live read. Success records its selected revision, not plaintext; failure records no successful revision. Completed success replay rematerializes Fixed(recorded)+Historical and validates identity and type; a recorded error performs no registry read. Rotation can therefore change the next reveal of one held handle, while deletion returns typed Unavailable. Stream sends retain the existing Reveal/network/entity restrictions and Historical material reads. Tests: `scope_cards::one_secret_handle_selects_each_live_revision_and_replays_recorded_revisions`, the rotation test in `integration-tests/tests/agent_config/shared_agent_config.rs`, and the Rust/TS deletion tests in `shared_agent_config_live_mutation.rs`.
+
+Async `golem:secrets/disguise` borrows the core secret resource independently of reveal. Its resolver checks Hold, not Reveal, and returns no material. Environment owners select `secret`; unsupported agent/tool-owned `principal-secret` and tool/entity egress contexts fail closed before bypass. Host-client resolution additionally checks network permission before the internal revision read, discards any returned plaintext, and checks destinations even under operator authority. HTTP/WebSocket substitution is not implemented here.
+
+`disguise` records a holder-scoped `golem_secret_` token plus 64 random lowercase hex characters only in the `SecretStandInCreated` hint. Each new live call authorizes before reusing or joining the Store-local per-identity reservation. A Store-owned tail task commits the hint before publishing the mapping or releasing successful waiters; pending tokens cannot resolve. No Store borrow or ordinary mutex spans an await, and cancelling the creator cannot cancel that commit or strand followers. Refused commits publish no success. The call's `End` holds a token-free reference to that committed mapping, including the recorded holder. Construction seeds committed mappings from retained status folded through the captured recovery horizon, including hints after an older snapshot, rather than waiting on the status cache. Completed replay resolves the reference through that table without minting or authorizing again; a missing mapping is a recovery error. Suppressed/read-only calls may reuse a committed token but cannot mint one. Revert before mint removes the mapping. Fork copies its original holder and secret owner: completed prefix replay returns the source token, live fork lookup refuses it, and a new authorized fork disguise mints its own token. Public oplog/search render the hint and typed disguise result as `‹secret <path>›`. Processor projection redacts only the hint and forwards token-free terminals without reading their Starts or payloads; arbitrary guest strings are not globally scrubbed. Integration tests live in `scope_cards.rs`; unit tests live in the colocated disguise/status/resolver modules.
 
 The custom Durable Streams HTTP surface maps an opaque public session ID to a concrete invocation
 key through `DurableStreamPublicBinding::{Live, Retired}` in the independently persisted session
@@ -4627,7 +4797,7 @@ Detailed mechanics, including scheduling and memory admission: `reference/tools.
 |---|---|---|
 | Durable Golem agent (RPC) | Exactly-once logical invocation and result | Target's durable queue + shared key |
 | Ephemeral Golem agent (RPC) | At-most-once per accepted invocation; no resumption after target loss | Fail-stop target, deterministic target ID (`AgentId::ephemeral_invocation`) |
-| Oplog-processor plugin | Exactly-once delivery of each oplog batch | `services/oplog/plugin.rs`: deterministic batch key (`oplog_processor_idempotency_key`: source agent, grant id, first/last index → UUIDv5) and per-plugin `confirmed_up_to`/`sending_up_to` checkpoints persisted in `AgentStatusRecord.oplog_processor_checkpoints` |
+| Oplog processor installation | Exactly-once delivery of each oplog batch | `services/oplog/plugin/`: deterministic batch key (`oplog_processor_idempotency_key`: environment, source agent, installation ID, first/last index → UUIDv5) and per-installation `confirmed_up_to`/`sending_up_to` checkpoints persisted in `AgentStatusRecord.oplog_processor_checkpoints` |
 | External HTTP/TCP/DB/etc. | Exactly-once only if the peer honours an idempotency key; otherwise retries in the ambiguous crash window are visible | Outgoing HTTP reserves an `IdempotencyKeyPosition` before asynchronous admission, then calls its `derive(start_index)` through `p3/http/send/headers.rs` and `http/policy.rs`, unless the guest set a key. Retries reuse the prepared header. Golem also offers `golem:api/host.generate-idempotency-key`; the peer must deduplicate. |
 
 Four exactly-once contracts coexist and must not be conflated: RPC exactly-once (one logical
@@ -4668,7 +4838,7 @@ target: a missing response does not prove that admission failed. Confirmation cl
 but retains `source_component_revision`; public rendering resolves an agent's installation at that
 revision even after an update removes it. Standalone owners instead select installations from the
 full activation pinned in `Create.standalone_tool`: tool list then middleware occurrence lists,
-distinct grants with the first descriptor and parameters winning. New batches and locality recovery
+with distinct installation IDs even when installations share a grant. New batches and locality recovery
 use that pin without component-plugin lookup; status sets record membership only. Pending execution
 also derives from the returned owner's winning Create pin, so Create-before-Pending recovery never
 rediscovers activation. Public standalone Create and confirmed checkpoints use the pin internally
@@ -4678,6 +4848,8 @@ it has no processor-specific exemption.
 The batch caller is part of that request: the installed plugin's `installed_by` account as original
 and the source agent as immediate, both pinned by the delivery snapshot. The first batch also
 creates the processor owner, so its caller is the owner's recorded creator.
+
+The status fold tracks active plugins and processor checkpoints together. It keeps checkpoint progress while a plugin is active or a batch is in flight. When a checkpoint confirms the outstanding batch for an inactive plugin, the fold drops the checkpoint. A later activation starts at its own index. The same rule applies at a checkpoint or chunk boundary. The resident forwarder is unchanged.
 
 ## Permission-card handles
 
@@ -4733,9 +4905,33 @@ after `CardDerived` reuses the recorded child instead of creating it again. Test
 ### Card authorization decisions
 
 Guest `search-oplog.get-next` authorizes a 100-index window from the search cursor. The host caps
-the scan budget for that call to the window size before reading entries. A batch can advance the
-cursor without finding a match. The first batch pins the oplog end separately, and each new live
-batch checks the grant for its own window. Completed calls replay their recorded results.
+the candidate budget to the window size, also at full retention. Revision lookup and the pinned
+oplog end are separate metadata reads. A batch can advance the cursor without finding a match,
+and each new live
+batch checks the grant for its own window. Completed calls replay their recorded results. Guest
+`get-oplog` and `search-oplog` batches and `enrich-oplog-entries` attribute each entry. The
+attribution reads the owning `Start` entries of an entry; for each owner outside the window (or
+outside the entries passed to `enrich-oplog-entries`) it checks the grant first, and a denied owner
+refuses the call with `permission-denied` without reading the owner. When a `FailedUpdate` in a guest batch has
+its divergence index outside the window, the batch also checks the grant for that index, as
+`enrich-oplog-entries` does, and is refused with `permission-denied` when the grant does not cover
+it. A failed batch, such as a refused one, leaves the resource as it was, also its component
+revision. A `get-oplog` resource that starts at index 0 starts at index 1, so its grant check covers the
+indexes it reads.
+A guest batch that starts after index 1 takes the component revision at its start from the latest
+status of the agent, not from a scan of the entries before its start. A `Revert` entry records the
+revision that the agent runs the entries after it with (`restored_revision`, the revision of the
+retained history in the status fold), and `OplogEntry::specifies_component_revision` returns it, as
+it returns the revision of `Create` and `SuccessfulUpdate`. Every public oplog read, guest or
+remote, walks the entries in order and switches the decoding revision at these entries: an entry in
+a dropped region decodes with the update before it, and the entries after the revert with the
+restored revision, also in a batch or page that continues after a later revert. Every read decodes
+the output of an `AgentInvocationFinished` with the revision that the entry recorded. A guest
+batch takes the revision at its start from the status: `component_revision_switches` holds the index
+and the revision of every entry that switches the revision, also inside dropped regions, and
+`worker::status::decoding_revision_at` gives the revision of the last switch before the start. So a
+guest batch that starts inside a dropped region after an update decodes with the revision of that
+update, as a read from index 1 does.
 
 Card events are hints. When replay commits a recorded entry, `skip_forward` publishes every card
 event up to the next recorded entry, and the next authority boundary applies them. A decision that
@@ -4772,11 +4968,11 @@ first. A repaired incomplete decision decides at its own `Start`. Tests:
 | "Repair should generate a fresh RPC key." | Repair retains the call's own `Start` and derived key. A new saga attempt appends new calls. | RPC crash-recovery tests |
 | "Equal return values prove deduplication." | Deterministic echoes are equal even with duplicate execution; count side effects. | Counter-based RPC tests |
 | "A snapshot load is just a fast-forwarded replay, so its host calls are recorded/consumed like any other." | Snapshotting mode (`durability_is_suppressed`) neither appends nor consumes; the loaded state replaces skipped history from a revision-scoped baseline. | `tests/hot_update.rs::{auto_update_invalidates_snapshot_from_previous_revision, automatic_snapshot_invalid_entry_fallback_recreates_replay_context}` |
-| "A start from a snapshot can run the core initializer with durability suppressed, because the snapshot restores the state anyway." | The initializer runs before the load, and the application snapshot does not hold the state that the initializer derived from its durable inputs (seeds, clocks, environment); with durability suppressed, those calls would run unrecorded and get fresh values. Recovery replays the bootstrap range that the restore point names on a bootstrap cursor; a snapshot-based update target records and replays its own block, and a snapshot-assisted one replays the selected record's block. | `tests/durability.rs::automatic_snapshot_every_2nd_invocation`, `tests/hot_update.rs::{a_periodic_snapshot_after_a_snapshot_based_update_recovers_from_that_snapshot, a_snapshot_assisted_update_replays_the_source_initializer_block_for_its_target}` |
+| "A start from a snapshot can run the core initializer with durability suppressed, because the snapshot restores the state anyway." | The initializer runs before the load, and the application snapshot does not hold the state that the initializer derived from its durable inputs (seeds, clocks, environment); with durability suppressed, those calls would run unrecorded and get fresh values. Recovery replays the bootstrap range that the restore point names on a bootstrap cursor; a snapshot-based update target records and replays its own block, and a snapshot-assisted one replays the selected record's block. | `tests/durability.rs::automatic_snapshot_every_2nd_invocation`, `tests/hot_update/initializer.rs::{a_periodic_snapshot_after_a_snapshot_based_update_recovers_from_that_snapshot, a_snapshot_assisted_update_replays_the_source_initializer_block_for_its_target}` |
 | "The Store has one current invocation, so host code can read the invocation from Store fields." | Host code reads the entry of the invocation its task is attributed to (task group, then Golem's scoped value); only unattributed work, agent-level work and work of a replaced invocation fall back to the loop's entry. The guest never names its invocation. | `invocation_context.rs::a_spawned_guest_future_reads_its_method_invocation_live_and_after_restart`, `scope_cards.rs::card_decisions_survive_reconstruction` |
 | "Spawned continuations can live in Store memory after the invocation finished." | Store memory is disposable; only oplog-backed work survives. | Restart tests after `AgentInvocationFinished` |
 | "The result waits for background work, so `Finished` is the invocation's last entry." | The result is recorded and published at the export's return (`task.return`). Background work drains after it, unbounded by the invocation and tail-work limits, and its `Start`/`End` entries follow `Finished` until `AgentInvocationSettled`; the next invocation starts after that. Authority, not attribution, ends at the return. | `background_work.rs::{the_result_arrives_before_the_background_work_ends, a_restart_after_the_result_completes_the_pending_background_work, the_invocation_and_tail_work_limits_do_not_bound_the_drain}` |
-| "Rewinding the cursor recreates the worker." | Only the outer loop recreates metadata/revision context. | `tests/hot_update.rs::snapshot_after_auto_update_recovers_with_updated_component_context` |
+| "Rewinding the cursor recreates the worker." | Only the outer loop recreates metadata/revision context. | `tests/hot_update/snapshot_assisted.rs::snapshot_after_auto_update_recovers_with_updated_component_context` |
 | "The stream bus / socket is where stream items live; losing a reader loses items." | Producer oplog is authoritative; the bus is a live-tail optimization over committed records; consumers resume by offset. | `durable_streaming_output_recovers_after_executor_restart`, `callee_recovery_continues_output_after_committed_item` |
 | "A stream reference stays valid as long as the target agent id exists." | Liveness is bound to the durable `AgentFingerprint`; a recreated agent is a different producer. | Fingerprint-mismatch unit tests in `durable_session.rs` / `durable_stream/mod.rs` |
 | "A completed tool replay either skips the body entirely, or must redo its external effects." | The body's guest export is re-executed; its durable host calls replay from the owner oplog; the recorded terminal is validated and released. No repeated external effect. | `completed_tool_replay_bypasses_current_attachment_memory_pressure`, `deterministic_stream_crash_checkpoint_matrix` |

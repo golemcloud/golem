@@ -560,10 +560,12 @@ fn remote_host_tool_without_release_identity_is_rejected() {
 #[test]
 fn remote_tool_identity_hash_ignores_the_plugin_installer() {
     let plugin = InstalledPlugin {
-        environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+        installation_id: Default::default(),
+        installation_name: "test-installation".to_string(),
+        environment_plugin_grant_id: Some(EnvironmentPluginGrantId::new()),
         priority: PluginPriority(0),
         parameters: BTreeMap::from([("level".to_string(), "info".to_string())]),
-        plugin_registration_id: PluginRegistrationId::new(),
+        plugin_registration_id: Some(PluginRegistrationId::new()),
         plugin_name: "audit".to_string(),
         plugin_version: "1".to_string(),
         oplog_processor_component_id: None,

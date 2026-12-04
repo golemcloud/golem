@@ -1,8 +1,9 @@
 ///|
+#derive(Debug, Eq)
 pub(all) enum ToolHttpInfo {
   Prefix(String)
   Endpoint(HttpEndpointInfo, String?, Array[(String, String)])
-} derive(Debug, Eq)
+}
 
 ///|
 fn parse_tool_mount(
@@ -57,8 +58,8 @@ fn parse_tool_http(
       Some(
         Apply(
           { qual: Some("derive"), name: "endpoint_response_header", },
-          props
-        )
+          props,
+        ),
       ) => {
         let values = props.to_array()
         match values {
@@ -73,8 +74,8 @@ fn parse_tool_http(
       Some(
         Apply(
           { qual: Some("derive"), name: "endpoint_auth" | "endpoint_cors", },
-          _
-        )
+          _,
+        ),
       ) => tool_fail("Tool HTTP admission and CORS belong to the export")
       _ => ()
     }

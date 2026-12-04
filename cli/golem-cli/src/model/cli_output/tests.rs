@@ -197,9 +197,9 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         arb_agent_oplog_page_result
     ),
     registry_entry!(
-        "AgentPluginToggleResult",
-        "agent.plugin-toggle",
-        arb_agent_plugin_toggle_result
+        "AgentProcessorToggleResult",
+        "agent.processor-toggle",
+        arb_agent_processor_toggle_result
     ),
     registry_entry!(
         "AgentRedeployResult",
@@ -529,6 +529,13 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "RetryPolicyUpdateView",
         "retry-policy.update",
         arb_retry_policy_update_result
+    ),
+    registry_entry!("VolumeEntryView", "volume.entry", arb_volume_entry_result),
+    registry_entry!("VolumeListView", "volume.list", arb_volume_list_result),
+    registry_entry!(
+        "VolumeDeleteView",
+        "volume.delete",
+        arb_volume_delete_result
     ),
     registry_entry!(
         "SecretCreateView",
@@ -1322,19 +1329,23 @@ fn sample_component_view() -> crate::model::component::ComponentView {
                     value: typed_schema_string("component-config-secret"),
                 }],
                 plugins: vec![golem_common::model::component::InstalledPlugin {
-                    environment_plugin_grant_id:
+                    installation_id: Default::default(),
+                    installation_name: "test-installation".to_string(),
+                    environment_plugin_grant_id: Some(
                         golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(
                             uuid::Uuid::nil(),
                         ),
+                    ),
                     priority: golem_common::model::component::PluginPriority(1),
                     parameters: BTreeMap::from_iter([(
                         "apiKey".to_string(),
                         "component-plugin-secret".to_string(),
                     )]),
-                    plugin_registration_id:
+                    plugin_registration_id: Some(
                         golem_common::model::plugin_registration::PluginRegistrationId(
                             uuid::Uuid::nil(),
                         ),
+                    ),
                     plugin_name: "plugin".to_string(),
                     plugin_version: "1.0.0".to_string(),
                     oplog_processor_component_id: None,
@@ -1506,6 +1517,7 @@ fn sample_agent_type_schema(
             path: vec!["db".to_string(), "password".to_string()],
             value_type: golem_common::schema::SchemaType::string(),
         }],
+        a2a: None,
     }
 }
 
@@ -1587,9 +1599,11 @@ fn sample_component_layer_properties() -> crate::model::app::ComponentLayerPrope
         (
             crate::model::cascade::property::vec::VecMergeMode::Append,
             vec![crate::model::app_raw::PluginInstallation {
+                installation_name: "test-installation".to_string(),
                 account: None,
-                name: "plugin".to_string(),
-                version: "1.0.0".to_string(),
+                name: Some("plugin".to_string()),
+                version: Some("1.0.0".to_string()),
+                component: None,
                 parameters: std::collections::HashMap::from_iter([(
                     "apiKey".to_string(),
                     "manifest-plugin-secret".to_string(),
@@ -1681,7 +1695,7 @@ fn sample_diff_provision_config(
             golem_common::base_model::json::NormalizedJsonValue(json!(config_secret)),
         )]),
         files_by_path: BTreeMap::new(),
-        plugins_by_grant_id: BTreeMap::new(),
+        plugins_by_installation_name: BTreeMap::new(),
         initial_permissions: golem_common::model::diff::AgentTypeInitialPermission {
             lower_positive: Vec::new(),
             lower_negative: Vec::new(),
@@ -1710,12 +1724,8 @@ fn cli_output_schema_validates_schema_native_secret_outputs() {
         secret_type: golem_common::schema::SchemaGraph::anonymous(
             golem_common::schema::SchemaType::string(),
         ),
-        secret_value: Some(
-            golem_common::schema::ExternalSchemaValue::try_from(
-                golem_common::schema::SchemaValue::String("super-secret".to_string()),
-            )
-            .unwrap(),
-        ),
+        has_value: true,
+        destinations: vec!["https://example.com".to_string()],
     };
 
     let outputs = vec![
@@ -1765,8 +1775,9 @@ fn cli_output_schema_validates_schema_native_secret_outputs() {
             .unwrap_or(&output);
 
         assert_eq!(secret_view["secretType"]["root"]["kind"], json!("string"));
-        assert_eq!(secret_view["secretValue"]["kind"], json!("string"));
-        assert_eq!(secret_view["secretValue"]["value"], json!("***"));
+        assert_eq!(secret_view["hasValue"], json!(true));
+        assert_eq!(secret_view["destinations"], json!(["https://example.com"]));
+        assert!(secret_view.get("secretValue").is_none());
     }
 }
 
@@ -1782,78 +1793,111 @@ fn agent_oplog_structured_output_exposes_secret_metadata_without_stdout_bytes() 
     use golem_common::schema::schema_type::SecretSpec;
     use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, SecretValuePayload};
     use golem_schema::Empty;
+    use golem_schema::schema::schema_value::SecretOwner;
 
     let secret_id = uuid::Uuid::from_u128(1);
-    let request = golem_common::schema::TypedSchemaValue::new(
-        SchemaGraph::anonymous(SchemaType::secret(SecretSpec::default())),
-        SchemaValue::Secret(SecretValuePayload {
-            secret_id,
-            config_key: Some(vec!["database".to_string(), "password".to_string()]),
-            version: 7,
-            resolved_at: JiffTimestamp::new(1_700_000_000, 0).unwrap(),
-            category: Some("api-key".to_string()),
-        }),
-    );
-    let output = to_structured_output_value(crate::model::agent::oplog::AgentOplogEntryView {
-        index: 12,
-        attribution: PublicOplogEntryAttribution::entity(PublicEntityInvocationContext {
-            invocation: PublicEntityInvocation {
-                entity: PublicAgentEntity {
-                    kind: PublicAgentEntityKind::Tool,
-                    name: "filesystem".to_string(),
-                },
-                start_index: OplogIndex::from_u64(11),
-                call_mode: PublicEntityCallMode::Synchronous,
-                operation: Some(PublicEntityInvocationOperation::Tool(
-                    PublicToolInvocationOperation {
-                        command_path: vec!["files".to_string(), "lookup".to_string()],
-                        has_stdin: false,
-                        has_stdout: true,
-                        has_stderr: false,
-                        declares_stdout: true,
-                        declares_stderr: false,
-                    },
-                )),
+    let environment_id = uuid::Uuid::from_u128(2);
+    let agent_id = uuid::Uuid::from_u128(3);
+    let fingerprint = uuid::Uuid::from_u128(4);
+    for (owner, expected_owner) in [
+        (SecretOwner::Environment, json!({ "kind": "environment" })),
+        (
+            SecretOwner::Agent {
+                agent_id,
+                fingerprint,
             },
-            ancestors: Vec::new(),
-        }),
-        entry: PublicOplogEntry::Start(StartParams {
-            timestamp: Timestamp::from(0),
-            parent_start_index: None,
-            function_name: "golem::entity::invoke".to_string(),
-            invocation_id: None,
-            observational_owner: None,
-            request: Some(request),
-            durable_function_type: PublicDurableFunctionType::WriteLocal(Empty {}),
-            span_started: None,
-            denial: None,
+            json!({ "kind": "agent", "agentId": agent_id, "fingerprint": fingerprint }),
+        ),
+        (
+            SecretOwner::Tool {
+                tool_name: "audit".into(),
+            },
+            json!({ "kind": "tool", "toolName": "audit" }),
+        ),
+    ] {
+        let request = golem_common::schema::TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::secret(SecretSpec::default())),
+            SchemaValue::Secret(SecretValuePayload {
+                secret_id,
+                environment_id: environment_id.into(),
+                owner,
+                config_key: Some(vec!["database".to_string(), "password".to_string()]),
+                resolved_at: JiffTimestamp::new(1_700_000_000, 0).unwrap(),
+                category: Some("api-key".to_string()),
+            }),
+        );
+        let output = to_structured_output_value(crate::model::agent::oplog::AgentOplogEntryView {
+            index: 12,
+            attribution: PublicOplogEntryAttribution::entity(PublicEntityInvocationContext {
+                invocation: PublicEntityInvocation {
+                    entity: PublicAgentEntity {
+                        kind: PublicAgentEntityKind::Tool,
+                        name: "filesystem".to_string(),
+                    },
+                    start_index: OplogIndex::from_u64(11),
+                    call_mode: PublicEntityCallMode::Synchronous,
+                    operation: Some(PublicEntityInvocationOperation::Tool(
+                        PublicToolInvocationOperation {
+                            command_path: vec!["files".to_string(), "lookup".to_string()],
+                            has_stdin: false,
+                            has_stdout: true,
+                            has_stderr: false,
+                            declares_stdout: true,
+                            declares_stderr: false,
+                        },
+                    )),
+                },
+                ancestors: Vec::new(),
+            }),
+            entry: PublicOplogEntry::Start(StartParams {
+                timestamp: Timestamp::from(0),
+                parent_start_index: None,
+                function_name: "golem::entity::invoke".to_string(),
+                invocation_id: None,
+                observational_owner: None,
+                request: Some(request),
+                durable_function_type: PublicDurableFunctionType::WriteLocal(Empty {}),
+                span_started: None,
+                denial: None,
+            })
+            .into(),
         })
-        .into(),
-    })
-    .expect("agent.oplog should serialize");
+        .expect("agent.oplog should serialize");
 
-    let validator = &*COMMAND_OUTPUT_SCHEMA_VALIDATOR;
-    assert!(
-        validator.is_valid(&output),
-        "schema rejected agent.oplog secret metadata: {:?}",
-        validator
-            .iter_errors(&output)
-            .map(|error| error.to_string())
-            .collect::<Vec<_>>()
-    );
+        let validator = &*COMMAND_OUTPUT_SCHEMA_VALIDATOR;
+        assert!(
+            validator.is_valid(&output),
+            "schema rejected agent.oplog secret metadata: {:?}",
+            validator
+                .iter_errors(&output)
+                .map(|error| error.to_string())
+                .collect::<Vec<_>>()
+        );
 
-    let metadata = &output["entry"]["request"]["value"]["value"];
-    assert_eq!(metadata["secretId"], json!(secret_id));
-    assert_eq!(metadata["configKey"], json!(["database", "password"]));
-    assert_eq!(metadata["version"], json!(7));
-    assert_eq!(metadata["resolvedAt"], json!("2023-11-14T22:13:20Z"));
-    assert_eq!(metadata["category"], json!("api-key"));
-    assert!(metadata.get("secretValue").is_none());
+        let metadata = &output["entry"]["request"]["value"]["value"];
+        assert_eq!(metadata["secretId"], json!(secret_id));
+        assert_eq!(metadata["environmentId"], json!({ "uuid": environment_id }));
+        assert_eq!(metadata["owner"], expected_owner);
+        assert_eq!(metadata["configKey"], json!(["database", "password"]));
+        assert!(metadata.get("version").is_none());
+        assert_eq!(metadata["resolvedAt"], json!("2023-11-14T22:13:20Z"));
+        assert_eq!(metadata["category"], json!("api-key"));
+        assert!(metadata.get("secretValue").is_none());
 
-    let operation = &output["attribution"]["invocation"]["operation"];
-    assert_eq!(operation["hasStdout"], json!(true));
-    assert_eq!(operation["declaresStdout"], json!(true));
-    assert!(operation.get("stdout").is_none());
+        let operation = &output["attribution"]["invocation"]["operation"];
+        assert_eq!(operation["hasStdout"], json!(true));
+        assert_eq!(operation["declaresStdout"], json!(true));
+        assert!(operation.get("stdout").is_none());
+
+        for required in ["environmentId", "owner"] {
+            let mut missing_identity = output.clone();
+            missing_identity["entry"]["request"]["value"]["value"]
+                .as_object_mut()
+                .unwrap()
+                .remove(required);
+            assert!(!validator.is_valid(&missing_identity));
+        }
+    }
 }
 
 #[test]
@@ -2935,9 +2979,9 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
     use golem_common::base_model::retry_policy::{
         ApiImmediatePolicy, ApiPredicate, ApiPredicateTrue, ApiRetryPolicy,
     };
+    use golem_common::model::component::PluginInstallationId;
     use golem_common::model::component::{ComponentRevision, PluginPriority};
     use golem_common::model::environment::EnvironmentId;
-    use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
     use golem_common::model::invocation_context::{SpanId, TraceId};
     use golem_common::model::oplog::public_oplog_entry::*;
     use golem_common::model::oplog::*;
@@ -2977,7 +3021,8 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
 
     fn plugin(priority: i32) -> PluginInstallationDescription {
         PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: format!("generated-installation-{priority}"),
             plugin_priority: PluginPriority(priority),
             plugin_name: "generated-plugin".to_string(),
             plugin_version: "1.0.0".to_string(),
@@ -3331,13 +3376,6 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams {
             timestamp: timestamp(),
         }),
-        PublicOplogEntry::Jump(JumpParams {
-            timestamp: timestamp(),
-            jump: OplogRegion {
-                start: OplogIndex::from_u64(1),
-                end: OplogIndex::from_u64(2),
-            },
-        }),
         PublicOplogEntry::Interrupted(InterruptedParams {
             timestamp: timestamp(),
         }),
@@ -3536,6 +3574,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 start: OplogIndex::from_u64(5),
                 end: OplogIndex::from_u64(10),
             },
+            restored_revision: ComponentRevision::new(3).unwrap(),
         }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: timestamp(),
@@ -3603,6 +3642,10 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             confirmed_up_to: OplogIndex::from_u64(20),
             sending_up_to: OplogIndex::from_u64(21),
             last_batch_start: OplogIndex::from_u64(19),
+        }),
+        PublicOplogEntry::SecretStandInCreated(SecretStandInCreatedParams {
+            timestamp: timestamp(),
+            secret: "‹secret service.token›".to_string(),
         }),
         PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
             timestamp: timestamp(),
@@ -3860,6 +3903,7 @@ fn arb_agent_type() -> BoxedStrategy<golem_common::schema::agent::AgentTypeSchem
                     http_mount,
                     snapshotting,
                     config,
+                    a2a: None,
                 }
             },
         )
@@ -6055,16 +6099,34 @@ fn arb_invocation_outcome() -> BoxedStrategy<golem_client::model::InvocationOutc
     .boxed()
 }
 
+fn arb_public_caller() -> BoxedStrategy<golem_common::model::caller::PublicCaller> {
+    let callers: Vec<_> = sample_public_oplog_entries()
+        .into_iter()
+        .filter_map(|entry| {
+            if let golem_common::model::oplog::PublicOplogEntry::AgentInvocationStarted(params) =
+                entry
+            {
+                params.invocation.caller().cloned()
+            } else {
+                None
+            }
+        })
+        .collect();
+    proptest::sample::select(callers).boxed()
+}
+
 fn arb_invocation_get_result() -> OutputDocumentStrategy {
     serialized_output(
         (
             arb_invocation_summary(),
             proptest::option::of(arb_invocation_outcome()),
+            proptest::option::of(arb_public_caller()),
         )
-            .prop_map(|(summary, result)| {
+            .prop_map(|(summary, result, caller)| {
                 crate::model::invocation::InvocationGetView(golem_client::model::Invocation {
                     summary,
                     result,
+                    caller,
                 })
             }),
     )
@@ -6076,8 +6138,15 @@ fn arb_invocation_get_matches_result() -> OutputDocumentStrategy {
             (
                 arb_invocation_summary(),
                 proptest::option::of(arb_invocation_outcome()),
+                proptest::option::of(arb_public_caller()),
             )
-                .prop_map(|(summary, result)| golem_client::model::Invocation { summary, result }),
+                .prop_map(|(summary, result, caller)| {
+                    crate::model::invocation::InvocationGetView(golem_client::model::Invocation {
+                        summary,
+                        result,
+                        caller,
+                    })
+                }),
             2..4,
         )
         .prop_map(|invocations| crate::model::invocation::InvocationGetMatchesView { invocations }),
@@ -6160,7 +6229,7 @@ fn arb_agent_revert_result() -> OutputDocumentStrategy {
     )
 }
 
-fn arb_agent_plugin_toggle_result() -> OutputDocumentStrategy {
+fn arb_agent_processor_toggle_result() -> OutputDocumentStrategy {
     serialized_output(
         (
             any::<bool>(),
@@ -6168,11 +6237,11 @@ fn arb_agent_plugin_toggle_result() -> OutputDocumentStrategy {
             arb_small_string(),
             0i32..1000,
         )
-            .prop_map(|(activated, agent, plugin, priority)| {
-                crate::model::agent::action_result::AgentPluginToggleResult {
+            .prop_map(|(activated, agent, processor, priority)| {
+                crate::model::agent::action_result::AgentProcessorToggleResult {
                     activated,
                     agent_id: generated_agent_id(&agent),
-                    plugin,
+                    processor,
                     priority,
                 }
             }),
@@ -7153,9 +7222,11 @@ fn arb_manifest_plugin_installation() -> BoxedStrategy<crate::model::app_raw::Pl
     )
         .prop_map(|(account, name, version, parameters)| {
             crate::model::app_raw::PluginInstallation {
+                installation_name: "test-installation".to_string(),
                 account,
-                name,
-                version,
+                name: Some(name),
+                version: Some(version),
+                component: None,
                 parameters,
             }
         })
@@ -7311,16 +7382,22 @@ fn arb_installed_plugin() -> BoxedStrategy<golem_common::model::component::Insta
                 oplog_processor_component_revision,
             )| {
                 golem_common::model::component::InstalledPlugin {
-                    environment_plugin_grant_id:
+                    installation_id: Default::default(),
+                    installation_name: "test-installation".to_string(),
+                    // An installation from a component of the application has neither a grant nor
+                    // a registration.
+                    environment_plugin_grant_id: (priority % 2 == 1).then_some(
                         golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(
                             environment_plugin_grant_id,
                         ),
+                    ),
                     priority: golem_common::model::component::PluginPriority(priority),
                     parameters,
-                    plugin_registration_id:
+                    plugin_registration_id: (priority % 2 == 1).then_some(
                         golem_common::model::plugin_registration::PluginRegistrationId(
                             plugin_registration_id,
                         ),
+                    ),
                     plugin_name,
                     plugin_version,
                     oplog_processor_component_id: oplog_processor_component_id
@@ -7473,7 +7550,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                                         },
                                     ),
                                 )]),
-                                plugins_by_grant_id: BTreeMap::new(),
+                                plugins_by_installation_name: BTreeMap::new(),
                                 initial_permissions: golem_common::model::diff::AgentTypeInitialPermission {
                                     lower_negative: Vec::new(),
                                     lower_positive: Vec::new(),
@@ -7537,7 +7614,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                                         },
                                     ),
                                 )]),
-                                plugins_by_grant_id: BTreeMap::new(),
+                                plugins_by_installation_name: BTreeMap::new(),
                                 initial_permissions: golem_common::model::diff::AgentTypeInitialPermission {
                                     lower_negative: Vec::new(),
                                     lower_positive: Vec::new(),
@@ -9145,6 +9222,46 @@ fn arb_retry_policy_list_result() -> OutputDocumentStrategy {
     )
 }
 
+fn arb_volume() -> impl Strategy<Value = golem_common::base_model::volume::Volume> {
+    use golem_common::base_model::agent_secret::AgentSecretPath;
+    use golem_common::base_model::volume::{
+        Volume, VolumeAuthPath, VolumeConfig, VolumeId, VolumeKind, VolumeRevision,
+    };
+    (arb_uuid(), arb_uuid(), arb_small_u64(), any::<bool>()).prop_map(
+        |(id, environment_id, revision, custom)| Volume {
+            id: VolumeId(id),
+            environment_id: golem_common::model::environment::EnvironmentId(environment_id),
+            name: "corpus".to_owned(),
+            revision: VolumeRevision::new(revision).unwrap(),
+            config: VolumeConfig {
+                kind: VolumeKind::S3,
+                endpoint: custom.then(|| "https://store.example".to_owned()),
+                bucket: "customer-corpus".to_owned(),
+                prefix: "reports/".to_owned(),
+                region: "us-west-2".to_owned(),
+                auth: VolumeAuthPath(AgentSecretPath(vec!["aws".into(), "corpus-reader".into()])),
+            },
+        },
+    )
+}
+
+fn arb_volume_entry_result() -> OutputDocumentStrategy {
+    serialized_output(arb_volume().prop_map(crate::model::volume::VolumeEntryView))
+}
+
+fn arb_volume_list_result() -> OutputDocumentStrategy {
+    serialized_output(
+        proptest::collection::vec(arb_volume(), 0..4)
+            .prop_map(|volumes| crate::model::volume::VolumeListView { volumes }),
+    )
+}
+
+fn arb_volume_delete_result() -> OutputDocumentStrategy {
+    serialized_output(
+        arb_small_string().prop_map(|name| crate::model::volume::VolumeDeleteView { name }),
+    )
+}
+
 fn arb_retry_policy() -> BoxedStrategy<golem_common::model::retry_policy::RetryPolicyDto> {
     (
         arb_uuid(),
@@ -9263,9 +9380,10 @@ fn arb_secret() -> BoxedStrategy<golem_client::model::AgentSecretDto> {
         proptest::collection::vec(arb_small_string(), 1..4),
         arb_small_u64(),
         arb_secret_type_and_value(),
+        proptest::collection::vec(arb_small_string(), 0..4),
     )
         .prop_map(
-            |(id, environment_id, path, revision, (secret_type, secret_value))| {
+            |(id, environment_id, path, revision, (secret_type, secret_value), destinations)| {
                 golem_client::model::AgentSecretDto {
                     id: golem_common::model::agent_secret::AgentSecretId(id),
                     environment_id: golem_common::model::environment::EnvironmentId(environment_id),
@@ -9273,9 +9391,8 @@ fn arb_secret() -> BoxedStrategy<golem_client::model::AgentSecretDto> {
                     revision: golem_common::model::agent_secret::AgentSecretRevision::new(revision)
                         .expect("generated revision should be valid"),
                     secret_type,
-                    secret_value: secret_value.map(|value| {
-                        golem_common::schema::ExternalSchemaValue::try_from(value).unwrap()
-                    }),
+                    has_value: secret_value.is_some(),
+                    destinations,
                 }
             },
         )

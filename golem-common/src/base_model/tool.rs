@@ -571,8 +571,8 @@ impl ToolActivationSnapshot {
         &self.registered_tool
     }
 
-    /// One delivery stream per grant, in tool then middleware occurrence order.
-    /// A repeated grant keeps its first installation's parameters.
+    /// One delivery stream per installation, in tool then middleware occurrence order.
+    /// A middleware installation can occur more than once in the chain.
     pub fn processor_plugins(&self) -> impl Iterator<Item = &InstalledPlugin> {
         let mut seen = std::collections::HashSet::new();
         self.registered_tool
@@ -585,7 +585,7 @@ impl ToolActivationSnapshot {
                     .flat_map(|chain| &chain.occurrences)
                     .flat_map(|occurrence| &occurrence.provision.plugins),
             )
-            .filter(move |plugin| seen.insert(plugin.environment_plugin_grant_id))
+            .filter(move |plugin| seen.insert(plugin.installation_id))
     }
 
     pub fn binding(&self) -> &CompiledToolBinding {
@@ -1091,10 +1091,12 @@ mod tests {
 
         fn plugin(grant: u128, parameter: &str) -> InstalledPlugin {
             InstalledPlugin {
-                environment_plugin_grant_id: Uuid::from_u128(grant).into(),
+                installation_id: Uuid::from_u128(grant).into(),
+                installation_name: format!("processor-{grant}"),
+                environment_plugin_grant_id: Some(Uuid::from_u128(99).into()),
                 priority: PluginPriority(0),
                 parameters: [("destination".to_string(), parameter.to_string())].into(),
-                plugin_registration_id: Uuid::from_u128(100).into(),
+                plugin_registration_id: Some(Uuid::from_u128(100).into()),
                 plugin_name: "processor".to_string(),
                 plugin_version: "1.0.0".to_string(),
                 oplog_processor_component_id: Some(Uuid::from_u128(101).into()),
@@ -1227,7 +1229,7 @@ mod tests {
         }
 
         #[test]
-        fn processor_plugins_keep_first_descriptor_for_repeated_grants() {
+        fn processor_plugins_keep_first_descriptor_for_repeated_installations() {
             let a = plugin(1, "tool-first");
             let b = plugin(2, "tool-second");
             let c = plugin(3, "middleware-first");

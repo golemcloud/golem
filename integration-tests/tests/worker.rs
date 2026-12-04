@@ -23,45 +23,94 @@ use futures_concurrency::future::Join;
 use golem_api_grpc::proto::golem::worker::{LogEvent, log_event};
 use golem_client::api::{AgentClient, AgentError, RegistryServiceClient};
 use golem_client::model::WorkersMetadataRequest;
+use golem_common::base_model::api::error_code;
 use golem_common::model::account::{AccountId, AccountRevision, AccountSetPlan};
 use golem_common::model::agent::{
     AgentConfigEntryDto, AgentFileSystemNode, AgentFileSystemNodeKind, AgentMode, AgentTypeName,
-    OwnedAgentId,
+    OwnedAgentId, ParsedAgentKey,
 };
-use golem_common::model::caller::{PublicCaller, PublicPrincipal};
-use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath};
+use golem_common::model::caller::{
+    AccountAuthentication, AccountPrincipal, Caller, Pair, Principal, PublicCaller, PublicPrincipal,
+};
+use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath, ComponentDto};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationStartedParams;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
+use golem_common::model::oplog::{
+    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
 use golem_common::model::{
     AgentFilter, AgentId, AgentStatus, FilterComparator, IdempotencyKey, IdempotencyScope,
     InvocationRequestKey, PromiseId, ScanCursor, StringFilterComparator,
 };
-use golem_common::schema::schema_value::ResultValuePayload;
-use golem_common::schema::{FromSchema, SchemaValue};
+use golem_common::schema::{
+    FromSchema, IntoSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue,
+    build_input_record,
+};
 use golem_common::{agent_key, data_value};
 use golem_service_base::storage::blob::BlobStorageNamespace;
+use golem_test_framework::components::TEST_GOLEM_ISSUER;
+use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended, WorkerLogEventStream, update_counts};
+use golem_test_framework::dsl::{
+    SETTLE_TIMEOUT, TestDsl, TestDslExtended, UpdateCounts, WorkerLogEventStream, poll_until,
+    schema_value, within,
+};
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::model::IFSEntry;
+use golem_test_framework::oplog::OplogView;
 use integration_tests::agents::{
-    agent_type_id, create_agent_with, invoke_agent_by_id, invoke_and_await_agent_by_id,
-    keyed_agent_id, try_create_agent,
+    agent_type_id, create_agent_with, cross_executor_agents, invoke_agent_by_id,
+    invoke_and_await_agent_by_id, keyed_agent_id, try_create_agent,
 };
 use pretty_assertions::assert_eq;
 use rand::seq::IteratorRandom;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Debug;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
-use tokio::time::sleep;
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep};
 use tracing::{Instrument, info};
 use uuid::Uuid;
 
 inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
+
+/// How long a test waits for an agent status that one invocation reaches.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a test waits for a manual update to reach the agent.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a test waits for a created agent to be stored.
+const CREATE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `get_running_workers` waits for requests from its agents to reach the stub.
+const POLL_DEADLINE: Duration = Duration::from_secs(60);
+/// How often `get_running_workers` checks whether every polling agent has polled.
+const POLL_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// How often `get_running_workers` checks whether every hanging request has arrived.
+const HANG_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+/// How long `get_running_workers` waits for an agent listing to catch up.
+const ENUMERATION_DEADLINE: Duration = Duration::from_secs(30);
+/// How often `get_running_workers` lists the agents again.
+const ENUMERATION_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+/// How long a test waits for a scheduled invocation to run.
+const SCHEDULE_DEADLINE: Duration = Duration::from_secs(60);
+/// How often a test reads the counter that a scheduled invocation increments.
+const COUNTER_CHECK_INTERVAL: Duration = Duration::from_millis(200);
+/// How long a test waits after a scheduled invocation ran to see that it does not run again.
+const NO_SECOND_RUN_WINDOW: Duration = Duration::from_secs(2);
+/// How long a test waits past a 200 ms schedule for a stale invocation to be dropped.
+const STALE_SCHEDULE_WINDOW: Duration = Duration::from_secs(5);
+/// How long `worker_recreation` waits between its last invocation and the delete.
+const PRE_DELETE_WAIT: Duration = Duration::from_secs(2);
+/// How long a test waits for a deployment's cache invalidation to reach the worker service.
+const INVALIDATION_PROPAGATION_WAIT: Duration = Duration::from_secs(1);
+/// How long the slow log consumer of `stream_high_volume_log_output` waits between events.
+const SLOW_CONSUMER_DELAY: Duration = Duration::from_millis(10);
 
 #[test]
 #[tracing::instrument]
@@ -88,10 +137,7 @@ async fn rest_exclusive_create_rejects_an_existing_agent(
             .expect_err("a keyed create cannot join an existing agent");
         match error {
             golem_client::Error::Item(AgentError::Error409(body)) => {
-                assert_eq!(
-                    body.code,
-                    golem_common::base_model::api::error_code::AGENT_ALREADY_EXISTS
-                );
+                assert_eq!(body.code, error_code::AGENT_ALREADY_EXISTS);
             }
             other => anyhow::bail!("expected HTTP 409, got {other:?}"),
         }
@@ -141,66 +187,14 @@ async fn rest_create_constructor_probe(
     let create = try_create_agent(&user, &component, &parsed_id, true, HashMap::new(), vec![]);
     tokio::pin!(create);
 
-    // Wait for storage before connecting; connecting to a missing agent can create it.
-    let stored = async {
-        loop {
-            if user.get_worker_metadata_opt(&child_id).await?.is_some() {
-                return Ok::<_, anyhow::Error>(());
-            }
-        }
-    };
-    tokio::select! {
-        biased;
-        response = &mut create => anyhow::bail!("create returned before its constructor gate: {response:?}"),
-        result = stored => result?,
-    }
-    let mut output = tokio::select! {
-        biased;
-        response = &mut create => anyhow::bail!("create returned before its constructor gate: {response:?}"),
-        stream = user.make_worker_log_event_stream(&child_id) => stream?,
-    };
-    let mut stdout = String::new();
-    let promise_index = loop {
-        tokio::select! {
-            biased;
-            response = &mut create => anyhow::bail!("create returned before promise completion: {response:?}"),
-            event = output.message() => {
-                let event = event?.ok_or_else(|| anyhow!("constructor output closed"))?;
-                if let Some(log_event::Event::Stdout(inner)) = event.event {
-                    stdout.push_str(&inner.message);
-                    if let Some(index) = stdout.lines().find_map(|line| {
-                        line.strip_prefix("constructor-probe:promise:")
-                            .and_then(|index| index.parse::<u64>().ok())
-                    }) {
-                        break index;
-                    }
-                }
-            }
-        }
-    };
-    assert!(
-        futures::poll!(create.as_mut()).is_pending(),
-        "create returned while its constructor promise was unresolved"
-    );
-    user.complete_promise(
-        &child_id.environment_id,
-        &PromiseId {
-            agent_id: child_id.agent_id,
-            fingerprint: user.get_worker_metadata(&child_id).await?.fingerprint,
-            oplog_idx: OplogIndex::from_u64(promise_index),
-        },
-        vec![],
-    )
-    .await?;
+    release_constructor_gate(&user, &child_id, create.as_mut(), "create", "constructor").await?;
 
     let result = create.await?;
     if fail {
+        // The create reports the constructor rejection, and the failed agent stays stored.
         match result.expect_err("the constructor rejected explicit create") {
             golem_client::Error::Item(AgentError::Error500(body)) => {
-                assert_eq!(
-                    body.code,
-                    golem_common::base_model::api::error_code::INTERNAL_UNKNOWN
-                );
+                assert_eq!(body.code, error_code::INTERNAL_UNKNOWN);
                 assert!(
                     body.error
                         .starts_with(&format!("Failed to create worker: {}: ", child_id.agent_id)),
@@ -214,16 +208,15 @@ async fn rest_create_constructor_probe(
             }
             other => anyhow::bail!("expected a constructor rejection over HTTP 500, got {other:?}"),
         }
-        user.wait_for_status(&child_id, AgentStatus::Failed, Duration::from_secs(30))
+        user.wait_for_status(&child_id, AgentStatus::Failed, SETTLE_TIMEOUT)
             .await?;
         let error = try_create_agent(&user, &component, &parsed_id, true, HashMap::new(), vec![])
             .await?
             .expect_err("failed explicit create must leave the incarnation stored");
         match error {
-            golem_client::Error::Item(AgentError::Error409(body)) => assert_eq!(
-                body.code,
-                golem_common::base_model::api::error_code::AGENT_ALREADY_EXISTS
-            ),
+            golem_client::Error::Item(AgentError::Error409(body)) => {
+                assert_eq!(body.code, error_code::AGENT_ALREADY_EXISTS)
+            }
             other => anyhow::bail!("expected HTTP 409 for the failed incarnation, got {other:?}"),
         }
         assert_eq!(
@@ -231,6 +224,7 @@ async fn rest_create_constructor_probe(
             AgentStatus::Failed
         );
     } else {
+        // The create returns the agent once its constructor finishes, and the agent works.
         assert_eq!(result?, child_id);
         let result = user
             .invoke_and_await_agent(&component, &parsed_id, "increment", data_value!())
@@ -243,12 +237,30 @@ async fn rest_create_constructor_probe(
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
-async fn remote_rpc_create_waits_for_constructor_and_reports_rejection(
+async fn remote_rpc_create_waits_for_a_blocked_constructor(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::PublicAgentInvocation;
+    remote_rpc_constructor_probe(deps, false).await
+}
 
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn remote_rpc_create_reports_a_constructor_rejection(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    remote_rpc_constructor_probe(deps, true).await
+}
+
+/// A parent agent creates a child agent that another executor owns, over RPC. Without `fail`,
+/// the child constructor blocks on a promise and the parent call waits for it. With `fail`, the
+/// child constructor rejects and the parent call reports the rejection.
+async fn remote_rpc_constructor_probe(
+    deps: &EnvBasedTestDependencies,
+    fail: bool,
+) -> anyhow::Result<()> {
     let user = deps.user().await?;
     let (_, env) = user.app_and_env().await?;
     let component = user
@@ -258,193 +270,213 @@ async fn remote_rpc_create_waits_for_constructor_and_reports_rejection(
         .store()
         .await?;
 
-    let parent_type_id = agent_type_id(
-        &user,
-        &component,
-        &AgentTypeName("ConstructorProbeParent".to_string()),
-    )
+    let block = !fail;
+    let child_name = |index: usize| format!("remote-constructor-child-{fail}-{index}");
+    let routing = deps.shard_manager().get_routing_table().await?;
+    let agents = cross_executor_agents(&user, &component, &routing, |index| {
+        (
+            agent_key!(
+                "ConstructorProbeParent",
+                format!("remote-constructor-parent-{fail}-{index}")
+            ),
+            agent_key!("ConstructorProbe", child_name(index), fail, block),
+        )
+    })
     .await?;
-    let child_type_id = agent_type_id(
-        &user,
+    let parent = agents.caller;
+    let child_name = child_name(agents.index);
+    let child_id = agents.target_id;
+    let parent_id = user.start_agent(&component.id, parent.clone()).await?;
+    let parent_metadata = user.get_worker_metadata(&parent_id).await?;
+    let invocation_key = IdempotencyKey::fresh();
+    let call = user.invoke_and_await_agent_with_key(
         &component,
-        &AgentTypeName("ConstructorProbe".to_string()),
-    )
-    .await?;
+        &parent,
+        &invocation_key,
+        "create_child",
+        data_value!(child_name.clone(), fail, block),
+    );
+    tokio::pin!(call);
 
-    for fail in [false, true] {
-        let block = !fail;
-        let routing = deps.shard_manager().get_routing_table().await?;
-        let (parent, child_name, child_id) = (0..10_000)
-            .find_map(|index| {
-                let parent = agent_key!(
-                    "ConstructorProbeParent",
-                    format!("remote-constructor-parent-{fail}-{index}")
-                );
-                let child_name = format!("remote-constructor-child-{fail}-{index}");
-                let child = agent_key!("ConstructorProbe", child_name.clone(), fail, block);
-                let parent_id = keyed_agent_id(&component, parent_type_id, &parent).ok()?;
-                let child_id = keyed_agent_id(&component, child_type_id, &child).ok()?;
-                (routing.lookup(&parent_id.agent_id)? != routing.lookup(&child_id.agent_id)?)
-                    .then_some((parent, child_name, child_id))
-            })
-            .ok_or_else(|| anyhow!("no constructor caller and child on different executors"))?;
-        let parent_id = user.start_agent(&component.id, parent.clone()).await?;
-        let parent_metadata = user.get_worker_metadata(&parent_id).await?;
-        let invocation_key = IdempotencyKey::fresh();
-        let call = user.invoke_and_await_agent_with_key(
-            &component,
-            &parent,
-            &invocation_key,
-            "create_child",
-            data_value!(child_name.clone(), fail, block),
+    if block {
+        release_constructor_gate(
+            &user,
+            &child_id,
+            call.as_mut(),
+            "parent",
+            "child constructor",
+        )
+        .await?;
+    }
+
+    let result = call.await;
+    if fail {
+        // The parent call fails with the child's constructor rejection, naming the child.
+        let error = result.expect_err("RPC create must report rejection before a child method");
+        let body = match error.downcast_ref::<golem_client::Error<AgentError>>() {
+            Some(golem_client::Error::Item(AgentError::Error500(body))) => body,
+            _ => anyhow::bail!("expected a failed parent invocation over HTTP 500, got {error:?}"),
+        };
+        let failure = body
+            .worker_error
+            .as_ref()
+            .ok_or_else(|| anyhow!("parent failure lost its worker error: {body:?}"))?;
+        let error = format!("{}\n{}", failure.cause, failure.stderr);
+        let child_display = child_id.agent_id.to_string();
+        assert!(
+            error.contains(&child_display)
+                || error.contains(&child_display.escape_debug().to_string()),
+            "{error}"
         );
-        tokio::pin!(call);
-
-        if block {
-            // Connecting must not create the child on behalf of the RPC caller.
-            let stored = async {
-                loop {
-                    if user.get_worker_metadata_opt(&child_id).await?.is_some() {
-                        return Ok::<_, anyhow::Error>(());
-                    }
-                }
-            };
-            tokio::select! {
-                biased;
-                response = &mut call => anyhow::bail!("parent returned before its child constructor gate: {response:?}"),
-                result = stored => result?,
-            }
-            let mut output = tokio::select! {
-                biased;
-                response = &mut call => anyhow::bail!("parent returned before its child constructor gate: {response:?}"),
-                stream = user.make_worker_log_event_stream(&child_id) => stream?,
-            };
-            let mut stdout = String::new();
-            let promise_index = loop {
-                tokio::select! {
-                    biased;
-                    response = &mut call => anyhow::bail!("parent returned before child promise completion: {response:?}"),
-                    event = output.message() => {
-                        let event = event?.ok_or_else(|| anyhow!("child constructor output closed"))?;
-                        if let Some(log_event::Event::Stdout(inner)) = event.event {
-                            stdout.push_str(&inner.message);
-                            if let Some(index) = stdout.lines().find_map(|line| {
-                                line.strip_prefix("constructor-probe:promise:")
-                                    .and_then(|index| index.parse::<u64>().ok())
-                            }) {
-                                break index;
-                            }
-                        }
-                    }
-                }
-            };
-            assert!(
-                futures::poll!(call.as_mut()).is_pending(),
-                "parent returned while its child constructor promise was unresolved"
-            );
-            user.complete_promise(
-                &child_id.environment_id,
-                &PromiseId {
-                    agent_id: child_id.agent_id,
-                    fingerprint: user.get_worker_metadata(&child_id).await?.fingerprint,
-                    oplog_idx: OplogIndex::from_u64(promise_index),
-                },
-                vec![],
-            )
+        assert!(
+            error.contains(&format!("constructor-probe:rejected:{child_name}")),
+            "{error}"
+        );
+        user.wait_for_status(&child_id, AgentStatus::Failed, SETTLE_TIMEOUT)
             .await?;
-        }
-
-        let result = call.await;
-        if fail {
-            let error = result.expect_err("RPC create must report rejection before a child method");
-            let body =
-                match error.downcast_ref::<golem_client::Error<golem_client::api::AgentError>>() {
-                    Some(golem_client::Error::Item(golem_client::api::AgentError::Error500(
-                        body,
-                    ))) => body,
-                    _ => anyhow::bail!(
-                        "expected a failed parent invocation over HTTP 500, got {error:?}"
-                    ),
-                };
-            let failure = body
-                .worker_error
-                .as_ref()
-                .ok_or_else(|| anyhow!("parent failure lost its worker error: {body:?}"))?;
-            let error = format!("{}\n{}", failure.cause, failure.stderr);
-            let child_display = child_id.agent_id.to_string();
-            assert!(
-                error.contains(&child_display)
-                    || error.contains(&child_display.escape_debug().to_string()),
-                "{error}"
-            );
-            assert!(
-                error.contains(&format!("constructor-probe:rejected:{child_name}")),
-                "{error}"
-            );
-            user.wait_for_status(&child_id, AgentStatus::Failed, Duration::from_secs(30))
-                .await?;
-        } else {
-            assert_eq!(
-                result?.into_return_value(),
-                Some(SchemaValue::String(child_id.agent_id.to_string()))
-            );
-        }
-
-        let routing = deps.shard_manager().get_routing_table().await?;
-        let parent_owner = routing
-            .lookup(&parent_id.agent_id)
-            .ok_or_else(|| anyhow!("parent has no routing owner"))?;
-        let child_owner = routing
-            .lookup(&child_id.agent_id)
-            .ok_or_else(|| anyhow!("child has no routing owner"))?;
-        assert_ne!(parent_owner, child_owner, "RPC must cross executors");
-        let metadata = user.get_worker_metadata(&child_id).await?;
-        assert_eq!(metadata.created_by, parent_metadata.created_by);
-        assert_eq!(metadata.environment_id, parent_metadata.environment_id);
-        assert_eq!(metadata.component_revision, component.revision);
-
-        let history = user.get_oplog(&child_id, OplogIndex::INITIAL).await?;
-        let mut started = Vec::new();
-        let mut pending = Vec::new();
-        for entry in &history {
-            let (invocation, keys) = match &entry.entry {
-                PublicOplogEntry::AgentInvocationStarted(start) => {
-                    (&start.invocation, &mut started)
-                }
-                PublicOplogEntry::PendingAgentInvocation(waiting) => {
-                    (&waiting.invocation, &mut pending)
-                }
-                _ => continue,
-            };
-            match invocation {
-                PublicAgentInvocation::AgentInitialization(init) => keys.push(init.invocation_id),
-                other => anyhow::bail!("child must execute only its constructor: {other:?}"),
-            }
-        }
-        assert_eq!(started.len(), 1, "the child must run its constructor once");
-        assert_eq!(pending, started);
-        let parent_invocation_id = InvocationRequestKey::external(
-            Some(IdempotencyScope::User(*user.account_id())),
-            Some(&invocation_key),
-        )
-        .finalize(
-            parent_id.agent_id,
-            parent_metadata.fingerprint,
-            "create_child",
-        )
-        .id();
-        let parent_history = user.get_oplog(&parent_id, OplogIndex::INITIAL).await?;
+    } else {
+        // The parent call returns the child's ID once the child constructor finishes.
         assert_eq!(
-            parent_history.iter().filter(|entry| matches!(
-                &entry.entry,
-                PublicOplogEntry::AgentInvocationStarted(start)
-                    if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
-                        if method.invocation_id == parent_invocation_id && method.method_name == "create_child")
-            )).count(),
-            1
+            result?.into_return_value(),
+            Some(SchemaValue::String(child_id.agent_id.to_string()))
         );
     }
+
+    // The call crossed executors, and the child belongs to the parent's account, environment
+    // and component revision.
+    let routing = deps.shard_manager().get_routing_table().await?;
+    let parent_owner = routing
+        .lookup(&parent_id.agent_id)
+        .ok_or_else(|| anyhow!("parent has no routing owner"))?;
+    let child_owner = routing
+        .lookup(&child_id.agent_id)
+        .ok_or_else(|| anyhow!("child has no routing owner"))?;
+    assert_ne!(parent_owner, child_owner, "RPC must cross executors");
+    let metadata = user.get_worker_metadata(&child_id).await?;
+    assert_eq!(metadata.created_by, parent_metadata.created_by);
+    assert_eq!(metadata.environment_id, parent_metadata.environment_id);
+    assert_eq!(metadata.component_revision, component.revision);
+
+    // The child ran only its constructor, once, and the parent ran `create_child` once.
+    let history = user.get_oplog(&child_id, OplogIndex::INITIAL).await?;
+    let mut started = Vec::new();
+    let mut pending = Vec::new();
+    for entry in &history {
+        let (invocation, keys) = match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(start) => (&start.invocation, &mut started),
+            PublicOplogEntry::PendingAgentInvocation(waiting) => {
+                (&waiting.invocation, &mut pending)
+            }
+            _ => continue,
+        };
+        match invocation {
+            PublicAgentInvocation::AgentInitialization(init) => keys.push(init.invocation_id),
+            other => anyhow::bail!("child must execute only its constructor: {other:?}"),
+        }
+    }
+    assert_eq!(started.len(), 1, "the child must run its constructor once");
+    assert_eq!(pending, started);
+    let parent_invocation_id = InvocationRequestKey::external(
+        Some(rest_idempotency_scope(*user.account_id())),
+        Some(&invocation_key),
+    )
+    .finalize(
+        parent_id.agent_id,
+        parent_metadata.fingerprint,
+        "create_child",
+    )
+    .id();
+    let parent_history = user.get_oplog(&parent_id, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        parent_history.iter().filter(|entry| matches!(
+            &entry.entry,
+            PublicOplogEntry::AgentInvocationStarted(start)
+                if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                    if method.invocation_id == parent_invocation_id && method.method_name == "create_child")
+        )).count(),
+        1
+    );
     Ok(())
+}
+
+/// Waits until the agent `child_id` is stored and its constructor prints the oplog index of the
+/// promise that it awaits, checks that `pending` has not finished, and completes that promise.
+/// `caller` names the pending call and `constructor` the blocked constructor in the messages.
+async fn release_constructor_gate<F>(
+    user: &(impl TestDsl + Sync),
+    child_id: &OwnedAgentId,
+    mut pending: Pin<&mut F>,
+    caller: &str,
+    constructor: &str,
+) -> anyhow::Result<()>
+where
+    F: Future,
+    F::Output: Debug,
+{
+    // Wait for storage before connecting: connecting to a missing agent can create it, and it
+    // must not create the child on behalf of the caller.
+    let stored = async {
+        loop {
+            if user.get_worker_metadata_opt(child_id).await?.is_some() {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        response = &mut pending => anyhow::bail!("{caller} returned before its {constructor} gate: {response:?}"),
+        result = stored => result?,
+    }
+    let mut output = tokio::select! {
+        biased;
+        response = &mut pending => anyhow::bail!("{caller} returned before its {constructor} gate: {response:?}"),
+        stream = user.make_worker_log_event_stream(child_id) => stream?,
+    };
+    let mut stdout = String::new();
+    let promise_index = loop {
+        tokio::select! {
+            biased;
+            response = &mut pending => anyhow::bail!("{caller} returned before {constructor} promise completion: {response:?}"),
+            event = output.message() => {
+                let event = event?.ok_or_else(|| anyhow!("{constructor} output closed"))?;
+                if let Some(log_event::Event::Stdout(inner)) = event.event {
+                    stdout.push_str(&inner.message);
+                    if let Some(index) = stdout.lines().find_map(|line| {
+                        line.strip_prefix("constructor-probe:promise:")
+                            .and_then(|index| index.parse::<u64>().ok())
+                    }) {
+                        break index;
+                    }
+                }
+            }
+        }
+    };
+    assert!(
+        futures::poll!(pending.as_mut()).is_pending(),
+        "{caller} returned while its {constructor} promise was unresolved"
+    );
+    user.complete_promise(
+        &child_id.environment_id,
+        &PromiseId {
+            agent_id: child_id.agent_id,
+            fingerprint: user.get_worker_metadata(child_id).await?.fingerprint,
+            oplog_idx: OplogIndex::from_u64(promise_index),
+        },
+        vec![],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The caller scope of the idempotency keys that an account sends through REST: the scope of
+/// the account's pair, which is the pair of the original caller of such a request.
+fn rest_idempotency_scope(account_id: AccountId) -> IdempotencyScope {
+    IdempotencyScope::of(&Caller::entry(Principal::Account(AccountPrincipal {
+        issuer: golem_test_framework::components::TEST_GOLEM_ISSUER.to_string(),
+        account_id,
+        authentication: AccountAuthentication::ApiToken,
+    })))
+    .expect("an account has a pair")
 }
 
 /// A REST invocation authenticated with an account token reaches the agent as that account, in
@@ -474,7 +506,7 @@ async fn rest_invoke_gives_the_account_pair(
 
     let account = format!(
         "account (\"{}\",\"account:{}\")",
-        golem_test_framework::components::TEST_GOLEM_ISSUER,
+        TEST_GOLEM_ISSUER,
         user.account_id.0.hyphenated()
     );
     assert_eq!(
@@ -514,45 +546,20 @@ async fn dynamic_worker_creation(
         .ok_or_else(|| anyhow!("expected return value"))?;
 
     let agent_key = agent_id.to_string();
-    assert_eq!(
-        args,
-        SchemaValue::Result(ResultValuePayload::Ok {
-            value: Some(Box::new(SchemaValue::List { elements: vec![] }))
-        })
-    );
-    assert_eq!(
-        env,
-        SchemaValue::Result(ResultValuePayload::Ok {
-            value: Some(Box::new(SchemaValue::List {
-                elements: vec![
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("GOLEM_AGENT_ID".to_string()),
-                            SchemaValue::String(owned_agent_id.agent_id.to_string())
-                        ]
-                    },
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("GOLEM_AGENT_KEY".to_string()),
-                            SchemaValue::String(agent_key)
-                        ]
-                    },
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("GOLEM_COMPONENT_REVISION".to_string()),
-                            SchemaValue::String("0".to_string())
-                        ]
-                    },
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("GOLEM_AGENT_TYPE".to_string()),
-                            SchemaValue::String("Environment".to_string()),
-                        ]
-                    }
-                ]
-            }))
-        })
-    );
+
+    // The agent has no arguments, and its environment holds exactly the Golem variables.
+    let expected_args = schema_value(&Ok::<Vec<String>, String>(vec![]));
+    assert_eq!(args, expected_args);
+    let expected_env = schema_value(&Ok::<Vec<(String, String)>, String>(vec![
+        (
+            "GOLEM_AGENT_ID".to_string(),
+            owned_agent_id.agent_id.to_string(),
+        ),
+        ("GOLEM_AGENT_KEY".to_string(), agent_key.clone()),
+        ("GOLEM_COMPONENT_REVISION".to_string(), "0".to_string()),
+        ("GOLEM_AGENT_TYPE".to_string(), "Environment".to_string()),
+    ]));
+    assert_eq!(env, expected_env);
 
     Ok(())
 }
@@ -580,7 +587,11 @@ pub(crate) async fn counter_resource_test_1(
         )
         .fetch_all(&sessions)
         .await?;
-        assert_eq!(tables, vec!["mcp_session", "oidc_session"]);
+        assert_eq!(
+            tables,
+            vec!["oidc_session"],
+            "the SQLite gateway store must retain oidc_session and must not create mcp_session"
+        );
         sessions.close().await;
     }
 
@@ -819,36 +830,50 @@ async fn shopping_cart_example(
         .into_return_value()
         .expect("Expected a single return value");
 
-    assert_eq!(
-        contents_value,
-        SchemaValue::List {
-            elements: vec![
-                SchemaValue::Record {
-                    fields: vec![
-                        SchemaValue::String("G1000".to_string()),
-                        SchemaValue::String("Golem T-Shirt M".to_string()),
-                        SchemaValue::U64(1),
-                    ]
-                },
-                SchemaValue::Record {
-                    fields: vec![
-                        SchemaValue::String("G1001".to_string()),
-                        SchemaValue::String("Golem Cloud Subscription 1y".to_string()),
-                        SchemaValue::U64(1),
-                    ]
-                },
-                SchemaValue::Record {
-                    fields: vec![
-                        SchemaValue::String("G1002".to_string()),
-                        SchemaValue::String("Mud Golem".to_string()),
-                        SchemaValue::U64(2),
-                    ]
-                },
-            ]
-        }
-    );
+    // The repeated add of G1002 increments its quantity instead of adding a second item.
+    let item = |product_id: &str, name: &str, quantity: u64| CartItem {
+        product_id: product_id.to_string(),
+        name: name.to_string(),
+        quantity,
+    };
+    let expected = schema_value(&vec![
+        item("G1000", "Golem T-Shirt M", 1),
+        item("G1001", "Golem Cloud Subscription 1y", 1),
+        item("G1002", "Mud Golem", 2),
+    ]);
+    assert_eq!(contents_value, expected);
 
     Ok(())
+}
+
+/// An item of `Repository.list`, in the field order of the guest record.
+#[derive(IntoSchema)]
+struct CartItem {
+    product_id: String,
+    name: String,
+    quantity: u64,
+}
+
+/// The payload that `RustChild.get` returns, in the field order of the guest record.
+#[derive(IntoSchema)]
+struct ChildPayload {
+    data: String,
+    id: Uuid,
+    state: ChildPayloadState,
+}
+
+/// The state of a [`ChildPayload`]; `spawn_child` always sets the first case.
+#[derive(IntoSchema)]
+enum ChildPayloadState {
+    Initial,
+}
+
+/// The result of `GolemHostApi.resolve_component`, in the field order of the guest record.
+#[derive(IntoSchema)]
+struct ResolveComponentResult {
+    component_found: bool,
+    worker_found: bool,
+    strict_worker_found: bool,
 }
 
 #[test]
@@ -901,18 +926,13 @@ async fn rust_rpc_with_payload(
 
     user.check_oplog_is_queryable(&parent).await?;
 
-    assert_eq!(
-        option_payload_as_value,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::Record {
-                fields: vec![
-                    SchemaValue::String("hello world".to_string()),
-                    uuid_as_value.clone(),
-                    SchemaValue::Enum { case: 0 }
-                ]
-            }))
-        }
-    );
+    // The child holds the payload that the parent sent, with the child's own ID.
+    let expected = schema_value(&Some(ChildPayload {
+        data: "hello world".to_string(),
+        id: uuid,
+        state: ChildPayloadState::Initial,
+    }));
+    assert_eq!(option_payload_as_value, expected);
     Ok(())
 }
 
@@ -931,7 +951,7 @@ async fn get_workers(deps: &EnvBasedTestDependencies, _tracing: &Tracing) -> any
     let workers_count = 150;
     let repository = AgentTypeName("Repository".to_string());
     let mut agent_ids = HashSet::new();
-    let mut agent_map: Vec<(AgentId, golem_common::model::agent::ParsedAgentKey)> = Vec::new();
+    let mut agent_map: Vec<(AgentId, ParsedAgentKey)> = Vec::new();
 
     for i in 0..workers_count {
         let aid = agent_key!("Repository", format!("gw{i}"));
@@ -1130,7 +1150,7 @@ async fn invalid_worker_enumeration_requests_return_http_400(
 /// Lists every agent of the agent types that matches the filter, following the cursors of
 /// each agent type's listing.
 async fn list_all_agents(
-    user: &impl TestDsl,
+    user: &(impl TestDsl + Sync),
     environment_id: &EnvironmentId,
     agent_types: &[AgentTypeName],
     filter: &AgentFilter,
@@ -1138,35 +1158,112 @@ async fn list_all_agents(
 ) -> anyhow::Result<Vec<OwnedAgentId>> {
     let mut listed = Vec::new();
     for agent_type in agent_types {
-        let mut cursor = ScanCursor::default();
-        loop {
-            let (next_cursor, values) = user
-                .get_workers_metadata(
-                    environment_id,
-                    agent_type,
-                    Some(filter.clone()),
-                    cursor,
-                    count,
-                    true,
-                )
-                .await?;
+        let pages = user
+            .agent_metadata_pages(
+                environment_id,
+                agent_type,
+                Some(filter.clone()),
+                count,
+                true,
+            )
+            .await?;
+        for page in pages {
             assert!(
-                values.len() as u64 <= count,
+                page.len() as u64 <= count,
                 "a page has {} agents, more than its count of {count}",
-                values.len()
+                page.len()
             );
             listed.extend(
-                values
-                    .into_iter()
+                page.into_iter()
                     .map(|metadata| OwnedAgentId::new(*environment_id, &metadata.agent_id)),
             );
-            match next_cursor {
-                Some(next_cursor) => cursor = next_cursor,
-                None => break,
-            }
         }
     }
     Ok(listed)
+}
+
+/// The number of durable agents that poll the stub in `get_running_workers`.
+const POLLING_AGENT_COUNT: u64 = 15;
+/// The number of ephemeral agents that hang on the stub in `get_running_workers`.
+const EPHEMERAL_AGENT_COUNT: u64 = 3;
+
+/// The HTTP stub of `get_running_workers` and the state that its routes share with the test.
+struct PollingStub {
+    /// The agents that called `/poll` at least once.
+    polled: Arc<Mutex<HashSet<OwnedAgentId>>>,
+    /// The body of each `/poll` response: `running` until the test tells the agents to `stop`.
+    response: Arc<Mutex<String>>,
+    /// The number of requests to `/hang`. Each one waits until `release_hang` sends `true`.
+    hang_requests: Arc<AtomicU64>,
+    release_hang: watch::Sender<bool>,
+    server: LocalHttpServer,
+}
+
+async fn serve_polling_stub(environment_id: EnvironmentId) -> anyhow::Result<PollingStub> {
+    let polled: Arc<Mutex<HashSet<OwnedAgentId>>> = Arc::new(Mutex::new(HashSet::new()));
+    let response = Arc::new(Mutex::new("running".to_string()));
+    // Ephemeral agents stay running while their request to `/hang` waits for the release.
+    let hang_requests = Arc::new(AtomicU64::new(0));
+    let (release_hang, hang_released) = watch::channel(false);
+
+    let hang_requests_clone = hang_requests.clone();
+    let polled_clone = polled.clone();
+    let response_clone = response.clone();
+    let router = Router::new()
+        .route(
+            "/hang",
+            get(move || {
+                let mut hang_released = hang_released.clone();
+                hang_requests_clone.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let _ = hang_released.wait_for(|released| *released).await;
+                    "released"
+                }
+            }),
+        )
+        .route(
+            "/poll",
+            get(move |query: Query<HashMap<String, String>>| {
+                async move {
+                    let agent_id = query.get("agent_id");
+                    info!(
+                        "Poll request received: agent_id={agent_id:?}, all_keys={:?}",
+                        query.0.keys().collect::<Vec<_>>()
+                    );
+                    if let Some(agent_id) = agent_id {
+                        let agent_id = OwnedAgentId::new(
+                            environment_id,
+                            &AgentId(agent_id.parse::<Uuid>().unwrap()),
+                        );
+                        let mut ids = polled_clone.lock().unwrap();
+                        ids.insert(agent_id.clone());
+                        info!(
+                            "Registered polling agent: {agent_id:?}, total: {}",
+                            ids.len()
+                        );
+                    }
+                    response_clone.lock().unwrap().clone()
+                }
+                .in_current_span()
+            }),
+        );
+    let server = LocalHttpServer::serve_on_all_interfaces(router).await?;
+
+    Ok(PollingStub {
+        polled,
+        response,
+        hang_requests,
+        release_hang,
+        server,
+    })
+}
+
+/// What the phases of `get_running_workers` share.
+struct RunningWorkersFixture {
+    component: ComponentDto,
+    polling_type: AgentTypeName,
+    ephemeral_type: AgentTypeName,
+    stub: PollingStub,
 }
 
 #[test]
@@ -1184,133 +1281,97 @@ async fn get_running_workers(
         .unique()
         .store()
         .await?;
+    let stub = serve_polling_stub(component.environment_id).await?;
+    let fixture = RunningWorkersFixture {
+        component,
+        polling_type: AgentTypeName("HttpClient2".to_string()),
+        ephemeral_type: AgentTypeName("EphemeralHttpClient4".to_string()),
+        stub,
+    };
 
-    let environment_id = component.environment_id;
-    let polling_agent_ids: Arc<Mutex<HashSet<OwnedAgentId>>> = Arc::new(Mutex::new(HashSet::new()));
-    let polling_agent_ids_clone = polling_agent_ids.clone();
+    let agent_ids = start_polling_agents(&user, &fixture).await?;
+    let ephemeral_ids = start_hanging_ephemeral_agents(&user, &fixture).await?;
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let host_http_port = listener.local_addr().unwrap().port();
+    check_lookup_by_id(&user, &fixture, &agent_ids).await?;
+    check_full_enumeration(&user, &fixture, &agent_ids).await?;
+    check_running_listing(&user, &fixture, &agent_ids, &ephemeral_ids).await?;
 
-    let response = Arc::new(Mutex::new("running".to_string()));
-    let response_clone = response.clone();
+    stop_and_delete(&user, &fixture, &agent_ids).await?;
+    Ok(())
+}
 
-    // Ephemeral agents stay running while their request to `/hang` waits for the release.
-    let hang_requests = Arc::new(AtomicU64::new(0));
-    let hang_requests_clone = hang_requests.clone();
-    let (release_hang, hang_released) = tokio::sync::watch::channel(false);
-
-    let http_server = tokio::spawn(async move {
-        let route = Router::new()
-            .route(
-                "/hang",
-                get(move || {
-                    let mut hang_released = hang_released.clone();
-                    hang_requests_clone.fetch_add(1, Ordering::SeqCst);
-                    async move {
-                        let _ = hang_released.wait_for(|released| *released).await;
-                        "released"
-                    }
-                }),
-            )
-            .route(
-                "/poll",
-                get(move |query: Query<HashMap<String, String>>| {
-                    async move {
-                        let agent_id = query.get("agent_id");
-                        info!(
-                            "Poll request received: agent_id={agent_id:?}, all_keys={:?}",
-                            query.0.keys().collect::<Vec<_>>()
-                        );
-                        if let Some(agent_id) = agent_id {
-                            let agent_id = OwnedAgentId::new(
-                                environment_id,
-                                &AgentId(agent_id.parse::<Uuid>().unwrap()),
-                            );
-                            let mut ids = polling_agent_ids_clone.lock().unwrap();
-                            ids.insert(agent_id.clone());
-                            info!(
-                                "Registered polling agent: {agent_id:?}, total: {}",
-                                ids.len()
-                            );
-                        }
-                        response_clone.lock().unwrap().clone()
-                    }
-                    .in_current_span()
-                }),
-            );
-
-        axum::serve(listener, route).await.unwrap();
-    });
-
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), host_http_port.to_string());
-
-    let workers_count = 15;
-    let polling_type = AgentTypeName("HttpClient2".to_string());
-    let ephemeral_type = AgentTypeName("EphemeralHttpClient4".to_string());
+/// Creates the polling agents, starts their polling, and waits until each one has polled the
+/// stub. Returns the IDs of the polling agents.
+async fn start_polling_agents(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    fixture: &RunningWorkersFixture,
+) -> anyhow::Result<HashSet<OwnedAgentId>> {
     let mut workers: Vec<OwnedAgentId> = Vec::new();
-
-    for _i in 0..workers_count {
+    for _ in 0..POLLING_AGENT_COUNT {
         let agent_id = create_agent_with(
-            &user,
-            &component,
+            user,
+            &fixture.component,
             &agent_key!("HttpClient2"),
-            env.clone(),
+            fixture.stub.server.env(),
             Vec::new(),
         )
         .await?;
-
         workers.push(agent_id);
     }
-
     let agent_ids: HashSet<OwnedAgentId> = workers.iter().cloned().collect();
 
     for agent_id in &workers {
         invoke_agent_by_id(
-            &user,
-            &polling_type,
+            user,
+            &fixture.polling_type,
             agent_id,
             "start_polling",
             data_value!("stop"),
         )
         .await?;
-
-        user.wait_for_status(agent_id, AgentStatus::Running, Duration::from_secs(10))
+        user.wait_for_status(agent_id, AgentStatus::Running, STATUS_TIMEOUT)
             .await?;
     }
 
-    let start = tokio::time::Instant::now();
-    let polling_deadline = Duration::from_secs(60);
-    loop {
-        let ids = polling_agent_ids.lock().unwrap().clone();
+    let expected = &agent_ids;
+    let polled = &fixture.stub.polled;
+    poll_until(
+        POLL_DEADLINE,
+        POLL_CHECK_INTERVAL,
+        "all spawned workers to poll",
+        || async move {
+            let ids = polled.lock().unwrap().clone();
+            if expected.eq(&ids) {
+                return Ok(Ok(()));
+            }
+            let missing: Vec<_> = expected.difference(&ids).collect();
+            Ok(Err(format!(
+                "only {}/{POLLING_AGENT_COUNT} polled, missing: {missing:?}",
+                ids.len()
+            )))
+        },
+    )
+    .await?;
+    info!("All the spawned workers have polled the server at least once.");
+    Ok(agent_ids)
+}
 
-        if agent_ids.eq(&ids) {
-            info!("All the spawned workers have polled the server at least once.");
-            break;
-        }
-        if start.elapsed() > polling_deadline {
-            let missing: Vec<_> = agent_ids.difference(&ids).collect();
-            return Err(anyhow!(
-                "Timed out waiting for all spawned workers to poll. Only {}/{} polled. Missing: {:?}",
-                ids.len(),
-                workers_count,
-                missing
-            ));
-        }
-
-        sleep(Duration::from_secs(1)).await;
-    }
-
-    let ephemeral_count = 3;
-    let hang_url = format!("http://localhost:{host_http_port}/hang");
-    let ephemeral_type_id = agent_type_id(&user, &component, &ephemeral_type).await?;
+/// Invokes ephemeral agents whose request to `/hang` keeps them running, and waits until each
+/// request arrives. Returns the IDs of the ephemeral agents.
+async fn start_hanging_ephemeral_agents(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    fixture: &RunningWorkersFixture,
+) -> anyhow::Result<HashSet<OwnedAgentId>> {
+    let environment_id = fixture.component.environment_id;
+    let hang_url = format!("http://localhost:{}/hang", fixture.stub.server.port());
+    let ephemeral_type_id =
+        agent_type_id(user, &fixture.component, &fixture.ephemeral_type).await?;
     let mut ephemeral_ids = HashSet::new();
-    for _ in 0..ephemeral_count {
+    for _ in 0..EPHEMERAL_AGENT_COUNT {
         let name = agent_key!("EphemeralHttpClient4");
         let key = IdempotencyKey::fresh();
         let owner_key = InvocationRequestKey::external(
-            Some(IdempotencyScope::User(*user.account_id())),
+            Some(rest_idempotency_scope(*user.account_id())),
             Some(&key),
         )
         .owner_key("get_for_quota_wait");
@@ -1319,7 +1380,7 @@ async fn get_running_workers(
             &AgentId::ephemeral_invocation(environment_id, ephemeral_type_id, &owner_key),
         ));
         user.invoke_agent_with_key(
-            &component,
+            &fixture.component,
             &name,
             &key,
             "get_for_quota_wait",
@@ -1327,130 +1388,145 @@ async fn get_running_workers(
         )
         .await?;
     }
-    let start = tokio::time::Instant::now();
-    while hang_requests.load(Ordering::SeqCst) < ephemeral_count {
-        if start.elapsed() > polling_deadline {
-            return Err(anyhow!(
-                "Timed out waiting for the ephemeral agents' requests. Only {}/{ephemeral_count} arrived",
-                hang_requests.load(Ordering::SeqCst)
-            ));
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
 
-    // Testing looking for a single worker - with retry for eventual consistency
+    let hang_requests = &fixture.stub.hang_requests;
+    poll_until(
+        POLL_DEADLINE,
+        HANG_CHECK_INTERVAL,
+        "the ephemeral agents' requests",
+        || async move {
+            let arrived = hang_requests.load(Ordering::SeqCst);
+            Ok(if arrived >= EPHEMERAL_AGENT_COUNT {
+                Ok(())
+            } else {
+                Err(format!("only {arrived}/{EPHEMERAL_AGENT_COUNT} arrived"))
+            })
+        },
+    )
+    .await?;
+    Ok(ephemeral_ids)
+}
+
+/// An ID filter lists exactly one polling agent, after the listing catches up.
+async fn check_lookup_by_id(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    fixture: &RunningWorkersFixture,
+    agent_ids: &HashSet<OwnedAgentId>,
+) -> anyhow::Result<()> {
     info!("Phase 1: Looking for a single worker by ID");
+    let environment_id = &fixture.component.environment_id;
+    let polling_type = &fixture.polling_type;
     let single_agent_id = agent_ids.iter().next().unwrap().agent_id;
-    let start = tokio::time::Instant::now();
-    let enum_deadline = Duration::from_secs(30);
-    let single_result = loop {
-        let mut cursor = ScanCursor::default();
-        let mut enum_results = Vec::new();
-        loop {
-            let (next_cursor, values) = user
-                .get_workers_metadata(
-                    &environment_id,
-                    &polling_type,
+    let start = Instant::now();
+    let single_result = poll_until(
+        ENUMERATION_DEADLINE,
+        ENUMERATION_RETRY_INTERVAL,
+        "single worker enumeration",
+        || async move {
+            let enum_results: Vec<_> = user
+                .agent_metadata_pages(
+                    environment_id,
+                    polling_type,
                     Some(AgentFilter::new_id(
                         FilterComparator::Equal,
                         single_agent_id,
                     )),
-                    cursor,
                     1,
                     true,
                 )
-                .await?;
-            enum_results.extend(values);
-            if let Some(next_cursor) = next_cursor {
-                cursor = next_cursor;
+                .await?
+                .into_iter()
+                .flatten()
+                .collect();
+            Ok(if enum_results.len() == 1 {
+                Ok(enum_results)
             } else {
-                break;
-            }
-        }
-        if enum_results.len() == 1 {
-            break enum_results;
-        }
-        if start.elapsed() > enum_deadline {
-            return Err(anyhow!(
-                "Timed out waiting for single worker enumeration. Got {} results, expected 1",
-                enum_results.len()
-            ));
-        }
-        sleep(Duration::from_millis(200)).await;
-    };
+                Err(format!("got {} results, expected 1", enum_results.len()))
+            })
+        },
+    )
+    .await?;
     assert_eq!(single_result.len(), 1);
     info!(
         "Phase 1 complete: found single worker in {:?}",
         start.elapsed()
     );
+    Ok(())
+}
 
-    // Testing looking for all the workers - with retry for eventual consistency
-    info!("Phase 2: Looking for all {workers_count} workers");
-    let start = tokio::time::Instant::now();
-    loop {
-        let mut cursor = ScanCursor::default();
-        let mut enum_results = Vec::new();
-        loop {
-            let (next_cursor, values) = user
-                .get_workers_metadata(
-                    &environment_id,
-                    &polling_type,
+/// A listing without a filter lists every polling agent, after the listing catches up.
+async fn check_full_enumeration(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    fixture: &RunningWorkersFixture,
+    agent_ids: &HashSet<OwnedAgentId>,
+) -> anyhow::Result<()> {
+    info!("Phase 2: Looking for all {POLLING_AGENT_COUNT} workers");
+    let environment_id = &fixture.component.environment_id;
+    let polling_type = &fixture.polling_type;
+    let start = Instant::now();
+    poll_until(
+        ENUMERATION_DEADLINE,
+        ENUMERATION_RETRY_INTERVAL,
+        "all workers to be enumerated",
+        || async move {
+            let returned: HashSet<_> = user
+                .agent_metadata_pages(
+                    environment_id,
+                    polling_type,
                     None,
-                    cursor,
-                    workers_count,
+                    POLLING_AGENT_COUNT,
                     true,
                 )
-                .await?;
-            enum_results.extend(values);
-            if let Some(next_cursor) = next_cursor {
-                cursor = next_cursor;
-            } else {
-                break;
+                .await?
+                .into_iter()
+                .flatten()
+                .map(|m| OwnedAgentId::new(*environment_id, &m.agent_id))
+                .collect();
+            if agent_ids.is_subset(&returned) {
+                return Ok(Ok(()));
             }
-        }
-        let returned: HashSet<_> = enum_results
-            .iter()
-            .map(|m| OwnedAgentId::new(environment_id, &m.agent_id))
-            .collect();
-        if agent_ids.is_subset(&returned) {
-            break;
-        }
-        if start.elapsed() > enum_deadline {
             let missing: Vec<_> = agent_ids.difference(&returned).collect();
-            return Err(anyhow!(
-                "Timed out waiting for all workers to be enumerated. Got {}/{}, missing: {:?}",
-                returned.len(),
-                workers_count,
-                missing
-            ));
-        }
-        sleep(Duration::from_millis(200)).await;
-    }
+            Ok(Err(format!(
+                "got {}/{POLLING_AGENT_COUNT}, missing: {missing:?}",
+                returned.len()
+            )))
+        },
+    )
+    .await?;
     info!(
         "Phase 2 complete: found all workers in {:?}",
         start.elapsed()
     );
+    Ok(())
+}
 
-    // A `status == Running` filter without a cursor first asks the executors for their running
-    // agents. A count of 100 fits every match, so that answer is the whole listing. A count of 2
-    // does not, so the listing pages through the full enumeration. Both must list the same
-    // agents, with the same default of durable agents only when the filter names no mode.
+/// A `status == Running` filter without a cursor first asks the executors for their running
+/// agents. A count of 100 fits every match, so that answer is the whole listing. A count of 2
+/// does not, so the listing pages through the full enumeration. Both must list the same
+/// agents, with the same default of durable agents only when the filter names no mode.
+async fn check_running_listing(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    fixture: &RunningWorkersFixture,
+    agent_ids: &HashSet<OwnedAgentId>,
+    ephemeral_ids: &HashSet<OwnedAgentId>,
+) -> anyhow::Result<()> {
     info!("Phase 3: Looking for running workers");
+    let environment_id = &fixture.component.environment_id;
     let running = || AgentFilter::new_status(FilterComparator::Equal, AgentStatus::Running);
     let mode = |mode| AgentFilter::new_mode(FilterComparator::Equal, mode);
-    let all_ids: HashSet<OwnedAgentId> = agent_ids.union(&ephemeral_ids).cloned().collect();
-    let agent_types = [polling_type.clone(), ephemeral_type.clone()];
+    let all_ids: HashSet<OwnedAgentId> = agent_ids.union(ephemeral_ids).cloned().collect();
+    let agent_types = &[fixture.polling_type.clone(), fixture.ephemeral_type.clone()];
     let cases = [
-        ("no mode", running(), &agent_ids),
+        ("no mode", running(), agent_ids),
         (
             "durable",
             running().and(mode(AgentMode::Durable)),
-            &agent_ids,
+            agent_ids,
         ),
         (
             "ephemeral",
             running().and(mode(AgentMode::Ephemeral)),
-            &ephemeral_ids,
+            ephemeral_ids,
         ),
         (
             "both modes",
@@ -1459,46 +1535,59 @@ async fn get_running_workers(
         ),
     ];
     for (label, filter, expected) in cases {
+        let filter = &filter;
         for count in [100, 2] {
-            let start = tokio::time::Instant::now();
-            loop {
-                let listed =
-                    list_all_agents(&user, &environment_id, &agent_types, &filter, count).await?;
-                let listed_set: HashSet<OwnedAgentId> = listed.iter().cloned().collect();
-                assert_eq!(
-                    listed.len(),
-                    listed_set.len(),
-                    "{label}, count {count}: an agent is listed twice"
-                );
-                if &listed_set == expected {
-                    break;
-                }
-                if start.elapsed() > enum_deadline {
-                    return Err(anyhow!(
-                        "{label}, count {count}: missing {:?}, unexpected {:?}",
-                        expected.difference(&listed_set).collect::<Vec<_>>(),
-                        listed_set.difference(expected).collect::<Vec<_>>()
-                    ));
-                }
-                sleep(Duration::from_millis(200)).await;
-            }
+            poll_until(
+                ENUMERATION_DEADLINE,
+                ENUMERATION_RETRY_INTERVAL,
+                format!("{label}, count {count}: the running listing"),
+                || async move {
+                    let listed =
+                        list_all_agents(user, environment_id, agent_types, filter, count).await?;
+                    let listed_set: HashSet<OwnedAgentId> = listed.iter().cloned().collect();
+                    assert_eq!(
+                        listed.len(),
+                        listed_set.len(),
+                        "{label}, count {count}: an agent is listed twice"
+                    );
+                    Ok(if &listed_set == expected {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "missing {:?}, unexpected {:?}",
+                            expected.difference(&listed_set).collect::<Vec<_>>(),
+                            listed_set.difference(expected).collect::<Vec<_>>()
+                        ))
+                    })
+                },
+            )
+            .await?;
         }
     }
     info!("Phase 3 complete: listed the running workers through both paths");
+    Ok(())
+}
 
+/// Releases the hanging requests, tells the polling agents to stop, waits until every polling
+/// agent is idle, and deletes the polling agents.
+async fn stop_and_delete(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    fixture: &RunningWorkersFixture,
+    agent_ids: &HashSet<OwnedAgentId>,
+) -> anyhow::Result<()> {
     info!("Phase 4: Sending stop signal to workers");
-    release_hang.send(true)?;
-    *response.lock().unwrap() = "stop".to_string();
+    fixture.stub.release_hang.send(true)?;
+    *fixture.stub.response.lock().unwrap() = "stop".to_string();
 
     // Wait for all workers to become Idle in parallel with a generous timeout
     info!(
         "Phase 5: Waiting for all {} workers to become Idle",
         agent_ids.len()
     );
-    let idle_start = tokio::time::Instant::now();
+    let idle_start = Instant::now();
     let idle_futs: Vec<_> = agent_ids
         .iter()
-        .map(|agent_id| user.wait_for_status(agent_id, AgentStatus::Idle, Duration::from_secs(30)))
+        .map(|agent_id| user.wait_for_status(agent_id, AgentStatus::Idle, SETTLE_TIMEOUT))
         .collect();
     let idle_results = idle_futs.join().await;
     for result in &idle_results {
@@ -1513,12 +1602,10 @@ async fn get_running_workers(
 
     // Delete workers after all are idle
     info!("Phase 6: Deleting {} workers", agent_ids.len());
-    for agent_id in &agent_ids {
+    for agent_id in agent_ids {
         user.delete_worker(agent_id).await?;
     }
     info!("Phase 6 complete: all workers deleted");
-
-    http_server.abort();
     Ok(())
 }
 
@@ -1566,7 +1653,7 @@ async fn auto_update_on_idle(
     // the current state which is 0
     assert_eq!(result.into_return_value(), Some(SchemaValue::U64(0)));
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
     Ok(())
 }
 
@@ -1611,9 +1698,6 @@ async fn auto_update_on_idle_via_host_function(
         .await?;
 
     user.invoke_and_await_agent(&host_api_component, &host_api_agent_id, "update_worker", {
-        use golem_common::schema::{
-            SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue, build_input_record,
-        };
         fn ph(value: SchemaValue) -> TypedSchemaValue {
             TypedSchemaValue::new(
                 SchemaGraph {
@@ -1645,7 +1729,7 @@ async fn auto_update_on_idle_via_host_function(
     // the current state which is 0
     assert_eq!(result.into_return_value(), Some(SchemaValue::U64(0)));
     assert_eq!(metadata.component_revision, updated_component.revision);
-    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
 
     // The update has the caller of every call that an agent makes. The account that called the
     // updating agent is the original requester, and the updating agent is the immediate one.
@@ -1679,9 +1763,7 @@ async fn update_requesters(
         .filter_map(|entry| match entry.entry {
             PublicOplogEntry::PendingUpdate(params) => Some(params.requester),
             PublicOplogEntry::PendingAgentInvocation(params) => match params.invocation {
-                golem_common::model::oplog::PublicAgentInvocation::ManualUpdate(manual) => {
-                    Some(manual.requester)
-                }
+                PublicAgentInvocation::ManualUpdate(manual) => Some(manual.requester),
                 _ => None,
             },
             _ => None,
@@ -1698,15 +1780,12 @@ fn assert_requested_by_the_account(requester: &PublicCaller, account_id: &Accoun
     assert_eq!(&account.account_id, account_id);
     assert_eq!(
         account.pair,
-        golem_common::model::caller::Pair::new(
-            golem_test_framework::components::TEST_GOLEM_ISSUER,
+        Pair::new(
+            TEST_GOLEM_ISSUER,
             format!("account:{}", account_id.0.hyphenated()),
         )
     );
-    assert_eq!(
-        account.authentication,
-        golem_common::model::caller::AccountAuthentication::ApiToken
-    );
+    assert_eq!(account.authentication, AccountAuthentication::ApiToken);
     assert_eq!(requester.immediate, requester.original);
     assert!(requester.tokens.is_empty());
     let json = serde_json::to_value(requester).unwrap();
@@ -1785,7 +1864,7 @@ async fn rest_manual_update_records_the_requester(
 
     user.manual_update_worker(&agent_id, target.revision, false)
         .await?;
-    user.wait_for_component_revision(&agent_id, target.revision, Duration::from_secs(60))
+    user.wait_for_component_revision(&agent_id, target.revision, UPDATE_TIMEOUT)
         .await?;
 
     let requesters = update_requesters(&user, &agent_id).await?;
@@ -1847,14 +1926,7 @@ async fn get_oplog_1(deps: &EnvBasedTestDependencies, _tracing: &Tracing) -> any
     assert_eq!(oplog[0].oplog_index, OplogIndex::INITIAL);
     assert!(matches!(&oplog[0].entry, PublicOplogEntry::Create(_)));
 
-    let invoke_count = oplog
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(
-                AgentInvocationStartedParams { invocation: golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(params), .. }
-            ) if params.method_name == "generate_idempotency_keys")
-        })
-        .count();
+    let invoke_count = oplog.method_starts("generate_idempotency_keys").len();
     assert!(
         invoke_count >= 3,
         "Expected at least 3 AgentInvocationStarted entries for golem:agent/guest.{{invoke}}, got {invoke_count}"
@@ -1865,24 +1937,19 @@ async fn get_oplog_1(deps: &EnvBasedTestDependencies, _tracing: &Tracing) -> any
         .iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
-                invocation:
-                    golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(params),
+                invocation: PublicAgentInvocation::AgentMethodInvocation(params),
                 ..
             }) if params.method_name == "generate_idempotency_keys" => Some(&params.caller),
             _ => None,
         })
         .collect::<Vec<_>>();
     for caller in callers {
-        let golem_common::model::caller::PublicPrincipal::Account(account) = &caller.original
-        else {
+        let PublicPrincipal::Account(account) = &caller.original else {
             panic!("expected the calling account at the root, got {caller:?}");
         };
         assert_eq!(account.account_id, user.account_id);
         assert_eq!(account.pair.subject, format!("account:{}", user.account_id));
-        assert_eq!(
-            account.authentication,
-            golem_common::model::caller::AccountAuthentication::ApiToken
-        );
+        assert_eq!(account.authentication, AccountAuthentication::ApiToken);
         assert_eq!(caller.immediate, caller.original);
         assert!(caller.tokens.is_empty());
     }
@@ -1986,7 +2053,7 @@ async fn worker_recreation(
         .invoke_and_await_agent(&component, &parsed_agent_id, "get_value", data_value!())
         .await?;
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    sleep(PRE_DELETE_WAIT).await;
 
     user.delete_worker(&agent_id).await?;
 
@@ -2073,7 +2140,7 @@ async fn stale_scheduled_invocation_dropped_after_worker_recreation(
         .await?;
 
     // Wait well past the 200ms scheduled time so the scheduler has time to process the entry.
-    sleep(Duration::from_secs(5)).await;
+    sleep(STALE_SCHEDULE_WINDOW).await;
 
     // The new worker's counter must still be 0 — the stale invocation must have been dropped.
     let result = user
@@ -2105,8 +2172,6 @@ async fn cross_executor_schedule_commits_in_the_target_oplog(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::PublicAgentInvocation;
-
     let user = deps.user().await?;
     let (_, env) = user.app_and_env().await?;
     let component = user
@@ -2115,38 +2180,18 @@ async fn cross_executor_schedule_commits_in_the_target_oplog(
         .unique()
         .store()
         .await?;
+    let server_name = |index: usize| format!("cross-server-{index}");
     let routing_table = deps.shard_manager().get_routing_table().await?;
-    let client_type_id = agent_type_id(
-        &user,
-        &component,
-        &AgentTypeName("ScheduledInvocationClient".to_string()),
-    )
+    let agents = cross_executor_agents(&user, &component, &routing_table, |index| {
+        (
+            agent_key!("ScheduledInvocationClient", format!("cross-client-{index}")),
+            agent_key!("ScheduledInvocationServer", server_name(index)),
+        )
+    })
     .await?;
-    let server_type_id = agent_type_id(
-        &user,
-        &component,
-        &AgentTypeName("ScheduledInvocationServer".to_string()),
-    )
-    .await?;
-    let (client_parsed, server_name) = (0..10_000)
-        .find_map(|index| {
-            let client = agent_key!("ScheduledInvocationClient", format!("cross-client-{index}"));
-            let server_name = format!("cross-server-{index}");
-            let server = agent_key!("ScheduledInvocationServer", server_name.clone());
-            let client_pod = routing_table.lookup(
-                &keyed_agent_id(&component, client_type_id, &client)
-                    .ok()?
-                    .agent_id,
-            )?;
-            let server_pod = routing_table.lookup(
-                &keyed_agent_id(&component, server_type_id, &server)
-                    .ok()?
-                    .agent_id,
-            )?;
-            (client_pod != server_pod).then_some((client, server_name))
-        })
-        .ok_or_else(|| anyhow!("no client and server agent IDs on different executors"))?;
-    let server_parsed = agent_key!("ScheduledInvocationServer", server_name.clone());
+    let client_parsed = agents.caller;
+    let server_parsed = agents.target;
+    let server_name = server_name(agents.index);
     let server = user
         .start_agent(&component.id, server_parsed.clone())
         .await?;
@@ -2165,7 +2210,8 @@ async fn cross_executor_schedule_commits_in_the_target_oplog(
         ),
     )
     .await?;
-    let scheduled_key = |oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex]| {
+    // The schedule is committed in the target's oplog before the scheduling call returns.
+    let scheduled_key = |oplog: &[PublicOplogEntryWithIndex]| {
         oplog.iter().find_map(|entry| match &entry.entry {
             PublicOplogEntry::PendingAgentInvocation(pending) if pending.not_before.is_some() => {
                 match &pending.invocation {
@@ -2195,15 +2241,20 @@ async fn cross_executor_schedule_commits_in_the_target_oplog(
         .await?
         .into_typed::<u64>()
     };
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while counter().await? < 17 {
-            sleep(Duration::from_millis(200)).await;
-        }
-        anyhow::Ok(())
-    })
-    .await
-    .map_err(|_| anyhow!("the scheduled invocation never ran"))??;
-    sleep(Duration::from_secs(2)).await;
+
+    // The scheduled invocation runs at its deadline, and only once.
+    within(
+        SCHEDULE_DEADLINE,
+        "the scheduled invocation to run",
+        async {
+            while counter().await? < 17 {
+                sleep(COUNTER_CHECK_INTERVAL).await;
+            }
+            anyhow::Ok(())
+        },
+    )
+    .await??;
+    sleep(NO_SECOND_RUN_WINDOW).await;
     assert_eq!(counter().await?, 17);
     let starts = user
         .get_oplog(&server, OplogIndex::INITIAL)
@@ -2270,24 +2321,14 @@ async fn worker_use_initial_files(
         .into_return_value()
         .ok_or_else(|| anyhow!("expected return value"))?;
 
-    assert_eq!(
-        result,
-        SchemaValue::Tuple {
-            elements: vec![
-                SchemaValue::Option {
-                    inner: Some(Box::new(SchemaValue::String("foo\n".to_string())))
-                },
-                SchemaValue::Option { inner: None },
-                SchemaValue::Option { inner: None },
-                SchemaValue::Option {
-                    inner: Some(Box::new(SchemaValue::String("baz\n".to_string())))
-                },
-                SchemaValue::Option {
-                    inner: Some(Box::new(SchemaValue::String("hello world".to_string())))
-                },
-            ]
-        }
-    );
+    let expected = schema_value(&(
+        Some("foo\n".to_string()),
+        None::<String>,
+        None::<String>,
+        Some("baz\n".to_string()),
+        Some("hello world".to_string()),
+    ));
+    assert_eq!(result, expected);
 
     Ok(())
 }
@@ -2607,16 +2648,13 @@ async fn resolve_components_from_name(
         .into_return_value()
         .ok_or_else(|| anyhow!("expected return value"))?;
 
-    assert_eq!(
-        result,
-        SchemaValue::Record {
-            fields: vec![
-                SchemaValue::Bool(true),
-                SchemaValue::Bool(true),
-                SchemaValue::Bool(false),
-            ]
-        }
-    );
+    // The component and the existing agent resolve by name; an agent that does not exist does not.
+    let expected = schema_value(&ResolveComponentResult {
+        component_found: true,
+        worker_found: true,
+        strict_worker_found: false,
+    });
+    assert_eq!(result, expected);
 
     Ok(())
 }
@@ -2672,7 +2710,7 @@ async fn agent_promise_await(
         )
     };
 
-    user.wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(10))
+    user.wait_for_status(&worker, AgentStatus::Suspended, STATUS_TIMEOUT)
         .await?;
 
     user.complete_promise(&worker.environment_id, &promise_id, b"hello".to_vec())
@@ -2717,7 +2755,7 @@ async fn stream_high_volume_log_output(deps: &EnvBasedTestDependencies) -> anyho
             {
                 break true;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await
+            sleep(SLOW_CONSUMER_DELAY).await
         }
     };
 
@@ -2767,27 +2805,19 @@ async fn worker_suspends_when_running_out_of_fuel(
 
     let received_http_posts = Arc::new(AtomicU64::new(0));
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let host_http_port = listener.local_addr().unwrap().port();
-
-    let http_server_task = tokio::spawn({
-        let received_http_posts = received_http_posts.clone();
-
-        async move {
-            let route = Router::new().route(
-                "/",
-                post(async move |headers: HeaderMap, body: Bytes| {
-                    received_http_posts.fetch_add(1, Ordering::AcqRel);
-                    let header = headers.get("X-Test").unwrap().to_str().unwrap();
-                    let body = String::from_utf8(body.to_vec()).unwrap();
-                    format!("response is {header} {body}")
-                }),
-            );
-
-            axum::serve(listener, route).await.unwrap();
-        }
-        .in_current_span()
-    });
+    let server = LocalHttpServer::serve_on_all_interfaces(Router::new().route(
+        "/",
+        post({
+            let received_http_posts = received_http_posts.clone();
+            async move |headers: HeaderMap, body: Bytes| {
+                received_http_posts.fetch_add(1, Ordering::AcqRel);
+                let header = headers.get("X-Test").unwrap().to_str().unwrap();
+                let body = String::from_utf8(body.to_vec()).unwrap();
+                format!("response is {header} {body}")
+            }
+        }),
+    ))
+    .await?;
 
     let component = user
         .component(&env.id, "golem_it_http_tests_release")
@@ -2795,8 +2825,7 @@ async fn worker_suspends_when_running_out_of_fuel(
         .store()
         .await?;
 
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), host_http_port.to_string());
+    let mut env = server.env();
     env.insert("RUST_BACKTRACE".to_string(), "full".to_string());
 
     let http_agent_id = agent_key!("HttpClient");
@@ -2806,7 +2835,7 @@ async fn worker_suspends_when_running_out_of_fuel(
     tokio::pin!(create);
     tokio::select! {
         result = &mut create => { result?; },
-        result = tokio::time::timeout(Duration::from_secs(30), async {
+        result = tokio::time::timeout(CREATE_TIMEOUT, async {
             while user.get_worker_metadata_opt(&agent_id).await?.is_none() {
                 tokio::task::yield_now().await;
             }
@@ -2827,7 +2856,7 @@ async fn worker_suspends_when_running_out_of_fuel(
         }
     });
 
-    user.wait_for_status(&agent_id, AgentStatus::Suspended, Duration::from_secs(10))
+    user.wait_for_status(&agent_id, AgentStatus::Suspended, STATUS_TIMEOUT)
         .await?;
 
     let http_post_count_1 = received_http_posts.load(Ordering::Acquire);
@@ -2835,14 +2864,14 @@ async fn worker_suspends_when_running_out_of_fuel(
 
     // just resuming the worker does not allow it finish running.
     user.resume(&agent_id, false).await?;
-    user.wait_for_status(&agent_id, AgentStatus::Suspended, Duration::from_secs(10))
+    user.wait_for_status(&agent_id, AgentStatus::Suspended, STATUS_TIMEOUT)
         .await?;
 
     let http_post_count_2 = received_http_posts.load(Ordering::Acquire);
     assert!((http_post_count_2 - http_post_count_1) < 5);
 
     invoker_task.abort();
-    http_server_task.abort();
+    drop(server);
 
     Ok(())
 }
@@ -2983,24 +3012,15 @@ async fn agent_update_constructor_signature(
     let mut result = HashSet::new();
     for agent_type in ["CounterAgent", "Caller", "NewCaller"] {
         let agent_type = AgentTypeName(agent_type.to_string());
-        let mut cursor = ScanCursor::default();
-        loop {
-            let (next_cursor, page) = user
-                .get_workers_metadata(
-                    &component.environment_id,
-                    &agent_type,
-                    None,
-                    cursor,
-                    2,
-                    true,
-                )
-                .await?;
-            result.extend(page.into_iter().filter_map(|agent| agent.canonical_key));
-            match next_cursor {
-                Some(next_cursor) => cursor = next_cursor,
-                None => break,
-            }
-        }
+        let pages = user
+            .agent_metadata_pages(&component.environment_id, &agent_type, None, 2, true)
+            .await?;
+        result.extend(
+            pages
+                .into_iter()
+                .flatten()
+                .filter_map(|agent| agent.canonical_key),
+        );
     }
 
     assert_eq!(
@@ -3060,7 +3080,7 @@ async fn deployment_invalidates_agent_resolution_cache(
         .await?;
 
     // Allow invalidation event to propagate through gRPC stream to worker-service cache
-    sleep(Duration::from_secs(1)).await;
+    sleep(INVALIDATION_PROPAGATION_WAIT).await;
 
     // Invoke CounterAgent.decrement() — this method only exists in v2.
     // If the cache were stale (still pointing to v1's component), the worker-service
@@ -3072,10 +3092,8 @@ async fn deployment_invalidates_agent_resolution_cache(
         .invoke_and_await_agent(&component, &agent_v2_id, "decrement", data_value!())
         .await?;
     // Counter starts at 0, decrement returns option::none
-    assert_eq!(
-        result_v2.into_return_value(),
-        Some(SchemaValue::Option { inner: None })
-    );
+    let expected = schema_value(&None::<u32>);
+    assert_eq!(result_v2.into_return_value(), Some(expected));
 
     Ok(())
 }
@@ -3116,23 +3134,17 @@ async fn worker_suspends_when_monthly_http_call_limit_exhausted(
     let (_, env) = user.app_and_env().await?;
 
     let received_http_posts = Arc::new(AtomicU64::new(0));
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let host_http_port = listener.local_addr().unwrap().port();
-
-    let http_server_task = tokio::spawn({
-        let received_http_posts = received_http_posts.clone();
-        async move {
-            let route = Router::new().route(
-                "/",
-                post(async move || {
-                    received_http_posts.fetch_add(1, Ordering::AcqRel);
-                    "ok"
-                }),
-            );
-            axum::serve(listener, route).await.unwrap();
-        }
-        .in_current_span()
-    });
+    let server = LocalHttpServer::serve_on_all_interfaces(Router::new().route(
+        "/",
+        post({
+            let received_http_posts = received_http_posts.clone();
+            async move || {
+                received_http_posts.fetch_add(1, Ordering::AcqRel);
+                "ok"
+            }
+        }),
+    ))
+    .await?;
 
     let component = user
         .component(&env.id, "golem_it_http_tests_release")
@@ -3140,12 +3152,14 @@ async fn worker_suspends_when_monthly_http_call_limit_exhausted(
         .store()
         .await?;
 
-    let mut env_vars = HashMap::new();
-    env_vars.insert("PORT".to_string(), host_http_port.to_string());
-
     let http_agent_id = agent_key!("HttpClient");
     let agent_id = user
-        .start_agent_with(&component.id, http_agent_id.clone(), env_vars, Vec::new())
+        .start_agent_with(
+            &component.id,
+            http_agent_id.clone(),
+            server.env(),
+            Vec::new(),
+        )
         .await?;
 
     // First `run` succeeds — consumes the 1 available HTTP call (remaining → 0).
@@ -3158,7 +3172,7 @@ async fn worker_suspends_when_monthly_http_call_limit_exhausted(
     user.invoke_agent(&component, &http_agent_id, "run", data_value!())
         .await?;
 
-    user.wait_for_status(&agent_id, AgentStatus::Suspended, Duration::from_secs(30))
+    user.wait_for_status(&agent_id, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
 
     let http_count = received_http_posts.load(Ordering::Acquire);
@@ -3169,7 +3183,7 @@ async fn worker_suspends_when_monthly_http_call_limit_exhausted(
         "expected at most 1 HTTP call before suspension, got {http_count}"
     );
 
-    http_server_task.abort();
+    drop(server);
 
     Ok(())
 }
@@ -3227,7 +3241,7 @@ async fn worker_suspends_when_monthly_rpc_call_limit_exhausted(
     user.invoke_agent(&component, &caller_id, "spawn_child", data_value!("second"))
         .await?;
 
-    user.wait_for_status(&agent_id, AgentStatus::Suspended, Duration::from_secs(30))
+    user.wait_for_status(&agent_id, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
 
     Ok(())

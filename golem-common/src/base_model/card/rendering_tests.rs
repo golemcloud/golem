@@ -651,7 +651,8 @@ fn permission_strategy() -> BoxedStrategy<PolymorphicPermissionPattern> {
                 SystemVerb::ImpersonateUser,
                 SystemVerb::ViewDefaultPlan,
                 SystemVerb::ViewAccountSummariesReport,
-                SystemVerb::ViewAccountCountsReport
+                SystemVerb::ViewAccountCountsReport,
+                SystemVerb::OverrideDeletionHold
             ]),
             Just(SystemResourcePattern).boxed()
         ),
@@ -674,7 +675,8 @@ fn permission_strategy() -> BoxedStrategy<PolymorphicPermissionPattern> {
                 AccountVerb::Update,
                 AccountVerb::Delete,
                 AccountVerb::SetPlan,
-                AccountVerb::ViewPlan
+                AccountVerb::ViewPlan,
+                AccountVerb::HoldDeletion
             ]),
             Just(AccountResourcePattern).boxed()
         ),
@@ -1121,5 +1123,53 @@ fn a_concrete_agent_owner_is_written_as_its_agent_id() {
             Ok(polymorphic),
             true,
         )
+    );
+}
+
+/// `verb_name` gives the verb in the card syntax, the same text that a rendered card shows.
+#[test]
+fn a_permission_target_names_its_class_and_verb_as_a_card_does() {
+    let network = PermissionTarget::Network(ClassPermissionTarget {
+        verb: Some(NetworkVerb::Connect),
+        owner: EmptyOwnerPattern,
+        resource: NetworkResourcePattern::Any,
+    });
+    let kv = PermissionTarget::Kv(ClassPermissionTarget {
+        verb: Some(KvVerb::Write),
+        owner: EnvironmentOwnerPattern::AnyEnvironments,
+        resource: KvResourcePattern::StoreKey {
+            store: "orders".to_string(),
+            key_pattern: "**".to_string(),
+        },
+    });
+    let tool = PermissionTarget::Tool(ClassPermissionTarget {
+        verb: Some(ToolVerb::Invoke),
+        owner: ToolOwnerPattern::AnyTools,
+        resource: ToolResourcePattern::AnyInvocation,
+    });
+    let agent = PermissionTarget::Agent(ClassPermissionTarget {
+        verb: Some(AgentVerb::UpdateRevision),
+        owner: AgentOwnerPattern::AccountAgents {
+            account: AccountEmail::new("owner@example.com"),
+        },
+        resource: AgentResourcePattern::Any,
+    });
+    let no_verb = PermissionTarget::Network(ClassPermissionTarget {
+        verb: None,
+        owner: EmptyOwnerPattern,
+        resource: NetworkResourcePattern::Any,
+    });
+
+    let names = [&network, &kv, &tool, &agent, &no_verb]
+        .map(|target| (target.class_name(), target.verb_name()));
+    assert_eq!(
+        names,
+        [
+            ("network", Some("connect")),
+            ("kv", Some("write")),
+            ("tool", Some("invoke")),
+            ("agent", Some("update-revision")),
+            ("network", None),
+        ]
     );
 }

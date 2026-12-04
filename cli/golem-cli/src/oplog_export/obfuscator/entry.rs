@@ -1362,18 +1362,14 @@ impl Walker<'_, '_> {
                     invocation_id.as_ref().map(|id| self.tok(id)),
                 )
                 .build(),
-            PublicOplogEntry::Jump(JumpParams { timestamp: _, jump })
-            | PublicOplogEntry::Revert(RevertParams {
+            PublicOplogEntry::Revert(RevertParams {
                 timestamp: _,
-                dropped_region: jump,
-            }) => {
-                let field = if matches!(entry, PublicOplogEntry::Jump(_)) {
-                    "jump"
-                } else {
-                    "droppedRegion"
-                };
-                Fields::new().add(field, oplog_region(jump)).build()
-            }
+                dropped_region,
+                restored_revision,
+            }) => Fields::new()
+                .add("droppedRegion", oplog_region(dropped_region))
+                .add("restoredRevision", number(restored_revision.get()))
+                .build(),
             PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
                 timestamp: _,
                 invocation,
@@ -1777,6 +1773,10 @@ impl Walker<'_, '_> {
                 .opt("resourceStartIndex", resource_start_index.as_ref().map(idx))
                 .add("spanFinished", self.span_finished(span_finished))
                 .build(),
+            PublicOplogEntry::SecretStandInCreated(SecretStandInCreatedParams {
+                timestamp: _,
+                secret,
+            }) => Fields::new().add("secret", self.tok(secret)).build(),
         };
         (body, provenance_unknown)
     }

@@ -149,7 +149,7 @@ pub(super) type HttpTrailersOutcome = Result<Option<HeaderMap>, ErrorCode>;
 
 /// Opens [`RuntimeStore::relays`](crate::worker::suspension::RuntimeStore::relays) on the Store
 /// of `store` while the result is held.
-fn relays<Ctx: WorkerCtx, U: Send + 'static>(
+pub(super) fn relays<Ctx: WorkerCtx, U: Send + 'static>(
     store: &mut Access<U, DurableP3<Ctx>>,
 ) -> Option<crate::worker::suspension::Relays> {
     let mut access = store.as_context_mut();

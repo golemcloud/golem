@@ -14,11 +14,12 @@
 
 //! End-to-end round-trip of the rich semantic schema types (Path, Url,
 //! Datetime, Duration, Quantity) through SDK -> REST -> executor -> oplog ->
-//! SDK, asserting canonical-encoding preservation (Task 30, item 4).
+//! SDK, asserting canonical-encoding preservation.
 
 use crate::Tracing;
 use anyhow::anyhow;
-
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::public_oplog_entry::{
     AgentInvocationFinishedParams, AgentInvocationStartedParams,
 };
@@ -27,9 +28,10 @@ use golem_common::model::oplog::{
     PublicOplogEntryWithIndex,
 };
 use golem_common::schema::{
-    Quantity, QuantityUnit, SchemaType, SchemaValue, TypeId, TypedSchemaValue,
+    Quantity, QuantityUnit, SchemaType, SchemaValue, TypeId, TypedSchemaValue, canonical,
 };
 use golem_common::{agent_key, data_value};
+use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, original_native_method_input};
 use std::path::PathBuf;
@@ -52,7 +54,6 @@ impl QuantityUnit for Bytes {
 }
 
 fn canonical_of(v: &SchemaValue) -> String {
-    use golem_common::schema::canonical;
     match v {
         SchemaValue::Path { path } => canonical::path::to_text(path).expect("path canonical"),
         SchemaValue::Url { url } => canonical::url::to_text(url).expect("url canonical"),
@@ -149,6 +150,20 @@ fn assert_round_trip(
     );
 }
 
+/// Invokes the echo `method` with `input` and returns the raw value it returned.
+async fn echo(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    component: &ComponentDto,
+    agent: &ParsedAgentKey,
+    method: &str,
+    input: TypedSchemaValue,
+) -> anyhow::Result<SchemaValue> {
+    user.invoke_and_await_agent(component, agent, method, input)
+        .await?
+        .into_return_value()
+        .ok_or_else(|| anyhow!("{method}: expected a return value"))
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -177,60 +192,50 @@ async fn rich_semantic_types_round_trip_preserves_canonical_encoding(
     let duration = Duration::from_nanos(93_784_005_006);
     let quantity = Quantity::<Bytes>::new(123, 1, "B").map_err(|e| anyhow!("{e:?}"))?;
 
-    let returned_path = user
-        .invoke_and_await_agent(
-            &component,
-            &parsed_agent_id,
-            "echo_path",
-            data_value!(path.clone()),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("echo_path: expected a return value"))?;
+    let returned_path = echo(
+        &user,
+        &component,
+        &parsed_agent_id,
+        "echo_path",
+        data_value!(path.clone()),
+    )
+    .await?;
 
-    let returned_url = user
-        .invoke_and_await_agent(
-            &component,
-            &parsed_agent_id,
-            "echo_url",
-            data_value!(url.clone()),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("echo_url: expected a return value"))?;
+    let returned_url = echo(
+        &user,
+        &component,
+        &parsed_agent_id,
+        "echo_url",
+        data_value!(url.clone()),
+    )
+    .await?;
 
-    let returned_datetime = user
-        .invoke_and_await_agent(
-            &component,
-            &parsed_agent_id,
-            "echo_datetime",
-            data_value!(datetime),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("echo_datetime: expected a return value"))?;
+    let returned_datetime = echo(
+        &user,
+        &component,
+        &parsed_agent_id,
+        "echo_datetime",
+        data_value!(datetime),
+    )
+    .await?;
 
-    let returned_duration = user
-        .invoke_and_await_agent(
-            &component,
-            &parsed_agent_id,
-            "echo_duration",
-            data_value!(duration),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("echo_duration: expected a return value"))?;
+    let returned_duration = echo(
+        &user,
+        &component,
+        &parsed_agent_id,
+        "echo_duration",
+        data_value!(duration),
+    )
+    .await?;
 
-    let returned_quantity = user
-        .invoke_and_await_agent(
-            &component,
-            &parsed_agent_id,
-            "echo_quantity",
-            data_value!(quantity.clone()),
-        )
-        .await?
-        .into_return_value()
-        .ok_or_else(|| anyhow!("echo_quantity: expected a return value"))?;
+    let returned_quantity = echo(
+        &user,
+        &component,
+        &parsed_agent_id,
+        "echo_quantity",
+        data_value!(quantity.clone()),
+    )
+    .await?;
 
     let oplog = user.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
 

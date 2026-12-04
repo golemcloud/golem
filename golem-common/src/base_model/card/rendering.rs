@@ -597,11 +597,18 @@ pub fn permission_class_metadata() -> Vec<PermissionClassMetadata> {
 
 macro_rules! render_verb {
     ($ty:ty { $($variant:ident => $name:literal),+ $(,)? }) => {
+        impl $ty {
+            /// The verb's name in the card syntax, for example `connect`.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+        }
+
         impl RenderFragment for $ty {
             fn render_fragment(&self) -> Result<String, String> {
-                Ok(match self {
-                    $(Self::$variant => $name,)+
-                }.to_string())
+                Ok(self.as_str().to_string())
             }
         }
 
@@ -623,9 +630,9 @@ render_verb!(KvVerb { Read => "read", Write => "write", Delete => "delete", List
 render_verb!(BlobVerb { Read => "read", Write => "write", Delete => "delete", List => "list" });
 render_verb!(RdbmsVerb { Query => "query", Mutate => "mutate", Unanalyzed => "unanalyzed" });
 render_verb!(CardVerb { Derive => "derive", Revoke => "revoke", Inspect => "inspect", Install => "install" });
-render_verb!(SystemVerb { CreateAccount => "create-account", ImpersonateUser => "impersonate-user", ViewDefaultPlan => "view-default-plan", ViewAccountSummariesReport => "view-account-summaries-report", ViewAccountCountsReport => "view-account-counts-report" });
+render_verb!(SystemVerb { CreateAccount => "create-account", ImpersonateUser => "impersonate-user", ViewDefaultPlan => "view-default-plan", ViewAccountSummariesReport => "view-account-summaries-report", ViewAccountCountsReport => "view-account-counts-report", OverrideDeletionHold => "override-deletion-hold" });
 render_verb!(PlanVerb { View => "view", Create => "create", Update => "update" });
-render_verb!(AccountVerb { View => "view", Update => "update", Delete => "delete", SetPlan => "set-plan", ViewPlan => "view-plan" });
+render_verb!(AccountVerb { View => "view", Update => "update", Delete => "delete", SetPlan => "set-plan", ViewPlan => "view-plan", HoldDeletion => "hold-deletion" });
 render_verb!(AccountUsageVerb { View => "view", Update => "update" });
 render_verb!(AccountTokenVerb { View => "view", Create => "create", Delete => "delete" });
 render_verb!(AccountPluginVerb { View => "view", Register => "register", Delete => "delete", Restore => "restore" });
@@ -643,6 +650,7 @@ render_verb!(EnvironmentMcpDeploymentVerb { View => "view", Create => "create", 
 render_verb!(EnvironmentAgentSecretVerb { View => "view", Create => "create", Update => "update", Delete => "delete", Restore => "restore" });
 render_verb!(EnvironmentResourceDefinitionVerb { View => "view", Create => "create", Update => "update", Delete => "delete", Restore => "restore" });
 render_verb!(EnvironmentRetryPolicyVerb { View => "view", Create => "create", Update => "update", Delete => "delete", Restore => "restore" });
+render_verb!(EnvironmentVolumeVerb { View => "view", Create => "create", Update => "update", Delete => "delete" });
 render_verb!(ComponentVerb { View => "view", Create => "create", Update => "update", Delete => "delete" });
 render_verb!(AccountOauth2IdentityVerb { View => "view", Link => "link", Unlink => "unlink" });
 render_verb!(EnvironmentInitialFilesVerb { View => "view", Update => "update", Delete => "delete", List => "list" });
@@ -967,6 +975,7 @@ render_environment_named_resource!(
     EnvironmentRetryPolicyResourcePattern,
     EnvironmentKvBucketResourcePattern,
     EnvironmentBlobBucketResourcePattern,
+    EnvironmentVolumeResourcePattern,
 );
 
 impl RenderFragment for EnvironmentToolGrantResourcePattern {

@@ -261,7 +261,7 @@ const KINDS = {
   AgentInvocationSettled: ['INVOKE SETTLED', 'invocation', 1],
   PendingAgentInvocation: ['ENQUEUED', 'invocation', 1], CancelPendingInvocation: ['CANCEL INVOCATION', 'invocation', 1],
   Suspend: ['SUSPEND', 'lifecycle', 1], Error: ['ERROR', 'error', 1], RecoverySucceeded: ['RECOVERY SUCCEEDED', 'lifecycle', 1],
-  Jump: ['JUMP', 'lifecycle', 1], Interrupted: ['INTERRUPTED', 'lifecycle', 1],
+  Interrupted: ['INTERRUPTED', 'lifecycle', 1],
   Exited: ['EXITED', 'lifecycle', 1], Restart: ['RESTART', 'lifecycle', 1], Resumed: ['RESUMED', 'lifecycle', 1],
   Revert: ['REVERT', 'lifecycle', 1], GrowMemory: ['GROW MEMORY', 'lifecycle', 1],
   MemorySizeReconciled: ['MEMORY SIZE RECONCILED', 'lifecycle', 1],
@@ -403,7 +403,7 @@ const bytesText = v => EXPORT ? (numOf(v) != null ? fmtBytes(numOf(v)) : '–') 
 // keeps its report node. A wrapper record becomes an object and a wrapper case with a kept case
 // `{ type: <case>, …payload fields }`; `$payload` names the field of a payload that is no record.
 const EXPORT_WRAPPERS = {
-  invocation: { snapshot: {} }, result: { result: { $payload: 'result' }, snapshot: {} }, durableFunctionType: {}, jump: {}, droppedRegion: {},
+  invocation: { snapshot: {} }, result: { result: { $payload: 'result' }, snapshot: {} }, durableFunctionType: {}, droppedRegion: {},
   plugin: {}, policy: {}, spanFinished: {}, snapshotAssistedDetails: {}, description: {}, event: {}, data: {}, snapshot: {},
 };
 function wrapFields(fields, table) {
@@ -769,7 +769,6 @@ function summary(e) {
     case 'PendingAgentInvocation': { const inv = p.invocation; const inp = invocationInput(inv); return [span('fn', invocationName(inv)), inp ? span('val', '(' + typedText(inp, 100) + ')') : null, span('val', ' · queued')]; }
     case 'CancelPendingInvocation': return [span('val', 'invocation id ' + (EXPORT ? fieldText(p.invocationId) : (p.invocationId && p.invocationId.value || p.invocationId)))];
     case 'Error': return [span('err', (p.kind || '') + ': ' + (EXPORT ? fieldText(p.error, 200) : trunc(String(p.error || ''), 200))), span('val', ` · retry from #${idxOf(p.retryFrom)}` + (e.attempt ? ` · attempt ${e.attempt}` : ''))];
-    case 'Jump': return [span('val', `replay skips #${idxOf(p.jump.start)} … #${idxOf(p.jump.end)}`)];
     case 'Revert': return [span('val', `dropped #${idxOf(p.droppedRegion.start)} … #${idxOf(p.droppedRegion.end)} · reverted to #${idxOf(p.droppedRegion.start) - 1}`)];
     case 'BeginRemoteTransaction': return [span('val', 'transaction ' + (EXPORT ? fieldText(p.transactionId) : (p.transactionId && p.transactionId.value || p.transactionId)))];
     case 'PreCommitRemoteTransaction': case 'PreRollbackRemoteTransaction': case 'CommittedRemoteTransaction': case 'RolledBackRemoteTransaction': return [span('val', 'begin #' + idxOf(p.beginIndex))];
@@ -870,10 +869,10 @@ function buildTree(entries, extraDropped) {
     if (n) nodeOf.set(e.index, n);
   }
   if (invocation) invocation.unfinished = true;
-  // Dropped regions from Jump / Revert entries, plus the regions the agent metadata reports
-  // (needed in live mode, where the Jump or Revert entry may lie outside the loaded window).
+  // Dropped regions from Revert entries, plus the regions the agent metadata reports
+  // (needed in live mode, where the Revert entry may lie outside the loaded window).
   const dropped = [...(extraDropped || [])];
-  for (const e of entries) { const p = e.entry; if (e.type === 'Jump' && p.jump) dropped.push([idxOf(p.jump.start), idxOf(p.jump.end), e.index]); if (e.type === 'Revert' && p.droppedRegion) dropped.push([idxOf(p.droppedRegion.start), idxOf(p.droppedRegion.end), e.index]); }
+  for (const e of entries) { const p = e.entry; if (e.type === 'Revert' && p.droppedRegion) dropped.push([idxOf(p.droppedRegion.start), idxOf(p.droppedRegion.end), e.index]); }
   if (dropped.length) for (const e of entries) for (const [s, en, by] of dropped) if (e.index >= s && e.index <= en) { e.dropped = by; break; }
   // Revision dividers.
   let rev = null;
@@ -1173,9 +1172,9 @@ function renderSidebar() {
   const m = state.meta;
   ab.append(h('h3', null, 'source'), EXPORT ? tbl([['mode', LIVE ? 'live export (obfuscated pages served by golem-cli)' : 'export (obfuscated report)'], ['agent', m.agentId || ''], ['generated', m.generatedAt ? fmtDate(Date.parse(m.generatedAt)) : ''], ['cli version', m.cliVersion || '']]) : tbl([['mode', LIVE ? 'live (served by golem-cli, loads pages through the API)' : 'static (entries embedded in the page)'], ['agent', m.agentId || ''], ['component', m.componentName || ''], ['component id', m.componentId || ''], ['generated', m.generatedAt ? fmtDate(Date.parse(m.generatedAt)) : ''], ['cli version', m.cliVersion || ''], ['--from', m.from != null ? m.from : '–'], ['--query', m.query || '–']]),
     h('h3', null, 'legend'), h('div', null, CATEGORIES.map(c => h('div', { style: 'margin:2px 0' }, h('span', { class: 'badge', style: `--c:${catColor(c)}` }, c), ' ', h('span', { class: 'muted' }, LEGEND[c])))),
-    h('h3', null, 'notes'), h('div', { class: 'muted' }, 'Hint entries are not consumed during replay. Entries struck through lie in a region skipped by a JUMP or dropped by a REVERT. A START row is merged with its END / CANCELLED entry; expand it to see stream frames, the end entry and completion markers. Entries executed by a tool entity are nested under the tool invocation.'));
+    h('h3', null, 'notes'), h('div', { class: 'muted' }, 'Hint entries are not consumed during replay. Entries struck through lie in a dropped or skipped region. A START row is merged with its END / CANCELLED entry; expand it to see stream frames, the end entry and completion markers. Entries executed by a tool entity are nested under the tool invocation.'));
 }
-const LEGEND = { invocation: 'agent invocations: start, finish, queue', host: 'durable host calls and their completions', error: 'failures and retries', log: 'stdout, stderr and structured logs', region: 'remote transactions', lifecycle: 'create, suspend, restart, jump, exit', update: 'component updates', snapshot: 'state and filesystem snapshots', resource: 'resource instances', plugin: 'plugins and oplog processors', retry: 'retry policies', card: 'permission cards and wallet', stream: 'durable streams' };
+const LEGEND = { invocation: 'agent invocations: start, finish, queue', host: 'durable host calls and their completions', error: 'failures and retries', log: 'stdout, stderr and structured logs', region: 'remote transactions', lifecycle: 'create, suspend, restart, exit', update: 'component updates', snapshot: 'state and filesystem snapshots', resource: 'resource instances', plugin: 'plugins and oplog processors', retry: 'retry policies', card: 'permission cards and wallet', stream: 'durable streams' };
 
 // ---------------------------------------------------------------------------
 // Loading data.

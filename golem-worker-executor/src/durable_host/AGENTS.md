@@ -127,7 +127,8 @@ RPC preparation does not acquire target execution capacity. An execution-needing
 invocation durably enqueues its acceptance prefix before reporting acceptance, and caller
 cancellation must not split that prefix. Settled read-only cache hits and coalesced followers do
 not persist a separate invocation, result, or alias; only the miss owner follows normal durable
-admission. Ephemeral targets are fail-stop; do not build resumption for them.
+admission. A trigger returns a handle that observes its invocation by ID, so it admits with
+`requires_own_record`, which skips the cache hit and keeps the read-only classification. Ephemeral targets are fail-stop; do not build resumption for them.
 
 Owned asynchronous RPC operations register with the owner's suspension coordinator when the
 operation starts, including before the guest consumes the result. Their passive remote waits
@@ -264,7 +265,10 @@ rather than replaced by a recorded result.
 
 Snapshot save/load runs in snapshotting mode (`durability_is_suppressed` ==
 `snapshotting_mode`): durable calls neither append nor consume entries (`DurableCallSession` with
-`persisted: false`). Snapshot admission is governed by `SnapshotBoundaryConditions`; do not add
+`persisted: false`). For now, both hooks run read-only (`read_only_method` of `save-snapshot`
+and `load-snapshot`), so write calls and the tool-attachment constructors are refused before they
+open or create anything. This is an interim restriction, not the permanent contract of the hooks;
+until it changes, do not add write paths for snapshotting mode. Snapshot admission is governed by `SnapshotBoundaryConditions`; do not add
 parallel boundary predicates.
 Automatic snapshots are revision-scoped baselines chosen at instance creation
 (`worker/snapshot_selection.rs`): the last usable entry, else the previous usable entry that the

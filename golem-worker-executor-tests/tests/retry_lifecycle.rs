@@ -20,6 +20,7 @@ use golem_common::model::{
 };
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::within;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start_with_overrides,
@@ -312,13 +313,18 @@ async fn interrupt_worker_during_delayed_recovery_retry(
         .wait_for_status(&worker_id, AgentStatus::Retrying, Duration::from_secs(20))
         .await?;
 
-    tokio::time::timeout(Duration::from_secs(5), executor.interrupt(&worker_id)).await??;
+    within(
+        Duration::from_secs(5),
+        "the interrupt",
+        executor.interrupt(&worker_id),
+    )
+    .await??;
 
     executor
         .wait_for_status(&worker_id, AgentStatus::Interrupted, Duration::from_secs(5))
         .await?;
 
-    let result = tokio::time::timeout(Duration::from_secs(5), invocation).await??;
+    let result = within(Duration::from_secs(5), "the invocation", invocation).await??;
     assert!(result.is_err());
     assert!(
         result
@@ -479,12 +485,17 @@ async fn delete_worker_during_delayed_recovery_retry(
         .wait_for_status(&worker_id, AgentStatus::Retrying, Duration::from_secs(20))
         .await?;
 
-    tokio::time::timeout(Duration::from_secs(5), executor.delete_worker(&worker_id)).await??;
+    within(
+        Duration::from_secs(5),
+        "the delete",
+        executor.delete_worker(&worker_id),
+    )
+    .await??;
 
     let metadata = executor.get_worker_metadata(&worker_id).await;
     assert!(metadata.is_err());
 
-    let _ = tokio::time::timeout(Duration::from_secs(5), invocation).await??;
+    let _ = within(Duration::from_secs(5), "the invocation", invocation).await??;
 
     Ok(())
 }

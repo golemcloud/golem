@@ -64,12 +64,16 @@ rewinding a cursor.
   background work, and an input still open at the drain's end ends consumer-cancelled before
   `Settled`. Session completion waits for every input terminal, including forwarded inputs.
   Snapshot save and load (including a manual update's), oplog-processor
-  batches and external-tool invocations keep the settled path: they settle their active
+  batches and, on a serial agent, external-tool invocations keep the settled path: they settle their active
   durable-call work before their terminal (`tail_work.rs`) and write no `Settled`. Methods whose
   declared result type contains a stream keep the settled path on a serial agent; on an
   agent that is not serial they run in the busy period and record their terminal after their own
   work, the materialization of their result and the settlement of their own schema producers
-  (`InFlightPhase::Draining`, `Materializing`), and write no `Settled` either. A
+  (`InFlightPhase::Draining`, `Materializing`), and write no `Settled` either. External-tool
+  invocations do the same on an agent that is not serial: they run in the busy period under the
+  running bound, and after the tool's body returned they wait for their own work, end their tool
+  parent and record their terminal. Only snapshot save and load and oplog-processor batches run
+  alone there. A
   failure during the drain never replaces the recorded result: a trap reconstructs under the retry
   policy, and an interrupt or suspension stops the agent until it resumes and reconstructs; giving
   up fails the agent and the queued invocations, an interrupt fails the queued invocations, and
@@ -158,3 +162,13 @@ from the stopped oplog, skipping regions that earlier reverts dropped, and rejec
 stale unless it equals the authorized one. A repeated dispatch of a resolution that already
 applied (the last `Revert` drops everything after the cut, and no invocation started after it)
 succeeds without writing.
+
+## Never-live agents
+
+A never-live agent (`AgentStatusRecord::never_live`) starts only for a pending update and never
+publishes Live. Do not add a start, wake or recovery path that skips `may_start()` or
+`Worker::stop_marked_unless_update_pending`. A never-live agent executes a durable call only if
+its function type is `ReadLocal` and it is not `Custom` (`durable_host/never_live/mod.rs::admits`);
+give a new function `ReadLocal` only if it writes nothing and reaches no peer. Every new guest import or host-side effect that has no durable call is
+either a native peer boundary, which calls `refuse_native_peer_effect` before the native call,
+or has no peer effect. Mark which in the change.

@@ -21,6 +21,7 @@ use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::{agent_key, data_value};
+use golem_test_framework::benchmark::languages::ALL_LANGUAGES;
 use golem_test_framework::benchmark::{
     Benchmark, BenchmarkRecorder, BenchmarkResultValue, RunConfig,
 };
@@ -32,7 +33,7 @@ use indoc::indoc;
 use std::sync::Mutex;
 use tracing::{Instrument, Level, info};
 
-pub struct DurabilityOverhead {
+pub struct DurabilityOverhead<const SDK: usize = 0> {
     config: RunConfig,
 }
 
@@ -51,12 +52,19 @@ pub struct DurabilityOverheadIterationContext {
 }
 
 #[async_trait]
-impl Benchmark for DurabilityOverhead {
+impl<const SDK: usize> Benchmark for DurabilityOverhead<SDK> {
     type BenchmarkContext = DurabilityOverheadBenchmarkContext;
     type IterationContext = DurabilityOverheadIterationContext;
 
     fn name() -> &'static str {
-        "durability-overhead"
+        [
+            "durability-overhead",
+            "durability-overhead-ts",
+            "durability-overhead-effect",
+            "durability-overhead-scala",
+            "durability-overhead-moonbit",
+            "durability-overhead-go",
+        ][SDK]
     }
 
     fn description() -> &'static str {
@@ -114,23 +122,23 @@ impl Benchmark for DurabilityOverhead {
 
         info!("Registering component");
         let durable_component = user
-            .component(&env.id, "benchmark_agent_rust_release")
-            .name("benchmark:agent-rust")
+            .component(&env.id, ALL_LANGUAGES[SDK].fixture)
+            .name(ALL_LANGUAGES[SDK].component)
             .store()
             .await
             .unwrap();
 
         for n in 0..self.config.size {
             durable_persistent_agent_ids.push(agent_key!(
-                "RustBenchmarkAgent",
+                ALL_LANGUAGES[SDK].agent_type,
                 format!("test-{n}-persistent")
             ));
             ephemeral_agent_ids.push(agent_key!(
-                "RustEphemeralBenchmarkAgent",
+                ALL_LANGUAGES[SDK].ephemeral_agent_type(),
                 format!("test-{n}-ephemeral")
             ));
             durable_persistent_commit_agent_ids.push(agent_key!(
-                "RustBenchmarkAgent",
+                ALL_LANGUAGES[SDK].agent_type,
                 format!("test-{n}-persistent-commit")
             ));
         }
@@ -210,7 +218,7 @@ impl Benchmark for DurabilityOverhead {
                         &user_clone,
                         &context.component,
                         agent_id,
-                        "oplog_heavy",
+                        ALL_LANGUAGES[SDK].method_name("oplog_heavy"),
                         data_value!(length, false),
                     )
                     .await
@@ -240,7 +248,7 @@ impl Benchmark for DurabilityOverhead {
                         &user_clone,
                         &context.component,
                         agent_id,
-                        "oplog_heavy",
+                        ALL_LANGUAGES[SDK].method_name("oplog_heavy"),
                         data_value!(length, false),
                     )
                     .await?;
@@ -277,7 +285,7 @@ impl Benchmark for DurabilityOverhead {
                         &user_clone,
                         &context.component,
                         agent_id,
-                        "oplog_heavy",
+                        ALL_LANGUAGES[SDK].method_name("oplog_heavy"),
                         data_value!(length, true),
                     )
                     .await

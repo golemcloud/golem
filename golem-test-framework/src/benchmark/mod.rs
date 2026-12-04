@@ -15,6 +15,7 @@
 mod comparison;
 mod config;
 mod invocation_error;
+pub mod languages;
 mod results;
 pub mod storage_metrics;
 #[cfg(test)]
@@ -114,6 +115,41 @@ impl BenchmarkRecorder {
             self.failure(&error.phase, error.message.clone());
         }
     }
+
+    pub fn non_measurement(&self, key: &ResultKey, status: NonMeasurement) {
+        assert!(
+            !status.reason().trim().is_empty(),
+            "a non-measurement requires a reason"
+        );
+        let mut state = self.state.lock().unwrap();
+        state.durations.remove(key);
+        state.counts.remove(key);
+        if let NonMeasurement::Invalid { reason } = &status {
+            state.failure(key, reason.clone());
+        }
+        state.non_measurements.insert(key.clone(), status);
+    }
+
+    pub fn non_measurements(&self) -> HashMap<ResultKey, NonMeasurement> {
+        self.state.lock().unwrap().non_measurements.clone()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status")]
+pub enum NonMeasurement {
+    #[serde(rename = "n/a")]
+    NotApplicable { reason: String },
+    #[serde(rename = "invalid")]
+    Invalid { reason: String },
+}
+
+impl NonMeasurement {
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::NotApplicable { reason } | Self::Invalid { reason } => reason,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -122,6 +158,7 @@ pub struct BenchmarkRecorderState {
     counts: HashMap<ResultKey, Vec<u64>>,
     failures: HashMap<ResultKey, Vec<String>>,
     invalid_reasons: Vec<InvalidReason>,
+    non_measurements: HashMap<ResultKey, NonMeasurement>,
 }
 
 impl Default for BenchmarkRecorderState {
@@ -137,14 +174,23 @@ impl BenchmarkRecorderState {
             counts: HashMap::new(),
             failures: HashMap::new(),
             invalid_reasons: Vec::new(),
+            non_measurements: HashMap::new(),
         }
     }
 
     pub fn count(&mut self, key: &ResultKey, value: u64) {
+        assert!(
+            !self.non_measurements.contains_key(key),
+            "cannot measure an unavailable series"
+        );
         self.counts.entry(key.clone()).or_default().push(value);
     }
 
     pub fn duration(&mut self, key: &ResultKey, value: Duration) {
+        assert!(
+            !self.non_measurements.contains_key(key),
+            "cannot measure an unavailable series"
+        );
         self.durations.entry(key.clone()).or_default().push(value);
     }
 

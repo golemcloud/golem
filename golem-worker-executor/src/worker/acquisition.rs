@@ -126,6 +126,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         status: &AgentStatusRecord,
     ) -> Result<(), WorkerExecutorError> {
         match &status.status {
+            // A never-live fork copies the status of its source. It refuses work because of its
+            // mark, not because of the failure or exit of the source.
+            AgentStatus::Failed | AgentStatus::Exited if status.never_live => {
+                Err(WorkerExecutorError::AgentNeverLive {
+                    agent_id: owned_agent_id.agent_id,
+                })
+            }
             AgentStatus::Failed => {
                 // An unreadable history gives its read error, not a prior failure.
                 let error_and_retry_count =
@@ -943,7 +950,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             )
                             .into()),
                         };
-                        if published.is_ok() {
+                        // A never-live agent runs no stream maintenance: it would send
+                        // cancellations and append repairs.
+                        if published.is_ok() && !worker.never_live() {
                             Self::start_durable_stream_attachment_reconciler(&worker);
                         }
                         drop(instance);
@@ -1317,6 +1326,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if let Some(agent_id) = worker.owner_context.agent()
             && last_oplog_idx <= OplogIndex::from_u64(2)
             && !reconstructed_ephemeral
+            && !worker.initial_worker_metadata.last_known_status.never_live
         {
             let create_request = &worker.initial_worker_metadata.create_request;
             let invocation_context = create_request.invocation_context();
@@ -1667,7 +1677,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let active_plugins = if let Some(tool) = &new_owner.standalone_tool {
                     tool.activation
                         .processor_plugins()
-                        .map(|plugin| plugin.environment_plugin_grant_id)
+                        .map(|plugin| plugin.installation_id)
                         .collect()
                 } else {
                     component
@@ -1675,7 +1685,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         .owner_plugins(owner_kind, agent_id.as_ref().map(|agent| &agent.agent_type))
                         .unwrap_or_default()
                         .iter()
-                        .map(|plugin| plugin.environment_plugin_grant_id)
+                        .map(|plugin| plugin.installation_id)
                         .collect()
                 };
                 // Note: Keep this in sync with the logic in crate::services::worker::WorkerService::get

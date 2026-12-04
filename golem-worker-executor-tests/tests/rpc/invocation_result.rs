@@ -14,6 +14,7 @@
 
 use super::*;
 use golem_common::model::oplog::{FinishedResult, OplogEntry};
+use golem_schema::proto::golem::schema::SchemaValueStreamReference;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
@@ -56,14 +57,15 @@ async fn start_input(
     let start = InvocationRequest {
         request: Some(invocation_request::Request::Start(InvocationStart {
             allow_streams: true,
-            target: Some(crate::agent::id_target(agent)),
+            target: Some(golem_test_framework::dsl::invocation_session::id_target(
+                agent,
+            )),
             method_name: Some(method.into()),
             input: Some(golem_schema::proto::golem::schema::SchemaValue {
                 value: Some(schema_value::Value::RecordValue(RecordValue { fields })),
             }),
             request_key: Some(
-                InvocationRequestKey::external(executor.auth_ctx().idempotency_scope(), Some(&key))
-                    .into(),
+                InvocationRequestKey::external(executor.idempotency_scope(), Some(&key)).into(),
             ),
             idempotency_key: Some(key.into()),
             auth_ctx: Some(executor.auth_ctx().into()),
@@ -637,7 +639,7 @@ async fn a_producer_trap_preserves_the_early_value_and_lookup_reports_failure_af
         .await?;
     let key = agent_key!("StreamingRpcTarget", "producer-trap-after-result");
     let agent = executor.start_agent(&component.id, key.clone()).await?;
-    let (_state, requests, mut responses) = open_invocation_session(
+    let mut session = open_invocation_session(
         &executor,
         &component,
         &key,
@@ -646,7 +648,7 @@ async fn a_producer_trap_preserves_the_early_value_and_lookup_reports_failure_af
     )
     .await?;
     loop {
-        let response = responses.message().await?.unwrap();
+        let response = session.message().await?.unwrap();
         if let Some(invocation_response::Response::Result(result)) = response.response {
             let Some(invocation_session_result::Result::MethodResult(value)) = result.result else {
                 anyhow::bail!("{result:?}");
@@ -689,8 +691,7 @@ async fn a_producer_trap_preserves_the_early_value_and_lookup_reports_failure_af
         Ok(())
     };
     validate(&executor).await?;
-    drop(responses);
-    drop(requests);
+    drop(session);
     executor.shutdown_and_wait_for_invocation_loops().await?;
     drop(executor);
     let executor = start(deps, &context).await?;
@@ -1000,7 +1001,9 @@ async fn session_delete_preserves_the_early_result_and_its_terminal_after_restar
             }),
             creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
             invocation: Some(InvocationStart {
-                target: Some(crate::agent::id_target(&agent)),
+                target: Some(golem_test_framework::dsl::invocation_session::id_target(
+                    &agent,
+                )),
                 environment_id: Some(component.environment_id.into()),
                 auth_ctx: Some(AuthCtx::System.into()),
                 component_owner_account_id: Some(component.account_id.into()),
@@ -1199,7 +1202,9 @@ async fn a_retained_input_slot_rejects_appends_after_drain_or_existing_slot_dele
                 }),
                 creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
                 invocation: Some(InvocationStart {
-                    target: Some(crate::agent::id_target(&agent)),
+                    target: Some(golem_test_framework::dsl::invocation_session::id_target(
+                        &agent,
+                    )),
                     environment_id: Some(component.environment_id.into()),
                     auth_ctx: Some(AuthCtx::System.into()),
                     component_owner_account_id: Some(component.account_id.into()),

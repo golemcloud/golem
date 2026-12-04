@@ -851,6 +851,8 @@ pub struct BenchmarkSuiteResult {
     #[serde(deserialize_with = "deserialize_schema_version")]
     pub schema_version: u32,
     pub harness_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_selection: Option<super::languages::SdkSelection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partitions: Vec<BenchmarkPartition>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1059,6 +1061,7 @@ impl BenchmarkSuiteResult {
         Self {
             schema_version: 2,
             harness_version: HARNESS_VERSION,
+            sdk_selection: None,
             partitions: vec![],
             suite_fingerprint: None,
             suite: suite.to_string(),
@@ -1091,6 +1094,18 @@ impl BenchmarkSuiteResult {
         partials: Vec<Self>,
     ) -> anyhow::Result<Self> {
         use anyhow::{bail, ensure};
+        let first = partials
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("no partial results"))?;
+        let fingerprint = suite.fingerprint();
+        let selected;
+        let suite = if let Some(selection) = &first.sdk_selection {
+            selection.validate()?;
+            selected = suite.select_sdks(selection);
+            &selected
+        } else {
+            suite
+        };
         suite.validate_entry_names()?;
         let mut expected = BTreeMap::new();
         let mut expected_partitions = BTreeSet::new();
@@ -1116,9 +1131,6 @@ impl BenchmarkSuiteResult {
                 );
             }
         }
-        let first = partials
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("no partial results"))?;
         first
             .source
             .as_ref()
@@ -1132,7 +1144,6 @@ impl BenchmarkSuiteResult {
         merged.results.clear();
         merged.partitions.clear();
         merged.environment.clear();
-        let fingerprint = suite.fingerprint();
         let mut seen_partitions = BTreeSet::new();
         let mut seen_entries = BTreeSet::new();
         let mut artifacts = first
@@ -1140,6 +1151,10 @@ impl BenchmarkSuiteResult {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("partial results require artifact provenance"))?;
         for partial in &partials {
+            ensure!(
+                partial.sdk_selection == first.sdk_selection,
+                "SDK selection mismatch"
+            );
             ensure!(
                 partial.schema_version == 2 && partial.harness_version == first.harness_version,
                 "schema or harness mismatch"
@@ -1280,6 +1295,9 @@ impl BenchmarkSuiteResult {
                         "incomplete iteration evidence for {}",
                         entry.name
                     );
+                    for iteration in &result.iteration_results {
+                        iteration.validate()?;
+                    }
                 }
                 merged.results.push(entry.clone());
             }
@@ -1318,6 +1336,7 @@ impl BenchmarkSuiteResult {
                     && input.source == first.source
                     && input.artifacts == first.artifacts
                     && input.runner == first.runner
+                    && input.sdk_selection == first.sdk_selection
                     && input.suite == first.suite,
                 "iteration source, harness or artifact mismatch"
             );
@@ -1703,12 +1722,38 @@ pub struct IterationResult {
     pub index: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub invalid_reasons: Vec<InvalidReason>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub non_measurements: HashMap<ResultKey, super::NonMeasurement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
     /// Durations in milliseconds, matching the aggregate duration encoding.
     pub duration_samples: HashMap<ResultKey, Vec<f64>>,
     pub count_samples: HashMap<ResultKey, Vec<u64>>,
     pub failures: HashMap<ResultKey, Vec<String>>,
+}
+
+impl IterationResult {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for (key, status) in &self.non_measurements {
+            anyhow::ensure!(
+                !status.reason().trim().is_empty(),
+                "non-measurement requires a reason"
+            );
+            anyhow::ensure!(
+                !self.duration_samples.contains_key(key) && !self.count_samples.contains_key(key),
+                "non-measurement cannot contain numeric samples"
+            );
+            if matches!(status, super::NonMeasurement::Invalid { .. }) {
+                anyhow::ensure!(
+                    self.failures
+                        .get(key)
+                        .is_some_and(|failures| !failures.is_empty()),
+                    "invalid measurement requires failure evidence"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 impl BenchmarkRunResult {
@@ -1784,6 +1829,7 @@ impl BenchmarkRunResult {
         self.iteration_results.push(IterationResult {
             index,
             invalid_reasons: recorder.invalid_reasons(),
+            non_measurements: recorder.non_measurements(),
             skipped: None,
             duration_samples: recorder
                 .durations()
@@ -1809,6 +1855,7 @@ impl BenchmarkRunResult {
             .extend((0..iterations).map(|index| IterationResult {
                 index,
                 invalid_reasons: Vec::new(),
+                non_measurements: HashMap::new(),
                 skipped: Some(reason.to_string()),
                 duration_samples: HashMap::new(),
                 count_samples: HashMap::new(),
@@ -1826,6 +1873,7 @@ mod tests {
         BenchmarkSuiteResult {
             schema_version: 2,
             harness_version: HARNESS_VERSION,
+            sdk_selection: None,
             partitions: vec![],
             suite_fingerprint: None,
             suite: "CI".to_string(),
@@ -2062,6 +2110,69 @@ mod tests {
             parsed.failures[&ResultKey::primary("invocation")].samples,
             vec!["status 503 for http://x: overloaded"]
         );
+    }
+
+    #[test]
+    fn unavailable_series_retain_reasons_and_never_contribute_samples() {
+        use super::super::NonMeasurement;
+        let key = ResultKey::primary("invocation");
+        let recorder = BenchmarkRecorder::new();
+        recorder.duration(&key, Duration::from_millis(7));
+        recorder.non_measurement(
+            &key,
+            NonMeasurement::Invalid {
+                reason: "wrong CPU result".into(),
+            },
+        );
+        let invalid_reason = InvalidReason::Authentication {
+            route: "/anonymous".into(),
+            status: 403,
+        };
+        recorder.invalidate(invalid_reason.clone());
+        let mut result = BenchmarkRunResult::new(run_config());
+        result.add_iteration(0, recorder);
+        let recorder = BenchmarkRecorder::new();
+        recorder.non_measurement(
+            &key,
+            NonMeasurement::NotApplicable {
+                reason: "no HTTP mount".into(),
+            },
+        );
+        result.add_iteration(1, recorder);
+        result.keep_primary_only();
+        result.drop_zero_counts(false);
+        result.drop_details();
+        let mut parsed: BenchmarkRunResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert!(parsed.duration_results.is_empty());
+        assert!(parsed.count_results.is_empty());
+        assert_eq!(parsed.failure_count(), 1);
+        assert_eq!(parsed.invalid_reasons, vec![invalid_reason.clone()]);
+        assert_eq!(
+            parsed.iteration_results[0].invalid_reasons,
+            vec![invalid_reason]
+        );
+        assert!(parsed.iteration_results[1].invalid_reasons.is_empty());
+        assert_eq!(
+            parsed.iteration_results[0].non_measurements[&key].reason(),
+            "wrong CPU result"
+        );
+        assert_eq!(
+            parsed.iteration_results[1].non_measurements[&key].reason(),
+            "no HTTP mount"
+        );
+        for iteration in &parsed.iteration_results {
+            iteration.validate().unwrap();
+        }
+        parsed.iteration_results[1]
+            .duration_samples
+            .insert(key.clone(), vec![0.0]);
+        assert!(parsed.iteration_results[1].validate().is_err());
+        parsed.iteration_results[1].duration_samples.clear();
+        parsed.iteration_results[1]
+            .non_measurements
+            .insert(key, NonMeasurement::NotApplicable { reason: " ".into() });
+        assert!(parsed.iteration_results[1].validate().is_err());
     }
 
     #[test]
@@ -2415,6 +2526,10 @@ mod tests {
         let mut template = suite_result();
         template.run_id = Some("workflow-17-attempt-2".into());
         template.suite_fingerprint = Some(suite.fingerprint());
+        template.sdk_selection = Some(super::super::languages::SdkSelection::new(
+            jiff::civil::date(2026, 12, 1),
+            true,
+        ));
         template.source = Some(BenchmarkSource {
             repository: Some("golemcloud/golem".into()),
             commit_sha: Some("a".repeat(40)),
@@ -2560,7 +2675,7 @@ mod tests {
         duplicate_suite.benchmarks[1].name = "startup-no-cache".into();
         assert!(duplicate_suite.validate_entry_names().is_err());
 
-        for mutation in 0..18 {
+        for mutation in 0..21 {
             let mut wrong = partials.clone();
             match mutation {
                 0 => wrong[1].source.as_mut().unwrap().commit_sha = Some("commit-b".into()),
@@ -2616,10 +2731,20 @@ mod tests {
                         partial.source.as_mut().unwrap().commit_sha = Some("short".into());
                     }
                 }
-                _ => {
+                17 => {
                     for partial in &mut wrong {
                         partial.source.as_mut().unwrap().source_ref = None;
                     }
+                }
+                18 => wrong[1].sdk_selection = None,
+                19 => {
+                    for partial in &mut wrong {
+                        partial.sdk_selection.as_mut().unwrap().selected.pop();
+                    }
+                }
+                _ => {
+                    wrong[0].results[0].results.pop();
+                    wrong[0].results[0].runs.pop();
                 }
             }
             assert!(

@@ -3883,8 +3883,7 @@ impl ComponentProperties {
     ) -> Self {
         let files =
             InitialComponentFile::from_raw_vec(validation, source, merged.files.value().clone());
-        let plugins =
-            PluginInstallation::from_raw_vec(validation, source, merged.plugins.value().clone());
+        let plugins = merged.plugins.value().clone();
 
         let routers = node_http_routers.unwrap_or_default();
         let routers =
@@ -4172,40 +4171,7 @@ impl InitialComponentFileSource {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginInstallation {
-    pub account: Option<String>,
-    pub name: String,
-    pub version: String,
-    pub parameters: HashMap<String, String>,
-}
-
-impl PluginInstallation {
-    pub fn from_raw(
-        _validation: &mut ValidationBuilder,
-        _source: &Path,
-        file: app_raw::PluginInstallation,
-    ) -> Option<PluginInstallation> {
-        Some(PluginInstallation {
-            account: file.account,
-            name: file.name,
-            version: file.version,
-            parameters: file.parameters,
-        })
-    }
-
-    pub fn from_raw_vec(
-        validation: &mut ValidationBuilder,
-        source: &Path,
-        files: Vec<app_raw::PluginInstallation>,
-    ) -> Vec<Self> {
-        files
-            .into_iter()
-            .filter_map(|file| PluginInstallation::from_raw(validation, source, file))
-            .collect::<Vec<_>>()
-    }
-}
+pub type PluginInstallation = app_raw::PluginInstallation;
 
 /// Error message for a template inherited through multiple template paths by `consumer`.
 fn multiple_template_paths_error(
