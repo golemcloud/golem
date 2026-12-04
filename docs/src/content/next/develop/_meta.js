@@ -29,6 +29,7 @@ export default {
   "agent-filesystem": "Agent Filesystem",
   "embedded-databases": "Embedded Databases",
   rdbms: "Using Relational Databases",
+  "nodejs-compatibility": "Node.js Compatibility",
   snapshotting: "Snapshotting",
   updating: "Updating Agents",
   forking: "Forking Agents",

@@ -64,9 +64,10 @@ For a typical monorepo workflow, prefer the `cargo make` wrappers (which set up 
 - `cargo make generate-openapi` — regenerates `openapi/golem-service.yaml` from the Rust services **and** the REST API MDX under `docs/src/content/next/rest-api/`.
 - `cargo make generate-docs-openapi` — regenerates only the REST API MDX (skips the service build).
 - `cargo make generate-docs-skills` — regenerates How-To Guides under `docs/src/content/next/how-to-guides/` from `golem-skills/skills/`.
-- `cargo make check-docs-openapi` / `cargo make check-docs-skills` — CI drift detection (run by `unit-tests-and-checks`).
+- `cargo make generate-docs-node-compatibility` — regenerates the Node.js compatibility page from `docs/compatibility/campaign.json` and sealed evidence. Do not hand-edit it; see `compatibility/README.md` for the pending-campaign boundary.
+- `cargo make check-docs-openapi` / `cargo make check-docs-skills` / `cargo make check-docs-node-compatibility` — CI drift detection (run by `unit-tests-and-checks`).
 
-The auto-generated content always targets the unreleased `next` version. Older versions are frozen snapshots. To target a different version explicitly, pass `--version <slug>` to either generator (e.g., `bun run openapi/gen-openapi.ts --version v1.5`).
+The OpenAPI and skills generators target the unreleased `next` version by default; pass `--version <slug>` to target another version (e.g., `bun run openapi/gen-openapi.ts --version v1.5`). The compatibility generator instead takes its version from `docsVersion` in `compatibility/campaign.json` and has no `--version` flag. Older versions are frozen snapshots.
 
 ## Writing Documentation
 
@@ -122,7 +123,8 @@ CI enforces all of the following on every docs PR via `.github/workflows/docs.ya
 2. Prettier (`bun run format:check`)
 3. TypeScript type checking (`bun run typecheck`)
 4. Link validation (`bun run check-links`)
-5. Tooling tests and representative public guest snippets (`bun run test:tooling`)
+5. Node.js compatibility evidence, drift and consumer contracts (`bun run check:compatibility`)
+6. Tooling tests and representative public guest snippets (`bun run test:tooling`)
 
 The public snippet tests type-check complete TypeScript and Effect examples against the in-tree SDK declarations in both `next` and `v1.6`. Before running `test:tooling` or `build:check` locally, prepare those declarations:
 

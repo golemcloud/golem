@@ -6,6 +6,8 @@ on:
       - main
     paths:
       - "docs/**"
+      - "scripts/node-compatibility.mjs"
+      - "scripts/node-compatibility.test.mjs"
       - "sdks/ts/**"
       - "sdks/effect/**"
       - "sdks/http-contract/**"
@@ -14,6 +16,8 @@ on:
   pull_request:
     paths:
       - "docs/**"
+      - "scripts/node-compatibility.mjs"
+      - "scripts/node-compatibility.test.mjs"
       - "sdks/ts/**"
       - "sdks/effect/**"
       - "sdks/http-contract/**"
