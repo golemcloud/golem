@@ -94,7 +94,11 @@ impl MultiLayerOplog {
             last_transfer_point,
             close_fn: Mutex::new(Some(close)),
         });
+        // The transfer task holds the handle only weakly, so that the handle drops with its last
+        // holder, and its drop stops the task.
         let result_oplog: Arc<dyn Oplog> = result.clone();
+        let transfer_oplog = Arc::downgrade(&result_oplog);
+        drop(result_oplog);
         multi_layer_oplog_service
             .register_transfer(result.owned_agent_id.agent_id, &result.transfer_fiber);
         let (start_tx, start_rx) = tokio::sync::oneshot::channel();
@@ -103,7 +107,7 @@ impl MultiLayerOplog {
             if start_rx.await.is_ok() {
                 Self::background_transfer(
                     owned_agent_id,
-                    Arc::downgrade(&result_oplog),
+                    transfer_oplog,
                     lower,
                     transfer_service,
                     rx,
