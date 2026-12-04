@@ -2,7 +2,7 @@ use crate::model::cli_output::{
     CLI_OUTPUT_TYPE_FIELD, StructuredOutput, command_output_type_names,
     focused_command_output_schema, to_structured_output_value, to_structured_output_value_masked,
 };
-use crate::model::deploy::DeployPlanView;
+use crate::model::deploy::{ComponentUploadSize, DeployPlanView, UploadSizes};
 use crate::model::masking::MaskingConfig;
 use golem_common::model::card::{
     CardId, PolymorphicCard, PublicInvocationWalletPin, WalletVersionToken,
@@ -1323,6 +1323,52 @@ fn component_manifest_trace_structured_output_masks_secret_payloads() {
 }
 
 #[test]
+fn deploy_plan_serializers_use_prepared_upload_sizes() {
+    let diff = empty_deployment_diff();
+    let tools = Default::default();
+    let sizes = UploadSizes::from(BTreeMap::from([
+        (
+            "changed".into(),
+            ComponentUploadSize {
+                wasm_bytes: 137,
+                file_bytes: 19,
+            },
+        ),
+        (
+            "files-only".into(),
+            ComponentUploadSize {
+                wasm_bytes: 0,
+                file_bytes: 23,
+            },
+        ),
+        ("empty-file".into(), ComponentUploadSize::default()),
+    ]));
+    let view = || DeployPlanView {
+        deployment_diff: &diff,
+        tool_publications: &tools,
+        environment_setup: None,
+        upload_sizes: &sizes,
+    };
+    let expected = json!({
+        "components": {
+            "changed": { "wasmBytes": 137, "fileBytes": 19 },
+            "files-only": { "wasmBytes": 0, "fileBytes": 23 },
+            "empty-file": { "wasmBytes": 0, "fileBytes": 0 }
+        },
+        "totalBytes": 179
+    });
+    assert_eq!(
+        serde_json::to_value(view()).unwrap()["uploadSizes"],
+        expected
+    );
+    assert_eq!(
+        to_structured_output_value(view()).unwrap()["uploadSizes"],
+        expected
+    );
+    assert_eq!(hidden_structured_output(view())["uploadSizes"], expected);
+}
+
+#[test]
 fn deploy_diff_and_plan_structured_outputs_mask_secret_payloads() {
     let diff = sample_deployment_diff_with_secret_updates();
     let diff_value = hidden_structured_output(diff.clone());
@@ -1330,6 +1376,7 @@ fn deploy_diff_and_plan_structured_outputs_mask_secret_payloads() {
         deployment_diff: &diff,
         tool_publications: &Default::default(),
         environment_setup: None,
+        upload_sizes: &UploadSizes::default(),
     });
 
     for value in [diff_value, plan_value] {
@@ -1934,6 +1981,10 @@ fn agent_oplog_structured_output_exposes_secret_metadata_without_stdout_bytes() 
                         name: "filesystem".to_string(),
                     },
                     start_index: OplogIndex::from_u64(11),
+                    env_overlay: Some(std::collections::BTreeMap::from([(
+                        "COLUMNS".to_string(),
+                        "132".to_string(),
+                    )])),
                     call_mode: PublicEntityCallMode::Synchronous,
                     operation: Some(PublicEntityInvocationOperation::Tool(
                         PublicToolInvocationOperation {
@@ -5044,15 +5095,23 @@ fn arb_public_oplog_entry_attribution()
                         },
                     ),
             ),
+            proptest::option::of(proptest::collection::btree_map(
+                arb_small_string(),
+                arb_small_string(),
+                1..3,
+            )),
         )
-            .prop_map(|(kind, name, start_index, call_mode, operation)| {
-                PublicEntityInvocation {
-                    entity: PublicAgentEntity { kind, name },
-                    start_index: golem_common::model::OplogIndex::from_u64(start_index),
-                    call_mode,
-                    operation,
-                }
-            })
+            .prop_map(
+                |(kind, name, start_index, call_mode, operation, env_overlay)| {
+                    PublicEntityInvocation {
+                        entity: PublicAgentEntity { kind, name },
+                        start_index: golem_common::model::OplogIndex::from_u64(start_index),
+                        env_overlay,
+                        call_mode,
+                        operation,
+                    }
+                },
+            )
     };
 
     prop_oneof![
@@ -7639,16 +7698,38 @@ fn arb_config_get_result() -> OutputDocumentStrategy {
 }
 
 fn arb_deploy_plan_result() -> OutputDocumentStrategy {
-    any::<bool>()
-        .prop_map(|include_environment_setup| {
+    (
+        any::<bool>(),
+        proptest::collection::btree_map(
+            "[a-z][a-z0-9:-]{0,24}",
+            (0u64..1_000_000_000, 0u64..1_000_000_000),
+            0..5,
+        ),
+    )
+        .prop_map(|(include_environment_setup, sizes)| {
             let deployment_diff = empty_deployment_diff();
             let environment_setup =
                 include_environment_setup.then(crate::model::deploy::EnvironmentSetupPlan::default);
+            let upload_sizes = UploadSizes::from(
+                sizes
+                    .into_iter()
+                    .map(|(name, (wasm_bytes, file_bytes))| {
+                        (
+                            name,
+                            ComponentUploadSize {
+                                wasm_bytes,
+                                file_bytes,
+                            },
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>(),
+            );
             to_structured_output_value_masked(
                 DeployPlanView {
                     deployment_diff: &deployment_diff,
                     tool_publications: &Default::default(),
                     environment_setup: environment_setup.as_ref(),
+                    upload_sizes: &upload_sizes,
                 },
                 MaskingConfig::hide_secrets(),
             )

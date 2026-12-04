@@ -138,6 +138,7 @@ mod completed_reconstruction;
 mod dropped_waits;
 mod durable_entity_blob;
 mod effect_stream_middleware;
+mod env_overlay;
 mod external_tool_stdio;
 mod file_locks;
 mod generated_client_matrix;
