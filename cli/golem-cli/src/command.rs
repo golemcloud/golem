@@ -2756,6 +2756,7 @@ pub mod config {
         },
         /// Inspect an exact AgentType.field path
         Get {
+            /// Exact AgentType.field path to inspect
             field: String,
             /// Limit inspection to one component
             #[arg(long)]

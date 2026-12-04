@@ -256,7 +256,7 @@ async fn assert_streaming_time_box_handoff(
     Ok(())
 }
 
-fn delayed_recovery_retry_overrides() -> TestExecutorOverrides {
+fn durable_http_retry_overrides() -> TestExecutorOverrides {
     TestExecutorOverrides {
         configure: Some(Arc::new(|config| {
             config.retry = RetryConfig {
@@ -275,14 +275,14 @@ fn delayed_recovery_retry_overrides() -> TestExecutorOverrides {
 #[test]
 #[tracing::instrument]
 #[timeout("90s")]
-async fn interrupt_worker_during_delayed_recovery_retry(
+async fn interrupt_worker_during_in_function_retry_backoff(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, delayed_recovery_retry_overrides()).await?;
+    let executor = start_with_overrides(deps, &context, durable_http_retry_overrides()).await?;
     let port = start_always_failing_http_server().await;
 
     let component = executor
@@ -310,7 +310,21 @@ async fn interrupt_worker_during_delayed_recovery_retry(
     );
 
     executor
-        .wait_for_status(&worker_id, AgentStatus::Retrying, Duration::from_secs(20))
+        .wait_for_oplog(
+            &worker_id,
+            Duration::from_secs(20),
+            "the HTTP call's committed in-function retry",
+            |oplog| {
+                oplog.iter().any(|entry| match &entry.entry {
+                    PublicOplogEntry::Error(params) => {
+                        params.kind == OplogErrorKind::Invocation
+                            && params.retry_at.is_some()
+                            && params.retrying_start_index.is_some()
+                    }
+                    _ => false,
+                })
+            },
+        )
         .await?;
 
     within(
@@ -447,14 +461,14 @@ async fn p3_transport_fallback_preserves_time_box_override(
 #[test]
 #[tracing::instrument]
 #[timeout("90s")]
-async fn delete_worker_during_delayed_recovery_retry(
+async fn delete_worker_during_in_function_retry_backoff(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, delayed_recovery_retry_overrides()).await?;
+    let executor = start_with_overrides(deps, &context, durable_http_retry_overrides()).await?;
     let port = start_always_failing_http_server().await;
 
     let component = executor
@@ -482,7 +496,21 @@ async fn delete_worker_during_delayed_recovery_retry(
     );
 
     executor
-        .wait_for_status(&worker_id, AgentStatus::Retrying, Duration::from_secs(20))
+        .wait_for_oplog(
+            &worker_id,
+            Duration::from_secs(20),
+            "the HTTP call's committed in-function retry",
+            |oplog| {
+                oplog.iter().any(|entry| match &entry.entry {
+                    PublicOplogEntry::Error(params) => {
+                        params.kind == OplogErrorKind::Invocation
+                            && params.retry_at.is_some()
+                            && params.retrying_start_index.is_some()
+                    }
+                    _ => false,
+                })
+            },
+        )
         .await?;
 
     within(

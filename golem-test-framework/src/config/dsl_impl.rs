@@ -16,8 +16,8 @@ use crate::components::redis::Redis;
 use crate::config::TestDependencies;
 use crate::dsl::invocation_session::{InvocationSession, InvocationStartBuilder};
 use crate::dsl::{
-    AgentResult, EnvironmentOptions, TestDsl, TestDslExtended, WorkerLogEventStream,
-    build_ifs_archive, default_agent_initial_permissions_without_card_grants,
+    AgentResult, EnvironmentOptions, StoreComponentBuilder, TestDsl, TestDslExtended,
+    WorkerLogEventStream, build_ifs_archive, default_agent_initial_permissions_without_card_grants,
     default_agent_type_provision_config_creation_for_account, deployment_from_plan,
 };
 use crate::model::IFSEntry;
@@ -336,6 +336,15 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
 
     fn account_email(&self) -> AccountEmail {
         self.account_email.clone()
+    }
+
+    fn component(
+        &self,
+        environment_id: &EnvironmentId,
+        name: &str,
+    ) -> StoreComponentBuilder<'_, Self> {
+        StoreComponentBuilder::new(self, *environment_id, name.to_string())
+            .with_required_static_config(&[])
     }
 
     async fn store_component_with(

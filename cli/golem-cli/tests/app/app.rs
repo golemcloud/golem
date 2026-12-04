@@ -8623,7 +8623,7 @@ async fn basic_ifs_deploy(_tracing: &Tracing) {
 }
 
 #[test]
-async fn deploy_reset_allows_incompatible_config_and_secret_changes(_tracing: &Tracing) {
+async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_tracing: &Tracing) {
     let mut ctx = TestContext::new();
     let app_name = "test-app-reset-incompatible";
 
@@ -8740,11 +8740,25 @@ async fn deploy_reset_allows_incompatible_config_and_secret_changes(_tracing: &T
 
     let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
     assert!(!outputs.success_or_dump());
-    assert!(outputs.stdout_contains("Old config value for agent CounterAgent at config key value is no longer valid due to an updated agent."));
+    assert!(outputs.stdout_contains("Invalid static config for agent CounterAgent:"));
+    assert!(outputs.stdout_contains("invalid supplied config value"));
 
     let outputs = ctx.cli([cmd::DEPLOY, flag::YES, flag::RESET]).await;
+    assert!(!outputs.success_or_dump());
+    assert!(outputs.stdout_contains("Invalid static config for agent CounterAgent:"));
+    assert!(outputs.stdout_contains("invalid supplied config value"));
+
+    let manifest = ctx.cwd_path_join("golem.yaml");
+    fs::write_str(
+        &manifest,
+        fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("value: 1", "value: true"),
+    )
+    .unwrap();
+
+    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
     assert!(outputs.success_or_dump());
-    assert!(outputs.stdout_contains("Reset fallback"));
 
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),
