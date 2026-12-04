@@ -933,14 +933,13 @@ function attachMetadata(
   schema: Record<string, JsonValue>,
   metadata: SchemaType["metadata"],
 ): Record<string, JsonValue> {
+  const examples = metadata.examples.map(parseJsonValue)
   return {
     ...schema,
     ...(metadata.doc === undefined || schema.description !== undefined
       ? {}
       : { description: metadata.doc }),
-    ...(metadata.examples.length === 0 || schema.examples !== undefined
-      ? {}
-      : { examples: metadata.examples.map(parseJsonValue) }),
+    ...(examples.length === 0 || schema.examples !== undefined ? {} : { examples }),
     ...(metadata.deprecated === undefined
       ? {}
       : {
