@@ -37,6 +37,7 @@ import golem.schema.AgentStreamOwnership
 import golem.tool.{ToolInputStream, ToolOutputStream}
 import golem.tool.wire.WitToolError
 import golem.FutureInterop
+import golem.concurrent.{CancellationController, InvocationCancellation}
 import golem.runtime.{AgentMethodFailure, MultipartSnapshot, SnapshotData, SnapshotError, SnapshotPayload}
 import zio.blocks.schema.json.Json
 
@@ -93,7 +94,7 @@ object Guest {
   private def asAgentError(err: Any, fallbackTag: String): JsAgentError =
     if (err == null) customError("null")
     else {
-      val dyn       = err.asInstanceOf[js.Dynamic]
+      val dyn = err.asInstanceOf[js.Dynamic]
       if (isJsAgentError(err)) dyn.asInstanceOf[JsAgentError]
       else
         err match {
@@ -162,7 +163,9 @@ object Guest {
           // The host is asked for the caller only if the constructor reads it.
           val context = InvocationContextHost.current()
           // Avoid calling `.then` directly (Scala 3 scaladoc / TASTy reader can error on it during `doc`).
-          val initPromise              = defnAny.initializeAny(input.asInstanceOf[JsSchemaValueTree], context)
+          val initPromise = InvocationCancellation.run(context.signal) {
+            defnAny.initializeAny(input.asInstanceOf[JsSchemaValueTree], context)
+          }
           val initFuture: Future[Unit] =
             FutureInterop
               .fromPromise(initPromise)
@@ -171,6 +174,8 @@ object Guest {
                 ()
               }
               .recoverWith {
+                case error if CancellationController.isCancellation(context.signal, error) =>
+                  Future.failed(js.JavaScriptException(JsAgentError.cancelled))
                 // Only recover SDK-level errors (JsAgentError with {tag, val} shape).
                 // User code errors must propagate as WASM traps.
                 case js.JavaScriptException(err) if isJsAgentError(err) =>
@@ -190,6 +195,11 @@ object Guest {
       val onRejected: js.Function1[Any, js.Thenable[js.Any]] =
         js.Any.fromFunction1 { (err: Any) =>
           err match {
+            case failure: AgentMethodFailure
+                if CancellationController.isCancellation(context.signal, failure.getCause) =>
+              js.Promise.reject(JsAgentError.cancelled).asInstanceOf[js.Thenable[js.Any]]
+            case error if CancellationController.isCancellation(context.signal, error) =>
+              js.Promise.reject(JsAgentError.cancelled).asInstanceOf[js.Thenable[js.Any]]
             case failure: AgentMethodFailure =>
               val cause = failure.getCause match {
                 case js.JavaScriptException(value) => value
@@ -207,7 +217,9 @@ object Guest {
           endWhenDone[js.Any](
             context,
             FutureInterop
-              .fromPromise(r.defn.invokeAny(r.instance, mn, input.asInstanceOf[JsSchemaValueTree], context))
+              .fromPromise(InvocationCancellation.run(context.signal) {
+                r.defn.invokeAny(r.instance, mn, input.asInstanceOf[JsSchemaValueTree], context)
+              })
               .map {
                 case Some(tree) => tree.asInstanceOf[js.Any]
                 case None       => js.undefined

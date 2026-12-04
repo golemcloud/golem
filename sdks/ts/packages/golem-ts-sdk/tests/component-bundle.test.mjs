@@ -164,6 +164,10 @@ function instantiate(code, overrides = {}, format = 'cjs') {
       ['GOLEM_AGENT_TYPE', 'Counter'],
     ],
     caller: () => ({ original: { tag: 'anonymous' }, immediate: { tag: 'anonymous' }, tokens: [] }),
+    cancelRequested: () => {
+      const future = new Promise(() => undefined);
+      return Object.assign(future, { weak: () => future });
+    },
     parseUuid: (uuid) => {
       const hex = uuid.replace(/-/g, '');
       return { highBits: BigInt(`0x${hex.slice(0, 16)}`), lowBits: BigInt(`0x${hex.slice(16)}`) };

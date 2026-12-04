@@ -83,6 +83,23 @@ object WasmRpcApiSpec extends ZIOSpecDefault {
       .orElseSucceed(None)
 
   def spec = suite("WasmRpcApiSpec")(
+    test("native awaited cancellation preserves the signal reason before the target responds") {
+      val controller         = new golem.concurrent.CancellationController
+      val response           = scala.concurrent.Promise[WasmRpcApi.RawInvocationResultWithMetadata]()
+      var signal: js.Dynamic = null
+      val invoke
+        : js.Function3[String, JsSchemaValueTree, js.Any, js.Promise[WasmRpcApi.RawInvocationResultWithMetadata]] =
+        (_, _, _) => {
+          signal = js.Dynamic.global.__golemScalaImportSignal
+          golem.FutureInterop.toPromise(response.future)
+        }
+      val client = new WasmRpcApi.WasmRpcClient(js.Dynamic.literal("invokeAndAwait" -> invoke))
+      val result = client.invokeAndAwait("held", null, js.undefined, controller.signal)
+      controller.abort()
+      ZIO.fromFuture(_ => result).flip.map { error =>
+        assertTrue(error eq controller.signal.reason, !response.isCompleted, signal.aborted.asInstanceOf[Boolean])
+      }
+    },
     test("schedule normalizes a pre-epoch instant for the P3 system clock") {
       scheduleAt(-1.0).map { case (captured, id) =>
         assertTrue(id == invocationId, captured.seconds == js.BigInt(-1), captured.nanoseconds == 999000000)

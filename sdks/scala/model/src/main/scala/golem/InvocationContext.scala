@@ -275,7 +275,7 @@ object Caller {
  * context that has not read it by then refuses to, and a context that has keeps
  * the value it read.
  */
-final class InvocationContext private (read: () => Caller) {
+final class InvocationContext private (read: () => Caller, val signal: CancellationSignal) {
   private var value: Caller  = null
   private var ended: Boolean = false
 
@@ -311,10 +311,11 @@ final class InvocationContext private (read: () => Caller) {
 object InvocationContext {
 
   /** A context whose caller is produced on first use. */
-  def lazily(read: => Caller): InvocationContext = new InvocationContext(() => read)
+  def lazily(read: => Caller, signal: CancellationSignal = CancellationSignal.never): InvocationContext =
+    new InvocationContext(() => read, signal)
 
   /** The context of an invocation made by `caller`. */
-  def of(caller: Caller): InvocationContext = new InvocationContext(() => caller)
+  def of(caller: Caller): InvocationContext = new InvocationContext(() => caller, CancellationSignal.never)
 
   /** The context of an anonymous invocation. */
   def anonymous: InvocationContext = of(Caller.anonymous)

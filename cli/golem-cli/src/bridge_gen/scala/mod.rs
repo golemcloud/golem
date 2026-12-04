@@ -296,6 +296,7 @@ const GUEST_RESERVED_PARAM_NAMES: &[&str] = &[
     "__outputCodec",
     "__input",
     "__scopeCard",
+    "__cancelSignal",
     "__defaultScopeCard",
     "__attachedScopeCard",
     "__await",
@@ -969,21 +970,34 @@ impl ScalaBridgeGenerator {
         // again in the turn of the host call, so a moved scope card never
         // consumes an argument.
         let awaited_input = if direct {
-            format!("{GUEST_AGENT_CLIENT_RUNTIME}.awaitedWireInput(__scopeCard)")
+            format!("{GUEST_AGENT_CLIENT_RUNTIME}.awaitedWireInput(__scopeCard, __cancelSignal)")
         } else {
-            format!("{GUEST_AGENT_CLIENT_RUNTIME}.awaitedValueInput(__scopeCard)")
+            format!("{GUEST_AGENT_CLIENT_RUNTIME}.awaitedValueInput(__scopeCard, __cancelSignal)")
         };
         let scope_card_option = format!("_root_.scala.Option[{GUEST_SCOPE_CARD}]");
-        let scoped_decls = if param_decls.is_empty() {
-            format!("__scopeCard: {scope_card_option}")
+        let signal_type = "_root_.golem.CancellationSignal";
+        let mut signal_name = "signal".to_string();
+        while param_names.contains(&signal_name) {
+            signal_name.push('_');
+        }
+        let signal_decl = format!("{signal_name}: {signal_type} = {signal_type}.never");
+        let awaited_decls = if param_decls.is_empty() {
+            signal_decl
         } else {
-            format!("__scopeCard: {scope_card_option}, {param_decls}")
+            format!("{param_decls}, {signal_decl}")
+        };
+        let scoped_decls = if param_decls.is_empty() {
+            format!("__scopeCard: {scope_card_option}, __cancelSignal: {signal_type}")
+        } else {
+            format!(
+                "__scopeCard: {scope_card_option}, __cancelSignal: {signal_type}, {param_decls}"
+            )
         };
         let scoped_args = |card: &str| {
             if invoke_args.is_empty() {
-                card.to_string()
+                format!("{card}, {signal_name}")
             } else {
-                format!("{card}, {invoke_args}")
+                format!("{card}, {signal_name}, {invoke_args}")
             }
         };
         let sync_encoder = if direct {
@@ -1013,16 +1027,17 @@ impl ScalaBridgeGenerator {
         } else {
             format!("{FUTURE}[{ret_ty}]")
         };
-        let queue = "_root_.scala.scalajs.concurrent.JSExecutionContext.Implicits.queue";
+        let queue = "_root_.golem.concurrent.GolemExecutionContext.global";
         writer.line(format!(
             "private def __await({scoped_decls}): {apply_ret_ty} = {{"
         ));
         writer.indent();
+        writer.line("if (__cancelSignal.aborted) return _root_.scala.concurrent.Future.failed(__cancelSignal.reason)");
         writer.line(format!(
             "{awaited_input}(methodParameters({invoke_args})).flatMap {{ __input =>"
         ));
         writer.line(format!(
-            "__input.call(resolved.invokeAndAwait({method_name_lit}, _, __scopeCard)).{result_map} {{ __invocation =>"
+            "__input.call(resolved.invokeAndAwait({method_name_lit}, _, __scopeCard, __cancelSignal), __cancelSignal).{result_map} {{ __invocation =>"
         ));
         writer.indent();
         writer.line("val __result = __invocation.value");
@@ -1053,7 +1068,7 @@ impl ScalaBridgeGenerator {
 
         let default_args = scoped_args("__defaultScopeCard");
         writer.line(format!(
-            "def apply({param_decls}): {apply_ret_ty} = __await({default_args})"
+            "def apply({awaited_decls}): {apply_ret_ty} = __await({default_args})"
         ));
         writer.blank();
         writer.line("/** The awaited calls of this method, borrowing `card` as the scope card. */");
@@ -1067,7 +1082,7 @@ impl ScalaBridgeGenerator {
         writer.indent();
         let attached_args = scoped_args("_root_.scala.Some(__attachedScopeCard)");
         writer.line(format!(
-            "def apply({param_decls}): {apply_ret_ty} = __await({attached_args})"
+            "def apply({awaited_decls}): {apply_ret_ty} = __await({attached_args})"
         ));
         writer.dedent();
         writer.line("}");
@@ -3883,7 +3898,7 @@ mod tests {
         ));
         assert!(client_source.contains("__inputCodec.encodeValue(_root_.scala.Vector(message))"));
         assert!(client_source.contains(
-            "_root_.golem.runtime.rpc.AgentClientRuntime.awaitedWireInput(__scopeCard)(methodParameters(message))"
+            "_root_.golem.runtime.rpc.AgentClientRuntime.awaitedWireInput(__scopeCard, __cancelSignal)(methodParameters(message))"
         ));
         assert!(!client_source.contains("_root_.golem.schema.SchemaValue.StringValue(message)"));
         assert!(client_source.contains(

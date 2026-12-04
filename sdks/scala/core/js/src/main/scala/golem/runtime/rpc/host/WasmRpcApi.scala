@@ -16,7 +16,8 @@
 
 package golem.runtime.rpc.host
 
-import golem.{Datetime, FutureInterop, InvocationId}
+import golem.{CancellationSignal, Datetime, FutureInterop, InvocationId}
+import golem.concurrent.CancellationController
 import golem.host.js.{JsAgentId, JsDatetime}
 import golem.host.js.schema.{JsAgentError, JsSchemaValueTree, JsTypedAgentConfigValue, JsUuid}
 import golem.runtime.rpc.{InvocationMetadata, InvocationResult}
@@ -91,11 +92,17 @@ private[golem] object WasmRpcApi {
    * Awaits a host promise whose rejection is an `rpc-error`. A synchronous
    * throw of the host call becomes a `Left` too.
    */
-  private def rpcFuture[A](promise: => js.Promise[A]): Future[Either[RpcError, A]] =
+  private def rpcFuture[A](
+    promise: => js.Promise[A],
+    signal: CancellationSignal = CancellationSignal.never
+  ): Future[Either[RpcError, A]] =
     (try FutureInterop.fromPromise(promise)
     catch { case NonFatal(error) => Future.failed(error) })
       .map[Either[RpcError, A]](Right(_))
-      .recover { case js.JavaScriptException(error) => Left(decodeRpcError(error)) }
+      .recoverWith {
+        case error if CancellationController.isCancellation(signal, error) => Future.failed(signal.reason)
+        case js.JavaScriptException(error)                                 => Future.successful(Left(decodeRpcError(error)))
+      }
 
   private def datetimeToJs(datetime: Datetime): JsDatetime = {
     val totalMs            = datetime.epochMillis
@@ -173,9 +180,13 @@ private[golem] object WasmRpcApi {
     def invokeAndAwait(
       functionName: String,
       input: JsSchemaValueTree,
-      scopeCard: js.Any
+      scopeCard: js.Any,
+      signal: CancellationSignal = CancellationSignal.never
     ): Future[Either[RpcError, InvocationResult[js.UndefOr[JsSchemaValueTree]]]] =
-      rpcFuture(raw.invokeAndAwait(functionName, input, scopeCard))
+      rpcFuture(
+        CancellationController.importWithSignal(signal)(raw.invokeAndAwait(functionName, input, scopeCard)),
+        signal
+      )
         .map(_.map(value => InvocationResult(metadata(value.metadata), value.result)))
 
     /**

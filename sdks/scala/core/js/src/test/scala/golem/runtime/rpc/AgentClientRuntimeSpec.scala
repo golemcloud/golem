@@ -173,6 +173,85 @@ object AgentClientRuntimeSpec extends ZIOSpecDefault {
         )
       }
     },
+    test("cancellation before dispatch restores an argument card and does not call the host") {
+      val invoker    = new RecordingRpcInvoker
+      val wire       = WireResolvedAgent(rpcWireType, RemoteAgentClient("ScopeWireAgent", invoker))
+      val method     = wire.methodByName[PermissionCard, Boolean]("sendCard")
+      val argument   = permissionCard("cancelled-argument")
+      val controller = new golem.concurrent.CancellationController
+      val call       = wire.await(method, argument, controller.signal)
+      controller.abort()
+      ZIO.fromFuture(_ => call).flip.map { error =>
+        assertTrue(error eq controller.signal.reason, argument.isPresent, invoker.invokeCalls.isEmpty)
+      }
+    },
+    test("a pre-aborted call does not encode its argument") {
+      val invoker    = new RecordingRpcInvoker
+      val wire       = WireResolvedAgent(rpcWireType, RemoteAgentClient("ScopeWireAgent", invoker))
+      val method     = wire.methodByName[PermissionCard, Boolean]("sendCard")
+      val argument   = permissionCard("unsent-argument")
+      val controller = new golem.concurrent.CancellationController
+      controller.abort()
+      ZIO.fromFuture(_ => wire.await(method, argument, controller.signal)).flip.map { error =>
+        assertTrue(error eq controller.signal.reason, argument.isPresent, invoker.invokeCalls.isEmpty)
+      }
+    },
+    test("cancellation rejects during held stream lowering and later closes the input without dispatch") {
+      ZIO.fromFuture { implicit ec =>
+        val mock = js.Dynamic.global.__golemSchemaValueStreamMock
+        mock.reset()
+        mock.state.deferWrapAt = 1
+        val closed = scala.concurrent.Promise[Unit]()
+        val stream = AgentStream.fromPull[String](
+          () => Future.successful(None),
+          () => { closed.trySuccess(()); Future.successful(()) }
+        )
+        val invoker    = new RecordingRpcInvoker
+        val method     = findMethod[RpcParityAgent, AgentStream[String], Unit](rpcAgentType, "consumeStream")
+        val controller = new golem.concurrent.CancellationController
+        val call       = resolvedAgent(invoker).await(method, stream, controller.signal)
+        for {
+          _                <- golem.FutureInterop.fromPromise(mock.waitForPendingWrap().asInstanceOf[js.Promise[Unit]])
+          _                 = controller.abort()
+          error            <- call.failed
+          rejectedWhileHeld = !closed.isCompleted && invoker.invokeCalls.isEmpty
+          _                 = mock.releaseWraps()
+          _                <- closed.future
+        } yield assertTrue(
+          error eq controller.signal.reason,
+          rejectedWhileHeld,
+          invoker.invokeCalls.isEmpty
+        )
+      }
+    },
+    test("a completed native response keeps its stream when cancellation arrives before decoding") {
+      ZIO.fromFuture { implicit ec =>
+        val controller = new golem.concurrent.CancellationController
+        val invoker    = new RecordingRpcInvoker
+        val method     = findMethod[RpcParityAgent, Unit, AgentStream[String]](rpcAgentType, "produceStream")
+        val closed     = scala.concurrent.Promise[Unit]()
+        var pulled     = false
+        val stream     = AgentStream.fromPull[String](
+          () => {
+            val item = if (pulled) None else Some("retained response")
+            pulled = true
+            Future.successful(item)
+          },
+          () => { closed.trySuccess(()); Future.successful(()) }
+        )
+        for {
+          payload <- golem.host.SchemaWireInterop.ownedValueTreeToJsAsync(
+                       ConcreteCodec.derived[AgentStream[String]].encodeValue(stream)
+                     )
+          _       = invoker.enqueueInvokeResult(Right(Some(payload)))
+          _       = invoker.afterResponse = () => controller.abort()
+          output <- resolvedAgent(invoker).await(method, (), controller.signal)
+          item   <- output.pull()
+          _      <- output.close()
+          _      <- closed.future
+        } yield assertTrue(controller.signal.aborted, item.contains("retained response"))
+      }
+    },
     test("a scope card moved while the input is lowered gives the argument card back") {
       val invoker = new RecordingRpcInvoker
       val scope   = scopeCard("moved-during")
@@ -399,6 +478,7 @@ object AgentClientRuntimeSpec extends ZIOSpecDefault {
     private val invokeResults = mutable.Queue.empty[Either[AgentRpcError, Option[JsSchemaValueTree]]]
 
     var handleResult: Option[JsSchemaValueTree] = None
+    var afterResponse: () => Unit               = () => ()
 
     def enqueueInvokeResult(result: Either[AgentRpcError, Option[JsSchemaValueTree]]): Unit =
       invokeResults.enqueue(result)
@@ -406,13 +486,17 @@ object AgentClientRuntimeSpec extends ZIOSpecDefault {
     override def invokeAndAwait(
       functionName: String,
       input: JsSchemaValueTree,
-      scopeCard: Option[ScopeCard]
+      scopeCard: Option[ScopeCard],
+      signal: golem.CancellationSignal
     ): Future[InvocationResult[Option[JsSchemaValueTree]]] = {
       invokeCalls += ((functionName, input))
       scopeCardsSeen += scopeCard
       (if (invokeResults.nonEmpty) invokeResults.dequeue() else Right(None)) match {
-        case Right(value) => Future.successful(InvocationResult(started, value))
-        case Left(error)  => Future.failed(AgentRpcException(error))
+        case Right(value) =>
+          val response = Future.successful(InvocationResult(started, value))
+          afterResponse()
+          response
+        case Left(error) => Future.failed(AgentRpcException(error))
       }
     }
 

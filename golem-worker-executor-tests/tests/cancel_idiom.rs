@@ -21,6 +21,7 @@ use anyhow::anyhow;
 use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationLifecycleState;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
+use golem_common::model::durable_stream::{StreamItemsPayload, StreamRecordReference};
 use golem_common::model::oplog::{
     AgentError, AwaitedRpcRecord, OplogEntry, OplogIndex, OplogPayload, PublicOplogEntry,
 };
@@ -35,6 +36,7 @@ use golem_worker_executor_test_utils::{
     start, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
+use prost::Message;
 use std::sync::Arc;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
@@ -50,11 +52,536 @@ inherit_test_dep!(
     #[tagged_as("agent_sdk_rust")]
     PrecompiledComponent
 );
+inherit_test_dep!(
+    #[tagged_as("agent_rpc")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("custom_durability_effect")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("tool_streaming_scala")]
+    PrecompiledComponent
+);
 
 const OUTCOME_TIMEOUT: Duration = Duration::from_secs(60);
 /// The cause the host records when a method ends `cancelled` without a recorded request.
 const UNREQUESTED_CANCEL: &str =
     "The agent returned `cancelled`, but no cancel request was recorded for the invocation";
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn effect_cancellation_joins_finalizers_and_preserves_their_failures(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("custom_durability_effect")] effect_component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, effect_component)
+        .store()
+        .await?;
+    let mut invocations = Vec::new();
+    for (fail_finalizer, expected) in [
+        (false, InvocationLifecycleState::Cancelled),
+        (true, InvocationLifecycleState::Failed),
+    ] {
+        let agent_id = agent_key!("EffectCustomDurability", format!("cancel-{fail_finalizer}"));
+        let worker_id = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+        let key = IdempotencyKey::fresh();
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent_id,
+                &key,
+                "waitForCancellation",
+                data_value!(fail_finalizer),
+            )
+            .await?;
+        let invocation_id = executor
+            .external_invocation_key(&worker_id.agent_id, &key, "waitForCancellation")
+            .await?;
+        wait_until_started(&executor, &worker_id, &invocation_id).await?;
+        assert!(
+            executor
+                .cancel_invocation(&worker_id, &invocation_id)
+                .await?
+        );
+        assert_eq!(
+            wait_for_outcome(&executor, &worker_id, invocation_id).await?,
+            expected
+        );
+        if fail_finalizer {
+            assert!(
+                executor
+                    .get_worker_metadata(&worker_id)
+                    .await?
+                    .last_error
+                    .is_some_and(|error| error.contains("unrelated finalizer failure"))
+            );
+        } else {
+            executor
+                .wait_for_status(
+                    &worker_id,
+                    golem_common::model::AgentStatus::Idle,
+                    OUTCOME_TIMEOUT,
+                )
+                .await?;
+            assert_eq!(
+                executor
+                    .invoke_and_await_agent(&component, &agent_id, "finalizerCount", data_value!())
+                    .await?
+                    .into_typed::<f64>()?,
+                1.0
+            );
+        }
+        invocations.push((worker_id, invocation_id, expected, agent_id));
+    }
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    for (worker_id, invocation_id, expected, agent_id) in invocations {
+        assert_eq!(
+            wait_for_outcome(&executor, &worker_id, invocation_id).await?,
+            expected
+        );
+        if expected == InvocationLifecycleState::Cancelled {
+            assert_eq!(
+                executor
+                    .invoke_and_await_agent(&component, &agent_id, "finalizerCount", data_value!())
+                    .await?
+                    .into_typed::<f64>()?,
+                1.0
+            );
+        } else {
+            assert!(
+                executor
+                    .get_worker_metadata(&worker_id)
+                    .await?
+                    .last_error
+                    .is_some_and(|error| error.contains("unrelated finalizer failure"))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn scala_signal_classifies_cancellation_without_pinning_settlement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_scala")] scala_component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, scala_component)
+        .store()
+        .await?;
+    let mut invocations = Vec::new();
+    for (outcome, expected) in [
+        ("cancelled", InvocationLifecycleState::Cancelled),
+        ("completed", InvocationLifecycleState::Completed),
+        ("failed", InvocationLifecycleState::Failed),
+    ] {
+        let agent_id = agent_key!("ScalaCustomDurability", outcome);
+        let worker_id = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+        let key = IdempotencyKey::fresh();
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent_id,
+                &key,
+                "waitForCancellation",
+                data_value!(outcome),
+            )
+            .await?;
+        let invocation_id = executor
+            .external_invocation_key(&worker_id.agent_id, &key, "waitForCancellation")
+            .await?;
+        wait_until_started(&executor, &worker_id, &invocation_id).await?;
+        assert!(
+            executor
+                .cancel_invocation(&worker_id, &invocation_id)
+                .await?
+        );
+        assert_eq!(
+            wait_for_outcome(&executor, &worker_id, invocation_id).await?,
+            expected
+        );
+        executor
+            .wait_for_status(
+                &worker_id,
+                golem_common::model::AgentStatus::Idle,
+                OUTCOME_TIMEOUT,
+            )
+            .await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_agent(&component, &agent_id, "completedCount", data_value!())
+                .await?
+                .into_typed::<i32>()?,
+            if outcome == "completed" { 1 } else { 0 }
+        );
+        invocations.push((worker_id, invocation_id, expected));
+    }
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    for (worker_id, invocation_id, expected) in invocations {
+        assert_eq!(
+            wait_for_outcome(&executor, &worker_id, invocation_id).await?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn ts_signal_classifies_cancellation_without_pinning_settlement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc")] agent_rpc: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc)
+        .store()
+        .await?;
+    let mut invocations = Vec::new();
+    for (outcome, expected) in [
+        ("cancelled", InvocationLifecycleState::Cancelled),
+        ("completed", InvocationLifecycleState::Completed),
+        ("failed", InvocationLifecycleState::Failed),
+    ] {
+        let agent_id = agent_key!("TsBlockingAgent", outcome);
+        let worker_id = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+        let key = IdempotencyKey::fresh();
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent_id,
+                &key,
+                "waitForCancellation",
+                data_value!(outcome),
+            )
+            .await?;
+        let invocation_id = executor
+            .external_invocation_key(&worker_id.agent_id, &key, "waitForCancellation")
+            .await?;
+        wait_until_started(&executor, &worker_id, &invocation_id).await?;
+        assert!(
+            executor
+                .cancel_invocation(&worker_id, &invocation_id)
+                .await?
+        );
+        assert_eq!(
+            wait_for_outcome(&executor, &worker_id, invocation_id).await?,
+            expected
+        );
+        executor
+            .wait_for_status(
+                &worker_id,
+                golem_common::model::AgentStatus::Idle,
+                OUTCOME_TIMEOUT,
+            )
+            .await?;
+        let count = executor
+            .invoke_and_await_agent(&component, &agent_id, "getCompletedCount", data_value!())
+            .await?
+            .into_typed::<f64>()?;
+        assert_eq!(count, if outcome == "completed" { 1.0 } else { 0.0 });
+        invocations.push((worker_id, invocation_id, expected));
+    }
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    for (worker_id, invocation_id, expected) in invocations {
+        assert_eq!(
+            wait_for_outcome(&executor, &worker_id, invocation_id).await?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn sdk_cancellation_is_isolated_and_settles_with_a_sibling_running(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc")] ts_component: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_scala")] scala_component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    for (fixture, probe, serial_control) in [
+        (ts_component, "TsCancellationProbe", "TsBlockingAgent"),
+        (
+            scala_component,
+            "ScalaCancellationProbe",
+            "ScalaCustomDurability",
+        ),
+    ] {
+        let component = executor
+            .component_dep(&context.default_environment_id, fixture)
+            .store()
+            .await?;
+        for (name, serial) in [(probe, false), (serial_control, true)] {
+            let declaration = component
+                .metadata
+                .agent_types
+                .iter()
+                .find(|agent| agent.declaration.type_name.0 == name)
+                .ok_or_else(|| anyhow!("missing probe declaration {name}"))?;
+            assert_eq!(declaration.declaration.serial, serial);
+        }
+        let key = agent_key!(probe, "overlapping-cancellation");
+        let worker = executor.start_agent(&component.id, key.clone()).await?;
+        let mut invocations = Vec::new();
+        for label in ["A", "B"] {
+            let request = IdempotencyKey::fresh();
+            executor
+                .invoke_agent_with_key(
+                    &component,
+                    &key,
+                    &request,
+                    "waitForCancellation",
+                    data_value!(label),
+                )
+                .await?;
+            let invocation = executor
+                .external_invocation_key(&worker.agent_id, &request, "waitForCancellation")
+                .await?;
+            wait_until_started(&executor, &worker, &invocation).await?;
+            invocations.push(invocation);
+        }
+        tokio::time::timeout(OUTCOME_TIMEOUT, async {
+            loop {
+                let entered = executor
+                    .invoke_and_await_agent(&component, &key, "entered", data_value!())
+                    .await?
+                    .into_typed::<Vec<String>>()?;
+                if entered == ["A", "B"] {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("both SDK handlers did not register their signals"))??;
+        let [a, b] = invocations.as_slice() else {
+            unreachable!()
+        };
+        assert!(executor.cancel_invocation(&worker, a).await?);
+        assert_eq!(
+            wait_for_outcome(&executor, &worker, *a).await?,
+            InvocationLifecycleState::Completed
+        );
+        wait_for_settled(&executor, &worker, a).await?;
+
+        let sibling = executor
+            .get_invocation(&worker.agent_id, worker.environment_id, *b)
+            .await?
+            .map_err(|error| anyhow!("{error:?}"))?
+            .ok_or_else(|| anyhow!("missing sibling invocation"))?;
+        assert_eq!(
+            InvocationLifecycleState::try_from(sibling.state)?,
+            InvocationLifecycleState::Running
+        );
+        let history = executor.stored_oplog(&worker.agent_id).await;
+        assert!(!history.iter().any(|entry| matches!(entry,
+            OplogEntry::InvocationCancelRequested { invocation_id, .. }
+            | OplogEntry::AgentInvocationFinished { invocation_id, .. }
+            | OplogEntry::AgentInvocationFailed { invocation_id, .. }
+            | OplogEntry::AgentInvocationSettled { invocation_id, .. } if invocation_id == b)));
+        assert!(executor.cancel_invocation(&worker, b).await?);
+        assert_eq!(
+            wait_for_outcome(&executor, &worker, *b).await?,
+            InvocationLifecycleState::Completed
+        );
+        wait_for_settled(&executor, &worker, b).await?;
+        let completed = executor
+            .invoke_and_await_agent(&component, &key, "completed", data_value!())
+            .await?
+            .into_typed::<Vec<String>>()?;
+        assert_eq!(completed, vec!["A".to_string(), "B".to_string()]);
+        let history = executor.stored_oplog(&worker.agent_id).await;
+        for invocation in [a, b] {
+            assert_eq!(cancel_requests(&executor, &worker, invocation).await, 1);
+            assert_eq!(history.iter().filter(|entry| matches!(entry,
+                OplogEntry::AgentInvocationStarted { invocation_id, .. } if invocation_id == invocation)).count(), 1);
+            assert_eq!(history.iter().filter(|entry| matches!(entry,
+                OplogEntry::AgentInvocationFinished { invocation_id, .. } if invocation_id == invocation)).count(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn sdk_producers_keep_the_returning_invocations_signal_after_the_result(
+    _tracing: &Tracing,
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc")] ts_component: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_scala")] scala_component: &PrecompiledComponent,
+    #[tagged_as("custom_durability_effect")] effect_component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    for (fixture, caller_type, target_type, count_method) in [
+        (
+            ts_component,
+            "TsCancelTester",
+            "TsBlockingAgent",
+            "getCompletedCount",
+        ),
+        (
+            scala_component,
+            "ScalaCustomDurability",
+            "ScalaCustomDurability",
+            "completedCount",
+        ),
+        (
+            effect_component,
+            "EffectCustomDurability",
+            "EffectCustomDurability",
+            "finalizerCount",
+        ),
+    ] {
+        let component = executor
+            .component_dep(&context.default_environment_id, fixture)
+            .store()
+            .await?;
+        for (outcome, expected) in [
+            ("cancelled", "31|failed"),
+            ("completed", "31,79|completed"),
+            ("failed", "31|failed"),
+        ] {
+            if target_type == "EffectCustomDurability" && outcome != "cancelled" {
+                continue;
+            }
+            let name = format!("post-return-{outcome}");
+            let caller = agent_key!(caller_type, format!("caller-{name}"));
+            executor.start_agent(&component.id, caller.clone()).await?;
+            let target_key = agent_key!(target_type, name.clone());
+            let target = executor
+                .start_agent(&component.id, target_key.clone())
+                .await?;
+            let call = {
+                let executor = executor.clone();
+                let component = component.clone();
+                tokio::spawn(async move {
+                    executor
+                        .invoke_and_await_agent(
+                            &component,
+                            &caller,
+                            "readCancellingStream",
+                            data_value!(name, outcome),
+                        )
+                        .await
+                })
+            };
+            let invocation = tokio::time::timeout(OUTCOME_TIMEOUT, async {
+                loop {
+                    if let Some(invocation) = started_invocation(&executor, &target, "produceOnCancellation").await? {
+                        let history = executor.stored_oplog(&target.agent_id).await;
+                        if let Some(result) = history.iter().find_map(|entry| match entry {
+                            OplogEntry::AgentInvocationReturned { invocation_id, result, .. }
+                                if *invocation_id == invocation => Some(result.clone()),
+                            _ => None,
+                        }) {
+                            let returned = executor.stored_payload(&target.agent_id, result).await?;
+                            assert_eq!(returned.stream_bindings.len(), 1);
+                            let StreamRecordReference::Local(stream_id) = returned.stream_bindings[0].source else {
+                                anyhow::bail!("the producer returned a foreign stream");
+                            };
+                            for entry in &history {
+                                if let OplogEntry::StreamItems { record, .. } = entry {
+                                    let record = executor.stored_payload(&target.agent_id, record.clone()).await?;
+                                    if record.stream_id != stream_id { continue; }
+                                    let StreamItemsPayload::Values(values) = record.payload else {
+                                        anyhow::bail!("the producer returned packed bytes");
+                                    };
+                                    let prefix = values.iter().map(|encoded| {
+                                        SchemaValue::try_from(golem_schema::proto::golem::schema::SchemaValue::decode(encoded.as_slice())?)
+                                            .map_err(anyhow::Error::msg)
+                                    }).collect::<anyhow::Result<Vec<_>>>()?;
+                                    let expected_prefix = if target_type == "ScalaCustomDurability" {
+                                        SchemaValue::String("31".to_string())
+                                    } else {
+                                        SchemaValue::U32(31)
+                                    };
+                                    assert_eq!(prefix, vec![expected_prefix]);
+                                    assert!(!history.iter().any(|entry| matches!(entry,
+                                        OplogEntry::AgentInvocationFinished { invocation_id, .. } if *invocation_id == invocation)));
+                                    assert!(!history.iter().any(|entry| is_settlement_of(entry, &invocation)));
+                                    return anyhow::Ok(invocation);
+                                }
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.map_err(|_| anyhow!("producer did not yield after returning: {target_type}, {outcome}"));
+            let invocation = match invocation {
+                Ok(result) => result?,
+                Err(error) => {
+                    let history = executor.stored_oplog(&target.agent_id).await;
+                    return Err(error.context(format!(
+                        "target history: {history:#?}; caller finished: {}",
+                        call.is_finished()
+                    )));
+                }
+            };
+            assert!(executor.cancel_invocation(&target, &invocation).await?);
+            assert_eq!(
+                tokio::time::timeout(OUTCOME_TIMEOUT, call)
+                    .await???
+                    .into_typed::<String>()?,
+                expected
+            );
+            wait_for_finished(&executor, &target, &invocation).await?;
+            let history = executor.stored_oplog(&target.agent_id).await;
+            assert!(history.iter().any(|entry| matches!(entry,
+                OplogEntry::AgentInvocationFinished {
+                    invocation_id,
+                    result: golem_common::model::oplog::FinishedResult::Returned(_),
+                    awaits_settlement: false,
+                    ..
+                } if *invocation_id == invocation
+            )));
+            assert_eq!(
+                wait_for_outcome(&executor, &target, invocation).await?,
+                InvocationLifecycleState::Completed
+            );
+            assert_eq!(cancel_requests(&executor, &target, &invocation).await, 1);
+            let count = executor
+                .invoke_and_await_agent(&component, &target_key, count_method, data_value!())
+                .await?;
+            if target_type == "ScalaCustomDurability" {
+                assert_eq!(count.into_typed::<i32>()?, 1);
+            } else {
+                assert_eq!(count.into_typed::<f64>()?, 1.0);
+            }
+        }
+    }
+    Ok(())
+}
 
 #[test]
 #[tracing::instrument]

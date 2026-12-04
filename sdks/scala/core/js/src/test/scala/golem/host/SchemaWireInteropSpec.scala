@@ -789,6 +789,78 @@ object SchemaWireInteropSpec extends ZIOSpecDefault {
           )
         }
       },
+      test("schema value stream: late pulls retain their owner through nested stream lowering") {
+        ZIO.fromFuture { _ =>
+          implicit val ec = golem.concurrent.GolemExecutionContext.global
+          val first       = new golem.concurrent.CancellationController
+          val second      = new golem.concurrent.CancellationController
+          def cancelled   = AgentStream.fromPull[SchemaValue](() =>
+            Future.failed(golem.concurrent.InvocationCancellation.current.reason)
+          )
+          def encode(signal: golem.CancellationSignal, source: AgentStream[SchemaValue]) =
+            golem.concurrent.InvocationCancellation.run(signal) {
+              SchemaWireInterop.valueTreeToJsAsync(
+                WitSchemaValueTree(Vector(StreamValue(GuestSchemaValueStreamHandle.native(source))), 0)
+              )
+            }
+          def outcome(tree: JsSchemaValueTree) = FutureInterop.fromPromise(
+            rawVal(tree.valueNodes(tree.root))
+              .asInstanceOf[js.Dynamic]
+              .outcome
+              .asInstanceOf[js.Promise[js.Dynamic]]
+          )
+          def failureValue(value: js.Dynamic) = SchemaWire
+            .typedSchemaValueFromWit(
+              SchemaWireInterop.typedFromJs(
+                value.selectDynamic("val").selectDynamic("val").asInstanceOf[JsTypedSchemaValue]
+              )
+            )
+            .value
+          val sibling = AgentStream.fromPull[SchemaValue](() =>
+            if (golem.concurrent.InvocationCancellation.current eq second.signal)
+              Future.successful(Some(SchemaValue.StringValue("sibling")))
+            else Future.failed(new IllegalStateException("wrong owner"))
+          )
+          val nested = AgentStream.fromPull[SchemaValue](() =>
+            Future.successful(
+              Some(SchemaValue.StreamValue(GuestSchemaValueStreamHandle.native(cancelled)))
+            )
+          )
+          for {
+            a      <- encode(first.signal, cancelled)
+            b      <- encode(second.signal, sibling)
+            failed <-
+              encode(
+                first.signal,
+                AgentStream.fromPull[SchemaValue](() => Future.failed(new IllegalStateException("unrelated failure")))
+              )
+            outer <- encode(first.signal, nested)
+            _      = first.abort()
+            _     <- golem.concurrent.InvocationCancellation.run(second.signal)(
+                   callIterator(outboundIterator(a.valueNodes(0)), "next")
+                 )
+            aOutcome <- outcome(a)
+            bItem    <- golem.concurrent.InvocationCancellation.run(first.signal)(
+                       callIterator(outboundIterator(b.valueNodes(0)), "next")
+                     )
+            _             <- callIterator(outboundIterator(failed.valueNodes(0)), "next")
+            failedOutcome <- outcome(failed)
+            nestedItem    <- golem.concurrent.InvocationCancellation.run(second.signal)(
+                            callIterator(outboundIterator(outer.valueNodes(0)), "next")
+                          )
+            nestedTree     = nestedItem.asInstanceOf[js.Dynamic].value.asInstanceOf[JsSchemaValueTree]
+            _             <- callIterator(outboundIterator(nestedTree.valueNodes(nestedTree.root)), "next")
+            nestedOutcome <- outcome(nestedTree)
+          } yield assertTrue(
+            aOutcome.selectDynamic("val").tag.asInstanceOf[String] == "failed",
+            failureValue(aOutcome) == SchemaValue.StringValue(first.signal.reason.getMessage),
+            !bItem.asInstanceOf[js.Dynamic].done.asInstanceOf[Boolean],
+            failedOutcome.selectDynamic("val").tag.asInstanceOf[String] == "failed",
+            nestedOutcome.selectDynamic("val").tag.asInstanceOf[String] == "failed",
+            failureValue(nestedOutcome) == SchemaValue.StringValue(first.signal.reason.getMessage)
+          )
+        }
+      },
       test("schema value stream: outbound EOF and failure finalize exactly once") {
         ZIO.fromFuture { implicit ec =>
           streamMock.reset()

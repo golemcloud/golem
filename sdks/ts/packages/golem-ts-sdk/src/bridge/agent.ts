@@ -6,7 +6,7 @@ import * as wasiEnv from 'wasi:cli/environment@0.3.0';
 import { withSignal } from 'wasm-rquickjs:import-abort';
 import type { SchemaValueTree } from 'golem:core/types@2.0.0';
 import type { Datetime, RpcError } from 'golem:agent/host@2.0.0';
-import { throwIfAborted } from '../internal/pollableUtils';
+import { awaitAbortable, throwIfAborted } from '../internal/pollableUtils';
 import {
   SchemaEncodeError,
   schemaValueFromWit,
@@ -746,7 +746,16 @@ function remoteTransport<Value>(
     throwIfAborted(signal);
     // Check the scope card before the input moves any argument capability.
     if (scopeCard !== undefined) borrowScopeCardInternal(PERMISSION_CARD_INTERNAL, scopeCard);
-    const input = await encodeAsync(params);
+    const encoding = encodeAsync(params);
+    let input;
+    try {
+      input = await awaitAbortable(encoding, signal);
+    } catch (error) {
+      // Preparation may finish after cancellation. Keep its continuation so
+      // owned arguments are returned even though no RPC will take them.
+      void encoding.then(returnUnsentWitResources, () => undefined).catch(() => undefined);
+      throw error;
+    }
     let scope;
     try {
       throwIfAborted(signal);

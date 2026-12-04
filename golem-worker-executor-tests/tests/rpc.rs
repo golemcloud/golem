@@ -13171,6 +13171,27 @@ impl TsPromiseId {
     }
 }
 
+async fn wait_for_ts_block(
+    executor: &TestWorkerExecutor,
+    worker: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let oplog = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
+            if oplog.iter().any(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
+                    if matches!(&started.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                        if call.method_name == "doBlock"))
+            }) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("TsBlockingAgent did not start doBlock"))?
+}
+
 #[test]
 #[tracing::instrument]
 async fn ts_cancel_unblocks_caller_while_callee_blocked(
@@ -13192,12 +13213,12 @@ async fn ts_cancel_unblocks_caller_while_callee_blocked(
     )
     .await?;
 
-    // Cancel unblocked the caller but not the callee.
+    // Cancellation activates B, but its ignoring method still waits for the promise.
     let b_status = executor
         .get_worker_metadata(&cancelled.b_worker_id)
         .await?
         .status;
-    assert_eq!(b_status, AgentStatus::Suspended);
+    assert_eq!(b_status, AgentStatus::Running);
 
     cancelled.unblock_callee(&executor, &component).await
 }
@@ -13223,14 +13244,10 @@ async fn ts_cancel_survives_executor_restart(
     )
     .await?;
 
-    // After a restart, B is still suspended (replayed from oplog), and A's outcome survived.
+    // After a restart, cancellation still activates B; its method continues to ignore it.
     let executor = executor.restart(Teardown::Drop).await?;
     executor
-        .wait_for_status(
-            &cancelled.b_worker_id,
-            AgentStatus::Suspended,
-            SETTLE_TIMEOUT,
-        )
+        .wait_for_status(&cancelled.b_worker_id, AgentStatus::Running, SETTLE_TIMEOUT)
         .await?;
     let outcome_value = executor
         .invoke_and_await_agent(
@@ -13247,7 +13264,7 @@ async fn ts_cancel_survives_executor_restart(
 }
 
 /// A `TsCancelCallerAgent` call to a `TsBlockingAgent` that blocks on a promise, which the
-/// caller aborted 3 s after the call.
+/// caller aborted after the callee started its method.
 struct TsCancelledCall {
     b_agent_id: ParsedAgentKey,
     b_worker_id: OwnedAgentId,
@@ -13256,8 +13273,8 @@ struct TsCancelledCall {
 }
 
 impl TsCancelledCall {
-    /// Blocks agent B on a promise, makes agent A call it and abort the call, and checks that
-    /// B suspended before A returned and that A reports the abort.
+    /// Blocks agent B on a promise, makes agent A call it and abort the call once B blocks,
+    /// and checks that A reports the abort.
     async fn abort(
         executor: &TestWorkerExecutor,
         component: &ComponentDto,
@@ -13279,25 +13296,37 @@ impl TsCancelledCall {
             .promise_id(b_worker_id.agent_id);
 
         let a_agent_id = agent_key!("TsCancelCallerAgent", a_name);
-        executor
+        let a_worker_id = executor
             .start_agent(&component.id, a_agent_id.clone())
             .await?;
-        let mut fiber = executor.spawn_invoke_and_await(
+        let abort_promise = executor
+            .invoke_and_await_typed::<TsPromiseId>(
+                component,
+                &a_agent_id,
+                "prepareAbort",
+                data_value!(),
+            )
+            .await?
+            .promise_id(a_worker_id.agent_id);
+        let fiber = executor.spawn_invoke_and_await(
             component,
             &a_agent_id,
             "callAndAbort",
-            data_value!(b_name, 3000.0),
+            data_value!(b_name),
         );
-        tokio::select! {
-            result = &mut fiber => {
-                let invoke_result = result??;
-                return Err(anyhow!("callAndAbort returned before B suspended: {:?}", invoke_result));
-            }
-            status = executor.wait_for_status(&b_worker_id, AgentStatus::Suspended, SETTLE_TIMEOUT) => {
-                status?;
-            }
-        }
-        let a_value = fiber.await??.into_typed::<String>()?;
+        // Release the abort only after the target has started its method.
+        wait_for_ts_block(executor, &b_worker_id).await?;
+        executor
+            .complete_promise(
+                &executor.context.default_environment_id,
+                &abort_promise,
+                vec![],
+            )
+            .await?;
+        // The await rejects before the ignoring callee's promise is released.
+        let a_value = tokio::time::timeout(SETTLE_TIMEOUT, fiber)
+            .await???
+            .into_typed::<String>()?;
         assert_eq!(a_value, "aborted".to_string());
         Ok(Self {
             b_agent_id,

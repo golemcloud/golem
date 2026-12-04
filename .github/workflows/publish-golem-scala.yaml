@@ -7,7 +7,7 @@ on:
 
 env:
   JDK_JAVA_OPTIONS: -XX:+PrintCommandLineFlags
-  WASM_RQUICKJS_VERSION: "0.5.7"
+  WASM_RQUICKJS_VERSION: "41ffc5f51c6533601d53d1e17ccfad3ac85715f6"
   WASI_SDK_VERSION: 25
   WASI_SDK_PATH: /opt/wasi-sdk
 

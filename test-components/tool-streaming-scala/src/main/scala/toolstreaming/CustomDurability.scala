@@ -1,10 +1,11 @@
 package toolstreaming
 
-import golem.{BaseAgent, FutureInterop}
+import golem.{BaseAgent, FutureInterop, InvocationContext}
 import golem.concurrent.Implicits.global
 import golem.host.DurabilityApi
 import golem.host.DurabilityApi.DurableFunctionType
 import golem.runtime.annotations.*
+import golem.schema.{AgentStream, StreamError}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.scalajs.js
@@ -44,10 +45,67 @@ trait ScalaCustomDurability extends BaseAgent {
 
   /** An ordinary root-level host call. */
   def callback(payload: String): Future[String]
+
+  def waitForCancellation(outcome: String, context: InvocationContext): Future[String]
+
+  def produceOnCancellation(outcome: String, context: InvocationContext): AgentStream[String]
+
+  def readCancellingStream(target: String, outcome: String): Future[String]
+
+  def completedCount(): Int
 }
 
 @agentImplementation()
 final class ScalaCustomDurabilityImpl(name: String) extends ScalaCustomDurability {
+  private var completed = 0
+
+  override def waitForCancellation(outcome: String, context: InvocationContext): Future[String] = {
+    val delivered = Promise[Unit]()
+    context.signal.onAbort(() => { delivered.trySuccess(()); () })
+    delivered.future.flatMap { _ =>
+      outcome match {
+        case "completed" => completed += 1; Future.successful("ignored")
+        case "failed" => Future.failed(new IllegalStateException("unrelated cancellation failure"))
+        case _ => Future.failed(context.signal.reason)
+      }
+    }
+  }
+
+  override def produceOnCancellation(outcome: String, context: InvocationContext): AgentStream[String] = {
+    val delivered = Promise[Unit]()
+    context.signal.onAbort(() => { delivered.trySuccess(()); () })
+    var stage = 0
+    AgentStream.fromPull[String](
+      () => {
+        stage += 1
+        if (stage == 1) Future.successful(Some("31"))
+        else if (stage > 2) Future.successful(None)
+        else delivered.future.flatMap { _ => outcome match {
+          case "completed" => Future.successful(Some("79"))
+          case "failed" => Future.failed(new IllegalStateException("unrelated producer failure"))
+          case _ => Future.failed(context.signal.reason)
+        }}
+      },
+      () => { completed += 1; Future.successful(()) }
+    )
+  }
+
+  override def readCancellingStream(target: String, outcome: String): Future[String] = {
+    val values = scala.collection.mutable.ListBuffer.empty[String]
+    def consume(source: AgentStream[String]): Future[String] =
+      source.pull().flatMap {
+        case Some(value) => values += value; consume(source)
+        case None => Future.successful(s"${values.mkString(",")}|completed")
+      }
+    ScalaCustomDurabilityClient.upsert(target).produceOnCancellation(outcome).flatMap { source =>
+      consume(source).recover {
+        case StreamError.Cancelled => s"${values.mkString(",")}|cancelled"
+        case _: StreamError.Failed => s"${values.mkString(",")}|failed"
+      }
+    }
+  }
+
+  override def completedCount(): Int = completed
 
   override def nestedNoInput(): Future[List[String]] =
     for {

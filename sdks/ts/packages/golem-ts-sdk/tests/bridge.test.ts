@@ -1001,6 +1001,36 @@ describe('public bridge runtime', () => {
     expect(streamNode.val).toMatchObject({ reader: source });
   });
 
+  it('preserves declared producer failure when an explicit signal drops the held import', async () => {
+    const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
+    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
+      invokeAndAwait: ReturnType<typeof vi.fn>;
+    };
+    rpc.invokeAndAwait.mockReturnValue(new Promise<never>(() => {}));
+    const controller = new AbortController();
+    const source = (async function* () {
+      yield bridge.schemaValueToWit(bridge.v.u32(47));
+      throw controller.signal.reason;
+    })();
+    takeDroppedImports();
+    const pending = remote.invokeAndAwait(
+      'consume',
+      bridge.v.stream(new GuestSchemaValueStreamHandle({ kind: 'native', value: source })),
+      controller.signal,
+    );
+    await vi.waitFor(() => expect(rpc.invokeAndAwait).toHaveBeenCalledOnce());
+    const tree = rpc.invokeAndAwait.mock.calls[0][1];
+    const node = tree.valueNodes[tree.root];
+    const [items, outcome] = await SchemaValueStream.unwrap(node.val);
+    const iterator = items[Symbol.asyncIterator]();
+    expect(await iterator.next()).toMatchObject({ done: false });
+    controller.abort(new Error('input cancelled'));
+    await expect(pending).rejects.toBe(controller.signal.reason);
+    expect(takeDroppedImports()).toBe(1);
+    expect(await iterator.next()).toEqual({ done: true, value: undefined });
+    await expect(outcome).resolves.toMatchObject({ tag: 'err', val: { tag: 'failed' } });
+  });
+
   it('aborts during native wrapping before starting RPC and disposes the wrapped input', async () => {
     const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
     const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {
@@ -1030,10 +1060,11 @@ describe('public bridge runtime', () => {
       );
       await vi.waitFor(() => expect(wrap).toHaveBeenCalledOnce());
       controller.abort(reason);
-      release(wrapped);
       await expect(pending).rejects.toBe(reason);
       expect(rpc.invokeAndAwait).not.toHaveBeenCalled();
-      expect(dispose).toHaveBeenCalledOnce();
+      expect(dispose).not.toHaveBeenCalled();
+      release(wrapped);
+      await vi.waitFor(() => expect(dispose).toHaveBeenCalledOnce());
       await expect(stream.next()).rejects.toThrow('transferred');
     } finally {
       wrap.mockRestore();

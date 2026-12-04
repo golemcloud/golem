@@ -4,10 +4,60 @@ import { agentStreamFromHandle, agentStreamToHandle } from "../src/internal/agen
 import { AbortableStreamIterable } from "../src/internal/abortableStreamIterable.js"
 import { toWitCodec } from "../src/WitCodec.js"
 import { Uint32 } from "../src/WitTypes.js"
+import { Caller, InvocationContext } from "../src/InvocationContext.js"
+import { wrapSchemaValueStream } from "../src/internal/schema-model/schemaValueStreamHandle.js"
+import { SchemaValueStream } from "golem:core/types@2.0.0"
 
 const numbers = Effect.runSync(toWitCodec(Uint32)).codec
 
 describe("native Effect agent streams", () => {
+  it.each(["acquisition", "pull", "buffered"] as const)(
+    "encodes invocation cancellation during %s as a declared stream failure",
+    async (phase) => {
+      const controller = new AbortController()
+      const context = Context.make(InvocationContext, {
+        caller: Caller.anonymous(),
+        signal: controller.signal,
+      })
+      let entered!: () => void
+      const started = new Promise<void>((resolve) => (entered = resolve))
+      let finalized = false
+      const waiting = Effect.sync(entered).pipe(
+        Effect.andThen(Effect.never),
+        Effect.ensuring(
+          Effect.sync(() => {
+            finalized = true
+          }),
+        ),
+      )
+      const stream: Stream.Stream<number> =
+        phase === "acquisition"
+          ? Stream.unwrap(Effect.as(waiting, Stream.empty))
+          : phase === "pull"
+            ? Stream.fromEffect(waiting)
+            : Stream.make(17, 93)
+      const native = agentStreamToHandle(stream, numbers, context).take()
+      if (native?.kind !== "native") throw new Error("expected a native producer")
+      const [items, outcome] = await SchemaValueStream.unwrap(
+        await wrapSchemaValueStream(native.value),
+      )
+      const iterator = items[Symbol.asyncIterator]()
+      if (phase === "buffered") {
+        expect((await iterator.next()).done).toBe(false)
+        controller.abort()
+        expect((await iterator.next()).done).toBe(true)
+      } else {
+        const next = iterator.next()
+        await started
+        controller.abort()
+        expect((await next).done).toBe(true)
+        expect(finalized).toBe(true)
+      }
+      expect(await outcome).toMatchObject({ tag: "err", val: { tag: "failed" } })
+      expect(await iterator.return?.()).toEqual({ done: true, value: undefined })
+    },
+  )
+
   it.each(["success", "failure"])("does not abort an already settled %s pull", async (outcome) => {
     const abort = vi.spyOn(AbortController.prototype, "abort")
     try {

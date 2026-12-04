@@ -362,8 +362,11 @@ object RpcCodegen {
 
     val paramDecls      = rParams.map(p => s"${p.name}: ${p.typeExpr}").mkString(", ")
     val awaitResultType = if (ephemeral) s"_root_.golem.runtime.rpc.InvocationResult[$outputType]" else outputType
-    sb.append(s"    def apply($paramDecls): _root_.scala.concurrent.Future[$awaitResultType] =\n")
-    sb.append(s"      ${if (ephemeral) "awaitWithMetadata" else "awaitWith"}($packExpr)\n\n")
+    val signalName      = Iterator.iterate("signal")(_ + "_").find(name => !rParams.exists(_.name == name)).get
+    val signalDecl      = s"$signalName: _root_.golem.CancellationSignal = _root_.golem.CancellationSignal.never"
+    val awaitedParams   = (rParams.map(p => s"${p.name}: ${p.typeExpr}") :+ signalDecl).mkString(", ")
+    sb.append(s"    def apply($awaitedParams): _root_.scala.concurrent.Future[$awaitResultType] =\n")
+    sb.append(s"      ${if (ephemeral) "awaitWithMetadata" else "awaitWith"}($packExpr, $signalName)\n\n")
 
     val handleType = s"_root_.golem.runtime.rpc.Invocation[$outputType]"
     sb.append(s"    def trigger($paramDecls): _root_.scala.concurrent.Future[$handleType] =\n")
@@ -384,8 +387,8 @@ object RpcCodegen {
     sb.append(
       s"    ) extends _root_.golem.runtime.rpc.AbstractWireRemoteMethod[$traitRef, $packedInputType, $outputType](scoped, $methodNameLit) {\n"
     )
-    sb.append(s"      def apply($paramDecls): _root_.scala.concurrent.Future[$awaitResultType] =\n")
-    sb.append(s"        ${if (ephemeral) "awaitWithMetadata" else "awaitWith"}($packExpr)\n")
+    sb.append(s"      def apply($awaitedParams): _root_.scala.concurrent.Future[$awaitResultType] =\n")
+    sb.append(s"        ${if (ephemeral) "awaitWithMetadata" else "awaitWith"}($packExpr, $signalName)\n")
     sb.append("    }\n")
     sb.append(s"  }\n\n")
   }
