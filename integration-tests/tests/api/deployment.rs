@@ -1103,7 +1103,6 @@ impl Publisher {
                     package_metadata: None,
                     component_name: ComponentName::try_from("publisher-tools:search")
                         .map_err(anyhow::Error::msg)?,
-                    config_schema: Default::default(),
                     component_provision_config: Default::default(),
                     agent_types: Vec::new(),
                     agent_type_provision_configs: BTreeMap::new(),

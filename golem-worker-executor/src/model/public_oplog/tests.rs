@@ -710,7 +710,7 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
                 component.revision = revision;
                 component.metadata = component
                     .metadata
-                    .with_component_config(Default::default(), ComponentProvisionConfig::default());
+                    .with_component_provision_config(ComponentProvisionConfig::default());
             }
             Ok(component)
         }
@@ -767,13 +767,10 @@ async fn checkpoint_after_plugin_removal_uses_recorded_source_revision() {
             Vec::new(),
             BTreeMap::new(),
         )
-        .with_component_config(
-            Default::default(),
-            ComponentProvisionConfig {
-                plugins: vec![plugin.clone()],
-                ..Default::default()
-            },
-        ),
+        .with_component_provision_config(ComponentProvisionConfig {
+            plugins: vec![plugin.clone()],
+            ..Default::default()
+        }),
         created_at: jiff::Timestamp::now(),
         wasm_hash: golem_common::model::diff::Hash::empty(),
         package_metadata: None,
@@ -960,25 +957,22 @@ async fn public_oplog_enrichment_uses_authoritative_kind_without_rewriting_creat
             Vec::new(),
             BTreeMap::new(),
         )
-        .with_component_config(
-            Default::default(),
-            ComponentProvisionConfig {
-                plugins: vec![InstalledPlugin {
-                    installation_id: grant_id,
-                    installation_name: "test-installation".to_string(),
-                    environment_plugin_grant_id: Default::default(),
-                    priority: golem_common::model::component::PluginPriority(0),
-                    parameters: BTreeMap::new(),
-                    plugin_registration_id: Some(PluginRegistrationId::new()),
-                    plugin_name: "component-plugin".to_string(),
-                    plugin_version: "1.0".to_string(),
-                    oplog_processor_component_id: Some(ComponentId::new()),
-                    oplog_processor_component_revision: Some(revision),
-                    installed_by: golem_common::model::account::AccountId::new(),
-                }],
-                ..Default::default()
-            },
-        ),
+        .with_component_provision_config(ComponentProvisionConfig {
+            plugins: vec![InstalledPlugin {
+                installation_id: grant_id,
+                installation_name: "test-installation".to_string(),
+                environment_plugin_grant_id: Default::default(),
+                priority: golem_common::model::component::PluginPriority(0),
+                parameters: BTreeMap::new(),
+                plugin_registration_id: Some(PluginRegistrationId::new()),
+                plugin_name: "component-plugin".to_string(),
+                plugin_version: "1.0".to_string(),
+                oplog_processor_component_id: Some(ComponentId::new()),
+                oplog_processor_component_revision: Some(revision),
+                installed_by: golem_common::model::account::AccountId::new(),
+            }],
+            ..Default::default()
+        }),
         created_at: jiff::Timestamp::now(),
         wasm_hash: golem_common::model::diff::Hash::empty(),
         package_metadata: None,
@@ -2251,6 +2245,7 @@ async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start(
             EntityCallMode::Synchronous,
             None,
             "input".to_string().into_typed_schema_value().unwrap(),
+            Default::default(),
         )))),
         durable_function_type: DurableFunctionType::WriteLocal,
         span_started: None,
@@ -4502,17 +4497,17 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
         replacement.plugin_name = "replacement-processor".to_string();
         replacement.plugin_version = "2.0".to_string();
         replacement.parameters.clear();
-        component.metadata = component.metadata.with_component_config(
-            Default::default(),
-            ComponentProvisionConfig {
-                plugins: if changed_installation {
-                    vec![replacement]
-                } else {
-                    Vec::new()
-                },
-                ..Default::default()
-            },
-        );
+        component.metadata =
+            component
+                .metadata
+                .with_component_provision_config(ComponentProvisionConfig {
+                    plugins: if changed_installation {
+                        vec![replacement]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                });
         let components = Arc::new(MetadataComponentService(component));
         for claims in [ClaimVisibility::Hidden, ClaimVisibility::Shown] {
             let page = get_public_oplog_page(
