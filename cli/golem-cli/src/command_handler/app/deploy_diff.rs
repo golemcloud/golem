@@ -14,6 +14,7 @@
 
 use crate::model::component::{
     ComponentDeployProperties, RemoteToolDeploymentPlan, RemoteToolMiddlewareDeploymentPlan,
+    processor_staging_order,
 };
 use crate::model::deploy::{
     DeploymentDisplay, DeploymentDisplayContext, DeploymentDisplayMode, EnvironmentSetupPlan,
@@ -249,6 +250,11 @@ impl DeployDiff {
                 .map(|setup| setup.display.to_yaml_report())
                 .transpose()?,
         })
+    }
+
+    /// The order in which to stage the components of the manifest; see [`processor_staging_order`].
+    pub fn staging_order(&self) -> anyhow::Result<Vec<&ComponentName>> {
+        processor_staging_order(&self.deployable_manifest.components)
     }
 
     pub fn deployable_manifest_component(

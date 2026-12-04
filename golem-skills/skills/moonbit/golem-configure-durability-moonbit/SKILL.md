@@ -65,7 +65,7 @@ struct StatelessHandler {
 }
 
 fn StatelessHandler::new() -> StatelessHandler {
-  {  }
+  StatelessHandler::{ }
 }
 
 pub fn StatelessHandler::handle(self: Self, input: String) -> String {

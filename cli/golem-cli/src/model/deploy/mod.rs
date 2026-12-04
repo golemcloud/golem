@@ -406,7 +406,7 @@ pub fn build_environment_setup_plan(
             continue;
         };
         match current_secrets_by_path.get(&key) {
-            Some(current) if current.secret_value.is_some() => {
+            Some(current) if current.has_value => {
                 display
                     .skipped_already_exists
                     .secret_values
@@ -594,6 +594,10 @@ pub struct DeploymentDisplayAgentFile {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentDisplayPlugin {
+    pub name: String,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<uuid::Uuid>,
     pub priority: i32,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters: BTreeMap<String, String>,
@@ -1090,10 +1094,9 @@ fn display_plugins(
     provision_config: &diff::AgentTypeProvisionConfig,
 ) -> BTreeMap<String, DeploymentDisplayPlugin> {
     provision_config
-        .plugins_by_grant_id
-        .values()
-        .map(|plugin| {
-            let key = format!("{}@{}", plugin.name, plugin.version);
+        .plugins_by_installation_name
+        .iter()
+        .map(|(key, plugin)| {
             let parameters = plugin
                 .parameters
                 .iter()
@@ -1106,8 +1109,11 @@ fn display_plugins(
                 .collect();
 
             (
-                key,
+                key.clone(),
                 DeploymentDisplayPlugin {
+                    name: plugin.name.clone(),
+                    version: plugin.version.clone(),
+                    grant_id: plugin.grant_id,
                     priority: plugin.priority,
                     parameters,
                 },
@@ -2085,11 +2091,15 @@ fn log_provision_config_diff(diff: &AgentTypeProvisionConfigDiff) {
         }
     }
     if !diff.plugin_changes.is_empty() {
-        // TODO: show plugin name/version once grant ID → name mapping is available
-        logln(format!(
-            "        - plugins ({} change(s))",
-            diff.plugin_changes.len()
-        ));
+        logln("        - plugins:");
+        for (name, change) in &diff.plugin_changes {
+            let action = match change {
+                BTreeMapDiffValue::Create => "create",
+                BTreeMapDiffValue::Delete => "delete",
+                BTreeMapDiffValue::Update(_) => "update",
+            };
+            logln(format!("          - {name} ({action})"));
+        }
     }
     if diff.initial_permission_changed {
         logln("        - initial permissions");

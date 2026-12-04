@@ -145,6 +145,13 @@ pub async fn check_build_tool_requirements(ctx: &BuildContext<'_>) -> anyhow::Re
         });
     }
 
+    if selected_languages.contains(&GuestLanguage::Go)
+        && let Some(sdk_path) = &sdk_overrides()?.go_sdk_path
+        && let Err(error) = go::check_go_sdk_bindings(Path::new(sdk_path))
+    {
+        validation.add_error(format!("{error:#}"));
+    }
+
     validated_to_anyhow(
         "Build tool requirements check failed",
         validation.build(()),

@@ -25,10 +25,14 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::get;
-use futures::StreamExt as _;
 use futures::stream;
+use golem_test_framework::dsl::within;
+use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use test_r::test;
 use tokio::sync::watch;
 
@@ -45,6 +49,8 @@ const FIRST_FEED_PREFIX: &str = "data: a-1\n\ndata: a-2\n\ndata: a-3\n\n";
 /// A live feed has moved on when it is requested again, so every later request receives these
 /// events instead of the first ones.
 const LATER_FEED: &str = "data: b-1\n\ndata: b-2\n\n";
+/// How long the test waits for an invocation that reads the event source after a reconstruction.
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EventRequest {
@@ -130,8 +136,6 @@ async fn recover_event_source(
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
     let source = Arc::new(EventSource {
         requests: Mutex::new(Vec::new()),
         count: AtomicUsize::new(0),
@@ -140,24 +144,15 @@ async fn recover_event_source(
     let router = Router::new()
         .route("/events", get(EventSource::events))
         .with_state(source.clone());
-    let http_server = spawn(
-        async move {
-            axum::serve(listener, router).await.unwrap();
-        }
-        .in_current_span(),
-    );
+    let http_server = LocalHttpServer::serve(router).await?;
 
-    let component = executor
-        .component_dep(&context.default_environment_id, http_tests)
-        .store()
-        .await?;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), port.to_string());
+    let mut env = http_server.env();
     env.extend(guest_key.map(|key| ("SSE_IDEMPOTENCY_KEY".to_string(), key.to_string())));
-    let agent_id = agent_key!("HttpClient4");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
+    let HttpClient {
+        component,
+        agent_id,
+        worker_id,
+    } = start_http_client(&executor, &context, http_tests, "HttpClient4", env).await?;
     let key = IdempotencyKey::fresh();
 
     executor
@@ -169,8 +164,9 @@ async fn recover_event_source(
             data_value!(),
         )
         .await?;
-    timeout(
-        Duration::from_secs(20),
+    within(
+        CALL_TIMEOUT,
+        "the first event source request",
         source
             .first_request_arrived
             .subscribe()
@@ -179,39 +175,34 @@ async fn recover_event_source(
     .await??;
     // Crash only once the guest received the first events: the send is complete, its body is
     // open, and a body chunk under it has its delivery marker.
-    wait_for_oplog(
-        &executor,
-        &worker_id,
-        "a delivered event chunk under the open response body",
-        |oplog| {
-            let sends = partition_starts(oplog, "http::client::send");
-            let bodies = partition_starts(oplog, "http::types::response::consume-body");
-            let chunks = partition_starts(oplog, "http::types::response::consume-body-chunk");
-            sends.counts() == (0, 1, 0)
-                && bodies.counts() == (0, 0, 1)
-                && oplog.iter().any(|entry| {
-                    let PublicOplogEntry::Start(start) = &entry.entry else {
-                        return false;
-                    };
-                    start.parent_start_index == bodies.incomplete.first().copied()
-                        && chunks.ended.contains(&entry.oplog_index)
-                        && oplog.iter().any(|delivery| {
-                            matches!(
-                                &delivery.entry,
-                                PublicOplogEntry::CompletionDelivered(delivered)
-                                    if delivered.start_index == entry.oplog_index
-                            )
-                        })
-                })
-        },
-    )
-    .await?;
+    executor
+        .wait_for_committed_oplog(
+            &worker_id,
+            CALL_TIMEOUT,
+            "a delivered event chunk under the open response body",
+            |oplog| {
+                let sends = partition_starts(oplog, "http::client::send");
+                let bodies = partition_starts(oplog, "http::types::response::consume-body");
+                let chunks = partition_starts(oplog, "http::types::response::consume-body-chunk");
+                sends.counts() == TerminalCounts::new(0, 1, 0)
+                    && bodies.counts() == TerminalCounts::new(0, 0, 1)
+                    && oplog.iter().any(|entry| {
+                        let PublicOplogEntry::Start(start) = &entry.entry else {
+                            return false;
+                        };
+                        start.parent_start_index == bodies.incomplete.first().copied()
+                            && chunks.ended.contains(&entry.oplog_index)
+                            && !oplog.call(entry.oplog_index).deliveries.is_empty()
+                    })
+            },
+        )
+        .await?;
     assert_eq!(source.count.load(Ordering::SeqCst), 1);
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let result = timeout(
-        Duration::from_secs(60),
+    let executor = executor.restart(Teardown::Drop).await?;
+    let result = within(
+        RECOVERY_TIMEOUT,
+        "the interrupted read_sse_without_ids invocation",
         executor.invoke_and_await_agent_with_key(
             &component,
             &agent_id,
@@ -250,30 +241,23 @@ async fn recover_event_source(
     );
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert!(
-        !oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::Jump(_))),
+    assert_eq!(
+        oplog.count_of(|entry| matches!(entry, PublicOplogEntry::Revert(_))),
+        0,
         "recovery must not roll back any history"
     );
-    assert_eq!(
-        partition_starts(&oplog, "http::client::send").counts(),
-        (0, 1, 0),
-        "the send completes under its recorded Start; it is not recorded twice"
-    );
-    assert_eq!(
-        partition_starts(&oplog, "http::types::response::consume-body").counts(),
-        (0, 1, 0),
-        "the open body completes under its recorded Start"
-    );
+    OplogRules::of(&oplog)
+        .ended_calls("http::client::send", 1)
+        .ended_calls("http::types::response::consume-body", 1)
+        .check();
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     // A fresh invocation after one more reconstruction replays the repaired history, including
     // the explicit failure, without a request; only the new read reaches the source.
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let next = timeout(
-        Duration::from_secs(60),
+    let executor = executor.restart(Teardown::Drop).await?;
+    let next = within(
+        RECOVERY_TIMEOUT,
+        "a fresh read_sse_without_ids invocation",
         executor.invoke_and_await_agent_with_key(
             &component,
             &agent_id,
@@ -290,6 +274,6 @@ async fn recover_event_source(
     assert_eq!(requests[2].range, None);
 
     drop(executor);
-    http_server.abort();
+    drop(http_server);
     Ok(())
 }

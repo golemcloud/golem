@@ -13,6 +13,18 @@
 // limitations under the License.
 
 use super::*;
+use crate::services::oplog::retention::OplogRetention;
+
+/// A never-live agent's oplog reaches no oplog processor: it gets the oplog of the inner service.
+/// It also takes no slot in this service's open oplogs, because a slot caches the handle it
+/// returns, and the handle of the inner service closes only with the oplog under it.
+fn never_live(metadata: &AgentMetadata, initial_entry: Option<&OplogEntry>) -> bool {
+    metadata.last_known_status.never_live
+        || matches!(
+            initial_entry,
+            Some(OplogEntry::Create { parameters, .. }) if parameters.never_live
+        )
+}
 
 #[derive(Clone)]
 struct CreateOplogConstructor {
@@ -268,6 +280,21 @@ impl OplogService for ForwardingOplogService {
         execution_status: read_only_lock::std::ReadOnlyLock<ExecutionStatus>,
         shard_epoch: Option<ShardEpoch>,
     ) -> Result<Arc<dyn Oplog + 'static>, WorkerExecutorError> {
+        if never_live(&initial_worker_metadata, Some(&initial_entry)) {
+            return self
+                .inner
+                .create(
+                    lifecycle,
+                    owned_agent_id,
+                    agent_mode,
+                    initial_entry,
+                    initial_worker_metadata,
+                    last_known_status,
+                    execution_status,
+                    shard_epoch,
+                )
+                .await;
+        }
         self.oplogs
             .get_or_open(
                 lifecycle,
@@ -303,6 +330,21 @@ impl OplogService for ForwardingOplogService {
         execution_status: read_only_lock::std::ReadOnlyLock<ExecutionStatus>,
         shard_epoch: Option<ShardEpoch>,
     ) -> Result<Arc<dyn Oplog + 'static>, WorkerExecutorError> {
+        if never_live(&initial_worker_metadata, Some(&initial_entry)) {
+            return self
+                .inner
+                .create_fresh(
+                    lifecycle,
+                    owned_agent_id,
+                    agent_mode,
+                    initial_entry,
+                    initial_worker_metadata,
+                    last_known_status,
+                    execution_status,
+                    shard_epoch,
+                )
+                .await;
+        }
         self.oplogs
             .get_or_open(
                 lifecycle,
@@ -338,6 +380,21 @@ impl OplogService for ForwardingOplogService {
         execution_status: read_only_lock::std::ReadOnlyLock<ExecutionStatus>,
         shard_epoch: Option<ShardEpoch>,
     ) -> Result<Arc<dyn Oplog + 'static>, WorkerExecutorError> {
+        if never_live(&initial_worker_metadata, None) {
+            return self
+                .inner
+                .open(
+                    lifecycle,
+                    owned_agent_id,
+                    agent_mode,
+                    last_oplog_index,
+                    initial_worker_metadata,
+                    last_known_status,
+                    execution_status,
+                    shard_epoch,
+                )
+                .await;
+        }
         self.oplogs
             .get_or_open(
                 lifecycle,
@@ -374,7 +431,7 @@ impl OplogService for ForwardingOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-    ) -> Result<OplogIndex, String> {
+    ) -> Result<OplogIndex, UnreadableOplog> {
         self.inner
             .try_get_last_index(owned_agent_id, agent_mode)
             .await
@@ -389,6 +446,14 @@ impl OplogService for ForwardingOplogService {
         self.inner
             .assert_owning_epoch(owned_agent_id, agent_mode, expected_epoch)
             .await
+    }
+
+    async fn retention(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> Result<OplogRetention, UnreadableOplog> {
+        self.inner.retention(owned_agent_id, agent_mode).await
     }
 
     async fn delete(

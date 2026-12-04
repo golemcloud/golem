@@ -1672,6 +1672,7 @@ fn agent_type_with_secret_config(
             path,
             value_type,
         }],
+        a2a: None,
     }
 }
 

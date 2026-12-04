@@ -18,7 +18,6 @@ use golem_cli::model::app_raw::LocalServer;
 use golem_registry_service::config::ComponentCompilationConfig;
 use golem_shard_manager::config::PersistenceConfig;
 use golem_worker_executor::services::golem_config::FilesystemSnapshotsConfig;
-use golem_worker_service::mcp::session::McpSessionStorageConfig;
 use test_r::test;
 
 /// Loads the configuration on a platform without platform defaults, with the validation-only
@@ -1272,8 +1271,6 @@ fn litestream_checks_every_effective_postgres_state_store_without_writes() {
             )
         })
         .collect();
-        let gateway = &pg["worker_service"]["gateway_session_storage"];
-        cases.push(("worker_service.mcp.session_storage", gateway.clone()));
         ["cache", "persistent"].into_iter().for_each(|inner| {
             let other = if inner == "cache" {
                 "persistent"
@@ -1668,8 +1665,6 @@ fn server_settings_examples_load_in_every_binary() {
                     serde_json::to_value(&embedded.registry_service.db).unwrap(), serde_json::to_value(&registry.db).unwrap(),
                     serde_json::to_value(&embedded.shard_manager.persistence).unwrap(), serde_json::to_value(&shard.persistence).unwrap(),
                     serde_json::to_value(&embedded.worker_service.gateway_session_storage).unwrap(), serde_json::to_value(&worker.gateway_session_storage).unwrap(),
-                    serde_json::to_value(embedded.worker_service.mcp.session.effective_session_storage(&embedded.worker_service.gateway_session_storage)).unwrap(),
-                    serde_json::to_value(worker.mcp.session.effective_session_storage(&worker.gateway_session_storage)).unwrap(),
                     serde_json::to_value(&embedded.worker_executor.scheduler_storage).unwrap(), serde_json::to_value(&executor.scheduler_storage).unwrap(),
                 ].into_iter().for_each(|store| {
                     assert_eq!(store["type"], expected);
@@ -2345,15 +2340,6 @@ fn defaults_keep_all_state_in_the_data_dir() {
         sqlite_path(&sessions.sqlite_config),
         data_dir.join("gateway-sessions.db")
     );
-    let McpSessionStorageConfig::Sqlite(mcp_sessions) = config
-        .worker_service
-        .mcp
-        .session
-        .effective_session_storage(&config.worker_service.gateway_session_storage)
-    else {
-        panic!("expected the MCP sessions in the gateway's SQLite database")
-    };
-    assert_eq!(mcp_sessions.sqlite_config, sessions.sqlite_config);
     let KeyValueStorageConfig::MultiSqlite(key_value) = &config.worker_executor.key_value_storage
     else {
         panic!("expected one SQLite database per agent")
@@ -3296,24 +3282,6 @@ fn variant_fields_do_not_leak_between_user_layers() {
 #[test]
 fn the_session_store_counts_with_its_default_schema() {
     let mut config = GolemServerConfig::postgres_s3_example(Path::new("/data")).unwrap();
-    let (
-        SessionStoreConfig::Postgres(gateway_sessions),
-        McpSessionStorageConfig::Postgres(mcp_sessions),
-    ) = (
-        &config.worker_service.gateway_session_storage,
-        config
-            .worker_service
-            .mcp
-            .session
-            .effective_session_storage(&config.worker_service.gateway_session_storage),
-    )
-    else {
-        panic!("expected the MCP sessions in the gateway's Postgres schema")
-    };
-    assert_eq!(
-        mcp_sessions.postgres_config,
-        gateway_sessions.postgres_config_with_schema()
-    );
     let SessionStoreConfig::Postgres(sessions) = &mut config.worker_service.gateway_session_storage
     else {
         panic!("expected a Postgres session store")

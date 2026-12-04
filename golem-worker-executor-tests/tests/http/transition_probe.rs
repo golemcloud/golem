@@ -1,9 +1,22 @@
 use super::*;
+use axum::routing::any;
 use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, within};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::ReplayAdmissionStage as Stage;
+use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use test_r::test;
+use tokio::sync::{mpsc, oneshot};
+
+/// How long the test waits for an invocation together with the gate coordination that drives it.
+const COORDINATED_CALL_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// The function name of the P3 monotonic clock `Start`.
+const CLOCK_NOW: &str = "clocks::monotonic-clock::now";
+const TRAILERS_WRITE: &str = "http::types::request::trailers-write";
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -29,43 +42,31 @@ async fn http_clock_recovery(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut requests) = mpsc::unbounded_channel();
     let count = Arc::new(AtomicUsize::new(0));
-    let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+    let route = {
         let count = count.clone();
-        async move {
-            let route = Router::new().route(
-                "/transition",
-                axum::routing::any(move || {
-                    let tx = tx.clone();
-                    let count = count.clone();
-                    async move {
-                        count.fetch_add(1, Ordering::SeqCst);
-                        let (release, wait) = tokio::sync::oneshot::channel();
-                        tx.send(release).unwrap();
-                        let _ = wait.await;
-                        http::StatusCode::NO_CONTENT
-                    }
-                }),
-            );
-            axum::serve(listener, route).await.unwrap();
-        }
-    }));
-    let agent = agent_key!("HttpClient4");
-    let worker = executor
-        .start_agent_with(
-            &component.id,
-            agent.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
+        Router::new().route(
+            "/transition",
+            any(move || {
+                let tx = tx.clone();
+                let count = count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let (release, wait) = oneshot::channel();
+                    tx.send(release).unwrap();
+                    let _ = wait.await;
+                    http::StatusCode::NO_CONTENT
+                }
+            }),
         )
-        .await?;
+    };
+    let server = LocalHttpServer::serve(route).await?;
+    let HttpClient {
+        component,
+        agent_id: agent,
+        worker_id: worker,
+    } = start_http_client(&executor, &context, component, "HttpClient4", server.env()).await?;
     let mut before_clock = executor.gate_next_replay_access_admission(
         &worker.agent_id,
         "monotonic-clock::now",
@@ -75,6 +76,13 @@ async fn http_clock_recovery(
         &worker.agent_id,
         "monotonic-clock::now",
         Stage::AfterDeferredStart,
+    );
+    // The replay schedules pause send before it can drive the trailers writer. Keep
+    // that writer's Start and acknowledgement after the cut at the clock Start.
+    let mut trailers_write = executor.gate_next_replay_access_admission(
+        &worker.agent_id,
+        TRAILERS_WRITE,
+        Stage::BeforeLiveStart,
     );
     let recording = executor.invoke_and_await_agent(
         &component,
@@ -88,29 +96,33 @@ async fn http_clock_recovery(
         before_clock.release();
         issued_clock.entered().await;
         executor.commit_oplog(&worker.agent_id).await?;
+        trailers_write.entered().await;
+        trailers_write.release();
         issued_clock.release();
         release_http.send(()).unwrap();
         anyhow::Ok(())
     };
-    let (recorded, coordinated) = timeout(Duration::from_secs(40), async {
-        tokio::join!(recording, coordinate)
-    })
+    let (recorded, coordinated) = within(
+        COORDINATED_CALL_TIMEOUT,
+        "the recording invocation and its gate coordination",
+        async { tokio::join!(recording, coordinate) },
+    )
     .await?;
     coordinated?;
     assert_eq!(recorded?.into_typed::<u16>()?, 204);
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     let clock = entries
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name == "clocks::monotonic-clock::now" =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .first_index_of(
+            |entry| matches!(entry, PublicOplogEntry::Start(start) if start.function_name == CLOCK_NOW),
+        )
         .expect("recorded P3 clock Start");
+    let trailers = entries
+        .starts_of(TRAILERS_WRITE)
+        .first()
+        .expect("recorded request trailers write")
+        .oplog_index;
+    assert!(clock < trailers, "the cut must exclude the trailers write");
     executor
         .revert(
             &worker,
@@ -121,9 +133,8 @@ async fn http_clock_recovery(
         .await?;
     drop(before_clock);
     drop(issued_clock);
-    drop(executor);
 
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let mut before_clock = executor.gate_next_replay_access_admission(
         &worker.agent_id,
         "monotonic-clock::now",
@@ -181,9 +192,11 @@ async fn http_clock_recovery(
         release.send(()).unwrap();
         anyhow::Ok(())
     };
-    let (recovered, coordinated) = timeout(Duration::from_secs(40), async {
-        tokio::join!(reconstruction, coordinate)
-    })
+    let (recovered, coordinated) = within(
+        COORDINATED_CALL_TIMEOUT,
+        "the reconstructing invocation and its gate coordination",
+        async { tokio::join!(reconstruction, coordinate) },
+    )
     .await?;
     coordinated?;
     assert_eq!(recovered?.into_typed::<String>()?, "none");
@@ -205,56 +218,39 @@ async fn http_clock_recovery(
                 .any(|region| region.contains(entry.oplog_index))
         })
         .collect();
-    let jumps: Vec<_> = repaired
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Jump(params) => Some((entry.oplog_index, &params.jump)),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        jumps.is_empty(),
-        "call-local HTTP recovery must preserve all interleaved history: {jumps:?}"
-    );
+    OplogRules::of(&repaired)
+        .ended_calls("http::client::send", 1)
+        .check();
     let sends = partition_starts(&repaired, "http::client::send");
-    assert_eq!(sends.counts(), (0, 1, 0));
     assert_eq!(
         sends.ended,
         partition_starts(&entries, "http::client::send").ended,
         "recovery completes the original send Start in place"
     );
-    let retained_clock = repaired.iter().find_map(|entry| match &entry.entry {
-        PublicOplogEntry::Start(start) if start.function_name == "clocks::monotonic-clock::now" => {
-            Some(entry.oplog_index)
-        }
-        _ => None,
-    });
+    let retained_clock = repaired.first_index_of(
+        |entry| matches!(entry, PublicOplogEntry::Start(start) if start.function_name == CLOCK_NOW),
+    );
     drop(before_clock);
     drop(issued_clock);
     drop(before_send);
     drop(issued_send);
     drop(before_scope);
-    drop(executor);
 
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let before = count.load(Ordering::SeqCst);
-    let second = timeout(
-        Duration::from_secs(30),
+    let second = within(
+        SETTLE_TIMEOUT,
+        "the replayed stored_send_error invocation",
         executor.invoke_and_await_agent(&component, &agent, "stored_send_error", data_value!()),
     )
     .await;
-    server.abort();
+    drop(server);
     let retained_clock = retained_clock.expect("a replayable clock Start survives recovery");
     assert_eq!(retained_clock, clock, "recovery adopts the old clock Start");
-    assert!(repaired.iter().any(|entry| matches!(
-        &entry.entry,
-        PublicOplogEntry::End(params) if params.start_index == retained_clock
-    )));
-    assert!(!repaired.iter().any(|entry| match &entry.entry {
-        PublicOplogEntry::CompletionDelivered(params) => params.start_index == retained_clock,
-        PublicOplogEntry::CompletionDiscarded(params) => params.start_index == retained_clock,
-        _ => false,
-    }));
+    // The adopted clock call keeps its End and has no completion marker.
+    let retained_clock_call = repaired.call(retained_clock);
+    assert!(!retained_clock_call.ends.is_empty());
+    assert!(retained_clock_call.deliveries.is_empty() && retained_clock_call.discards.is_empty());
     assert_eq!(second??.into_typed::<String>()?, "none");
     assert_eq!(
         before,

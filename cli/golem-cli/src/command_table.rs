@@ -16,78 +16,211 @@
 //!
 //! The clap tree defines each command's arguments, and the command output
 //! schema defines its JSON output (`crate::model::cli_output::command_output_types`).
-//! This table adds what neither of them says: the command's class, the
-//! permission parts that the server checks for it and their targets, whether
-//! the command stays on the CLI, which of its arguments only the CLI may take,
-//! which arguments every other surface must pass, which integer arguments every
-//! other surface caps, which arguments read stdin when their value is `-`, and
-//! whether it is destructive.
+//! This table adds what neither of them says: for each mode of the command,
+//! its class and its own operation, with the targets of the operation's
+//! parts; whether the command stays on the CLI, which of its arguments only
+//! the CLI may take, which arguments every other surface must pass, which
+//! integer arguments every other surface caps, which arguments read stdin
+//! when their value is `-`, and whether it is destructive.
 //!
-//! Every `golem agent` command has a row. The bulk controls outside
-//! `golem agent` (`update-agents`, `redeploy-agents`, `component update-agents`,
-//! `component redeploy-agents`, and `deploy --reset` or `--redeploy-agents`)
-//! have no row on purpose, so that only the CLI offers them.
+//! A mode's operation is the operation of the shared catalog
+//! ([`CatalogOperation`]) that the command exists to perform. The server
+//! decides it once: it allows it only when it allows every part of the
+//! operation (the card model's D27). The catalog gives the verb and the
+//! resource kind of each part; the table adds where the command takes the
+//! target of each part from.
+//!
+//! The table does not record the other requests that the CLI makes around
+//! the operation. Each of them is a request of its own, with its own
+//! decision, and none of them authorizes the operation. Thus running a
+//! command through the CLI can need more than the grants of its operation:
+//! the CLI resolves a named agent with `agent : view` reads and a listing
+//! that must show the agent, describes a tool with `tool : view` before it
+//! starts it, and follows the output of `agent invoke` on a live connection
+//! to the agent. A caller who sends the operation's request to the server
+//! directly needs only the grants of the operation.
+//!
+//! This is the classification of 7.5 Rule 6, which the server answers only
+//! on the 2.0 card model. Until then the server answers each request with
+//! its 1.6 check.
+//!
+//! Every `golem agent` and `golem invocation` command has a row. The bulk
+//! controls outside `golem agent` (`update-agents`, `redeploy-agents`,
+//! `component update-agents`, `component redeploy-agents`, and
+//! `deploy --reset` or `--redeploy-agents`) have no row on purpose, so that
+//! only the CLI offers them.
 
+use CatalogOperation as C;
 use CommandClass::*;
 use Target::*;
-use golem_common::model::card::AgentVerb as A;
-use golem_common::model::card::{AgentVerb, FilesystemVerb, OplogVerb};
+use golem_common::model::authority::{CatalogOperation, TargetKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandClass {
     /// Inspects an execution and needs a read verb on the target.
     ManagementRead,
-    /// Creates or changes an execution. The parts name the verbs that
-    /// authorize it.
+    /// Creates or changes an execution. The parts of its operation name the
+    /// verbs that authorize it.
     ManagementControl,
-    /// Invokes an agent, or follows or cancels its invocations, under
-    /// invocation grants.
+    /// Invokes an agent or a tool, or reads, feeds or cancels an invocation,
+    /// under invocation grants.
     InvocationGrant,
-    /// Runs a command of a tool hosted by an agent, under the hosted-exec checks.
+    /// Runs a command of a tool hosted by an agent, under the hosted-exec
+    /// checks: `agent : exec` on the agent and `tool : invoke` on the tool.
     Exec,
 }
 
-/// One permission check that the server makes for the command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Part {
-    pub verb: PartVerb,
-    pub target: Target,
+/// One way to run a command, chosen by its arguments.
+#[derive(Debug, Clone, Copy)]
+pub struct Mode {
+    /// The mode's name, unique in its row. The integration tests key their
+    /// cases by the row's path and this name.
+    pub name: &'static str,
+    /// The arguments that select the mode; the mode applies when all of them
+    /// are given. Empty for the row's default mode. When several modes apply,
+    /// the one listed last is the mode.
+    pub selected_by: &'static [Selector],
+    pub class: CommandClass,
+    /// The command's own operation. The server allows it only when it allows
+    /// every part of it. The parts whose targets are 5.3 Rule 21 kinds come
+    /// first.
+    pub operation: CatalogOperation,
+    /// Where the command takes the target of each part of the operation
+    /// from, in the order of the parts.
+    pub targets: &'static [Target],
+    /// A condition on the target, from the target and never from the
+    /// request, under which the mode needs a catalog operation that the
+    /// shared catalog does not have yet. The mode then still makes one
+    /// decision, on that operation, and not a second one beside `operation`.
+    pub pending_shape: Option<TargetCondition>,
+    /// What the never-live mark of the target agent changes.
+    pub marked: Marked,
 }
 
-/// The verb of a part, from the card model's class catalog.
+/// A condition on one clap argument, by its ID, that selects a mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartVerb {
-    Agent(AgentVerb),
-    Oplog(OplogVerb),
-    Filesystem(FilesystemVerb),
+pub enum Selector {
+    /// The argument is given.
+    Given(&'static str),
+    /// The argument is given with one of these values among its values.
+    Value(&'static str, &'static [&'static str]),
+    /// The tool's argument parser (`golem_schema::tool::argv::parse`) answers
+    /// the argument's values with the tool's help, not with an invocation.
+    /// A help flag after `--`, or as the value of an option, is not help.
+    ToolHelp(&'static str),
+    /// The saved invocation session at the argument's path holds a start
+    /// that the server has not acknowledged: the CLI sends that start again
+    /// (`InvocationStart`), not a resume of an accepted invocation.
+    SavedStart(&'static str),
 }
 
-/// What a part addresses, given by the command's arguments.
+impl Selector {
+    /// The clap argument ID.
+    pub const fn arg(&self) -> &'static str {
+        match self {
+            Selector::Given(arg)
+            | Selector::Value(arg, _)
+            | Selector::ToolHelp(arg)
+            | Selector::SavedStart(arg) => arg,
+        }
+    }
+}
+
+/// A condition on the target that the server reads from its definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetCondition {
+    /// The tool reads static `File` config fields. 5.3 then needs the
+    /// tool-wide `invoke : *` on the tool beside the grant for the start, in
+    /// the start's one operation and decision (D27). The catalog has that
+    /// part only in the separate operation `read-tool-files`, and has no
+    /// start operation that contains it. The tool admission adds a start
+    /// operation of a fixed shape with that part, such as
+    /// `invoke-tool-with-files`, and selects it for such a tool.
+    ToolReadsStaticFileConfig,
+}
+
+/// What the never-live mark of the target agent changes in a mode. The
+/// server reads the mark from the agent's metadata, never from the request
+/// (D12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Marked {
+    /// The mark changes nothing.
+    Same,
+    /// On an agent with the mark, the mode's operation is this one instead, on
+    /// the same targets. This is a choice of the target, not a second grant
+    /// that also allows it.
+    Instead(CatalogOperation),
+    /// On an agent with the mark, the server refuses the operation whatever
+    /// the caller's grants, and changes nothing. D12 permits only automatic
+    /// updates and deletion on a marked agent: a manual update stays refused,
+    /// under `agent : replay` and under `agent : update-revision` alike.
+    /// The executor stores the mark and reports a marked agent as
+    /// `Sandboxed`. The server does not refuse a manual update on a marked
+    /// agent yet, and only a sandbox fork makes a marked agent, which no
+    /// command does outside the executor tests yet.
+    Refused,
+}
+
+/// Where the command takes the target of a part from. The server fills the
+/// target from trusted metadata, never from an owner that the client
+/// supplies. The kind of the target decides the shape of a denial (D27): a
+/// denied part on an agent or an invocation looks like an unknown ID (5.3
+/// Rule 21), and only a part on a tool by name can be a `403`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
-    /// The agent that the command names: by its key (`Type(parameters)`), by its
-    /// agent ID (`Type[<uuid>]` or a bare UUID), by the agent ID in the invocation
-    /// ID that `agent repl-stream` reads from stdin, or, for
-    /// `tool invoke --component`, the new owner that the invocation creates.
+    /// The agent that the command names: by its key (`Type(parameters)`), or
+    /// by its agent ID (`Type[<uuid>]` or a bare UUID). The server takes its
+    /// environment, type, ID and fingerprint from its metadata (D25, D26).
+    /// `agent upsert` names a keyed agent that may not exist yet; the server
+    /// then decides on the keyed agent. A part with an invocation verb on the
+    /// agent covers the agent's invocations.
     Agent,
-    /// Every agent of a component: of each component that `agent list` scans,
-    /// or of the component that `tool invoke --component` names.
-    ComponentAgents,
-    /// The path argument, in the filesystem of the agent that the command's
-    /// agent ID names.
-    AgentPath,
+    /// The agent that the command creates, in its type and environment, with
+    /// no fingerprint yet. The admission of a creation and its denial are
+    /// not defined yet.
+    NewAgent,
+    /// The environment that a listing covers. The listing's scope and the
+    /// filter of each row decide which rows it shows.
+    Environment,
+    /// An invocation, with the owner that its record holds: an agent, or a
+    /// tool for a standalone tool invocation.
+    Invocation(InvocationSelector),
+    /// A tool by name. Not a 5.3 Rule 21 kind.
+    Tool,
+}
+
+impl Target {
+    /// The kind of target that the catalog names.
+    pub const fn kind(self) -> TargetKind {
+        match self {
+            Agent | NewAgent => TargetKind::Agent,
+            Environment => TargetKind::Environment,
+            Invocation(_) => TargetKind::Invocation,
+            Tool => TargetKind::Tool,
+        }
+    }
+}
+
+/// Where the command takes the invocation from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvocationSelector {
+    /// The invocation that the command names by its ID: `<agent ID>.<UUID>`,
+    /// or `<tool name>.<UUID>` for a standalone tool invocation.
+    Id,
+    /// The invocations that the command's idempotency key names, on the
+    /// agent of `--agent` or on the tool of `--tool`. The server finds them
+    /// with a lookup, and the command then addresses each one that it found.
+    IdempotencyKey,
+    /// The accepted invocation of a saved session (`--resume-session`,
+    /// `--takeover-session`).
+    Session,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct CommandRow {
     /// The clap command path, such as `&["agent", "list"]`.
     pub path: &'static [&'static str],
-    pub class: CommandClass,
-    /// Every check that the server makes for the command today. When the
-    /// checks depend on the arguments, the parts are their union. A command
-    /// with an agent ID argument reads the agent's metadata to find its
-    /// component revision, so its parts include `agent : view` on the agent.
-    pub parts: &'static [Part],
+    pub modes: &'static [Mode],
     /// The command stays on the CLI: it needs a terminal, live input or live
     /// following, or no JSON output type carries its result (`ssh -c` has no
     /// JSON output type). The row's comment says which.
@@ -112,35 +245,87 @@ pub struct CommandRow {
     pub destructive: bool,
 }
 
-const fn agent(verb: AgentVerb, target: Target) -> Part {
-    Part {
-        verb: PartVerb::Agent(verb),
-        target,
+impl CommandRow {
+    /// Every mode of the command is a management read.
+    pub fn reads_only(&self) -> bool {
+        self.modes
+            .iter()
+            .all(|mode| mode.class == CommandClass::ManagementRead)
     }
 }
 
-const fn oplog(verb: OplogVerb) -> Part {
-    Part {
-        verb: PartVerb::Oplog(verb),
-        target: Target::Agent,
+const fn mode(
+    name: &'static str,
+    selected_by: &'static [Selector],
+    class: CommandClass,
+    operation: CatalogOperation,
+    targets: &'static [Target],
+) -> Mode {
+    Mode {
+        name,
+        selected_by,
+        class,
+        operation,
+        targets,
+        pending_shape: None,
+        marked: Marked::Same,
     }
 }
 
-const fn filesystem(verb: FilesystemVerb) -> Part {
-    Part {
-        verb: PartVerb::Filesystem(verb),
-        target: Target::AgentPath,
+/// The mode of a row with one mode, which no argument selects.
+const fn only(
+    name: &'static str,
+    class: CommandClass,
+    operation: CatalogOperation,
+    targets: &'static [Target],
+) -> Mode {
+    mode(name, &[], class, operation, targets)
+}
+
+/// A control of the named agent whose operation the never-live mark
+/// changes.
+const fn control_of_marked(mode: Mode, marked: Marked) -> Mode {
+    Mode { marked, ..mode }
+}
+
+/// The start of a tool that reads static `File` config fields needs an
+/// operation with one more part, which the catalog does not have yet.
+const fn tool_start(mode: Mode) -> Mode {
+    Mode {
+        pending_shape: Some(TargetCondition::ToolReadsStaticFileConfig),
+        ..mode
     }
 }
+
+const fn arg(arg: &'static str) -> Selector {
+    Selector::Given(arg)
+}
+
+const fn arg_is(arg: &'static str, values: &'static [&'static str]) -> Selector {
+    Selector::Value(arg, values)
+}
+
+const AGENT: &[Target] = &[Agent];
+const TOOL: &[Target] = &[Tool];
+const AGENT_AND_TOOL: &[Target] = &[Agent, Tool];
+const ENVIRONMENT: &[Target] = &[Environment];
+const BY_ID: &[Target] = &[Invocation(InvocationSelector::Id)];
+const BY_KEY: &[Target] = &[Invocation(InvocationSelector::IdempotencyKey)];
+const SESSION: &[Target] = &[Invocation(InvocationSelector::Session)];
 
 pub const COMMAND_TABLE: &[CommandRow] = &[
     // ── golem agent ──────────────────────────────────────────────────────
-    // The server checks `agent : invoke` when it creates an agent; `upsert` creates the keyed
-    // agent when it is missing.
+    // A fresh creation is `agent : create`, not `invoke` (`create-agent`),
+    // under the creation admission and the creation card. `--keyed` creates
+    // the keyed agent and fails when it exists. The command takes only a key.
     CommandRow {
         path: &["agent", "create"],
-        class: ManagementControl,
-        parts: &[agent(A::View, Agent), agent(A::Invoke, Agent)],
+        modes: &[only(
+            "create",
+            ManagementControl,
+            C::CreateAgent,
+            &[NewAgent],
+        )],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -149,10 +334,12 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // A methodless upsert is `invoke` on any one method of the keyed agent,
+    // which it creates when it does not exist (`upsert-agent`). The command
+    // takes only a key.
     CommandRow {
         path: &["agent", "upsert"],
-        class: ManagementControl,
-        parts: &[agent(A::View, Agent), agent(A::Invoke, Agent)],
+        modes: &[only("upsert", ManagementControl, C::UpsertAgent, AGENT)],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -163,11 +350,47 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     },
     // An `arguments` value of `-` binds stdin to a direct stream parameter.
     // The post-deploy flags can update, redeploy or delete every agent of the
-    // deployment without a prompt.
+    // deployment without a prompt. The upsert, schedule and request admission
+    // checks of the invocation stay. `--trigger` schedules the invocation,
+    // which is the same operation as a start.
     CommandRow {
         path: &["agent", "invoke"],
-        class: InvocationGrant,
-        parts: &[agent(A::View, Agent), agent(A::Invoke, Agent)],
+        modes: &[
+            mode("start", &[], InvocationGrant, C::InvokeAgent, AGENT),
+            // A resume or takeover of a saved session reads the session's
+            // accepted invocation.
+            mode(
+                "resume-session",
+                &[arg("resume_session")],
+                InvocationGrant,
+                C::ReadInvocation,
+                SESSION,
+            ),
+            mode(
+                "takeover-session",
+                &[arg("takeover_session")],
+                InvocationGrant,
+                C::ReadInvocation,
+                SESSION,
+            ),
+            // A saved session whose start the server has not acknowledged
+            // sends that start again: the start can still start work, so it
+            // needs `invoke`.
+            mode(
+                "resume-saved-start",
+                &[Selector::SavedStart("resume_session")],
+                InvocationGrant,
+                C::InvokeAgent,
+                AGENT,
+            ),
+            mode(
+                "takeover-saved-start",
+                &[Selector::SavedStart("takeover_session")],
+                InvocationGrant,
+                C::InvokeAgent,
+                AGENT,
+            ),
+        ],
         interactive: false,
         cli_only_args: &[
             "update_agents",
@@ -190,8 +413,7 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     },
     CommandRow {
         path: &["agent", "get"],
-        class: ManagementRead,
-        parts: &[agent(A::View, Agent)],
+        modes: &[only("get", ManagementRead, C::ViewAgent, AGENT)],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -200,10 +422,13 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // Deleting a sandbox fork is `agent : replay` (D12).
     CommandRow {
         path: &["agent", "delete"],
-        class: ManagementControl,
-        parts: &[agent(A::View, Agent), agent(A::Delete, Agent)],
+        modes: &[control_of_marked(
+            only("delete", ManagementControl, C::DeleteAgent, AGENT),
+            Marked::Instead(C::ReplayAgent),
+        )],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -214,8 +439,7 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     },
     CommandRow {
         path: &["agent", "list"],
-        class: ManagementRead,
-        parts: &[agent(A::View, ComponentAgents)],
+        modes: &[only("list", ManagementRead, C::ListAgents, ENVIRONMENT)],
         interactive: false,
         cli_only_args: &["refresh"],
         cli_only_output_types: &[],
@@ -224,11 +448,10 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
-    // Live following.
+    // Live following. `agent : view` reads no invocation output.
     CommandRow {
         path: &["agent", "stream"],
-        class: InvocationGrant,
-        parts: &[agent(A::View, Agent)],
+        modes: &[only("follow", InvocationGrant, C::ReadAgentOutput, AGENT)],
         interactive: true,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -237,11 +460,13 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
-    // Live following, for Bridge SDK-based REPLs.
+    // Live following, for Bridge SDK-based REPLs. It starts no work. The
+    // stdin line is the ID of the REPL's invocation, `<agent ID>.<UUID>`; the
+    // CLI opens the live connection to the agent of that ID and selects the
+    // invocation's output itself. It reads no agent before.
     CommandRow {
         path: &["agent", "repl-stream"],
-        class: InvocationGrant,
-        parts: &[agent(A::View, Agent)],
+        modes: &[only("follow", InvocationGrant, C::ReadAgentOutput, AGENT)],
         interactive: true,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -250,11 +475,32 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
-    // `agent : view` also reads the agent's metadata after the update.
+    // The automatic update of a sandbox fork is `agent : replay` (D12),
+    // including a snapshot-assisted one. Its manual update stays refused.
     CommandRow {
         path: &["agent", "update"],
-        class: ManagementControl,
-        parts: &[agent(A::View, Agent), agent(A::UpdateRevision, Agent)],
+        modes: &[
+            control_of_marked(
+                mode(
+                    "automatic",
+                    &[],
+                    ManagementControl,
+                    C::UpdateAgentRevision,
+                    AGENT,
+                ),
+                Marked::Instead(C::ReplayAgent),
+            ),
+            control_of_marked(
+                mode(
+                    "manual",
+                    &[arg_is("mode", &["manual"])],
+                    ManagementControl,
+                    C::UpdateAgentRevision,
+                    AGENT,
+                ),
+                Marked::Refused,
+            ),
+        ],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -264,11 +510,16 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         destructive: true,
     },
     // Destructive although D9 does not list it: interrupting an ephemeral
-    // agent asks for a confirmation, which `--yes` gives.
+    // agent asks for a confirmation, which `--yes` gives. Interruption is not
+    // the cancellation of an invocation.
     CommandRow {
         path: &["agent", "interrupt"],
-        class: ManagementControl,
-        parts: &[agent(A::View, Agent), agent(A::Interrupt, Agent)],
+        modes: &[only(
+            "interrupt",
+            ManagementControl,
+            C::InterruptAgent,
+            AGENT,
+        )],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -279,8 +530,7 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     },
     CommandRow {
         path: &["agent", "resume"],
-        class: ManagementControl,
-        parts: &[agent(A::View, Agent), agent(A::Resume, Agent)],
+        modes: &[only("resume", ManagementControl, C::ResumeAgent, AGENT)],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -289,11 +539,15 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
-    // The catalog has no simulate-crash verb; the server checks interrupt.
+    // The server selects the verb from the request's `recover_immediately`.
     CommandRow {
         path: &["agent", "simulate-crash"],
-        class: ManagementControl,
-        parts: &[agent(A::View, Agent), agent(A::Interrupt, Agent)],
+        modes: &[only(
+            "simulate-crash",
+            ManagementControl,
+            C::SimulateCrash,
+            AGENT,
+        )],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -302,12 +556,14 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: true,
     },
-    // `--html` writes a host file; the viewer flags serve or open it locally. The obfuscated
-    // export reads the whole oplog, and `--page` cannot be combined with `--obfuscate`.
+    // `--html` writes a host file; the viewer flags serve or open it locally. An obfuscated export
+    // first requests a page at index 1. If the retained start is later, the request expires
+    // before `--from` is used. The export's data pages honor `--from`. It cannot use `--page`.
+    // The catalog's `read-agent-oplog` has no resource, so a page, an entry
+    // and a search need the same grant.
     CommandRow {
         path: &["agent", "oplog"],
-        class: ManagementRead,
-        parts: &[agent(A::View, Agent), oplog(OplogVerb::Read)],
+        modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
         interactive: false,
         cli_only_args: &[
             "html",
@@ -331,10 +587,11 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // The server resolves a count of invocations to its cutoff before the
+    // decision, and reveals neither on a denial.
     CommandRow {
         path: &["agent", "revert"],
-        class: ManagementControl,
-        parts: &[agent(A::View, Agent), agent(A::Revert, Agent)],
+        modes: &[only("revert", ManagementControl, C::RevertAgent, AGENT)],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -343,14 +600,11 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: true,
     },
+    // The reader is the recipient of the filesystem grant. The `stat` that
+    // the server makes today to list a path is not a part of the command.
     CommandRow {
         path: &["agent", "files"],
-        class: ManagementRead,
-        parts: &[
-            agent(A::View, Agent),
-            filesystem(FilesystemVerb::Stat),
-            filesystem(FilesystemVerb::List),
-        ],
+        modes: &[only("list", ManagementRead, C::ListFiles, AGENT)],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -364,8 +618,7 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     // when `--output` is `-`. It stays on the CLI until a command returns them.
     CommandRow {
         path: &["agent", "file-contents"],
-        class: ManagementRead,
-        parts: &[agent(A::View, Agent), filesystem(FilesystemVerb::Read)],
+        modes: &[only("read", ManagementRead, C::ReadFile, AGENT)],
         interactive: true,
         cli_only_args: &["output"],
         cli_only_output_types: &[],
@@ -375,9 +628,13 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         destructive: false,
     },
     CommandRow {
-        path: &["agent", "activate-plugin"],
-        class: ManagementControl,
-        parts: &[agent(A::View, Agent), agent(A::ActivatePlugin, Agent)],
+        path: &["agent", "activate-processor"],
+        modes: &[only(
+            "activate",
+            ManagementControl,
+            C::ActivateProcessor,
+            AGENT,
+        )],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -387,9 +644,13 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         destructive: false,
     },
     CommandRow {
-        path: &["agent", "deactivate-plugin"],
-        class: ManagementControl,
-        parts: &[agent(A::View, Agent), agent(A::DeactivatePlugin, Agent)],
+        path: &["agent", "deactivate-processor"],
+        modes: &[only(
+            "deactivate",
+            ManagementControl,
+            C::DeactivateProcessor,
+            AGENT,
+        )],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -399,11 +660,28 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         destructive: false,
     },
     // ── golem invocation ─────────────────────────────────────────────────
-    // The server authorizes invocation reads with `agent : view` until invocation grants exist.
+    // The command selects the invocation by its ID, or by `--agent` or
+    // `--tool` with `--idempotency-key`. A key that several operations used
+    // makes `get` read each of them and `cancel` refuse.
     CommandRow {
         path: &["invocation", "get"],
-        class: InvocationGrant,
-        parts: &[agent(A::View, Agent)],
+        modes: &[
+            mode("by-id", &[], InvocationGrant, C::ReadInvocation, BY_ID),
+            mode(
+                "by-tool-key",
+                &[arg("tool")],
+                InvocationGrant,
+                C::ReadInvocation,
+                BY_KEY,
+            ),
+            mode(
+                "by-agent-key",
+                &[arg("agent")],
+                InvocationGrant,
+                C::ReadInvocation,
+                BY_KEY,
+            ),
+        ],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -412,10 +690,11 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // The listing covers the invocations of the resolved agent. Its scope
+    // and the filter of its rows decide which rows it shows.
     CommandRow {
         path: &["invocation", "list"],
-        class: InvocationGrant,
-        parts: &[agent(A::View, Agent)],
+        modes: &[only("list", InvocationGrant, C::ListInvocations, AGENT)],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -426,8 +705,23 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     },
     CommandRow {
         path: &["invocation", "cancel"],
-        class: InvocationGrant,
-        parts: &[agent(A::View, Agent), agent(A::CancelInvocation, Agent)],
+        modes: &[
+            mode("by-id", &[], InvocationGrant, C::CancelInvocation, BY_ID),
+            mode(
+                "by-tool-key",
+                &[arg("tool")],
+                InvocationGrant,
+                C::CancelInvocation,
+                BY_KEY,
+            ),
+            mode(
+                "by-agent-key",
+                &[arg("agent")],
+                InvocationGrant,
+                C::CancelInvocation,
+                BY_KEY,
+            ),
+        ],
         interactive: false,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -438,12 +732,16 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     },
     // ── exec ─────────────────────────────────────────────────────────────
     // Without `-c`, a session; with `-c`, the script's raw stdout and stderr,
-    // and no JSON output type. `agent : view` describes the tool and reads the
-    // agent's metadata; looking up a running command also checks view.
+    // and no JSON output type. Each command of a session, and a script, is a
+    // hosted start of the agent's `bash` tool.
     CommandRow {
         path: &["ssh"],
-        class: Exec,
-        parts: &[agent(A::View, Agent), agent(A::Invoke, Agent)],
+        modes: &[tool_start(only(
+            "session",
+            Exec,
+            C::HostedExec,
+            AGENT_AND_TOOL,
+        ))],
         interactive: true,
         cli_only_args: &[],
         cli_only_output_types: &[],
@@ -452,18 +750,45 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
-    // `agent : view` describes the tool: on the agent with `--agent`, on the
-    // component's agents with `--component`. An invocation checks invoke
-    // on the agent or on the new owner. `--stdin`
-    // reads a host file, or the process's stdin when its value is `-`; the
-    // raw output flags write to stdout or to host files.
+    // `--stdin` reads a host file, or the process's stdin when its value is
+    // `-`; the raw output flags write to stdout or to host files. The help
+    // modes apply when the tool's argument parser answers
+    // the tool's arguments with its help. A standalone tool invocation is
+    // read and cancelled with `golem invocation`.
     CommandRow {
         path: &["tool", "invoke"],
-        class: Exec,
-        parts: &[
-            agent(A::View, Agent),
-            agent(A::View, ComponentAgents),
-            agent(A::Invoke, Agent),
+        modes: &[
+            tool_start(mode(
+                "hosted-start",
+                &[arg("agent")],
+                Exec,
+                C::HostedExec,
+                AGENT_AND_TOOL,
+            )),
+            // The server runs this invocation in a fresh owner agent today;
+            // the classification is that of a standalone tool invocation.
+            tool_start(mode(
+                "standalone-start",
+                &[arg("component")],
+                InvocationGrant,
+                C::InvokeTool,
+                TOOL,
+            )),
+            // The tool's help is its description alone.
+            mode(
+                "hosted-help",
+                &[arg("agent"), Selector::ToolHelp("tool_args")],
+                ManagementRead,
+                C::ViewHostedTool,
+                AGENT_AND_TOOL,
+            ),
+            mode(
+                "standalone-help",
+                &[arg("component"), Selector::ToolHelp("tool_args")],
+                ManagementRead,
+                C::ViewTool,
+                TOOL,
+            ),
         ],
         interactive: false,
         cli_only_args: &["stdin", "stdout", "output", "stderr", "stderr_output"],
@@ -481,15 +806,25 @@ mod test {
     use crate::command::GolemCliCommand;
     use crate::model::cli_output::{command_output_schema_value, command_output_types};
     use clap::{Command, CommandFactory};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use test_r::test;
 
     /// Rows outside `golem agent` that the table must keep.
-    const REQUIRED_PATHS: &[&[&str]] = &[&["ssh"], &["tool", "invoke"]];
+    const REQUIRED_PATHS: &[&[&str]] = &[
+        &["invocation", "get"],
+        &["invocation", "list"],
+        &["invocation", "cancel"],
+        &["ssh"],
+        &["tool", "invoke"],
+    ];
 
     fn find<'a>(root: &'a Command, path: &[&str]) -> Option<&'a Command> {
         path.iter()
             .try_fold(root, |command, name| command.find_subcommand(name))
+    }
+
+    fn has_arg(command: &Command, id: &str) -> bool {
+        command.get_arguments().any(|a| a.get_id() == id)
     }
 
     #[test]
@@ -526,7 +861,7 @@ mod test {
                 continue;
             };
             for arg in row.cli_only_args {
-                if !command.get_arguments().any(|a| a.get_id() == *arg) {
+                if !has_arg(command, arg) {
                     problems.push(format!("`{path}` has no argument `{arg}`"));
                 }
             }
@@ -542,7 +877,7 @@ mod test {
                 }
             }
             for arg in row.stdin_marker_args {
-                if !command.get_arguments().any(|a| a.get_id() == *arg) {
+                if !has_arg(command, arg) {
                     problems.push(format!("`{path}` has no stdin argument `{arg}`"));
                 }
             }
@@ -557,12 +892,7 @@ mod test {
                     problems.push(format!("`{path}` has no allowed flag `{flag}`"));
                 }
             }
-            let names_an_agent = command.get_arguments().any(|a| a.get_id() == "agent_id");
-            if names_an_agent && !row.parts.contains(&super::agent(A::View, Agent)) {
-                problems.push(format!(
-                    "`{path}` reads the agent's metadata but has no `agent : view` part"
-                ));
-            }
+            check_modes(row, command, &mut problems);
             if row.interactive {
                 continue;
             }
@@ -586,5 +916,124 @@ mod test {
             "COMMAND_TABLE does not match the CLI:\n  {}",
             problems.join("\n  ")
         );
+    }
+
+    fn check_modes(row: &CommandRow, command: &Command, problems: &mut Vec<String>) {
+        let path = row.path.join(" ");
+        if row.modes.is_empty() {
+            problems.push(format!("`{path}` has no mode"));
+        }
+        let mut names = BTreeSet::new();
+        let mut defaults = 0;
+        for mode in row.modes {
+            let at = format!("`{path}` mode `{}`", mode.name);
+            if !names.insert(mode.name) {
+                problems.push(format!("{at} is not the only mode of that name"));
+            }
+            if mode.selected_by.is_empty() {
+                defaults += 1;
+            }
+            check_selectors(&at, "selects on", mode.selected_by, command, problems);
+            check_targets(&at, mode.operation, mode.targets, problems);
+            if let Marked::Instead(instead) = mode.marked {
+                check_targets(&at, instead, mode.targets, problems);
+            }
+            if mode.marked != Marked::Same && mode.targets != AGENT {
+                problems.push(format!(
+                    "{at} depends on the never-live mark outside a control of an agent"
+                ));
+            }
+        }
+        if defaults > 1 {
+            problems.push(format!("`{path}` has {defaults} default modes"));
+        }
+    }
+
+    /// The command gives one target to each part of the operation, of a kind
+    /// that the part may name. D27: the parts on 5.3 Rule 21 targets come
+    /// first, so that a denial of one of them looks unknown before a tool by
+    /// name is named in a `403`.
+    fn check_targets(
+        at: &str,
+        operation: CatalogOperation,
+        targets: &[Target],
+        problems: &mut Vec<String>,
+    ) {
+        let name = operation.name();
+        let parts = operation.parts();
+        if parts.len() != targets.len() {
+            problems.push(format!(
+                "{at} gives `{name}` {} targets for {} parts",
+                targets.len(),
+                parts.len()
+            ));
+            return;
+        }
+        for (index, (part, target)) in parts.iter().zip(targets).enumerate() {
+            if !part.targets.contains(&target.kind()) {
+                problems.push(format!(
+                    "{at} gives part {index} of `{name}` a target that it cannot name: {target:?}"
+                ));
+            }
+        }
+        if let Some(first_tool) = targets.iter().position(|target| *target == Tool)
+            && targets[first_tool..].iter().any(|target| *target != Tool)
+        {
+            problems.push(format!(
+                "{at} checks a tool by name before a Rule 21 target"
+            ));
+        }
+    }
+
+    fn check_selectors(
+        at: &str,
+        what: &str,
+        selectors: &[Selector],
+        command: &Command,
+        problems: &mut Vec<String>,
+    ) {
+        for selector in selectors {
+            let Some(arg) = command
+                .get_arguments()
+                .find(|a| a.get_id() == selector.arg())
+            else {
+                problems.push(format!("{at} {what} no argument `{}`", selector.arg()));
+                continue;
+            };
+            let Selector::Value(_, values) = selector else {
+                continue;
+            };
+            let possible = arg.get_possible_values();
+            for value in *values {
+                if !possible.is_empty() && !possible.iter().any(|v| v.matches(value, false)) {
+                    problems.push(format!(
+                        "{at} {what} `{}` with a value it does not take: `{value}`",
+                        selector.arg()
+                    ));
+                }
+            }
+        }
+    }
+
+    /// `Selector::ToolHelp` is the parser's answer, not a search for a help
+    /// flag: `--help` and `-h` are help, and the same token after `--` is a
+    /// literal argument of an invocation.
+    #[test]
+    fn tool_help_is_what_the_argument_parser_answers() {
+        let tool: golem_common::schema::tool::Tool =
+            serde_json::from_str(include_str!("command_handler/ssh/bash-0.3.0.json")).unwrap();
+        let parse = |args: &[&str]| {
+            golem_schema::tool::argv::parse(
+                &tool,
+                &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        use golem_schema::tool::argv::ParsedToolArguments::{Help, Invoke};
+        assert!(matches!(parse(&["--help"]), Help(_)));
+        assert!(matches!(parse(&["-h"]), Help(_)));
+        assert!(matches!(parse(&["run", "--help"]), Help(_)));
+        assert!(matches!(parse(&["run", "--", "--help"]), Invoke { .. }));
+        assert!(matches!(parse(&["run", "--", "-h"]), Invoke { .. }));
     }
 }

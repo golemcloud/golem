@@ -595,7 +595,8 @@ fn write_moonbit(ctx: &TestContext) {
         indoc! {r#"
             ///|
             #warnings("-struct_never_constructed")
-            pub(all) struct Length {} derive(Debug, Eq)
+            #derive(Debug, Eq)
+            pub(all) struct Length {}
 
             ///|
             pub impl @schema.QuantityUnit for Length with fn type_id() {
@@ -1037,14 +1038,11 @@ async fn run_external_drivers(ctx: &TestContext) {
         moonbit_main_dir.join("moon.pkg"),
         formatdoc! {r#"
             import {{
-              "moonbitlang/async",
               "{moonbit_module}/client" @client,
               "{moonbit_module}/runtime" @runtime,
             }}
 
-            options(
-              "is-main": true,
-            )
+            pkgtype(kind: "executable")
         "#},
     )
     .unwrap();

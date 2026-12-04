@@ -282,16 +282,20 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let (replay_state, owner_wallet) = owner_execution.replay_and_wallet().await?;
         // A primary Store starts with the links of its whole history, so a connect that
         // continues live on any path reads them. The replay horizon is a fold of this status.
-        let resolved_names = match &runtime {
-            OwnerRuntime::Agent => sockets::resolved_names::SharedResolvedNames::primary(
-                worker
-                    .get_repaired_status()
-                    .await?
-                    .resolved_names
-                    .links
-                    .clone(),
+        let (resolved_names, secret_stand_ins) = match &runtime {
+            OwnerRuntime::Agent => {
+                let status = worker.get_repaired_status().await?;
+                (
+                    sockets::resolved_names::SharedResolvedNames::primary(
+                        status.resolved_names.links.clone(),
+                    ),
+                    secrets::disguise::StandIns::from_committed(status.secret_stand_ins.clone()),
+                )
+            }
+            OwnerRuntime::Entity(_) => (
+                sockets::resolved_names::SharedResolvedNames::entity(),
+                secrets::disguise::StandIns::default(),
             ),
-            OwnerRuntime::Entity(_) => sockets::resolved_names::SharedResolvedNames::entity(),
         };
         let published_authority_generation = worker.published_authority_generation();
         let tail_work = match &runtime {
@@ -344,6 +348,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             resource_limits.clone(),
             published_authority_generation,
             resolved_names,
+            secret_stand_ins,
         )
         .await?;
         let attribution = state.attribution.clone();
@@ -460,7 +465,10 @@ impl PrivateDurableWorkerState {
         resource_limit_entry: Arc<AtomicResourceEntry>,
         published_authority_generation: Arc<AtomicU64>,
         resolved_names: sockets::resolved_names::SharedResolvedNames,
+        secret_stand_ins: secrets::disguise::StandIns,
     ) -> Result<Self, WorkerExecutorError> {
+        // The replay cursor carries the mark of the owner, also into entity Stores.
+        let never_live = replay_state.is_never_live();
         let dropped_call_events = tokio::sync::mpsc::unbounded_channel();
         let entity_replay_wallet = match (&runtime, entity_execution_mode) {
             (
@@ -593,12 +601,15 @@ impl PrivateDurableWorkerState {
             open_filesystem_output_streams: HashMap::new(),
             open_filesystem_input_streams: HashMap::new(),
             resolved_names,
+            secret_stand_ins,
             dns_resolver: None,
             open_tcp_input_streams: HashSet::new(),
             open_tcp_output_streams: HashSet::new(),
             p2_timer_deadlines: HashMap::new(),
             socket_entries: sockets::SocketEntries::default(),
             snapshotting_mode: false,
+            never_live,
+            recovery_snapshot_load: false,
             last_state_change: None,
             component_metadata,
             owner_component_metadata,
@@ -625,7 +636,6 @@ impl PrivateDurableWorkerState {
             cached_agent_config_retry_policies: None,
             runtime_retry_policy_mutations: BTreeMap::new(),
             next_retry_policy_scope_id: 1,
-            rpc_pollable_to_parent: HashMap::new(),
             shard_service,
             automatic_update_unsettled: pending_update.as_ref().is_some_and(|update| {
                 matches!(

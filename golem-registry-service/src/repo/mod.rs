@@ -20,6 +20,7 @@ pub mod account_tree;
 pub mod account_usage;
 pub mod agent_secret;
 pub mod application;
+pub mod audit_staging;
 pub mod card;
 pub mod component;
 pub mod deployment;
@@ -48,6 +49,7 @@ pub mod security_scheme;
 pub mod token;
 pub mod tool_middleware_release;
 pub mod tool_release;
+pub mod volume;
 
 pub(crate) const REGISTRY_CHANGE_ADVISORY_LOCK_KEY: i64 = 100;
 

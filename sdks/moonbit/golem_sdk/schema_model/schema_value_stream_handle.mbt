@@ -6,7 +6,7 @@ priv enum SchemaValueStreamEndpoint {
   Wrapped(@types.SchemaValueStream)
   Native(
     @async-core.Stream[@types.SchemaValueTree],
-    @async-core.Future[Result[Unit, @types.StreamError]?]
+    @async-core.Future[Result[Unit, @types.StreamError]?],
   )
 }
 

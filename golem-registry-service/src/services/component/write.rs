@@ -50,7 +50,8 @@ use golem_common::model::card::{
 use golem_common::model::component::{
     AgentFilePath, ArchiveFilePath, ComponentCreation, ComponentId, ComponentName,
     ComponentPackageMetadata, ComponentRevision, ComponentUpdate, InitialAgentFile,
-    InstalledPlugin, PluginInstallation, PluginInstallationAction, ToolDeploymentConfigCreation,
+    InstalledPlugin, PluginComponentSource, PluginInstallation, PluginInstallationAction,
+    PluginInstallationId, PluginInstallationSource, ToolDeploymentConfigCreation,
     ToolDeploymentConfigUpdate, ToolProvisionConfigCreation, ToolProvisionConfigUpdate,
 };
 use golem_common::model::component::{
@@ -317,49 +318,33 @@ impl ComponentWriteService {
 
         let component_id = ComponentId::new();
 
-        // Batch-resolve all plugin grants referenced across all agent types in one pass,
-        // so the same grant is only fetched once even if shared by multiple agent types.
-        let all_grant_ids: HashSet<EnvironmentPluginGrantId> = component_creation
+        // Batch-resolve all plugin sources referenced across all agent types in one pass,
+        // so the same grant or processor component is only fetched once even if shared.
+        let all_installations: Vec<&PluginInstallation> = component_creation
             .component_provision_config
             .plugin_installations
             .iter()
-            .map(|p| p.environment_plugin_grant_id)
             .chain(
                 component_creation
                     .agent_type_provision_configs
                     .values()
-                    .flat_map(|c| {
-                        c.plugin_installations
-                            .iter()
-                            .map(|p| p.environment_plugin_grant_id)
-                    })
-                    .chain(
-                        component_creation
-                            .tool_deployment_configs
-                            .values()
-                            .flat_map(|config| {
-                                config
-                                    .provision
-                                    .plugin_installations
-                                    .iter()
-                                    .map(|plugin| plugin.environment_plugin_grant_id)
-                            }),
-                    ),
+                    .flat_map(|c| c.plugin_installations.iter()),
+            )
+            .chain(
+                component_creation
+                    .tool_deployment_configs
+                    .values()
+                    .flat_map(|config| config.provision.plugin_installations.iter()),
             )
             .chain(
                 component_creation
                     .tool_middleware_provision_configs
                     .values()
-                    .flat_map(|config| {
-                        config
-                            .plugin_installations
-                            .iter()
-                            .map(|plugin| plugin.environment_plugin_grant_id)
-                    }),
+                    .flat_map(|config| config.plugin_installations.iter()),
             )
             .collect();
         let resolved_grants = self
-            .resolve_all_plugin_grants(&environment, all_grant_ids, auth)
+            .resolve_plugin_sources(&environment, all_installations, auth)
             .await?;
 
         let mut provision_configs: BTreeMap<AgentTypeName, AgentTypeProvisionConfig> =
@@ -592,6 +577,32 @@ impl ComponentWriteService {
             new_wasm.as_deref(),
         )?;
 
+        refuse_self_installation(
+            &component_name,
+            component_provision_config
+                .iter()
+                .flat_map(|config| config.plugin_installations.iter())
+                .chain(
+                    agent_type_provision_config_updates
+                        .iter()
+                        .flat_map(|updates| updates.values())
+                        .flat_map(|update| installs_of(&update.plugin_updates)),
+                )
+                .chain(
+                    tool_deployment_config_updates
+                        .iter()
+                        .flat_map(|updates| updates.values())
+                        .filter_map(|update| update.provision.as_ref())
+                        .flat_map(|update| installs_of(&update.plugin_updates)),
+                )
+                .chain(
+                    tool_middleware_provision_config_updates
+                        .iter()
+                        .flat_map(|updates| updates.values())
+                        .flat_map(|update| installs_of(&update.plugin_updates)),
+                ),
+        )?;
+
         component.revision = component.revision.next()?;
 
         let environment_id = component.environment_id;
@@ -663,13 +674,8 @@ impl ComponentWriteService {
         };
 
         if let Some(config) = pending_component_provision_config {
-            let grant_ids: HashSet<_> = config
-                .plugin_installations
-                .iter()
-                .map(|plugin| plugin.environment_plugin_grant_id)
-                .collect();
             let grants = self
-                .resolve_all_plugin_grants(&environment, grant_ids, auth)
+                .resolve_plugin_sources(&environment, config.plugin_installations.iter(), auth)
                 .await?;
             let (initial_permissions, card_record) = self
                 .prepare_component_initial_permission_card_record(
@@ -679,6 +685,25 @@ impl ComponentWriteService {
                     auth,
                 )?;
             cards_to_create.push(card_record);
+            let mut plugins = resolve_plugins_for_creation(
+                &config.plugin_installations,
+                &grants,
+                auth.access_account_id(),
+            )?;
+            for plugin in &mut plugins {
+                if let Some(previous) =
+                    final_component_provision_config
+                        .plugins
+                        .iter()
+                        .find(|previous| {
+                            previous.installation_name == plugin.installation_name
+                                && previous.has_same_source(plugin)
+                        })
+                {
+                    plugin.installation_id = previous.installation_id;
+                    plugin.installed_by = previous.installed_by;
+                }
+            }
             final_component_provision_config = ComponentProvisionConfig {
                 initial_permissions,
                 env: config.env,
@@ -686,11 +711,7 @@ impl ComponentWriteService {
                     &final_config_schema,
                     config.config,
                 )?,
-                plugins: resolve_plugins_for_creation(
-                    &config.plugin_installations,
-                    &grants,
-                    auth.access_account_id(),
-                )?,
+                plugins,
                 files: resolve_component_files_for_creation(&config.files, &uploaded_files)?,
             };
         } else {
@@ -1069,17 +1090,30 @@ impl ComponentWriteService {
         Ok(uploaded)
     }
 
-    /// Resolves all plugin grants in a single DB query.
-    /// Deduplicates by grant ID so the same grant is fetched at most once,
-    /// even if referenced by multiple agent types.
-    async fn resolve_all_plugin_grants(
+    /// Resolves the grants of all installations in a single DB query, and the processor
+    /// components that installations name. A processor component is pinned at the revision that
+    /// the environment has staged, so the component must be staged before its installations.
+    async fn resolve_plugin_sources(
         &self,
         environment: &Environment,
-        grant_ids: impl IntoIterator<Item = EnvironmentPluginGrantId>,
+        installations: impl IntoIterator<Item = &PluginInstallation>,
         auth: &AuthCtx,
-    ) -> Result<HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>, ComponentError>
-    {
-        self.environment_plugin_grant_service
+    ) -> Result<ResolvedPluginSources, ComponentError> {
+        let mut grant_ids = HashSet::new();
+        let mut component_names = HashSet::new();
+        for installation in installations {
+            match &installation.source {
+                PluginInstallationSource::Grant(source) => {
+                    grant_ids.insert(source.environment_plugin_grant_id);
+                }
+                PluginInstallationSource::Component(source) => {
+                    component_names.insert(source.component_name.clone());
+                }
+            }
+        }
+
+        let grants = self
+            .environment_plugin_grant_service
             .get_active_by_ids_for_environment(grant_ids, environment, auth)
             .await
             .map_err(|err| match err {
@@ -1087,7 +1121,31 @@ impl ComponentWriteService {
                     ComponentError::EnvironmentPluginNotFound(id)
                 }
                 other => other.into(),
-            })
+            })?;
+
+        let mut processors = HashMap::new();
+        for component_name in component_names {
+            authorize_component_permission(auth, environment, &component_name, ComponentVerb::View)
+                .map_err(|_| ComponentError::ComponentByNameNotFound(component_name.clone()))?;
+            let record = self
+                .component_repo
+                .get_staged_by_name(environment.id.0, &component_name.0)
+                .await?
+                .ok_or_else(|| ComponentError::ComponentByNameNotFound(component_name.clone()))?;
+            let component: Component = record.try_into_model(
+                environment.application_id,
+                environment.owner_account_id,
+                environment.owner_account_email.clone(),
+                environment.application_name.clone(),
+                environment.name.clone(),
+            )?;
+            if !component.metadata.has_oplog_processor() {
+                return Err(ComponentError::InvalidOplogProcessorPlugin);
+            }
+            processors.insert(component_name, component);
+        }
+
+        Ok(ResolvedPluginSources { grants, processors })
     }
 
     async fn update_plugin_installations(
@@ -1104,34 +1162,23 @@ impl ComponentWriteService {
                 PluginInstallationAction::Uninstall(inner) => {
                     let plugin_index = updated
                         .iter()
-                        .position(|p| {
-                            p.environment_plugin_grant_id == inner.environment_plugin_grant_id
-                        })
+                        .position(|p| p.installation_name == inner.installation_name)
                         .ok_or(ComponentError::PluginInstallationNotFound(
-                            inner.environment_plugin_grant_id,
+                            inner.installation_name,
                         ))?;
 
-                    updated.swap_remove(plugin_index);
+                    updated.remove(plugin_index);
                 }
                 PluginInstallationAction::Update(inner) => {
                     let plugin_index = updated
                         .iter()
-                        .position(|p| {
-                            p.environment_plugin_grant_id == inner.environment_plugin_grant_id
-                        })
+                        .position(|p| p.installation_name == inner.installation_name)
                         .ok_or(ComponentError::PluginInstallationNotFound(
-                            inner.environment_plugin_grant_id,
+                            inner.installation_name,
                         ))?;
 
                     // Currently it's ok to update a plugin even if it was removed from the enviroment / deleted.
                     // Fetch the environment_grant_here if you want to restrict that.
-
-                    if let Some(new_priority) = inner.new_priority {
-                        // ensure the plugin priority is not already used
-                        if updated.iter().any(|p| p.priority == new_priority) {
-                            return Err(ComponentError::ConflictingPluginPriority(new_priority));
-                        };
-                    };
 
                     let plugin = updated.get_mut(plugin_index).unwrap();
 
@@ -1143,55 +1190,61 @@ impl ComponentWriteService {
                         plugin.parameters = new_parameters;
                     };
 
+                    if inner.refresh_component {
+                        let component_name = ComponentName(plugin.plugin_name.clone());
+                        if plugin.environment_plugin_grant_id.is_some() {
+                            return Err(ComponentError::InvalidComponentConfig(format!(
+                                "Plugin installation {} installs a granted plugin, not a processor component",
+                                plugin.installation_name
+                            )));
+                        }
+                        let installation = PluginInstallation {
+                            installation_name: plugin.installation_name.clone(),
+                            source: PluginInstallationSource::Component(PluginComponentSource {
+                                component_name,
+                            }),
+                            priority: plugin.priority,
+                            parameters: plugin.parameters.clone(),
+                        };
+                        let sources = self
+                            .resolve_plugin_sources(
+                                environment,
+                                std::iter::once(&installation),
+                                auth,
+                            )
+                            .await?;
+                        // A new revision of the processor is a new installation: its ID names
+                        // the processor worker, which runs one revision. The current
+                        // installation stays when the staged revision is the one that it names.
+                        let refreshed =
+                            sources.installed_plugin(&installation, auth.access_account_id())?;
+                        if !refreshed.has_same_source(plugin) {
+                            *plugin = refreshed;
+                        }
+                    }
+
                     // An update keeps `installed_by`: the account that installed the plugin stays
                     // its installer, whatever account changes the priority or the parameters.
                 }
                 PluginInstallationAction::Install(inner) => {
-                    // ensure the plugin priority and environment_plugin_grant_id is not already used
-                    if updated.iter().any(|p| p.priority == inner.priority) {
-                        return Err(ComponentError::ConflictingPluginPriority(inner.priority));
-                    };
-
+                    if inner.installation_name.trim().is_empty() {
+                        return Err(ComponentError::InvalidComponentConfig(
+                            "Plugin installation name must not be blank".to_string(),
+                        ));
+                    }
                     if updated
                         .iter()
-                        .any(|p| p.environment_plugin_grant_id == inner.environment_plugin_grant_id)
+                        .any(|p| p.installation_name == inner.installation_name)
                     {
-                        return Err(ComponentError::ConflictingEnvironmentPluginGrantId(
-                            inner.environment_plugin_grant_id,
+                        return Err(ComponentError::ConflictingPluginInstallationName(
+                            inner.installation_name,
                         ));
                     };
 
-                    // get the plugin details and ensure the plugin is installed to the environment
-                    let environment_plugin_grant = self
-                        .environment_plugin_grant_service
-                        .get_active_by_id_for_environment(
-                            inner.environment_plugin_grant_id,
-                            environment,
-                            auth,
-                        )
-                        .await
-                        .map_err(|err| match err {
-                            EnvironmentPluginGrantError::EnvironmentPluginGrantNotFound(
-                                grant_id,
-                            ) => ComponentError::EnvironmentPluginNotFound(grant_id),
-                            other => other.into(),
-                        })?;
-
-                    updated.push(InstalledPlugin {
-                        environment_plugin_grant_id: environment_plugin_grant.id,
-                        parameters: inner.parameters,
-                        priority: inner.priority,
-                        plugin_registration_id: environment_plugin_grant.plugin.id,
-                        oplog_processor_component_id: environment_plugin_grant
-                            .plugin
-                            .oplog_processor_component_id(),
-                        oplog_processor_component_revision: environment_plugin_grant
-                            .plugin
-                            .oplog_processor_component_revision(),
-                        plugin_name: environment_plugin_grant.plugin.name,
-                        plugin_version: environment_plugin_grant.plugin.version,
-                        installed_by: auth.access_account_id(),
-                    });
+                    let sources = self
+                        .resolve_plugin_sources(environment, std::iter::once(&inner), auth)
+                        .await?;
+                    updated.push(sources.installed_plugin(&inner, auth.access_account_id())?);
                 }
             }
         }
@@ -1206,6 +1259,7 @@ impl ComponentWriteService {
             return Err(ComponentError::ConflictingPluginPriority(*priority));
         }
 
+        updated.sort_by_key(|p| p.priority);
         Ok(updated)
     }
 
@@ -1572,7 +1626,7 @@ fn resolve_tool_middleware_deployment_metadata_for_creation(
     definitions: Vec<ToolMiddleware>,
     mut configs: BTreeMap<ToolMiddlewareName, ToolProvisionConfigCreation>,
     uploaded_files: &HashMap<ArchiveFilePath, (AgentFileContentHash, u64)>,
-    resolved_grants: &HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
+    resolved_grants: &ResolvedPluginSources,
     installed_by: AccountId,
 ) -> Result<BTreeMap<ToolMiddlewareName, ToolMiddlewareDeploymentMetadata>, ComponentError> {
     let definitions = tool_middleware_definitions_by_name(definitions)?;
@@ -1609,7 +1663,7 @@ fn resolve_tool_deployment_metadata_for_creation(
     tools: Vec<Tool>,
     mut configs: BTreeMap<ToolName, ToolDeploymentConfigCreation>,
     uploaded_files: &HashMap<ArchiveFilePath, (AgentFileContentHash, u64)>,
-    resolved_grants: &HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
+    resolved_grants: &ResolvedPluginSources,
     installed_by: AccountId,
 ) -> Result<BTreeMap<ToolName, ToolDeploymentMetadata>, ComponentError> {
     let definitions = tool_definitions_by_name(tools)?;
@@ -1649,7 +1703,7 @@ fn resolve_tool_provision_config_for_creation(
     tool_name: &ToolName,
     creation: ToolProvisionConfigCreation,
     uploaded_files: &HashMap<ArchiveFilePath, (AgentFileContentHash, u64)>,
-    resolved_grants: &HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
+    resolved_grants: &ResolvedPluginSources,
     installed_by: AccountId,
 ) -> Result<ToolProvisionConfig, ComponentError> {
     Ok(ToolProvisionConfig {
@@ -1983,12 +2037,17 @@ fn validate_and_transform_component_config_entries(
 
 fn resolve_plugins_for_creation(
     plugin_installations: &[PluginInstallation],
-    resolved_grants: &HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
+    sources: &ResolvedPluginSources,
     installed_by: AccountId,
 ) -> Result<Vec<InstalledPlugin>, ComponentError> {
     let mut result: Vec<InstalledPlugin> = Vec::new();
 
     for plugin_installation in plugin_installations {
+        if plugin_installation.installation_name.trim().is_empty() {
+            return Err(ComponentError::InvalidComponentConfig(
+                "Plugin installation name must not be blank".to_string(),
+            ));
+        }
         // ensure the plugin priority is not already used within this agent type
         if result
             .iter()
@@ -1999,35 +2058,106 @@ fn resolve_plugins_for_creation(
             ));
         };
 
-        if result.iter().any(|p| {
-            p.environment_plugin_grant_id == plugin_installation.environment_plugin_grant_id
-        }) {
-            return Err(ComponentError::ConflictingEnvironmentPluginGrantId(
-                plugin_installation.environment_plugin_grant_id,
+        if result
+            .iter()
+            .any(|p| p.installation_name == plugin_installation.installation_name)
+        {
+            return Err(ComponentError::ConflictingPluginInstallationName(
+                plugin_installation.installation_name.clone(),
             ));
         };
 
-        // look up the pre-resolved grant details
-        let grant = resolved_grants
-            .get(&plugin_installation.environment_plugin_grant_id)
-            .ok_or(ComponentError::EnvironmentPluginNotFound(
-                plugin_installation.environment_plugin_grant_id,
-            ))?;
-
-        result.push(InstalledPlugin {
-            environment_plugin_grant_id: grant.id,
-            parameters: plugin_installation.parameters.clone(),
-            priority: plugin_installation.priority,
-            plugin_registration_id: grant.plugin.id,
-            oplog_processor_component_id: grant.plugin.oplog_processor_component_id(),
-            oplog_processor_component_revision: grant.plugin.oplog_processor_component_revision(),
-            plugin_name: grant.plugin.name.clone(),
-            plugin_version: grant.plugin.version.clone(),
-            installed_by,
-        });
+        result.push(sources.installed_plugin(plugin_installation, installed_by)?);
     }
 
+    result.sort_by_key(|p| p.priority);
     Ok(result)
+}
+
+/// A component revision pins the processor revision that the environment has staged. An update
+/// that installs the updated component as its own processor would pin its previous revision.
+fn refuse_self_installation<'a>(
+    component_name: &ComponentName,
+    installations: impl IntoIterator<Item = &'a PluginInstallation>,
+) -> Result<(), ComponentError> {
+    for installation in installations {
+        if matches!(
+            &installation.source,
+            PluginInstallationSource::Component(source) if &source.component_name == component_name
+        ) {
+            return Err(ComponentError::InvalidComponentConfig(format!(
+                "Plugin installation {} installs component {} as its own oplog processor",
+                installation.installation_name, component_name.0
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn installs_of(updates: &[PluginInstallationAction]) -> impl Iterator<Item = &PluginInstallation> {
+    updates.iter().filter_map(|update| match update {
+        PluginInstallationAction::Install(installation) => Some(installation),
+        _ => None,
+    })
+}
+
+/// The grants and processor components that a set of plugin installations refers to.
+#[derive(Default)]
+struct ResolvedPluginSources {
+    grants: HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
+    processors: HashMap<ComponentName, Component>,
+}
+
+impl ResolvedPluginSources {
+    fn installed_plugin(
+        &self,
+        installation: &PluginInstallation,
+        installed_by: AccountId,
+    ) -> Result<InstalledPlugin, ComponentError> {
+        let installed = InstalledPlugin {
+            installation_id: PluginInstallationId::new(),
+            installation_name: installation.installation_name.clone(),
+            environment_plugin_grant_id: None,
+            parameters: installation.parameters.clone(),
+            priority: installation.priority,
+            plugin_registration_id: None,
+            plugin_name: String::new(),
+            plugin_version: String::new(),
+            oplog_processor_component_id: None,
+            oplog_processor_component_revision: None,
+            installed_by,
+        };
+        match &installation.source {
+            PluginInstallationSource::Grant(source) => {
+                let grant = self.grants.get(&source.environment_plugin_grant_id).ok_or(
+                    ComponentError::EnvironmentPluginNotFound(source.environment_plugin_grant_id),
+                )?;
+                Ok(InstalledPlugin {
+                    environment_plugin_grant_id: Some(grant.id),
+                    plugin_registration_id: Some(grant.plugin.id),
+                    plugin_name: grant.plugin.name.clone(),
+                    plugin_version: grant.plugin.version.clone(),
+                    oplog_processor_component_id: grant.plugin.oplog_processor_component_id(),
+                    oplog_processor_component_revision: grant
+                        .plugin
+                        .oplog_processor_component_revision(),
+                    ..installed
+                })
+            }
+            PluginInstallationSource::Component(source) => {
+                let component = self.processors.get(&source.component_name).ok_or_else(|| {
+                    ComponentError::ComponentByNameNotFound(source.component_name.clone())
+                })?;
+                Ok(InstalledPlugin {
+                    plugin_name: component.component_name.0.clone(),
+                    plugin_version: component.hash.to_string(),
+                    oplog_processor_component_id: Some(component.id),
+                    oplog_processor_component_revision: Some(component.revision),
+                    ..installed
+                })
+            }
+        }
+    }
 }
 
 fn validate_and_transform_config_entries(
@@ -2566,6 +2696,31 @@ mod tests {
     }
 
     #[test]
+    fn a_component_cannot_install_itself_as_its_oplog_processor() {
+        use super::{ComponentName, refuse_self_installation};
+        use golem_common::model::component::PluginPriority;
+        use golem_common::model::component::{
+            PluginComponentSource, PluginInstallation, PluginInstallationSource,
+        };
+
+        let installation = |processor: &str| PluginInstallation {
+            installation_name: "audit".to_string(),
+            source: PluginInstallationSource::Component(PluginComponentSource {
+                component_name: ComponentName(processor.to_string()),
+            }),
+            priority: PluginPriority(0),
+            parameters: Default::default(),
+        };
+        let component = ComponentName("pkg:processor".to_string());
+
+        assert!(refuse_self_installation(&component, [&installation("pkg:other")]).is_ok());
+        assert!(matches!(
+            refuse_self_installation(&component, [&installation("pkg:processor")]),
+            Err(ComponentError::InvalidComponentConfig(_))
+        ));
+    }
+
+    #[test]
     fn standalone_component_config_accepts_typed_local_value_without_agents() {
         let schema = bool_component_schema(AgentConfigSource::Local);
         validate_component_config_schema(&schema, &[]).unwrap();
@@ -2857,7 +3012,7 @@ mod tests {
             vec![grep.clone()],
             BTreeMap::new(),
             &HashMap::new(),
-            &HashMap::new(),
+            &super::ResolvedPluginSources::default(),
             AccountId::new(),
         )
         .unwrap_err();
@@ -2883,7 +3038,7 @@ mod tests {
                 },
             )]),
             &HashMap::new(),
-            &HashMap::new(),
+            &super::ResolvedPluginSources::default(),
             AccountId::new(),
         )
         .unwrap_err();
@@ -2934,7 +3089,7 @@ mod tests {
                 },
             )]),
             &HashMap::new(),
-            &HashMap::new(),
+            &super::ResolvedPluginSources::default(),
             AccountId::new(),
         )
         .unwrap();

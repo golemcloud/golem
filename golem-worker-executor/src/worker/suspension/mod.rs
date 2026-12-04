@@ -1369,7 +1369,9 @@ impl RuntimeStore {
     /// guest-owned request or response holds. Only a guest action lets a relay progress, so it
     /// does not keep the owner busy ([`Self::idle`], D8). Open the scope only around a host call
     /// whose transfers do no I/O of their own; work they wait on that does I/O keeps the owner
-    /// busy through its own activity.
+    /// busy through its own activity. An undemanded request-body upload after send is an
+    /// exception: its transmission pipe remains a relay, so the upload does not hold invocation
+    /// settlement or the owner's idle. Awaiting the transmission result keeps that upload active.
     pub fn relays(self: &Arc<Self>) -> Relays {
         self.update_store(|store| store.relaying += 1);
         Relays {
