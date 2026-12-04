@@ -25,9 +25,11 @@ use crate::model::environment::EnvironmentResolveMode;
 use crate::model::invocation::{
     InvocationCancelView, InvocationGetMatchesView, InvocationGetView, InvocationListView,
 };
+use crate::model::timeline::InvocationTimelineView;
 use anyhow::{anyhow, bail};
 use golem_client::api::InvocationClient;
 use golem_client::model::{InvocationKind, InvocationState};
+use golem_common::model::oplog::OplogCursor;
 use golem_common::model::{AgentId, OwnedInvocationId};
 use jiff::Timestamp;
 use std::sync::Arc;
@@ -67,6 +69,10 @@ impl InvocationCommandHandler {
                 .await
             }
             InvocationSubcommand::Cancel { selector } => self.cmd_cancel(selector).await,
+            InvocationSubcommand::Timeline {
+                invocation_id,
+                cursor,
+            } => self.cmd_timeline(invocation_id, cursor).await,
         }
     }
 
@@ -155,6 +161,36 @@ impl InvocationCommandHandler {
             .log_handler()
             .log_output(InvocationCancelView(summary))?;
         Ok(())
+    }
+
+    async fn cmd_timeline(
+        &self,
+        invocation_id: String,
+        cursor: Option<OplogCursor>,
+    ) -> anyhow::Result<()> {
+        let invocation_id = invocation_id
+            .parse::<OwnedInvocationId>()
+            .map_err(|error| anyhow!(error))?;
+        let Some(agent_id) = invocation_id.agent_id() else {
+            bail!("the timeline of a standalone tool invocation is not available yet");
+        };
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let page = crate::timeline::read_timeline_page(
+            &self.ctx.golem_clients().await?.worker,
+            &environment.environment_id,
+            agent_id,
+            Some(invocation_id.id()),
+            cursor.as_ref(),
+            self.ctx.http_batch_size(),
+        )
+        .await?;
+        self.ctx
+            .log_handler()
+            .log_output(InvocationTimelineView(page.into()))
     }
 
     /// The environment and the invocation ID that a selector names. A key that several

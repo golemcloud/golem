@@ -67,6 +67,9 @@
       "$ref": "#/definitions/invocation.list"
     },
     {
+      "$ref": "#/definitions/invocation.timeline"
+    },
+    {
       "$ref": "#/definitions/agent.create"
     },
     {
@@ -113,6 +116,9 @@
     },
     {
       "$ref": "#/definitions/agent.oplog-page"
+    },
+    {
+      "$ref": "#/definitions/agent.timeline"
     },
     {
       "$ref": "#/definitions/agent.processor-toggle"
@@ -1905,6 +1911,136 @@
         "$type": { "const": "invocation.list" },
         "invocations": { "type": "array", "items": { "$ref": "#/definitions/InvocationSummary" } },
         "nextCursor": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "agent.timeline": {
+      "type": "object",
+      "description": "One page of an agent's timeline: its invocations, waits, outgoing calls, controls with the principal that asked for each, and errors, emitted by `golem agent timeline`, in oplog order. A page can be empty and still have a cursor, when the server's scan budget ended the search before a match.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "agent timeline",
+      "required": ["$type", "entries"],
+      "properties": {
+        "$type": { "const": "agent.timeline" },
+        "entries": { "type": "array", "items": { "$ref": "#/definitions/TimelineEntry" } },
+        "cursor": {
+          "type": "string",
+          "description": "The cursor of the next page, present when the oplog has entries after this page. Pass it back unchanged as `--cursor`."
+        }
+      },
+      "additionalProperties": false
+    },
+    "invocation.timeline": {
+      "type": "object",
+      "description": "One page of the timeline of an agent's invocation: the entries of the agent's timeline that belong to the invocation, emitted by `golem invocation timeline`, in oplog order. A page can be empty and still have a cursor, when the server's scan budget ended the search before a match.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "invocation timeline",
+      "required": ["$type", "entries"],
+      "properties": {
+        "$type": { "const": "invocation.timeline" },
+        "entries": { "type": "array", "items": { "$ref": "#/definitions/TimelineEntry" } },
+        "cursor": {
+          "type": "string",
+          "description": "The cursor of the next page, present when the oplog has entries after this page. Pass it back unchanged as `--cursor`."
+        }
+      },
+      "additionalProperties": false
+    },
+    "TimelineEntry": {
+      "description": "One entry of a timeline, with the oplog index and the timestamp of the oplog entry that records it.",
+      "oneOf": [
+        { "$ref": "#/definitions/TimelineInvocationEntry" },
+        { "$ref": "#/definitions/TimelineWaitEntry" },
+        { "$ref": "#/definitions/TimelineCallEntry" },
+        { "$ref": "#/definitions/TimelineControlEntry" },
+        { "$ref": "#/definitions/TimelineErrorEntry" }
+      ]
+    },
+    "TimelineInvocationEntry": {
+      "type": "object",
+      "description": "A step of an invocation. The acceptance and the start have the operation and the caller; a failure has the error.",
+      "required": ["oplogIndex", "timestamp", "invocationId", "kind", "phase"],
+      "properties": {
+        "oplogIndex": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string" },
+        "invocationId": {
+          "type": ["string", "null"],
+          "description": "The invocation of the entry, `<agent ID>.<UUID>`; null for an entry of the agent itself, and for an entry whose invocation the retained oplog does not keep."
+        },
+        "kind": { "const": "invocation" },
+        "phase": {
+          "enum": ["pending", "scheduled", "started", "returned", "finished", "failed", "settled", "cancelled"]
+        },
+        "operation": { "type": "string" },
+        "caller": { "$ref": "#/definitions/PublicCaller" },
+        "error": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "TimelineWaitEntry": {
+      "type": "object",
+      "description": "The start of a wait, such as for a promise, a timer or the result of a call, by its host function.",
+      "required": ["oplogIndex", "timestamp", "invocationId", "kind", "function"],
+      "properties": {
+        "oplogIndex": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string" },
+        "invocationId": {
+          "type": ["string", "null"],
+          "description": "The invocation of the entry, `<agent ID>.<UUID>`; null for an entry of the agent itself, and for an entry whose invocation the retained oplog does not keep."
+        },
+        "kind": { "const": "wait" },
+        "function": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "TimelineCallEntry": {
+      "type": "object",
+      "description": "The start of an outgoing call: an agent call, a tool call or an HTTP request, by its host function.",
+      "required": ["oplogIndex", "timestamp", "invocationId", "kind", "function"],
+      "properties": {
+        "oplogIndex": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string" },
+        "invocationId": {
+          "type": ["string", "null"],
+          "description": "The invocation of the entry, `<agent ID>.<UUID>`; null for an entry of the agent itself, and for an entry whose invocation the retained oplog does not keep."
+        },
+        "kind": { "const": "call" },
+        "function": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "TimelineControlEntry": {
+      "type": "object",
+      "description": "A control of the agent, or the cancel of a pending invocation, with the principal that asked for it.",
+      "required": ["oplogIndex", "timestamp", "invocationId", "kind", "action", "actor"],
+      "properties": {
+        "oplogIndex": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string" },
+        "invocationId": {
+          "type": ["string", "null"],
+          "description": "The invocation of the entry, `<agent ID>.<UUID>`; null for an entry of the agent itself, and for an entry whose invocation the retained oplog does not keep."
+        },
+        "kind": { "const": "control" },
+        "action": {
+          "enum": ["interrupt", "simulate-crash", "resume", "cancel-invocation", "update", "revert", "activate-processor", "deactivate-processor"]
+        },
+        "actor": { "$ref": "#/definitions/PublicCaller" }
+      },
+      "additionalProperties": false
+    },
+    "TimelineErrorEntry": {
+      "type": "object",
+      "description": "A failure of the agent, or of the invocation that the entry names.",
+      "required": ["oplogIndex", "timestamp", "invocationId", "kind", "error"],
+      "properties": {
+        "oplogIndex": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string" },
+        "invocationId": {
+          "type": ["string", "null"],
+          "description": "The invocation of the entry, `<agent ID>.<UUID>`; null for an entry of the agent itself, and for an entry whose invocation the retained oplog does not keep."
+        },
+        "kind": { "const": "error" },
+        "error": { "type": "string" }
       },
       "additionalProperties": false
     },
@@ -12205,6 +12341,10 @@
       "rustType": "InvocationListView"
     },
     {
+      "type": "invocation.timeline",
+      "rustType": "InvocationTimelineView"
+    },
+    {
       "type": "agent.create",
       "rustType": "AgentCreateView"
     },
@@ -12267,6 +12407,10 @@
     {
       "type": "agent.oplog-page",
       "rustType": "AgentOplogPageView"
+    },
+    {
+      "type": "agent.timeline",
+      "rustType": "AgentTimelineView"
     },
     {
       "type": "agent.processor-toggle",

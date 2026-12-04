@@ -1994,6 +1994,22 @@ pub mod worker {
             #[command(flatten)]
             export: OplogExportArgs,
         },
+        /// Shows one page of the agent's timeline: its invocations, waits, outgoing calls,
+        /// controls with the principal that asked for each, and errors, in oplog order, each with
+        /// its timestamp and its invocation. The page has the `cursor` of the next page when the
+        /// oplog has entries after it. A page ends early when the server's scan budget ends the
+        /// search, so a page with a cursor can have fewer entries, or none.
+        #[command(after_help = crate::command_examples::AGENT_TIMELINE)]
+        Timeline {
+            #[command(flatten)]
+            agent_id: AgentIdArgs,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged. A cursor past the end of the oplog is refused as stale
+            /// (`STALE_CURSOR`), and one below the retained start of the oplog is expired
+            /// (`OPLOG_EXPIRED`).
+            #[arg(long)]
+            cursor: Option<OplogCursor>,
+        },
         /// DESTRUCTIVE: Rewrites the agent's oplog by undoing recent operations. Reverted entries are lost. This action is irreversible. Use `-Y/--yes` to skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_REVERT)]
         Revert {
@@ -2732,6 +2748,7 @@ pub mod resource_definition {
 pub mod invocation {
     use crate::model::agent::RawAgentId;
     use clap::{Args, Subcommand, ValueEnum};
+    use golem_common::model::oplog::OplogCursor;
     use jiff::Timestamp;
 
     #[derive(Debug, Subcommand)]
@@ -2789,6 +2806,21 @@ pub mod invocation {
         Cancel {
             #[command(flatten)]
             selector: InvocationSelector,
+        },
+        /// Shows one page of the timeline of an agent's invocation: the entries of the agent's
+        /// timeline that belong to the invocation, in oplog order. The page has the `cursor` of
+        /// the next page when the oplog has entries after it; a page with a cursor can have
+        /// fewer entries, or none.
+        #[command(after_help = crate::command_examples::INVOCATION_TIMELINE)]
+        Timeline {
+            /// Invocation ID, `<agent ID>.<UUID>`. It is resolved in the current environment;
+            /// select another one with `--environment`. The timeline of a standalone tool
+            /// invocation is not available yet.
+            invocation_id: String,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged.
+            #[arg(long)]
+            cursor: Option<OplogCursor>,
         },
     }
 

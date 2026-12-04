@@ -61,6 +61,7 @@ use crate::model::help::{
 };
 use crate::model::invoke_result_view::InvokeResultView;
 use crate::model::text_format::{log_fuzzy_match, log_text_view};
+use crate::model::timeline::AgentTimelineView;
 use anyhow::{anyhow, bail};
 use colored::Colorize;
 use golem_common::model::invocation_session_public::PublicErrorCode;
@@ -303,6 +304,9 @@ impl AgentCommandHandler {
                         )
                         .await
                     }
+                }
+                AgentSubcommand::Timeline { agent_id, cursor } => {
+                    self.cmd_timeline(agent_id, cursor).await
                 }
                 AgentSubcommand::Revert {
                     agent_id,
@@ -1192,6 +1196,28 @@ impl AgentCommandHandler {
             entries,
             cursor: page.next.map(|cursor| cursor.to_string()),
         })
+    }
+
+    async fn cmd_timeline(
+        &self,
+        agent_id: AgentIdArgs,
+        cursor: Option<OplogCursor>,
+    ) -> anyhow::Result<()> {
+        self.ctx.silence_app_context_init().await;
+        let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
+        let agent_id = self.agent_id_of(&agent_id_match).await?;
+        let page = crate::timeline::read_timeline_page(
+            &self.ctx.golem_clients().await?.worker,
+            &agent_id_match.environment.environment_id,
+            &agent_id,
+            None,
+            cursor.as_ref(),
+            self.ctx.http_batch_size(),
+        )
+        .await?;
+        self.ctx
+            .log_handler()
+            .log_output(AgentTimelineView(page.into()))
     }
 
     async fn cmd_revert(
