@@ -115,21 +115,18 @@ impl TestContext for RustTestContext {
             .as_object()
             .unwrap()
             .iter()
-            .flat_map(|(name, value)| {
-                let name = ccase!(camel -> snake, name);
-                match value.as_object() {
-                    Some(fields) => fields
-                        .iter()
-                        .map(|(field, value)| AgentConfigEntryDto {
-                            path: vec![name.clone(), field.clone()],
-                            value: value.clone().into(),
-                        })
-                        .collect(),
-                    None => vec![AgentConfigEntryDto {
-                        path: vec![name],
+            .flat_map(|(name, value)| match value.as_object() {
+                Some(fields) => fields
+                    .iter()
+                    .map(|(field, value)| AgentConfigEntryDto {
+                        path: vec![name.clone(), field.clone()],
                         value: value.clone().into(),
-                    }],
-                }
+                    })
+                    .collect(),
+                None => vec![AgentConfigEntryDto {
+                    path: vec![name.clone()],
+                    value: value.clone().into(),
+                }],
             })
             .collect()
     }
