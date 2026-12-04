@@ -2853,18 +2853,23 @@ pub mod volume {
     pub enum VolumeSubcommand {
         /// Register an S3 volume
         Create {
+            /// Name of the volume in the environment's volume catalog
             name: String,
             #[clap(flatten)]
             target: VolumeTargetArgs,
         },
         /// Replace the full storage target. Omit --prefix for the bucket root and --endpoint to remove the custom endpoint.
         Update {
+            /// Name of the volume in the environment's volume catalog
             name: String,
             #[clap(flatten)]
             target: VolumeTargetArgs,
         },
         /// Retire the name without deleting files or entry revisions
-        Delete { name: String },
+        Delete {
+            /// Name of the volume in the environment's volume catalog
+            name: String,
+        },
         /// List active catalog entries
         List,
     }
