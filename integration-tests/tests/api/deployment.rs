@@ -12,49 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::agent_secret::read_secret_value;
 use golem_client::api::{
-    RegistryServiceClient, RegistryServiceDeployEnvironmentError,
-    RegistryServiceGetToolReleaseError, RegistryServiceRollbackEnvironmentError,
+    RegistryServiceClient, RegistryServiceClientLive, RegistryServiceDeleteComponentError,
+    RegistryServiceDeployEnvironmentError, RegistryServiceGetToolReleaseError,
+    RegistryServiceRollbackEnvironmentError,
 };
 use golem_client::model::AgentSecretCreation;
 use golem_client::model::DeploymentCreation;
+use golem_common::base_model::api::error_code;
 use golem_common::model::Timestamp;
 use golem_common::model::account::AccountEmail;
-use golem_common::model::agent::AgentTypeName;
+use golem_common::model::agent::{AgentTypeName, ParsedAgentKey};
 use golem_common::model::agent_secret::{AgentSecretPath, CanonicalAgentSecretPath};
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::component::{
-    AgentTypeInitialPermissions, AgentTypeProvisionConfigUpdate, ComponentCreation, ComponentName,
-    ComponentUpdate, InstalledPlugin, PluginInstallationId, PluginPriority,
+    AgentTypeInitialPermissions, AgentTypeProvisionConfigUpdate, ComponentCreation, ComponentDto,
+    ComponentName, ComponentUpdate, InstalledPlugin, PluginInstallationId, PluginPriority,
     ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate, ToolProvisionConfigCreation,
 };
+use golem_common::model::deploy_validation_warning::DeployValidationWarning;
 use golem_common::model::deployment::{
-    DeploymentAgentSecretDefault, DeploymentPlan, DeploymentRollback, DeploymentVersion,
+    CurrentDeployment, CurrentDeploymentRevision, DeploymentAgentSecretDefault, DeploymentPlan,
+    DeploymentRevision, DeploymentRollback, DeploymentVersion,
 };
-use golem_common::model::diff::RemoteToolMiddlewareDeployment as DiffRemoteToolMiddlewareDeployment;
-use golem_common::model::diff::{
-    Deployment as DiffDeployment, EffectiveToolBinding,
-    RemoteToolDeployment as DiffRemoteToolDeployment, ToolMiddlewareBindingInput,
-};
-use golem_common::model::diff::{Hash, Hashable};
+use golem_common::model::diff::Hash;
 use golem_common::model::domain_registration::{Domain, DomainRegistrationCreation};
-use golem_common::model::environment::EnvironmentCurrentDeploymentView;
-use golem_common::model::environment::EnvironmentUpdate;
+use golem_common::model::environment::{Environment, EnvironmentCurrentDeploymentView};
 use golem_common::model::environment_tool_grant::{
     EnvironmentToolGrantCreation, EnvironmentToolGrantDeletion, EnvironmentToolGrantWithDetails,
 };
 use golem_common::model::environment_tool_middleware_grant::{
     EnvironmentToolMiddlewareGrantCreation, EnvironmentToolMiddlewareGrantWithDetails,
 };
+use golem_common::model::external_agent_secret::AgentSecretDto;
 use golem_common::model::http_api_deployment::{
     HttpApiDeploymentAgentOptions, HttpApiDeploymentCreation,
 };
 use golem_common::model::json::NormalizedJsonValue;
-use golem_common::model::oplog::{
-    OplogIndex, PublicAgentEntityKind, PublicOplogEntry, PublicOplogEntryAttribution,
-    PublicOplogEntryWithIndex,
-};
+use golem_common::model::oplog::{OplogIndex, PublicAgentEntityKind};
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::permission_share::{
     PermissionShareCreation, PermissionShareData, PermissionShareName,
@@ -71,13 +66,17 @@ use golem_common::model::tool_middleware_release::{
     ToolMiddlewareReleaseByCoordinates, ToolMiddlewareReleaseById, ToolMiddlewareReleaseReference,
 };
 use golem_common::model::tool_release::{
-    ToolReleaseByCoordinates, ToolReleaseById, ToolReleaseLifecycle, ToolReleaseReference,
+    ToolRelease, ToolReleaseByCoordinates, ToolReleaseById, ToolReleaseId, ToolReleaseLifecycle,
+    ToolReleaseReference,
 };
 use golem_common::schema::tool::{
     CommandBody, CommandNode, CommandTree, Doc, Globals, Positionals, Tool,
 };
 use golem_common::schema::validation::is_equivalent_cross_graph;
-use golem_common::schema::{ExternalSchemaValue, FromSchema, SchemaGraph, SchemaType, SchemaValue};
+use golem_common::schema::{
+    AgentTypeSchema, ExternalSchemaValue, FromSchema, InputSchema, NamedField, SchemaGraph,
+    SchemaType, SchemaValue,
+};
 use golem_common::{agent_key, data_value};
 use golem_service_base::clients::registry::{
     GrpcRegistryService, GrpcRegistryServiceConfig, RegistryService as _,
@@ -85,9 +84,15 @@ use golem_service_base::clients::registry::{
 use golem_service_base::grpc::client::GrpcClientConfig;
 use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
 use golem_service_base::storage::blob::{BlobStorageLabelledApi, BlobStorageNamespace};
+use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use golem_test_framework::dsl::{
+    DeploymentBuilder, TestDsl, TestDslExtended, component_update, deployment_from_plan,
+};
+use golem_test_framework::oplog::OplogView;
 use integration_tests::agents::lookup_keyed_agent;
+use integration_tests::registry::ManualDeployEnv;
+use integration_tests::secrets::{external, read_secret_value};
 use pretty_assertions::{assert_eq, assert_matches, assert_ne};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -151,12 +156,23 @@ fn consumer_secret_scope() -> SecretKeyScope {
     ])]))
 }
 
-fn remote_tool_request(
-    release: ToolReleaseReference,
-    bind_to_host_api: bool,
+fn search_tool() -> ToolName {
+    ToolName::try_from("search").unwrap()
+}
+
+/// Whether the remote `search` tool is bound to the `GolemHostApi` agent type.
+#[derive(Clone, Copy)]
+enum BindToHostApi {
+    Yes,
+    No,
+}
+
+fn search_request(
+    release_id: ToolReleaseId,
+    bind_to_host_api: BindToHostApi,
 ) -> RemoteToolDeployment {
-    let agent_bindings = if bind_to_host_api {
-        BTreeMap::from([(
+    let agent_bindings = match bind_to_host_api {
+        BindToHostApi::Yes => BTreeMap::from([(
             AgentTypeName("GolemHostApi".to_string()),
             ToolBindingInput {
                 version: None,
@@ -169,13 +185,12 @@ fn remote_tool_request(
                 middleware: None,
                 middleware_merge_mode: Default::default(),
             },
-        )])
-    } else {
-        BTreeMap::new()
+        )]),
+        BindToHostApi::No => BTreeMap::new(),
     };
     RemoteToolDeployment {
-        name: ToolName::try_from("search").unwrap(),
-        release,
+        name: search_tool(),
+        release: ToolReleaseReference::ById(ToolReleaseById { release_id }),
         provision: ToolProvisionConfig {
             config: NormalizedJsonValue::new(json!({"tenant": "consumer"})),
             env: BTreeMap::from([("LOG_LEVEL".to_string(), "debug".to_string())]),
@@ -188,82 +203,8 @@ fn remote_tool_request(
     }
 }
 
-fn remote_tool_hash_input(
-    grant: &EnvironmentToolGrantWithDetails,
-    bind_to_host_api: bool,
-) -> DiffRemoteToolDeployment {
-    let bindings = if bind_to_host_api {
-        BTreeMap::from([(
-            AgentTypeName("GolemHostApi".to_string()),
-            EffectiveToolBinding {
-                parameters: NormalizedJsonValue::new(json!({
-                    "index": "consumer-documents"
-                })),
-                config_keys_readable: Default::default(),
-                secret_keys_readable: consumer_secret_scope(),
-                secret_keys_revealable: consumer_secret_scope(),
-                filesystem_access: ToolFilesystemAccess::Unset,
-            },
-        )])
-    } else {
-        BTreeMap::new()
-    };
-    let agent_middleware_bindings = if bind_to_host_api {
-        BTreeMap::from([(
-            AgentTypeName("GolemHostApi".to_string()),
-            ToolMiddlewareBindingInput {
-                config_keys_readable: Default::default(),
-                secret_keys_readable: consumer_secret_scope(),
-                secret_keys_revealable: consumer_secret_scope(),
-                middleware: None,
-                middleware_merge_mode: None,
-            },
-        )])
-    } else {
-        BTreeMap::new()
-    };
-    DiffRemoteToolDeployment {
-        release_id: grant.release.id,
-        version: grant.release.version.clone(),
-        source_digest: grant.release.source_digest,
-        owner_account_id: grant.release_owner.id,
-        owner_account_email: grant.release_owner.email.clone(),
-        metadata_version: grant.release.metadata_version.clone(),
-        metadata_digest: grant.release.metadata_digest,
-        provision: (&ToolProvisionConfig {
-            config: NormalizedJsonValue::new(json!({"tenant": "consumer"})),
-            env: BTreeMap::from([("LOG_LEVEL".to_string(), "debug".to_string())]),
-            plugins: Vec::new(),
-            files: Vec::new(),
-        })
-            .into(),
-        component_bindings: BTreeMap::new(),
-        bindings,
-        environment_middleware_binding: None,
-        component_middleware_bindings: BTreeMap::new(),
-        agent_middleware_bindings,
-    }
-}
-
-fn add_remote_tool_hash_input(
-    deployment: &mut DiffDeployment,
-    remote: &RemoteToolDeployment,
-    hash_input: DiffRemoteToolDeployment,
-) {
-    deployment
-        .remote_tools
-        .insert(remote.name.to_string(), hash_input.into());
-}
-
-fn filesystem_remote_tool(
-    grant: &EnvironmentToolGrantWithDetails,
-) -> (RemoteToolDeployment, DiffRemoteToolDeployment) {
-    let agent_type = AgentTypeName("ToolStreamingCaller".to_string());
-    let binding = ToolBindingInput {
-        filesystem_access: ToolFilesystemAccess::Allowed,
-        ..Default::default()
-    };
-    let request = RemoteToolDeployment {
+fn filesystem_tool_request(grant: &EnvironmentToolGrantWithDetails) -> RemoteToolDeployment {
+    RemoteToolDeployment {
         name: grant.release.name.clone(),
         release: ToolReleaseReference::ById(ToolReleaseById {
             release_id: grant.release.id,
@@ -271,71 +212,31 @@ fn filesystem_remote_tool(
         provision: ToolProvisionConfig::default(),
         environment_binding: None,
         component_bindings: BTreeMap::new(),
-        agent_bindings: BTreeMap::from([(agent_type.clone(), binding.clone())]),
-    };
-    let hash_input = DiffRemoteToolDeployment {
-        release_id: grant.release.id,
-        version: grant.release.version.clone(),
-        source_digest: grant.release.source_digest,
-        owner_account_id: grant.release_owner.id,
-        owner_account_email: grant.release_owner.email.clone(),
-        metadata_version: grant.release.metadata_version.clone(),
-        metadata_digest: grant.release.metadata_digest,
-        provision: (&ToolProvisionConfig::default()).into(),
-        component_bindings: BTreeMap::new(),
-        bindings: BTreeMap::from([(
-            agent_type.clone(),
-            EffectiveToolBinding {
-                parameters: binding.parameters.clone(),
-                config_keys_readable: binding.config_keys_readable.clone(),
-                secret_keys_readable: binding.secret_keys_readable.clone(),
-                secret_keys_revealable: binding.secret_keys_revealable.clone(),
-                filesystem_access: binding.filesystem_access,
+        agent_bindings: BTreeMap::from([(
+            AgentTypeName("ToolStreamingCaller".to_string()),
+            ToolBindingInput {
+                filesystem_access: ToolFilesystemAccess::Allowed,
+                ..Default::default()
             },
         )]),
-        environment_middleware_binding: None,
-        component_middleware_bindings: BTreeMap::new(),
-        agent_middleware_bindings: BTreeMap::from([(
-            agent_type,
-            ToolMiddlewareBindingInput {
-                config_keys_readable: binding.config_keys_readable,
-                secret_keys_readable: binding.secret_keys_readable,
-                secret_keys_revealable: binding.secret_keys_revealable,
-                middleware: binding.middleware,
-                middleware_merge_mode: binding.middleware_merge_mode,
-            },
-        )]),
-    };
-    (request, hash_input)
+    }
 }
 
-fn path_policy_remote_middleware(
+fn path_policy_request(
     grant: &EnvironmentToolMiddlewareGrantWithDetails,
-) -> (
-    RemoteToolMiddlewareDeployment,
-    DiffRemoteToolMiddlewareDeployment,
-) {
-    let provision = ToolProvisionConfig::default();
-    (
-        RemoteToolMiddlewareDeployment {
-            name: grant.release.name.clone(),
-            release: ToolMiddlewareReleaseReference::ById(ToolMiddlewareReleaseById {
-                release_id: grant.release.id,
-            }),
-            provision: provision.clone(),
-        },
-        DiffRemoteToolMiddlewareDeployment::from_metadata(
-            &grant.release,
-            grant.release_owner.id,
-            grant.release_owner.email.clone(),
-            provision,
-        ),
-    )
+) -> RemoteToolMiddlewareDeployment {
+    RemoteToolMiddlewareDeployment {
+        name: grant.release.name.clone(),
+        release: ToolMiddlewareReleaseReference::ById(ToolMiddlewareReleaseById {
+            release_id: grant.release.id,
+        }),
+        provision: ToolProvisionConfig::default(),
+    }
 }
 
+/// Installs the middleware on the `ToolStreamingCaller` binding of `write-file` only.
 fn selective_path_policy_bindings(
     remote_tools: &mut [RemoteToolDeployment],
-    remote_tool_hash_inputs: &mut [DiffRemoteToolDeployment],
     installation: ToolMiddlewareInstallation,
 ) {
     let agent_type = AgentTypeName("ToolStreamingCaller".to_string());
@@ -348,56 +249,6 @@ fn selective_path_policy_bindings(
         .get_mut(&agent_type)
         .unwrap();
     binding.middleware = Some(vec![installation]);
-    remote_tool_hash_inputs[index]
-        .agent_middleware_bindings
-        .insert(agent_type, ToolMiddlewareBindingInput::from(&*binding));
-}
-
-fn entity_start_count(
-    oplog: &[PublicOplogEntryWithIndex],
-    kind: PublicAgentEntityKind,
-    name: &str,
-) -> usize {
-    oplog
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(parameters)
-                    if parameters.function_name == "golem::entity::invoke"
-            ) && matches!(
-                &entry.attribution,
-                PublicOplogEntryAttribution::Entity(entity)
-                    if entity.invocation.entity.kind == kind
-                        && entity.invocation.entity.name == name
-            )
-        })
-        .count()
-}
-
-fn entity_start_has_immediate_ancestor(
-    oplog: &[PublicOplogEntryWithIndex],
-    kind: PublicAgentEntityKind,
-    name: &str,
-    ancestor_kind: PublicAgentEntityKind,
-    ancestor_name: &str,
-) -> bool {
-    oplog.iter().any(|entry| {
-        matches!(
-            &entry.entry,
-            PublicOplogEntry::Start(parameters)
-                if parameters.function_name == "golem::entity::invoke"
-        ) && matches!(
-            &entry.attribution,
-            PublicOplogEntryAttribution::Entity(entity)
-                if entity.invocation.entity.kind == kind
-                    && entity.invocation.entity.name == name
-                    && entity.ancestors.last().is_some_and(|ancestor|
-                        ancestor.entity.kind == ancestor_kind
-                            && ancestor.entity.name == ancestor_name
-                    )
-        )
-    })
 }
 
 #[derive(Debug, FromSchema)]
@@ -409,34 +260,29 @@ struct StreamEvidence {
     completion: String,
 }
 
-fn deployment_creation(
-    plan: &DeploymentPlan,
-    version: &str,
-    expected_deployment_hash: Hash,
-    publish_tools: Vec<ToolName>,
-    remote_tools: Vec<RemoteToolDeployment>,
-) -> DeploymentCreation {
-    DeploymentCreation {
-        current_revision: plan.current_revision,
-        expected_deployment_hash,
-        version: DeploymentVersion(version.to_string()),
-        agent_secret_defaults: Vec::new(),
-        quota_resource_defaults: Vec::new(),
-        retry_policy_defaults: Vec::new(),
-        publish_tools,
-        remote_tools,
-        mcp_imports: Vec::new(),
-        publish_tool_middlewares: Vec::new(),
-        remote_tool_middlewares: Vec::new(),
-        universal_tool_middlewares: Vec::new(),
-        environment_tool_middleware_bindings: Default::default(),
-        agent_tool_middleware_bindings: Default::default(),
-        replace_incompatible_agent_secrets: false,
-    }
-}
-
-fn external(value: SchemaValue) -> ExternalSchemaValue {
-    ExternalSchemaValue::try_from(value).unwrap()
+/// Streams a fixed input through the `streaming` tool's echo command and checks that the
+/// output comes back unchanged in three chunks.
+async fn assert_echo_stream(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    caller: &ComponentDto,
+    agent: &ParsedAgentKey,
+) -> anyhow::Result<()> {
+    let stream_input = vec![0, 1, 255, 2, 3, 128, 4];
+    let streamed = user
+        .invoke_and_await_agent(
+            caller,
+            agent,
+            "collect",
+            data_value!("echo", stream_input.clone(), 3_u32),
+        )
+        .await?
+        .into_typed::<StreamEvidence>()?;
+    assert_eq!(streamed.output, stream_input);
+    assert_eq!(streamed.chunks_read, 3);
+    assert_eq!(streamed.bytes_read, 7);
+    assert!(!streamed.output_closed);
+    assert_eq!(streamed.completion, "ok");
+    Ok(())
 }
 
 fn assert_secret_type_is_string(secret_type: &SchemaGraph) {
@@ -447,6 +293,33 @@ fn assert_secret_type_is_string(secret_type: &SchemaGraph) {
         &expected,
         &expected.root,
     ));
+}
+
+/// Sets `ENV_VAR` on the `Counter` agent type of `component`.
+async fn add_counter_env_var(
+    client: &RegistryServiceClientLive,
+    component: &ComponentDto,
+) -> anyhow::Result<ComponentDto> {
+    Ok(client
+        .update_component(
+            &component.id.0,
+            &ComponentUpdate {
+                agent_type_provision_config_updates: Some(BTreeMap::from([(
+                    AgentTypeName("Counter".to_string()),
+                    AgentTypeProvisionConfigUpdate {
+                        env: Some(BTreeMap::from_iter(vec![(
+                            "ENV_VAR".to_string(),
+                            "ENV_VAR_VALUE".to_string(),
+                        )])),
+                        ..Default::default()
+                    },
+                )])),
+                ..component_update(component.revision)
+            },
+            None::<Vec<u8>>,
+            None::<Vec<u8>>,
+        )
+        .await?)
 }
 
 struct CompiledArtifact {
@@ -524,10 +397,7 @@ async fn packaged_wasm_uses_one_compiled_artifact_across_environments(
             .get_environment_deployment_plan(&environment.id.0)
             .await?;
         client
-            .deploy_environment(
-                &environment.id.0,
-                &deployment_creation(&plan, "0.0.1", plan.deployment_hash, vec![], vec![]),
-            )
+            .deploy_environment(&environment.id.0, &deployment_from_plan(&plan, "0.0.1"))
             .await?;
         if environment.id == first.id {
             let artifact = wait_for_compiled_artifact(&blob_storage, wasm_hash).await?;
@@ -587,46 +457,23 @@ async fn packaged_wasm_uses_one_compiled_artifact_across_environments(
 #[test]
 #[tracing::instrument]
 async fn deploy_environment(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
 
-    user.component(&env.id, "it_agent_counters_release")
+    test.user
+        .component(&test.env.id, "it_agent_counters_release")
         .name("it:agent-counters")
         .store()
         .await?;
 
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
-
-    let deployment = client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
-                current_revision: None,
-                expected_deployment_hash: plan.deployment_hash,
-                version: DeploymentVersion("0.0.1".to_string()),
-                publish_tools: Vec::new(),
-                publish_tool_middlewares: Vec::new(),
-                remote_tool_middlewares: Vec::new(),
-                universal_tool_middlewares: Vec::new(),
-                environment_tool_middleware_bindings: Default::default(),
-                agent_tool_middleware_bindings: Default::default(),
-                remote_tools: Vec::new(),
-                mcp_imports: Vec::new(),
-                agent_secret_defaults: Vec::new(),
-                quota_resource_defaults: Vec::new(),
-                retry_policy_defaults: Vec::new(),
-                replace_incompatible_agent_secrets: false,
-            },
-        )
-        .await?;
+    let plan = test.plan().await?;
+    let deployment = test.deploy(&deployment_from_plan(&plan, "0.0.1")).await?;
 
     // plan hash and actual hash are the same
     assert_eq!(deployment.deployment_hash, plan.deployment_hash);
 
     // Can get hash and current revision from environment
     {
-        let fetched_environment = client.get_environment(&env.id.0, None).await?;
+        let fetched_environment = test.client.get_environment(&test.env.id.0, None).await?;
         let Some(current_deployment) = fetched_environment.current_deployment else {
             panic!("expected current_deployment to be Some");
         };
@@ -639,8 +486,9 @@ async fn deploy_environment(deps: &EnvBasedTestDependencies) -> anyhow::Result<(
 
     // Summary of the deployed deployment is the same as the original plan
     {
-        let fetched_deployment = client
-            .get_deployment_summary(&env.id.0, deployment.revision.into())
+        let fetched_deployment = test
+            .client
+            .get_deployment_summary(&test.env.id.0, deployment.revision.into())
             .await?;
         assert_eq!(fetched_deployment.deployment_hash, plan.deployment_hash);
         assert_eq!(fetched_deployment.components, plan.components);
@@ -672,65 +520,51 @@ async fn deploys_newly_staged_provider_with_tool_binding(
     Ok(())
 }
 
+/// The plan and the result of a deployment that asks to replace incompatible agent secrets.
+struct SecretResetDeployment {
+    plan: DeploymentPlan,
+    result: Result<CurrentDeployment, golem_client::Error<RegistryServiceDeployEnvironmentError>>,
+}
+
+/// Deploys a new counters component and asks to replace incompatible agent secrets, in an
+/// environment whose compatibility check is `compatibility_check`.
+async fn deploy_with_secret_reset(
+    deps: &EnvBasedTestDependencies,
+    compatibility_check: bool,
+) -> anyhow::Result<SecretResetDeployment> {
+    let mut test = ManualDeployEnv::new(deps).await?;
+    test.set_compatibility_check(compatibility_check).await?;
+
+    test.user
+        .component(&test.env.id, "it_agent_counters_release")
+        .name("it:agent-counters")
+        .store()
+        .await?;
+
+    let plan = test.plan().await?;
+    let result = test
+        .deploy(&DeploymentCreation {
+            replace_incompatible_agent_secrets: true,
+            ..deployment_from_plan(&plan, "0.0.1")
+        })
+        .await;
+
+    Ok(SecretResetDeployment { plan, result })
+}
+
 #[test]
 #[tracing::instrument]
 async fn deploy_rejects_reset_secret_override_when_compatibility_check_enabled(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let reset = deploy_with_secret_reset(deps, true).await?;
 
-    let env = client
-        .update_environment(
-            &env.id.0,
-            &EnvironmentUpdate {
-                current_revision: env.revision,
-                name: None,
-                compatibility_check: Some(true),
-                tool_compatibility_mode: None,
-                version_check: None,
-                security_overrides: None,
-            },
-        )
-        .await?;
-
-    user.component(&env.id, "it_agent_counters_release")
-        .name("it:agent-counters")
-        .store()
-        .await?;
-
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
-
-    let result = client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
-                current_revision: None,
-                expected_deployment_hash: plan.deployment_hash,
-                version: DeploymentVersion("0.0.1".to_string()),
-                publish_tools: Vec::new(),
-                publish_tool_middlewares: Vec::new(),
-                remote_tool_middlewares: Vec::new(),
-                universal_tool_middlewares: Vec::new(),
-                environment_tool_middleware_bindings: Default::default(),
-                agent_tool_middleware_bindings: Default::default(),
-                remote_tools: Vec::new(),
-                mcp_imports: Vec::new(),
-                agent_secret_defaults: Vec::new(),
-                quota_resource_defaults: Vec::new(),
-                retry_policy_defaults: Vec::new(),
-                replace_incompatible_agent_secrets: true,
-            },
-        )
-        .await;
-
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceDeployEnvironmentError::Error400(_)
-        ))
-    ));
+    let Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(body))) =
+        reset.result
+    else {
+        panic!("expected a 400 error, got {:?}", reset.result);
+    };
+    assert_eq!(body.code, error_code::deployment_validation::FAILED);
 
     Ok(())
 }
@@ -740,37 +574,30 @@ async fn deploy_rejects_reset_secret_override_when_compatibility_check_enabled(
 async fn deploy_allows_reset_secret_override_when_compatibility_check_disabled(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let reset = deploy_with_secret_reset(deps, false).await?;
 
-    let env = client
-        .update_environment(
-            &env.id.0,
-            &EnvironmentUpdate {
-                current_revision: env.revision,
-                name: None,
-                compatibility_check: Some(false),
-                tool_compatibility_mode: None,
-                version_check: None,
-                security_overrides: None,
-            },
-        )
-        .await?;
+    let deployment = reset.result?;
+    assert_eq!(deployment.deployment_hash, reset.plan.deployment_hash);
 
-    user.component(&env.id, "it_agent_counters_release")
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn fail_with_409_on_hash_mismatch(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
+    let test = ManualDeployEnv::new(deps).await?;
+
+    test.user
+        .component(&test.env.id, "it_agent_counters_release")
         .name("it:agent-counters")
         .store()
         .await?;
 
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
-
-    let deployment = client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
+    {
+        let result = test
+            .deploy(&DeploymentCreation {
                 current_revision: None,
-                expected_deployment_hash: plan.deployment_hash,
+                expected_deployment_hash: Hash::empty(),
                 version: DeploymentVersion("0.0.1".to_string()),
                 publish_tools: Vec::new(),
                 publish_tool_middlewares: Vec::new(),
@@ -783,58 +610,16 @@ async fn deploy_allows_reset_secret_override_when_compatibility_check_disabled(
                 agent_secret_defaults: Vec::new(),
                 quota_resource_defaults: Vec::new(),
                 retry_policy_defaults: Vec::new(),
-                replace_incompatible_agent_secrets: true,
-            },
-        )
-        .await?;
-
-    assert_eq!(deployment.deployment_hash, plan.deployment_hash);
-
-    Ok(())
-}
-
-#[test]
-#[tracing::instrument]
-async fn fail_with_409_on_hash_mismatch(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
-
-    user.component(&env.id, "it_agent_counters_release")
-        .name("it:agent-counters")
-        .store()
-        .await?;
-
-    {
-        let result = client
-            .deploy_environment(
-                &env.id.0,
-                &DeploymentCreation {
-                    current_revision: None,
-                    expected_deployment_hash: Hash::empty(),
-                    version: DeploymentVersion("0.0.1".to_string()),
-                    publish_tools: Vec::new(),
-                    publish_tool_middlewares: Vec::new(),
-                    remote_tool_middlewares: Vec::new(),
-                    universal_tool_middlewares: Vec::new(),
-                    environment_tool_middleware_bindings: Default::default(),
-                    agent_tool_middleware_bindings: Default::default(),
-                    remote_tools: Vec::new(),
-                    mcp_imports: Vec::new(),
-                    agent_secret_defaults: Vec::new(),
-                    quota_resource_defaults: Vec::new(),
-                    retry_policy_defaults: Vec::new(),
-                    replace_incompatible_agent_secrets: false,
-                },
-            )
+                replace_incompatible_agent_secrets: false,
+            })
             .await;
 
-        assert_matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceDeployEnvironmentError::Error409(_)
-            ))
-        );
+        let Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error409(body))) =
+            result
+        else {
+            panic!("expected a 409 error, got {result:?}");
+        };
+        assert_eq!(body.code, error_code::DEPLOYMENT_HASH_MISMATCH);
     }
 
     Ok(())
@@ -845,100 +630,33 @@ async fn fail_with_409_on_hash_mismatch(deps: &EnvBasedTestDependencies) -> anyh
 async fn get_component_version_from_previous_deployment(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
 
-    let component = user
-        .component(&env.id, "it_agent_counters_release")
+    let component = test
+        .user
+        .component(&test.env.id, "it_agent_counters_release")
         .name("it:agent-counters")
         .store()
         .await?;
 
-    let plan_1 = client.get_environment_deployment_plan(&env.id.0).await?;
+    let plan_1 = test.plan().await?;
+    let deployment_1 = test.deploy(&deployment_from_plan(&plan_1, "0.0.1")).await?;
 
-    let deployment_1 = client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
-                current_revision: None,
-                expected_deployment_hash: plan_1.deployment_hash,
-                version: DeploymentVersion("0.0.1".to_string()),
-                publish_tools: Vec::new(),
-                publish_tool_middlewares: Vec::new(),
-                remote_tool_middlewares: Vec::new(),
-                universal_tool_middlewares: Vec::new(),
-                environment_tool_middleware_bindings: Default::default(),
-                agent_tool_middleware_bindings: Default::default(),
-                remote_tools: Vec::new(),
-                mcp_imports: Vec::new(),
-                agent_secret_defaults: Vec::new(),
-                quota_resource_defaults: Vec::new(),
-                retry_policy_defaults: Vec::new(),
-                replace_incompatible_agent_secrets: false,
-            },
-        )
-        .await?;
+    let updated_component = add_counter_env_var(&test.client, &component).await?;
 
-    let updated_component = client
-        .update_component(
-            &component.id.0,
-            &ComponentUpdate {
-                package_metadata: None,
-                current_revision: component.revision,
-                config_schema: None,
-                component_provision_config: None,
-                agent_types: None,
-                agent_type_provision_config_updates: Some(BTreeMap::from([(
-                    AgentTypeName("Counter".to_string()),
-                    AgentTypeProvisionConfigUpdate {
-                        env: Some(BTreeMap::from_iter(vec![(
-                            "ENV_VAR".to_string(),
-                            "ENV_VAR_VALUE".to_string(),
-                        )])),
-                        ..Default::default()
-                    },
-                )])),
-                tools: None,
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
-                tool_deployment_config_updates: None,
-                allow_incompatible_config: false,
-            },
-            None::<Vec<u8>>,
-            None::<Vec<u8>>,
-        )
-        .await?;
-
-    let plan_2 = client.get_environment_deployment_plan(&env.id.0).await?;
-
-    let deployment_2 = client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
-                current_revision: Some(deployment_1.current_revision),
-                expected_deployment_hash: plan_2.deployment_hash,
-                version: DeploymentVersion("0.0.2".to_string()),
-                publish_tools: Vec::new(),
-                publish_tool_middlewares: Vec::new(),
-                remote_tool_middlewares: Vec::new(),
-                universal_tool_middlewares: Vec::new(),
-                environment_tool_middleware_bindings: Default::default(),
-                agent_tool_middleware_bindings: Default::default(),
-                remote_tools: Vec::new(),
-                mcp_imports: Vec::new(),
-                agent_secret_defaults: Vec::new(),
-                quota_resource_defaults: Vec::new(),
-                retry_policy_defaults: Vec::new(),
-                replace_incompatible_agent_secrets: false,
-            },
-        )
+    let plan_2 = test.plan().await?;
+    let deployment_2 = test
+        .deploy(&DeploymentCreation {
+            current_revision: Some(deployment_1.current_revision),
+            ..deployment_from_plan(&plan_2, "0.0.2")
+        })
         .await?;
 
     {
-        let fetched_component = client
+        let fetched_component = test
+            .client
             .get_deployment_component(
-                &env.id.0,
+                &test.env.id.0,
                 deployment_1.revision.into(),
                 &component.component_name.0,
             )
@@ -947,9 +665,10 @@ async fn get_component_version_from_previous_deployment(
     }
 
     {
-        let fetched_component = client
+        let fetched_component = test
+            .client
             .get_deployment_component(
-                &env.id.0,
+                &test.env.id.0,
                 deployment_2.revision.into(),
                 &component.component_name.0,
             )
@@ -963,24 +682,23 @@ async fn get_component_version_from_previous_deployment(
 #[test]
 #[tracing::instrument]
 async fn full_deployment(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
 
     // needs to be static as it's used for hash calculation
     let domain = Domain("full-deployment-test.golem.cloud".to_string());
 
-    client
+    test.client
         .create_domain_registration(
-            &env.id.0,
+            &test.env.id.0,
             &DomainRegistrationCreation {
                 domain: domain.clone(),
             },
         )
         .await?;
 
-    let component = user
-        .component(&env.id, "golem_it_agent_sdk_ts")
+    let component = test
+        .user
+        .component(&test.env.id, "golem_it_agent_sdk_ts")
         .name("golem-it:agent-sdk-ts")
         .store()
         .await?;
@@ -996,11 +714,12 @@ async fn full_deployment(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> 
         openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
     };
 
-    let http_api_deployment = client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
+    let http_api_deployment = test
+        .client
+        .create_http_api_deployment(&test.env.id.0, &http_api_deployment_creation)
         .await?;
 
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
+    let plan = test.plan().await?;
 
     // Verify plan structure without comparing exact hashes
     assert_eq!(plan.current_revision, None);
@@ -1019,33 +738,13 @@ async fn full_deployment(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> 
     );
     assert_eq!(plan.http_api_deployments[0].domain, domain);
 
-    let deployment = client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
-                current_revision: None,
-                expected_deployment_hash: plan.deployment_hash,
-                version: DeploymentVersion("0.0.1".to_string()),
-                publish_tools: Vec::new(),
-                publish_tool_middlewares: Vec::new(),
-                remote_tool_middlewares: Vec::new(),
-                universal_tool_middlewares: Vec::new(),
-                environment_tool_middleware_bindings: Default::default(),
-                agent_tool_middleware_bindings: Default::default(),
-                remote_tools: Vec::new(),
-                mcp_imports: Vec::new(),
-                agent_secret_defaults: Vec::new(),
-                quota_resource_defaults: Vec::new(),
-                retry_policy_defaults: Vec::new(),
-                replace_incompatible_agent_secrets: false,
-            },
-        )
-        .await?;
+    let deployment = test.deploy(&deployment_from_plan(&plan, "0.0.1")).await?;
     assert_eq!(deployment.deployment_hash, plan.deployment_hash);
 
     {
-        let fetched = client
-            .get_deployment_summary(&env.id.0, deployment.revision.into())
+        let fetched = test
+            .client
+            .get_deployment_summary(&test.env.id.0, deployment.revision.into())
             .await?;
 
         assert_eq!(fetched.deployment_hash, plan.deployment_hash);
@@ -1059,9 +758,9 @@ async fn full_deployment(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> 
 #[test]
 #[tracing::instrument]
 async fn rollback(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let ManualDeployEnv {
+        user, client, env, ..
+    } = ManualDeployEnv::new(deps).await?;
 
     user.component(&env.id, "golem_it_agent_rpc")
         .name("golem-it:agent-rpc")
@@ -1092,12 +791,12 @@ async fn rollback(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
             )
             .await;
 
-        assert_matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceRollbackEnvironmentError::Error409(_)
-            ))
-        );
+        let Err(golem_client::Error::Item(RegistryServiceRollbackEnvironmentError::Error409(body))) =
+            result
+        else {
+            panic!("expected a 409 error, got {result:?}");
+        };
+        assert_eq!(body.code, error_code::DEPLOYMENT_NOOP);
     }
 
     {
@@ -1153,9 +852,9 @@ async fn rollback(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
 #[test]
 #[tracing::instrument]
 async fn filter_deployments_by_version(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let ManualDeployEnv {
+        user, client, env, ..
+    } = ManualDeployEnv::new(deps).await?;
 
     let component = user
         .component(&env.id, "it_agent_counters_release")
@@ -1165,35 +864,7 @@ async fn filter_deployments_by_version(deps: &EnvBasedTestDependencies) -> anyho
 
     let deployment_1 = user.deploy_environment(env.id).await?;
 
-    client
-        .update_component(
-            &component.id.0,
-            &ComponentUpdate {
-                package_metadata: None,
-                current_revision: component.revision,
-                config_schema: None,
-                component_provision_config: None,
-                agent_types: None,
-                agent_type_provision_config_updates: Some(BTreeMap::from([(
-                    AgentTypeName("Counter".to_string()),
-                    AgentTypeProvisionConfigUpdate {
-                        env: Some(BTreeMap::from_iter(vec![(
-                            "ENV_VAR".to_string(),
-                            "ENV_VAR_VALUE".to_string(),
-                        )])),
-                        ..Default::default()
-                    },
-                )])),
-                tools: None,
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
-                tool_deployment_config_updates: None,
-                allow_incompatible_config: false,
-            },
-            None::<Vec<u8>>,
-            None::<Vec<u8>>,
-        )
-        .await?;
+    add_counter_env_var(&client, &component).await?;
 
     let deployment_2 = user.deploy_environment(env.id).await?;
 
@@ -1215,64 +886,108 @@ async fn filter_deployments_by_version(deps: &EnvBasedTestDependencies) -> anyho
     Ok(())
 }
 
+fn secret_path() -> Vec<String> {
+    vec!["secret".into()]
+}
+
+/// An environment that deploys the TypeScript agent SDK component with a default for its
+/// `secret` agent secret.
+struct SecretDefaultTest {
+    test: ManualDeployEnv,
+}
+
+impl SecretDefaultTest {
+    async fn new(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
+        Ok(Self {
+            test: ManualDeployEnv::new(deps).await?,
+        })
+    }
+
+    async fn create_secret(
+        &self,
+        secret_type: SchemaGraph,
+        secret_value: Option<ExternalSchemaValue>,
+    ) -> anyhow::Result<()> {
+        self.test
+            .client
+            .create_agent_secret(
+                &self.test.env.id.0,
+                &AgentSecretCreation {
+                    destinations: Vec::new(),
+                    path: AgentSecretPath(secret_path()),
+                    secret_type,
+                    secret_value,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn store_component(&self) -> anyhow::Result<()> {
+        self.test
+            .user
+            .component(&self.test.env.id, "golem_it_agent_sdk_ts")
+            .name("golem-it:agent-sdk-ts")
+            .store()
+            .await?;
+        Ok(())
+    }
+
+    async fn deploy_with_secret_default(
+        &self,
+        secret_value: serde_json::Value,
+    ) -> anyhow::Result<
+        Result<CurrentDeployment, golem_client::Error<RegistryServiceDeployEnvironmentError>>,
+    > {
+        let plan = self.test.plan().await?;
+        Ok(self
+            .test
+            .deploy(&DeploymentCreation {
+                agent_secret_defaults: vec![DeploymentAgentSecretDefault {
+                    path: AgentSecretPath(secret_path()),
+                    secret_value,
+                }],
+                ..deployment_from_plan(&plan, "0.0.1")
+            })
+            .await)
+    }
+
+    /// The `secret` agent secret, after checking that the environment has the component's four
+    /// secrets and that `secret` is a string.
+    async fn stored_secret(&self) -> anyhow::Result<AgentSecretDto> {
+        let secrets = self
+            .test
+            .client
+            .list_environment_agent_secrets(&self.test.env.id.0)
+            .await?;
+
+        assert_eq!(secrets.values.len(), 4);
+        let secret = secrets
+            .values
+            .into_iter()
+            .find(|sec| sec.path.0 == secret_path())
+            .unwrap();
+
+        assert_eq!(secret.path.0, secret_path());
+        assert_secret_type_is_string(&secret.secret_type);
+        Ok(secret)
+    }
+}
+
 #[test]
 #[tracing::instrument]
 async fn deploy_creates_missing_secret_from_default(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = SecretDefaultTest::new(deps).await?;
+    test.store_component().await?;
 
-    user.component(&env.id, "golem_it_agent_sdk_ts")
-        .name("golem-it:agent-sdk-ts")
-        .store()
-        .await?;
+    test.deploy_with_secret_default(json!("foo")).await??;
 
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
-
-    let secret_path = vec!["secret".into()];
-
-    client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
-                current_revision: None,
-                expected_deployment_hash: plan.deployment_hash,
-                version: DeploymentVersion("0.0.1".to_string()),
-                publish_tools: Vec::new(),
-                publish_tool_middlewares: Vec::new(),
-                remote_tool_middlewares: Vec::new(),
-                universal_tool_middlewares: Vec::new(),
-                environment_tool_middleware_bindings: Default::default(),
-                agent_tool_middleware_bindings: Default::default(),
-                remote_tools: Vec::new(),
-                mcp_imports: Vec::new(),
-                agent_secret_defaults: vec![DeploymentAgentSecretDefault {
-                    path: AgentSecretPath(secret_path.clone()),
-                    secret_value: json!("foo"),
-                }],
-                quota_resource_defaults: Vec::new(),
-                retry_policy_defaults: Vec::new(),
-                replace_incompatible_agent_secrets: false,
-            },
-        )
-        .await?;
-
-    let secrets = client.list_environment_agent_secrets(&env.id.0).await?;
-
-    assert_eq!(secrets.values.len(), 4);
-    let secret = secrets
-        .values
-        .iter()
-        .find(|sec| sec.path.0 == secret_path)
-        .unwrap();
-
-    assert_eq!(secret.path.0, secret_path);
-    assert_secret_type_is_string(&secret.secret_type);
+    let secret = test.stored_secret().await?;
     assert!(secret.has_value);
     assert_eq!(
-        read_secret_value(deps, secret).await?,
+        read_secret_value(deps, &secret).await?,
         Some(SchemaValue::String("foo".to_string()))
     );
 
@@ -1284,73 +999,21 @@ async fn deploy_creates_missing_secret_from_default(
 async fn deploy_ignores_default_if_secret_already_exists(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = SecretDefaultTest::new(deps).await?;
+    test.create_secret(
+        SchemaGraph::anonymous(SchemaType::string()),
+        Some(external(SchemaValue::String("bar".to_string()))),
+    )
+    .await?;
+    test.store_component().await?;
 
-    let secret_path = vec!["secret".into()];
+    test.deploy_with_secret_default(json!("foo")).await??;
 
-    client
-        .create_agent_secret(
-            &env.id.0,
-            &AgentSecretCreation {
-                destinations: Vec::new(),
-                path: AgentSecretPath(secret_path.clone()),
-                secret_type: SchemaGraph::anonymous(SchemaType::string()),
-                secret_value: Some(external(SchemaValue::String("bar".to_string()))),
-            },
-        )
-        .await?;
-
-    user.component(&env.id, "golem_it_agent_sdk_ts")
-        .name("golem-it:agent-sdk-ts")
-        .store()
-        .await?;
-
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
-
-    client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
-                current_revision: None,
-                expected_deployment_hash: plan.deployment_hash,
-                version: DeploymentVersion("0.0.1".to_string()),
-                publish_tools: Vec::new(),
-                publish_tool_middlewares: Vec::new(),
-                remote_tool_middlewares: Vec::new(),
-                universal_tool_middlewares: Vec::new(),
-                environment_tool_middleware_bindings: Default::default(),
-                agent_tool_middleware_bindings: Default::default(),
-                remote_tools: Vec::new(),
-                mcp_imports: Vec::new(),
-                agent_secret_defaults: vec![DeploymentAgentSecretDefault {
-                    path: AgentSecretPath(secret_path.clone()),
-                    secret_value: json!("foo"),
-                }],
-                quota_resource_defaults: Vec::new(),
-                retry_policy_defaults: Vec::new(),
-                replace_incompatible_agent_secrets: false,
-            },
-        )
-        .await?;
-
-    let secrets = client.list_environment_agent_secrets(&env.id.0).await?;
-
-    assert_eq!(secrets.values.len(), 4);
-    let secret = secrets
-        .values
-        .iter()
-        .find(|sec| sec.path.0 == secret_path)
-        .unwrap();
-
-    assert_eq!(secret.path.0, secret_path);
-    assert_secret_type_is_string(&secret.secret_type);
-
+    let secret = test.stored_secret().await?;
     // Existing value must be preserved
     assert!(secret.has_value);
     assert_eq!(
-        read_secret_value(deps, secret).await?,
+        read_secret_value(deps, &secret).await?,
         Some(SchemaValue::String("bar".to_string()))
     );
 
@@ -1362,72 +1025,17 @@ async fn deploy_ignores_default_if_secret_already_exists(
 async fn deploy_uses_default_if_secret_already_exists_with_no_value(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
-
-    let secret_path = vec!["secret".into()];
-
-    client
-        .create_agent_secret(
-            &env.id.0,
-            &AgentSecretCreation {
-                destinations: Vec::new(),
-                path: AgentSecretPath(secret_path.clone()),
-                secret_type: SchemaGraph::anonymous(SchemaType::string()),
-                secret_value: None,
-            },
-        )
+    let test = SecretDefaultTest::new(deps).await?;
+    test.create_secret(SchemaGraph::anonymous(SchemaType::string()), None)
         .await?;
+    test.store_component().await?;
 
-    user.component(&env.id, "golem_it_agent_sdk_ts")
-        .name("golem-it:agent-sdk-ts")
-        .store()
-        .await?;
+    test.deploy_with_secret_default(json!("foo")).await??;
 
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
-
-    client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
-                current_revision: None,
-                expected_deployment_hash: plan.deployment_hash,
-                version: DeploymentVersion("0.0.1".to_string()),
-                publish_tools: Vec::new(),
-                publish_tool_middlewares: Vec::new(),
-                remote_tool_middlewares: Vec::new(),
-                universal_tool_middlewares: Vec::new(),
-                environment_tool_middleware_bindings: Default::default(),
-                agent_tool_middleware_bindings: Default::default(),
-                remote_tools: Vec::new(),
-                mcp_imports: Vec::new(),
-                agent_secret_defaults: vec![DeploymentAgentSecretDefault {
-                    path: AgentSecretPath(secret_path.clone()),
-                    secret_value: json!("foo"),
-                }],
-                quota_resource_defaults: Vec::new(),
-                retry_policy_defaults: Vec::new(),
-                replace_incompatible_agent_secrets: false,
-            },
-        )
-        .await?;
-
-    let secrets = client.list_environment_agent_secrets(&env.id.0).await?;
-
-    assert_eq!(secrets.values.len(), 4);
-    let secret = secrets
-        .values
-        .iter()
-        .find(|sec| sec.path.0 == secret_path)
-        .unwrap();
-
-    assert_eq!(secret.path.0, secret_path);
-    assert_secret_type_is_string(&secret.secret_type);
-
+    let secret = test.stored_secret().await?;
     assert!(secret.has_value);
     assert_eq!(
-        read_secret_value(deps, secret).await?,
+        read_secret_value(deps, &secret).await?,
         Some(SchemaValue::String("foo".to_string()))
     );
 
@@ -1439,63 +1047,22 @@ async fn deploy_uses_default_if_secret_already_exists_with_no_value(
 async fn deploy_fails_if_existing_secret_type_mismatches_default(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = SecretDefaultTest::new(deps).await?;
+    test.create_secret(
+        SchemaGraph::anonymous(SchemaType::bool()),
+        Some(external(SchemaValue::Bool(false))),
+    )
+    .await?;
+    test.store_component().await?;
 
-    let secret_path = vec!["secret".into()];
+    let result = test.deploy_with_secret_default(json!("abc")).await?;
 
-    client
-        .create_agent_secret(
-            &env.id.0,
-            &AgentSecretCreation {
-                destinations: Vec::new(),
-                path: AgentSecretPath(secret_path.clone()),
-                secret_type: SchemaGraph::anonymous(SchemaType::bool()),
-                secret_value: Some(external(SchemaValue::Bool(false))),
-            },
-        )
-        .await?;
-
-    user.component(&env.id, "golem_it_agent_sdk_ts")
-        .name("golem-it:agent-sdk-ts")
-        .store()
-        .await?;
-
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
-
-    let result = client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
-                current_revision: None,
-                expected_deployment_hash: plan.deployment_hash,
-                version: DeploymentVersion("0.0.1".to_string()),
-                publish_tools: Vec::new(),
-                publish_tool_middlewares: Vec::new(),
-                remote_tool_middlewares: Vec::new(),
-                universal_tool_middlewares: Vec::new(),
-                environment_tool_middleware_bindings: Default::default(),
-                agent_tool_middleware_bindings: Default::default(),
-                remote_tools: Vec::new(),
-                mcp_imports: Vec::new(),
-                agent_secret_defaults: vec![DeploymentAgentSecretDefault {
-                    path: AgentSecretPath(secret_path.clone()),
-                    secret_value: json!("abc"),
-                }],
-                quota_resource_defaults: Vec::new(),
-                retry_policy_defaults: Vec::new(),
-                replace_incompatible_agent_secrets: false,
-            },
-        )
-        .await;
-
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceDeployEnvironmentError::Error400(_)
-        ))
-    );
+    let Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(body))) =
+        result
+    else {
+        panic!("expected a 400 error, got {result:?}");
+    };
+    assert_eq!(body.code, error_code::deployment_validation::FAILED);
 
     Ok(())
 }
@@ -1505,284 +1072,320 @@ async fn deploy_fails_if_existing_secret_type_mismatches_default(
 async fn deploy_fails_if_secret_default_mismatches_component(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = SecretDefaultTest::new(deps).await?;
+    test.store_component().await?;
 
-    let secret_path = vec!["secret".into()];
+    let result = test.deploy_with_secret_default(json!(false)).await?;
 
-    user.component(&env.id, "golem_it_agent_sdk_ts")
-        .name("golem-it:agent-sdk-ts")
-        .store()
-        .await?;
-
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
-
-    let result = client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
-                current_revision: None,
-                expected_deployment_hash: plan.deployment_hash,
-                version: DeploymentVersion("0.0.1".to_string()),
-                publish_tools: Vec::new(),
-                publish_tool_middlewares: Vec::new(),
-                remote_tool_middlewares: Vec::new(),
-                universal_tool_middlewares: Vec::new(),
-                environment_tool_middleware_bindings: Default::default(),
-                agent_tool_middleware_bindings: Default::default(),
-                remote_tools: Vec::new(),
-                mcp_imports: Vec::new(),
-                agent_secret_defaults: vec![DeploymentAgentSecretDefault {
-                    path: AgentSecretPath(secret_path.clone()),
-                    secret_value: json!(false),
-                }],
-                quota_resource_defaults: Vec::new(),
-                retry_policy_defaults: Vec::new(),
-                replace_incompatible_agent_secrets: false,
-            },
-        )
-        .await;
-
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceDeployEnvironmentError::Error400(_)
-        ))
-    );
+    let Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(body))) =
+        result
+    else {
+        panic!("expected a 400 error, got {result:?}");
+    };
+    assert_eq!(body.code, error_code::deployment_validation::FAILED);
 
     Ok(())
 }
 
-#[test]
-#[timeout("12m")]
-#[tracing::instrument]
-async fn cross_account_tool_release_lifecycle_reaches_snapshot_activation(
-    deps: &EnvBasedTestDependencies,
-) -> anyhow::Result<()> {
-    let publisher = deps.user().await?.with_auto_deploy(false);
-    let publisher_client = publisher.registry_service_client().await;
-    let (_, publisher_env) = publisher.app_and_env().await?;
-    let consumer = deps.user().await?.with_auto_deploy(false);
-    let consumer_client = consumer.registry_service_client().await;
-    let (consumer_app, consumer_env) = consumer.app_and_env().await?;
-    let other_consumer_env = consumer.env(&consumer_app.id).await?;
-    let tool_name = ToolName::try_from("search").unwrap();
+/// The account that publishes the `search` tool from its component.
+struct Publisher {
+    test: ManualDeployEnv,
+    component: ComponentDto,
+}
 
-    let publisher_component = publisher_client
-        .create_component(
-            &publisher_env.id.0,
-            &ComponentCreation {
-                package_metadata: None,
-                component_name: ComponentName::try_from("publisher-tools:search")
-                    .map_err(anyhow::Error::msg)?,
-                config_schema: Default::default(),
-                component_provision_config: Default::default(),
-                agent_types: Vec::new(),
-                agent_type_provision_configs: BTreeMap::new(),
-                tools: vec![cross_account_tool("1.2.0")],
-                tool_middlewares: Vec::new(),
-                tool_middleware_provision_configs: BTreeMap::new(),
-                tool_deployment_configs: BTreeMap::from([(
-                    tool_name.clone(),
-                    publisher_tool_config(),
-                )]),
-            },
-            File::open(
-                deps.component_directory()
-                    .join("it_agent_counters_release.wasm"),
+impl Publisher {
+    async fn new(deps: &EnvBasedTestDependencies, test: ManualDeployEnv) -> anyhow::Result<Self> {
+        let component = test
+            .client
+            .create_component(
+                &test.env.id.0,
+                &ComponentCreation {
+                    package_metadata: None,
+                    component_name: ComponentName::try_from("publisher-tools:search")
+                        .map_err(anyhow::Error::msg)?,
+                    config_schema: Default::default(),
+                    component_provision_config: Default::default(),
+                    agent_types: Vec::new(),
+                    agent_type_provision_configs: BTreeMap::new(),
+                    tools: vec![cross_account_tool("1.2.0")],
+                    tool_middlewares: Vec::new(),
+                    tool_middleware_provision_configs: BTreeMap::new(),
+                    tool_deployment_configs: BTreeMap::from([(
+                        search_tool(),
+                        publisher_tool_config(),
+                    )]),
+                },
+                File::open(
+                    deps.component_directory()
+                        .join("it_agent_counters_release.wasm"),
+                )
+                .await?,
+                None::<File>,
             )
-            .await?,
-            None::<File>,
-        )
-        .await?;
+            .await?;
+        Ok(Self { test, component })
+    }
 
-    let publisher_plan = publisher_client
-        .get_environment_deployment_plan(&publisher_env.id.0)
-        .await?;
-    let mut publisher_hash_input = publisher_plan.to_diffable();
-    publisher_hash_input
-        .published_tools
-        .insert(tool_name.to_string());
-    publisher_client
-        .deploy_environment(
-            &publisher_env.id.0,
-            &deployment_creation(
-                &publisher_plan,
-                "publisher-1.2.0",
-                publisher_hash_input.hash()?,
-                vec![tool_name.clone()],
-                Vec::new(),
-            ),
-        )
-        .await?;
+    /// Deploys the environment with the `search` tool published and returns the release of
+    /// `search` at `version` that the deployment creates.
+    async fn publish_search(&self, version: &str) -> anyhow::Result<ToolRelease> {
+        let plan = self.test.plan().await?;
+        let built = DeploymentBuilder::from_plan(&plan, &format!("publisher-{version}"))
+            .publish_tool(&search_tool())
+            .build()?;
+        self.test.deploy(&built).await?;
 
-    let release_v12 = publisher_client
-        .list_account_tool_releases(&publisher.account_id.0)
-        .await?
-        .values
-        .into_iter()
-        .find(|release| release.name == tool_name && release.version == "1.2.0")
-        .expect("publisher deployment must create search@1.2.0");
-    assert_eq!(release_v12.lifecycle, ToolReleaseLifecycle::Published);
-
-    let published_source_deletion = publisher_client
-        .delete_component(
-            &publisher_component.id.0,
-            publisher_component.revision.into(),
-        )
-        .await;
-    assert!(
-        published_source_deletion.is_err(),
-        "a component revision referenced by a tool release and deployment snapshot must not be deleted"
-    );
-
-    assert_matches!(
-        consumer_client.get_tool_release(&release_v12.id.0).await,
-        Err(golem_client::Error::Item(
-            RegistryServiceGetToolReleaseError::Error404(_)
-        ))
-    );
-
-    let release_v12_coordinates = ToolReleaseReference::ByCoordinates(ToolReleaseByCoordinates {
-        account: publisher.account_email.clone(),
-        name: tool_name.clone(),
-        version: "1.2.0".to_string(),
-    });
-    let grant_v12 = consumer_client
-        .create_environment_tool_grant(
-            &consumer_env.id.0,
-            &EnvironmentToolGrantCreation {
-                release: release_v12_coordinates,
-                automatic: false,
-            },
-        )
-        .await?;
-    assert_eq!(grant_v12.release.id, release_v12.id);
-    assert!(
-        consumer_client
-            .list_environment_tool_grants(&other_consumer_env.id.0)
+        Ok(self
+            .test
+            .client
+            .list_account_tool_releases(&self.test.user.account_id.0)
             .await?
             .values
-            .is_empty(),
-        "a grant must not leak to another environment in the same account"
-    );
+            .into_iter()
+            .find(|release| release.name == search_tool() && release.version == version)
+            .unwrap_or_else(|| panic!("publisher deployment must create search@{version}")))
+    }
+}
 
-    let other_plan = consumer_client
-        .get_environment_deployment_plan(&other_consumer_env.id.0)
-        .await?;
-    let other_remote_hash_input = remote_tool_hash_input(&grant_v12, false);
-    let other_remote_request = remote_tool_request(
-        ToolReleaseReference::ById(ToolReleaseById {
-            release_id: release_v12.id,
-        }),
-        false,
-    );
-    let mut other_hash_input = other_plan.to_diffable();
-    add_remote_tool_hash_input(
-        &mut other_hash_input,
-        &other_remote_request,
-        other_remote_hash_input,
-    );
-    let ungranted_deploy = consumer_client
-        .deploy_environment(
-            &other_consumer_env.id.0,
-            &deployment_creation(
-                &other_plan,
-                "ungranted",
-                other_hash_input.hash()?,
-                Vec::new(),
-                vec![other_remote_request],
-            ),
-        )
-        .await;
-    assert_matches!(
-        ungranted_deploy,
-        Err(golem_client::Error::Item(
-            RegistryServiceDeployEnvironmentError::Error400(_)
-        ))
-    );
+/// The account that deploys the published `search` tool as a remote tool, with a second
+/// environment in the same application that holds no grant.
+struct Consumer {
+    test: ManualDeployEnv,
+    other_env: Environment,
+}
 
-    let consumer_component = consumer
-        .component(&consumer_env.id, "golem_it_host_api_tests_release")
-        .name("consumer-tools:host-api")
-        .unique()
-        .store()
-        .await?;
-    let consumer_plan_v12 = consumer_client
-        .get_environment_deployment_plan(&consumer_env.id.0)
-        .await?;
-    let remote_v12_hash_input = remote_tool_hash_input(&grant_v12, true);
-    let remote_v12_hash = remote_v12_hash_input.hash()?;
-    let remote_v12_request = remote_tool_request(
-        ToolReleaseReference::ById(ToolReleaseById {
-            release_id: release_v12.id,
-        }),
-        true,
-    );
-    let mut consumer_hash_input_v12 = consumer_plan_v12.to_diffable();
-    add_remote_tool_hash_input(
-        &mut consumer_hash_input_v12,
-        &remote_v12_request,
-        remote_v12_hash_input,
-    );
-    let consumer_deployment_v12 = consumer_client
-        .deploy_environment(
-            &consumer_env.id.0,
-            &deployment_creation(
-                &consumer_plan_v12,
-                "consumer-1.2.0",
-                consumer_hash_input_v12.hash()?,
-                Vec::new(),
-                vec![remote_v12_request],
-            ),
-        )
-        .await?;
-    let consumer_summary_v12 = consumer_client
-        .get_deployment_summary(&consumer_env.id.0, consumer_deployment_v12.revision.into())
-        .await?;
-    assert_eq!(consumer_summary_v12.remote_tools.len(), 1);
-    assert_eq!(consumer_summary_v12.remote_tools[0].hash, remote_v12_hash);
+/// A consumer deployment of the remote `search` tool, with the hash of the remote tool that
+/// the deployment requested.
+struct RemoteSearchDeployment {
+    deployment: CurrentDeployment,
+    hash: Hash,
+}
 
-    let initial_agent = agent_key!("GolemHostApi", "remote-search-1-2");
-    consumer
-        .start_agent(&consumer_component.id, initial_agent.clone())
-        .await?;
-    let initial_result = consumer
+impl Consumer {
+    async fn new(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
+        let test = ManualDeployEnv::new(deps).await?;
+        let other_env = test.user.env(&test.env.application_id).await?;
+        Ok(Self { test, other_env })
+    }
+
+    async fn deploy_search(
+        &self,
+        grant: &EnvironmentToolGrantWithDetails,
+        release_id: ToolReleaseId,
+        version: &str,
+    ) -> anyhow::Result<RemoteSearchDeployment> {
+        let plan = self.test.plan().await?;
+        let builder = DeploymentBuilder::from_plan(&plan, version)
+            .remote_tool(grant, search_request(release_id, BindToHostApi::Yes));
+        let hash = builder.remote_tool_hash(&search_tool())?;
+        let built = builder.build()?;
+
+        let deployment = self.test.deploy(&built).await?;
+        Ok(RemoteSearchDeployment { deployment, hash })
+    }
+
+    /// Checks that the deployment at `revision` holds one remote tool, of hash `hash`.
+    async fn assert_search_deployed(
+        &self,
+        revision: DeploymentRevision,
+        hash: Hash,
+    ) -> anyhow::Result<()> {
+        let summary = self
+            .test
+            .client
+            .get_deployment_summary(&self.test.env.id.0, revision.into())
+            .await?;
+        assert_eq!(summary.remote_tools.len(), 1);
+        assert_eq!(summary.remote_tools[0].hash, hash);
+        Ok(())
+    }
+}
+
+/// Starts the `GolemHostApi` agent `agent_name` and checks that its call of the remote
+/// `search` tool reaches the component dispatch: the call fails because the component has no
+/// such command, not because the tool is denied or missing.
+async fn assert_reaches_dispatch(
+    consumer: &Consumer,
+    component: &ComponentDto,
+    agent_name: &str,
+    why: &str,
+) -> anyhow::Result<()> {
+    let user = &consumer.test.user;
+    let tool_name = search_tool();
+    let agent = agent_key!("GolemHostApi", agent_name);
+    user.start_agent(&component.id, agent.clone()).await?;
+    let result = user
         .invoke_and_await_agent(
-            &consumer_component,
-            &initial_agent,
+            component,
+            &agent,
             "tool_rpc_invoke_and_await_result",
             data_value!(tool_name.as_str(), Vec::<String>::new(), String::new()),
         )
         .await?
         .into_typed::<Result<(), String>>()?;
     assert!(
-        initial_result.as_ref().is_err_and(|error| {
+        result.as_ref().is_err_and(|error| {
             error.contains("RemoteToolError")
                 && error.contains("InvalidToolName")
                 && error.contains(tool_name.as_str())
                 && !error.contains("Denied")
                 && !error.contains("NotFound")
         }),
-        "a granted remote release must reach the admitted component dispatch boundary: {initial_result:?}"
+        "{why}: {result:?}"
+    );
+    Ok(())
+}
+
+async fn check_release_privacy(
+    publisher: &Publisher,
+    consumer: &Consumer,
+    release_v12: &ToolRelease,
+) -> anyhow::Result<()> {
+    let published_source_deletion = publisher
+        .test
+        .client
+        .delete_component(
+            &publisher.component.id.0,
+            publisher.component.revision.into(),
+        )
+        .await;
+    let Err(golem_client::Error::Item(RegistryServiceDeleteComponentError::Error409(body))) =
+        published_source_deletion
+    else {
+        panic!(
+            "a component revision referenced by a tool release and deployment snapshot must not be deleted: {published_source_deletion:?}"
+        );
+    };
+    assert_eq!(body.code, error_code::COMPONENT_IN_USE);
+
+    let release_lookup = consumer
+        .test
+        .client
+        .get_tool_release(&release_v12.id.0)
+        .await;
+    let Err(golem_client::Error::Item(RegistryServiceGetToolReleaseError::Error404(body))) =
+        release_lookup
+    else {
+        panic!("expected a 404 error, got {release_lookup:?}");
+    };
+    assert_eq!(body.code, error_code::TOOL_RELEASE_NOT_FOUND);
+
+    Ok(())
+}
+
+async fn grant_v12(
+    publisher: &Publisher,
+    consumer: &Consumer,
+    release_v12: &ToolRelease,
+) -> anyhow::Result<EnvironmentToolGrantWithDetails> {
+    let grant_v12 = consumer
+        .test
+        .client
+        .create_environment_tool_grant(
+            &consumer.test.env.id.0,
+            &EnvironmentToolGrantCreation {
+                release: ToolReleaseReference::ByCoordinates(ToolReleaseByCoordinates {
+                    account: publisher.test.user.account_email.clone(),
+                    name: search_tool(),
+                    version: "1.2.0".to_string(),
+                }),
+                automatic: false,
+            },
+        )
+        .await?;
+
+    assert_eq!(grant_v12.release.id, release_v12.id);
+    assert!(
+        consumer
+            .test
+            .client
+            .list_environment_tool_grants(&consumer.other_env.id.0)
+            .await?
+            .values
+            .is_empty(),
+        "a grant must not leak to another environment in the same account"
     );
 
-    let publisher_component_v13 = publisher_client
+    Ok(grant_v12)
+}
+
+async fn check_ungranted_environment_rejects(
+    consumer: &Consumer,
+    grant_v12: &EnvironmentToolGrantWithDetails,
+    release_v12: &ToolRelease,
+) -> anyhow::Result<()> {
+    let other_plan = consumer
+        .test
+        .client
+        .get_environment_deployment_plan(&consumer.other_env.id.0)
+        .await?;
+    let built = DeploymentBuilder::from_plan(&other_plan, "ungranted")
+        .remote_tool(grant_v12, search_request(release_v12.id, BindToHostApi::No))
+        .build()?;
+
+    let ungranted_deploy = consumer
+        .test
+        .client
+        .deploy_environment(&consumer.other_env.id.0, &built)
+        .await;
+
+    let Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(body))) =
+        ungranted_deploy
+    else {
+        panic!("expected a 400 error, got {ungranted_deploy:?}");
+    };
+    assert_eq!(body.code, error_code::deployment_validation::FAILED);
+
+    Ok(())
+}
+
+/// The consumer's host API component and its deployment of the remote `search@1.2.0`.
+struct ConsumerV12 {
+    component: ComponentDto,
+    search: RemoteSearchDeployment,
+}
+
+async fn deploy_consumer_v12(
+    consumer: &Consumer,
+    grant_v12: &EnvironmentToolGrantWithDetails,
+    release_v12: &ToolRelease,
+) -> anyhow::Result<ConsumerV12> {
+    let component = consumer
+        .test
+        .user
+        .component(&consumer.test.env.id, "golem_it_host_api_tests_release")
+        .name("consumer-tools:host-api")
+        .unique()
+        .store()
+        .await?;
+    let search = consumer
+        .deploy_search(grant_v12, release_v12.id, "consumer-1.2.0")
+        .await?;
+
+    consumer
+        .assert_search_deployed(search.deployment.revision, search.hash)
+        .await?;
+    assert_reaches_dispatch(
+        consumer,
+        &component,
+        "remote-search-1-2",
+        "a granted remote release must reach the admitted component dispatch boundary",
+    )
+    .await?;
+
+    Ok(ConsumerV12 { component, search })
+}
+
+async fn publish_v13(publisher: &Publisher) -> anyhow::Result<ToolRelease> {
+    let publisher_component_v13 = publisher
+        .test
+        .client
         .update_component(
-            &publisher_component.id.0,
+            &publisher.component.id.0,
             &ComponentUpdate {
-                package_metadata: None,
-                current_revision: publisher_component.revision,
-                config_schema: None,
-                component_provision_config: None,
-                agent_types: None,
-                agent_type_provision_config_updates: None,
                 tools: Some(vec![cross_account_tool("1.3.0")]),
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
                 tool_deployment_config_updates: Some(BTreeMap::from([(
-                    tool_name.clone(),
+                    search_tool(),
                     ToolDeploymentConfigUpdate {
                         provision: None,
                         environment_binding: OptionalFieldUpdate::NoChange,
@@ -1790,7 +1393,7 @@ async fn cross_account_tool_release_lifecycle_reaches_snapshot_activation(
                         agent_bindings: None,
                     },
                 )])),
-                allow_incompatible_config: false,
+                ..component_update(publisher.component.revision)
             },
             None::<File>,
             None::<File>,
@@ -1798,57 +1401,47 @@ async fn cross_account_tool_release_lifecycle_reaches_snapshot_activation(
         .await?;
     assert_ne!(
         publisher_component_v13.revision,
-        publisher_component.revision
+        publisher.component.revision
     );
-    let publisher_plan_v13 = publisher_client
-        .get_environment_deployment_plan(&publisher_env.id.0)
-        .await?;
-    let mut publisher_hash_input_v13 = publisher_plan_v13.to_diffable();
-    publisher_hash_input_v13
-        .published_tools
-        .insert(tool_name.to_string());
-    publisher_client
-        .deploy_environment(
-            &publisher_env.id.0,
-            &deployment_creation(
-                &publisher_plan_v13,
-                "publisher-1.3.0",
-                publisher_hash_input_v13.hash()?,
-                vec![tool_name.clone()],
-                Vec::new(),
-            ),
-        )
-        .await?;
-    let release_v13 = publisher_client
-        .list_account_tool_releases(&publisher.account_id.0)
-        .await?
-        .values
-        .into_iter()
-        .find(|release| release.name == tool_name && release.version == "1.3.0")
-        .expect("publisher deployment must create search@1.3.0");
 
-    let current_consumer_environment = consumer_client
-        .get_environment(&consumer_env.id.0, None)
+    publisher.publish_search("1.3.0").await
+}
+
+async fn check_consumer_pinned_to_v12(
+    consumer: &Consumer,
+    consumer_v12: &ConsumerV12,
+) -> anyhow::Result<()> {
+    let current_consumer_environment = consumer
+        .test
+        .client
+        .get_environment(&consumer.test.env.id.0, None)
         .await?;
     let current_consumer_deployment = current_consumer_environment
         .current_deployment
         .expect("consumer environment must retain its current deployment");
+
     assert_eq!(
         current_consumer_deployment.deployment_revision,
-        consumer_deployment_v12.revision
+        consumer_v12.search.deployment.revision
     );
-    let still_pinned_summary = consumer_client
-        .get_deployment_summary(
-            &consumer_env.id.0,
-            current_consumer_deployment.deployment_revision.into(),
+    consumer
+        .assert_search_deployed(
+            current_consumer_deployment.deployment_revision,
+            consumer_v12.search.hash,
         )
-        .await?;
-    assert_eq!(still_pinned_summary.remote_tools.len(), 1);
-    assert_eq!(still_pinned_summary.remote_tools[0].hash, remote_v12_hash);
+        .await
+}
 
-    let grant_v13 = consumer_client
+async fn deploy_consumer_v13(
+    consumer: &Consumer,
+    release_v13: &ToolRelease,
+    consumer_v12: &ConsumerV12,
+) -> anyhow::Result<EnvironmentToolGrantWithDetails> {
+    let grant_v13 = consumer
+        .test
+        .client
         .create_environment_tool_grant(
-            &consumer_env.id.0,
+            &consumer.test.env.id.0,
             &EnvironmentToolGrantCreation {
                 release: ToolReleaseReference::ById(ToolReleaseById {
                     release_id: release_v13.id,
@@ -1857,116 +1450,97 @@ async fn cross_account_tool_release_lifecycle_reaches_snapshot_activation(
             },
         )
         .await?;
-    let consumer_plan_v13 = consumer_client
-        .get_environment_deployment_plan(&consumer_env.id.0)
+    let search_v13 = consumer
+        .deploy_search(&grant_v13, release_v13.id, "consumer-1.3.0")
         .await?;
-    let remote_v13_hash_input = remote_tool_hash_input(&grant_v13, true);
-    let remote_v13_hash = remote_v13_hash_input.hash()?;
-    let remote_v13_request = remote_tool_request(
-        ToolReleaseReference::ById(ToolReleaseById {
-            release_id: release_v13.id,
-        }),
-        true,
-    );
-    let mut consumer_hash_input_v13 = consumer_plan_v13.to_diffable();
-    add_remote_tool_hash_input(
-        &mut consumer_hash_input_v13,
-        &remote_v13_request,
-        remote_v13_hash_input,
-    );
-    let consumer_deployment_v13 = consumer_client
-        .deploy_environment(
-            &consumer_env.id.0,
-            &deployment_creation(
-                &consumer_plan_v13,
-                "consumer-1.3.0",
-                consumer_hash_input_v13.hash()?,
-                Vec::new(),
-                vec![remote_v13_request],
-            ),
-        )
-        .await?;
-    let consumer_summary_v13 = consumer_client
-        .get_deployment_summary(&consumer_env.id.0, consumer_deployment_v13.revision.into())
-        .await?;
-    assert_eq!(consumer_summary_v13.remote_tools.len(), 1);
-    assert_eq!(consumer_summary_v13.remote_tools[0].hash, remote_v13_hash);
-    assert_ne!(remote_v13_hash, remote_v12_hash);
 
-    consumer_client
+    consumer
+        .assert_search_deployed(search_v13.deployment.revision, search_v13.hash)
+        .await?;
+    assert_ne!(search_v13.hash, consumer_v12.search.hash);
+
+    Ok(grant_v13)
+}
+
+async fn check_revocation_keeps_snapshot(
+    consumer: &Consumer,
+    consumer_v12: &ConsumerV12,
+    grant_v13: &EnvironmentToolGrantWithDetails,
+) -> anyhow::Result<()> {
+    consumer
+        .test
+        .client
         .delete_environment_tool_grant(
             &grant_v13.grant.id.0,
             &EnvironmentToolGrantDeletion { automatic: false },
         )
         .await?;
-    let revoked_agent = agent_key!("GolemHostApi", "remote-search-revoked");
-    consumer
-        .start_agent(&consumer_component.id, revoked_agent.clone())
-        .await?;
-    let revoked_result = consumer
-        .invoke_and_await_agent(
-            &consumer_component,
-            &revoked_agent,
-            "tool_rpc_invoke_and_await_result",
-            data_value!(tool_name.as_str(), Vec::<String>::new(), String::new()),
-        )
-        .await?
-        .into_typed::<Result<(), String>>()?;
-    assert!(
-        revoked_result.as_ref().is_err_and(|error| {
-            error.contains("RemoteToolError")
-                && error.contains("InvalidToolName")
-                && error.contains(tool_name.as_str())
-                && !error.contains("Denied")
-                && !error.contains("NotFound")
-        }),
-        "grant revocation must not invalidate the current deployment snapshot: {revoked_result:?}"
-    );
 
-    consumer_client
+    assert_reaches_dispatch(
+        consumer,
+        &consumer_v12.component,
+        "remote-search-revoked",
+        "grant revocation must not invalidate the current deployment snapshot",
+    )
+    .await
+}
+
+async fn check_depublication_keeps_snapshot(
+    publisher: &Publisher,
+    consumer: &Consumer,
+    consumer_v12: &ConsumerV12,
+    grant_v13: &EnvironmentToolGrantWithDetails,
+    release_v12: &ToolRelease,
+    release_v13: &ToolRelease,
+) -> anyhow::Result<()> {
+    consumer
+        .test
+        .client
         .restore_environment_tool_grant(&grant_v13.grant.id.0)
         .await?;
-    let de_published = publisher_client
+    let de_published = publisher
+        .test
+        .client
         .de_publish_tool_release(&release_v13.id.0)
         .await?;
+
+    // De-publication hides the grant of the de-published release
     assert_eq!(de_published.lifecycle, ToolReleaseLifecycle::DePublished);
-    let grants_after_depublication = consumer_client
-        .list_environment_tool_grants(&consumer_env.id.0)
+    let grants_after_depublication = consumer
+        .test
+        .client
+        .list_environment_tool_grants(&consumer.test.env.id.0)
         .await?
         .values;
     assert_eq!(grants_after_depublication.len(), 1);
     assert_eq!(grants_after_depublication[0].release.id, release_v12.id);
 
-    let de_published_agent = agent_key!("GolemHostApi", "remote-search-de-published");
-    consumer
-        .start_agent(&consumer_component.id, de_published_agent.clone())
-        .await?;
-    let de_published_result = consumer
-        .invoke_and_await_agent(
-            &consumer_component,
-            &de_published_agent,
-            "tool_rpc_invoke_and_await_result",
-            data_value!(tool_name.as_str(), Vec::<String>::new(), String::new()),
-        )
-        .await?
-        .into_typed::<Result<(), String>>()?;
-    assert!(
-        de_published_result.as_ref().is_err_and(|error| {
-            error.contains("RemoteToolError")
-                && error.contains("InvalidToolName")
-                && error.contains(tool_name.as_str())
-                && !error.contains("Denied")
-                && !error.contains("NotFound")
-        }),
-        "de-publication must not invalidate the current deployment snapshot: {de_published_result:?}"
-    );
+    assert_reaches_dispatch(
+        consumer,
+        &consumer_v12.component,
+        "remote-search-de-published",
+        "de-publication must not invalidate the current deployment snapshot",
+    )
+    .await
+}
 
-    let restored_release = publisher_client
+async fn check_restore_reactivates_grants(
+    publisher: &Publisher,
+    consumer: &Consumer,
+    release_v12: &ToolRelease,
+    release_v13: &ToolRelease,
+) -> anyhow::Result<()> {
+    let restored_release = publisher
+        .test
+        .client
         .restore_tool_release(&release_v13.id.0)
         .await?;
+
     assert_eq!(restored_release.lifecycle, ToolReleaseLifecycle::Published);
-    let grants_after_release_restore = consumer_client
-        .list_environment_tool_grants(&consumer_env.id.0)
+    let grants_after_release_restore = consumer
+        .test
+        .client
+        .list_environment_tool_grants(&consumer.test.env.id.0)
         .await?
         .values;
     assert_eq!(grants_after_release_restore.len(), 2);
@@ -2044,10 +1618,8 @@ async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
         .find(|grant| grant.plugin.name == "golem-otlp-exporter")
         .expect("built-in OTLP processor grant");
     let PluginSpecDto::OplogProcessor(processor) = grant.plugin.spec;
-    let (mut request, mut remote_hash) = filesystem_remote_tool(&tool);
+    let mut request = filesystem_tool_request(&tool);
     request.agent_bindings.clear();
-    remote_hash.bindings.clear();
-    remote_hash.agent_middleware_bindings.clear();
     let mut initial = None;
     let registry = deps.registry_service();
     let grpc = GrpcRegistryService::new(&GrpcRegistryServiceConfig {
@@ -2067,32 +1639,25 @@ async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
         request.provision.plugins = vec![InstalledPlugin {
             installation_id: request_id,
             installation_name: "audit".into(),
-            environment_plugin_grant_id: grant.id,
+            environment_plugin_grant_id: Some(grant.id),
             priority: PluginPriority(0),
             parameters: parameters.clone(),
-            plugin_registration_id: grant.plugin.id,
+            plugin_registration_id: Some(grant.plugin.id),
             plugin_name: grant.plugin.name.clone(),
             plugin_version: grant.plugin.version.clone(),
             oplog_processor_component_id: Some(processor.component_id),
             oplog_processor_component_revision: Some(processor.component_revision),
             installed_by: deployer,
         }];
-        remote_hash.provision = (&request.provision).into();
         let plan = deployer_client
             .get_environment_deployment_plan(&env.id.0)
             .await?;
-        let mut expected = plan.to_diffable();
-        add_remote_tool_hash_input(&mut expected, &request, remote_hash.clone());
         let deployment = deployer_client
             .deploy_environment(
                 &env.id.0,
-                &deployment_creation(
-                    &plan,
-                    version,
-                    expected.hash()?,
-                    Vec::new(),
-                    vec![request.clone()],
-                ),
+                &DeploymentBuilder::from_plan(&plan, version)
+                    .remote_tool(&tool, request.clone())
+                    .build()?,
             )
             .await?;
         let state = grpc
@@ -2135,189 +1700,217 @@ async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
 #[test]
 #[timeout("12m")]
 #[tracing::instrument]
-async fn built_in_path_policy_can_wrap_only_a_selected_filesystem_tool(
+async fn cross_account_tool_release_lifecycle_reaches_snapshot_activation(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = user.registry_service_client().await;
-    let (_, env) = user.app_and_env().await?;
-    let caller = user
-        .component(&env.id, "golem_it_tool_streaming_rust_caller_release")
-        .name("golem-it:path-policy-caller")
-        .unique()
-        .store()
-        .await?;
-    user.component(&env.id, "golem_it_tool_streaming_rust_provider_release")
-        .name("golem-it:path-policy-streaming-provider")
-        .unique()
-        .with_tool_agent_binding("streaming", "ToolStreamingCaller")?
-        .store()
-        .await?;
-    let builtin_account = AccountEmail::new("builtin-tool-owner@golem.cloud");
+    let publisher_test = ManualDeployEnv::new(deps).await?;
+    let consumer = Consumer::new(deps).await?;
+    let publisher = Publisher::new(deps, publisher_test).await?;
 
-    let mut remote_tools = Vec::new();
-    let mut remote_tool_hash_inputs = Vec::new();
-    for name in ["read-file", "write-file"] {
-        let grant = client
-            .create_environment_tool_grant(
-                &env.id.0,
-                &EnvironmentToolGrantCreation {
-                    release: ToolReleaseReference::ByCoordinates(ToolReleaseByCoordinates {
-                        account: builtin_account.clone(),
-                        name: ToolName::try_from(name).unwrap(),
-                        version: "0.4.2".to_string(),
-                    }),
+    let release_v12 = publisher.publish_search("1.2.0").await?;
+    assert_eq!(release_v12.lifecycle, ToolReleaseLifecycle::Published);
+
+    check_release_privacy(&publisher, &consumer, &release_v12).await?;
+    let grant_v12 = grant_v12(&publisher, &consumer, &release_v12).await?;
+    check_ungranted_environment_rejects(&consumer, &grant_v12, &release_v12).await?;
+    let consumer_v12 = deploy_consumer_v12(&consumer, &grant_v12, &release_v12).await?;
+
+    let release_v13 = publish_v13(&publisher).await?;
+    check_consumer_pinned_to_v12(&consumer, &consumer_v12).await?;
+    let grant_v13 = deploy_consumer_v13(&consumer, &release_v13, &consumer_v12).await?;
+
+    check_revocation_keeps_snapshot(&consumer, &consumer_v12, &grant_v13).await?;
+    check_depublication_keeps_snapshot(
+        &publisher,
+        &consumer,
+        &consumer_v12,
+        &grant_v13,
+        &release_v12,
+        &release_v13,
+    )
+    .await?;
+    check_restore_reactivates_grants(&publisher, &consumer, &release_v12, &release_v13).await?;
+
+    Ok(())
+}
+
+/// An environment with the streaming caller and provider, grants of the built-in `read-file`
+/// and `write-file` tools and of the built-in `path-policy` middleware, and the requests that
+/// deploy them.
+struct PathPolicyFixture {
+    test: ManualDeployEnv,
+    caller: ComponentDto,
+    tool_grants: Vec<EnvironmentToolGrantWithDetails>,
+    remote_tools: Vec<RemoteToolDeployment>,
+    middleware_grant: EnvironmentToolMiddlewareGrantWithDetails,
+    installation: ToolMiddlewareInstallation,
+}
+
+impl PathPolicyFixture {
+    async fn new(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
+        let test = ManualDeployEnv::new(deps).await?;
+        let caller = test
+            .user
+            .component(&test.env.id, "golem_it_tool_streaming_rust_caller_release")
+            .name("golem-it:path-policy-caller")
+            .unique()
+            .store()
+            .await?;
+        test.user
+            .component(
+                &test.env.id,
+                "golem_it_tool_streaming_rust_provider_release",
+            )
+            .name("golem-it:path-policy-streaming-provider")
+            .unique()
+            .with_tool_agent_binding("streaming", "ToolStreamingCaller")?
+            .store()
+            .await?;
+        let builtin_account = AccountEmail::new("builtin-tool-owner@golem.cloud");
+
+        let mut tool_grants = Vec::new();
+        let mut remote_tools = Vec::new();
+        for name in ["read-file", "write-file"] {
+            let grant = test
+                .client
+                .create_environment_tool_grant(
+                    &test.env.id.0,
+                    &EnvironmentToolGrantCreation {
+                        release: ToolReleaseReference::ByCoordinates(ToolReleaseByCoordinates {
+                            account: builtin_account.clone(),
+                            name: ToolName::try_from(name).unwrap(),
+                            version: "0.4.2".to_string(),
+                        }),
+                        automatic: false,
+                    },
+                )
+                .await?;
+            remote_tools.push(filesystem_tool_request(&grant));
+            tool_grants.push(grant);
+        }
+
+        let middleware_grant = test
+            .client
+            .create_environment_tool_middleware_grant(
+                &test.env.id.0,
+                &EnvironmentToolMiddlewareGrantCreation {
+                    release: ToolMiddlewareReleaseReference::ByCoordinates(
+                        ToolMiddlewareReleaseByCoordinates {
+                            account: builtin_account.clone(),
+                            name: ToolMiddlewareName::try_from("path-policy").unwrap(),
+                            version: "0.1.2".to_string(),
+                        },
+                    ),
                     automatic: false,
                 },
             )
             .await?;
-        let (request, hash_input) = filesystem_remote_tool(&grant);
-        remote_tools.push(request);
-        remote_tool_hash_inputs.push(hash_input);
+        let installation = ToolMiddlewareInstallation {
+            name: ToolMiddlewareName::try_from("path-policy").unwrap(),
+            version: Some("0.1.2".to_string()),
+            parameters: NormalizedJsonValue::new(json!({
+                "base": "/",
+                "allowed_roots": [{
+                    "path": "workspace/path-policy",
+                    "operations": ["read", "write"]
+                }]
+            })),
+            account: Some(builtin_account),
+            secret_keys_readable: None,
+            secret_keys_revealable: None,
+            filesystem_access: ToolFilesystemAccess::Allowed,
+        };
+
+        Ok(Self {
+            test,
+            caller,
+            tool_grants,
+            remote_tools,
+            middleware_grant,
+            installation,
+        })
     }
 
-    let middleware_grant = client
-        .create_environment_tool_middleware_grant(
-            &env.id.0,
-            &EnvironmentToolMiddlewareGrantCreation {
-                release: ToolMiddlewareReleaseReference::ByCoordinates(
-                    ToolMiddlewareReleaseByCoordinates {
-                        account: builtin_account.clone(),
-                        name: ToolMiddlewareName::try_from("path-policy").unwrap(),
-                        version: "0.1.2".to_string(),
-                    },
-                ),
-                automatic: false,
-            },
+    /// A deployment of the granted filesystem tools, as `remote_tools` requests them, and of
+    /// the granted `path-policy` middleware release.
+    fn tool_deployment(&self, plan: &DeploymentPlan, version: &str) -> DeploymentBuilder {
+        let mut builder = DeploymentBuilder::from_plan(plan, version);
+        for (grant, request) in self.tool_grants.iter().zip(&self.remote_tools) {
+            builder = builder.remote_tool(grant, request.clone());
+        }
+        builder.remote_middleware(
+            &self.middleware_grant,
+            path_policy_request(&self.middleware_grant),
         )
-        .await?;
-    let (remote_middleware, remote_middleware_hash_input) =
-        path_policy_remote_middleware(&middleware_grant);
-    let installation = ToolMiddlewareInstallation {
-        name: ToolMiddlewareName::try_from("path-policy").unwrap(),
-        version: Some("0.1.2".to_string()),
-        parameters: NormalizedJsonValue::new(json!({
-            "base": "/",
-            "allowed_roots": [{
-                "path": "workspace/path-policy",
-                "operations": ["read", "write"]
-            }]
-        })),
-        account: Some(builtin_account),
-        secret_keys_readable: None,
-        secret_keys_revealable: None,
-        filesystem_access: ToolFilesystemAccess::Allowed,
-    };
-
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
-    let mut hash_input = plan.to_diffable();
-    for (request, remote_hash_input) in remote_tools.iter().zip(&remote_tool_hash_inputs) {
-        add_remote_tool_hash_input(&mut hash_input, request, remote_hash_input.clone());
     }
-    hash_input.remote_tool_middleware_deployments.insert(
-        remote_middleware.name.to_string(),
-        remote_middleware_hash_input.into(),
-    );
-    hash_input.universal_tool_middlewares = vec![installation.clone()];
-    let deployment = client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
-                current_revision: plan.current_revision,
-                expected_deployment_hash: hash_input.hash()?,
-                version: DeploymentVersion("path-policy-e2e".to_string()),
-                agent_secret_defaults: Vec::new(),
-                quota_resource_defaults: Vec::new(),
-                retry_policy_defaults: Vec::new(),
-                publish_tools: Vec::new(),
-                remote_tools: remote_tools.clone(),
-                mcp_imports: Vec::new(),
-                publish_tool_middlewares: Vec::new(),
-                remote_tool_middlewares: vec![remote_middleware.clone()],
-                universal_tool_middlewares: vec![installation.clone()],
-                environment_tool_middleware_bindings: Default::default(),
-                agent_tool_middleware_bindings: Default::default(),
-                replace_incompatible_agent_secrets: false,
-            },
-        )
-        .await?;
-    let summary = client
-        .get_deployment_summary(&env.id.0, deployment.revision.into())
+}
+
+async fn deploy_environment_wide_policy(fixture: &PathPolicyFixture) -> anyhow::Result<()> {
+    let PathPolicyFixture {
+        test,
+        caller,
+        installation,
+        ..
+    } = fixture;
+    let user = &test.user;
+
+    let plan = test.plan().await?;
+    let built = fixture
+        .tool_deployment(&plan, "path-policy-e2e")
+        .universal_middleware(installation.clone())
+        .build()?;
+    let deployment = test.deploy(&built).await?;
+
+    let summary = test
+        .client
+        .get_deployment_summary(&test.env.id.0, deployment.revision.into())
         .await?;
     assert_eq!(summary.remote_tools.len(), 2);
     assert_eq!(summary.remote_tool_middlewares.len(), 1);
     assert_eq!(summary.universal_tool_middlewares.len(), 1);
+
+    // The universal middleware wraps the streaming tool
     let environment_agent = agent_key!("ToolStreamingCaller", "path-policy-environment-wide");
     user.start_agent(&caller.id, environment_agent.clone())
         .await?;
-    let stream_input = vec![0, 1, 255, 2, 3, 128, 4];
-    let streamed = user
-        .invoke_and_await_agent(
-            &caller,
-            &environment_agent,
-            "collect",
-            data_value!("echo", stream_input.clone(), 3_u32),
-        )
-        .await?
-        .into_typed::<StreamEvidence>()?;
-    assert_eq!(streamed.output, stream_input);
-    assert_eq!(streamed.chunks_read, 3);
-    assert_eq!(streamed.bytes_read, 7);
-    assert!(!streamed.output_closed);
-    assert_eq!(streamed.completion, "ok");
-    let environment_worker = lookup_keyed_agent(&user, &caller, &environment_agent).await?;
+    assert_echo_stream(user, caller, &environment_agent).await?;
+    let environment_worker = lookup_keyed_agent(user, caller, &environment_agent).await?;
     let environment_oplog = user
         .get_oplog(&environment_worker, OplogIndex::INITIAL)
         .await?;
-    assert!(entity_start_has_immediate_ancestor(
-        &environment_oplog,
-        PublicAgentEntityKind::Tool,
-        "streaming",
-        PublicAgentEntityKind::ToolMiddleware,
-        "path-policy",
-    ));
-
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
-    let mut hash_input = plan.to_diffable();
-    selective_path_policy_bindings(
-        &mut remote_tools,
-        &mut remote_tool_hash_inputs,
-        installation.clone(),
+    assert!(
+        !environment_oplog
+            .entity_starts_with_parent(
+                PublicAgentEntityKind::Tool,
+                "streaming",
+                PublicAgentEntityKind::ToolMiddleware,
+                "path-policy",
+            )
+            .is_empty()
     );
-    hash_input.universal_tool_middlewares.clear();
-    for (request, remote_hash_input) in remote_tools.iter().zip(&remote_tool_hash_inputs) {
-        add_remote_tool_hash_input(&mut hash_input, request, remote_hash_input.clone());
-    }
-    client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
-                current_revision: plan.current_revision,
-                expected_deployment_hash: hash_input.hash()?,
-                version: DeploymentVersion("path-policy-selective".to_string()),
-                agent_secret_defaults: Vec::new(),
-                quota_resource_defaults: Vec::new(),
-                retry_policy_defaults: Vec::new(),
-                publish_tools: Vec::new(),
-                remote_tools: remote_tools.clone(),
-                mcp_imports: Vec::new(),
-                publish_tool_middlewares: Vec::new(),
-                remote_tool_middlewares: vec![remote_middleware.clone()],
-                universal_tool_middlewares: Vec::new(),
-                environment_tool_middleware_bindings: Default::default(),
-                agent_tool_middleware_bindings: Default::default(),
-                replace_incompatible_agent_secrets: false,
-            },
-        )
-        .await?;
 
+    Ok(())
+}
+
+async fn check_selective_policy(fixture: &mut PathPolicyFixture) -> anyhow::Result<()> {
+    let plan = fixture.test.plan().await?;
+    selective_path_policy_bindings(&mut fixture.remote_tools, fixture.installation.clone());
+    let built = fixture
+        .tool_deployment(&plan, "path-policy-selective")
+        .build()?;
+    fixture.test.deploy(&built).await?;
+
+    let PathPolicyFixture { test, caller, .. } = &*fixture;
+    let user = &test.user;
+
+    // An allowed write and read through the wrapped write-file tool
     let allowed_path = "workspace/path-policy/agent-a.txt";
     let content = "agent-a-content";
     let agent_a = agent_key!("ToolStreamingCaller", "path-policy-a");
     user.start_agent(&caller.id, agent_a.clone()).await?;
     let allowed = user
         .invoke_and_await_agent(
-            &caller,
+            caller,
             &agent_a,
             "filesystem_policy_write_read",
             data_value!(allowed_path, content),
@@ -2336,51 +1929,41 @@ async fn built_in_path_policy_can_wrap_only_a_selected_filesystem_tool(
         ])
     );
 
-    let stream_input = vec![0, 1, 255, 2, 3, 128, 4];
-    let streamed = user
-        .invoke_and_await_agent(
-            &caller,
-            &agent_a,
-            "collect",
-            data_value!("echo", stream_input.clone(), 3_u32),
-        )
-        .await?
-        .into_typed::<StreamEvidence>()?;
-    assert_eq!(streamed.output, stream_input);
-    assert_eq!(streamed.chunks_read, 3);
-    assert_eq!(streamed.bytes_read, 7);
-    assert!(!streamed.output_closed);
-    assert_eq!(streamed.completion, "ok");
+    // The unselected streaming tool still streams
+    assert_echo_stream(user, caller, &agent_a).await?;
 
-    let worker_a = lookup_keyed_agent(&user, &caller, &agent_a).await?;
+    let worker_a = lookup_keyed_agent(user, caller, &agent_a).await?;
     let before_denial = user.get_oplog(&worker_a, OplogIndex::INITIAL).await?;
-    let write_starts_before =
-        entity_start_count(&before_denial, PublicAgentEntityKind::Tool, "write-file");
-    let middleware_starts_before = entity_start_count(
-        &before_denial,
-        PublicAgentEntityKind::ToolMiddleware,
-        "path-policy",
-    );
+    let write_starts_before = before_denial
+        .entity_starts(PublicAgentEntityKind::Tool, "write-file")
+        .len();
+    let middleware_starts_before = before_denial
+        .entity_starts(PublicAgentEntityKind::ToolMiddleware, "path-policy")
+        .len();
     assert_eq!(write_starts_before, 1);
     assert_eq!(
-        entity_start_count(&before_denial, PublicAgentEntityKind::Tool, "streaming"),
+        before_denial
+            .entity_starts(PublicAgentEntityKind::Tool, "streaming")
+            .len(),
         1,
         "the unselected streaming tool must still execute"
     );
     assert!(
-        !entity_start_has_immediate_ancestor(
-            &before_denial,
-            PublicAgentEntityKind::Tool,
-            "streaming",
-            PublicAgentEntityKind::ToolMiddleware,
-            "path-policy",
-        ),
+        before_denial
+            .entity_starts_with_parent(
+                PublicAgentEntityKind::Tool,
+                "streaming",
+                PublicAgentEntityKind::ToolMiddleware,
+                "path-policy",
+            )
+            .is_empty(),
         "selective path-policy middleware must not wrap the streaming tool"
     );
 
+    // An outside-root write is denied by the middleware, before the leaf tool runs
     let denied = user
         .invoke_and_await_agent(
-            &caller,
+            caller,
             &agent_a,
             "filesystem_policy_write_read",
             data_value!("workspace-other/denied.txt", "denied"),
@@ -2399,24 +1982,25 @@ async fn built_in_path_policy_can_wrap_only_a_selected_filesystem_tool(
     );
     let after_denial = user.get_oplog(&worker_a, OplogIndex::INITIAL).await?;
     assert_eq!(
-        entity_start_count(&after_denial, PublicAgentEntityKind::Tool, "write-file"),
+        after_denial
+            .entity_starts(PublicAgentEntityKind::Tool, "write-file")
+            .len(),
         write_starts_before,
         "denial must happen before leaf dispatch"
     );
     assert_eq!(
-        entity_start_count(
-            &after_denial,
-            PublicAgentEntityKind::ToolMiddleware,
-            "path-policy"
-        ),
+        after_denial
+            .entity_starts(PublicAgentEntityKind::ToolMiddleware, "path-policy")
+            .len(),
         middleware_starts_before + 1
     );
 
+    // A second agent does not see the first agent's file, and read-file runs unwrapped
     let agent_b = agent_key!("ToolStreamingCaller", "path-policy-b");
     user.start_agent(&caller.id, agent_b.clone()).await?;
     let isolated_read = user
         .invoke_and_await_agent(
-            &caller,
+            caller,
             &agent_b,
             "filesystem_policy_read",
             data_value!(allowed_path),
@@ -2429,62 +2013,47 @@ async fn built_in_path_policy_can_wrap_only_a_selected_filesystem_tool(
             .is_err_and(|error| error.contains("not-found")),
         "a second agent must not see the first agent's allowed file: {isolated_read:?}"
     );
-    let worker_b = lookup_keyed_agent(&user, &caller, &agent_b).await?;
+    let worker_b = lookup_keyed_agent(user, caller, &agent_b).await?;
     let agent_b_oplog = user.get_oplog(&worker_b, OplogIndex::INITIAL).await?;
     assert_eq!(
-        entity_start_count(&agent_b_oplog, PublicAgentEntityKind::Tool, "read-file"),
+        agent_b_oplog
+            .entity_starts(PublicAgentEntityKind::Tool, "read-file")
+            .len(),
         1
     );
     assert_eq!(
-        entity_start_count(
-            &agent_b_oplog,
-            PublicAgentEntityKind::ToolMiddleware,
-            "path-policy"
-        ),
+        agent_b_oplog
+            .entity_starts(PublicAgentEntityKind::ToolMiddleware, "path-policy")
+            .len(),
         0,
         "selective path-policy middleware must not wrap read-file"
     );
 
-    let mut incapable_installation = installation;
-    incapable_installation.filesystem_access = ToolFilesystemAccess::Unset;
-    selective_path_policy_bindings(
-        &mut remote_tools,
-        &mut remote_tool_hash_inputs,
-        incapable_installation,
-    );
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
-    let mut hash_input = plan.to_diffable();
-    for (request, remote_hash_input) in remote_tools.iter().zip(&remote_tool_hash_inputs) {
-        add_remote_tool_hash_input(&mut hash_input, request, remote_hash_input.clone());
-    }
-    client
-        .deploy_environment(
-            &env.id.0,
-            &DeploymentCreation {
-                current_revision: plan.current_revision,
-                expected_deployment_hash: hash_input.hash()?,
-                version: DeploymentVersion("path-policy-no-filesystem".to_string()),
-                agent_secret_defaults: Vec::new(),
-                quota_resource_defaults: Vec::new(),
-                retry_policy_defaults: Vec::new(),
-                publish_tools: Vec::new(),
-                remote_tools,
-                mcp_imports: Vec::new(),
-                publish_tool_middlewares: Vec::new(),
-                remote_tool_middlewares: vec![remote_middleware],
-                universal_tool_middlewares: Vec::new(),
-                environment_tool_middleware_bindings: Default::default(),
-                agent_tool_middleware_bindings: Default::default(),
-                replace_incompatible_agent_secrets: false,
-            },
-        )
-        .await?;
+    Ok(())
+}
+
+async fn check_policy_without_filesystem_access(
+    mut fixture: PathPolicyFixture,
+) -> anyhow::Result<()> {
+    let incapable_installation = ToolMiddlewareInstallation {
+        filesystem_access: ToolFilesystemAccess::Unset,
+        ..fixture.installation.clone()
+    };
+    selective_path_policy_bindings(&mut fixture.remote_tools, incapable_installation);
+    let plan = fixture.test.plan().await?;
+    let built = fixture
+        .tool_deployment(&plan, "path-policy-no-filesystem")
+        .build()?;
+    fixture.test.deploy(&built).await?;
+
+    let PathPolicyFixture { test, caller, .. } = &fixture;
+    let user = &test.user;
 
     let agent_c = agent_key!("ToolStreamingCaller", "path-policy-no-filesystem");
     user.start_agent(&caller.id, agent_c.clone()).await?;
     let missing_access = user
         .invoke_and_await_agent(
-            &caller,
+            caller,
             &agent_c,
             "filesystem_policy_write_read",
             data_value!("workspace/path-policy/no-access.txt", "denied"),
@@ -2500,21 +2069,36 @@ async fn built_in_path_policy_can_wrap_only_a_selected_filesystem_tool(
         }),
         "missing middleware filesystem access must return a structured policy denial: {missing_access:?}"
     );
-    let worker_c = lookup_keyed_agent(&user, &caller, &agent_c).await?;
+    let worker_c = lookup_keyed_agent(user, caller, &agent_c).await?;
     let agent_c_oplog = user.get_oplog(&worker_c, OplogIndex::INITIAL).await?;
     assert_eq!(
-        entity_start_count(&agent_c_oplog, PublicAgentEntityKind::Tool, "write-file"),
+        agent_c_oplog
+            .entity_starts(PublicAgentEntityKind::Tool, "write-file")
+            .len(),
         0,
         "missing middleware filesystem access must deny before leaf dispatch"
     );
     assert_eq!(
-        entity_start_count(
-            &agent_c_oplog,
-            PublicAgentEntityKind::ToolMiddleware,
-            "path-policy"
-        ),
+        agent_c_oplog
+            .entity_starts(PublicAgentEntityKind::ToolMiddleware, "path-policy")
+            .len(),
         1
     );
+
+    Ok(())
+}
+
+#[test]
+#[timeout("12m")]
+#[tracing::instrument]
+async fn built_in_path_policy_can_wrap_only_a_selected_filesystem_tool(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let mut fixture = PathPolicyFixture::new(deps).await?;
+
+    deploy_environment_wide_policy(&fixture).await?;
+    check_selective_policy(&mut fixture).await?;
+    check_policy_without_filesystem_access(fixture).await?;
 
     Ok(())
 }
@@ -2571,138 +2155,117 @@ async fn tool_middleware_lookup_with_invalid_name_keeps_registry_serving(
     Ok(())
 }
 
-fn empty_deployment_creation(
-    current_revision: Option<golem_common::model::deployment::CurrentDeploymentRevision>,
-    expected_deployment_hash: Hash,
-    version: &str,
-) -> DeploymentCreation {
-    DeploymentCreation {
-        current_revision,
-        expected_deployment_hash,
-        version: DeploymentVersion(version.to_string()),
-        agent_secret_defaults: Vec::new(),
-        quota_resource_defaults: Vec::new(),
-        retry_policy_defaults: Vec::new(),
-        publish_tools: Vec::new(),
-        remote_tools: Vec::new(),
-        mcp_imports: Vec::new(),
-        publish_tool_middlewares: Vec::new(),
-        remote_tool_middlewares: Vec::new(),
-        universal_tool_middlewares: Vec::new(),
-        environment_tool_middleware_bindings: Default::default(),
-        agent_tool_middleware_bindings: Default::default(),
-        replace_incompatible_agent_secrets: false,
-    }
+/// Redeployments of the `it_agent_counters_release` component with its agent type declarations
+/// changed; the component's WASM stays the same.
+struct CounterRedeploys {
+    test: ManualDeployEnv,
+    component: ComponentDto,
+    current_revision: Option<CurrentDeploymentRevision>,
 }
 
-/// Deploys the `it_agent_counters_release` component again with its agent type declarations
-/// changed by `change`; the component's WASM stays the same. Agent types that `change` adds
-/// get initial permissions for `account_email`.
-async fn deploy_counters_with_declarations(
-    client: &golem_client::api::RegistryServiceClientLive,
-    env_id: &golem_common::model::environment::EnvironmentId,
-    account_email: &AccountEmail,
-    component: &mut golem_common::model::component::ComponentDto,
-    current_revision: &mut Option<golem_common::model::deployment::CurrentDeploymentRevision>,
-    version: &str,
-    change: impl FnOnce(&mut Vec<golem_common::schema::AgentTypeSchema>),
-) -> Result<
-    golem_common::model::deployment::CurrentDeployment,
-    golem_client::Error<RegistryServiceDeployEnvironmentError>,
-> {
-    let mut agent_types: Vec<_> = component
-        .metadata
-        .agent_types
-        .iter()
-        .map(|agent_type| agent_type.declaration.clone())
-        .collect();
-    change(&mut agent_types);
-    let mut provision_config_updates = BTreeMap::new();
-    for agent_type in &agent_types {
-        if !component
+impl CounterRedeploys {
+    /// Updates the component with its agent type declarations changed by `change` and deploys
+    /// it as `version`. Agent types that `change` adds get initial permissions for the test
+    /// user's account.
+    async fn deploy(
+        &mut self,
+        version: &str,
+        change: impl FnOnce(&mut Vec<AgentTypeSchema>),
+    ) -> Result<CurrentDeployment, golem_client::Error<RegistryServiceDeployEnvironmentError>> {
+        let mut agent_types: Vec<_> = self
+            .component
             .metadata
-            .agent_type_provision_configs
-            .contains_key(&agent_type.type_name)
-        {
-            provision_config_updates.insert(
-                agent_type.type_name.clone(),
-                AgentTypeProvisionConfigUpdate {
-                    initial_permissions: Some(AgentTypeInitialPermissions::default_for_recipient(
-                        RecipientPattern::Account {
-                            account: account_email.clone(),
-                        },
-                    )),
-                    ..Default::default()
-                },
-            );
+            .agent_types
+            .iter()
+            .map(|agent_type| agent_type.declaration.clone())
+            .collect();
+        change(&mut agent_types);
+        let mut provision_config_updates = BTreeMap::new();
+        for agent_type in &agent_types {
+            if !self
+                .component
+                .metadata
+                .agent_type_provision_configs
+                .contains_key(&agent_type.type_name)
+            {
+                provision_config_updates.insert(
+                    agent_type.type_name.clone(),
+                    AgentTypeProvisionConfigUpdate {
+                        initial_permissions: Some(
+                            AgentTypeInitialPermissions::default_for_recipient(
+                                RecipientPattern::Account {
+                                    account: self.test.user.account_email.clone(),
+                                },
+                            ),
+                        ),
+                        ..Default::default()
+                    },
+                );
+            }
         }
+        self.component = self
+            .test
+            .client
+            .update_component(
+                &self.component.id.0,
+                &ComponentUpdate {
+                    agent_types: Some(agent_types),
+                    agent_type_provision_config_updates: Some(provision_config_updates),
+                    ..component_update(self.component.revision)
+                },
+                None::<Vec<u8>>,
+                None::<Vec<u8>>,
+            )
+            .await
+            .expect("component update");
+        let plan = self
+            .test
+            .client
+            .get_environment_deployment_plan(&self.test.env.id.0)
+            .await
+            .expect("deployment plan");
+        let deployment = self
+            .test
+            .deploy(&DeploymentCreation {
+                current_revision: self.current_revision,
+                ..deployment_from_plan(&plan, version)
+            })
+            .await?;
+        self.current_revision = Some(deployment.current_revision);
+        Ok(deployment)
     }
-    *component = client
-        .update_component(
-            &component.id.0,
-            &ComponentUpdate {
-                package_metadata: None,
-                current_revision: component.revision,
-                config_schema: None,
-                component_provision_config: None,
-                agent_types: Some(agent_types),
-                agent_type_provision_config_updates: Some(provision_config_updates),
-                tools: None,
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
-                tool_deployment_config_updates: None,
-                allow_incompatible_config: false,
-            },
-            None::<Vec<u8>>,
-            None::<Vec<u8>>,
-        )
-        .await
-        .expect("component update");
-    let plan = client
-        .get_environment_deployment_plan(&env_id.0)
-        .await
-        .expect("deployment plan");
-    let deployment = client
-        .deploy_environment(
-            &env_id.0,
-            &empty_deployment_creation(*current_revision, plan.deployment_hash, version),
-        )
-        .await?;
-    *current_revision = Some(deployment.current_revision);
-    Ok(deployment)
 }
 
-fn counter_constructor(
-    agent_types: &mut [golem_common::schema::AgentTypeSchema],
-) -> &mut Vec<golem_common::schema::NamedField> {
+fn counter_constructor(agent_types: &mut [AgentTypeSchema]) -> &mut Vec<NamedField> {
     let counter = agent_types
         .iter_mut()
         .find(|agent_type| agent_type.type_name.0 == "Counter")
         .expect("Counter agent type");
-    let golem_common::schema::InputSchema::Parameters(fields) =
-        &mut counter.constructor.input_schema;
+    let InputSchema::Parameters(fields) = &mut counter.constructor.input_schema;
     fields
 }
 
-fn retype_counter_id(agent_types: &mut [golem_common::schema::AgentTypeSchema]) {
+fn retype_counter_id(agent_types: &mut [AgentTypeSchema]) {
     counter_constructor(agent_types)[0].schema = SchemaType::u64();
 }
 
 fn assert_incompatible_constructor_change(
-    result: Result<
-        golem_common::model::deployment::CurrentDeployment,
-        golem_client::Error<RegistryServiceDeployEnvironmentError>,
-    >,
+    result: Result<CurrentDeployment, golem_client::Error<RegistryServiceDeployEnvironmentError>>,
 ) {
     let Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(body))) =
         result
     else {
         panic!("expected a deployment validation error, got {result:?}");
     };
+    assert_eq!(body.code, error_code::deployment_validation::FAILED);
+    let expected_prefix = format!(
+        "{}: Agent type Counter ",
+        error_code::deployment_validation::INCOMPATIBLE_CONSTRUCTOR_CHANGE
+    );
     assert!(
         body.errors
             .iter()
-            .any(|error| error.starts_with("INCOMPATIBLE_CONSTRUCTOR_CHANGE: Agent type Counter ")),
+            .any(|error| error.starts_with(&expected_prefix)),
         "{:?}",
         body.errors
     );
@@ -2713,25 +2276,12 @@ fn assert_incompatible_constructor_change(
 async fn deploy_checks_constructor_changes_against_the_last_deployed_constructor(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
-    let env = client
-        .update_environment(
-            &env.id.0,
-            &EnvironmentUpdate {
-                current_revision: env.revision,
-                name: None,
-                compatibility_check: Some(true),
-                tool_compatibility_mode: None,
-                version_check: None,
-                security_overrides: None,
-            },
-        )
-        .await?;
+    let mut test = ManualDeployEnv::new(deps).await?;
+    test.set_compatibility_check(true).await?;
 
-    let mut component = user
-        .component(&env.id, "it_agent_counters_release")
+    let component = test
+        .user
+        .component(&test.env.id, "it_agent_counters_release")
         .name("it:agent-counters")
         .store()
         .await?;
@@ -2743,76 +2293,54 @@ async fn deploy_checks_constructor_changes_against_the_last_deployed_constructor
         .expect("Counter agent type")
         .declaration
         .clone();
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
-    let mut current_revision = Some(
-        client
-            .deploy_environment(
-                &env.id.0,
-                &empty_deployment_creation(None, plan.deployment_hash, "0.0.1"),
-            )
+    let plan = test.plan().await?;
+    let current_revision = Some(
+        test.deploy(&deployment_from_plan(&plan, "0.0.1"))
             .await?
             .current_revision,
     );
+    let mut counters = CounterRedeploys {
+        test,
+        component,
+        current_revision,
+    };
 
+    // Retyping a deployed constructor parameter is rejected
     assert_incompatible_constructor_change(
-        deploy_counters_with_declarations(
-            &client,
-            &env.id,
-            &user.account_email,
-            &mut component,
-            &mut current_revision,
-            "0.0.2",
-            |agent_types| retype_counter_id(agent_types),
-        )
-        .await,
+        counters
+            .deploy("0.0.2", |agent_types| retype_counter_id(agent_types))
+            .await,
     );
 
-    deploy_counters_with_declarations(
-        &client,
-        &env.id,
-        &user.account_email,
-        &mut component,
-        &mut current_revision,
-        "0.0.3",
-        |agent_types| {
+    // Appending an optional parameter is accepted
+    counters
+        .deploy("0.0.3", |agent_types| {
             agent_types.retain(|agent_type| agent_type.type_name.0 != "Counter");
             agent_types.push(original_counter.clone());
             let mut appended = counter_constructor(agent_types)[0].clone();
             appended.name = "label".to_string();
             appended.schema = SchemaType::option(SchemaType::string());
             counter_constructor(agent_types).push(appended);
-        },
-    )
-    .await?;
+        })
+        .await?;
 
-    deploy_counters_with_declarations(
-        &client,
-        &env.id,
-        &user.account_email,
-        &mut component,
-        &mut current_revision,
-        "0.0.4",
-        |agent_types| agent_types.retain(|agent_type| agent_type.type_name.0 != "Counter"),
-    )
-    .await?;
+    // Removing the agent type is accepted
+    counters
+        .deploy("0.0.4", |agent_types| {
+            agent_types.retain(|agent_type| agent_type.type_name.0 != "Counter")
+        })
+        .await?;
 
+    // Re-adding it is checked against the last deployed constructor
     assert_incompatible_constructor_change(
-        deploy_counters_with_declarations(
-            &client,
-            &env.id,
-            &user.account_email,
-            &mut component,
-            &mut current_revision,
-            "0.0.5",
-            |agent_types| {
+        counters
+            .deploy("0.0.5", |agent_types| {
                 let mut counter = original_counter.clone();
-                let golem_common::schema::InputSchema::Parameters(fields) =
-                    &mut counter.constructor.input_schema;
+                let InputSchema::Parameters(fields) = &mut counter.constructor.input_schema;
                 fields[0].schema = SchemaType::u64();
                 agent_types.push(counter);
-            },
-        )
-        .await,
+            })
+            .await,
     );
 
     Ok(())
@@ -2823,39 +2351,32 @@ async fn deploy_checks_constructor_changes_against_the_last_deployed_constructor
 async fn deploy_warns_about_constructor_changes_when_compatibility_check_disabled(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
 
-    let mut component = user
-        .component(&env.id, "it_agent_counters_release")
+    let component = test
+        .user
+        .component(&test.env.id, "it_agent_counters_release")
         .name("it:agent-counters")
         .store()
         .await?;
-    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
-    let mut current_revision = Some(
-        client
-            .deploy_environment(
-                &env.id.0,
-                &empty_deployment_creation(None, plan.deployment_hash, "0.0.1"),
-            )
+    let plan = test.plan().await?;
+    let current_revision = Some(
+        test.deploy(&deployment_from_plan(&plan, "0.0.1"))
             .await?
             .current_revision,
     );
+    let mut counters = CounterRedeploys {
+        test,
+        component,
+        current_revision,
+    };
 
-    let deployment = deploy_counters_with_declarations(
-        &client,
-        &env.id,
-        &user.account_email,
-        &mut component,
-        &mut current_revision,
-        "0.0.2",
-        |agent_types| retype_counter_id(agent_types),
-    )
-    .await?;
+    let deployment = counters
+        .deploy("0.0.2", |agent_types| retype_counter_id(agent_types))
+        .await?;
     assert_matches!(
         &deployment.validation_warnings[..],
-        [golem_common::model::deploy_validation_warning::DeployValidationWarning::IncompatibleConstructorChange(warning)]
+        [DeployValidationWarning::IncompatibleConstructorChange(warning)]
             if warning.agent_type.0 == "Counter" && warning.path == "constructor.fields[0]"
     );
 

@@ -104,14 +104,18 @@ once. Do not combine these pushes with the Go module tags or use `git push --tag
 SDK versions need not equal the Golem or shared version. These five SDKs publish
 on tag pushes. Go releases through module tags, with no publish workflow. First
 commit real release versions in Go module requirements, keeping local replacements
-for in-tree builds; then tag all three modules at the same approved commit:
+for in-tree builds. Git does not track the guest SDK's generated WIT bindings, so
+`scripts/release-go-sdk.sh` commits them on top of the approved commit and tags
+that release commit for all three modules locally. It pushes nothing. Check its
+output, then push the three tags together:
 
 ```shell
-git tag sdks/go/core/v1.6.0 <approved-go-commit>
-git tag sdks/go/golem/v1.6.0 <approved-go-commit>
-git tag sdks/go/bridge/v1.6.0 <approved-go-commit>
+scripts/release-go-sdk.sh 1.6.0 <approved-go-commit>
 git push origin sdks/go/core/v1.6.0 sdks/go/golem/v1.6.0 sdks/go/bridge/v1.6.0
 ```
+
+No branch contains the release commit; the tags keep it. On a maintenance branch
+that still tracks the bindings, the script tags the approved commit.
 
 Wait for registry availability. Commit all six SDK pins in
 `cli/golem-cli/src/versions.rs`. Before the Golem tag, bump changed exported

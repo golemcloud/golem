@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use super::*;
+use crate::services::component::revision_is_not_found;
 use golem_common::model::Timestamp;
+use golem_service_base::model::component::Component;
+use tracing::warn;
 
 /// Why a recovery-index member is stale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +44,18 @@ fn skip_unreadable_agent(owned_agent_id: &OwnedAgentId, error: &WorkerExecutorEr
         agent_id = %owned_agent_id,
         error = %error,
         "Skipping agent during recovery: its oplog is unreadable"
+    );
+}
+
+/// Logs that recovery leaves the agent as it is, because the registry does not find its component
+/// revision, for example because its environment is deleted. The member stays in the recovery
+/// index, and the agent keeps its oplog and its filesystem snapshots. After a restore, an
+/// `Interrupted` agent runs again at its next call. An agent with another tracked status resumes
+/// at the next shard assignment change or at its next call.
+fn skip_agent_without_component(owned_agent_id: &OwnedAgentId) {
+    warn!(
+        agent_id = %owned_agent_id,
+        "Skipping agent during recovery: the registry does not find its component revision"
     );
 }
 
@@ -100,6 +115,11 @@ impl DefaultWorkerService {
             //
             // An oplog that does not read is the exception: no retry reads it, so failing the scan
             // would strand every other agent of the shards behind it. That agent is left as it is.
+            //
+            // An agent whose component revision the registry does not find is the other exception.
+            // Its environment, application or account is deleted. The agent must not run, and no
+            // retry finds the revision until a restore. Failing the scan would strand every other
+            // agent of the shards. That agent is left as it is, and its member stays in the index.
             let identity = match self.resolve_agent_identity(owned_agent_id).await {
                 Ok(identity) => identity,
                 Err(error @ WorkerExecutorError::OplogFailed { .. }) => {
@@ -142,6 +162,10 @@ impl DefaultWorkerService {
                     {
                         self.drop_stale_member(key, &running_worker, reason, on_stale)
                             .await?;
+                    } else if let Some(identity) = &current
+                        && revision_is_not_found(&self.create_revision_metadata(identity).await)
+                    {
+                        skip_agent_without_component(owned_agent_id);
                     } else {
                         return Err(WorkerExecutorError::runtime(format!(
                             "failed to load metadata for existing {owned_agent_id} during recovery"
@@ -160,6 +184,17 @@ impl DefaultWorkerService {
         }
 
         Ok(workers)
+    }
+
+    /// Looks up the metadata of the component revision that the `Create` entry of the agent names.
+    async fn create_revision_metadata(
+        &self,
+        identity: &ResolvedAgentIdentity,
+    ) -> Result<Component, WorkerExecutorError> {
+        let parameters = identity.create_parameters();
+        self.component_service
+            .get_metadata(parameters.component_id, Some(parameters.component_revision))
+            .await
     }
 
     /// Requests the delete of the snapshots of the stale member, then removes it from the index.
@@ -203,6 +238,11 @@ impl DefaultWorkerService {
     }
 
     pub(crate) fn should_track_for_assignment_recovery(status: &AgentStatusRecord) -> bool {
+        // A never-live agent recovers only to finish a pending update, whatever its folded
+        // status. Its copied invocations and stream cancellations never run.
+        if status.never_live {
+            return !status.pending_updates.is_empty();
+        }
         matches!(
             status.status,
             AgentStatus::Running | AgentStatus::Retrying | AgentStatus::Interrupted

@@ -49,7 +49,10 @@ for (const entry of WebAssembly.Module.imports(module)) {
       if (entry.name === "[resource-drop]tool-output-writer") { streamDrops++; return; }
     }
     if (entry.name === "[task-return]save") {
-      snapshot = {length: args[1], mime: Buffer.from(instance.exports.memory.buffer, args[2], args[3] * 2).toString("utf16le")};
+      assert.equal(args.length, 5);
+      const [tag, , length, mime, mimeLength] = args;
+      assert.equal(tag, 0, "snapshot save must return the success arm");
+      snapshot = {length, mime: Buffer.from(instance.exports.memory.buffer, mime, mimeLength * 2).toString("utf16le")};
       return;
     }
     if (entry.name === "[task-return]load") {

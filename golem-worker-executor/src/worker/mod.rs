@@ -797,8 +797,8 @@ pub(crate) enum RetirementReason {
 /// it is the watch of the worker, set once and later than the rest when it has to be.
 pub(super) struct OwnerRetirement {
     kind: InterruptKind,
-    /// The shared stop. `None` until the first `interrupt_and_retire`, and again after
-    /// `retry_failed_retirement` drops a stop that failed.
+    /// The shared stop. `None` until the first `interrupt_and_retire`. Only
+    /// `OwnerRetirement::stop_to_await` changes it.
     stop: std::sync::Mutex<Option<RetirementStop>>,
 }
 
@@ -957,6 +957,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.initial_worker_metadata.clone()
     }
 
+    /// Whether this agent is a never-live sandbox fork. The mark comes from its `Create` entry
+    /// and never changes.
+    pub(crate) fn never_live(&self) -> bool {
+        self.initial_worker_metadata.last_known_status.never_live
+    }
+
     /// This agent as a principal, under the Golem issuer.
     pub(crate) fn self_principal(
         &self,
@@ -971,6 +977,33 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
     pub(crate) fn owned_agent_id(&self) -> &OwnedAgentId {
         &self.owned_agent_id
+    }
+
+    /// The public ID of this owner's invocation `id`, which `golem invocation` accepts: the tool
+    /// owns the invocation of a standalone tool owner, and the agent owns every other one.
+    pub(crate) fn public_invocation_id(
+        &self,
+        id: InvocationId,
+    ) -> Result<golem_common::model::OwnedInvocationId, WorkerExecutorError> {
+        let metadata = &self.initial_worker_metadata;
+        let owner = if metadata.owner_kind == golem_common::model::agent::OwnerKind::StandaloneTool
+        {
+            golem_common::model::InvocationOwner::Tool(
+                metadata
+                    .standalone_tool
+                    .as_ref()
+                    .ok_or_else(|| {
+                        WorkerExecutorError::runtime(
+                            "standalone owner is missing its Create identity",
+                        )
+                    })?
+                    .tool_name
+                    .clone(),
+            )
+        } else {
+            golem_common::model::InvocationOwner::Agent(self.owned_agent_id.agent_id)
+        };
+        Ok(golem_common::model::OwnedInvocationId::new(owner, id))
     }
 
     pub fn runtime_append_tasks(&self) -> Arc<tasks::RuntimeAppendTasks> {

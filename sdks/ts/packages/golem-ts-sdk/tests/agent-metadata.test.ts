@@ -73,7 +73,7 @@ describe('agent metadata (Phase 3)', () => {
     expect(get('ephemeralAgent')!.mode).toBe('ephemeral');
   });
 
-  it('marks every agent serial, by default and with the explicit flag', () => {
+  it('marks an agent serial unless it sets serial: false', () => {
     defineAgent({
       name: 'serialByDefault',
       id: { name: z.string() },
@@ -91,14 +91,12 @@ describe('agent metadata (Phase 3)', () => {
 
     defineAgent({
       name: 'notSerial',
-      serial: false as unknown as true,
+      serial: false,
       id: {},
       methods: {},
     });
-    expect(get('notSerial')).toBeUndefined();
-    expect(AgentTypeRegistry.getRegistrationError('notSerial')).toEqual([
-      'Definition failed: Agent "notSerial": non-serial agents are not supported yet; remove serial: false',
-    ]);
+    expect(get('notSerial')!.serial).toBe(false);
+    expect(AgentTypeRegistry.getRegistrationError('notSerial')).toBeUndefined();
   });
 
   it('propagates per-method description / promptHint / readOnly', () => {

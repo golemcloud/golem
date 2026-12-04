@@ -13,29 +13,48 @@
 // limitations under the License.
 
 use golem_client::api::{
-    RegistryServiceClient, RegistryServiceCreateEnvironmentError,
-    RegistryServiceGetApplicationEnvironmentError, RegistryServiceGetEnvironmentError,
-    RegistryServiceListApplicationEnvironmentsError, RegistryServiceRestoreEnvironmentError,
-    RegistryServiceUpdateEnvironmentError,
+    RegistryServiceClient, RegistryServiceClientLive, RegistryServiceGetEnvironmentError,
+    RegistryServiceRestoreEnvironmentError,
 };
-use golem_common::model::environment::{Environment, EnvironmentCreation, EnvironmentUpdate};
+use golem_common::model::api::error_code;
+use golem_common::model::environment::{
+    Environment, EnvironmentCreation, EnvironmentId, EnvironmentUpdate,
+};
 use golem_common::model::permission_share::{
     PermissionShareCreation, PermissionShareData, PermissionShareName,
 };
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::TestDslExtended;
+use golem_test_framework::dsl::{TestDslExtended, environment_update};
+use integration_tests::api_error::assert_api_error;
+use integration_tests::registry::{env_path, share_permissions};
 use pretty_assertions::{assert_eq, assert_matches};
 use std::collections::HashSet;
 use test_r::{inherit_test_dep, test};
 
 inherit_test_dep!(EnvBasedTestDependencies);
 
+/// The IDs of the environments that `client` lists as visible with the given filters.
+async fn visible_env_ids(
+    client: &RegistryServiceClientLive,
+    account_email: Option<&str>,
+    app_name: Option<&str>,
+    environment_name: Option<&str>,
+) -> anyhow::Result<HashSet<EnvironmentId>> {
+    Ok(client
+        .list_visible_environments(account_email, app_name, environment_name, None)
+        .await?
+        .values
+        .into_iter()
+        .map(|e| e.environment.id)
+        .collect())
+}
+
 #[test]
 #[tracing::instrument]
 async fn create_and_get_environments(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
     let (app, env_1) = user.app_and_env().await?;
     let env_2 = user.env(&app.id).await?;
 
@@ -67,12 +86,7 @@ async fn create_and_get_environments(deps: &EnvBasedTestDependencies) -> anyhow:
         let result = client
             .get_application_environment(&app.id.0, &env_2.name.0)
             .await;
-        assert_matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetApplicationEnvironmentError::Error404(_)
-            ))
-        );
+        assert_api_error(&result, 404, error_code::ENVIRONMENT_NOT_FOUND);
     }
 
     {
@@ -93,34 +107,24 @@ async fn create_and_get_environments(deps: &EnvBasedTestDependencies) -> anyhow:
 
 #[test]
 #[tracing::instrument]
-async fn other_users_cannot_get_applications(
+async fn other_users_cannot_get_environments(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user_1 = deps.user().await?;
     let user_2 = deps.user().await?;
     let (app, env) = user_1.app_and_env().await?;
-    let client = deps.registry_service().client(&user_2.token).await;
+    let client = user_2.registry_service_client().await;
 
     {
         let result = client
             .get_application_environment(&app.id.0, &env.name.0)
             .await;
-        assert_matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetApplicationEnvironmentError::Error404(_)
-            ))
-        );
+        assert_api_error(&result, 404, error_code::APPLICATION_NOT_FOUND);
     }
 
     {
         let result = client.list_application_environments(&app.id.0).await;
-        assert_matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceListApplicationEnvironmentsError::Error404(_)
-            ))
-        );
+        assert_api_error(&result, 404, error_code::APPLICATION_NOT_FOUND);
     }
 
     Ok(())
@@ -134,8 +138,8 @@ async fn deleting_account_hides_environments(
     let admin = deps.admin().await;
     let user = deps.user().await?;
 
-    let user_client = deps.registry_service().client(&user.token).await;
-    let admin_client = deps.registry_service().client(&admin.token).await;
+    let user_client = user.registry_service_client().await;
+    let admin_client = admin.registry_service_client().await;
 
     let (app, env) = user.app_and_env().await?;
 
@@ -146,24 +150,14 @@ async fn deleting_account_hides_environments(
 
     {
         let result = admin_client.list_application_environments(&app.id.0).await;
-        assert_matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceListApplicationEnvironmentsError::Error404(_)
-            ))
-        );
+        assert_api_error(&result, 404, error_code::APPLICATION_NOT_FOUND);
     }
 
     {
         let result = admin_client
             .get_application_environment(&app.id.0, &env.name.0)
             .await;
-        assert_matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetApplicationEnvironmentError::Error404(_)
-            ))
-        );
+        assert_api_error(&result, 404, error_code::APPLICATION_NOT_FOUND);
     }
     Ok(())
 }
@@ -175,7 +169,7 @@ async fn deleting_application_hides_environments(
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
 
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
     let (app, env) = user.app_and_env().await?;
 
@@ -185,24 +179,14 @@ async fn deleting_application_hides_environments(
 
     {
         let result = client.list_application_environments(&app.id.0).await;
-        assert_matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceListApplicationEnvironmentsError::Error404(_)
-            ))
-        );
+        assert_api_error(&result, 404, error_code::APPLICATION_NOT_FOUND);
     }
 
     {
         let result = client
             .get_application_environment(&app.id.0, &env.name.0)
             .await;
-        assert_matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetApplicationEnvironmentError::Error404(_)
-            ))
-        );
+        assert_api_error(&result, 404, error_code::APPLICATION_NOT_FOUND);
     }
     Ok(())
 }
@@ -213,12 +197,12 @@ async fn cannot_create_two_environments_with_same_name(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
     let (app, env_1) = user.app_and_env().await?;
     let env_2 = user.env(&app.id).await?;
 
-    // try to create a second environment with the same
+    // try to create a second environment with the same name
     {
         let result = client
             .create_environment(
@@ -232,12 +216,7 @@ async fn cannot_create_two_environments_with_same_name(
                 },
             )
             .await;
-        assert_matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceCreateEnvironmentError::Error409(_)
-            ))
-        );
+        assert_api_error(&result, 409, error_code::ENVIRONMENT_ALREADY_EXISTS);
     }
 
     // try to rename environment to conflicting name
@@ -246,22 +225,13 @@ async fn cannot_create_two_environments_with_same_name(
             .update_environment(
                 &env_2.id.0,
                 &EnvironmentUpdate {
-                    current_revision: env_2.revision,
                     name: Some(env_1.name.clone()),
-                    compatibility_check: None,
-                    tool_compatibility_mode: None,
-                    version_check: None,
-                    security_overrides: None,
+                    ..environment_update(&env_2)
                 },
             )
             .await;
 
-        assert_matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceUpdateEnvironmentError::Error409(_)
-            ))
-        );
+        assert_api_error(&result, 409, error_code::ENVIRONMENT_ALREADY_EXISTS);
     }
 
     // delete the environment, now creating a new one will succeed
@@ -294,12 +264,8 @@ async fn cannot_create_two_environments_with_same_name(
         .update_environment(
             &env_2.id.0,
             &EnvironmentUpdate {
-                current_revision: env_2.revision,
                 name: Some(env_1.name.clone()),
-                compatibility_check: None,
-                tool_compatibility_mode: None,
-                version_check: None,
-                security_overrides: None,
+                ..environment_update(&env_2)
             },
         )
         .await?;
@@ -314,8 +280,8 @@ async fn list_visible_environments_shows_owned_and_shared(
 ) -> anyhow::Result<()> {
     let owner = deps.user().await?;
     let grantee = deps.user().await?;
-    let client_owner = deps.registry_service().client(&owner.token).await;
-    let client_grantee = deps.registry_service().client(&grantee.token).await;
+    let client_owner = owner.registry_service_client().await;
+    let client_grantee = grantee.registry_service_client().await;
 
     // Create two applications + environments for owner
     let (app_1, env_1a) = owner.app_and_env().await?;
@@ -323,58 +289,34 @@ async fn list_visible_environments_shows_owned_and_shared(
     let (_, env_2a) = owner.app_and_env().await?;
 
     // Share one environment with grantee through the card-based permission-share path.
-    client_owner
-        .create_permission_share(
-            &owner.account_id.0,
-            &PermissionShareCreation {
-                target_account_email: grantee.account_email.clone(),
-                name: PermissionShareName("visible-environment-access".to_string()),
-                data: PermissionShareData {
-                    lower_positive: vec![
-                        format!(
-                            "application({}/{}) @ {} : view :",
-                            owner.account_email.as_str(),
-                            app_1.name.0,
-                            grantee.account_email.as_str(),
-                        ),
-                        format!(
-                            "environment({}/{}/{}) @ {} : view :",
-                            owner.account_email.as_str(),
-                            app_1.name.0,
-                            env_1b.name.0,
-                            grantee.account_email.as_str(),
-                        ),
-                    ],
-                    lower_negative: Vec::new(),
-                    upper_positive: Vec::new(),
-                    upper_negative: Vec::new(),
-                },
-            },
-        )
-        .await?;
+    share_permissions(
+        &owner,
+        &grantee,
+        "visible-environment-access",
+        vec![
+            format!(
+                "application({}/{}) @ {} : view :",
+                owner.account_email.as_str(),
+                app_1.name.0,
+                grantee.account_email.as_str(),
+            ),
+            format!(
+                "environment({}) @ {} : view :",
+                env_path(&owner, &env_1b),
+                grantee.account_email.as_str(),
+            ),
+        ],
+    )
+    .await?;
 
     // Owner sees all environments
-    let visible_owner = client_owner
-        .list_visible_environments(None, None, None, None)
-        .await?;
-    let owner_env_ids: HashSet<_> = visible_owner
-        .values
-        .into_iter()
-        .map(|e| e.environment.id)
-        .collect();
+    let owner_env_ids = visible_env_ids(&client_owner, None, None, None).await?;
     assert!(owner_env_ids.contains(&env_1a.id));
     assert!(owner_env_ids.contains(&env_1b.id));
     assert!(owner_env_ids.contains(&env_2a.id));
 
     // Grantee sees only shared environment
-    let visible_grantee = client_grantee
-        .list_visible_environments(None, None, None, None)
-        .await?
-        .values;
-    let grantee_env_ids: HashSet<_> = visible_grantee
-        .into_iter()
-        .map(|e| e.environment.id)
-        .collect();
+    let grantee_env_ids = visible_env_ids(&client_grantee, None, None, None).await?;
     assert!(!grantee_env_ids.contains(&env_1a.id));
     assert!(grantee_env_ids.contains(&env_1b.id));
     assert!(!grantee_env_ids.contains(&env_2a.id));
@@ -398,7 +340,7 @@ async fn list_visible_environments_excludes_deleted_entities(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
     let (app, env) = user.app_and_env().await?;
 
@@ -408,20 +350,14 @@ async fn list_visible_environments_excludes_deleted_entities(
         .await?;
 
     // Deleted env should not appear
-    let visible = client
-        .list_visible_environments(None, None, None, None)
-        .await?
-        .values;
-    assert!(!visible.iter().any(|e| e.environment.id == env.id));
+    let visible = visible_env_ids(&client, None, None, None).await?;
+    assert!(!visible.contains(&env.id));
 
     // Delete application
     client
         .delete_application(&app.id.0, app.revision.into())
         .await?;
-    let visible_after_app_delete = client
-        .list_visible_environments(None, None, None, None)
-        .await?
-        .values;
+    let visible_after_app_delete = visible_env_ids(&client, None, None, None).await?;
     assert!(visible_after_app_delete.is_empty());
 
     Ok(())
@@ -435,26 +371,20 @@ async fn list_visible_environments_multiple_accounts_isolated(
     let user_1 = deps.user().await?;
     let user_2 = deps.user().await?;
 
-    let client_1 = deps.registry_service().client(&user_1.token).await;
-    let client_2 = deps.registry_service().client(&user_2.token).await;
+    let client_1 = user_1.registry_service_client().await;
+    let client_2 = user_2.registry_service_client().await;
 
     let (_app1, env1) = user_1.app_and_env().await?;
     let (_app2, env2) = user_2.app_and_env().await?;
 
     // Each user sees only their own environments
-    let visible_1 = client_1
-        .list_visible_environments(None, None, None, None)
-        .await?
-        .values;
-    assert!(visible_1.iter().any(|e| e.environment.id == env1.id));
-    assert!(!visible_1.iter().any(|e| e.environment.id == env2.id));
+    let visible_1 = visible_env_ids(&client_1, None, None, None).await?;
+    assert!(visible_1.contains(&env1.id));
+    assert!(!visible_1.contains(&env2.id));
 
-    let visible_2 = client_2
-        .list_visible_environments(None, None, None, None)
-        .await?
-        .values;
-    assert!(visible_2.iter().any(|e| e.environment.id == env2.id));
-    assert!(!visible_2.iter().any(|e| e.environment.id == env1.id));
+    let visible_2 = visible_env_ids(&client_2, None, None, None).await?;
+    assert!(visible_2.contains(&env2.id));
+    assert!(!visible_2.contains(&env1.id));
 
     Ok(())
 }
@@ -467,44 +397,29 @@ async fn deleted_account_hides_shared_environments_from_grantee(
     let owner = deps.user().await?;
     let grantee = deps.user().await?;
 
-    let owner_client = deps.registry_service().client(&owner.token).await;
-    let grantee_client = deps.registry_service().client(&grantee.token).await;
+    let owner_client = owner.registry_service_client().await;
+    let grantee_client = grantee.registry_service_client().await;
 
     // Owner creates an application and an environment
     let (_, env) = owner.app_and_env().await?;
 
     // Owner shares the environment with the grantee through a permission share.
-    owner_client
-        .create_permission_share(
-            &owner.account_id.0,
-            &PermissionShareCreation {
-                target_account_email: grantee.account_email.clone(),
-                name: PermissionShareName("deleted-account-shared-environment".to_string()),
-                data: PermissionShareData {
-                    lower_positive: vec![format!(
-                        "environment({}/{}/{}) @ {} : view :",
-                        owner.account_email.as_str(),
-                        env.application_name.0,
-                        env.name.0,
-                        grantee.account_email.as_str(),
-                    )],
-                    lower_negative: Vec::new(),
-                    upper_positive: Vec::new(),
-                    upper_negative: Vec::new(),
-                },
-            },
-        )
-        .await?;
+    share_permissions(
+        &owner,
+        &grantee,
+        "deleted-account-shared-environment",
+        vec![format!(
+            "environment({}) @ {} : view :",
+            env_path(&owner, &env),
+            grantee.account_email.as_str(),
+        )],
+    )
+    .await?;
 
     // Grantee can see the shared environment
-    let visible_before_delete = grantee_client
-        .list_visible_environments(None, None, None, None)
-        .await?
-        .values;
+    let visible_before_delete = visible_env_ids(&grantee_client, None, None, None).await?;
     assert!(
-        visible_before_delete
-            .iter()
-            .any(|e| e.environment.id == env.id),
+        visible_before_delete.contains(&env.id),
         "Shared environment should be visible before deletion"
     );
 
@@ -515,14 +430,9 @@ async fn deleted_account_hides_shared_environments_from_grantee(
         .await?;
 
     // Grantee should no longer see the environment
-    let visible_after_delete = grantee_client
-        .list_visible_environments(None, None, None, None)
-        .await?
-        .values;
+    let visible_after_delete = visible_env_ids(&grantee_client, None, None, None).await?;
     assert!(
-        !visible_after_delete
-            .iter()
-            .any(|e| e.environment.id == env.id),
+        !visible_after_delete.contains(&env.id),
         "Environment from deleted account should no longer be visible to grantee"
     );
 
@@ -536,8 +446,8 @@ async fn list_visible_environments_filters_by_account_email(
 ) -> anyhow::Result<()> {
     let user_1 = deps.user().await?;
     let user_2 = deps.user().await?;
-    let client_1 = deps.registry_service().client(&user_1.token).await;
-    let client_2 = deps.registry_service().client(&user_2.token).await;
+    let client_1 = user_1.registry_service_client().await;
+    let client_2 = user_2.registry_service_client().await;
 
     let (_app1, env1) = user_1.app_and_env().await?;
     let (_app2, env2) = user_2.app_and_env().await?;
@@ -577,18 +487,14 @@ async fn list_visible_environments_filters_by_app_name(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
     let (app_1, env_1a) = user.app_and_env().await?;
     let env_1b = user.env(&app_1.id).await?;
     let (_, env_2a) = user.app_and_env().await?;
 
     // Filter by app_1 name
-    let filtered = client
-        .list_visible_environments(None, Some(&app_1.name.0), None, None)
-        .await?
-        .values;
-    let env_ids: HashSet<_> = filtered.iter().map(|e| e.environment.id).collect();
+    let env_ids = visible_env_ids(&client, None, Some(&app_1.name.0), None).await?;
     assert!(env_ids.contains(&env_1a.id));
     assert!(env_ids.contains(&env_1b.id));
     assert!(!env_ids.contains(&env_2a.id));
@@ -602,17 +508,13 @@ async fn list_visible_environments_filters_by_environment_name(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
     let (_app, env_1) = user.app_and_env().await?;
     let env_2 = user.env(&_app.id).await?;
 
     // Filter by env_1 name
-    let filtered = client
-        .list_visible_environments(None, None, Some(&env_1.name.0), None)
-        .await?
-        .values;
-    let env_ids: HashSet<_> = filtered.iter().map(|e| e.environment.id).collect();
+    let env_ids = visible_env_ids(&client, None, None, Some(&env_1.name.0)).await?;
     assert!(env_ids.contains(&env_1.id));
     assert!(!env_ids.contains(&env_2.id));
 
@@ -625,23 +527,19 @@ async fn list_visible_environments_combined_filters(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let client = user.registry_service_client().await;
 
     let (app_1, env_1) = user.app_and_env().await?;
     let (_, env_2) = user.app_and_env().await?;
 
     // Apply all filters together (account_email + app_name + environment_name)
-    let filtered = client
-        .list_visible_environments(
-            Some(user.account_email.as_str()),
-            Some(&app_1.name.0),
-            Some(&env_1.name.0),
-            None,
-        )
-        .await?
-        .values;
-
-    let env_ids: HashSet<_> = filtered.iter().map(|e| e.environment.id).collect();
+    let env_ids = visible_env_ids(
+        &client,
+        Some(user.account_email.as_str()),
+        Some(&app_1.name.0),
+        Some(&env_1.name.0),
+    )
+    .await?;
     assert!(env_ids.contains(&env_1.id));
     assert!(!env_ids.contains(&env_2.id));
 

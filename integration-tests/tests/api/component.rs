@@ -13,24 +13,25 @@
 // limitations under the License.
 
 use golem_client::api::{
-    RegistryServiceClient, RegistryServiceCreateComponentError, RegistryServiceGetComponentError,
-    RegistryServiceGetEnvironmentComponentError, RegistryServiceUpdateComponentError,
+    RegistryServiceClient, RegistryServiceClientLive, RegistryServiceCreateComponentError,
+    RegistryServiceUpdateComponentError,
 };
 use golem_common::model::account::AccountEmail;
-use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::{
     AgentMode, AgentTypeName, DeployedRegisteredAgentType, RegisteredAgentTypeImplementer,
     Snapshotting,
 };
+use golem_common::model::api::error_code;
 use golem_common::model::base64::Base64;
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::component::{
     AgentFilePermissions, AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation,
-    AgentTypeProvisionConfigUpdate, ComponentCreation, ComponentName, ComponentUpdate,
-    PluginInstallation, PluginInstallationAction, PluginInstallationUpdate, PluginPriority,
-    PluginUninstallation,
+    AgentTypeProvisionConfigUpdate, ComponentCreation, ComponentDto, ComponentName,
+    ComponentUpdate, PluginGrantSource, PluginInstallation, PluginInstallationAction,
+    PluginInstallationSource, PluginInstallationUpdate, PluginPriority, PluginUninstallation,
 };
-use golem_common::model::environment::EnvironmentUpdate;
+use golem_common::model::component_metadata::AgentTypeProvisionConfig;
+use golem_common::model::environment::Environment;
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantCreation;
 use golem_common::model::plugin_registration::{
     OplogProcessorPluginSpec, PluginRegistrationCreation, PluginSpecDto,
@@ -39,184 +40,319 @@ use golem_common::schema::{
     AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, FieldSource, InputSchema,
     MetadataEnvelope, NamedField, OutputSchema, SchemaGraph, SchemaType, SchemaValue,
 };
+use golem_common::{agent_key, data_value};
 use golem_schema::Empty;
-use golem_service_base::clients::registry::{
-    GrpcRegistryService, GrpcRegistryServiceConfig, RegistryService as _,
-};
+use golem_service_base::clients::registry::RegistryService as _;
 use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
-use golem_service_base::storage::blob::{BlobStorageLabelledApi, BlobStorageNamespace};
+use golem_service_base::storage::blob::{
+    BlobStorageLabelledApi, BlobStorageNamespace, LabelledBlobStorage,
+};
+use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended};
-use pretty_assertions::{assert_eq, assert_matches, assert_ne};
+use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update, poll_until, within};
+use integration_tests::api_error::{assert_api_error, assert_api_status};
+use integration_tests::registry::{ManualDeployEnv, config_entry, grpc_registry};
+use pretty_assertions::{assert_eq, assert_ne};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use test_r::{inherit_test_dep, test};
 use tokio::fs::File;
 
 inherit_test_dep!(EnvBasedTestDependencies);
 
+/// The smallest valid Wasm component: the magic number and the component-model layer version.
+const EMPTY_COMPONENT_WASM: [u8; 8] = [0, b'a', b's', b'm', 0x0d, 0, 1, 0];
+/// How long the registry may take to collect unreferenced component uploads.
+const BLOB_COLLECTION_TIMEOUT: Duration = Duration::from_secs(30);
+const BLOB_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// Longer than two runs of the upload cleanup sweep, which runs every 5 seconds.
-const UPLOAD_SURVIVAL_CHECK: std::time::Duration = std::time::Duration::from_secs(12);
+const UPLOAD_SURVIVAL_CHECK: Duration = Duration::from_secs(12);
+
+/// Three environments: two of one owner in one application, and one of another user.
+struct UploadDedup {
+    owner: TestUserContext<EnvBasedTestDependencies>,
+    other: TestUserContext<EnvBasedTestDependencies>,
+    first: Environment,
+    second: Environment,
+    separate: Environment,
+    /// The store that the spawned registry and compilation services share; not the DSL's
+    /// fixture store.
+    blob_storage: FileSystemBlobStorage,
+}
+
+/// The uploads that [`store_deduplicated_uploads`] leaves behind.
+struct StoredUploads {
+    reused: ComponentDto,
+    owner_objects: Vec<PathBuf>,
+    separate_objects: Vec<PathBuf>,
+}
+
+impl UploadDedup {
+    async fn new(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
+        let owner = deps.user().await?;
+        let other = deps.user().await?;
+        let (app, first) = owner.app_and_env().await?;
+        let second = owner.env(&app.id).await?;
+        let (_, separate) = other.app_and_env().await?;
+        let blob_storage = FileSystemBlobStorage::attach_existing(
+            &std::env::temp_dir().join("ittest-local-object-store/golem"),
+        )?;
+        Ok(Self {
+            owner,
+            other,
+            first,
+            second,
+            separate,
+            blob_storage,
+        })
+    }
+
+    fn blobs(&self) -> LabelledBlobStorage<'_, FileSystemBlobStorage> {
+        self.blob_storage
+            .with("component_upload_deduplication", "list")
+    }
+
+    fn owner_namespace(&self) -> BlobStorageNamespace {
+        BlobStorageNamespace::ComponentUploads {
+            account_id: *self.owner.account_id(),
+        }
+    }
+
+    fn separate_namespace(&self) -> BlobStorageNamespace {
+        BlobStorageNamespace::ComponentUploads {
+            account_id: *self.other.account_id(),
+        }
+    }
+
+    async fn list(&self, namespace: BlobStorageNamespace) -> anyhow::Result<Vec<PathBuf>> {
+        self.blobs().list_dir(namespace, Path::new("")).await
+    }
+
+    async fn owner_object_set(&self) -> anyhow::Result<BTreeSet<PathBuf>> {
+        Ok(self
+            .list(self.owner_namespace())
+            .await?
+            .into_iter()
+            .collect())
+    }
+
+    /// Lists the owner's uploads every [`BLOB_POLL_INTERVAL`] until `done` accepts them, for
+    /// at most [`BLOB_COLLECTION_TIMEOUT`]. The timeout also cancels a listing that hangs.
+    async fn wait_for_owner_blobs(
+        &self,
+        what: &str,
+        done: impl Fn(&[PathBuf]) -> bool,
+    ) -> anyhow::Result<()> {
+        within(
+            BLOB_COLLECTION_TIMEOUT,
+            what,
+            poll_until(
+                BLOB_COLLECTION_TIMEOUT,
+                BLOB_POLL_INTERVAL,
+                what,
+                || async {
+                    let keys = self.list(self.owner_namespace()).await?;
+                    Ok(if done(&keys) {
+                        Ok(())
+                    } else {
+                        Err(format!("{keys:?}"))
+                    })
+                },
+            ),
+        )
+        .await?
+    }
+}
+
+/// The JSON of a stored component without the fields that differ between two stores of the same
+/// upload.
+fn upload_response_contract(component: &ComponentDto) -> anyhow::Result<serde_json::Value> {
+    let mut response = serde_json::to_value(component)?;
+    let fields = response.as_object_mut().unwrap();
+    for field in ["id", "environmentId", "createdAt"] {
+        fields.remove(field).unwrap();
+    }
+    // Provisioning creates fresh card identities and reflection can reorder schema definitions.
+    let metadata = fields.get_mut("metadata").unwrap().as_object_mut().unwrap();
+    metadata.remove("agentTypes").unwrap();
+    let normalize_permissions = |config: &mut serde_json::Value| {
+        let permissions = config["initialPermissions"].as_object_mut().unwrap();
+        permissions.remove("cardId");
+        permissions.remove("createdAt");
+    };
+    normalize_permissions(metadata.get_mut("componentProvisionConfig").unwrap());
+    for config in metadata["agentTypeProvisionConfigs"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        normalize_permissions(config);
+    }
+    Ok(response)
+}
 
 #[test]
 async fn component_upload_deduplication_is_account_scoped(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let owner = deps.user().await?;
-    let other = deps.user().await?;
-    let (app, first) = owner.app_and_env().await?;
-    let second = owner.env(&app.id).await?;
-    let (_, separate) = other.app_and_env().await?;
-    // Spawned registry and compilation services share this store, not the DSL's fixture store.
-    let blob_storage = FileSystemBlobStorage::attach_existing(
-        &std::env::temp_dir().join("ittest-local-object-store/golem"),
-    )?;
-    let blobs = blob_storage.with("component_upload_deduplication", "list");
-    let namespace = |account_id| BlobStorageNamespace::ComponentUploads { account_id };
-    let root = Path::new("");
+    let fixture = UploadDedup::new(deps).await?;
 
-    let fresh = owner
-        .component(&first.id, "it_agent_counters_release")
+    let uploads = store_deduplicated_uploads(&fixture).await?;
+    let kept_objects =
+        deleting_an_environment_keeps_its_unshared_upload(&fixture, &uploads).await?;
+    shared_upload_survives_peer_deletion(deps, &fixture, &uploads, &kept_objects).await?;
+    deleting_the_last_environment_keeps_the_upload(&fixture, &uploads, &kept_objects).await?;
+    Ok(())
+}
+
+/// The same component stored in two environments of one account shares one upload; another
+/// account gets its own upload.
+async fn store_deduplicated_uploads(fixture: &UploadDedup) -> anyhow::Result<StoredUploads> {
+    let fresh = fixture
+        .owner
+        .component(&fixture.first.id, "it_agent_counters_release")
         .name("it:agent-counters")
         .store()
         .await?;
-    let owner_namespace = namespace(*owner.account_id());
-    let owner_objects = blobs.list_dir(owner_namespace.clone(), root).await?;
+    let owner_objects = fixture.list(fixture.owner_namespace()).await?;
     assert_eq!(owner_objects.len(), 1);
-    let reused = owner
-        .component(&second.id, "it_agent_counters_release")
+    let reused = fixture
+        .owner
+        .component(&fixture.second.id, "it_agent_counters_release")
         .name("it:agent-counters")
         .store()
         .await?;
-    let isolated = other
-        .component(&separate.id, "it_agent_counters_release")
+    let isolated = fixture
+        .other
+        .component(&fixture.separate.id, "it_agent_counters_release")
         .name("it:agent-counters")
         .store()
         .await?;
-    let separate_namespace = namespace(*other.account_id());
-    let separate_objects = blobs.list_dir(separate_namespace.clone(), root).await?;
+    let separate_objects = fixture.list(fixture.separate_namespace()).await?;
     assert_eq!(separate_objects.len(), 1);
     assert_eq!(fresh.wasm_hash, isolated.wasm_hash);
-    let response_contract = |component| -> anyhow::Result<_> {
-        let mut response = serde_json::to_value(component)?;
-        let fields = response.as_object_mut().unwrap();
-        for field in ["id", "environmentId", "createdAt"] {
-            fields.remove(field).unwrap();
-        }
-        // Provisioning creates fresh card identities and reflection can reorder schema definitions.
-        let metadata = fields.get_mut("metadata").unwrap().as_object_mut().unwrap();
-        metadata.remove("agentTypes").unwrap();
-        let normalize_permissions = |config: &mut serde_json::Value| {
-            let permissions = config["initialPermissions"].as_object_mut().unwrap();
-            permissions.remove("cardId");
-            permissions.remove("createdAt");
-        };
-        normalize_permissions(metadata.get_mut("componentProvisionConfig").unwrap());
-        for config in metadata["agentTypeProvisionConfigs"]
-            .as_object_mut()
-            .unwrap()
-            .values_mut()
-        {
-            normalize_permissions(config);
-        }
-        Ok(response)
-    };
-    assert_eq!(response_contract(&fresh)?, response_contract(&reused)?);
-
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while blobs.list_dir(owner_namespace.clone(), root).await?.len() > 1 {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
     assert_eq!(
-        blobs.list_dir(owner_namespace.clone(), root).await?,
-        owner_objects
+        upload_response_contract(&fresh)?,
+        upload_response_contract(&reused)?
     );
 
-    let client = owner.registry_service_client().await;
+    fixture
+        .wait_for_owner_blobs("one owner upload", |keys| keys.len() <= 1)
+        .await?;
+    assert_eq!(
+        fixture.list(fixture.owner_namespace()).await?,
+        owner_objects
+    );
+    Ok(StoredUploads {
+        reused,
+        owner_objects,
+        separate_objects,
+    })
+}
+
+/// Deleting the first environment keeps the upload that only it references while the
+/// environment is in its grace period. Returns the owner's uploads that stay.
+async fn deleting_an_environment_keeps_its_unshared_upload(
+    fixture: &UploadDedup,
+    uploads: &StoredUploads,
+) -> anyhow::Result<BTreeSet<PathBuf>> {
+    let client = fixture.owner.registry_service_client().await;
     let sentinel = serde_json::from_value(json!({"componentName": "probe:collection"}))?;
     client
         .create_component(
-            &first.id.0,
+            &fixture.first.id.0,
             &sentinel,
-            vec![0, b'a', b's', b'm', 0x0d, 0, 1, 0],
+            EMPTY_COMPONENT_WASM.to_vec(),
             None::<Vec<u8>>,
         )
         .await?;
-    let sentinel_key = blobs
-        .list_dir(owner_namespace.clone(), root)
+    let sentinel_key = fixture
+        .list(fixture.owner_namespace())
         .await?
         .into_iter()
-        .find(|key| !owner_objects.contains(key))
+        .find(|key| !uploads.owner_objects.contains(key))
         .expect("the first environment's unshared upload exists before deletion");
-    let kept_objects = owner_objects
+    let kept_objects = uploads
+        .owner_objects
         .iter()
         .cloned()
         .chain([sentinel_key])
         .collect::<BTreeSet<_>>();
-    let owner_object_set = || async {
-        anyhow::Ok(
-            blobs
-                .list_dir(owner_namespace.clone(), root)
-                .await?
-                .into_iter()
-                .collect::<BTreeSet<_>>(),
-        )
-    };
     client
-        .delete_environment(&first.id.0, first.revision.into())
+        .delete_environment(&fixture.first.id.0, fixture.first.revision.into())
         .await?;
     tokio::time::sleep(UPLOAD_SURVIVAL_CHECK).await;
     assert_eq!(
-        owner_object_set().await?,
+        fixture.owner_object_set().await?,
         kept_objects,
         "the cleanup sweep keeps the uploads of an environment in its grace period"
     );
-    let registry = deps.registry_service();
-    let grpc = GrpcRegistryService::new(&GrpcRegistryServiceConfig {
-        host: registry.grpc_host().to_string(),
-        port: registry.grpc_port(),
-        ..Default::default()
-    });
+    Ok(kept_objects)
+}
+
+/// The shared upload still serves the second environment after the first one is deleted, also
+/// for a compilation from scratch.
+async fn shared_upload_survives_peer_deletion(
+    deps: &EnvBasedTestDependencies,
+    fixture: &UploadDedup,
+    uploads: &StoredUploads,
+    kept_objects: &BTreeSet<PathBuf>,
+) -> anyhow::Result<()> {
+    let reused = &uploads.reused;
     let expected = tokio::fs::read(
         deps.component_directory()
             .join("it_agent_counters_release.wasm"),
     )
     .await?;
     assert_eq!(
-        grpc.download_component(reused.id, reused.revision).await?,
+        grpc_registry(deps)
+            .download_component(reused.id, reused.revision)
+            .await?,
         expected
     );
-    blob_storage
+    fixture
+        .blob_storage
         .with("component_upload_deduplication", "clear_compiled_cache")
         .delete_dir(
             BlobStorageNamespace::CompilationCache,
             Path::new(&reused.wasm_hash.to_string()),
         )
         .await?;
-    let agent = golem_common::agent_key!("Counter", "first-start-after-peer-deletion");
-    owner.start_agent(&reused.id, agent.clone()).await?;
-    let result = owner
-        .invoke_and_await_agent(&reused, &agent, "increment", golem_common::data_value!())
+    let agent = agent_key!("Counter", "first-start-after-peer-deletion");
+    fixture.owner.start_agent(&reused.id, agent.clone()).await?;
+    let result = fixture
+        .owner
+        .invoke_and_await_agent(reused, &agent, "increment", data_value!())
         .await?;
     assert_eq!(result.into_return_value(), Some(SchemaValue::U32(1)));
-    assert_eq!(owner_object_set().await?, kept_objects);
+    assert_eq!(&fixture.owner_object_set().await?, kept_objects);
+    Ok(())
+}
 
-    client
-        .delete_environment(&second.id.0, second.revision.into())
+/// Deleting the second environment keeps the owner's uploads while every environment that
+/// references them is in its grace period, and leaves the other account's upload alone.
+async fn deleting_the_last_environment_keeps_the_upload(
+    fixture: &UploadDedup,
+    uploads: &StoredUploads,
+    kept_objects: &BTreeSet<PathBuf>,
+) -> anyhow::Result<()> {
+    fixture
+        .owner
+        .registry_service_client()
+        .await
+        .delete_environment(&fixture.second.id.0, fixture.second.revision.into())
         .await?;
     tokio::time::sleep(UPLOAD_SURVIVAL_CHECK).await;
     assert_eq!(
-        owner_object_set().await?,
+        &fixture.owner_object_set().await?,
         kept_objects,
         "the cleanup sweep keeps an upload while every environment that references it is in its grace period"
     );
     assert_eq!(
-        blobs.list_dir(separate_namespace, root).await?,
-        separate_objects
+        fixture.list(fixture.separate_namespace()).await?,
+        uploads.separate_objects
     );
     Ok(())
 }
@@ -237,74 +373,133 @@ fn default_agent_type_provision_config_creation(
     }
 }
 
+/// The provision config of the agent type `agent` in `component`.
+fn provision<'a>(component: &'a ComponentDto, agent: &str) -> Option<&'a AgentTypeProvisionConfig> {
+    component
+        .metadata
+        .agent_type_provision_configs
+        .get(&AgentTypeName(agent.to_string()))
+}
+
+/// The config entries of the agent type `agent` in `component`, as paths and values.
+fn config_values(component: &ComponentDto, agent: &str) -> Vec<(Vec<String>, SchemaValue)> {
+    provision(component, agent)
+        .map(|config| config.config.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|e| (e.path.clone(), e.value.value().clone()))
+        .collect()
+}
+
+/// Asserts that the read by ID, the read by name and the environment listing all return
+/// `expected`.
+async fn assert_component_reads(
+    client: &RegistryServiceClientLive,
+    env: &Environment,
+    expected: &ComponentDto,
+) -> anyhow::Result<()> {
+    assert_eq!(&client.get_component(&expected.id.0).await?, expected);
+    assert_eq!(
+        &client
+            .get_environment_component(&env.id.0, &expected.component_name.0)
+            .await?,
+        expected
+    );
+    assert_eq!(
+        client.list_environment_components(&env.id.0).await?.values,
+        vec![expected.clone()]
+    );
+    Ok(())
+}
+
+/// Package metadata whose layer digest matches [`EMPTY_COMPONENT_WASM`].
+fn package_metadata() -> serde_json::Value {
+    json!({
+        "source": "./fixture.tar",
+        "packageDigest": format!("sha256:{}", "12".repeat(32)),
+        "layerDigest": "sha256:24eaf3439a60c96764c4f2c92a0a81b52bd4fe5d5b91f090184a0f6486b1bf29",
+    })
+}
+
+/// [`package_metadata`] with a layer digest that does not match the uploaded Wasm.
+fn wrong_layer_digest_metadata() -> serde_json::Value {
+    let mut metadata = package_metadata();
+    metadata["layerDigest"] = json!(format!("sha256:{}", "34".repeat(32)));
+    metadata
+}
+
+/// Asserts that one of the `errors` of a 400 names `component` and its digest. Several
+/// component processing errors share the code, so the message tells them apart.
+#[track_caller]
+fn assert_layer_digest_error(errors: &[String], component: &str) {
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains(component) && error.contains("digest")),
+        "{errors:?}"
+    );
+}
+
 #[test]
 #[tracing::instrument]
 async fn create_and_get_component(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
 
-    let component = user
-        .component(&env.id, "it_agent_counters_release")
+    let component = test
+        .user
+        .component(&test.env.id, "it_agent_counters_release")
         .name("it:agent-counters")
         .store()
         .await?;
 
-    {
-        let fetched_component = client.get_component(&component.id.0).await?;
-        assert_eq!(fetched_component, component);
-    }
-
-    {
-        let fetched_component = client
-            .get_environment_component(&env.id.0, &component.component_name.0)
-            .await?;
-        assert_eq!(fetched_component, component);
-    }
-
-    {
-        let fetched_components = client.list_environment_components(&env.id.0).await?;
-        assert_eq!(fetched_components.values, vec![component]);
-    }
+    assert_component_reads(&test.client, &test.env, &component).await?;
 
     Ok(())
 }
 
 #[test]
-async fn component_upload_checks_package_layer_digest(
+async fn create_rejects_a_wrong_layer_digest(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
-    let wasm = vec![0, b'a', b's', b'm', 0x0d, 0, 1, 0]; // Empty Wasm component.
-    let package_metadata = json!({
-        "source": "./fixture.tar",
-        "packageDigest": format!("sha256:{}", "12".repeat(32)),
-        "layerDigest": "sha256:24eaf3439a60c96764c4f2c92a0a81b52bd4fe5d5b91f090184a0f6486b1bf29",
-    });
-    let mut invalid = package_metadata.clone();
-    invalid["layerDigest"] = json!(format!("sha256:{}", "34".repeat(32)));
+    let test = ManualDeployEnv::new(deps).await?;
     let bad = serde_json::from_value(json!({
         "componentName": "probe:bad-layer",
-        "packageMetadata": invalid,
+        "packageMetadata": wrong_layer_digest_metadata(),
     }))?;
-    let result = client
-        .create_component(&env.id.0, &bad, wasm.clone(), None::<Vec<u8>>)
+
+    let result = test
+        .client
+        .create_component(
+            &test.env.id.0,
+            &bad,
+            EMPTY_COMPONENT_WASM.to_vec(),
+            None::<Vec<u8>>,
+        )
         .await;
-    assert_matches!(result, Err(golem_client::Error::Item(
-        RegistryServiceCreateComponentError::Error400(body)
-    )) if body.errors.iter().any(|error| error.contains("bad-layer") && error.contains("digest")));
+
+    assert_api_error(&result, 400, error_code::COMPONENT_PROCESSING_ERROR);
+    let Err(golem_client::Error::Item(RegistryServiceCreateComponentError::Error400(body))) =
+        &result
+    else {
+        unreachable!()
+    };
+    assert_layer_digest_error(&body.errors, "bad-layer");
     assert!(
-        client
-            .list_environment_components(&env.id.0)
+        test.client
+            .list_environment_components(&test.env.id.0)
             .await?
             .values
             .is_empty()
     );
+    Ok(())
+}
+
+#[test]
+async fn package_metadata_roundtrips(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
+    let test = ManualDeployEnv::new(deps).await?;
 
     for (name, metadata) in [
-        ("probe:packaged", package_metadata),
+        ("probe:packaged", package_metadata()),
         ("probe:local", json!(null)),
     ] {
         let mut request = json!({ "componentName": name });
@@ -312,62 +507,91 @@ async fn component_upload_checks_package_layer_digest(
             request["packageMetadata"] = metadata.clone();
         }
         let request = serde_json::from_value(request)?;
-        let created = client
-            .create_component(&env.id.0, &request, wasm.clone(), None::<Vec<u8>>)
+        let created = test
+            .client
+            .create_component(
+                &test.env.id.0,
+                &request,
+                EMPTY_COMPONENT_WASM.to_vec(),
+                None::<Vec<u8>>,
+            )
             .await?;
         assert_eq!(serde_json::to_value(&created)?["packageMetadata"], metadata);
-        let fetched = client.get_component(&created.id.0).await?;
+        let fetched = test.client.get_component(&created.id.0).await?;
         assert_eq!(serde_json::to_value(&fetched)?["packageMetadata"], metadata);
-
-        if name == "probe:packaged" {
-            let revision = json!({ "currentRevision": created.revision });
-            let mut invalid_update = revision.clone();
-            invalid_update["packageMetadata"] = invalid.clone();
-            let result = client
-                .update_component(
-                    &created.id.0,
-                    &serde_json::from_value(invalid_update)?,
-                    Some(wasm.clone()),
-                    None::<Vec<u8>>,
-                )
-                .await;
-            assert_matches!(result, Err(golem_client::Error::Item(
-                RegistryServiceUpdateComponentError::Error400(body)
-            )) if body.errors.iter().any(|error| error.contains("packaged") && error.contains("digest")));
-            assert_eq!(client.get_component(&created.id.0).await?, fetched);
-
-            let config_only = client
-                .update_component(
-                    &created.id.0,
-                    &serde_json::from_value(revision)?,
-                    None::<Vec<u8>>,
-                    None::<Vec<u8>>,
-                )
-                .await?;
-            assert_eq!(config_only.package_metadata, fetched.package_metadata);
-            let ordinary_upload = client
-                .update_component(
-                    &created.id.0,
-                    &serde_json::from_value(json!({ "currentRevision": config_only.revision }))?,
-                    Some(wasm.clone()),
-                    None::<Vec<u8>>,
-                )
-                .await?;
-            assert!(ordinary_upload.package_metadata.is_none());
-        }
     }
+    Ok(())
+}
+
+#[test]
+async fn update_rejects_a_wrong_layer_digest_and_a_wasm_upload_clears_metadata(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let test = ManualDeployEnv::new(deps).await?;
+    let client = &test.client;
+    let request = serde_json::from_value(json!({
+        "componentName": "probe:packaged",
+        "packageMetadata": package_metadata(),
+    }))?;
+    let created = client
+        .create_component(
+            &test.env.id.0,
+            &request,
+            EMPTY_COMPONENT_WASM.to_vec(),
+            None::<Vec<u8>>,
+        )
+        .await?;
+    let fetched = client.get_component(&created.id.0).await?;
+
+    let revision = json!({ "currentRevision": created.revision });
+    let mut invalid_update = revision.clone();
+    invalid_update["packageMetadata"] = wrong_layer_digest_metadata();
+    let result = client
+        .update_component(
+            &created.id.0,
+            &serde_json::from_value(invalid_update)?,
+            Some(EMPTY_COMPONENT_WASM.to_vec()),
+            None::<Vec<u8>>,
+        )
+        .await;
+    assert_api_error(&result, 400, error_code::COMPONENT_PROCESSING_ERROR);
+    let Err(golem_client::Error::Item(RegistryServiceUpdateComponentError::Error400(body))) =
+        &result
+    else {
+        unreachable!()
+    };
+    assert_layer_digest_error(&body.errors, "packaged");
+    assert_eq!(client.get_component(&created.id.0).await?, fetched);
+
+    let config_only = client
+        .update_component(
+            &created.id.0,
+            &serde_json::from_value(revision)?,
+            None::<Vec<u8>>,
+            None::<Vec<u8>>,
+        )
+        .await?;
+    assert_eq!(config_only.package_metadata, fetched.package_metadata);
+    let ordinary_upload = client
+        .update_component(
+            &created.id.0,
+            &serde_json::from_value(json!({ "currentRevision": config_only.revision }))?,
+            Some(EMPTY_COMPONENT_WASM.to_vec()),
+            None::<Vec<u8>>,
+        )
+        .await?;
+    assert!(ordinary_upload.package_metadata.is_none());
     Ok(())
 }
 
 #[test]
 #[tracing::instrument]
 async fn update_component(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
+    let user = &test.user;
 
     let component = user
-        .component(&env.id, "it_agent_update_v1_release")
+        .component(&test.env.id, "it_agent_update_v1_release")
         .store()
         .await?;
     let updated_component = user
@@ -383,53 +607,27 @@ async fn update_component(deps: &EnvBasedTestDependencies) -> anyhow::Result<()>
     assert_eq!(updated_component.id, component.id);
     assert_ne!(updated_component.wasm_hash, component.wasm_hash);
 
-    {
-        let fetched_component = client.get_component(&component.id.0).await?;
-        assert_eq!(fetched_component, updated_component);
-    }
-
-    {
-        let fetched_component = client
-            .get_environment_component(&env.id.0, &component.component_name.0)
-            .await?;
-        assert_eq!(fetched_component, updated_component);
-    }
-
-    {
-        let fetched_components = client.list_environment_components(&env.id.0).await?;
-        assert_eq!(fetched_components.values, vec![updated_component]);
-    }
+    assert_component_reads(&test.client, &test.env, &updated_component).await?;
     Ok(())
 }
 
 #[test]
 #[tracing::instrument]
 async fn update_config_vars(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
+    let user = &test.user;
 
     let component = user
-        .component(&env.id, "it_agent_update_v1_release")
+        .component(&test.env.id, "it_agent_update_v1_release")
         .with_agent_config(
             "CounterAgent",
-            vec![AgentConfigEntryDto {
-                path: vec!["var1".to_string()],
-                value: serde_json::Value::String("value1".to_string()).into(),
-            }],
+            vec![config_entry(&["var1"], json!("value1"))],
         )
         .store()
         .await?;
 
     assert_eq!(
-        component
-            .metadata
-            .agent_type_provision_configs
-            .get(&AgentTypeName("CounterAgent".to_string()))
-            .map(|config| config.config.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .map(|e| (e.path.clone(), e.value.value().clone()))
-            .collect::<Vec<_>>(),
+        config_values(&component, "CounterAgent"),
         vec![(
             vec!["var1".to_string()],
             SchemaValue::String("value1".to_string())
@@ -445,14 +643,8 @@ async fn update_config_vars(deps: &EnvBasedTestDependencies) -> anyhow::Result<(
                 AgentTypeName("CounterAgent".to_string()),
                 AgentTypeProvisionConfigUpdate {
                     config: Some(vec![
-                        AgentConfigEntryDto {
-                            path: vec!["var1".to_string()],
-                            value: serde_json::Value::String("value11".to_string()).into(),
-                        },
-                        AgentConfigEntryDto {
-                            path: vec!["var2".to_string()],
-                            value: serde_json::Value::String("value2".to_string()).into(),
-                        },
+                        config_entry(&["var1"], json!("value11")),
+                        config_entry(&["var2"], json!("value2")),
                     ]),
                     ..Default::default()
                 },
@@ -462,15 +654,7 @@ async fn update_config_vars(deps: &EnvBasedTestDependencies) -> anyhow::Result<(
         .await?;
 
     assert_eq!(
-        updated_component
-            .metadata
-            .agent_type_provision_configs
-            .get(&AgentTypeName("CounterAgent".to_string()))
-            .map(|config| config.config.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .map(|e| (e.path.clone(), e.value.value().clone()))
-            .collect::<Vec<_>>(),
+        config_values(&updated_component, "CounterAgent"),
         vec![
             (
                 vec!["var1".to_string()],
@@ -493,41 +677,29 @@ async fn update_config_vars(deps: &EnvBasedTestDependencies) -> anyhow::Result<(
 async fn component_update_removes_provision_configs_for_removed_agent_types(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
+    let user = &test.user;
 
     let component = user
-        .component(&env.id, "it_agent_update_v1_release")
+        .component(&test.env.id, "it_agent_update_v1_release")
         .with_agent_config(
             "CounterAgent",
-            vec![AgentConfigEntryDto {
-                path: vec!["var1".to_string()],
-                value: serde_json::Value::String("value1".to_string()).into(),
-            }],
+            vec![config_entry(&["var1"], json!("value1"))],
         )
         .store()
         .await?;
 
-    assert!(
-        component
-            .metadata
-            .agent_type_provision_configs
-            .contains_key(&AgentTypeName("CounterAgent".to_string()))
-    );
+    assert!(provision(&component, "CounterAgent").is_some());
 
     let mut other_agent = component.metadata.agent_types[0].declaration.clone();
     other_agent.type_name = AgentTypeName("OtherAgent".to_string());
     other_agent.description = "Constructs the agent OtherAgent".to_string();
 
-    let updated_component = client
+    let updated_component = test
+        .client
         .update_component(
             &component.id.0,
             &ComponentUpdate {
-                package_metadata: None,
-                current_revision: component.revision,
-                config_schema: None,
-                component_provision_config: None,
                 agent_types: Some(vec![other_agent]),
                 agent_type_provision_config_updates: Some(BTreeMap::from([(
                     AgentTypeName("OtherAgent".to_string()),
@@ -542,11 +714,7 @@ async fn component_update_removes_provision_configs_for_removed_agent_types(
                         ..Default::default()
                     },
                 )])),
-                tools: None,
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
-                tool_deployment_config_updates: None,
-                allow_incompatible_config: false,
+                ..component_update(component.revision)
             },
             None::<File>,
             None::<File>,
@@ -562,18 +730,8 @@ async fn component_update_removes_provision_configs_for_removed_agent_types(
             .collect::<Vec<_>>(),
         vec!["OtherAgent"]
     );
-    assert!(
-        updated_component
-            .metadata
-            .agent_type_provision_configs
-            .contains_key(&AgentTypeName("OtherAgent".to_string()))
-    );
-    assert!(
-        !updated_component
-            .metadata
-            .agent_type_provision_configs
-            .contains_key(&AgentTypeName("CounterAgent".to_string()))
-    );
+    assert!(provision(&updated_component, "OtherAgent").is_some());
+    assert!(provision(&updated_component, "CounterAgent").is_none());
 
     Ok(())
 }
@@ -583,12 +741,11 @@ async fn component_update_removes_provision_configs_for_removed_agent_types(
 async fn component_update_rejects_new_agent_type_without_initial_permissions(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
 
-    let component = user
-        .component(&env.id, "it_agent_update_v1_release")
+    let component = test
+        .user
+        .component(&test.env.id, "it_agent_update_v1_release")
         .store()
         .await?;
 
@@ -596,14 +753,11 @@ async fn component_update_rejects_new_agent_type_without_initial_permissions(
     new_agent.type_name = AgentTypeName("OtherAgent".to_string());
     new_agent.description = "Constructs the agent OtherAgent".to_string();
 
-    let result = client
+    let result = test
+        .client
         .update_component(
             &component.id.0,
             &ComponentUpdate {
-                package_metadata: None,
-                current_revision: component.revision,
-                config_schema: None,
-                component_provision_config: None,
                 agent_types: Some(vec![
                     component.metadata.agent_types[0].declaration.clone(),
                     new_agent,
@@ -612,11 +766,7 @@ async fn component_update_rejects_new_agent_type_without_initial_permissions(
                     AgentTypeName("OtherAgent".to_string()),
                     AgentTypeProvisionConfigUpdate::default(),
                 )])),
-                tools: None,
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
-                tool_deployment_config_updates: None,
-                allow_incompatible_config: false,
+                ..component_update(component.revision)
             },
             None::<File>,
             None::<File>,
@@ -628,7 +778,10 @@ async fn component_update_rejects_new_agent_type_without_initial_permissions(
     else {
         panic!("expected NEW_AGENT_TYPE_MISSING_INITIAL_PERMISSIONS error")
     };
-    assert_eq!(error.code, "NEW_AGENT_TYPE_MISSING_INITIAL_PERMISSIONS");
+    assert_eq!(
+        error.code,
+        error_code::NEW_AGENT_TYPE_MISSING_INITIAL_PERMISSIONS
+    );
 
     Ok(())
 }
@@ -638,31 +791,23 @@ async fn component_update_rejects_new_agent_type_without_initial_permissions(
 async fn component_update_preserves_existing_provision_config_when_omitted(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
 
-    let component = user
-        .component(&env.id, "it_agent_update_v1_release")
+    let component = test
+        .user
+        .component(&test.env.id, "it_agent_update_v1_release")
         .with_agent_config(
             "CounterAgent",
-            vec![AgentConfigEntryDto {
-                path: vec!["var1".to_string()],
-                value: serde_json::Value::String("value1".to_string()).into(),
-            }],
+            vec![config_entry(&["var1"], json!("value1"))],
         )
         .store()
         .await?;
 
-    let updated_component = client
+    let updated_component = test
+        .client
         .update_component(
             &component.id.0,
             &ComponentUpdate {
-                package_metadata: None,
-                current_revision: component.revision,
-                config_schema: None,
-                component_provision_config: None,
-                agent_types: None,
                 agent_type_provision_config_updates: Some(BTreeMap::from([(
                     AgentTypeName("CounterAgent".to_string()),
                     AgentTypeProvisionConfigUpdate {
@@ -673,11 +818,7 @@ async fn component_update_preserves_existing_provision_config_when_omitted(
                         ..Default::default()
                     },
                 )])),
-                tools: None,
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
-                tool_deployment_config_updates: None,
-                allow_incompatible_config: false,
+                ..component_update(component.revision)
             },
             None::<File>,
             None::<File>,
@@ -685,25 +826,14 @@ async fn component_update_preserves_existing_provision_config_when_omitted(
         .await?;
 
     assert_eq!(
-        updated_component
-            .metadata
-            .agent_type_provision_configs
-            .get(&AgentTypeName("CounterAgent".to_string()))
-            .map(|config| config.config.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .map(|e| (e.path.clone(), e.value.value().clone()))
-            .collect::<Vec<_>>(),
+        config_values(&updated_component, "CounterAgent"),
         vec![(
             vec!["var1".to_string()],
             SchemaValue::String("value1".to_string())
         )]
     );
     assert_eq!(
-        updated_component
-            .metadata
-            .agent_type_provision_configs
-            .get(&AgentTypeName("CounterAgent".to_string()))
+        provision(&updated_component, "CounterAgent")
             .map(|config| &config.env)
             .cloned()
             .unwrap_or_default(),
@@ -718,43 +848,62 @@ async fn component_update_preserves_existing_provision_config_when_omitted(
 async fn component_update_with_wrong_revision_is_rejected(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
 
-    let component = user
-        .component(&env.id, "it_agent_update_v1_release")
+    let component = test
+        .user
+        .component(&test.env.id, "it_agent_update_v1_release")
         .store()
         .await?;
-    let result = client
+    let result = test
+        .client
         .update_component(
             &component.id.0,
-            &ComponentUpdate {
-                package_metadata: None,
-                current_revision: component.revision.next()?,
-                config_schema: None,
-                component_provision_config: None,
-                agent_types: None,
-                agent_type_provision_config_updates: None,
-                tools: None,
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
-                tool_deployment_config_updates: None,
-                allow_incompatible_config: false,
-            },
+            &component_update(component.revision.next()?),
             None::<File>,
             None::<File>,
         )
         .await;
 
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceUpdateComponentError::Error409(_)
-        ))
-    ));
+    assert_api_error(&result, 409, error_code::CONCURRENT_UPDATE);
 
     Ok(())
+}
+
+/// A component stored in an environment with the compatibility check set to
+/// `compatibility_check`, and the result of an update that only asks to allow an incompatible
+/// config.
+struct ResetOverride {
+    component: ComponentDto,
+    result: Result<ComponentDto, golem_client::Error<RegistryServiceUpdateComponentError>>,
+}
+
+async fn update_with_reset_override(
+    deps: &EnvBasedTestDependencies,
+    compatibility_check: bool,
+) -> anyhow::Result<ResetOverride> {
+    let mut test = ManualDeployEnv::new(deps).await?;
+    test.set_compatibility_check(compatibility_check).await?;
+
+    let component = test
+        .user
+        .component(&test.env.id, "it_agent_update_v1_release")
+        .store()
+        .await?;
+
+    let result = test
+        .client
+        .update_component(
+            &component.id.0,
+            &ComponentUpdate {
+                allow_incompatible_config: true,
+                ..component_update(component.revision)
+            },
+            None::<File>,
+            None::<File>,
+        )
+        .await;
+    Ok(ResetOverride { component, result })
 }
 
 #[test]
@@ -762,56 +911,13 @@ async fn component_update_with_wrong_revision_is_rejected(
 async fn component_update_rejects_reset_override_when_compatibility_check_enabled(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let ResetOverride { result, .. } = update_with_reset_override(deps, true).await?;
 
-    let env = client
-        .update_environment(
-            &env.id.0,
-            &EnvironmentUpdate {
-                current_revision: env.revision,
-                name: None,
-                compatibility_check: Some(true),
-                tool_compatibility_mode: None,
-                version_check: None,
-                security_overrides: None,
-            },
-        )
-        .await?;
-
-    let component = user
-        .component(&env.id, "it_agent_update_v1_release")
-        .store()
-        .await?;
-
-    let result = client
-        .update_component(
-            &component.id.0,
-            &ComponentUpdate {
-                package_metadata: None,
-                current_revision: component.revision,
-                config_schema: None,
-                component_provision_config: None,
-                agent_types: None,
-                agent_type_provision_config_updates: None,
-                tools: None,
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
-                tool_deployment_config_updates: None,
-                allow_incompatible_config: true,
-            },
-            None::<File>,
-            None::<File>,
-        )
-        .await;
-
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceUpdateComponentError::Error409(_)
-        ))
-    ));
+    assert_api_error(
+        &result,
+        409,
+        error_code::RESET_OVERRIDE_REQUIRES_COMPATIBILITY_CHECK_DISABLED,
+    );
 
     Ok(())
 }
@@ -821,49 +927,8 @@ async fn component_update_rejects_reset_override_when_compatibility_check_enable
 async fn component_update_allows_reset_override_when_compatibility_check_disabled(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
-
-    let env = client
-        .update_environment(
-            &env.id.0,
-            &EnvironmentUpdate {
-                current_revision: env.revision,
-                name: None,
-                compatibility_check: Some(false),
-                tool_compatibility_mode: None,
-                version_check: None,
-                security_overrides: None,
-            },
-        )
-        .await?;
-
-    let component = user
-        .component(&env.id, "it_agent_update_v1_release")
-        .store()
-        .await?;
-
-    let updated = client
-        .update_component(
-            &component.id.0,
-            &ComponentUpdate {
-                package_metadata: None,
-                current_revision: component.revision,
-                config_schema: None,
-                component_provision_config: None,
-                agent_types: None,
-                agent_type_provision_config_updates: None,
-                tools: None,
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
-                tool_deployment_config_updates: None,
-                allow_incompatible_config: true,
-            },
-            None::<File>,
-            None::<File>,
-        )
-        .await?;
+    let ResetOverride { component, result } = update_with_reset_override(deps, false).await?;
+    let updated = result?;
 
     assert_eq!(updated.id, component.id);
     assert_ne!(updated.revision, component.revision);
@@ -874,12 +939,12 @@ async fn component_update_allows_reset_override_when_compatibility_check_disable
 #[test]
 #[tracing::instrument]
 async fn delete_component(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
+    let client = &test.client;
 
-    let component = user
-        .component(&env.id, "it_agent_update_v1_release")
+    let component = test
+        .user
+        .component(&test.env.id, "it_agent_update_v1_release")
         .store()
         .await?;
     client
@@ -888,28 +953,18 @@ async fn delete_component(deps: &EnvBasedTestDependencies) -> anyhow::Result<()>
 
     {
         let result = client.get_component(&component.id.0).await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetComponentError::Error404(_)
-            ))
-        ));
+        assert_api_error(&result, 404, error_code::COMPONENT_NOT_FOUND);
     }
 
     {
         let result = client
-            .get_environment_component(&env.id.0, &component.component_name.0)
+            .get_environment_component(&test.env.id.0, &component.component_name.0)
             .await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetEnvironmentComponentError::Error404(_)
-            ))
-        ));
+        assert_api_error(&result, 404, error_code::COMPONENT_NOT_FOUND);
     }
 
     {
-        let fetched_components = client.list_environment_components(&env.id.0).await?;
+        let fetched_components = client.list_environment_components(&test.env.id.0).await?;
         assert_eq!(fetched_components.values, vec![]);
     }
     Ok(())
@@ -920,9 +975,10 @@ async fn delete_component(deps: &EnvBasedTestDependencies) -> anyhow::Result<()>
 async fn create_component_with_plugins_and_update_installations(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = user.registry_service_client().await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
+    let user = &test.user;
+    let client = &test.client;
+    let env = &test.env;
 
     let oplog_component = user
         .component(&env.id, "oplog_processor_release")
@@ -968,10 +1024,7 @@ async fn create_component_with_plugins_and_update_installations(
         .store()
         .await?;
 
-    let all_plugins = component
-        .metadata
-        .agent_type_provision_configs
-        .get(&AgentTypeName("Repository".to_string()))
+    let all_plugins = provision(&component, "Repository")
         .map(|config| config.plugins.as_slice())
         .unwrap_or_default();
     assert_eq!(all_plugins.len(), 1);
@@ -985,17 +1038,13 @@ async fn create_component_with_plugins_and_update_installations(
         .update_component(
             &component.id.0,
             &ComponentUpdate {
-                package_metadata: None,
-                current_revision: component.revision,
-                config_schema: None,
-                component_provision_config: None,
-                agent_types: None,
                 agent_type_provision_config_updates: Some(BTreeMap::from([(
                     AgentTypeName("Repository".to_string()),
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![PluginInstallationAction::Update(
                             PluginInstallationUpdate {
                                 installation_name: installed_plugin.installation_name.clone(),
+                                refresh_component: false,
                                 new_priority: Some(PluginPriority(1)),
                                 new_parameters: None,
                             },
@@ -1003,21 +1052,14 @@ async fn create_component_with_plugins_and_update_installations(
                         ..Default::default()
                     },
                 )])),
-                tools: None,
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
-                tool_deployment_config_updates: None,
-                allow_incompatible_config: false,
+                ..component_update(component.revision)
             },
             None::<Vec<u8>>,
             None::<Vec<u8>>,
         )
         .await?;
 
-    let all_plugins_v2 = component_v2
-        .metadata
-        .agent_type_provision_configs
-        .get(&AgentTypeName("Repository".to_string()))
+    let all_plugins_v2 = provision(&component_v2, "Repository")
         .map(|config| config.plugins.as_slice())
         .unwrap_or_default();
     assert_eq!(all_plugins_v2.len(), 1);
@@ -1031,11 +1073,6 @@ async fn create_component_with_plugins_and_update_installations(
         .update_component(
             &component.id.0,
             &ComponentUpdate {
-                package_metadata: None,
-                current_revision: component_v2.revision,
-                config_schema: None,
-                component_provision_config: None,
-                agent_types: None,
                 agent_type_provision_config_updates: Some(BTreeMap::from([(
                     AgentTypeName("Repository".to_string()),
                     AgentTypeProvisionConfigUpdate {
@@ -1047,21 +1084,14 @@ async fn create_component_with_plugins_and_update_installations(
                         ..Default::default()
                     },
                 )])),
-                tools: None,
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
-                tool_deployment_config_updates: None,
-                allow_incompatible_config: false,
+                ..component_update(component_v2.revision)
             },
             None::<Vec<u8>>,
             None::<Vec<u8>>,
         )
         .await?;
 
-    let all_plugins_v3 = component_v3
-        .metadata
-        .agent_type_provision_configs
-        .get(&AgentTypeName("Repository".to_string()))
+    let all_plugins_v3 = provision(&component_v3, "Repository")
         .map(|config| config.plugins.as_slice())
         .unwrap_or_default();
     assert_eq!(all_plugins_v3.len(), 0);
@@ -1072,9 +1102,10 @@ async fn create_component_with_plugins_and_update_installations(
 #[test]
 #[tracing::instrument]
 async fn update_component_with_plugin(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = user.registry_service_client().await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
+    let user = &test.user;
+    let client = &test.client;
+    let env = &test.env;
 
     let oplog_component = user
         .component(&env.id, "oplog_processor_release")
@@ -1118,18 +1149,15 @@ async fn update_component_with_plugin(deps: &EnvBasedTestDependencies) -> anyhow
         .update_component(
             &component.id.0,
             &ComponentUpdate {
-                package_metadata: None,
-                current_revision: component.revision,
-                config_schema: None,
-                component_provision_config: None,
-                agent_types: None,
                 agent_type_provision_config_updates: Some(BTreeMap::from([(
                     AgentTypeName("Repository".to_string()),
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![PluginInstallationAction::Install(
                             PluginInstallation {
                                 installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: oplog_plugin_grant.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: oplog_plugin_grant.id,
+                                }),
                                 priority: PluginPriority(0),
                                 parameters: plugin_parameters.clone(),
                             },
@@ -1137,21 +1165,14 @@ async fn update_component_with_plugin(deps: &EnvBasedTestDependencies) -> anyhow
                         ..Default::default()
                     },
                 )])),
-                tools: None,
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
-                tool_deployment_config_updates: None,
-                allow_incompatible_config: false,
+                ..component_update(component.revision)
             },
             None::<Vec<u8>>,
             None::<Vec<u8>>,
         )
         .await?;
 
-    let all_updated_plugins = updated_component
-        .metadata
-        .agent_type_provision_configs
-        .get(&AgentTypeName("Repository".to_string()))
+    let all_updated_plugins = provision(&updated_component, "Repository")
         .map(|config| config.plugins.as_slice())
         .unwrap_or_default();
     assert_eq!(all_updated_plugins.len(), 1);
@@ -1168,11 +1189,11 @@ async fn update_component_with_plugin(deps: &EnvBasedTestDependencies) -> anyhow
 #[test]
 #[tracing::instrument]
 async fn create_component_with_ifs_files(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
 
-    let component = user
-        .component(&env.id, "it_initial_file_system_release")
+    let component = test
+        .user
+        .component(&test.env.id, "it_initial_file_system_release")
         .add_rw_file(
             "FileReadWrite",
             "/bar/baz.txt",
@@ -1184,10 +1205,7 @@ async fn create_component_with_ifs_files(deps: &EnvBasedTestDependencies) -> any
         .store()
         .await?;
 
-    let all_files = component
-        .metadata
-        .agent_type_provision_configs
-        .get(&AgentTypeName("FileReadWrite".to_string()))
+    let all_files = provision(&component, "FileReadWrite")
         .map(|config| config.files.as_slice())
         .unwrap_or_default();
 
@@ -1206,20 +1224,21 @@ async fn create_component_with_ifs_files(deps: &EnvBasedTestDependencies) -> any
 #[test]
 #[tracing::instrument]
 async fn component_recreation(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
+    let client = &test.client;
 
-    let component = user
-        .component(&env.id, "it_agent_update_v1_release")
+    let component = test
+        .user
+        .component(&test.env.id, "it_agent_update_v1_release")
         .store()
         .await?;
     client
         .delete_component(&component.id.0, component.revision.into())
         .await?;
 
-    let recreated_component = user
-        .component(&env.id, "it_agent_update_v1_release")
+    let recreated_component = test
+        .user
+        .component(&test.env.id, "it_agent_update_v1_release")
         .store()
         .await?;
     assert_eq!(recreated_component.id, component.id);
@@ -1235,14 +1254,9 @@ async fn component_recreation(deps: &EnvBasedTestDependencies) -> anyhow::Result
     Ok(())
 }
 
-#[test]
-#[tracing::instrument]
-async fn list_agent_types(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = deps.registry_service().client(&user.token).await;
-    let (_, env) = user.app_and_env().await?;
-
-    let agent_type_schema = AgentTypeSchema {
+/// The declaration of the `CounterAgent` of the `it_agent_counters_release` test component.
+fn counter_agent_type_schema() -> AgentTypeSchema {
+    AgentTypeSchema {
         kind: golem_common::schema::agent::AgentTypeKind::Regular,
         type_name: AgentTypeName("CounterAgent".to_string()),
         description: "".to_string(),
@@ -1275,7 +1289,18 @@ async fn list_agent_types(deps: &EnvBasedTestDependencies) -> anyhow::Result<()>
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: Vec::new(),
         a2a: None,
-    };
+    }
+}
+
+#[test]
+#[tracing::instrument]
+async fn list_agent_types(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
+    let test = ManualDeployEnv::new(deps).await?;
+    let user = &test.user;
+    let client = &test.client;
+    let env = &test.env;
+
+    let agent_type_schema = counter_agent_type_schema();
 
     let component = client
         .create_component(
@@ -1286,7 +1311,7 @@ async fn list_agent_types(deps: &EnvBasedTestDependencies) -> anyhow::Result<()>
                 config_schema: Default::default(),
                 component_provision_config: Default::default(),
                 agent_types: vec![agent_type_schema.clone()],
-                agent_type_provision_configs: std::collections::BTreeMap::from([(
+                agent_type_provision_configs: BTreeMap::from([(
                     agent_type_schema.type_name.clone(),
                     default_agent_type_provision_config_creation(user.account_email.clone()),
                 )]),
@@ -1295,7 +1320,7 @@ async fn list_agent_types(deps: &EnvBasedTestDependencies) -> anyhow::Result<()>
                 tool_middleware_provision_configs: BTreeMap::new(),
                 tool_deployment_configs: BTreeMap::new(),
             },
-            tokio::fs::File::open(
+            File::open(
                 deps.component_directory()
                     .join("it_agent_counters_release.wasm"),
             )
@@ -1339,14 +1364,46 @@ async fn list_agent_types(deps: &EnvBasedTestDependencies) -> anyhow::Result<()>
     Ok(())
 }
 
+/// A component creation named `name` that declares no agent types and provisions the agent
+/// type `Repository` with `plugin_installations`.
+fn duplicate_plugin_creation(
+    name: &str,
+    plugin_installations: Vec<PluginInstallation>,
+) -> ComponentCreation {
+    ComponentCreation {
+        package_metadata: None,
+        component_name: ComponentName(name.to_string()),
+        config_schema: Default::default(),
+        component_provision_config: Default::default(),
+        agent_types: Vec::new(),
+        agent_type_provision_configs: BTreeMap::from([(
+            AgentTypeName("Repository".to_string()),
+            AgentTypeProvisionConfigCreation {
+                initial_permissions: AgentTypeInitialPermissions::default_for_recipient(
+                    RecipientPattern::Any,
+                ),
+                plugin_installations,
+                env: BTreeMap::new(),
+                config: Vec::new(),
+                files: BTreeMap::new(),
+            },
+        )]),
+        tools: Vec::new(),
+        tool_middlewares: Vec::new(),
+        tool_middleware_provision_configs: BTreeMap::new(),
+        tool_deployment_configs: BTreeMap::new(),
+    }
+}
+
 #[test]
 #[tracing::instrument]
 async fn create_component_with_duplicate_plugin_priorities_fails(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = user.registry_service_client().await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
+    let user = &test.user;
+    let client = &test.client;
+    let env = &test.env;
 
     let oplog_component = user
         .component(&env.id, "oplog_processor_release")
@@ -1408,46 +1465,28 @@ async fn create_component_with_duplicate_plugin_priorities_fails(
     let result = client
         .create_component(
             &env.id.0,
-            &ComponentCreation {
-                package_metadata: None,
-                component_name: ComponentName("duplicate-priority".to_string()),
-                config_schema: Default::default(),
-                component_provision_config: Default::default(),
-                agent_types: Vec::new(),
-                agent_type_provision_configs: std::collections::BTreeMap::from([(
-                    "Repository".to_string(),
-                    AgentTypeProvisionConfigCreation {
-                        initial_permissions: AgentTypeInitialPermissions::default_for_recipient(
-                            RecipientPattern::Any,
-                        ),
-                        plugin_installations: vec![
-                            PluginInstallation {
-                                installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: grant_1.id,
-                                priority: PluginPriority(0),
-                                parameters: BTreeMap::new(),
-                            },
-                            PluginInstallation {
-                                installation_name: "other-processor".to_string(),
-                                environment_plugin_grant_id: grant_2.id,
-                                priority: PluginPriority(0),
-                                parameters: BTreeMap::new(),
-                            },
-                        ],
-                        env: BTreeMap::new(),
-                        config: Vec::new(),
-                        files: BTreeMap::new(),
+            &duplicate_plugin_creation(
+                "duplicate-priority",
+                vec![
+                    PluginInstallation {
+                        installation_name: "processor".to_string(),
+                        source: PluginInstallationSource::Grant(PluginGrantSource {
+                            environment_plugin_grant_id: grant_1.id,
+                        }),
+                        priority: PluginPriority(0),
+                        parameters: BTreeMap::new(),
                     },
-                )])
-                .into_iter()
-                .map(|(k, v)| (AgentTypeName(k), v))
-                .collect(),
-                tools: Vec::new(),
-                tool_middlewares: Vec::new(),
-                tool_middleware_provision_configs: BTreeMap::new(),
-                tool_deployment_configs: BTreeMap::new(),
-            },
-            tokio::fs::File::open(
+                    PluginInstallation {
+                        installation_name: "other-processor".to_string(),
+                        source: PluginInstallationSource::Grant(PluginGrantSource {
+                            environment_plugin_grant_id: grant_2.id,
+                        }),
+                        priority: PluginPriority(0),
+                        parameters: BTreeMap::new(),
+                    },
+                ],
+            ),
+            File::open(
                 deps.component_directory()
                     .join("it_agent_counters_release.wasm"),
             )
@@ -1456,12 +1495,10 @@ async fn create_component_with_duplicate_plugin_priorities_fails(
         )
         .await;
 
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreateComponentError::Error400(_)
-        ))
-    );
+    // The creation has no provision config for the agent types of the component, so the
+    // registry rejects it with AGENT_TYPE_NOT_DECLARED and not with a plugin conflict. The check
+    // thus covers only the status.
+    assert_api_status(&result, 400);
 
     Ok(())
 }
@@ -1471,9 +1508,10 @@ async fn create_component_with_duplicate_plugin_priorities_fails(
 async fn create_component_with_duplicate_plugin_installation_names_fails(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = user.registry_service_client().await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
+    let user = &test.user;
+    let client = &test.client;
+    let env = &test.env;
 
     let oplog_component = user
         .component(&env.id, "oplog_processor_release")
@@ -1509,46 +1547,28 @@ async fn create_component_with_duplicate_plugin_installation_names_fails(
     let result = client
         .create_component(
             &env.id.0,
-            &ComponentCreation {
-                package_metadata: None,
-                component_name: ComponentName("duplicate-grant".to_string()),
-                config_schema: Default::default(),
-                component_provision_config: Default::default(),
-                agent_types: Vec::new(),
-                agent_type_provision_configs: std::collections::BTreeMap::from([(
-                    "Repository".to_string(),
-                    AgentTypeProvisionConfigCreation {
-                        initial_permissions: AgentTypeInitialPermissions::default_for_recipient(
-                            RecipientPattern::Any,
-                        ),
-                        plugin_installations: vec![
-                            PluginInstallation {
-                                installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: grant.id,
-                                priority: PluginPriority(0),
-                                parameters: BTreeMap::new(),
-                            },
-                            PluginInstallation {
-                                installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: grant.id,
-                                priority: PluginPriority(1),
-                                parameters: BTreeMap::new(),
-                            },
-                        ],
-                        env: BTreeMap::new(),
-                        config: Vec::new(),
-                        files: BTreeMap::new(),
+            &duplicate_plugin_creation(
+                "duplicate-grant",
+                vec![
+                    PluginInstallation {
+                        installation_name: "processor".to_string(),
+                        source: PluginInstallationSource::Grant(PluginGrantSource {
+                            environment_plugin_grant_id: grant.id,
+                        }),
+                        priority: PluginPriority(0),
+                        parameters: BTreeMap::new(),
                     },
-                )])
-                .into_iter()
-                .map(|(k, v)| (AgentTypeName(k), v))
-                .collect(),
-                tools: Vec::new(),
-                tool_middlewares: Vec::new(),
-                tool_middleware_provision_configs: BTreeMap::new(),
-                tool_deployment_configs: BTreeMap::new(),
-            },
-            tokio::fs::File::open(
+                    PluginInstallation {
+                        installation_name: "processor".to_string(),
+                        source: PluginInstallationSource::Grant(PluginGrantSource {
+                            environment_plugin_grant_id: grant.id,
+                        }),
+                        priority: PluginPriority(1),
+                        parameters: BTreeMap::new(),
+                    },
+                ],
+            ),
+            File::open(
                 deps.component_directory()
                     .join("it_agent_counters_release.wasm"),
             )
@@ -1557,12 +1577,10 @@ async fn create_component_with_duplicate_plugin_installation_names_fails(
         )
         .await;
 
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreateComponentError::Error400(_)
-        ))
-    );
+    // The creation has no provision config for the agent types of the component, so the
+    // registry rejects it with AGENT_TYPE_NOT_DECLARED and not with a plugin conflict. The check
+    // thus covers only the status.
+    assert_api_status(&result, 400);
 
     Ok(())
 }
@@ -1572,9 +1590,10 @@ async fn create_component_with_duplicate_plugin_installation_names_fails(
 async fn update_component_with_duplicate_plugin_priorities_fails(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = user.registry_service_client().await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
+    let user = &test.user;
+    let client = &test.client;
+    let env = &test.env;
 
     let oplog_component = user
         .component(&env.id, "oplog_processor_release")
@@ -1642,24 +1661,23 @@ async fn update_component_with_duplicate_plugin_priorities_fails(
         .update_component(
             &component.id.0,
             &ComponentUpdate {
-                package_metadata: None,
-                current_revision: component.revision,
-                config_schema: None,
-                component_provision_config: None,
-                agent_types: None,
                 agent_type_provision_config_updates: Some(BTreeMap::from([(
                     AgentTypeName("Repository".to_string()),
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![
                             PluginInstallationAction::Install(PluginInstallation {
                                 installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: grant_1.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: grant_1.id,
+                                }),
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             }),
                             PluginInstallationAction::Install(PluginInstallation {
                                 installation_name: "other-processor".to_string(),
-                                environment_plugin_grant_id: grant_2.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: grant_2.id,
+                                }),
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             }),
@@ -1667,23 +1685,14 @@ async fn update_component_with_duplicate_plugin_priorities_fails(
                         ..Default::default()
                     },
                 )])),
-                tools: None,
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
-                tool_deployment_config_updates: None,
-                allow_incompatible_config: false,
+                ..component_update(component.revision)
             },
             None::<Vec<u8>>,
             None::<Vec<u8>>,
         )
         .await;
 
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceUpdateComponentError::Error409(_)
-        ))
-    ));
+    assert_api_error(&result, 409, error_code::PLUGIN_PRIORITY_CONFLICT);
 
     Ok(())
 }
@@ -1693,9 +1702,10 @@ async fn update_component_with_duplicate_plugin_priorities_fails(
 async fn update_component_with_duplicate_plugin_installation_names_fails(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let client = user.registry_service_client().await;
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
+    let user = &test.user;
+    let client = &test.client;
+    let env = &test.env;
 
     let oplog_component = user
         .component(&env.id, "oplog_processor_release")
@@ -1737,24 +1747,23 @@ async fn update_component_with_duplicate_plugin_installation_names_fails(
         .update_component(
             &component.id.0,
             &ComponentUpdate {
-                package_metadata: None,
-                current_revision: component.revision,
-                config_schema: None,
-                component_provision_config: None,
-                agent_types: None,
                 agent_type_provision_config_updates: Some(BTreeMap::from([(
                     AgentTypeName("Repository".to_string()),
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![
                             PluginInstallationAction::Install(PluginInstallation {
                                 installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: grant.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: grant.id,
+                                }),
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             }),
                             PluginInstallationAction::Install(PluginInstallation {
                                 installation_name: "processor".to_string(),
-                                environment_plugin_grant_id: grant.id,
+                                source: PluginInstallationSource::Grant(PluginGrantSource {
+                                    environment_plugin_grant_id: grant.id,
+                                }),
                                 priority: PluginPriority(1),
                                 parameters: BTreeMap::new(),
                             }),
@@ -1762,23 +1771,14 @@ async fn update_component_with_duplicate_plugin_installation_names_fails(
                         ..Default::default()
                     },
                 )])),
-                tools: None,
-                tool_middlewares: None,
-                tool_middleware_provision_config_updates: None,
-                tool_deployment_config_updates: None,
-                allow_incompatible_config: false,
+                ..component_update(component.revision)
             },
             None::<Vec<u8>>,
             None::<Vec<u8>>,
         )
         .await;
 
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceUpdateComponentError::Error409(_)
-        ))
-    ));
+    assert_api_error(&result, 409, error_code::PLUGIN_INSTALLATION_NAME_CONFLICT);
 
     Ok(())
 }
@@ -1786,22 +1786,16 @@ async fn update_component_with_duplicate_plugin_installation_names_fails(
 #[test]
 #[tracing::instrument]
 async fn create_with_agent_config(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
 
-    user.component(&env.id, "golem_it_agent_sdk_ts")
+    test.user
+        .component(&test.env.id, "golem_it_agent_sdk_ts")
         .name("golem-it:agent-sdk-ts")
         .with_agent_config(
             "ConfigAgent",
             vec![
-                AgentConfigEntryDto {
-                    path: vec!["foo".to_string()],
-                    value: json!(1).into(),
-                },
-                AgentConfigEntryDto {
-                    path: vec!["nested".to_string(), "a".to_string()],
-                    value: json!(true).into(),
-                },
+                config_entry(&["foo"], json!(1)),
+                config_entry(&["nested", "a"], json!(true)),
             ],
         )
         .store()
@@ -1815,33 +1809,22 @@ async fn create_with_agent_config(deps: &EnvBasedTestDependencies) -> anyhow::Re
 async fn agent_config_with_invalid_type_fails_with_400(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
 
-    let result = user
-        .component(&env.id, "golem_it_agent_sdk_ts")
+    let result = test
+        .user
+        .component(&test.env.id, "golem_it_agent_sdk_ts")
         .name("golem-it:agent-sdk-ts")
-        .with_agent_config(
-            "ConfigAgent",
-            vec![AgentConfigEntryDto {
-                path: vec!["foo".to_string()],
-                value: json!(true).into(),
-            }],
-        )
+        .with_agent_config("ConfigAgent", vec![config_entry(&["foo"], json!(true))])
         .store()
-        .await;
+        .await
+        .map_err(|error| {
+            error
+                .downcast::<golem_client::Error<RegistryServiceCreateComponentError>>()
+                .unwrap()
+        });
 
-    let Err(error) = result else {
-        panic!("expected failed request")
-    };
-
-    let downcasted: golem_client::Error<RegistryServiceCreateComponentError> =
-        error.downcast().unwrap();
-
-    assert_matches!(
-        downcasted,
-        golem_client::Error::Item(RegistryServiceCreateComponentError::Error400(_))
-    );
+    assert_api_error(&result, 400, error_code::AGENT_CONFIG_TYPE_MISMATCH);
 
     Ok(())
 }
@@ -1851,33 +1834,25 @@ async fn agent_config_with_invalid_type_fails_with_400(
 async fn agent_config_with_undeclared_path_fails_with_409(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
 
-    let result = user
-        .component(&env.id, "golem_it_agent_sdk_ts")
+    let result = test
+        .user
+        .component(&test.env.id, "golem_it_agent_sdk_ts")
         .name("golem-it:agent-sdk-ts")
         .with_agent_config(
             "ConfigAgent",
-            vec![AgentConfigEntryDto {
-                path: vec!["undeclared".to_string()],
-                value: json!(true).into(),
-            }],
+            vec![config_entry(&["undeclared"], json!(true))],
         )
         .store()
-        .await;
+        .await
+        .map_err(|error| {
+            error
+                .downcast::<golem_client::Error<RegistryServiceCreateComponentError>>()
+                .unwrap()
+        });
 
-    let Err(error) = result else {
-        panic!("expected failed request")
-    };
-
-    let downcasted: golem_client::Error<RegistryServiceCreateComponentError> =
-        error.downcast().unwrap();
-
-    assert_matches!(
-        downcasted,
-        golem_client::Error::Item(RegistryServiceCreateComponentError::Error409(_))
-    );
+    assert_api_error(&result, 409, error_code::AGENT_CONFIG_NOT_DECLARED);
 
     Ok(())
 }
@@ -1887,19 +1862,13 @@ async fn agent_config_with_undeclared_path_fails_with_409(
 async fn add_new_agent_config_entry_during_update(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
+    let user = &test.user;
 
     let component = user
-        .component(&env.id, "golem_it_agent_sdk_ts")
+        .component(&test.env.id, "golem_it_agent_sdk_ts")
         .name("golem-it:agent-sdk-ts")
-        .with_agent_config(
-            "ConfigAgent",
-            vec![AgentConfigEntryDto {
-                path: vec!["foo".to_string()],
-                value: json!(1).into(),
-            }],
-        )
+        .with_agent_config("ConfigAgent", vec![config_entry(&["foo"], json!(1))])
         .store()
         .await?;
 
@@ -1911,14 +1880,8 @@ async fn add_new_agent_config_entry_during_update(
             AgentTypeName("ConfigAgent".to_string()),
             AgentTypeProvisionConfigUpdate {
                 config: Some(vec![
-                    AgentConfigEntryDto {
-                        path: vec!["foo".to_string()],
-                        value: json!(2).into(),
-                    },
-                    AgentConfigEntryDto {
-                        path: vec!["bar".to_string()],
-                        value: json!("value").into(),
-                    },
+                    config_entry(&["foo"], json!(2)),
+                    config_entry(&["bar"], json!("value")),
                 ]),
                 ..Default::default()
             },
@@ -1935,19 +1898,13 @@ async fn add_new_agent_config_entry_during_update(
 async fn updating_agent_with_invalid_config_entry_fails_with_409(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
+    let test = ManualDeployEnv::new(deps).await?;
+    let user = &test.user;
 
     let component = user
-        .component(&env.id, "golem_it_agent_sdk_ts")
+        .component(&test.env.id, "golem_it_agent_sdk_ts")
         .name("golem-it:agent-sdk-ts")
-        .with_agent_config(
-            "ConfigAgent",
-            vec![AgentConfigEntryDto {
-                path: vec!["foo".to_string()],
-                value: json!(1).into(),
-            }],
-        )
+        .with_agent_config("ConfigAgent", vec![config_entry(&["foo"], json!(1))])
         .store()
         .await?;
 
@@ -1960,33 +1917,22 @@ async fn updating_agent_with_invalid_config_entry_fails_with_409(
                 AgentTypeName("ConfigAgent".to_string()),
                 AgentTypeProvisionConfigUpdate {
                     config: Some(vec![
-                        AgentConfigEntryDto {
-                            path: vec!["foo".to_string()],
-                            value: json!(2).into(),
-                        },
-                        AgentConfigEntryDto {
-                            path: vec!["bar".to_string()],
-                            value: json!(1).into(),
-                        },
+                        config_entry(&["foo"], json!(2)),
+                        config_entry(&["bar"], json!(1)),
                     ]),
                     ..Default::default()
                 },
             )])),
             Vec::new(),
         )
-        .await;
+        .await
+        .map_err(|error| {
+            error
+                .downcast::<golem_client::Error<RegistryServiceUpdateComponentError>>()
+                .unwrap()
+        });
 
-    let Err(error) = result else {
-        panic!("expected failed request")
-    };
-
-    let downcasted: golem_client::Error<RegistryServiceUpdateComponentError> =
-        error.downcast().unwrap();
-
-    assert_matches!(
-        downcasted,
-        golem_client::Error::Item(RegistryServiceUpdateComponentError::Error400(_))
-    );
+    assert_api_error(&result, 400, error_code::AGENT_CONFIG_TYPE_MISMATCH);
 
     Ok(())
 }

@@ -387,6 +387,9 @@ impl From<WorkerExecutorError> for ApiEndpointError {
             WorkerExecutorError::AgentKeyCollision { .. } => {
                 Self::conflict(api::error_code::AGENT_KEY_COLLISION, error)
             }
+            WorkerExecutorError::AgentNeverLive { .. } => {
+                Self::conflict(api::error_code::AGENT_NEVER_LIVE, error)
+            }
             WorkerExecutorError::CreateIdempotencyKeyConflict { .. } => {
                 Self::unprocessable_entity(api::error_code::CREATE_IDEMPOTENCY_KEY_CONFLICT, error)
             }
@@ -690,6 +693,11 @@ mod tests {
                 WorkerExecutorError::CreateIdempotencyKeyConflict { agent_id },
                 StatusCode::UNPROCESSABLE_ENTITY,
                 api::error_code::CREATE_IDEMPOTENCY_KEY_CONFLICT,
+            ),
+            (
+                WorkerExecutorError::AgentNeverLive { agent_id },
+                StatusCode::CONFLICT,
+                api::error_code::AGENT_NEVER_LIVE,
             ),
         ] {
             let encoded = WorkerExecutionError::from(error).encode_to_vec();

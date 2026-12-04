@@ -130,15 +130,17 @@ async fn test_go_principal() {
     assert!(oplog.success_or_dump());
     let text = oplog.stdout_text();
     for expected in [
-        "original caller:   account (",
-        "immediate caller:  account (",
-        "immediate caller:  agent (",
+        "original caller:   account ",
+        "immediate caller:  account ",
+        "immediate caller:  agent RelayAgent ",
         "tokens:            none",
     ] {
         assert!(text.contains(expected), "{expected} in {text}");
     }
+    assert!(!text.contains("account ("), "{text}");
+    assert!(text.contains(" (env "), "{text}");
     // No agent is the original caller: a relayed call keeps the caller that started the chain.
-    assert!(!text.contains("original caller:   agent ("), "{text}");
+    assert!(!text.contains("original caller:   agent "), "{text}");
     assert!(!text.contains("claims:"), "{text}");
 
     let json = ctx

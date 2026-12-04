@@ -53,6 +53,9 @@ use golem_api_grpc::proto::golem::registry::v1::{
     revoke_card_response, update_worker_connection_limit_response,
 };
 use golem_api_grpc::proto::golem::registry::v1::{
+    GetEnvironmentOwnerRequest, get_environment_owner_response,
+};
+use golem_api_grpc::proto::golem::registry::v1::{
     GetGolemIssuerRequest, ResolveAgentTypeNameRequest, ResolveToolTypeIdRequest,
     get_golem_issuer_response, resolve_agent_type_name_response, resolve_tool_type_id_response,
 };
@@ -70,6 +73,7 @@ use golem_common::model::agent_secret::{
 };
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::auth::TokenSecret;
+use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{CardId, CardManagedByRuntimeDerived, StoredCard};
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::deployment::{CurrentDeploymentRevision, DeploymentRevision};
@@ -437,6 +441,17 @@ pub trait RegistryService: Send + Sync {
         &self,
         environment_id: EnvironmentId,
     ) -> Result<EnvironmentState, RegistryServiceError>;
+
+    /// Uncached ownership metadata for subsequent resource-scoped authorization.
+    /// A rename may race the authorization, as with other metadata-based permission targets.
+    async fn get_environment_owner(
+        &self,
+        _environment_id: EnvironmentId,
+    ) -> Result<EnvironmentOwnerPattern, RegistryServiceError> {
+        Err(RegistryServiceError::internal_client_error(
+            "get_environment_owner is not supported by this registry service",
+        ))
+    }
 
     async fn get_agent_secret_revision(
         &self,
@@ -1749,6 +1764,33 @@ impl RegistryService for GrpcRegistryService {
                 Ok(converted)
             }
             Some(get_current_environment_state_response::Result::Error(error)) => Err(error.into()),
+        }
+    }
+
+    async fn get_environment_owner(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<EnvironmentOwnerPattern, RegistryServiceError> {
+        let response = self
+            .client
+            .call("get_environment_owner", move |client| {
+                Box::pin(client.get_environment_owner(GetEnvironmentOwnerRequest {
+                    environment_id: Some(environment_id.into()),
+                }))
+            })
+            .await?
+            .into_inner();
+
+        match response.result {
+            None => Err(RegistryServiceError::empty_response()),
+            Some(get_environment_owner_response::Result::Success(payload)) => {
+                Ok(EnvironmentOwnerPattern::Environment {
+                    account: payload.account.into(),
+                    application: payload.application.try_into()?,
+                    environment: payload.environment.try_into()?,
+                })
+            }
+            Some(get_environment_owner_response::Result::Error(error)) => Err(error.into()),
         }
     }
 

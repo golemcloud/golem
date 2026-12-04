@@ -97,10 +97,15 @@ declare module 'agent-guest' {
    */
   export namespace saveSnapshot {
     /**
-     * Saves the component's state into a user-defined snapshot
+     * Saves the component's state into a user-defined snapshot.
+     * An error declines the snapshot. Automatic snapshotting skips a decline without restarting
+     * the agent and tries again at the next due point. A manual snapshot-based update fails with
+     * the message. A trap or host error is a failure, not a decline.
+     * @throws string
      */
     export function save(): Promise<Snapshot>;
     export type Snapshot = golemApi150Host.Snapshot;
+    export type Result<T, E> = { tag: 'ok', val: T } | { tag: 'err', val: E };
   }
   /**
    * Interface providing user-defined snapshotting capability. This can be used to perform manual update of agents

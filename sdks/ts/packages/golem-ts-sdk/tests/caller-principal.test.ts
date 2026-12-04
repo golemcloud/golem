@@ -94,23 +94,32 @@ describe('callers read from the invocation context', () => {
     ]);
   });
 
-  it('reads the host only when the caller is first used', async () => {
+  it('reads the host once per invocation, when the invocation starts', async () => {
     const sdk = await import('../src');
     sdk
       .defineAgent({
-        name: 'LazyCallerProbe',
+        name: 'EagerCallerProbe',
         id: {},
         methods: { ignore: sdk.method({ input: {}, returns: z.void() }) },
       })
-      .implement({ init: () => ({}), methods: { ignore() {} } });
-    selectSelfAgent('LazyCallerProbe');
+      .implement({
+        init: () => ({}),
+        methods: {
+          ignore(_input, ctx) {
+            void ctx.caller;
+            void ctx.caller;
+          },
+        },
+      });
+    selectSelfAgent('EagerCallerProbe');
 
     const invocationContext = await import('golem:agent/invocation-context@2.0.0');
     const caller = vi.mocked(invocationContext.caller);
     caller.mockClear();
-    await sdk.golemAgent200Guest.initialize('LazyCallerProbe', input);
+    await sdk.golemAgent200Guest.initialize('EagerCallerProbe', input);
+    expect(caller).toHaveBeenCalledTimes(1);
     await sdk.golemAgent200Guest.invoke('ignore', input);
-    expect(caller).not.toHaveBeenCalled();
+    expect(caller).toHaveBeenCalledTimes(2);
   });
 });
 

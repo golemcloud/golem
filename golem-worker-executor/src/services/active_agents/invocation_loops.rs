@@ -144,11 +144,6 @@ impl InvocationLoops {
         })
     }
 
-    /// The token that is cancelled when the owning executor shuts down.
-    pub(crate) fn shutdown_token(&self) -> CancellationToken {
-        self.shutdown_token.clone()
-    }
-
     /// Whether the owning executor has been shut down. Once true, no new loop makes progress and
     /// [`Self::wait_for_exit`] resolves as soon as the already running ones have exited.
     pub fn is_shut_down(&self) -> bool {

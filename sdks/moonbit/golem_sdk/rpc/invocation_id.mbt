@@ -2,10 +2,11 @@
 /// Identifies one invocation: the ID of the agent and the UUID of the
 /// invocation. `Show` and `InvocationId::to_string` print
 /// `<agent-id>.<uuid>`, where both parts are UUIDs.
+#derive(Debug, Eq, Hash)
 pub struct InvocationId {
   agent_id : @schema.AgentId
   uuid : @schema.Uuid
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 pub extend InvocationId with Debug::{to_repr}
@@ -20,9 +21,10 @@ pub extend InvocationId with Hash::{hash, hash_combine}
 pub extend InvocationId with Show::{output}
 
 ///|
+#derive(Debug, Eq)
 pub suberror InvocationIdParseError {
   InvocationIdParseError(String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend InvocationIdParseError with Debug::{to_repr}

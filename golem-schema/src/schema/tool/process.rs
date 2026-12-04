@@ -269,8 +269,9 @@ mod tests {
             SchemaValue::Record {
                 fields: vec![SchemaValue::Secret(SecretValuePayload {
                     secret_id: uuid::Uuid::nil(),
+                    environment_id: uuid::Uuid::nil().into(),
+                    owner: crate::schema::schema_value::SecretOwner::Environment,
                     config_key: Some(vec!["private-key".into()]),
-                    version: 0,
                     resolved_at: jiff::Timestamp::UNIX_EPOCH,
                     category: None,
                 })],

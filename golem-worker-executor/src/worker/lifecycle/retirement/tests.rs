@@ -26,12 +26,35 @@ fn paused_runtime() -> tokio::runtime::Runtime {
 }
 
 #[test]
-fn a_failed_retirement_is_tried_again_until_it_succeeds() {
+fn a_deleted_environment_retirement_is_tried_again_only_while_a_retry_can_succeed() {
+    // (the try failed, the shard is lost, the generation is cached, its cleanup failed)
+    let cases = [
+        ((true, false, true, false), true),
+        ((false, false, true, false), false),
+        ((true, true, true, false), false),
+        ((true, false, false, false), false),
+        ((true, false, true, true), false),
+        ((false, false, true, true), false),
+    ];
+
+    cases
+        .into_iter()
+        .for_each(|((failed, lost, cached, cleanup_failed), expected)| {
+            assert_eq!(
+                must_retry(failed, lost, cached, cleanup_failed),
+                expected,
+                "failed {failed}, lost {lost}, cached {cached}, cleanup failed {cleanup_failed}"
+            )
+        });
+}
+
+#[test]
+fn the_retry_loop_runs_until_an_attempt_needs_no_retry() {
     paused_runtime().block_on(async {
         let attempts = Arc::new(AtomicUsize::new(0));
         let started = tokio::time::Instant::now();
 
-        retry_while_failing(CancellationToken::new(), {
+        retry_while(CancellationToken::new(), {
             let attempts = attempts.clone();
             move || {
                 let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
@@ -43,7 +66,7 @@ fn a_failed_retirement_is_tried_again_until_it_succeeds() {
         assert_eq!(
             attempts.load(Ordering::SeqCst),
             3,
-            "the retries end at the first success"
+            "the retry loop ends at the first attempt that needs no retry"
         );
         assert_eq!(
             started.elapsed(),
@@ -54,7 +77,7 @@ fn a_failed_retirement_is_tried_again_until_it_succeeds() {
 }
 
 #[test]
-fn the_retry_delay_stops_growing_at_30_seconds() {
+fn the_retry_loop_delay_stops_growing_at_30_seconds() {
     let delays: Vec<Duration> = deleted_environment_retry_delays().take(11).collect();
 
     assert_eq!(delays[0], Duration::from_millis(100));
@@ -64,11 +87,11 @@ fn the_retry_delay_stops_growing_at_30_seconds() {
 }
 
 #[test]
-fn the_retries_stop_when_the_executor_stops() {
+fn the_retry_loop_stops_when_the_executor_stops() {
     paused_runtime().block_on(async {
         let attempts = Arc::new(AtomicUsize::new(0));
         let shutdown = CancellationToken::new();
-        let retries = tokio::spawn(retry_while_failing(shutdown.clone(), {
+        let retries = tokio::spawn(retry_while(shutdown.clone(), {
             let attempts = attempts.clone();
             move || {
                 attempts.fetch_add(1, Ordering::SeqCst);
@@ -92,4 +115,60 @@ fn the_retries_stop_when_the_executor_stops() {
             "no retry runs after the executor stops"
         );
     });
+}
+
+#[test]
+fn a_retry_replaces_a_failed_stop_and_a_shared_call_keeps_it() {
+    let stop = |result: Result<(), WorkerExecutorError>| -> RetirementStop {
+        futures::future::ready(result).boxed().shared()
+    };
+    // (request, whether it starts a new stop, whether the stop it awaits succeeds)
+    let cases = [
+        ("RetryFailed", StopRequest::RetryFailed, true, true),
+        ("Share", StopRequest::Share, false, false),
+    ];
+
+    cases
+        .into_iter()
+        .for_each(|(name, request, starts, succeeds)| {
+            let failed = stop(Err(WorkerExecutorError::runtime("the first stop failed")));
+            assert!(
+                failed
+                    .clone()
+                    .now_or_never()
+                    .is_some_and(|result| result.is_err()),
+                "the stop in the slot failed"
+            );
+            let retirement = OwnerRetirement {
+                kind: InterruptKind::Interrupt(Timestamp::now_utc()),
+                stop: std::sync::Mutex::new(Some(failed)),
+            };
+            let mut started = false;
+
+            let result = retirement
+                .stop_to_await(request, || {
+                    started = true;
+                    stop(Ok(()))
+                })
+                .now_or_never()
+                .expect("the stop is ready");
+
+            assert_eq!(
+                started, starts,
+                "{name} starts a new stop after a failed one"
+            );
+            assert_eq!(
+                result.is_ok(),
+                succeeds,
+                "{name} awaits a stop that succeeds"
+            );
+            assert_eq!(
+                retirement
+                    .current_stop()
+                    .and_then(|stop| stop.now_or_never())
+                    .map(|result| result.is_ok()),
+                Some(succeeds),
+                "{name} leaves the stop it awaits in the slot"
+            );
+        });
 }

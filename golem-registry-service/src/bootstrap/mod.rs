@@ -55,6 +55,7 @@ use crate::repo::tool_middleware_release::{
     DbToolMiddlewareReleaseRepo, ToolMiddlewareReleaseRepo,
 };
 use crate::repo::tool_release::{DbToolReleaseRepo, ToolReleaseRepo};
+use crate::repo::volume::{DbVolumeRepo, LoggedVolumeRepo, VolumeRepo};
 use crate::services::account::AccountService;
 use crate::services::account_resource_override::AccountResourceOverrideService;
 use crate::services::account_usage::AccountUsageService;
@@ -94,6 +95,7 @@ use crate::services::security_scheme::SecuritySchemeService;
 use crate::services::token::TokenService;
 use crate::services::tool_middleware_release::ToolMiddlewareReleaseService;
 use crate::services::tool_release::ToolReleaseService;
+use crate::services::volume::VolumeService;
 use crate::startup::StartupProgress;
 use anyhow::{Context, anyhow};
 use golem_common::IntoAnyhow;
@@ -155,6 +157,7 @@ pub struct Services {
     pub plugin_registration_service: Arc<PluginRegistrationService>,
     pub resource_definition_service: Arc<ResourceDefinitionService>,
     pub retry_policy_service: Arc<RetryPolicyService>,
+    pub volume_service: Arc<VolumeService>,
     pub reports_service: Arc<ReportsService>,
     pub security_scheme_service: Arc<SecuritySchemeService>,
     pub token_service: Arc<TokenService>,
@@ -189,6 +192,7 @@ struct Repos {
     plugin_repo: Arc<dyn PluginRepo>,
     resource_definition_repo: Arc<dyn ResourceDefinitionRepo>,
     retry_policy_repo: Arc<dyn RetryPolicyRepo>,
+    volume_repo: Arc<dyn VolumeRepo>,
     reports_repo: Arc<dyn ReportRepo>,
     security_scheme_repo: Arc<dyn SecuritySchemeRepo>,
     token_repo: Arc<dyn TokenRepo>,
@@ -551,6 +555,10 @@ impl Services {
             environment_service.clone(),
             registry_change_notifier.clone(),
         ));
+        let volume_service = Arc::new(VolumeService::new(
+            repos.volume_repo,
+            environment_service.clone(),
+        ));
 
         let deployment_write_service = Arc::new(DeploymentWriteService::new(
             environment_service.clone(),
@@ -687,6 +695,7 @@ impl Services {
             registry_change_repo: repos.registry_change_repo,
             resource_definition_service,
             retry_policy_service,
+            volume_service,
             deployment_service,
             deployment_write_service,
             domain_registration_service,
@@ -799,6 +808,7 @@ async fn make_repos(
                 plugin_repo,
                 resource_definition_repo,
                 retry_policy_repo,
+                volume_repo: Arc::new(LoggedVolumeRepo::new(DbVolumeRepo::new(db_pool.clone()))),
                 reports_repo,
                 security_scheme_repo,
                 token_repo,
@@ -882,6 +892,7 @@ async fn make_repos(
                 plugin_repo,
                 resource_definition_repo,
                 retry_policy_repo,
+                volume_repo: Arc::new(LoggedVolumeRepo::new(DbVolumeRepo::new(db_pool.clone()))),
                 reports_repo,
                 security_scheme_repo,
                 token_repo,

@@ -1,15 +1,33 @@
-use super::{assert_invocation_receipt, assert_no_invocation_receipt};
-use crate::custom_api::http_test_context::{HttpTestContext, make_test_context};
-use golem_common::base_model::agent::{AgentMode, AgentTypeName};
+use super::{
+    assert_invocation_receipt, assert_no_invocation_receipt, assert_varies_on_credentials,
+};
+use crate::custom_api::http_test_context::{
+    HttpTestContext, per_database_test_context, streaming_body,
+};
+use anyhow::Context;
+use golem_client::api::WorkerClient;
+use golem_common::base_model::agent::AgentTypeName;
 use golem_common::base_model::http_api_deployment::HttpApiDeploymentAgentOptions;
-use golem_common::model::agent::OwnedAgentId;
-use golem_common::model::{AgentFilter, FilterComparator};
-use golem_test_framework::config::EnvBasedTestDependencies;
-use reqwest::{Body, Method, StatusCode};
+use golem_common::model::agent::{AgentMetadataDto, OwnedAgentId};
+use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath};
+use golem_common::model::http_api_deployment::{
+    HttpApiDeploymentAgentSecurity, TestSessionHeaderAgentSecurity,
+};
+use golem_common::model::oplog::{
+    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogPageEntry,
+};
+use golem_common::model::{AgentStatus, ScanCursor};
+use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
+use golem_test_framework::dsl::{TestDsl, poll_until, within};
+use golem_test_framework::model::IFSEntry;
+use reqwest::{Method, StatusCode};
 use std::error::Error as _;
-use test_r::{define_matrix_dimension, inherit_test_dep, test, test_dep, timeout};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use test_r::{define_matrix_dimension, inherit_test_dep, test, timeout};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 inherit_test_dep!(EnvBasedTestDependencies);
 inherit_test_dep!(
@@ -21,59 +39,62 @@ inherit_test_dep!(
     EnvBasedTestDependencies
 );
 
-#[test_dep(scope = PerWorker, tagged_as = "postgres")]
-async fn raw_router_context_postgres(
-    #[tagged_as("postgres")] deps: &EnvBasedTestDependencies,
-) -> HttpTestContext {
-    raw_router_context(deps).await
+/// How long a new private execution may take to appear in the agent listing.
+const DISCOVERY_DEADLINE: Duration = Duration::from_secs(10);
+/// How long a private execution may take to stop after its client goes away.
+const STOP_DEADLINE: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// How long a raw HTTP/1.1 exchange may take until the server closes the connection.
+const RAW_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// The bound for each step of the 256 KiB duplex exchange.
+const LARGE_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a still-running producer must not be reported as stopped.
+const STILL_RUNNING_WINDOW: Duration = Duration::from_millis(100);
+
+async fn build_raw_router_context(deps: &EnvBasedTestDependencies) -> HttpTestContext {
+    HttpTestContext::builder("golem_it_agent_rpc_rust_release", "golem-it:agent-rpc-rust")
+        .agents(["RawHttpRouter"])
+        .build(deps)
+        .await
+        .unwrap()
 }
 
-#[test_dep(scope = PerWorker, tagged_as = "sqlite")]
-async fn raw_router_context_sqlite(
-    #[tagged_as("sqlite")] deps: &EnvBasedTestDependencies,
-) -> HttpTestContext {
-    raw_router_context(deps).await
-}
+per_database_test_context!(HttpTestContext, build_raw_router_context);
 
 define_matrix_dimension!(db: HttpTestContext -> "postgres", "sqlite");
 
-#[test_dep(scope = PerWorker)]
-async fn raw_router_context(deps: &EnvBasedTestDependencies) -> HttpTestContext {
-    make_test_context(
-        deps,
-        vec![(
-            AgentTypeName("RawHttpRouter".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )],
-        "golem_it_agent_rpc_rust_release",
-        "golem-it:agent-rpc-rust",
-    )
-    .await
-    .unwrap()
+#[test]
+#[timeout("60s")]
+async fn anonymous_router_files_and_responses_apply_public_cache_policy(
+    #[dimension(db)] raw_router_context: &HttpTestContext,
+) -> anyhow::Result<()> {
+    router_files_and_responses_apply_cache_policy(raw_router_context, false).await
 }
 
 #[test]
 #[timeout("60s")]
-async fn mounted_files_and_raw_responses_apply_cache_privacy(
+async fn authenticated_router_files_and_responses_apply_private_cache_policy(
     #[dimension(db)] raw_router_context: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    use crate::custom_api::http_test_context::make_test_context_with_files;
-    use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath};
-    use golem_common::model::http_api_deployment::{
-        HttpApiDeploymentAgentSecurity, HttpApiDeploymentCreation, TestSessionHeaderAgentSecurity,
-    };
-    use golem_test_framework::model::IFSEntry;
+    router_files_and_responses_apply_cache_policy(raw_router_context, true).await
+}
 
-    for authenticated in [false, true] {
-        let agent_type = if authenticated {
-            "AuthenticatedHttpRouter"
-        } else {
-            "StaticHttpRouter"
-        };
-        let context = make_test_context_with_files(
-            &raw_router_context.user.deps,
-            vec![(
-                AgentTypeName(agent_type.into()),
+/// Deploys a router with a mounted file, without security or with test-session security when
+/// `authenticated`, and checks the cache headers of its file and raw responses.
+async fn router_files_and_responses_apply_cache_policy(
+    raw_router_context: &HttpTestContext,
+    authenticated: bool,
+) -> anyhow::Result<()> {
+    let agent_type = if authenticated {
+        "AuthenticatedHttpRouter"
+    } else {
+        "StaticHttpRouter"
+    };
+    let context =
+        HttpTestContext::builder("golem_it_agent_rpc_rust_release", "golem-it:agent-rpc-rust")
+            .agent_with(
+                agent_type,
                 HttpApiDeploymentAgentOptions {
                     security: authenticated.then(|| {
                         HttpApiDeploymentAgentSecurity::TestSessionHeader(
@@ -83,86 +104,67 @@ async fn mounted_files_and_raw_responses_apply_cache_privacy(
                         )
                     }),
                 },
-            )],
-            "golem_it_agent_rpc_rust_release",
-            "golem-it:agent-rpc-rust",
-            HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-            &[(
+            )
+            .files(
                 agent_type,
                 vec![IFSEntry {
                     source_path: "initial-file-system/files/foo.txt".into(),
                     target_path: CanonicalFilePath::from_abs_str("/assets/asset.txt").unwrap(),
                     permissions: AgentFilePermissions::ReadOnly,
                 }],
-            )],
-        )
-        .await?;
-        for (path, anonymous_policy, body) in [
-            ("/raw/static/asset.txt", Some("no-cache"), "foo\n"),
-            ("/raw/static/missing.txt", None, ""),
-            (
-                "/raw/cache-public",
-                Some("public, max-age=60"),
-                "cache-body",
-            ),
-            ("/raw/cache-no-store", Some("no-store"), "cache-body"),
-        ] {
-            let response = context
-                .client
-                .get(context.base_url.join(path)?)
-                .header("x-session", "{}")
-                .send()
-                .await?;
-            assert_eq!(response.status(), StatusCode::OK, "{path}");
-            if path == "/raw/static/asset.txt" {
-                assert_no_invocation_receipt(&response);
+            )
+            .build(&raw_router_context.user.deps)
+            .await?;
+    for (path, anonymous_policy, body) in [
+        ("/raw/static/asset.txt", Some("no-cache"), "foo\n"),
+        ("/raw/static/missing.txt", None, ""),
+        (
+            "/raw/cache-public",
+            Some("public, max-age=60"),
+            "cache-body",
+        ),
+        ("/raw/cache-no-store", Some("no-store"), "cache-body"),
+    ] {
+        let response = context.get(path).header("x-session", "{}").send().await?;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        if path == "/raw/static/asset.txt" {
+            assert_no_invocation_receipt(&response);
+        } else {
+            assert_invocation_receipt(&context, &response).await?;
+        }
+        let expected = if authenticated {
+            Some(if anonymous_policy == Some("no-store") {
+                "private, no-store"
             } else {
-                assert_invocation_receipt(&context, &response).await?;
-            }
-            let expected = if authenticated {
-                Some(if anonymous_policy == Some("no-store") {
-                    "private, no-store"
-                } else {
-                    "private, no-cache"
-                })
-            } else {
-                anonymous_policy
-            };
-            assert_eq!(
-                response
-                    .headers()
-                    .get("cache-control")
-                    .map(|v| v.to_str().unwrap()),
-                expected,
-                "{path}"
+                "private, no-cache"
+            })
+        } else {
+            anonymous_policy
+        };
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .map(|v| v.to_str().unwrap()),
+            expected,
+            "{path}"
+        );
+        if !authenticated {
+            assert_varies_on_credentials(response.headers(), path);
+        }
+        if path.contains("cache-") {
+            let vary = response.headers()["vary"].to_str()?;
+            assert!(
+                vary.split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("Accept-Language"))
             );
-            if !authenticated {
-                let vary = response.headers()["vary"].to_str()?;
-                for name in ["Authorization", "Cookie", "Golem-Token"] {
-                    assert!(
-                        vary.split(',')
-                            .any(|token| token.trim().eq_ignore_ascii_case(name))
-                    );
-                }
-            }
-            if path.contains("cache-") {
-                let vary = response.headers()["vary"].to_str()?;
-                assert!(
-                    vary.split(',')
-                        .any(|token| token.trim().eq_ignore_ascii_case("Accept-Language"))
-                );
-            }
-            assert_eq!(response.text().await?, body, "{path}");
         }
-        if authenticated {
-            let denied = context
-                .client
-                .get(context.base_url.join("/raw/static/asset.txt")?)
-                .send()
-                .await?;
-            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
-            assert_eq!(denied.headers()["cache-control"], "no-cache");
-        }
+        assert_eq!(response.text().await?, body, "{path}");
+    }
+    if authenticated {
+        let denied = context.get("/raw/static/asset.txt").send().await?;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(denied.headers()["cache-control"], "no-cache");
     }
     Ok(())
 }
@@ -172,11 +174,6 @@ async fn mounted_files_and_raw_responses_apply_cache_privacy(
 async fn raw_invocation_receipts_preserve_keys_without_deduplication(
     #[dimension(db)] raw_router_context: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
     let count = Arc::new(AtomicUsize::new(0));
     let observed = count.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -193,8 +190,7 @@ async fn raw_invocation_receipts_preserve_keys_without_deduplication(
     let mut ids = Vec::new();
     for expected in ["1", "2"] {
         let response = raw_router_context
-            .client
-            .post(raw_router_context.base_url.join("/raw/count-effect")?)
+            .post("/raw/count-effect")
             .header("Idempotency-Key", "Same/Case-Sensitive:Key")
             .header("x-counter-url", &counter_url)
             .send()
@@ -217,18 +213,13 @@ async fn raw_invocation_receipts_preserve_keys_without_deduplication(
 async fn raw_router_streams_duplex_and_preserves_request(
     #[dimension(db)] raw_router_context: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(2);
+    let (tx, body) = streaming_body(2);
     tx.send(Ok(b"first-asymmetric".to_vec())).await?;
     let request = raw_router_context
-        .client
-        .request(
-            Method::PATCH,
-            raw_router_context.base_url.join("/raw/echo-path?q=a%2Fb")?,
-        )
-        .body(Body::wrap_stream(ReceiverStream::new(rx)));
+        .request(Method::PATCH, "/raw/echo-path?q=a%2Fb")
+        .body(body);
     let response_task = tokio::spawn(async move { request.send().await });
-    let mut response =
-        tokio::time::timeout(std::time::Duration::from_secs(10), response_task).await???;
+    let mut response = tokio::time::timeout(STREAM_TIMEOUT, response_task).await???;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["x-echo-method"], "PATCH");
     assert_eq!(response.headers()["x-echo-path"], "/raw/echo-path");
@@ -243,7 +234,7 @@ async fn raw_router_streams_duplex_and_preserves_request(
         cookies,
         vec![b"first=one".to_vec(), b"second=\x80".to_vec()]
     );
-    let first = tokio::time::timeout(std::time::Duration::from_secs(10), response.chunk())
+    let first = tokio::time::timeout(STREAM_TIMEOUT, response.chunk())
         .await??
         .unwrap();
     assert_eq!(first, b"first-asymmetric".as_slice());
@@ -260,15 +251,11 @@ async fn raw_router_handles_large_incremental_duplex(
 ) -> anyhow::Result<()> {
     let first = vec![b'a'; 256 * 1024];
     let second = vec![b'b'; 256 * 1024];
-    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    let (tx, body) = streaming_body(1);
     tx.send(Ok(first.clone())).await?;
-    let request = raw_router_context
-        .client
-        .post(raw_router_context.base_url.join("/raw/large")?)
-        .body(Body::wrap_stream(ReceiverStream::new(rx)));
-    let mut response =
-        tokio::time::timeout(std::time::Duration::from_secs(30), request.send()).await??;
-    let received_first = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    let request = raw_router_context.post("/raw/large").body(body);
+    let mut response = tokio::time::timeout(LARGE_STREAM_TIMEOUT, request.send()).await??;
+    let received_first = tokio::time::timeout(LARGE_STREAM_TIMEOUT, async {
         let mut received = Vec::with_capacity(first.len());
         while received.len() < first.len() {
             let chunk = response
@@ -288,7 +275,7 @@ async fn raw_router_handles_large_incremental_duplex(
     tx.send(Ok(second.clone())).await?;
     drop(tx);
     assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(30), response.bytes()).await??,
+        tokio::time::timeout(LARGE_STREAM_TIMEOUT, response.bytes()).await??,
         second
     );
     Ok(())
@@ -299,14 +286,13 @@ async fn raw_router_handles_large_incremental_duplex(
 async fn raw_router_returns_before_request_body_finishes(
     #[dimension(db)] raw_router_context: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    let (tx, body) = streaming_body(1);
     tx.send(Ok(b"still-open".to_vec())).await?;
     let response = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        STREAM_TIMEOUT,
         raw_router_context
-            .client
-            .post(raw_router_context.base_url.join("/raw/early-response")?)
-            .body(Body::wrap_stream(ReceiverStream::new(rx)))
+            .post("/raw/early-response")
+            .body(body)
             .send(),
     )
     .await??;
@@ -342,11 +328,7 @@ async fn raw_router_http_body_rules(
         (Method::GET, "/raw/304", 304, b"".as_slice(), Some("17")),
         (Method::GET, "/raw/cl-zero", 200, b"".as_slice(), Some("0")),
     ] {
-        let response = raw_router_context
-            .client
-            .request(method, raw_router_context.base_url.join(path)?)
-            .send()
-            .await?;
+        let response = raw_router_context.request(method, path).send().await?;
         assert_eq!(response.status().as_u16(), status, "{path}");
         assert_invocation_receipt(raw_router_context, &response).await?;
         assert_eq!(
@@ -368,11 +350,7 @@ async fn raw_router_rejects_invalid_response_head(
     #[dimension(db)] raw_router_context: &HttpTestContext,
 ) -> anyhow::Result<()> {
     for path in ["/raw/invalid-status", "/raw/invalid-header"] {
-        let response = raw_router_context
-            .client
-            .get(raw_router_context.base_url.join(path)?)
-            .send()
-            .await?;
+        let response = raw_router_context.get(path).send().await?;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path}");
         assert_invocation_receipt(raw_router_context, &response).await?;
     }
@@ -381,15 +359,11 @@ async fn raw_router_rejects_invalid_response_head(
 
 #[test]
 #[timeout("60s")]
-async fn raw_router_reports_response_body_failures(
+async fn raw_router_reports_content_length_mismatches(
     #[dimension(db)] raw_router_context: &HttpTestContext,
 ) -> anyhow::Result<()> {
     for path in ["/raw/short-cl", "/raw/overlong-cl"] {
-        let response = raw_router_context
-            .client
-            .get(raw_router_context.base_url.join(path)?)
-            .send()
-            .await;
+        let response = raw_router_context.get(path).send().await;
         match response {
             Ok(response) => {
                 assert_eq!(response.status(), StatusCode::OK, "{path}");
@@ -418,15 +392,21 @@ async fn raw_router_reports_response_body_failures(
             }
         }
     }
+    Ok(())
+}
 
+#[test]
+#[timeout("60s")]
+async fn raw_router_reports_a_late_body_failure(
+    #[dimension(db)] raw_router_context: &HttpTestContext,
+) -> anyhow::Result<()> {
     let (release_failure, wait_for_response) = tokio::sync::oneshot::channel::<()>();
     let body = reqwest::Body::wrap_stream(futures::stream::once(async move {
         wait_for_response.await.unwrap();
         Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"fail-now"))
     }));
     let mut response = raw_router_context
-        .client
-        .post(raw_router_context.base_url.join("/raw/result-late-fail")?)
+        .post("/raw/result-late-fail")
         .body(body)
         .send()
         .await?;
@@ -445,14 +425,16 @@ async fn raw_router_reports_response_body_failures(
     release_failure.send(()).unwrap();
     let terminal = response.chunk().await;
     assert!(terminal.is_err(), "late failure returned {terminal:?}");
+    Ok(())
+}
 
+#[test]
+#[timeout("60s")]
+async fn raw_router_never_completes_a_withheld_final_byte(
+    #[dimension(db)] raw_router_context: &HttpTestContext,
+) -> anyhow::Result<()> {
     let response = raw_router_context
-        .client
-        .post(
-            raw_router_context
-                .base_url
-                .join("/raw/one-byte-late-fail")?,
-        )
+        .post("/raw/one-byte-late-fail")
         .body("fail-now")
         .send()
         .await;
@@ -474,8 +456,7 @@ async fn raw_router_cl_zero_late_failure_is_rejected_before_head(
     #[dimension(db)] raw_router_context: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let response = raw_router_context
-        .client
-        .post(raw_router_context.base_url.join("/raw/cl-zero-late-fail")?)
+        .post("/raw/cl-zero-late-fail")
         .body("release-failure")
         .send()
         .await?;
@@ -483,14 +464,21 @@ async fn raw_router_cl_zero_late_failure_is_rejected_before_head(
     Ok(())
 }
 
+/// Sends `request` on a new connection to `127.0.0.1:port` and reads the response until the
+/// server closes the connection.
+async fn raw_exchange(port: u16, request: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await?;
+    socket.write_all(request).await?;
+    let mut wire = Vec::new();
+    tokio::time::timeout(RAW_READ_TIMEOUT, socket.read_to_end(&mut wire)).await??;
+    Ok(wire)
+}
+
 #[test]
 #[timeout("30s")]
 async fn raw_router_uses_official_transport_framing(
     #[dimension(db)] raw_router_context: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    use golem_test_framework::config::TestDependencies;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let deps = &raw_router_context.user.deps;
     let host = raw_router_context.host_header.to_str()?;
     let gateway_port = raw_router_context.base_url.port().unwrap();
@@ -528,35 +516,23 @@ async fn raw_router_uses_official_transport_framing(
         ),
         (gateway_port, "Transfer-Encoding: gzip\r\n", "", 400),
     ] {
-        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
         // Hyper closes TE+CL and invalid-framing connections without an explicit close header.
-        socket
-            .write_all(
-                format!("POST /raw/empty HTTP/1.1\r\nHost: {host}\r\n{fields}\r\n{body}")
-                    .as_bytes(),
-            )
-            .await?;
-        let mut wire = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            socket.read_to_end(&mut wire),
+        let wire = raw_exchange(
+            port,
+            format!("POST /raw/empty HTTP/1.1\r\nHost: {host}\r\n{fields}\r\n{body}").as_bytes(),
         )
-        .await??;
+        .await?;
         assert!(
             wire.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
             "{fields}: {wire:?}"
         );
     }
 
-    let mut socket =
-        tokio::net::TcpStream::connect(("127.0.0.1", deps.worker_service().http_port())).await?;
-    socket.write_all(b"GET /healthcheck HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
-    let mut wire = Vec::new();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        socket.read_to_end(&mut wire),
+    let wire = raw_exchange(
+        deps.worker_service().http_port(),
+        b"GET /healthcheck HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     )
-    .await??;
+    .await?;
     assert!(
         !wire.starts_with(b"HTTP/1.1 400 "),
         "management listener unexpectedly enabled strict framing"
@@ -594,11 +570,7 @@ async fn raw_router_h2c_preserves_304_representation_length(
 async fn raw_router_accepts_large_producer_chunk(
     #[dimension(db)] raw_router_context: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let response = raw_router_context
-        .client
-        .get(raw_router_context.base_url.join("/raw/large-chunk")?)
-        .send()
-        .await?;
+    let response = raw_router_context.get("/raw/large-chunk").send().await?;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.bytes().await?.as_ref(), vec![0xab; 512 * 1024]);
     Ok(())
@@ -606,129 +578,78 @@ async fn raw_router_accepts_large_producer_chunk(
 
 #[test]
 #[timeout("60s")]
-async fn raw_router_disconnect_stops_private_execution(
+async fn disconnect_before_head_stops_private_execution(
     #[dimension(db)] raw_router_context: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let raw_router_context = &self::raw_router_context(&raw_router_context.user.deps).await;
-    use anyhow::Context;
-    use golem_client::api::WorkerClient;
-    use golem_common::model::ScanCursor;
-    use golem_common::model::oplog::{
-        OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogPageEntry,
-    };
-    use golem_test_framework::config::TestDependencies;
-    use golem_test_framework::dsl::TestDsl;
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let raw_router_context = &build_raw_router_context(&raw_router_context.user.deps).await;
+    disconnect_stops_private_execution(raw_router_context, "/raw/wait-head").await
+}
 
-    let worker_client = raw_router_context
-        .user
-        .deps
-        .worker_service()
-        .worker_http_client(&raw_router_context.user.token)
-        .await;
-    for path in ["/raw/wait-head", "/raw/echo", "/raw/slow"] {
-        let (_, before) = raw_router_context
-            .user
-            .get_workers_metadata(
-                &raw_router_context.env_id,
-                &AgentTypeName("RawHttpRouter".to_string()),
-                Some(AgentFilter::new_mode(
-                    FilterComparator::Equal,
-                    AgentMode::Ephemeral,
-                )),
-                ScanCursor::default(),
-                10_000,
-                true,
-            )
-            .await?;
-        let mut socket = tokio::net::TcpStream::connect((
-            "127.0.0.1",
-            raw_router_context.base_url.port().unwrap(),
-        ))
+#[test]
+#[timeout("60s")]
+async fn disconnect_during_echo_stops_private_execution(
+    #[dimension(db)] raw_router_context: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let raw_router_context = &build_raw_router_context(&raw_router_context.user.deps).await;
+    disconnect_stops_private_execution(raw_router_context, "/raw/echo").await
+}
+
+#[test]
+#[timeout("60s")]
+async fn disconnect_during_slow_output_stops_private_execution(
+    #[dimension(db)] raw_router_context: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let raw_router_context = &build_raw_router_context(&raw_router_context.user.deps).await;
+    disconnect_stops_private_execution(raw_router_context, "/raw/slow").await
+}
+
+/// Starts a chunked POST to `path` on a raw connection, waits for its private execution to
+/// start, drops the connection and checks that the execution stops.
+async fn disconnect_stops_private_execution(
+    raw_router_context: &HttpTestContext,
+    path: &str,
+) -> anyhow::Result<()> {
+    let before = raw_router_context
+        .ephemeral_agents("RawHttpRouter", 10_000, true)
         .await?;
-        socket.write_all(format!("POST {path} HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n", raw_router_context.host_header.to_str()?).as_bytes()).await?;
-        let agent = tokio::time::timeout(Duration::from_secs(10), async {
-            'discover: loop {
-                let (_, agents) = raw_router_context
-                    .user
-                    .get_workers_metadata(
-                        &raw_router_context.env_id,
-                        &AgentTypeName("RawHttpRouter".to_string()),
-                        Some(AgentFilter::new_mode(
-                            FilterComparator::Equal,
-                            AgentMode::Ephemeral,
-                        )),
-                        ScanCursor::default(),
-                        10_000,
-                        false,
-                    )
-                    .await?;
-                for agent_id in agents
-                    .into_iter()
-                    .map(|agent| OwnedAgentId::new(raw_router_context.env_id, &agent.agent_id))
-                    .filter(|agent_id| !before.iter().any(|old| old.agent_id == agent_id.agent_id))
-                {
-                    // The invocation starts in the initial page. Reading the entire history
-                    // can chase the unbounded output producer without ever reaching its tail.
-                    let oplog = worker_client
-                        .get_oplog(
-                            &agent_id.environment_id.0,
-                            &agent_id.agent_id.0,
-                            Some(OplogIndex::INITIAL.as_u64()),
-                            100,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                        )
-                        .await?;
-                    if oplog.entries.iter().any(|entry| {
-                        matches!(entry,
-                        PublicOplogPageEntry::Included(entry)
-                            if matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
-                            if matches!(&started.invocation,
-                                PublicAgentInvocation::AgentMethodInvocation(method)
-                                    if method.method_name == "handle")))
-                    }) {
-                        break 'discover anyhow::Ok(agent_id);
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
+    let mut socket =
+        TcpStream::connect(("127.0.0.1", raw_router_context.base_url.port().unwrap())).await?;
+    socket
+        .write_all(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n",
+                raw_router_context.host_header.to_str()?
+            )
+            .as_bytes(),
+        )
+        .await?;
+    let agent = started_private_execution(raw_router_context, &before)
         .await
-        .with_context(|| format!("discovering the private execution for {path}"))??;
-        if path != "/raw/wait-head" {
-            let mut head = Vec::new();
-            let mut byte = [0];
-            while !head.ends_with(b"\r\n\r\n") {
-                socket.read_exact(&mut byte).await?;
-                head.push(byte[0]);
-            }
-            assert!(head.starts_with(b"HTTP/1.1 200 "));
+        .with_context(|| format!("discovering the private execution for {path}"))?;
+    if path != "/raw/wait-head" {
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            socket.read_exact(&mut byte).await?;
+            head.push(byte[0]);
         }
-        if path == "/raw/slow" {
-            assert!(
-                tokio::time::timeout(
-                    Duration::from_millis(100),
-                    wait_for_stopped(raw_router_context, &agent),
-                )
-                .await
-                .is_err(),
-                "the observer must not accept a still-running producer"
-            );
-        }
-        drop(socket);
-        wait_for_stopped(raw_router_context, &agent)
-            .await
-            .with_context(|| {
-                format!("stopping the private execution after disconnect from {path}")
-            })?;
+        assert!(head.starts_with(b"HTTP/1.1 200 "));
     }
+    if path == "/raw/slow" {
+        assert!(
+            tokio::time::timeout(
+                STILL_RUNNING_WINDOW,
+                wait_for_stopped(raw_router_context, &agent),
+            )
+            .await
+            .is_err(),
+            "the observer must not accept a still-running producer"
+        );
+    }
+    drop(socket);
+    wait_for_stopped(raw_router_context, &agent)
+        .await
+        .with_context(|| format!("stopping the private execution after disconnect from {path}"))?;
     Ok(())
 }
 
@@ -737,28 +658,13 @@ async fn raw_router_disconnect_stops_private_execution(
 async fn raw_router_h2_reset_stops_private_execution(
     #[dimension(db)] raw_router_context: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let raw_router_context = &self::raw_router_context(&raw_router_context.user.deps).await;
-    use golem_common::model::ScanCursor;
-    use golem_test_framework::dsl::TestDsl;
-    use std::time::Duration;
-
-    let (_, before) = raw_router_context
-        .user
-        .get_workers_metadata(
-            &raw_router_context.env_id,
-            &AgentTypeName("RawHttpRouter".to_string()),
-            Some(AgentFilter::new_mode(
-                FilterComparator::Equal,
-                AgentMode::Ephemeral,
-            )),
-            ScanCursor::default(),
-            10_000,
-            true,
-        )
+    let raw_router_context = &build_raw_router_context(&raw_router_context.user.deps).await;
+    let before = raw_router_context
+        .ephemeral_agents("RawHttpRouter", 10_000, true)
         .await?;
     let host = raw_router_context.host_header.to_str()?;
     let port = raw_router_context.base_url.port().unwrap();
-    let socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    let socket = TcpStream::connect(("127.0.0.1", port)).await?;
     let (mut client, connection) = h2::client::handshake(socket).await?;
     let connection = tokio::spawn(connection);
     let request = http::Request::builder()
@@ -770,37 +676,9 @@ async fn raw_router_h2_reset_stops_private_execution(
     let response = response.await?;
     assert_eq!(response.status(), StatusCode::OK);
 
-    let agent = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let (_, agents) = raw_router_context
-                .user
-                .get_workers_metadata(
-                    &raw_router_context.env_id,
-                    &AgentTypeName("RawHttpRouter".to_string()),
-                    Some(AgentFilter::new_mode(
-                        FilterComparator::Equal,
-                        AgentMode::Ephemeral,
-                    )),
-                    ScanCursor::default(),
-                    10_000,
-                    false,
-                )
-                .await?;
-            if let Some(agent_id) = agents
-                .into_iter()
-                .map(|agent| agent.agent_id)
-                .find(|agent_id| !before.iter().any(|old| old.agent_id == *agent_id))
-                .map(|agent_id| OwnedAgentId::new(raw_router_context.env_id, &agent_id))
-            {
-                // The response head proves this isolated request's method has started.
-                // Do not chase a growing output oplog before sending the reset.
-                break anyhow::Ok(agent_id);
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("HTTP/2 agent discovery timed out"))??;
+    // The response head proves this isolated request's method has started.
+    // Do not chase a growing output oplog before sending the reset.
+    let agent = new_ephemeral_agent(raw_router_context, &before).await?;
     request_body.send_reset(h2::Reason::CANCEL);
     drop(response);
     let stopped = wait_for_stopped(raw_router_context, &agent).await;
@@ -813,75 +691,145 @@ async fn raw_router_h2_reset_stops_private_execution(
     Ok(())
 }
 
-async fn wait_for_stopped(context: &HttpTestContext, agent: &OwnedAgentId) -> anyhow::Result<()> {
-    use golem_client::api::WorkerClient;
-    use golem_common::model::AgentStatus;
-    use golem_common::model::oplog::{
-        OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogPageEntry,
-    };
-    use golem_test_framework::config::TestDependencies;
-    use golem_test_framework::dsl::TestDsl;
-    use std::time::Duration;
+/// The oplog index at which the `handle` method of `agent` started, or `None` before it starts.
+async fn handle_started_at(
+    context: &HttpTestContext,
+    agent: &OwnedAgentId,
+) -> anyhow::Result<Option<OplogIndex>> {
+    let client = context
+        .user
+        .deps
+        .worker_service()
+        .worker_http_client(&context.user.token)
+        .await;
+    // Only the initial page is needed to identify this isolated request's method.
+    // Fetching all output can chase the producer or spend the deadline on stream payloads.
+    let page = client
+        .get_oplog(
+            &agent.environment_id.0,
+            &agent.agent_id.0,
+            Some(OplogIndex::INITIAL.as_u64()),
+            100,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+    Ok(page.entries.iter().find_map(|entry| match entry {
+        PublicOplogPageEntry::Included(entry)
+            if matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
+                if matches!(&started.invocation,
+                    PublicAgentInvocation::AgentMethodInvocation(method)
+                        if method.method_name == "handle")) =>
+        {
+            Some(entry.oplog_index)
+        }
+        _ => None,
+    }))
+}
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let client = context
-            .user
-            .deps
-            .worker_service()
-            .worker_http_client(&context.user.token)
-            .await;
-        // Only the initial page is needed to identify this isolated request's method.
-        // Fetching all output can chase the producer or spend the deadline on stream payloads.
-        let page = client
-            .get_oplog(
-                &agent.environment_id.0,
-                &agent.agent_id.0,
-                Some(OplogIndex::INITIAL.as_u64()),
-                100,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await?;
-        let started_at = page
-            .entries
-            .iter()
-            .find_map(|entry| match entry {
-                PublicOplogPageEntry::Included(entry)
-                    if matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
-                        if matches!(&started.invocation,
-                            PublicAgentInvocation::AgentMethodInvocation(method)
-                                if method.method_name == "handle")) =>
+/// The first ephemeral `RawHttpRouter` agent that is not in `before` and whose `handle` method
+/// has started.
+async fn started_private_execution(
+    context: &HttpTestContext,
+    before: &[AgentMetadataDto],
+) -> anyhow::Result<OwnedAgentId> {
+    within(
+        DISCOVERY_DEADLINE,
+        "a started private execution",
+        poll_until(
+            DISCOVERY_DEADLINE,
+            POLL_INTERVAL,
+            "a started private execution",
+            || async move {
+                let agents = context
+                    .ephemeral_agents("RawHttpRouter", 10_000, false)
+                    .await?;
+                for agent_id in agents
+                    .into_iter()
+                    .map(|agent| OwnedAgentId::new(context.env_id, &agent.agent_id))
+                    .filter(|agent_id| !before.iter().any(|old| old.agent_id == agent_id.agent_id))
                 {
-                    Some(entry.oplog_index)
+                    if handle_started_at(context, &agent_id).await?.is_some() {
+                        return Ok(Ok(agent_id));
+                    }
                 }
-                _ => None,
-            })
-            .ok_or_else(|| {
+                Ok(Err("no new agent has started its handle method".to_string()))
+            },
+        ),
+    )
+    .await?
+}
+
+/// The first ephemeral `RawHttpRouter` agent that is not in `before`.
+async fn new_ephemeral_agent(
+    context: &HttpTestContext,
+    before: &[AgentMetadataDto],
+) -> anyhow::Result<OwnedAgentId> {
+    within(
+        DISCOVERY_DEADLINE,
+        "a new ephemeral agent",
+        poll_until(
+            DISCOVERY_DEADLINE,
+            POLL_INTERVAL,
+            "a new ephemeral agent",
+            || async move {
+                let agents = context
+                    .ephemeral_agents("RawHttpRouter", 10_000, false)
+                    .await?;
+                Ok(agents
+                    .into_iter()
+                    .map(|agent| agent.agent_id)
+                    .find(|agent_id| !before.iter().any(|old| old.agent_id == *agent_id))
+                    .map(|agent_id| OwnedAgentId::new(context.env_id, &agent_id))
+                    .ok_or_else(|| "no new ephemeral agent".to_string()))
+            },
+        ),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("HTTP/2 agent discovery timed out"))?
+}
+
+async fn wait_for_stopped(context: &HttpTestContext, agent: &OwnedAgentId) -> anyhow::Result<()> {
+    within(
+        STOP_DEADLINE,
+        format!("private execution {agent} to stop"),
+        async {
+            let started_at = handle_started_at(context, agent).await?.ok_or_else(|| {
                 anyhow::anyhow!("private execution {agent} has no started handle method")
             })?;
-        loop {
-            let metadata = context.user.get_worker_metadata(agent).await?;
-            if metadata.last_oplog_index >= started_at
-                && matches!(
-                    metadata.status,
-                    AgentStatus::Idle
-                        | AgentStatus::Interrupted
-                        | AgentStatus::Failed
-                        | AgentStatus::Exited
-                )
-            {
-                return anyhow::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await??;
-    Ok(())
+            poll_until(
+                STOP_DEADLINE,
+                POLL_INTERVAL,
+                format!("private execution {agent} to stop"),
+                || async move {
+                    let metadata = context.user.get_worker_metadata(agent).await?;
+                    if metadata.last_oplog_index >= started_at
+                        && matches!(
+                            metadata.status,
+                            AgentStatus::Idle
+                                | AgentStatus::Interrupted
+                                | AgentStatus::Failed
+                                | AgentStatus::Exited
+                        )
+                    {
+                        Ok(Ok(()))
+                    } else {
+                        Ok(Err(format!(
+                            "status {:?} at oplog index {:?}, handle started at {started_at:?}",
+                            metadata.status, metadata.last_oplog_index
+                        )))
+                    }
+                },
+            )
+            .await
+        },
+    )
+    .await?
 }
 
 #[test]
@@ -889,33 +837,16 @@ async fn wait_for_stopped(context: &HttpTestContext, agent: &OwnedAgentId) -> an
 async fn raw_router_cors_preflight_does_not_invoke(
     #[dimension(db)] raw_router_context: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    let raw_router_context = &self::raw_router_context(&raw_router_context.user.deps).await;
-    use golem_common::model::ScanCursor;
-    use golem_test_framework::dsl::TestDsl;
+    let raw_router_context = &build_raw_router_context(&raw_router_context.user.deps).await;
     let count = || async {
         raw_router_context
-            .user
-            .get_workers_metadata(
-                &raw_router_context.env_id,
-                &AgentTypeName("RawHttpRouter".to_string()),
-                Some(AgentFilter::new_mode(
-                    FilterComparator::Equal,
-                    AgentMode::Ephemeral,
-                )),
-                ScanCursor::default(),
-                100,
-                true,
-            )
+            .ephemeral_agents("RawHttpRouter", 100, true)
             .await
-            .map(|(_, agents)| agents.len())
+            .map(|agents| agents.len())
     };
     let before = count().await?;
     let response = raw_router_context
-        .client
-        .request(
-            Method::OPTIONS,
-            raw_router_context.base_url.join("/raw/echo")?,
-        )
+        .request(Method::OPTIONS, "/raw/echo")
         .header("origin", "https://allowed.test")
         .header("access-control-request-method", "POST")
         .send()
@@ -935,40 +866,28 @@ async fn raw_router_cors_preflight_does_not_invoke(
 async fn immutable_router_files_from_registry_blob_storage(
     #[dimension(db)] raw_router_context: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    use crate::custom_api::http_test_context::make_test_context_with_files;
-    use golem_common::model::ScanCursor;
-    use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath};
-    use golem_common::model::http_api_deployment::HttpApiDeploymentCreation;
-    use golem_test_framework::dsl::TestDsl;
-    use golem_test_framework::model::IFSEntry;
-    let context = make_test_context_with_files(
-        &raw_router_context.user.deps,
-        vec![(
-            AgentTypeName("StaticHttpRouter".into()),
-            HttpApiDeploymentAgentOptions::default(),
-        )],
-        "golem_it_agent_rpc_rust_release",
-        "golem-it:agent-rpc-rust",
-        HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-        &[(
-            "StaticHttpRouter",
-            vec![
-                IFSEntry {
-                    source_path: "initial-file-system/files/foo.txt".into(),
-                    target_path: CanonicalFilePath::from_abs_str("/assets/asset.txt")
-                        .map_err(anyhow::Error::msg)?,
-                    permissions: AgentFilePermissions::ReadOnly,
-                },
-                IFSEntry {
-                    source_path: "initial-file-system/files/baz.txt".into(),
-                    target_path: CanonicalFilePath::from_abs_str("/assets/private.txt")
-                        .map_err(anyhow::Error::msg)?,
-                    permissions: AgentFilePermissions::ReadWrite,
-                },
-            ],
-        )],
-    )
-    .await?;
+    let context =
+        HttpTestContext::builder("golem_it_agent_rpc_rust_release", "golem-it:agent-rpc-rust")
+            .agents(["StaticHttpRouter"])
+            .files(
+                "StaticHttpRouter",
+                vec![
+                    IFSEntry {
+                        source_path: "initial-file-system/files/foo.txt".into(),
+                        target_path: CanonicalFilePath::from_abs_str("/assets/asset.txt")
+                            .map_err(anyhow::Error::msg)?,
+                        permissions: AgentFilePermissions::ReadOnly,
+                    },
+                    IFSEntry {
+                        source_path: "initial-file-system/files/baz.txt".into(),
+                        target_path: CanonicalFilePath::from_abs_str("/assets/private.txt")
+                            .map_err(anyhow::Error::msg)?,
+                        permissions: AgentFilePermissions::ReadWrite,
+                    },
+                ],
+            )
+            .build(&raw_router_context.user.deps)
+            .await?;
     let etag = format!("\"blake3-{}\"", blake3::hash(b"foo\n").to_hex());
     for (method, path, range, condition, status, length, expected) in [
         (
@@ -1045,8 +964,7 @@ async fn immutable_router_files_from_registry_blob_storage(
         ),
     ] {
         let mut request = context
-            .client
-            .request(method, context.base_url.join(path)?)
+            .request(method, path)
             .header("origin", "https://allowed.test");
         if let Some(range) = range {
             request = request.header("range", range);
@@ -1102,11 +1020,7 @@ async fn immutable_router_files_from_registry_blob_storage(
         (Method::HEAD, "/raw/static/missing.txt"),
         (Method::POST, "/raw/static/asset.txt"),
     ] {
-        let response = context
-            .client
-            .request(method, context.base_url.join(path)?)
-            .send()
-            .await?;
+        let response = context.request(method, path).send().await?;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["x-echo-path"], path);
         assert!(!response.headers().contains_key("etag"));

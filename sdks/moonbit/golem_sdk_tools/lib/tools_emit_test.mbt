@@ -163,7 +163,7 @@ test "stdout parameter is not shadowed by a generated result binding" {
   )
   assert_true(
     compact.contains(
-      "try{@tool.invocation_result_wire(__golem_value)}catch{@types.ToolError::InvalidResult(message)",
+      "@tool.invocation_result_wire(__golem_value)catch{@types.ToolError::InvalidResult(message)",
     ),
   )
 }
@@ -1375,8 +1375,16 @@ test "compatible child options and flags deproject onto inherited identities" {
   let registration = @formatter.impls_to_string(
     @lib.generate_tool_registration(tools),
   )
-  assert_true(registration.contains("let local_value :String = try"))
-  assert_true(registration.contains("let local_verbose :Bool = try"))
+  assert_true(
+    registration.contains(
+      "let local_value :String = @schema.FromWire::read_wire(",
+    ),
+  )
+  assert_true(
+    registration.contains(
+      "let local_verbose :Bool = @schema.FromWire::read_wire(",
+    ),
+  )
   let clients = @formatter.impls_to_string(
     @lib.generate_tool_client_code(tools),
   )
@@ -1401,8 +1409,16 @@ test "compatible child positional and tail deproject onto inherited identities" 
   let registration = @formatter.impls_to_string(
     @lib.generate_tool_registration(tools),
   )
-  assert_true(registration.contains("let local_value :String = try"))
-  assert_true(registration.contains("let local_items :Array[String] = try"))
+  assert_true(
+    registration.contains(
+      "let local_value :String = @schema.FromWire::read_wire(",
+    ),
+  )
+  assert_true(
+    registration.contains(
+      "let local_items :Array[String] = @schema.FromWire::read_wire(",
+    ),
+  )
   let clients = @formatter.impls_to_string(
     @lib.generate_tool_client_code(tools),
   )
@@ -1483,17 +1499,17 @@ test "direct dispatch orders global options before flags and deduplicates inheri
     .replace_all(old="\n", new="")
   assert_true(
     generated.contains(
-      "letverbose:Bool=try{@schema.FromWire::read_wire(__golem_reader,__golem_fields[1])",
+      "letverbose:Bool=@schema.FromWire::read_wire(__golem_reader,__golem_fields[1]",
     ),
   )
   assert_true(
     generated.contains(
-      "letprofile:String=try{@schema.FromWire::read_wire(__golem_reader,__golem_fields[0])",
+      "letprofile:String=@schema.FromWire::read_wire(__golem_reader,__golem_fields[0]",
     ),
   )
   assert_true(
     generated.contains(
-      "letinput:Int=try{@schema.FromWire::read_wire(__golem_reader,__golem_fields[2])",
+      "letinput:Int=@schema.FromWire::read_wire(__golem_reader,__golem_fields[2]",
     ),
   )
   assert_true(
@@ -1528,7 +1544,7 @@ test "direct subtree input includes ancestor globals and releases unused fields"
   )
   assert_true(
     generated.contains(
-      "letvalue:Int=try{@schema.FromWire::read_wire(__golem_reader,__golem_fields[2])",
+      "letvalue:Int=@schema.FromWire::read_wire(__golem_reader,__golem_fields[2]",
     ),
   )
   assert_true(generated.contains("@schema.release_wire(__golem_unused_0)"))
@@ -1568,7 +1584,11 @@ test "discarded identity short does not collide with a surviving local short" {
   let registration = @formatter.impls_to_string(
     @lib.generate_tool_registration(tools),
   )
-  assert_true(registration.contains("let local_token :String = try"))
+  assert_true(
+    registration.contains(
+      "let local_token :String = @schema.FromWire::read_wire(",
+    ),
+  )
   let clients = @formatter.impls_to_string(
     @lib.generate_tool_client_code(tools),
   )
