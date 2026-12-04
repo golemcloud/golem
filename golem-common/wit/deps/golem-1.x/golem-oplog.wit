@@ -321,6 +321,10 @@ interface oplog {
         method-name: option<string>,
         consumed-fuel: s64,
         component-revision: u64,
+        /// The result was recorded at the export's return: the invocation's background work
+        /// drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+        /// When false, this entry closes the invocation.
+        awaits-settlement: bool,
     }
 
     record agent-invocation-failed-parameters {
@@ -328,6 +332,10 @@ interface oplog {
         invocation-id: uuid,
         error: string,
         start-index: oplog-index,
+        /// The error was recorded at the export's return: the invocation's background work
+        /// drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+        /// When false, this entry closes the invocation.
+        awaits-settlement: bool,
     }
 
     record agent-invocation-settled-parameters {

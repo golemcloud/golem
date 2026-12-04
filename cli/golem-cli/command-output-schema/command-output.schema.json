@@ -8120,7 +8120,7 @@
     },
     "PublicOplogEntryAgentInvocationFinished": {
       "type": "object",
-      "required": ["type", "timestamp", "invocationId", "result", "consumedFuel", "componentRevision"],
+      "required": ["type", "timestamp", "invocationId", "result", "consumedFuel", "componentRevision", "awaitsSettlement"],
       "properties": {
         "type": { "const": "AgentInvocationFinished" },
         "timestamp": { "type": "string" },
@@ -8128,19 +8128,21 @@
         "result": { "$ref": "#/definitions/PublicAgentInvocationResult" },
         "methodName": { "type": ["string", "null"] },
         "consumedFuel": { "type": "integer" },
-        "componentRevision": { "type": "integer", "minimum": 0 }
+        "componentRevision": { "type": "integer", "minimum": 0 },
+        "awaitsSettlement": { "type": "boolean" }
       },
       "additionalProperties": false
     },
     "PublicOplogEntryAgentInvocationFailed": {
       "type": "object",
-      "required": ["type", "timestamp", "invocationId", "error", "startIndex"],
+      "required": ["type", "timestamp", "invocationId", "error", "startIndex", "awaitsSettlement"],
       "properties": {
         "type": { "const": "AgentInvocationFailed" },
         "timestamp": { "type": "string" },
         "invocationId": { "type": "string" },
         "error": { "type": "string" },
-        "startIndex": { "type": "integer", "minimum": 0 }
+        "startIndex": { "type": "integer", "minimum": 0 },
+        "awaitsSettlement": { "type": "boolean" }
       },
       "additionalProperties": false
     },

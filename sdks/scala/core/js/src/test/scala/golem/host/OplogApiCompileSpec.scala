@@ -201,9 +201,9 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.RpcWaiterRegistered(ts, invocationUuid, mockAgentId, invocationUuid, invocationUuid),
       OplogEntry.RpcWaitersWoken(ts, invocationUuid),
       OplogEntry.AgentInvocationFinished(
-        AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L)
+        AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L, true)
       ),
-      OplogEntry.AgentInvocationFinished(AgentInvocationFinishedParameters(ts, invocationUuid, None, 0L)),
+      OplogEntry.AgentInvocationFinished(AgentInvocationFinishedParameters(ts, invocationUuid, None, 0L, false)),
       OplogEntry.HostCall(
         HostCallParameters(
           ts,

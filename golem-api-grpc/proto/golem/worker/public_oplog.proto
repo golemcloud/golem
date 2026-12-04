@@ -356,6 +356,7 @@ message AgentInvocationFinishedParameters {
   uint64 component_revision = 4;
   optional string method_name = 5;
   golem.common.UUID invocation_id = 6;
+  bool awaits_settlement = 7;
 }
 
 message AgentInvocationFailedParameters {
@@ -363,6 +364,7 @@ message AgentInvocationFailedParameters {
   golem.common.UUID invocation_id = 2;
   string error = 3;
   uint64 start_index = 4;
+  bool awaits_settlement = 5;
 }
 
 message AgentInvocationSettledParameters {
