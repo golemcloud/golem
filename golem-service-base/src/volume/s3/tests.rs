@@ -217,14 +217,15 @@ fn s3_target_checks_region_grammar_in_both_modes() {
 }
 
 #[test]
-fn s3_target_checks_endpoint_shape_without_restricting_its_path() {
+fn s3_target_checks_endpoint_shape() {
     [
         "not a URI",
         "/path",
         "https://",
         "ftp://store.example.test",
         "https://user@store.example.test",
-        "https://store.example.test/path?",
+        "https://store.example.test/path/?",
+        "https://store.example.test:9443/a/b",
     ]
     .into_iter()
     .for_each(|endpoint| {
@@ -232,7 +233,8 @@ fn s3_target_checks_endpoint_shape_without_restricting_its_path() {
     });
     [
         "http://store.example.test",
-        "https://store.example.test:9443/a/b",
+        "http://store.example.test/",
+        "https://store.example.test:9443/a/b/",
     ]
     .into_iter()
     .for_each(|endpoint| assert_target_verdict("bucket", "x", Some(endpoint), Ok(())));
@@ -255,7 +257,7 @@ fn s3_target_errors_display_only_the_approved_text() {
         (S3TargetError::DefaultRegion, "S3 region without a custom endpoint must be one lowercase DNS label: 1 to 63 bytes of lowercase ASCII letters, digits, or hyphens, starting and ending with a letter or digit."),
         (S3TargetError::CustomRegion, "S3 region with a custom endpoint must be 1 to 63 bytes of ASCII letters, digits, dots, underscores, or hyphens."),
         (S3TargetError::BucketReservedSuffix, "S3 bucket name ends with a reserved suffix (--x-s3, --xa-s3 or --op-s3), which is not supported."),
-        (S3TargetError::Endpoint, "S3 endpoint must be a valid HTTP or HTTPS URI with a host and no user info or query string."),
+        (S3TargetError::Endpoint, "S3 endpoint must be a valid HTTP or HTTPS URI with a host and no user info or query string. Add a trailing '/' if the endpoint has a non-root path."),
     ]
     .into_iter()
     .for_each(|(error, expected)| assert_eq!(error.to_string(), expected));

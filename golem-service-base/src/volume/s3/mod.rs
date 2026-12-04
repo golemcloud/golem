@@ -65,7 +65,7 @@ pub enum S3TargetError {
     )]
     BucketReservedSuffix,
     #[error(
-        "S3 endpoint must be a valid HTTP or HTTPS URI with a host and no user info or query string."
+        "S3 endpoint must be a valid HTTP or HTTPS URI with a host and no user info or query string. Add a trailing '/' if the endpoint has a non-root path."
     )]
     Endpoint,
 }
@@ -366,6 +366,7 @@ pub(crate) fn validate_target(
             || uri.host().is_none()
             || uri.authority().is_some_and(|a| a.as_str().contains('@'))
             || uri.query().is_some()
+            || !uri.path().ends_with('/')
         {
             return Err(S3TargetError::Endpoint);
         }
