@@ -138,4 +138,10 @@ const (
 	// An ordering point of a filesystem operation took place at this point in the
 	// recorded execution
 	FilesystemOrderingPoint = oplogwit.PublicOplogEntryFilesystemOrderingPoint
+	// An agent waiting on one of this agent's invocations asked to be woken when its
+	// result is committed
+	RpcWaiterRegistered = oplogwit.PublicOplogEntryRpcWaiterRegistered
+	// The waiters of an invocation are no longer registered: they were woken, or a fork
+	// dropped them
+	RpcWaitersWoken = oplogwit.PublicOplogEntryRpcWaitersWoken
 )

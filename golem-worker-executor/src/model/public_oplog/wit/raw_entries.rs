@@ -555,6 +555,20 @@ before (value) {}
         resource_start_index: params.resource_start_index.map(golem_common::base_model::OplogIndex::from_u64),
         span_finished: raw_span_finished_from_wit(params.span_finished)?,
     } }
+    RpcWaiterRegistered { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        waiter_agent_id: golem_common::model::AgentId::from(params.waiter_agent_id),
+        waiter_environment_id: EnvironmentId::from(uuid::Uuid::from_u64_pair(
+            params.waiter_environment_id.uuid.high_bits,
+            params.waiter_environment_id.uuid.low_bits,
+        )),
+        waiter_fingerprint: golem_common::model::AgentFingerprint(uuid::Uuid::from(params.waiter_fingerprint)),
+    } }
+    RpcWaitersWoken { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+    } }
 });
 
 golem_common::oplog_entry_metadata!(generate_entry_conversion;
@@ -1016,5 +1030,16 @@ before (value) {}
         entity_parent_start_index: entity_parent_start_index.map(Into::into),
         resource_start_index: resource_start_index.map(Into::into),
         span_finished: raw_span_finished_to_wit(span_finished),
+    } }
+    RpcWaiterRegistered { record () => RpcWaiterRegisteredParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        waiter_agent_id: waiter_agent_id.into(),
+        waiter_environment_id: waiter_environment_id.into(),
+        waiter_fingerprint: waiter_fingerprint.0.into(),
+    } }
+    RpcWaitersWoken { record () => RpcWaitersWokenParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
     } }
 });

@@ -141,6 +141,8 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.SnapshotConfirmed(ts, fs)       => s"snapshot-confirmed($ts,$fs)"
     case OplogEntry.SpanClosed(ts, idx, sf)         => s"span-closed($ts,$idx,${sf.outcome})"
     case e: OplogEntry.FilesystemOrderingPoint      => s"filesystem-ordering-point(${e.anchor},${e.point})"
+    case e: OplogEntry.RpcWaiterRegistered          => s"rpc-waiter-registered(${e.invocationId},${e.waiterAgentId})"
+    case e: OplogEntry.RpcWaitersWoken              => s"rpc-waiters-woken(${e.invocationId})"
     case OplogEntry.OplogProcessorCheckpoint(p)     => s"checkpoint(${p.confirmedUpTo})"
   }
 
@@ -191,6 +193,8 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.SnapshotConfirmed(ts, "p-3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9"),
       OplogEntry.SpanClosed(ts, Some(BigInt(7)), SpanFinished("span-1", ts, SpanOutcome.Completed)),
       OplogEntry.FilesystemOrderingPoint(ts, BigInt(21), BigInt(1)),
+      OplogEntry.RpcWaiterRegistered(ts, invocationUuid, mockAgentId, invocationUuid, invocationUuid),
+      OplogEntry.RpcWaitersWoken(ts, invocationUuid),
       OplogEntry.AgentInvocationFinished(
         AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L)
       ),
@@ -270,7 +274,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   def spec = suite("OplogApiCompileSpec")(
     test("all OplogEntry variants constructed") {
       val distinctTags = allEntries.map(describeEntry).map(_.takeWhile(_ != '(')).distinct
-      assertTrue(distinctTags.size == 41)
+      assertTrue(distinctTags.size == 43)
     },
     test("exhaustive OplogEntry match compiles") {
       allEntries.foreach(e => Predef.assert(describeEntry(e).nonEmpty))

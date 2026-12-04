@@ -1392,6 +1392,24 @@ type SpanClosedParameters struct {
 	SpanFinished       SpanFinished
 }
 
+// An agent waiting on the result of `invocation-id` asked to be woken when it is committed.
+// `waiter-fingerprint` names the waiter's incarnation.
+type RpcWaiterRegisteredParameters struct {
+	Timestamp           wasi_clocks_0_3_0_system_clock.Instant
+	InvocationId        golem_core_types.Uuid
+	WaiterAgentId       golem_core_types.AgentId
+	WaiterEnvironmentId golem_api_host.EnvironmentId
+	WaiterFingerprint   golem_core_types.Uuid
+}
+
+// The waiters registered on `invocation-id` before this entry are no longer registered: they
+// were woken after its result was committed, or the entry replaces a registration that a fork
+// copied.
+type RpcWaitersWokenParameters struct {
+	Timestamp    wasi_clocks_0_3_0_system_clock.Instant
+	InvocationId golem_core_types.Uuid
+}
+
 type OplogProcessorCheckpointParameters struct {
 	Timestamp               wasi_clocks_0_3_0_system_clock.Instant
 	Plugin                  PluginInstallationDescription
@@ -2242,6 +2260,10 @@ const (
 	OplogEntrySpanClosed uint8 = 53
 	// An ordering point of a filesystem operation took place at this point in the recorded execution
 	OplogEntryFilesystemOrderingPoint uint8 = 54
+	// An agent waiting on one of this agent's invocations asked to be woken when its result is committed
+	OplogEntryRpcWaiterRegistered uint8 = 55
+	// The waiters of an invocation are no longer registered: they were woken, or a fork dropped them
+	OplogEntryRpcWaitersWoken uint8 = 56
 )
 
 type OplogEntry struct {
@@ -2583,6 +2605,18 @@ func (self OplogEntry) FilesystemOrderingPoint() RawFilesystemOrderingPointParam
 	}
 	return self.value.(RawFilesystemOrderingPointParameters)
 }
+func (self OplogEntry) RpcWaiterRegistered() RpcWaiterRegisteredParameters {
+	if self.tag != OplogEntryRpcWaiterRegistered {
+		panic("tag mismatch")
+	}
+	return self.value.(RpcWaiterRegisteredParameters)
+}
+func (self OplogEntry) RpcWaitersWoken() RpcWaitersWokenParameters {
+	if self.tag != OplogEntryRpcWaitersWoken {
+		panic("tag mismatch")
+	}
+	return self.value.(RpcWaitersWokenParameters)
+}
 
 func MakeOplogEntryCreate(value RawCreateParameters) OplogEntry {
 	return OplogEntry{OplogEntryCreate, value}
@@ -2749,6 +2783,12 @@ func MakeOplogEntrySpanClosed(value RawSpanClosedParameters) OplogEntry {
 func MakeOplogEntryFilesystemOrderingPoint(value RawFilesystemOrderingPointParameters) OplogEntry {
 	return OplogEntry{OplogEntryFilesystemOrderingPoint, value}
 }
+func MakeOplogEntryRpcWaiterRegistered(value RpcWaiterRegisteredParameters) OplogEntry {
+	return OplogEntry{OplogEntryRpcWaiterRegistered, value}
+}
+func MakeOplogEntryRpcWaitersWoken(value RpcWaitersWokenParameters) OplogEntry {
+	return OplogEntry{OplogEntryRpcWaitersWoken, value}
+}
 
 const (
 	// The initial agent oplog entry
@@ -2862,6 +2902,10 @@ const (
 	PublicOplogEntrySpanClosed uint8 = 53
 	// An ordering point of a filesystem operation took place at this point in the recorded execution
 	PublicOplogEntryFilesystemOrderingPoint uint8 = 54
+	// An agent waiting on one of this agent's invocations asked to be woken when its result is committed
+	PublicOplogEntryRpcWaiterRegistered uint8 = 55
+	// The waiters of an invocation are no longer registered: they were woken, or a fork dropped them
+	PublicOplogEntryRpcWaitersWoken uint8 = 56
 )
 
 type PublicOplogEntry struct {
@@ -3203,6 +3247,18 @@ func (self PublicOplogEntry) FilesystemOrderingPoint() FilesystemOrderingPointPa
 	}
 	return self.value.(FilesystemOrderingPointParameters)
 }
+func (self PublicOplogEntry) RpcWaiterRegistered() RpcWaiterRegisteredParameters {
+	if self.tag != PublicOplogEntryRpcWaiterRegistered {
+		panic("tag mismatch")
+	}
+	return self.value.(RpcWaiterRegisteredParameters)
+}
+func (self PublicOplogEntry) RpcWaitersWoken() RpcWaitersWokenParameters {
+	if self.tag != PublicOplogEntryRpcWaitersWoken {
+		panic("tag mismatch")
+	}
+	return self.value.(RpcWaitersWokenParameters)
+}
 
 func MakePublicOplogEntryCreate(value CreateParameters) PublicOplogEntry {
 	return PublicOplogEntry{PublicOplogEntryCreate, value}
@@ -3369,6 +3425,12 @@ func MakePublicOplogEntrySpanClosed(value SpanClosedParameters) PublicOplogEntry
 func MakePublicOplogEntryFilesystemOrderingPoint(value FilesystemOrderingPointParameters) PublicOplogEntry {
 	return PublicOplogEntry{PublicOplogEntryFilesystemOrderingPoint, value}
 }
+func MakePublicOplogEntryRpcWaiterRegistered(value RpcWaiterRegisteredParameters) PublicOplogEntry {
+	return PublicOplogEntry{PublicOplogEntryRpcWaiterRegistered, value}
+}
+func MakePublicOplogEntryRpcWaitersWoken(value RpcWaitersWokenParameters) PublicOplogEntry {
+	return PublicOplogEntry{PublicOplogEntryRpcWaitersWoken, value}
+}
 
 const (
 	OplogReadErrorPermissionDenied uint8 = 0
@@ -3498,7 +3560,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 	for index, element := range slice {
 		base := unsafe.Add(result, index*(296+30*4))
 		*(*int64)(unsafe.Add(unsafe.Pointer(base), 0)) = int64((element).F0)
-		wasm_lower_1_t443(pinner, (element).F1, unsafe.Add(unsafe.Pointer(base), 8))
+		wasm_lower_1_t445(pinner, (element).F1, unsafe.Add(unsafe.Pointer(base), 8))
 
 	}
 
@@ -3509,7 +3571,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 		result1 := make([]PublicOplogEntry, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))
 		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))); index++ {
 			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))), index*(288+30*4))
-			result0 := wasm_lift_1_t444(unsafe.Add(unsafe.Pointer(base), 0))
+			result0 := wasm_lift_1_t446(unsafe.Add(unsafe.Pointer(base), 0))
 
 			result1 = append(result1, result0)
 		}
@@ -3558,7 +3620,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 			result0 := make([]PublicOplogEntry, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
 			for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4)))); index++ {
 				base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))), index*(288+30*4))
-				result := wasm_lift_1_t444(unsafe.Add(unsafe.Pointer(base), 0))
+				result := wasm_lift_1_t446(unsafe.Add(unsafe.Pointer(base), 0))
 
 				result0 = append(result0, result)
 			}
@@ -3570,7 +3632,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 		result2 = witTypes.Ok[witTypes.Option[[]PublicOplogEntry], OplogReadError](option)
 	case 1:
-		result1 := wasm_lift_1_t445(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result1 := wasm_lift_1_t447(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result2 = witTypes.Err[witTypes.Option[[]PublicOplogEntry], OplogReadError](result1)
 	default:
@@ -3616,7 +3678,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 			result0 := make([]witTypes.Tuple2[uint64, PublicOplogEntry], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
 			for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4)))); index++ {
 				base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))), index*(296+30*4))
-				result := wasm_lift_1_t444(unsafe.Add(unsafe.Pointer(base), 8))
+				result := wasm_lift_1_t446(unsafe.Add(unsafe.Pointer(base), 8))
 
 				result0 = append(result0, witTypes.Tuple2[uint64, PublicOplogEntry]{F0: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 0))), F1: result})
 			}
@@ -3628,7 +3690,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 		result2 = witTypes.Ok[witTypes.Option[[]witTypes.Tuple2[uint64, PublicOplogEntry]], OplogReadError](option)
 	case 1:
-		result1 := wasm_lift_1_t445(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result1 := wasm_lift_1_t447(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result2 = witTypes.Err[witTypes.Option[[]witTypes.Tuple2[uint64, PublicOplogEntry]], OplogReadError](result1)
 	default:
@@ -3640,93 +3702,93 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 }
 
 //go:noinline
-func wasm_lower_1_t443(pinner *runtime.Pinner, value OplogEntry, dst unsafe.Pointer) {
+func wasm_lower_1_t445(pinner *runtime.Pinner, value OplogEntry, dst unsafe.Pointer) {
 
 	switch value.Tag() {
 	case OplogEntryCreate:
 		payload := value.Create()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
-		wasm_lower_1_t400(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t402(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryStart:
 		payload := value.Start()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
-		wasm_lower_1_t402(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t404(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryEnd:
 		payload := value.End()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(2))
-		wasm_lower_1_t403(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t405(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryCancelled:
 		payload := value.Cancelled()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(3))
-		wasm_lower_1_t404(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t406(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryAgentInvocationStarted:
 		payload := value.AgentInvocationStarted()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(4))
-		wasm_lower_1_t421(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t423(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryAgentInvocationFinished:
 		payload := value.AgentInvocationFinished()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(5))
-		wasm_lower_1_t424(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t426(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryAgentInvocationReturned:
 		payload := value.AgentInvocationReturned()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(6))
-		wasm_lower_1_t423(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t425(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryAgentInvocationFailed:
 		payload := value.AgentInvocationFailed()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(7))
-		wasm_lower_1_t425(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t427(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryAgentInvocationSettled:
 		payload := value.AgentInvocationSettled()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(8))
-		wasm_lower_1_t426(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t428(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntrySuspend:
 		payload := value.Suspend()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(9))
-		wasm_lower_1_t387(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t389(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryError:
 		payload := value.Error()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(10))
-		wasm_lower_1_t427(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t429(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryRecoverySucceeded:
 		payload := value.RecoverySucceeded()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(11))
-		wasm_lower_1_t387(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t389(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryInterrupted:
 		payload := value.Interrupted()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(12))
-		wasm_lower_1_t387(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t389(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryExited:
 		payload := value.Exited()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(13))
-		wasm_lower_1_t387(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t389(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryPendingAgentInvocation:
 		payload := value.PendingAgentInvocation()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(14))
-		wasm_lower_1_t428(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t430(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryPendingUpdate:
 		payload := value.PendingUpdate()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(15))
-		wasm_lower_1_t432(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t434(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntrySuccessfulUpdate:
 		payload := value.SuccessfulUpdate()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(16))
-		wasm_lower_1_t433(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t435(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryFailedUpdate:
 		payload := value.FailedUpdate()
@@ -3746,12 +3808,12 @@ func wasm_lower_1_t443(pinner *runtime.Pinner, value OplogEntry, dst unsafe.Poin
 	case OplogEntryCreateResource:
 		payload := value.CreateResource()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(20))
-		wasm_lower_1_t435(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t437(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryDropResource:
 		payload := value.DropResource()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(21))
-		wasm_lower_1_t436(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t438(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryLog:
 		payload := value.Log()
@@ -3761,22 +3823,22 @@ func wasm_lower_1_t443(pinner *runtime.Pinner, value OplogEntry, dst unsafe.Poin
 	case OplogEntryRestart:
 		payload := value.Restart()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(23))
-		wasm_lower_1_t387(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t389(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryResumed:
 		payload := value.Resumed()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(24))
-		wasm_lower_1_t387(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t389(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryActivatePlugin:
 		payload := value.ActivatePlugin()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(25))
-		wasm_lower_1_t437(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t439(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryDeactivatePlugin:
 		payload := value.DeactivatePlugin()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(26))
-		wasm_lower_1_t438(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t440(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryRevert:
 		payload := value.Revert()
@@ -3791,7 +3853,7 @@ func wasm_lower_1_t443(pinner *runtime.Pinner, value OplogEntry, dst unsafe.Poin
 	case OplogEntryBeginRemoteTransaction:
 		payload := value.BeginRemoteTransaction()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(29))
-		wasm_lower_1_t439(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t441(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryPreCommitRemoteTransaction:
 		payload := value.PreCommitRemoteTransaction()
@@ -3816,12 +3878,12 @@ func wasm_lower_1_t443(pinner *runtime.Pinner, value OplogEntry, dst unsafe.Poin
 	case OplogEntrySnapshot:
 		payload := value.Snapshot()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(34))
-		wasm_lower_1_t441(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t443(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryOplogProcessorCheckpoint:
 		payload := value.OplogProcessorCheckpoint()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(35))
-		wasm_lower_1_t442(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t444(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntrySetRetryPolicy:
 		payload := value.SetRetryPolicy()
@@ -3861,47 +3923,47 @@ func wasm_lower_1_t443(pinner *runtime.Pinner, value OplogEntry, dst unsafe.Poin
 	case OplogEntryHostStreamFrame:
 		payload := value.HostStreamFrame()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(43))
-		wasm_lower_1_t408(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t410(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryToolAttachmentRead:
 		payload := value.ToolAttachmentRead()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(44))
-		wasm_lower_1_t409(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t411(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryToolAttachmentControl:
 		payload := value.ToolAttachmentControl()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(45))
-		wasm_lower_1_t411(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t413(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryStreamRegistered:
 		payload := value.StreamRegistered()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(46))
-		wasm_lower_1_t418(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t420(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryStreamItems:
 		payload := value.StreamItems()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(47))
-		wasm_lower_1_t418(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t420(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryStreamTerminal:
 		payload := value.StreamTerminal()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(48))
-		wasm_lower_1_t418(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t420(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryStreamSession:
 		payload := value.StreamSession()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(49))
-		wasm_lower_1_t418(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t420(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryCompletionDiscarded:
 		payload := value.CompletionDiscarded()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(50))
-		wasm_lower_1_t405(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t407(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryCompletionDelivered:
 		payload := value.CompletionDelivered()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(51))
-		wasm_lower_1_t406(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t408(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntrySnapshotConfirmed:
 		payload := value.SnapshotConfirmed()
@@ -3911,12 +3973,22 @@ func wasm_lower_1_t443(pinner *runtime.Pinner, value OplogEntry, dst unsafe.Poin
 	case OplogEntrySpanClosed:
 		payload := value.SpanClosed()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(53))
-		wasm_lower_1_t410(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t412(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case OplogEntryFilesystemOrderingPoint:
 		payload := value.FilesystemOrderingPoint()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(54))
-		wasm_lower_1_t407(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t409(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+
+	case OplogEntryRpcWaiterRegistered:
+		payload := value.RpcWaiterRegistered()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(55))
+		wasm_lower_1_t386(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+
+	case OplogEntryRpcWaitersWoken:
+		payload := value.RpcWaitersWoken()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(56))
+		wasm_lower_1_t387(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	default:
 		panic("unreachable")
@@ -3925,7 +3997,7 @@ func wasm_lower_1_t443(pinner *runtime.Pinner, value OplogEntry, dst unsafe.Poin
 }
 
 //go:noinline
-func wasm_lift_1_t444(src unsafe.Pointer) PublicOplogEntry {
+func wasm_lift_1_t446(src unsafe.Pointer) PublicOplogEntry {
 	var variant PublicOplogEntry
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -3974,7 +4046,7 @@ func wasm_lift_1_t444(src unsafe.Pointer) PublicOplogEntry {
 		variant = MakePublicOplogEntryAgentInvocationSettled(result7)
 
 	case 9:
-		result8 := wasm_lift_1_t387(unsafe.Add(unsafe.Pointer(src), 8))
+		result8 := wasm_lift_1_t389(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = MakePublicOplogEntrySuspend(result8)
 
@@ -3984,17 +4056,17 @@ func wasm_lift_1_t444(src unsafe.Pointer) PublicOplogEntry {
 		variant = MakePublicOplogEntryError(result9)
 
 	case 11:
-		result10 := wasm_lift_1_t387(unsafe.Add(unsafe.Pointer(src), 8))
+		result10 := wasm_lift_1_t389(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = MakePublicOplogEntryRecoverySucceeded(result10)
 
 	case 12:
-		result11 := wasm_lift_1_t387(unsafe.Add(unsafe.Pointer(src), 8))
+		result11 := wasm_lift_1_t389(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = MakePublicOplogEntryInterrupted(result11)
 
 	case 13:
-		result12 := wasm_lift_1_t387(unsafe.Add(unsafe.Pointer(src), 8))
+		result12 := wasm_lift_1_t389(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = MakePublicOplogEntryExited(result12)
 
@@ -4044,12 +4116,12 @@ func wasm_lift_1_t444(src unsafe.Pointer) PublicOplogEntry {
 		variant = MakePublicOplogEntryLog(result21)
 
 	case 23:
-		result22 := wasm_lift_1_t387(unsafe.Add(unsafe.Pointer(src), 8))
+		result22 := wasm_lift_1_t389(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = MakePublicOplogEntryRestart(result22)
 
 	case 24:
-		result23 := wasm_lift_1_t387(unsafe.Add(unsafe.Pointer(src), 8))
+		result23 := wasm_lift_1_t389(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = MakePublicOplogEntryResumed(result23)
 
@@ -4104,7 +4176,7 @@ func wasm_lift_1_t444(src unsafe.Pointer) PublicOplogEntry {
 		variant = MakePublicOplogEntrySnapshot(result33)
 
 	case 35:
-		result34 := wasm_lift_1_t386(unsafe.Add(unsafe.Pointer(src), 8))
+		result34 := wasm_lift_1_t388(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = MakePublicOplogEntryOplogProcessorCheckpoint(result34)
 
@@ -4203,6 +4275,16 @@ func wasm_lift_1_t444(src unsafe.Pointer) PublicOplogEntry {
 
 		variant = MakePublicOplogEntryFilesystemOrderingPoint(result53)
 
+	case 55:
+		result54 := wasm_lift_1_t386(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryRpcWaiterRegistered(result54)
+
+	case 56:
+		result55 := wasm_lift_1_t387(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntryRpcWaitersWoken(result55)
+
 	default:
 		panic("unreachable")
 	}
@@ -4211,7 +4293,7 @@ func wasm_lift_1_t444(src unsafe.Pointer) PublicOplogEntry {
 }
 
 //go:noinline
-func wasm_lift_1_t445(src unsafe.Pointer) OplogReadError {
+func wasm_lift_1_t447(src unsafe.Pointer) OplogReadError {
 	var variant OplogReadError
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -4231,7 +4313,7 @@ func wasm_lift_1_t445(src unsafe.Pointer) OplogReadError {
 }
 
 //go:noinline
-func wasm_lower_1_t400(pinner *runtime.Pinner, value RawCreateParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t402(pinner *runtime.Pinner, value RawCreateParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	wasm_lower_1_t8(nil, (value).AgentId, unsafe.Add(unsafe.Pointer(dst), 16))
 
@@ -4326,7 +4408,7 @@ func wasm_lower_1_t400(pinner *runtime.Pinner, value RawCreateParameters, dst un
 	case witTypes.OptionSome:
 		payload := (value).StandaloneTool.Some()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (136 + 10*4))) = int8(int32(1))
-		wasm_lower_1_t396(pinner, payload, unsafe.Add(unsafe.Pointer(dst), (144+10*4)))
+		wasm_lower_1_t398(pinner, payload, unsafe.Add(unsafe.Pointer(dst), (144+10*4)))
 
 	default:
 		panic("unreachable")
@@ -4335,7 +4417,7 @@ func wasm_lower_1_t400(pinner *runtime.Pinner, value RawCreateParameters, dst un
 }
 
 //go:noinline
-func wasm_lower_1_t402(pinner *runtime.Pinner, value RawStartParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t404(pinner *runtime.Pinner, value RawStartParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 
 	switch (value).ParentStartIndex.Tag() {
@@ -4388,7 +4470,7 @@ func wasm_lower_1_t402(pinner *runtime.Pinner, value RawStartParameters, dst uns
 	case witTypes.OptionSome:
 		payload := (value).Request.Some()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (72 + 2*4))) = int8(int32(1))
-		wasm_lower_1_t389(pinner, payload, unsafe.Add(unsafe.Pointer(dst), (80+2*4)))
+		wasm_lower_1_t391(pinner, payload, unsafe.Add(unsafe.Pointer(dst), (80+2*4)))
 
 	default:
 		panic("unreachable")
@@ -4427,7 +4509,7 @@ func wasm_lower_1_t402(pinner *runtime.Pinner, value RawStartParameters, dst uns
 }
 
 //go:noinline
-func wasm_lower_1_t403(pinner *runtime.Pinner, value RawEndParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t405(pinner *runtime.Pinner, value RawEndParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 16)) = int64((value).StartIndex)
 
@@ -4438,7 +4520,7 @@ func wasm_lower_1_t403(pinner *runtime.Pinner, value RawEndParameters, dst unsaf
 	case witTypes.OptionSome:
 		payload := (value).Response.Some()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 24)) = int8(int32(1))
-		wasm_lower_1_t389(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 32))
+		wasm_lower_1_t391(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 32))
 
 	default:
 		panic("unreachable")
@@ -4480,7 +4562,7 @@ func wasm_lower_1_t403(pinner *runtime.Pinner, value RawEndParameters, dst unsaf
 }
 
 //go:noinline
-func wasm_lower_1_t404(pinner *runtime.Pinner, value RawCancelledParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t406(pinner *runtime.Pinner, value RawCancelledParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 16)) = int64((value).StartIndex)
 
@@ -4491,7 +4573,7 @@ func wasm_lower_1_t404(pinner *runtime.Pinner, value RawCancelledParameters, dst
 	case witTypes.OptionSome:
 		payload := (value).Partial.Some()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 24)) = int8(int32(1))
-		wasm_lower_1_t389(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 32))
+		wasm_lower_1_t391(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 32))
 
 	default:
 		panic("unreachable")
@@ -4513,11 +4595,11 @@ func wasm_lower_1_t404(pinner *runtime.Pinner, value RawCancelledParameters, dst
 }
 
 //go:noinline
-func wasm_lower_1_t421(pinner *runtime.Pinner, value RawAgentInvocationStartedParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t423(pinner *runtime.Pinner, value RawAgentInvocationStartedParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	wasm_lower_1_t4(nil, (value).InvocationId, unsafe.Add(unsafe.Pointer(dst), 16))
-	wasm_lower_1_t420(pinner, (value).Operation, unsafe.Add(unsafe.Pointer(dst), 32))
-	wasm_lower_1_t389(pinner, (value).Payload, unsafe.Add(unsafe.Pointer(dst), (40+4*4)))
+	wasm_lower_1_t422(pinner, (value).Operation, unsafe.Add(unsafe.Pointer(dst), 32))
+	wasm_lower_1_t391(pinner, (value).Payload, unsafe.Add(unsafe.Pointer(dst), (40+4*4)))
 	utf8 := unsafe.Pointer(unsafe.StringData((value).TraceId))
 	pinner.Pin(utf8)
 	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (64 + 7*4))) = uint32(uint32(len((value).TraceId)))
@@ -4552,10 +4634,10 @@ func wasm_lower_1_t421(pinner *runtime.Pinner, value RawAgentInvocationStartedPa
 }
 
 //go:noinline
-func wasm_lower_1_t424(pinner *runtime.Pinner, value RawAgentInvocationFinishedParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t426(pinner *runtime.Pinner, value RawAgentInvocationFinishedParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	wasm_lower_1_t4(nil, (value).InvocationId, unsafe.Add(unsafe.Pointer(dst), 16))
-	wasm_lower_1_t422(pinner, (value).Result, unsafe.Add(unsafe.Pointer(dst), 32))
+	wasm_lower_1_t424(pinner, (value).Result, unsafe.Add(unsafe.Pointer(dst), 32))
 
 	switch (value).MethodName.Tag() {
 	case witTypes.OptionNone:
@@ -4578,10 +4660,10 @@ func wasm_lower_1_t424(pinner *runtime.Pinner, value RawAgentInvocationFinishedP
 }
 
 //go:noinline
-func wasm_lower_1_t423(pinner *runtime.Pinner, value RawAgentInvocationReturnedParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t425(pinner *runtime.Pinner, value RawAgentInvocationReturnedParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	wasm_lower_1_t4(nil, (value).InvocationId, unsafe.Add(unsafe.Pointer(dst), 16))
-	wasm_lower_1_t389(pinner, (value).Result, unsafe.Add(unsafe.Pointer(dst), 32))
+	wasm_lower_1_t391(pinner, (value).Result, unsafe.Add(unsafe.Pointer(dst), 32))
 
 	switch (value).MethodName.Tag() {
 	case witTypes.OptionNone:
@@ -4603,16 +4685,16 @@ func wasm_lower_1_t423(pinner *runtime.Pinner, value RawAgentInvocationReturnedP
 }
 
 //go:noinline
-func wasm_lower_1_t425(pinner *runtime.Pinner, value RawAgentInvocationFailedParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t427(pinner *runtime.Pinner, value RawAgentInvocationFailedParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	wasm_lower_1_t4(nil, (value).InvocationId, unsafe.Add(unsafe.Pointer(dst), 16))
-	wasm_lower_1_t395(pinner, (value).Error, unsafe.Add(unsafe.Pointer(dst), 32))
+	wasm_lower_1_t397(pinner, (value).Error, unsafe.Add(unsafe.Pointer(dst), 32))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), (56 + 2*4))) = int64((value).StartIndex)
 
 }
 
 //go:noinline
-func wasm_lower_1_t426(pinner *runtime.Pinner, value RawAgentInvocationSettledParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t428(pinner *runtime.Pinner, value RawAgentInvocationSettledParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	wasm_lower_1_t4(nil, (value).InvocationId, unsafe.Add(unsafe.Pointer(dst), 16))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 32)) = (value).ConsumedFuel
@@ -4620,13 +4702,13 @@ func wasm_lower_1_t426(pinner *runtime.Pinner, value RawAgentInvocationSettledPa
 }
 
 //go:noinline
-func wasm_lower_1_t387(pinner *runtime.Pinner, value Timestamp, dst unsafe.Pointer) {
+func wasm_lower_1_t389(pinner *runtime.Pinner, value Timestamp, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 
 }
 
 //go:noinline
-func wasm_lower_1_t427(pinner *runtime.Pinner, value RawErrorParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t429(pinner *runtime.Pinner, value RawErrorParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	*(*int8)(unsafe.Add(unsafe.Pointer(dst), 16)) = int8(int32((value).Kind))
 
@@ -4642,7 +4724,7 @@ func wasm_lower_1_t427(pinner *runtime.Pinner, value RawErrorParameters, dst uns
 	default:
 		panic("unreachable")
 	}
-	wasm_lower_1_t395(pinner, (value).Error, unsafe.Add(unsafe.Pointer(dst), 48))
+	wasm_lower_1_t397(pinner, (value).Error, unsafe.Add(unsafe.Pointer(dst), 48))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), (72 + 2*4))) = int64((value).RetryFrom)
 
 	switch (value).RetryPolicyState.Tag() {
@@ -4687,7 +4769,7 @@ func wasm_lower_1_t427(pinner *runtime.Pinner, value RawErrorParameters, dst uns
 }
 
 //go:noinline
-func wasm_lower_1_t428(pinner *runtime.Pinner, value RawPendingAgentInvocationParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t430(pinner *runtime.Pinner, value RawPendingAgentInvocationParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 
 	switch (value).NotBefore.Tag() {
@@ -4703,8 +4785,8 @@ func wasm_lower_1_t428(pinner *runtime.Pinner, value RawPendingAgentInvocationPa
 		panic("unreachable")
 	}
 	wasm_lower_1_t4(nil, (value).InvocationId, unsafe.Add(unsafe.Pointer(dst), 40))
-	wasm_lower_1_t420(pinner, (value).Operation, unsafe.Add(unsafe.Pointer(dst), 56))
-	wasm_lower_1_t389(pinner, (value).Payload, unsafe.Add(unsafe.Pointer(dst), (64+4*4)))
+	wasm_lower_1_t422(pinner, (value).Operation, unsafe.Add(unsafe.Pointer(dst), 56))
+	wasm_lower_1_t391(pinner, (value).Payload, unsafe.Add(unsafe.Pointer(dst), (64+4*4)))
 	utf8 := unsafe.Pointer(unsafe.StringData((value).TraceId))
 	pinner.Pin(utf8)
 	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (88 + 7*4))) = uint32(uint32(len((value).TraceId)))
@@ -4738,9 +4820,9 @@ func wasm_lower_1_t428(pinner *runtime.Pinner, value RawPendingAgentInvocationPa
 }
 
 //go:noinline
-func wasm_lower_1_t432(pinner *runtime.Pinner, value RawPendingUpdateParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t434(pinner *runtime.Pinner, value RawPendingUpdateParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
-	wasm_lower_1_t431(pinner, (value).Description, unsafe.Add(unsafe.Pointer(dst), 16))
+	wasm_lower_1_t433(pinner, (value).Description, unsafe.Add(unsafe.Pointer(dst), 16))
 
 	switch (value).UpdateAttemptIndex.Tag() {
 	case witTypes.OptionNone:
@@ -4762,7 +4844,7 @@ func wasm_lower_1_t432(pinner *runtime.Pinner, value RawPendingUpdateParameters,
 }
 
 //go:noinline
-func wasm_lower_1_t433(pinner *runtime.Pinner, value RawSuccessfulUpdateParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t435(pinner *runtime.Pinner, value RawSuccessfulUpdateParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 16)) = int64((value).TargetRevision)
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 24)) = int64((value).NewComponentSize)
@@ -4884,18 +4966,18 @@ func wasm_lower_1_t361(pinner *runtime.Pinner, value MemorySizeReconciledParamet
 }
 
 //go:noinline
-func wasm_lower_1_t435(pinner *runtime.Pinner, value RawCreateResourceParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t437(pinner *runtime.Pinner, value RawCreateResourceParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 16)) = int64((value).Id)
-	wasm_lower_1_t434(pinner, (value).ResourceTypeId, unsafe.Add(unsafe.Pointer(dst), 24))
+	wasm_lower_1_t436(pinner, (value).ResourceTypeId, unsafe.Add(unsafe.Pointer(dst), 24))
 
 }
 
 //go:noinline
-func wasm_lower_1_t436(pinner *runtime.Pinner, value RawDropResourceParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t438(pinner *runtime.Pinner, value RawDropResourceParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 16)) = int64((value).Id)
-	wasm_lower_1_t434(pinner, (value).ResourceTypeId, unsafe.Add(unsafe.Pointer(dst), 24))
+	wasm_lower_1_t436(pinner, (value).ResourceTypeId, unsafe.Add(unsafe.Pointer(dst), 24))
 
 }
 
@@ -4928,14 +5010,14 @@ func wasm_lower_1_t368(pinner *runtime.Pinner, value LogParameters, dst unsafe.P
 }
 
 //go:noinline
-func wasm_lower_1_t437(pinner *runtime.Pinner, value RawActivatePluginParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t439(pinner *runtime.Pinner, value RawActivatePluginParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	wasm_lower_1_t245(nil, (value).InstallationId, unsafe.Add(unsafe.Pointer(dst), 16))
 
 }
 
 //go:noinline
-func wasm_lower_1_t438(pinner *runtime.Pinner, value RawDeactivatePluginParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t440(pinner *runtime.Pinner, value RawDeactivatePluginParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	wasm_lower_1_t245(nil, (value).InstallationId, unsafe.Add(unsafe.Pointer(dst), 16))
 
@@ -4956,7 +5038,7 @@ func wasm_lower_1_t372(pinner *runtime.Pinner, value CancelPendingInvocationPara
 }
 
 //go:noinline
-func wasm_lower_1_t439(pinner *runtime.Pinner, value RawBeginRemoteTransactionParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t441(pinner *runtime.Pinner, value RawBeginRemoteTransactionParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	utf8 := unsafe.Pointer(unsafe.StringData((value).TransactionId))
 	pinner.Pin(utf8)
@@ -4974,9 +5056,9 @@ func wasm_lower_1_t374(pinner *runtime.Pinner, value RemoteTransactionParameters
 }
 
 //go:noinline
-func wasm_lower_1_t441(pinner *runtime.Pinner, value RawSnapshotParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t443(pinner *runtime.Pinner, value RawSnapshotParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
-	wasm_lower_1_t389(pinner, (value).Data, unsafe.Add(unsafe.Pointer(dst), 16))
+	wasm_lower_1_t391(pinner, (value).Data, unsafe.Add(unsafe.Pointer(dst), 16))
 	utf8 := unsafe.Pointer(unsafe.StringData((value).MimeType))
 	pinner.Pin(utf8)
 	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (40 + 3*4))) = uint32(uint32(len((value).MimeType)))
@@ -5029,7 +5111,7 @@ func wasm_lower_1_t441(pinner *runtime.Pinner, value RawSnapshotParameters, dst 
 }
 
 //go:noinline
-func wasm_lower_1_t442(pinner *runtime.Pinner, value RawOplogProcessorCheckpointParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t444(pinner *runtime.Pinner, value RawOplogProcessorCheckpointParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	wasm_lower_1_t245(nil, (value).InstallationId, unsafe.Add(unsafe.Pointer(dst), 16))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 32)) = int64((value).SourceComponentRevision)
@@ -5157,16 +5239,16 @@ func wasm_lower_1_t302(pinner *runtime.Pinner, value CardExpiredParameters, dst 
 }
 
 //go:noinline
-func wasm_lower_1_t408(pinner *runtime.Pinner, value RawHostStreamFrameParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t410(pinner *runtime.Pinner, value RawHostStreamFrameParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 16)) = int64((value).ParentStartIndex)
 	*(*int8)(unsafe.Add(unsafe.Pointer(dst), 24)) = int8(int32((value).Kind))
-	wasm_lower_1_t389(pinner, (value).Payload, unsafe.Add(unsafe.Pointer(dst), 32))
+	wasm_lower_1_t391(pinner, (value).Payload, unsafe.Add(unsafe.Pointer(dst), 32))
 
 }
 
 //go:noinline
-func wasm_lower_1_t409(pinner *runtime.Pinner, value RawToolAttachmentReadParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t411(pinner *runtime.Pinner, value RawToolAttachmentReadParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 
 	switch (value).EntityParentStartIndex.Tag() {
@@ -5190,7 +5272,7 @@ func wasm_lower_1_t409(pinner *runtime.Pinner, value RawToolAttachmentReadParame
 	case witTypes.OptionSome:
 		payload := (value).Payload.Some()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (32 + 8*4))) = int8(int32(1))
-		wasm_lower_1_t389(pinner, payload, unsafe.Add(unsafe.Pointer(dst), (40+8*4)))
+		wasm_lower_1_t391(pinner, payload, unsafe.Add(unsafe.Pointer(dst), (40+8*4)))
 
 	default:
 		panic("unreachable")
@@ -5199,7 +5281,7 @@ func wasm_lower_1_t409(pinner *runtime.Pinner, value RawToolAttachmentReadParame
 }
 
 //go:noinline
-func wasm_lower_1_t411(pinner *runtime.Pinner, value RawToolAttachmentControlParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t413(pinner *runtime.Pinner, value RawToolAttachmentControlParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 
 	switch (value).EntityParentStartIndex.Tag() {
@@ -5220,9 +5302,9 @@ func wasm_lower_1_t411(pinner *runtime.Pinner, value RawToolAttachmentControlPar
 }
 
 //go:noinline
-func wasm_lower_1_t418(pinner *runtime.Pinner, value RawDurableStreamRecordParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t420(pinner *runtime.Pinner, value RawDurableStreamRecordParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
-	wasm_lower_1_t389(pinner, (value).Record, unsafe.Add(unsafe.Pointer(dst), 16))
+	wasm_lower_1_t391(pinner, (value).Record, unsafe.Add(unsafe.Pointer(dst), 16))
 
 	switch (value).Summary.Tag() {
 	case witTypes.OptionNone:
@@ -5231,7 +5313,7 @@ func wasm_lower_1_t418(pinner *runtime.Pinner, value RawDurableStreamRecordParam
 	case witTypes.OptionSome:
 		payload := (value).Summary.Some()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), (40 + 2*4))) = int8(int32(1))
-		wasm_lower_1_t416(nil, payload, unsafe.Add(unsafe.Pointer(dst), (48+2*4)))
+		wasm_lower_1_t418(nil, payload, unsafe.Add(unsafe.Pointer(dst), (48+2*4)))
 
 	default:
 		panic("unreachable")
@@ -5240,14 +5322,14 @@ func wasm_lower_1_t418(pinner *runtime.Pinner, value RawDurableStreamRecordParam
 }
 
 //go:noinline
-func wasm_lower_1_t405(pinner *runtime.Pinner, value RawCompletionDiscardedParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t407(pinner *runtime.Pinner, value RawCompletionDiscardedParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 16)) = int64((value).StartIndex)
 
 }
 
 //go:noinline
-func wasm_lower_1_t406(pinner *runtime.Pinner, value RawCompletionDeliveredParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t408(pinner *runtime.Pinner, value RawCompletionDeliveredParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 16)) = int64((value).StartIndex)
 
@@ -5264,7 +5346,7 @@ func wasm_lower_1_t384(pinner *runtime.Pinner, value SnapshotConfirmedParameters
 }
 
 //go:noinline
-func wasm_lower_1_t410(pinner *runtime.Pinner, value RawSpanClosedParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t412(pinner *runtime.Pinner, value RawSpanClosedParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 
 	switch (value).EntityParentStartIndex.Tag() {
@@ -5297,10 +5379,27 @@ func wasm_lower_1_t410(pinner *runtime.Pinner, value RawSpanClosedParameters, ds
 }
 
 //go:noinline
-func wasm_lower_1_t407(pinner *runtime.Pinner, value RawFilesystemOrderingPointParameters, dst unsafe.Pointer) {
+func wasm_lower_1_t409(pinner *runtime.Pinner, value RawFilesystemOrderingPointParameters, dst unsafe.Pointer) {
 	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 16)) = int64((value).Anchor)
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 24)) = int64((value).Point)
+
+}
+
+//go:noinline
+func wasm_lower_1_t386(pinner *runtime.Pinner, value RpcWaiterRegisteredParameters, dst unsafe.Pointer) {
+	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
+	wasm_lower_1_t4(nil, (value).InvocationId, unsafe.Add(unsafe.Pointer(dst), 16))
+	wasm_lower_1_t8(nil, (value).WaiterAgentId, unsafe.Add(unsafe.Pointer(dst), 32))
+	wasm_lower_1_t141(nil, (value).WaiterEnvironmentId, unsafe.Add(unsafe.Pointer(dst), 48))
+	wasm_lower_1_t4(nil, (value).WaiterFingerprint, unsafe.Add(unsafe.Pointer(dst), 64))
+
+}
+
+//go:noinline
+func wasm_lower_1_t387(pinner *runtime.Pinner, value RpcWaitersWokenParameters, dst unsafe.Pointer) {
+	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
+	wasm_lower_1_t4(nil, (value).InvocationId, unsafe.Add(unsafe.Pointer(dst), 16))
 
 }
 
@@ -5598,7 +5697,7 @@ func wasm_lift_1_t284(src unsafe.Pointer) AgentInvocationSettledParameters {
 }
 
 //go:noinline
-func wasm_lift_1_t387(src unsafe.Pointer) Timestamp {
+func wasm_lift_1_t389(src unsafe.Pointer) Timestamp {
 	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
 
 	return Timestamp{Timestamp: result}
@@ -5914,7 +6013,7 @@ func wasm_lift_1_t383(src unsafe.Pointer) SnapshotParameters {
 }
 
 //go:noinline
-func wasm_lift_1_t386(src unsafe.Pointer) OplogProcessorCheckpointParameters {
+func wasm_lift_1_t388(src unsafe.Pointer) OplogProcessorCheckpointParameters {
 	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
 	result0 := wasm_lift_1_t247(unsafe.Add(unsafe.Pointer(src), 16))
 	result1 := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), (48 + 8*4)))
@@ -6107,6 +6206,25 @@ func wasm_lift_1_t272(src unsafe.Pointer) FilesystemOrderingPointParameters {
 }
 
 //go:noinline
+func wasm_lift_1_t386(src unsafe.Pointer) RpcWaiterRegisteredParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 16))
+	result1 := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), 32))
+	result2 := wasm_lift_1_t141(unsafe.Add(unsafe.Pointer(src), 48))
+	result3 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 64))
+
+	return RpcWaiterRegisteredParameters{Timestamp: result, InvocationId: result0, WaiterAgentId: result1, WaiterEnvironmentId: result2, WaiterFingerprint: result3}
+}
+
+//go:noinline
+func wasm_lift_1_t387(src unsafe.Pointer) RpcWaitersWokenParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	result0 := wasm_lift_1_t4(unsafe.Add(unsafe.Pointer(src), 16))
+
+	return RpcWaitersWokenParameters{Timestamp: result, InvocationId: result0}
+}
+
+//go:noinline
 func wasm_lower_1_t113(pinner *runtime.Pinner, value wasi_clocks_0_3_0_system_clock.Instant, dst unsafe.Pointer) {
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 0)) = (value).Seconds
 	*(*int32)(unsafe.Add(unsafe.Pointer(dst), 8)) = int32((value).Nanoseconds)
@@ -6165,7 +6283,7 @@ func wasm_lower_1_t4(pinner *runtime.Pinner, value golem_core_types.Uuid, dst un
 }
 
 //go:noinline
-func wasm_lower_1_t396(pinner *runtime.Pinner, value RawStandaloneToolInvocation, dst unsafe.Pointer) {
+func wasm_lower_1_t398(pinner *runtime.Pinner, value RawStandaloneToolInvocation, dst unsafe.Pointer) {
 	utf8 := unsafe.Pointer(unsafe.StringData((value).ToolName))
 	pinner.Pin(utf8)
 	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).ToolName)))
@@ -6200,7 +6318,7 @@ func wasm_lower_1_t251(pinner *runtime.Pinner, value DurableInvocationId, dst un
 }
 
 //go:noinline
-func wasm_lower_1_t389(pinner *runtime.Pinner, value OplogPayload, dst unsafe.Pointer) {
+func wasm_lower_1_t391(pinner *runtime.Pinner, value OplogPayload, dst unsafe.Pointer) {
 
 	switch value.Tag() {
 	case OplogPayloadInline:
@@ -6214,7 +6332,7 @@ func wasm_lower_1_t389(pinner *runtime.Pinner, value OplogPayload, dst unsafe.Po
 	case OplogPayloadExternal:
 		payload := value.External()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
-		wasm_lower_1_t388(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t390(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	default:
 		panic("unreachable")
@@ -6347,7 +6465,7 @@ func wasm_lower_1_t267(pinner *runtime.Pinner, value SpanAttributes, dst unsafe.
 }
 
 //go:noinline
-func wasm_lower_1_t420(pinner *runtime.Pinner, value RawInvocationRequestOperation, dst unsafe.Pointer) {
+func wasm_lower_1_t422(pinner *runtime.Pinner, value RawInvocationRequestOperation, dst unsafe.Pointer) {
 
 	switch value.Tag() {
 	case RawInvocationRequestOperationManualUpdate:
@@ -6370,7 +6488,7 @@ func wasm_lower_1_t420(pinner *runtime.Pinner, value RawInvocationRequestOperati
 	case RawInvocationRequestOperationExternalTool:
 		payload := value.ExternalTool()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(3))
-		wasm_lower_1_t419(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t421(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case RawInvocationRequestOperationLoadSnapshot:
 
@@ -6441,13 +6559,13 @@ func wasm_lower_1_t281(pinner *runtime.Pinner, value RawInvocationWalletPin, dst
 }
 
 //go:noinline
-func wasm_lower_1_t422(pinner *runtime.Pinner, value FinishedResult, dst unsafe.Pointer) {
+func wasm_lower_1_t424(pinner *runtime.Pinner, value FinishedResult, dst unsafe.Pointer) {
 
 	switch value.Tag() {
 	case FinishedResultPayload:
 		payload := value.Payload()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(0))
-		wasm_lower_1_t389(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t391(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case FinishedResultReturned:
 		payload := value.Returned()
@@ -6461,7 +6579,7 @@ func wasm_lower_1_t422(pinner *runtime.Pinner, value FinishedResult, dst unsafe.
 }
 
 //go:noinline
-func wasm_lower_1_t395(pinner *runtime.Pinner, value WorkerError, dst unsafe.Pointer) {
+func wasm_lower_1_t397(pinner *runtime.Pinner, value WorkerError, dst unsafe.Pointer) {
 
 	switch value.Tag() {
 	case WorkerErrorUnknown:
@@ -6539,27 +6657,27 @@ func wasm_lower_1_t395(pinner *runtime.Pinner, value WorkerError, dst unsafe.Poi
 	case WorkerErrorAgentTerminatedByQuota:
 		payload := value.AgentTerminatedByQuota()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(12))
-		wasm_lower_1_t390(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t392(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case WorkerErrorEphemeralSleepTooLong:
 		payload := value.EphemeralSleepTooLong()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(13))
-		wasm_lower_1_t391(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t393(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case WorkerErrorEphemeralFuelExhausted:
 		payload := value.EphemeralFuelExhausted()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(14))
-		wasm_lower_1_t392(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t394(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case WorkerErrorEphemeralCannotSuspend:
 		payload := value.EphemeralCannotSuspend()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(15))
-		wasm_lower_1_t393(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t395(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case WorkerErrorReadOnlyViolation:
 		payload := value.ReadOnlyViolation()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(16))
-		wasm_lower_1_t394(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t396(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	default:
 		panic("unreachable")
@@ -6584,7 +6702,7 @@ func wasm_lower_1_t244(pinner *runtime.Pinner, value RetryPolicyState, dst unsaf
 }
 
 //go:noinline
-func wasm_lower_1_t431(pinner *runtime.Pinner, value RawUpdateDescription, dst unsafe.Pointer) {
+func wasm_lower_1_t433(pinner *runtime.Pinner, value RawUpdateDescription, dst unsafe.Pointer) {
 
 	switch value.Tag() {
 	case RawUpdateDescriptionAutomatic:
@@ -6595,12 +6713,12 @@ func wasm_lower_1_t431(pinner *runtime.Pinner, value RawUpdateDescription, dst u
 	case RawUpdateDescriptionSnapshotAssistedAutomatic:
 		payload := value.SnapshotAssistedAutomatic()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(1))
-		wasm_lower_1_t429(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t431(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case RawUpdateDescriptionSnapshotBased:
 		payload := value.SnapshotBased()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(2))
-		wasm_lower_1_t430(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t432(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	default:
 		panic("unreachable")
@@ -6666,7 +6784,7 @@ func wasm_lower_1_t355(pinner *runtime.Pinner, value ReplayDivergence, dst unsaf
 }
 
 //go:noinline
-func wasm_lower_1_t434(pinner *runtime.Pinner, value ResourceTypeId, dst unsafe.Pointer) {
+func wasm_lower_1_t436(pinner *runtime.Pinner, value ResourceTypeId, dst unsafe.Pointer) {
 	utf8 := unsafe.Pointer(unsafe.StringData((value).Name))
 	pinner.Pin(utf8)
 	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).Name)))
@@ -6737,7 +6855,7 @@ func wasm_lower_1_t81(pinner *runtime.Pinner, value golem_core_types.TypedSchema
 }
 
 //go:noinline
-func wasm_lower_1_t416(pinner *runtime.Pinner, value DurableStreamEventSummary, dst unsafe.Pointer) {
+func wasm_lower_1_t418(pinner *runtime.Pinner, value DurableStreamEventSummary, dst unsafe.Pointer) {
 
 	switch value.Tag() {
 	case DurableStreamEventSummaryRegistered:
@@ -6752,7 +6870,7 @@ func wasm_lower_1_t416(pinner *runtime.Pinner, value DurableStreamEventSummary, 
 	case DurableStreamEventSummaryTerminal:
 		payload := value.Terminal()
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(2))
-		wasm_lower_1_t415(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+		wasm_lower_1_t417(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case DurableStreamEventSummarySessionResult:
 
@@ -7245,7 +7363,7 @@ func wasm_lower_1_t80(pinner *runtime.Pinner, value golem_core_types.SchemaValue
 }
 
 //go:noinline
-func wasm_lower_1_t388(pinner *runtime.Pinner, value OplogExternalPayload, dst unsafe.Pointer) {
+func wasm_lower_1_t390(pinner *runtime.Pinner, value OplogExternalPayload, dst unsafe.Pointer) {
 	wasm_lower_1_t4(nil, (value).PayloadId, unsafe.Add(unsafe.Pointer(dst), 0))
 	data := unsafe.Pointer(unsafe.SliceData((value).Md5Hash))
 	pinner.Pin(data)
@@ -7292,7 +7410,7 @@ func wasm_lower_1_t121(pinner *runtime.Pinner, value golem_api_context.Attribute
 }
 
 //go:noinline
-func wasm_lower_1_t419(pinner *runtime.Pinner, value RawExternalToolOperation, dst unsafe.Pointer) {
+func wasm_lower_1_t421(pinner *runtime.Pinner, value RawExternalToolOperation, dst unsafe.Pointer) {
 	utf8 := unsafe.Pointer(unsafe.StringData((value).ToolName))
 	pinner.Pin(utf8)
 	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).ToolName)))
@@ -7391,7 +7509,7 @@ func wasm_lower_1_t277(pinner *runtime.Pinner, value WalletVersionToken, dst uns
 }
 
 //go:noinline
-func wasm_lower_1_t390(pinner *runtime.Pinner, value AgentTerminatedByQuotaError, dst unsafe.Pointer) {
+func wasm_lower_1_t392(pinner *runtime.Pinner, value AgentTerminatedByQuotaError, dst unsafe.Pointer) {
 	wasm_lower_1_t141(nil, (value).EnvironmentId, unsafe.Add(unsafe.Pointer(dst), 0))
 	utf8 := unsafe.Pointer(unsafe.StringData((value).ResourceName))
 	pinner.Pin(utf8)
@@ -7401,20 +7519,20 @@ func wasm_lower_1_t390(pinner *runtime.Pinner, value AgentTerminatedByQuotaError
 }
 
 //go:noinline
-func wasm_lower_1_t391(pinner *runtime.Pinner, value EphemeralSleepTooLong, dst unsafe.Pointer) {
+func wasm_lower_1_t393(pinner *runtime.Pinner, value EphemeralSleepTooLong, dst unsafe.Pointer) {
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 0)) = int64((value).RequestedNanos)
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 8)) = int64((value).MaxNanos)
 
 }
 
 //go:noinline
-func wasm_lower_1_t392(pinner *runtime.Pinner, value EphemeralFuelExhausted, dst unsafe.Pointer) {
+func wasm_lower_1_t394(pinner *runtime.Pinner, value EphemeralFuelExhausted, dst unsafe.Pointer) {
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 0)) = int64((value).OverdraftLimit)
 
 }
 
 //go:noinline
-func wasm_lower_1_t393(pinner *runtime.Pinner, value EphemeralCannotSuspend, dst unsafe.Pointer) {
+func wasm_lower_1_t395(pinner *runtime.Pinner, value EphemeralCannotSuspend, dst unsafe.Pointer) {
 	utf8 := unsafe.Pointer(unsafe.StringData((value).Reason))
 	pinner.Pin(utf8)
 	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).Reason)))
@@ -7423,7 +7541,7 @@ func wasm_lower_1_t393(pinner *runtime.Pinner, value EphemeralCannotSuspend, dst
 }
 
 //go:noinline
-func wasm_lower_1_t394(pinner *runtime.Pinner, value ReadOnlyViolation, dst unsafe.Pointer) {
+func wasm_lower_1_t396(pinner *runtime.Pinner, value ReadOnlyViolation, dst unsafe.Pointer) {
 	utf8 := unsafe.Pointer(unsafe.StringData((value).Method))
 	pinner.Pin(utf8)
 	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 4)) = uint32(uint32(len((value).Method)))
@@ -7475,7 +7593,7 @@ func wasm_lower_1_t242(pinner *runtime.Pinner, value StateNode, dst unsafe.Point
 }
 
 //go:noinline
-func wasm_lower_1_t429(pinner *runtime.Pinner, value RawSnapshotAssistedAutomaticUpdate, dst unsafe.Pointer) {
+func wasm_lower_1_t431(pinner *runtime.Pinner, value RawSnapshotAssistedAutomaticUpdate, dst unsafe.Pointer) {
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 0)) = int64((value).TargetRevision)
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 8)) = int64((value).SourceComponentRevision)
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 16)) = int64((value).SourceRevisionStartIndex)
@@ -7514,9 +7632,9 @@ func wasm_lower_1_t429(pinner *runtime.Pinner, value RawSnapshotAssistedAutomati
 }
 
 //go:noinline
-func wasm_lower_1_t430(pinner *runtime.Pinner, value RawSnapshotBasedUpdate, dst unsafe.Pointer) {
+func wasm_lower_1_t432(pinner *runtime.Pinner, value RawSnapshotBasedUpdate, dst unsafe.Pointer) {
 	*(*int64)(unsafe.Add(unsafe.Pointer(dst), 0)) = int64((value).TargetRevision)
-	wasm_lower_1_t389(pinner, (value).Payload, unsafe.Add(unsafe.Pointer(dst), 8))
+	wasm_lower_1_t391(pinner, (value).Payload, unsafe.Add(unsafe.Pointer(dst), 8))
 	utf8 := unsafe.Pointer(unsafe.StringData((value).MimeType))
 	pinner.Pin(utf8)
 	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (32 + 3*4))) = uint32(uint32(len((value).MimeType)))
@@ -7674,7 +7792,7 @@ func wasm_lower_1_t61(pinner *runtime.Pinner, value golem_core_types.SchemaGraph
 }
 
 //go:noinline
-func wasm_lower_1_t415(pinner *runtime.Pinner, value DurableStreamTerminalSummary, dst unsafe.Pointer) {
+func wasm_lower_1_t417(pinner *runtime.Pinner, value DurableStreamTerminalSummary, dst unsafe.Pointer) {
 	*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32((value).Outcome))
 	*(*int8)(unsafe.Add(unsafe.Pointer(dst), 1)) = int8(int32((value).Origin))
 

@@ -27,7 +27,9 @@ use crate::base_model::durable_stream::{
 };
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::regions::OplogRegion;
-use crate::base_model::{AgentId, InvocationId, OplogIndex, Timestamp, TransactionId};
+use crate::base_model::{
+    AgentFingerprint, AgentId, InvocationId, OplogIndex, Timestamp, TransactionId,
+};
 use crate::model::account::AccountId;
 #[cfg(feature = "full")]
 use crate::model::card::{CardHolder, InvocationWalletPin, StoredCard};
@@ -1148,6 +1150,40 @@ oplog_entry! {
         public {
             resource_start_index: Option<OplogIndex>,
             span_finished: PublicSpanFinished,
+        }
+    },
+    /// Records that an agent, suspended while it waits on the result of one of this agent's
+    /// invocations, asked to be woken when that result is committed. A wake is a hint: it only
+    /// activates the waiter, which reads the result itself.
+    RpcWaiterRegistered {
+        hint: true
+        wit_raw_type: "rpc-waiter-registered-parameters"
+        wit_public_type: "rpc-waiter-registered-parameters"
+        raw {
+            invocation_id: InvocationId,
+            waiter_agent_id: AgentId,
+            waiter_environment_id: EnvironmentId,
+            waiter_fingerprint: AgentFingerprint,
+        }
+        public {
+            invocation_id: InvocationId,
+            waiter_agent_id: AgentId,
+            waiter_environment_id: EnvironmentId,
+            waiter_fingerprint: AgentFingerprint,
+        }
+    },
+    /// Records that the waiters registered on the invocation before this entry are no longer
+    /// registered: they were woken after its result was committed, or the entry replaces a
+    /// registration that a fork copied.
+    RpcWaitersWoken {
+        hint: true
+        wit_raw_type: "rpc-waiters-woken-parameters"
+        wit_public_type: "rpc-waiters-woken-parameters"
+        raw {
+            invocation_id: InvocationId,
+        }
+        public {
+            invocation_id: InvocationId,
         }
     }
 }

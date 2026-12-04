@@ -125,7 +125,9 @@ where
         | OplogEntry::FilesystemOrderingPoint { .. }
         | OplogEntry::ToolAttachmentControl { .. }
         | OplogEntry::SnapshotConfirmed { .. }
-        | OplogEntry::SpanClosed { .. } => {}
+        | OplogEntry::SpanClosed { .. }
+        | OplogEntry::RpcWaiterRegistered { .. }
+        | OplogEntry::RpcWaitersWoken { .. } => {}
     }
     if let OplogEntry::AgentInvocationFinished {
         invocation_id,

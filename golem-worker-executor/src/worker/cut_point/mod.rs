@@ -289,6 +289,8 @@ where
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::SpanClosed { .. }
+            | OplogEntry::RpcWaiterRegistered { .. }
+            | OplogEntry::RpcWaitersWoken { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. }
             | OplogEntry::SetRetryPolicy { .. }
             | OplogEntry::RemoveRetryPolicy { .. }

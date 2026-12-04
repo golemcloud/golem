@@ -4487,6 +4487,17 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             resource_start_index: Some(OplogIndex::from_u64(12)),
             span_finished: marker_span_finished(),
         }),
+        PublicOplogEntry::RpcWaiterRegistered(RpcWaiterRegisteredParams {
+            timestamp: ts(),
+            invocation_id: invocation_id(),
+            waiter_agent_id: marker_agent,
+            waiter_environment_id: EnvironmentId(secret_uuid(120)),
+            waiter_fingerprint: AgentFingerprint(secret_uuid(121)),
+        }),
+        PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+            timestamp: ts(),
+            invocation_id: invocation_id(),
+        }),
         PublicOplogEntry::Resumed(ResumedParams { timestamp: ts() }),
     ];
     for invocation in invocations {
@@ -4650,7 +4661,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 57, "{kinds:?}");
+    assert_eq!(kinds.len(), 59, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =

@@ -73,10 +73,11 @@ use golem_common::model::oplog::public_oplog_entry::{
     PublicAttribute, PublicAttributeValue, PublicDurableFunctionType, PublicExternalToolResult,
     PublicSpanAttributes, PublicSpanData, PublicSpanFinished, PublicSpanKind, PublicSpanOutcome,
     PublicSpanStarted, RecoverySucceededParams, RemoveRetryPolicyParams, RestartParams,
-    ResumedParams, RevertParams, RolledBackRemoteTransactionParams, SetRetryPolicyParams,
-    SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,
-    StreamRegisteredParams, StreamSessionParams, StreamTerminalParams, StringAttributeValue,
-    SuccessfulUpdateParams, SuspendParams, ToolAttachmentControlParams, ToolAttachmentReadParams,
+    ResumedParams, RevertParams, RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams,
+    RpcWaitersWokenParams, SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams,
+    SpanClosedParams, StartParams, StreamItemsParams, StreamRegisteredParams, StreamSessionParams,
+    StreamTerminalParams, StringAttributeValue, SuccessfulUpdateParams, SuspendParams,
+    ToolAttachmentControlParams, ToolAttachmentReadParams,
 };
 
 use golem_common::model::Timestamp;

@@ -311,6 +311,8 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         | PublicOplogEntry::Snapshot(_)
         | PublicOplogEntry::SnapshotConfirmed(_)
         | PublicOplogEntry::SpanClosed(_)
+        | PublicOplogEntry::RpcWaiterRegistered(_)
+        | PublicOplogEntry::RpcWaitersWoken(_)
         | PublicOplogEntry::Start(_)
         | PublicOplogEntry::StreamItems(_)
         | PublicOplogEntry::StreamRegistered(_)

@@ -274,6 +274,7 @@ The terms and fields are interpreted in the following way:
 | `Snapshot`                                                   | `snapshot`                                                                                                                                                    |
 | `SnapshotConfirmed`                                          | `snapshot-confirmed` |
 | `SpanClosed`                                                 | `span-closed` |
+| `RpcWaiterRegistered` / `RpcWaitersWoken`                   | `rpc-waiter-registered` / `rpc-waiters-woken`; match on the invocation ID, and on the waiter's agent ID for `rpc-waiter-registered` |
 | `OplogProcessorCheckpoint`                                   | `oplog-processor-checkpoint`                                                                                                                                  |
 | `BeginRemoteTransaction`, `CommittedRemoteTransaction`, etc. | `begin-remote-transaction`, `pre-commit-remote-transaction`, `pre-rollback-remote-transaction`, `committed-remote-transaction`, `rolled-back-remote-transaction` |
 | Card entries                                                 | `card-installed`, `card-install-failed`, `card-derived`, `card-revoked`, `card-revoked-cascade`, `card-expired`, `card-event-queued`, `card-transfer-started`, `card-transferred`, `card-transfer-confirmed`; match on card ID or transfer ID |

@@ -952,6 +952,26 @@ declare module 'golem:api/oplog@1.5.0' {
     resourceStartIndex?: OplogIndex;
     spanFinished: SpanFinished;
   };
+  /**
+   * An agent waiting on the result of `invocation-id` asked to be woken when it is committed.
+   * `waiter-fingerprint` names the waiter's incarnation.
+   */
+  export type RpcWaiterRegisteredParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    waiterAgentId: AgentId;
+    waiterEnvironmentId: EnvironmentId;
+    waiterFingerprint: Uuid;
+  };
+  /**
+   * The waiters registered on `invocation-id` before this entry are no longer registered: they
+   * were woken after its result was committed, or the entry replaces a registration that a fork
+   * copied.
+   */
+  export type RpcWaitersWokenParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+  };
   export type OplogProcessorCheckpointParameters = {
     timestamp: Datetime;
     plugin: PluginInstallationDescription;
@@ -1703,6 +1723,16 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'filesystem-ordering-point'
     val: RawFilesystemOrderingPointParameters
+  } |
+  /** An agent waiting on one of this agent's invocations asked to be woken when its result is committed */
+  {
+    tag: 'rpc-waiter-registered'
+    val: RpcWaiterRegisteredParameters
+  } |
+  /** The waiters of an invocation are no longer registered: they were woken, or a fork dropped them */
+  {
+    tag: 'rpc-waiters-woken'
+    val: RpcWaitersWokenParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -1990,6 +2020,16 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'filesystem-ordering-point'
     val: FilesystemOrderingPointParameters
+  } |
+  /** An agent waiting on one of this agent's invocations asked to be woken when its result is committed */
+  {
+    tag: 'rpc-waiter-registered'
+    val: RpcWaiterRegisteredParameters
+  } |
+  /** The waiters of an invocation are no longer registered: they were woken, or a fork dropped them */
+  {
+    tag: 'rpc-waiters-woken'
+    val: RpcWaitersWokenParameters
   };
   export type OplogReadError =
   {

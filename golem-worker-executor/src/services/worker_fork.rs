@@ -1343,6 +1343,18 @@ fn rewrite_forked_oplog_entry(
                 rewrite_forked_agent_holder(holder, source_agent_id, target_agent_id);
             }
         }
+        // The waiters of the source wait on the source's invocations, never on the fork's.
+        // The entry keeps its position, so the fork's indices stay those of the source.
+        OplogEntry::RpcWaiterRegistered {
+            timestamp,
+            invocation_id,
+            ..
+        } => {
+            return OplogEntry::RpcWaitersWoken {
+                timestamp: *timestamp,
+                invocation_id: *invocation_id,
+            };
+        }
         _ => {}
     }
     entry
@@ -1707,6 +1719,29 @@ mod tests {
             }
             other => panic!("expected transfer start, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fork_carries_no_rpc_waiter_registration() {
+        let source = owned_agent_id("source");
+        let target = owned_agent_id("target");
+        let timestamp = Timestamp::now_utc();
+        let invocation_id = InvocationId::new();
+        let entry = OplogEntry::RpcWaiterRegistered {
+            timestamp,
+            invocation_id,
+            waiter_agent_id: agent_id("waiter"),
+            waiter_environment_id: source.environment_id,
+            waiter_fingerprint: AgentFingerprint::new(),
+        };
+
+        assert_eq!(
+            rewrite_forked_oplog_entry(entry, &source, &target),
+            OplogEntry::RpcWaitersWoken {
+                timestamp,
+                invocation_id,
+            }
+        );
     }
 
     fn revision(value: u64) -> ComponentRevision {
