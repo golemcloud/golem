@@ -48,7 +48,7 @@ for attempt in 1 2 3; do
     expected_files=2
     if [[ -f "$state_file" ]]; then
         append_options=(--source-repo "$root")
-        expected_files=3
+        expected_files=4
     fi
     node scripts/append-results.mjs "${append_options[@]}" "$results"
     if git diff --quiet -- public/data/index.json; then
@@ -68,20 +68,28 @@ for attempt in 1 2 3; do
     git add public/data
 
     mapfile -t staged_files < <(git diff --cached --name-only)
+    detail_file=
+    disposition_file=
     if ((${#staged_files[@]} != expected_files)) ||
         [[ ! " ${staged_files[*]} " =~ " public/data/index.json " ]] ||
-        [[ "$expected_files" == 3 && ! " ${staged_files[*]} " =~ " $state_file " ]]; then
+        [[ "$expected_files" == 4 && ! " ${staged_files[*]} " =~ " $state_file " ]]; then
         echo "Publisher attempted to commit unexpected files" >&2
         exit 1
     fi
     for staged_file in "${staged_files[@]}"; do
-        if [[ "$staged_file" != "public/data/index.json" &&
-            "$staged_file" != "$state_file" &&
-            ! "$staged_file" =~ ^public/data/runs/[0-9a-f]{24}\.json$ ]]; then
+        if [[ "$staged_file" =~ ^public/data/runs/[0-9a-f]{24}\.json$ && -z "$detail_file" ]]; then
+            detail_file="$staged_file"
+        elif [[ "$expected_files" == 4 && "$staged_file" =~ ^public/data/regression-runs/[0-9a-f]{24}\.json$ && -z "$disposition_file" ]]; then
+            disposition_file="$staged_file"
+        elif [[ "$staged_file" != "public/data/index.json" && ( "$expected_files" != 4 || "$staged_file" != "$state_file" ) ]]; then
             echo "Publisher attempted to commit unexpected file $staged_file" >&2
             exit 1
         fi
     done
+    if [[ -z "$detail_file" ]] || [[ "$expected_files" == 4 && "${detail_file##*/}" != "${disposition_file##*/}" ]]; then
+        echo 'Publisher attempted to commit mismatched result and disposition files' >&2
+        exit 1
+    fi
 
     git -c user.name="Golem Benchmark Bot" \
         -c user.email="benchmark-bot@golem.cloud" \
