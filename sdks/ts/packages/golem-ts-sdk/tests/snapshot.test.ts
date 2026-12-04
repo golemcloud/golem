@@ -10,7 +10,12 @@ import { defineAgent } from '../src/defineAgent';
 import { method } from '../src/method';
 import { AgentInitiatorRegistry } from '../src/internal/registry/agentInitiatorRegistry';
 import { AgentTypeRegistry } from '../src/internal/registry/agentTypeRegistry';
-import { schemaValueToWit, v } from '../src/internal/schema-model';
+import {
+  schemaValueFromWit,
+  schemaValueToWit,
+  v,
+  type SchemaValue,
+} from '../src/internal/schema-model';
 import type { ResolvedAgent, SnapshotTransport } from '../src/internal/resolvedAgent';
 import type { SnapshotDatabases } from '../src/internal/databaseSnapshot';
 import { selectSelfAgent, SELF_AGENT_ID } from './selfAgentTestSupport';
@@ -603,6 +608,37 @@ describe('snapshot — typed state', () => {
     await expect((await initiate(name)).saveSnapshot()).rejects.toContain(
       'the restored state differs at byObject.0.key.extra',
     );
+  });
+
+  it('returns the member of a tagged plain union that the method chose', async () => {
+    const creator = new PrincipalRef('https://login.example/', 'Subject-1');
+    const name = 'PrincipalTaggedUnionResult';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      methods: {
+        pick: method({
+          input: {},
+          returns: z.union([
+            z.object({ kind: z.literal('a'), creator: s.principalRef() }),
+            z.object({ kind: z.literal('b'), creator: s.principalRef() }),
+          ]),
+        }),
+      },
+    }).implement({
+      init: () => ({}),
+      methods: { pick: () => ({ kind: 'b' as const, creator }) },
+    });
+    const result = await (
+      await initiate(name)
+    ).invoke('pick', schemaValueToWit(v.record([])), anonymousContext);
+    expect(result.tag).toBe('ok');
+    const wire = schemaValueFromWit(result.val as never) as Extract<
+      SchemaValue,
+      { tag: 'variant' }
+    >;
+    expect(wire.tag).toBe('variant');
+    expect(wire.caseIndex).toBe(1);
   });
 
   it('refuses at save a state with a marker that holds a key its schema drops', async () => {

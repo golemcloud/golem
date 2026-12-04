@@ -24,7 +24,8 @@
 //   - `matchesStandard` — for vendors whose union members are directly available
 //     as Standard Schema values (Zod / Valibot `.options`): runs the member's
 //     own `~standard.validate` synchronously. A member that contains an SDK
-//     marker uses `matchesSchemaType` instead (see `standardMemberPicker`).
+//     marker uses `matchesSchemaType` and an encode-decode trial instead (see
+//     `standardMemberPicker`).
 //   - `matchesSchemaType` — a vendor-agnostic structural predicate over the
 //     compiled schema-model type, for vendors whose members are internal nodes
 //     (ArkType branch nodes / Effect AST members) rather than Standard Schemas.
@@ -44,6 +45,7 @@ import {
 } from '../internal/schema-model';
 import { StandardSchemaV1 } from './standardSchema';
 import { containsMarker } from './markers';
+import { valueDifference } from '../internal/valueDifference';
 
 /**
  * Structural acceptance via a member's Standard Schema: runs
@@ -64,20 +66,115 @@ export function matchesStandard(schema: StandardSchemaV1, value: unknown): boole
 /**
  * Encode branch choice for the members of a Zod or Valibot plain union: the
  * index of the first member that accepts `value`. A vendor validator cannot run
- * a nested SDK marker, so a member that contains one is checked structurally
- * with {@link matchesSchemaType}; every other member runs its own validator.
+ * a nested SDK marker, so a member that contains one must match structurally
+ * with {@link matchesSchemaType}, and must encode and decode `value` without a
+ * difference, so that a literal tag selects its own member. A member that holds
+ * a capability skips that trial, because its encode adopts owned handles; two
+ * such object members whose required keys would make the first one accept
+ * every value of the second are refused. Every other member runs its own
+ * validator.
  */
 export function standardMemberPicker(
   members: readonly StandardSchemaV1[],
   memberCodecs: readonly SchemaCodec[],
 ): (value: unknown) => number {
-  const structural = members.map((member) => containsMarker(member));
+  const marked = members.map((member) => containsMarker(member));
+  const capability = memberCodecs.map((codec) =>
+    holdsCapability(codec.graph.defs, codec.graph.root),
+  );
+  refuseShadowedCapabilityMembers(memberCodecs, marked, capability);
   return (value) =>
-    members.findIndex((member, index) =>
-      structural[index]
-        ? matchesSchemaType(memberCodecs[index].graph.defs, memberCodecs[index].graph.root, value)
-        : matchesStandard(member, value),
-    );
+    members.findIndex((member, index) => {
+      if (!marked[index]) return matchesStandard(member, value);
+      const codec = memberCodecs[index];
+      if (!matchesSchemaType(codec.graph.defs, codec.graph.root, value)) return false;
+      return capability[index] || roundTrips(codec, value);
+    });
+}
+
+function roundTrips(codec: SchemaCodec, value: unknown): boolean {
+  try {
+    return valueDifference(value, codec.fromValue(codec.toValue(value)), []) === undefined;
+  } catch {
+    return false;
+  }
+}
+
+const CAPABILITY_TAGS = new Set(['secret', 'quota-token', 'permission-card', 'future', 'stream']);
+
+/** Whether a value of `type` can hold an owned capability handle. */
+function holdsCapability(
+  defs: ReadonlyMap<TypeId, SchemaTypeDef>,
+  type: SchemaType,
+  seen = new Set<TypeId>(),
+): boolean {
+  const body = type.body;
+  if (CAPABILITY_TAGS.has(body.tag)) return true;
+  const visit = (child: SchemaType | undefined) =>
+    child !== undefined && holdsCapability(defs, child, seen);
+  switch (body.tag) {
+    case 'ref': {
+      if (seen.has(body.id)) return false;
+      seen.add(body.id);
+      const def = defs.get(body.id);
+      return def !== undefined && visit(def.body);
+    }
+    case 'record':
+      return body.fields.some((field) => visit(field.body));
+    case 'variant':
+      return body.cases.some((entry) => visit(entry.payload));
+    case 'union':
+      return body.branches.some((branch) => visit(branch.body));
+    case 'tuple':
+      return body.elements.some(visit);
+    case 'list':
+    case 'fixed-list':
+    case 'option':
+      return visit(body.element);
+    case 'map':
+      return visit(body.key) || visit(body.value);
+    case 'result':
+      return visit(body.ok) || visit(body.err);
+    default:
+      return false;
+  }
+}
+
+/** The required (non-`option`) field names of a member whose root is a record. */
+function requiredRecordFields(codec: SchemaCodec): Set<string> | undefined {
+  let type = codec.graph.root;
+  const seen = new Set<TypeId>();
+  while (type.body.tag === 'ref' && !seen.has(type.body.id)) {
+    seen.add(type.body.id);
+    const def = codec.graph.defs.get(type.body.id);
+    if (def === undefined) return undefined;
+    type = def.body;
+  }
+  if (type.body.tag !== 'record') return undefined;
+  return new Set(type.body.fields.filter((f) => f.body.body.tag !== 'option').map((f) => f.name));
+}
+
+function refuseShadowedCapabilityMembers(
+  memberCodecs: readonly SchemaCodec[],
+  marked: readonly boolean[],
+  capability: readonly boolean[],
+): void {
+  const required = memberCodecs.map(requiredRecordFields);
+  for (let first = 0; first < memberCodecs.length; first++) {
+    const shadowing = required[first];
+    if (!marked[first] || !capability[first] || shadowing === undefined) continue;
+    for (let later = first + 1; later < memberCodecs.length; later++) {
+      const shadowed = required[later];
+      if (!capability[later] || shadowed === undefined) continue;
+      if ([...shadowing].every((name) => shadowed.has(name))) {
+        throw new Error(
+          `Plain union member ${first} holds a capability and accepts every value of member ` +
+            `${later}, so the SDK cannot choose between them. Give the members different ` +
+            'required keys, or use a discriminated union.',
+        );
+      }
+    }
+  }
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

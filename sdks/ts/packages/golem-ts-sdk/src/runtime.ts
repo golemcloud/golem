@@ -49,7 +49,8 @@ import { AgentTypeRegistry } from './internal/registry/agentTypeRegistry';
 import { AgentInitiatorRegistry } from './internal/registry/agentInitiatorRegistry';
 import { getSelfAgentId } from './host/hostapi';
 import { createCustomError, invalidInput, invalidMethod } from './internal/agentError';
-import { PrincipalRef, type InvocationContext } from './caller';
+import type { InvocationContext } from './caller';
+import { valueDifference } from './internal/valueDifference';
 import { assertNotLiveValue } from './liveValues';
 import type { AgentId } from './agentId';
 import { isSqliteResource, restoreDatabases, takeDatabases } from './internal/databaseSnapshot';
@@ -1032,73 +1033,11 @@ function encodeCodecSnapshotState(codec: SchemaCodec, state: Record<string, unkn
   } catch (e) {
     throw `snapshot state does not match its declared schema: ${errorMessage(e)}`;
   }
-  const difference = snapshotStateDifference(state, restored, []);
+  const difference = valueDifference(state, restored, []);
   if (difference !== undefined) {
     throw `snapshot state does not match its declared schema: the restored state differs at ${difference}`;
   }
   return json;
-}
-
-/**
- * The path of the first difference between saved and restored snapshot state,
- * or `undefined` when they are equal. `PrincipalRef` values compare with
- * `equals`, and `-0` equals `0`, as JSON keeps no sign of zero. Map entries
- * compare by position, because the codec keeps their order. A key whose value
- * is `undefined` counts as an absent key.
- */
-function snapshotStateDifference(
-  saved: unknown,
-  restored: unknown,
-  path: readonly (string | number)[],
-): string | undefined {
-  const here = () => (path.length === 0 ? 'the root' : path.join('.'));
-  if (Object.is(saved, restored) || saved === restored) return undefined;
-  if (
-    saved === null ||
-    restored === null ||
-    typeof saved !== 'object' ||
-    typeof restored !== 'object' ||
-    Object.getPrototypeOf(saved) !== Object.getPrototypeOf(restored)
-  ) {
-    return here();
-  }
-  if (saved instanceof PrincipalRef) {
-    return saved.equals(restored as PrincipalRef) ? undefined : here();
-  }
-  if (saved instanceof Map) {
-    const left = [...saved];
-    const right = [...(restored as Map<unknown, unknown>)];
-    if (left.length !== right.length) return here();
-    for (let index = 0; index < left.length; index++) {
-      const nested =
-        snapshotStateDifference(left[index][0], right[index][0], [...path, index, 'key']) ??
-        snapshotStateDifference(left[index][1], right[index][1], [...path, index, 'value']);
-      if (nested !== undefined) return nested;
-    }
-    return undefined;
-  }
-  if (Array.isArray(saved) || ArrayBuffer.isView(saved)) {
-    const left = saved as ArrayLike<unknown>;
-    const right = restored as ArrayLike<unknown>;
-    if (left.length !== right.length) return here();
-    for (let index = 0; index < left.length; index++) {
-      const nested = snapshotStateDifference(left[index], right[index], [...path, index]);
-      if (nested !== undefined) return nested;
-    }
-    return undefined;
-  }
-  const left = saved as Record<string, unknown>;
-  const right = restored as Record<string, unknown>;
-  const keys = new Set(
-    [...Object.keys(left), ...Object.keys(right)].filter(
-      (key) => left[key] !== undefined || right[key] !== undefined,
-    ),
-  );
-  for (const key of keys) {
-    const nested = snapshotStateDifference(left[key], right[key], [...path, key]);
-    if (nested !== undefined) return nested;
-  }
-  return undefined;
 }
 
 /** Decode canonical JSON snapshot state through the codec of its schema. */
