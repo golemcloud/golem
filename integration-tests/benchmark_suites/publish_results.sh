@@ -43,8 +43,20 @@ for attempt in 1 2 3; do
     fi
 
     cd "$publish_root"
-    node scripts/append-results.mjs "$results"
+    state_file=public/data/regression-state.json
+    append_options=()
+    expected_files=2
+    if [[ -f "$state_file" ]]; then
+        append_options=(--source-repo "$root")
+        expected_files=3
+    fi
+    node scripts/append-results.mjs "${append_options[@]}" "$results"
     if git diff --quiet -- public/data/index.json; then
+        git fetch origin master
+        if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/master)" ]]; then
+            echo 'Results changed during duplicate verification; retrying from current master' >&2
+            continue
+        fi
         echo "Benchmark run is already published at $(git rev-parse HEAD)"
         published=true
         break
@@ -56,13 +68,15 @@ for attempt in 1 2 3; do
     git add public/data
 
     mapfile -t staged_files < <(git diff --cached --name-only)
-    if ((${#staged_files[@]} != 2)) ||
-        [[ ! " ${staged_files[*]} " =~ " public/data/index.json " ]]; then
+    if ((${#staged_files[@]} != expected_files)) ||
+        [[ ! " ${staged_files[*]} " =~ " public/data/index.json " ]] ||
+        [[ "$expected_files" == 3 && ! " ${staged_files[*]} " =~ " $state_file " ]]; then
         echo "Publisher attempted to commit unexpected files" >&2
         exit 1
     fi
     for staged_file in "${staged_files[@]}"; do
         if [[ "$staged_file" != "public/data/index.json" &&
+            "$staged_file" != "$state_file" &&
             ! "$staged_file" =~ ^public/data/runs/[0-9a-f]{24}\.json$ ]]; then
             echo "Publisher attempted to commit unexpected file $staged_file" >&2
             exit 1
@@ -86,11 +100,14 @@ fi
 
 published_commit="$(git rev-parse HEAD)"
 git fetch origin master
-if ! git merge-base --is-ancestor "$published_commit" origin/master; then
+if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/master)" ]] &&
+    ! git merge-base --is-ancestor "$published_commit" origin/master; then
     echo "Published commit $published_commit is not on remote master" >&2
     exit 1
 fi
 
+# Analyze the verified result in the fetched snapshot, not a pre-cutover clone.
+git checkout --detach origin/master
 node scripts/analyze-regressions.mjs \
     public/data/index.json \
     --runner "$runner_id" \
