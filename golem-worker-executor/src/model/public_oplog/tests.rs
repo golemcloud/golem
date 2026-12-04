@@ -2251,6 +2251,7 @@ async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start(
             EntityCallMode::Synchronous,
             None,
             "input".to_string().into_typed_schema_value().unwrap(),
+            Default::default(),
         )))),
         durable_function_type: DurableFunctionType::WriteLocal,
         span_started: None,
