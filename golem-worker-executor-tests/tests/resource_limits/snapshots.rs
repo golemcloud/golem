@@ -38,7 +38,7 @@ async fn periodic_snapshot_precedes_account_permit_handover(
         deps,
         agent_counters,
         SnapshotPolicy::Periodic {
-            period: Duration::ZERO,
+            period: Duration::from_secs(1),
         },
     )
     .await
@@ -50,6 +50,10 @@ async fn snapshot_precedes_account_permit_handover(
     agent_counters: &PrecompiledComponent,
     policy: SnapshotPolicy,
 ) -> anyhow::Result<()> {
+    let periodic_delay = match &policy {
+        SnapshotPolicy::Periodic { period } => Some(*period),
+        _ => None,
+    };
     let context = TestContext::new(last_unique_id);
     let executor = start_with_concurrent_agent_limit_and_overrides(
         deps,
@@ -115,6 +119,10 @@ async fn snapshot_precedes_account_permit_handover(
         (&mut permit).now_or_never().is_none(),
         "the contender must wait on the active agent's only account permit"
     );
+    // Time makes the snapshot due; the held contender permit proves the ordering.
+    if let Some(period) = periodic_delay {
+        tokio::time::sleep(period).await;
+    }
     executor.complete_promise(&promise, Vec::new()).await?;
     let held = tokio::time::timeout(IDLE_RELEASE_TIMEOUT, permit).await?;
     // A persisted snapshot proves its guest hook ran before the permit handover. Holding the
