@@ -50,6 +50,12 @@ type conformanceFile struct {
 	MetadataExamples struct {
 		Valid   []string `json:"valid"`
 		Invalid []string `json:"invalid"`
+		Paired  []struct {
+			Child      []string `json:"child"`
+			Field      []string `json:"field"`
+			Accepted   bool     `json:"accepted"`
+			ChildFirst []any    `json:"childFirst"`
+		} `json:"paired"`
 	} `json:"metadataExamples"`
 	Version          string            `json:"version"`
 	SchemaKinds      []string          `json:"schemaKinds"`
@@ -367,6 +373,20 @@ func sameSet(a, b []string) bool {
 
 func TestReflectionConformanceCorpus(t *testing.T) {
 	corpus := loadConformance(t)
+	for _, pair := range corpus.MetadataExamples.Paired {
+		child := SchemaType{Body: StringType{}, Metadata: MetadataEnvelope{Examples: pair.Child}}
+		root := typ(RecordType{Fields: []NamedField{{Name: "name", Body: child, Metadata: MetadataEnvelope{Examples: pair.Field}}}})
+		rendered, err := NewRef(SchemaGraph{Root: root}).ToJSONSchema(false)
+		if (err == nil) != pair.Accepted {
+			t.Fatalf("paired examples %+v: error=%v", pair, err)
+		}
+		if pair.Accepted {
+			examples := rendered.(obj)["properties"].(obj)["name"].(obj)["examples"]
+			if !reflect.DeepEqual(examples, pair.ChildFirst) {
+				t.Fatalf("paired examples %+v rendered as %v", pair, examples)
+			}
+		}
+	}
 	for _, group := range []struct {
 		examples []string
 		accepted bool
