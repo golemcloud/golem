@@ -25,6 +25,7 @@ import { Schema } from 'effect';
 
 import { compileSchema } from '../src/schema/adapter';
 import { directSchemaValueFromWit, directSchemaValueToWit } from '../src/schema/public';
+import { schemaValueFromWit, schemaValueToWit } from '../src/internal/schema-model';
 import '../src/schema/valibot';
 import '../src/schema/arktype';
 import '../src/schema/effect';
@@ -220,6 +221,30 @@ describe('ArkType walker', () => {
     expect(tup.graph.root.body.tag).toBe('tuple');
     const value = ['a', 1, true];
     expect(tup.fromValue(tup.toValue(value))).toEqual(value);
+  });
+
+  it('preserves omitted optional tuple suffixes through both codecs', () => {
+    const tuple = ['string', 'number?', 'boolean?'];
+    for (const schema of [ark(tuple), ark({ value: tuple })]) {
+      const codec = compileSchema(schema);
+      for (const native of [
+        ['kept'],
+        ['kept', 0],
+        ['kept', 23, false],
+        ['kept', undefined, false],
+      ]) {
+        const value = codec.fields ? { value: native } : native;
+        const model = codec.toValue(value);
+        expect(codec.fromValue(model)).toEqual(value);
+        expect(directSchemaValueFromWit(codec, schemaValueToWit(model))).toEqual(value);
+        expect(schemaValueFromWit(directSchemaValueToWit(codec, value))).toEqual(model);
+      }
+    }
+    const required = compileSchema(ark(['string', 'number | undefined']));
+    const value = ['kept', undefined];
+    expect(directSchemaValueFromWit(required, directSchemaValueToWit(required, value))).toEqual(
+      value,
+    );
   });
 
   it('maps a string-literal union in ArkType native order', () => {

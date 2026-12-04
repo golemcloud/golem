@@ -18,7 +18,7 @@
 use anyhow::{anyhow, bail};
 use convert_case::ccase;
 use golem_common::data_value;
-use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::agent::{AgentConfigEntryDto, ParsedAgentKey};
 use golem_common::model::agent_secret::AgentSecretPath;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::deployment::DeploymentAgentSecretDefault;
@@ -40,6 +40,9 @@ pub trait TestContext: std::fmt::Debug + Send + Sync {
     #[allow(dead_code)]
     fn reveal_held_secret_across_replay_gates_method_name(&self) -> &'static str;
     fn case_config_path_segment(&self, segment: &str) -> String;
+    // Only the `integration` binary supplies creation overrides through this method.
+    #[allow(dead_code)]
+    fn local_config(&self, value: serde_json::Value) -> Vec<AgentConfigEntryDto>;
 }
 
 #[derive(Debug)]
@@ -67,6 +70,18 @@ impl TestContext for TsTestContext {
     fn case_config_path_segment(&self, segment: &str) -> String {
         ccase!(kebab -> camel, segment)
     }
+
+    fn local_config(&self, value: serde_json::Value) -> Vec<AgentConfigEntryDto> {
+        value
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, value)| AgentConfigEntryDto {
+                path: vec![name.clone()],
+                value: value.clone().into(),
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug)]
@@ -93,6 +108,30 @@ impl TestContext for RustTestContext {
     }
     fn case_config_path_segment(&self, segment: &str) -> String {
         ccase!(kebab -> camel, segment)
+    }
+
+    fn local_config(&self, value: serde_json::Value) -> Vec<AgentConfigEntryDto> {
+        value
+            .as_object()
+            .unwrap()
+            .iter()
+            .flat_map(|(name, value)| {
+                let name = ccase!(camel -> snake, name);
+                match value.as_object() {
+                    Some(fields) => fields
+                        .iter()
+                        .map(|(field, value)| AgentConfigEntryDto {
+                            path: vec![name.clone(), field.clone()],
+                            value: value.clone().into(),
+                        })
+                        .collect(),
+                    None => vec![AgentConfigEntryDto {
+                        path: vec![name],
+                        value: value.clone().into(),
+                    }],
+                }
+            })
+            .collect()
     }
 }
 

@@ -3,7 +3,7 @@
 pub(open) trait WireConfigField {
   fn append_wire_entries(@schema.WireTypeEncoder, Array[String]) -> Array[
     @common.AgentConfigDeclaration,
-  ]
+  ] raise @common.AgentError
 }
 
 ///|
@@ -11,22 +11,50 @@ pub fn[T : WireConfigField] append_wire_entries_with(
   encoder : @schema.WireTypeEncoder,
   _tag : @schema.TypeTag[T],
   path : Array[String],
-) -> Array[@common.AgentConfigDeclaration] {
+) -> Array[@common.AgentConfigDeclaration] raise @common.AgentError {
   T::append_wire_entries(encoder, path)
 }
 
 ///|
-fn[T : @schema.WireSchema] wire_local_entry(
+/// Append a static data declaration to the owner's shared schema pool.
+pub fn[T : @schema.WireSchema] wire_local_entry(
   encoder : @schema.WireTypeEncoder,
   tag : @schema.TypeTag[T],
   path : Array[String],
-) -> Array[@common.AgentConfigDeclaration] {
+  default_value? : String,
+) -> Array[@common.AgentConfigDeclaration] raise @common.AgentError {
+  let graph = @schema.canonical_config_graph(@schema.wire_schema(tag)) catch {
+    error =>
+      raise @common.AgentError::InvalidInput(
+        "config " + path.join(".") + ": " + repr(error),
+      )
+  }
+  let value = default_value.map(json => {
+    let model = @model.schema_graph_from_wit(graph) catch {
+      error =>
+        raise @common.AgentError::InvalidInput(
+          "config " + path.join(".") + ": " + repr(error),
+        )
+    }
+    let value = @reflection.SchemaRef::new(model).pack_json(@json.parse(json)) catch {
+      error =>
+        raise @common.AgentError::InvalidInput(
+          "invalid config default at " + path.join(".") + ": " + repr(error),
+        )
+    }
+    @model.schema_value_to_wit(value) catch {
+      error =>
+        raise @common.AgentError::InvalidInput(
+          "invalid config default at " + path.join(".") + ": " + repr(error),
+        )
+    }
+  })
   [
     {
       source: @common.AgentConfigSource::LOCAL,
       path,
-      value_type: @schema.append_wire_type_with(encoder, tag),
-      default_value: None,
+      value_type: append_config_type(encoder, graph, graph.root),
+      default_value: value,
     },
   ]
 }

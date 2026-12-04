@@ -20,6 +20,7 @@ export function buildDiscriminatedVariantCodec(
   members: readonly SchemaCodec[],
   literals: readonly Readonly<Record<string, unknown>>[],
   discriminator?: string,
+  validateContainer?: (value: unknown) => void,
 ): SchemaCodec {
   const candidates = (discriminator ? [discriminator] : Object.keys(literals[0] ?? {})).filter(
     (key) =>
@@ -55,6 +56,43 @@ export function buildDiscriminatedVariantCodec(
               ),
             ),
           ),
+    },
+    variantCases: isEnum
+      ? undefined
+      : payloads.map(
+          (fields, index): SchemaCodec | undefined =>
+            fields && {
+              graph: {
+                defs: members[index].graph.defs,
+                root: t.record(fields.map((entry) => field(entry.name, entry.codec.graph.root))),
+              },
+              fields,
+              toValue: (input) =>
+                v.record(
+                  fields.map((entry) => entry.codec.toValue(readDeclaredField(input, entry.name))),
+                ),
+              fromValue: (value) =>
+                Object.fromEntries(
+                  fields.map((entry, position) => [
+                    entry.name,
+                    entry.codec.fromValue(
+                      (value as Extract<SchemaValue, { tag: 'record' }>).fields[position],
+                    ),
+                  ]),
+                ),
+            },
+        ),
+    validateConfigContainer: (value) => {
+      const index = names.indexOf(readDeclaredField(value, key) as string);
+      const source = members[index]?.fields?.find((field) => field.name === key)?.codec
+        .sourceSchema;
+      if (source) {
+        const result = source['~standard'].validate(readDeclaredField(value, key));
+        if (result instanceof Promise || result?.issues)
+          throw new TypeError('Invalid static config default');
+      }
+      members[index]?.validateConfigContainer?.(value);
+      validateContainer?.(value);
     },
     toValue: (input) => {
       if (input === null || typeof input !== 'object')

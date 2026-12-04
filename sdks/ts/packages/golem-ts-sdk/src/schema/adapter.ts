@@ -22,10 +22,12 @@
 // structure) and must NOT statically `import` the schema library, so no schema
 // library is baked into the SDK / WASM — it lives only in the component bundle.
 
-import { SchemaCodec, freezeSchemaCodec, SchemaWalker, withDirectCodec } from './codec';
+import { SchemaCodec, freezeSchemaCodec, withDirectCodec } from './codec';
+import { getSchemaWalker, registeredVendors } from './registry';
 import { isStandardSchema, type StandardSchemaV1 } from './standardSchema';
-import { isMarkerSchema, WIT_MARKER } from './markers';
+import { isMarkerSchema, isSecretMarker, WIT_MARKER } from './markers';
 import { RecursionRegistry } from './recursion';
+import { collectConfigDefault } from './configDefault';
 import {
   validateSchemaGraph,
   type SchemaValidationError,
@@ -35,21 +37,12 @@ import {
   withCapabilityAdoptionTransaction,
 } from '../internal/schema-model/capabilityTransaction';
 
-const walkers = new Map<string, SchemaWalker>();
+export { registerSchemaWalker, registeredVendors } from './registry';
 
 export class SchemaCompilationError extends TypeError {
   constructor(readonly errors: readonly SchemaValidationError[]) {
     super(errors.map((error) => `${error.code}: ${error.message}`).join('; '));
   }
-}
-
-export function registerSchemaWalker(vendor: string, walker: SchemaWalker): void {
-  walkers.set(vendor, walker);
-}
-
-/** Registered vendors (for diagnostics). */
-export function registeredVendors(): string[] {
-  return Array.from(walkers.keys());
 }
 
 /**
@@ -58,8 +51,16 @@ export function registeredVendors(): string[] {
  * schemas (e.g. a `Tree`) close to a named `ref` def instead of infinite-looping;
  * the registry is threaded through the recursive walk (see {@link compileSchemaWith}).
  */
-export function compileSchema(schema: unknown): SchemaCodec {
-  const codec = compileSchemaWith(schema, new RecursionRegistry());
+export function compileSchema(
+  schema: unknown,
+  options?: { readonly config?: boolean },
+): SchemaCodec {
+  return finishSchemaCompilation(
+    compileSchemaWith(schema, new RecursionRegistry(options?.config), options),
+  );
+}
+
+function finishSchemaCompilation(codec: SchemaCodec): SchemaCodec {
   const errors = validateSchemaGraph(codec.graph);
   if (errors.length) throw new SchemaCompilationError(errors);
   return freezeSchemaCodec(
@@ -72,14 +73,39 @@ export function compileSchema(schema: unknown): SchemaCodec {
  * carries the shared {@link RecursionRegistry} so a recursive back-reference
  * (which resolves to the same schema OBJECT) is detected by identity.
  */
-function compileSchemaWith(schema: unknown, registry: RecursionRegistry): SchemaCodec {
-  const recurse = (child: unknown): SchemaCodec => compileSchemaWith(child, registry);
+function compileSchemaWith(
+  schema: unknown,
+  registry: RecursionRegistry,
+  options?: { readonly config?: boolean },
+  secretPayload = false,
+): SchemaCodec {
+  const children: SchemaCodec[] = [];
+  const recurse = (child: unknown): SchemaCodec => {
+    const codec = compileSchemaWith(child, registry, options, secretPayload);
+    children.push(codec);
+    return codec;
+  };
+  const finish = (codec: SchemaCodec): SchemaCodec => {
+    if (secretPayload && codec.configDefault !== undefined)
+      throw new TypeError('Secret config cannot have a code default');
+    return options?.config ? collectConfigDefault(codec, children) : codec;
+  };
 
   // Markers carry a hidden `WIT_MARKER` brand (a `SchemaCodec`-builder) so users
   // can express WIT kinds Standard Schema can't. Intercept them BEFORE the
   // vendor dispatch; non-markers fall through to the per-vendor walker path.
   if (isMarkerSchema(schema)) {
-    return withSourceSchema(schema[WIT_MARKER](recurse), schema);
+    if (options?.config && isSecretMarker(schema)) {
+      return withSourceSchema(
+        schema[WIT_MARKER]((inner) =>
+          finishSchemaCompilation(
+            compileSchemaWith(inner, new RecursionRegistry(), undefined, true),
+          ),
+        ),
+        schema,
+      );
+    }
+    return withSourceSchema(finish(schema[WIT_MARKER](recurse, options)), schema);
   }
   if (!isStandardSchema(schema)) {
     throw new Error(
@@ -87,7 +113,7 @@ function compileSchemaWith(schema: unknown, registry: RecursionRegistry): Schema
     );
   }
   const vendor = schema['~standard'].vendor;
-  const walker = walkers.get(vendor);
+  const walker = getSchemaWalker(vendor);
   if (!walker) {
     const known = registeredVendors();
     throw new Error(
@@ -100,7 +126,7 @@ function compileSchemaWith(schema: unknown, registry: RecursionRegistry): Schema
   // re-entry short-circuits to a `ref`, and only genuinely recursive schemas are
   // promoted to a named def (non-recursive ones pass through inline).
   return withSourceSchema(
-    registry.compile(schema as object, () => walker(schema, recurse)),
+    registry.compile(schema as object, () => finish(walker(schema, recurse, options))),
     schema,
   );
 }

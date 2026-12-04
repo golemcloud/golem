@@ -3,7 +3,8 @@
 
 ///|
 /// A loaded configuration value of type `T`. Generated constructor glue
-/// materializes `Config[T]` parameters via `load_config`.
+/// materializes `Config[T]` parameters via `load_config`. The loaded value
+/// remains unchanged for the lifetime of this handle.
 pub(all) struct Config[T] {
   value : T
 }
@@ -46,9 +47,14 @@ fn[T : @schema.IntoSchema] secret_schema_graph_of(
 pub fn[T : @schema.WireSchema + @schema.FromWire] load_config_value(
   key : Array[String],
 ) -> T raise @common.AgentError {
-  let wire_graph = @schema.wire_schema(
-    (@schema.type_tag() : @schema.TypeTag[T]),
-  )
+  let wire_graph = @schema.canonical_config_graph(
+    @schema.wire_schema((@schema.type_tag() : @schema.TypeTag[T])),
+  ) catch {
+    error =>
+      raise @common.AgentError::InvalidInput(
+        "config " + key.join(".") + ": " + repr(error),
+      )
+  }
   let wire_value = match @host.get_config_value(key, wire_graph) {
     Ok(value) => value
     Err(@host.ConfigValueError::PermissionDenied) =>
@@ -144,7 +150,7 @@ pub fn[T : @schema.WireSchema + @schema.FromWire] Secret::get(
 pub fn[T : ConfigField] load_config(
   _tag : @schema.TypeTag[T],
 ) -> Config[T] raise @common.AgentError {
-  { value: T::load([]), }
+  Config::{ value: T::load([]), }
 }
 
 ///|
@@ -186,16 +192,37 @@ pub(open) trait ConfigField {
 
 ///|
 /// Single `LOCAL` config declaration whose value type is `T`'s schema graph.
-fn[T : @schema.IntoSchema] local_entry(
+/// Source defaults are decoded once into native data, never read fallbacks.
+pub fn[T : @schema.IntoSchema] local_entry(
   tag : @schema.TypeTag[T],
   path : Array[String],
+  default_value? : String,
 ) -> Array[@agents.AgentConfigDef] raise @common.AgentError {
+  let graph = @model.schema_graph_from_wit(
+    @schema.canonical_config_graph(
+      @model.schema_graph_to_wit(schema_graph_of(tag)),
+    ) catch {
+      error =>
+        raise @common.AgentError::InvalidInput(
+          "config " + path.join(".") + ": " + repr(error),
+        )
+    },
+  ) catch {
+    e => raise @common.AgentError::InvalidInput(repr(e))
+  }
   [
     {
       source: @common.AgentConfigSource::LOCAL,
       path,
-      value_type: schema_graph_of(tag),
-      default_value: None,
+      value_type: graph,
+      default_value: default_value.map(json => {
+        @reflection.SchemaRef::new(graph).pack_json(@json.parse(json)) catch {
+          error =>
+            raise @common.AgentError::InvalidInput(
+              "invalid config default at " + path.join(".") + ": " + repr(error),
+            )
+        }
+      }),
     },
   ]
 }
