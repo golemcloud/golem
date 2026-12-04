@@ -18,7 +18,7 @@ use golem_common::model::agent::AgentMode;
 use golem_common::redis::RedisPool;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_worker_executor::services::golem_config::{
-    IndexedStorageConfig, IndexedStoragePostgresConfig, KeyValueStorageCacheConfig,
+    GolemConfig, IndexedStorageConfig, IndexedStoragePostgresConfig, KeyValueStorageCacheConfig,
     KeyValueStorageConfig, KeyValueStorageInnerConfig, KeyValueStorageNamespaceRoutedConfig,
     KeyValueStoragePostgresConfig, OplogConfig, SchedulerStorageConfig,
     SchedulerStoragePostgresConfig,
@@ -37,6 +37,7 @@ use golem_worker_executor_test_utils::{
 use sqlx::SqlitePool;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::SqliteConnectOptions;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use url::Url;
 use uuid::Uuid;
@@ -138,6 +139,85 @@ fn postgres_config(
     }
 }
 
+/// Starts an executor whose key-value, indexed and scheduler stores are schemas on `server`, after
+/// `configure` changes the rest of its configuration.
+pub async fn start_on_postgres(
+    server: &DockerPostgresRdb,
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    configure: impl Fn(&mut GolemConfig) + Send + Sync + 'static,
+) -> anyhow::Result<TestWorkerExecutor> {
+    let key_value = postgres_config(server, context, "kv");
+    let indexed = postgres_config(server, context, "indexed");
+    let scheduler = postgres_config(server, context, "scheduler");
+    start_with_overrides(
+        deps,
+        context,
+        TestExecutorOverrides::configured(move |config| {
+            config.key_value_storage =
+                KeyValueStorageConfig::Postgres(KeyValueStoragePostgresConfig {
+                    postgres: key_value.clone(),
+                });
+            config.indexed_storage =
+                IndexedStorageConfig::Postgres(IndexedStoragePostgresConfig::new(indexed.clone()));
+            config.scheduler_storage =
+                SchedulerStorageConfig::Postgres(SchedulerStoragePostgresConfig {
+                    postgres: scheduler.clone(),
+                });
+            configure(config);
+        }),
+    )
+    .await
+}
+
+/// Counts the rows of every table in the key-value, indexed and scheduler schemas of an executor
+/// that [`start_on_postgres`] started, by `{schema}.{table}`. With `naming`, a UUID, counts only
+/// the rows whose text form contains it, or contains its bytes as the hex text of a binary
+/// column.
+pub async fn row_counts(
+    server: &DockerPostgresRdb,
+    context: &TestContext,
+    naming: Option<Uuid>,
+) -> anyhow::Result<BTreeMap<String, i64>> {
+    let mut counts = BTreeMap::new();
+    for store in ["kv", "indexed", "scheduler"] {
+        let schema = postgres_config(server, context, store)
+            .schema
+            .expect("each store has its own schema");
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&server.public_connection_string())
+            .await?;
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT table_name::text FROM information_schema.tables WHERE table_schema = $1 AND table_type = 'BASE TABLE' AND table_name NOT LIKE '\\_sqlx%'",
+        )
+        .bind(&schema)
+        .fetch_all(&pool)
+        .await?;
+        for table in tables {
+            let count: i64 = match naming {
+                Some(naming) => {
+                    sqlx::query_scalar(&format!(
+                        "SELECT count(*) FROM \"{schema}\".\"{table}\" t WHERE t::text LIKE $1 OR t::text LIKE $2"
+                    ))
+                    .bind(format!("%{}%", naming.hyphenated()))
+                    .bind(format!("%{}%", naming.simple()))
+                    .fetch_one(&pool)
+                    .await?
+                }
+                None => {
+                    sqlx::query_scalar(&format!("SELECT count(*) FROM \"{schema}\".\"{table}\""))
+                        .fetch_one(&pool)
+                        .await?
+                }
+            };
+            counts.insert(format!("{schema}.{table}"), count);
+        }
+        pool.close().await;
+    }
+    Ok(counts)
+}
+
 impl PersistentStorage {
     pub(crate) async fn start_with_cache(
         &self,
@@ -215,32 +295,11 @@ impl PersistentStorage {
         match self {
             Self::Sqlite => start_with_oplog_config(deps, context, oplog).await,
             Self::Postgres(server) => {
-                let key_value = postgres_config(server, context, "kv");
-                let indexed = postgres_config(server, context, "indexed");
-                let scheduler = postgres_config(server, context, "scheduler");
-                start_with_overrides(
-                    deps,
-                    context,
-                    TestExecutorOverrides {
-                        configure: Some(Arc::new(move |config| {
-                            config.key_value_storage =
-                                KeyValueStorageConfig::Postgres(KeyValueStoragePostgresConfig {
-                                    postgres: key_value.clone(),
-                                });
-                            config.indexed_storage = IndexedStorageConfig::Postgres(
-                                IndexedStoragePostgresConfig::new(indexed.clone()),
-                            );
-                            config.scheduler_storage =
-                                SchedulerStorageConfig::Postgres(SchedulerStoragePostgresConfig {
-                                    postgres: scheduler.clone(),
-                                });
-                            if let Some(oplog) = &oplog {
-                                config.oplog = oplog.clone();
-                            }
-                        })),
-                        ..Default::default()
-                    },
-                )
+                start_on_postgres(server, deps, context, move |config| {
+                    if let Some(oplog) = &oplog {
+                        config.oplog = oplog.clone();
+                    }
+                })
                 .await
             }
         }

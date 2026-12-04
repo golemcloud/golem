@@ -188,6 +188,47 @@ async fn create_buckets(s3_server: &dyn S3Server, config: &S3BlobStorageConfig) 
     }
 }
 
+/// A RustFS container with one bucket that every namespace shares under its own key prefix.
+pub struct SharedBucketS3 {
+    /// Keeps the container running.
+    pub server: DockerRustFs,
+    /// The blob storage configuration of an executor on the container.
+    pub config: S3BlobStorageConfig,
+}
+
+/// Starts a RustFS container with one bucket that every namespace shares under its own key
+/// prefix.
+pub async fn shared_bucket_s3() -> SharedBucketS3 {
+    let s3_server = DockerRustFs::new().await;
+    let bucket = "golem".to_string();
+    let config = S3BlobStorageConfig {
+        retries: Default::default(),
+        region: "us-east-1".to_string(),
+        object_prefix: String::new(),
+        namespace_prefixes: true,
+        aws_endpoint_url: Some(s3_server.endpoint()),
+        aws_credentials: Some(S3BlobStorageCredentialsConfig::new(
+            s3_server.access_key_id(),
+            s3_server.secret_access_key(),
+            "test",
+        )),
+        aws_path_style: Some(true),
+        compilation_cache_bucket: bucket.clone(),
+        custom_data_bucket: bucket.clone(),
+        oplog_payload_bucket: bucket.clone(),
+        compressed_oplog_buckets: vec![bucket.clone(), bucket.clone()],
+        initial_agent_files_bucket: bucket.clone(),
+        components_bucket: bucket.clone(),
+        filesystem_snapshots_bucket: bucket,
+    };
+    config.validate().unwrap();
+    create_buckets(&s3_server, &config).await;
+    SharedBucketS3 {
+        server: s3_server,
+        config,
+    }
+}
+
 pub(crate) fn new_s3_test() -> S3Test {
     S3Test {
         s3_servers: Mutex::new(Vec::new()),

@@ -1938,7 +1938,11 @@ owner leaves by:
   writable open reads the record after its inner open, which waits for a release, and stores
   the retention that it found only in the archive in `AgentOplogRetention` again
   (`restore_oplog_retention`), because the agent writes rows again. A cold read of a
-  released agent writes nothing.
+  released agent writes nothing. An archived agent that stays loaded keeps its handle, so its
+  primary record and the epoch records of its levels stay until it stops (memory pressure stops
+  a loaded idle agent; the idle-expiry sweep drops only unloaded ones). Test on PostgreSQL with
+  S3: `archive_footprint.rs::archived_agents_keep_no_rows_in_postgres`, which counts every row
+  of the key-value, indexed and scheduler schemas.
 
 Recording a `ShardLost` retirement cancels `owner_retirement_requested`, so every owner write gate
 refuses at once, fences the durable stream producer, and stops the `AgentStatusFlusher` and
