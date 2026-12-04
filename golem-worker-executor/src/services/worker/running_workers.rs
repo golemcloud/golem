@@ -51,7 +51,8 @@ fn skip_unreadable_agent(owned_agent_id: &OwnedAgentId, error: &WorkerExecutorEr
 /// revision, for example because its environment is deleted. The member stays in the recovery
 /// index, and the agent keeps its oplog and its filesystem snapshots. After a restore, an
 /// `Interrupted` agent runs again at its next call. An agent with another tracked status resumes
-/// at the next shard assignment change or at its next call.
+/// at the next shard assignment change or at its next call. A never-live agent is the exception:
+/// it starts only for a pending update, and it refuses new work with `AgentNeverLive`.
 fn skip_agent_without_component(owned_agent_id: &OwnedAgentId) {
     warn!(
         agent_id = %owned_agent_id,

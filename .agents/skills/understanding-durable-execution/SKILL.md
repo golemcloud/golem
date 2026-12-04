@@ -1946,7 +1946,8 @@ environment is usable again without an event.
   `ComponentNotFound` (`enum_workers_at_key`). Its member stays in the recovery index, with its
   oplog and filesystem snapshots. After a restore, an `Interrupted` agent runs again at its next
   call. An agent with another tracked status resumes at the next shard assignment change or at its
-  next call.
+  next call. A never-live agent is the exception: it starts only for a pending update, and it
+  refuses new work with `AgentNeverLive`.
 - **Failed unload.** A retirement whose stop failed keeps its generation cached. The retirement
   for a deleted environment tries the stop again (`StopRequest::RetryFailed`). The delay between
   two tries grows to 30 seconds. It tries until it succeeds, the generation is no longer cached,
