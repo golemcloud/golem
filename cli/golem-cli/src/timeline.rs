@@ -498,6 +498,7 @@ pub async fn read_timeline_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::service::{ServiceErrorKind, ServiceErrorResponse};
     use golem_common::model::account::AccountId;
     use golem_common::model::caller::{
         AccountAuthentication, Pair, PublicAccountPrincipal, PublicPrincipal,
@@ -743,6 +744,74 @@ mod tests {
             ]
         );
         assert_eq!(reads, vec![at(7), at(2), at(1)]);
+    }
+
+    /// A chain of anchors ends without an invocation at an anchor that is not an earlier record
+    /// or not a `Start`, and reads no index twice.
+    #[test]
+    async fn a_chain_of_anchors_ends_at_an_anchor_that_does_not_lead_up() {
+        let page = vec![
+            start(20, "golem::entity::invoke", Some(7)),
+            start(21, "golem::entity::invoke", Some(8)),
+            start(22, "golem::entity::invoke", Some(9)),
+        ];
+        let oplog = vec![
+            start(7, "custom-durable-invocation", Some(7)),
+            start(8, "custom-durable-invocation", Some(11)),
+            start(11, "custom-durable-invocation", Some(8)),
+            (
+                at(9),
+                PublicOplogEntry::Log(LogParams {
+                    timestamp: timestamp(9),
+                    level: LogLevel::Info,
+                    context: String::new(),
+                    message: String::new(),
+                    trace_context: None,
+                }),
+            ),
+        ];
+
+        let (timeline, reads) = build(None, page, oplog).await;
+
+        assert_eq!(
+            timeline,
+            vec![
+                entry(20, None, call("golem::entity::invoke")),
+                entry(21, None, call("golem::entity::invoke")),
+                entry(22, None, call("golem::entity::invoke")),
+            ]
+        );
+        assert_eq!(reads, vec![at(7), at(8), at(9)]);
+    }
+
+    fn service_error(code: &str) -> ServiceError {
+        ServiceError {
+            service_name: "Worker",
+            kind: ServiceErrorKind::ErrorResponse(ServiceErrorResponse {
+                status_code: 409,
+                errors: vec![code.to_string()],
+                code: Some(code.to_string()),
+                additional_fields: Default::default(),
+            }),
+        }
+    }
+
+    /// A read of an anchor below the retained start of the oplog gives no entry; any other
+    /// failed read fails the page.
+    #[test]
+    fn only_an_expired_anchor_reads_as_no_entry() {
+        let entry = start(7, "golem::entity::invoke", None).1;
+
+        assert_eq!(retained(Ok(entry.clone())).unwrap(), Some(entry));
+        assert_eq!(
+            retained(Err(service_error(error_code::OPLOG_EXPIRED))).unwrap(),
+            None
+        );
+        let failure = retained(Err(service_error("AGENT_NOT_FOUND"))).unwrap_err();
+        assert_eq!(
+            failure.downcast_ref::<ServiceError>().unwrap().error_code(),
+            Some("AGENT_NOT_FOUND")
+        );
     }
 
     /// The timeline of an invocation has the entries of that invocation, with the cancel of it
