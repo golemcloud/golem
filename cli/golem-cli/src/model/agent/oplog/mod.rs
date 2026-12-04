@@ -570,6 +570,16 @@ fn render_oplog_attribution_lines(attribution: &PublicOplogEntryAttribution) -> 
                 lines.push(format_entity_invocation(pad, ancestor, false));
             }
             lines.push(format_entity_invocation(pad, &context.invocation, true));
+            if let Some(env_overlay) = &context.invocation.env_overlay {
+                lines.push(format!(
+                    "{pad}env overlay:       {}",
+                    env_overlay
+                        .iter()
+                        .map(|(name, value)| format!("{name}={value}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
+            }
             if let Some(PublicEntityInvocationOperation::Tool(tool)) = &context.invocation.operation
             {
                 lines.push(format!(

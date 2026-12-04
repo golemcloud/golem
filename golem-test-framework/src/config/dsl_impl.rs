@@ -626,7 +626,7 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                 },
             )
             .await
-            .map_err(|e| anyhow!("Agent invocation failed: {e}"))?;
+            .context("Agent invocation failed")?;
         Ok(())
     }
 

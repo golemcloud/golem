@@ -865,6 +865,7 @@ fn oplog_attribution_renders_agent_and_nested_entity_ownership() {
             name: "authorize".to_string(),
         },
         start_index: golem_common::model::OplogIndex::from_u64(7),
+        env_overlay: None,
         call_mode: PublicEntityCallMode::Synchronous,
         operation: None,
     };
@@ -874,6 +875,10 @@ fn oplog_attribution_renders_agent_and_nested_entity_ownership() {
             name: "filesystem".to_string(),
         },
         start_index: golem_common::model::OplogIndex::from_u64(11),
+        env_overlay: Some(std::collections::BTreeMap::from([
+            ("COLUMNS".to_string(), "132".to_string()),
+            ("TERM".to_string(), "xterm".to_string()),
+        ])),
         call_mode: PublicEntityCallMode::Asynchronous,
         operation: Some(PublicEntityInvocationOperation::Tool(
             PublicToolInvocationOperation {
@@ -902,6 +907,7 @@ fn oplog_attribution_renders_agent_and_nested_entity_ownership() {
             "entity chain:",
             "tool middleware authorize (start #7, synchronous)",
             "tool filesystem (start #11, asynchronous) [current]",
+            "env overlay:       COLUMNS=132 TERM=xterm",
             "tool command:      files lookup",
             "stdin requested:   true",
             "stdout requested:  false",

@@ -69,6 +69,7 @@ async fn uploaded_wasm(
     ctx: &TestContext,
     preset: &str,
     component: &str,
+    planned_wasm_bytes: u64,
 ) -> anyhow::Result<(PathBuf, Vec<u8>)> {
     let path = selected_wasm(ctx, preset, component).await?;
     let bytes = std::fs::read(&path)
@@ -90,6 +91,10 @@ async fn uploaded_wasm(
     let documents = result.stdout_json::<ComponentGetView>();
     ensure!(documents.len() == 1, "expected one deployed component");
     let component = &documents[0].0;
+    ensure!(
+        component.component_size == planned_wasm_bytes,
+        "deploy plan Wasm size differs from registry component_size"
+    );
     ensure!(
         component.component_size == bytes.len() as u64,
         "deployed component size differs from componentWasm"
@@ -1632,20 +1637,40 @@ async fn sdk_fixtures(sdk: Sdk) {
                     command(&ctx, vec![flag::YES.into(), "-P".into(), preset.into(), cmd::BUILD.into()]).await?;
                     ensure!(std::fs::read(map)? == before, "an up-to-date build did not restore the module map");
                 }
-                command(
+                let deployment = command(
                     &ctx,
                     vec![
                         flag::YES.into(),
                         "-P".into(),
                         preset.into(),
                         cmd::DEPLOY.into(),
+                        flag::FORMAT.into(),
+                        "json".into(),
                     ],
                 )
                 .await?;
+                let documents = deployment.stdout_json::<Value>();
+                let plan = documents.iter().find(|document| document["$type"] == "deploy.plan")
+                    .context("missing deploy.plan for changed fixture")?;
+                let planned_wasm_bytes = plan["uploadSizes"]["components"][component]["wasmBytes"]
+                    .as_u64().context("missing fixture Wasm upload size")?;
+                let unchanged = command(&ctx, vec![
+                    flag::YES.into(), "-P".into(), preset.into(), cmd::DEPLOY.into(),
+                    flag::FORMAT.into(), "json".into(),
+                ]).await?;
+                for document in unchanged.stdout_json::<Value>() {
+                    if document["$type"] == "deploy.plan" {
+                        ensure!(document["uploadSizes"]["components"].as_object()
+                            .context("missing unchanged upload sizes")?.is_empty(),
+                            "unchanged deploy reports upload rows");
+                        ensure!(document["uploadSizes"]["totalBytes"] == 0,
+                            "unchanged deploy reports upload bytes");
+                    }
+                }
                 if let Err(error) = source_resolution(&ctx, fixture, component).await {
                     failures.push(format!("{}/{preset}/source-resolution: {error:#}", fixture.series()));
                 }
-                match uploaded_wasm(&ctx, preset, component).await {
+                match uploaded_wasm(&ctx, preset, component, planned_wasm_bytes).await {
                     Ok((path, bytes)) => {
                         match collect_fixture(&ctx, fixture, preset, component, &path, &bytes).await {
                             Ok(runtime) if !runtime.0.is_empty() => {

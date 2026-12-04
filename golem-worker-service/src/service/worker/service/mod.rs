@@ -76,6 +76,7 @@ use golem_common::model::component::{
     CanonicalFilePath, ComponentId, ComponentRevision, PluginPriority,
 };
 use golem_common::model::deployment::DeploymentRevision;
+use golem_common::model::entity::EnvOverlay;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::model::filesystem::{
     FileByteSelection, FileReadError, FileReadHead, validate_file_read_path,
@@ -83,7 +84,7 @@ use golem_common::model::filesystem::{
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::invocation_session_public::{
     InvocationSelector, JsonMethodInput, PublicAgentTarget, PublicConfigEntry, PublicErrorCode,
-    PublicNativeToolTarget, PublicTypedValue,
+    PublicNativeToolTarget, PublicTypedValue, validate_env_overlay,
 };
 use golem_common::model::oplog::{OplogCursor, OplogRange};
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntryWithIndex};
@@ -980,6 +981,7 @@ pub struct PublicToolSessionStart {
     pub idempotency_key: String,
     pub attempt_id: uuid::Uuid,
     pub expected_deployment_revision: Option<DeploymentRevision>,
+    pub env_overlay: EnvOverlay,
 }
 
 pub struct StartedPublicAgentSession {
@@ -4360,6 +4362,7 @@ impl WorkerService {
                 expected_deployment_revision: start
                     .expected_deployment_revision
                     .map(DeploymentRevision::get),
+                env_overlay: start.env_overlay.into_iter().collect(),
             }),
         };
         routed.apply(&mut trusted_start);
@@ -4995,6 +4998,7 @@ impl WorkerService {
                 "external tool input is required".to_string(),
             ));
         }
+        validate_env_overlay(&request.env_overlay).map_err(WorkerServiceError::TypeChecker)?;
         if request.schedule_at.is_some()
             && !matches!(request.mode, NativeToolInvocationMode::Schedule)
         {
@@ -5087,6 +5091,7 @@ impl WorkerService {
                 stderr: false,
                 fresh_owner,
                 expected_deployment_revision: None,
+                env_overlay: request.env_overlay.into_iter().collect(),
             }),
         };
         target.apply(&mut start);

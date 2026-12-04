@@ -98,7 +98,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 pub mod ifs;
-mod staging;
+pub(super) mod staging;
 
 pub struct ComponentCommandHandler {
     ctx: Arc<Context>,
@@ -2179,7 +2179,7 @@ impl ComponentCommandHandler {
         properties: &ComponentDeployProperties,
         wasm_hashes: &BTreeMap<ComponentName, diff::Hash>,
         processor_versions: &BTreeMap<ComponentName, diff::Hash>,
-    ) -> anyhow::Result<diff::Component> {
+    ) -> anyhow::Result<(diff::Component, BTreeMap<String, u64>)> {
         let component_binary_hash = wasm_hashes
             .get(component_name)
             .copied()
@@ -2474,7 +2474,7 @@ impl ComponentCommandHandler {
             );
         }
 
-        Ok(diff::Component {
+        let component = diff::Component {
             wasm_hash: component_binary_hash,
             package_metadata: properties.package_metadata.clone(),
             agent_types: properties
@@ -2512,7 +2512,8 @@ impl ComponentCommandHandler {
             agent_type_provision_configs,
             tool_deployment_configs,
             tool_middleware_deployment_configs,
-        })
+        };
+        Ok((component, ifs_manager.into_file_sizes()))
     }
 
     pub async fn create_staged_component(
@@ -2528,7 +2529,7 @@ impl ComponentCommandHandler {
         let _indent = LogIndent::new();
 
         let component_stager = ComponentStager::new(
-            self.ctx.clone(),
+            self.ctx.file_download_client().clone(),
             component_deploy_properties,
             self.ctx
                 .environment_handler()
@@ -2633,7 +2634,7 @@ impl ComponentCommandHandler {
         let _indent = LogIndent::new();
 
         let component_stager = ComponentStager::new(
-            self.ctx.clone(),
+            self.ctx.file_download_client().clone(),
             component_deploy_properties,
             self.ctx
                 .environment_handler()

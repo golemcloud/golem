@@ -1874,6 +1874,7 @@ impl RestHarness {
             input: Some(empty_constructor_parameters().try_into().unwrap()),
             mode: NativeToolInvocationMode::Await,
             schedule_at: None,
+            env_overlay: Default::default(),
         }
     }
 
