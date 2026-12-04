@@ -1781,10 +1781,6 @@ async fn run_cancellation_scenario(
 enum DroppedStatement {
     /// The statement ran: its `End` is recorded and its completion discarded, never cancelled.
     Dispatched(&'static str),
-    /// `completed` statements complete. The dropped one has neither an `End` nor a discarded
-    /// completion; it has no `Start` either when the guest dropped it before its `Start` was
-    /// appended.
-    Waiting(&'static str, usize),
     Unchecked,
 }
 
@@ -1810,7 +1806,8 @@ async fn await_settled(
             terminals.iter().all(|n| *n <= 1),
             "{scenario}: a transaction scope has more than one terminal: {terminals:?}"
         );
-        let actual = inserted_ids(pool, table).await?;
+        let mut actual = inserted_ids(pool, table).await?;
+        actual.sort_unstable();
         let statements = match dropped {
             Dispatched(suffix) => {
                 let starts = starts_of(&oplog, suffix);
@@ -1820,20 +1817,6 @@ async fn await_settled(
                     "{scenario}: a dispatched call is not cancelled"
                 );
                 has_end(&oplog, target) && is_discarded(&oplog, target)
-            }
-            Waiting(suffix, completed) => {
-                let starts = starts_of(&oplog, suffix);
-                let (ended, open): (Vec<&OplogIndex>, Vec<&OplogIndex>) =
-                    starts.iter().partition(|start| has_end(&oplog, **start));
-                assert!(
-                    open.len() <= 1,
-                    "{scenario}: only the dropped statement has no End"
-                );
-                assert!(
-                    open.iter().all(|start| !is_discarded(&oplog, **start)),
-                    "{scenario}: nothing was delivered to discard"
-                );
-                ended.len() == completed
             }
             Unchecked => true,
         };
@@ -1862,6 +1845,8 @@ async fn rdbms_postgres_dropped_calls_survive_restart(
     use DroppedStatement::*;
     // (scenario, the ids the database holds in insertion order, the dropped statement)
     for (scenario, ids, dropped) in [
+        ("commit-then-rollback", vec![1], Unchecked),
+        ("rollback-then-commit", vec![], Unchecked),
         ("commit-dropped", vec![1], Unchecked),
         (
             "execute-dropped",
@@ -1875,13 +1860,13 @@ async fn rdbms_postgres_dropped_calls_survive_restart(
         ),
         (
             "waiting-dropped",
-            vec![],
-            Waiting("db-connection::execute", 1),
+            vec![1],
+            Dispatched("db-connection::execute"),
         ),
         (
             "waiting-dropped-then-begin",
-            vec![1],
-            Waiting("db-connection::execute", 1),
+            vec![1, 2],
+            Dispatched("db-connection::execute"),
         ),
         ("begin-dropped", vec![], Unchecked),
         ("begin-dropped-late", vec![], Unchecked),
@@ -2103,33 +2088,24 @@ async fn rdbms_postgres_crash_before_transaction_scope_start(
     assert!(has_end(&oplog, begins[0]));
     assert!(begins[0] < scopes[0]);
     assert_eq!(scope_terminals(&oplog), vec![1]);
-    // The connection statement runs after the begin's turn, and the database order of the two
-    // inserts is the order of their `Start`s.
+    // Pool statements do not wait for transaction scope creation. Both writes survive.
     let queued = starts_of(&oplog, "db-connection::execute");
     let in_transaction = starts_of(&oplog, "db-transaction::execute");
     assert_eq!((queued.len(), in_transaction.len()), (1, 1));
     let calls = describe_calls(&oplog);
-    let queued_end = end_of(&oplog, queued[0]).expect("the queued statement completes");
-    let in_transaction_end =
-        end_of(&oplog, in_transaction[0]).expect("the transaction statement completes");
-    assert!(
-        scopes[0] < queued_end,
-        "the queued statement waits for the scope\n{calls}"
-    );
-    let expected = if queued_end < in_transaction_end {
-        vec![1, 2]
-    } else {
-        vec![2, 1]
-    };
-    assert_eq!(inserted_ids(&pool, &table).await?, expected, "{calls}");
+    assert!(has_end(&oplog, queued[0]), "{calls}");
+    assert!(has_end(&oplog, in_transaction[0]), "{calls}");
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2], "{calls}");
     Ok(())
 }
 
 /// The second statement appends its `Start` before the first, then the first crashes at its
-/// `End`. Recovery resolves the statements in issue order, not in `Start` order.
+/// `End`. The independent second statement finishes before the first is repaired.
 #[test]
 #[test_r::timeout("120s")]
-async fn rdbms_postgres_repairs_statements_in_issue_order(
+async fn rdbms_postgres_repairs_statement_with_an_independent_completed_successor(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     postgres: &DockerPostgresRdb,
@@ -2167,7 +2143,10 @@ async fn rdbms_postgres_repairs_statements_in_issue_order(
         loop {
             executor.commit_oplog(&worker.agent_id).await?;
             let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-            if !starts_of(&oplog, "db-connection::execute").is_empty() {
+            if starts_of(&oplog, "db-connection::execute")
+                .first()
+                .is_some_and(|start| has_end(&oplog, *start))
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2193,8 +2172,8 @@ async fn rdbms_postgres_repairs_statements_in_issue_order(
         second[0] < first[0],
         "the second statement started first: {outcome}\n{calls}"
     );
-    // The failed `End` keeps the lane closed: the second statement completes only after the
-    // trap, behind the repaired first one.
+    // The first Start is held until the second Start is durable. The second statement is
+    // independent and finishes while the first query sleeps in the database.
     let trap = oplog
         .iter()
         .find_map(|entry| {
@@ -2202,23 +2181,19 @@ async fn rdbms_postgres_repairs_statements_in_issue_order(
         })
         .expect("the injected End failure traps");
     assert!(
-        end_of(&oplog, second[0]).is_some_and(|end| end > trap),
-        "the second statement has no End before the trap\n{calls}"
+        end_of(&oplog, second[0]).is_some_and(|end| end < trap),
+        "the second statement completes before the trap\n{calls}"
     );
-    // The incomplete first statement runs again, as an incomplete connection statement always
-    // does, and only then does the second one run.
-    assert_eq!(
-        inserted_ids(&pool, &table).await?,
-        vec![1, 1, 2],
-        "{outcome}\n{calls}"
-    );
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 1, 2], "{outcome}\n{calls}");
     Ok(())
 }
 
-/// A waiting statement recorded as `Cancelled`, then its successor crashes at its `End`.
+/// A dispatched statement is dropped, then its independent successor crashes at its `End`.
 #[test]
 #[test_r::timeout("120s")]
-async fn rdbms_postgres_cancelled_statement_before_incomplete_successor(
+async fn rdbms_postgres_dropped_statement_before_incomplete_successor(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     postgres: &DockerPostgresRdb,
@@ -2248,41 +2223,48 @@ async fn rdbms_postgres_cancelled_statement_before_incomplete_successor(
             .await
             .expect("the successor reaches its End in time")
             .expect("the successor reaches its End");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            executor.commit_oplog(&worker.agent_id).await?;
+            let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            let insert = starts_of(&oplog, "db-connection::execute")[0];
+            if has_end(&oplog, insert) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the insert records its End"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         release.send(()).expect("the End is still waiting");
+        Ok::<_, anyhow::Error>(())
     };
-    let (outcome, ()) = tokio::join!(invocation, crash);
+    let (outcome, crash) = tokio::join!(invocation, crash);
+    crash?;
     let outcome = outcome?;
     tracing::info!("{scenario}: {outcome}");
 
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     let calls = describe_calls(&oplog);
     let executes = starts_of(&oplog, "db-connection::execute");
-    assert_eq!(
-        executes.len(),
-        2,
-        "the slow statement and the cancelled insert\n{calls}"
-    );
     assert!(
-        is_cancelled(&oplog, executes[1]),
-        "the waiting insert is recorded as Cancelled\n{calls}"
+        !is_cancelled(&oplog, executes[0]),
+        "the dispatched insert is not cancelled\n{calls}"
     );
-    assert!(!has_end(&oplog, executes[1]), "{calls}");
-    // The incomplete successor runs again, after the cancelled insert released its place.
-    assert_eq!(
-        inserted_ids(&pool, &table).await?,
-        vec![2, 2],
-        "{outcome}\n{calls}"
-    );
+    assert!(has_end(&oplog, executes[0]), "{calls}");
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2, 2], "{outcome}\n{calls}");
     Ok(())
 }
 
-/// A transaction statement waits behind a statement that blocks on an advisory lock the test
-/// holds. The guest drops it after its `Start` is appended, so it is recorded as `Cancelled`
-/// and never reaches the database. The commit succeeds, and replay after a real restart accepts
-/// the cancelled child of the transaction.
+/// A transaction commits after its child's SQL completes but before the child's End append
+/// fails. Reconstruction repairs the child with typed loss under its original Start, after
+/// the parent's End. Neither recovery nor an additional restart repeats the SQL effect.
 #[test]
 #[test_r::timeout("120s")]
-async fn rdbms_postgres_cancelled_transaction_statement_then_commit(
+async fn rdbms_postgres_transaction_end_precedes_incomplete_child_repair(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     postgres: &DockerPostgresRdb,
@@ -2290,7 +2272,7 @@ async fn rdbms_postgres_cancelled_transaction_statement_then_commit(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     use golem_common::model::PromiseId;
-    let scenario = "cancelled-transaction-statement";
+    let scenario = "transaction-end-before-child-repair";
     let (context, executor, component, worker, agent, pool, table) =
         cancellation_fixture(last_unique_id, deps, postgres, host_api_tests, scenario).await?;
     let mut lock = pool.begin().await?;
@@ -2317,7 +2299,7 @@ async fn rdbms_postgres_cancelled_transaction_statement_then_commit(
                 .invoke_and_await_agent(
                     &component,
                     &agent,
-                    "postgres_cancelled_transaction_statement",
+                    "postgres_transaction_commit_before_child_completion",
                     input,
                 )
                 .await
@@ -2338,43 +2320,69 @@ async fn rdbms_postgres_cancelled_transaction_statement_then_commit(
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let child = starts_of(&oplog, "db-transaction::execute")[1];
+    let (child_ended, release_child) = executor.gate_oplog_function_end_at(
+        &worker.agent_id,
+        HostFunctionName::RdbmsPostgresDbTransactionExecute,
+        child,
+        true,
+    );
+    lock.commit().await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the dispatched statement reaches its refused End append",
+        child_ended,
+    )
+    .await??;
     executor
         .complete_promise(&context.default_environment_id, &gate, vec![])
         .await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        // The worker waits on its blocked statement, so nothing else commits the oplog buffer.
-        executor.commit_oplog(&worker.agent_id).await?;
-        let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let starts = starts_of(&oplog, "db-transaction::execute");
-        if is_cancelled(&oplog, starts[1]) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the dropped statement is cancelled\n{}",
-            describe_calls(&oplog)
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    lock.commit().await?;
+    let transaction_end = within(
+        SETTLE_TIMEOUT,
+        "the transaction ends before its child",
+        async {
+            loop {
+                executor.commit_oplog(&worker.agent_id).await?;
+                let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+                let begin = starts_of(&oplog, TRANSACTION_SCOPE)[0];
+                if let Some(end) = end_of(&oplog, begin) {
+                    assert!(!has_end(&oplog, child), "the child End was not accepted");
+                    return Ok::<_, anyhow::Error>(end);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        },
+    )
+    .await??;
+    release_child
+        .send(())
+        .expect("the child End is still waiting");
     let outcome = tokio::time::timeout(Duration::from_secs(60), invocation)
         .await???
         .into_typed::<Result<String, String>>()?;
-    assert_eq!(outcome, Ok(String::new()));
+    assert_eq!(outcome, Ok("resource-lost".to_string()));
 
     let check = |oplog: &[PublicOplogEntryWithIndex]| {
         let calls = describe_calls(oplog);
         let starts = starts_of(oplog, "db-transaction::execute");
         assert_eq!(starts.len(), 3, "{calls}");
         let cancelled = starts.iter().filter(|s| is_cancelled(oplog, **s)).count();
-        assert_eq!(cancelled, 1, "exactly one Cancelled\n{calls}");
-        assert!(is_cancelled(oplog, starts[1]), "{calls}");
-        assert!(!has_end(oplog, starts[1]), "{calls}");
+        assert_eq!(
+            cancelled, 0,
+            "no dispatched statement is Cancelled\n{calls}"
+        );
+        assert!(has_end(oplog, starts[1]), "{calls}");
+        assert!(
+            end_of(oplog, starts[1]).unwrap() > transaction_end,
+            "{calls}"
+        );
         assert_eq!(scope_terminals(oplog), vec![1], "{calls}");
     };
     check(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?);
-    assert_eq!(inserted_ids(&pool, &table).await?, vec![1]);
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2]);
 
     drop(executor);
     let executor = start(deps, &context).await?;
@@ -2382,20 +2390,21 @@ async fn rdbms_postgres_cancelled_transaction_statement_then_commit(
         .invoke_and_await_agent(&component, &agent, "check", data_value!())
         .await?;
     check(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?);
-    assert_eq!(inserted_ids(&pool, &table).await?, vec![1]);
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2]);
     sqlx::query(&format!("DROP TABLE {table}"))
         .execute(&pool)
         .await?;
     Ok(())
 }
 
-/// Three connection statements: A blocks on an advisory lock the test holds, B and C wait
-/// behind it. The guest drops B and makes no other durable call, so B's `Cancelled` stays queued
-/// until A's terminal records it: by the time C's `End` is appended, the committed oplog holds
-/// `Cancelled(B)`. After a restart, replay never runs B.
+/// Three pool statements share one connection resource. B and C finish while A is blocked;
+/// dropping B's future does not undo its already dispatched database effect. Its host
+/// completion may already have reached the guest before the Rust future is dropped.
 #[test]
 #[test_r::timeout("120s")]
-async fn rdbms_postgres_cancelled_statement_is_durable_before_the_next_effect(
+async fn rdbms_postgres_dropped_pool_statement_does_not_wait_for_its_sibling(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     postgres: &DockerPostgresRdb,
@@ -2403,7 +2412,6 @@ async fn rdbms_postgres_cancelled_statement_is_durable_before_the_next_effect(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     use golem_common::model::PromiseId;
-    use golem_common::model::oplog::host_functions::HostFunctionName;
     let scenario = "cancelled-connection-statement";
     let (context, executor, component, worker, agent, pool, table) =
         cancellation_fixture(last_unique_id, deps, postgres, host_api_tests, scenario).await?;
@@ -2453,13 +2461,20 @@ async fn rdbms_postgres_cancelled_statement_is_durable_before_the_next_effect(
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    let (dropped, next) = (executes[1], executes[2]);
-    let (entered, release) = executor.gate_oplog_function_end_at(
-        &worker.agent_id,
-        HostFunctionName::RdbmsPostgresDbConnectionExecute,
-        next,
-        false,
-    );
+    let dropped = executes[1];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut ids = inserted_ids(&pool, &table).await?;
+        ids.sort_unstable();
+        if ids == vec![2, 3] {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "B and C finish while A is blocked: {ids:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     executor
         .complete_promise(&context.default_environment_id, &gate, vec![])
         .await?;
@@ -2474,7 +2489,7 @@ async fn rdbms_postgres_cancelled_statement_is_durable_before_the_next_effect(
         if logged {
             assert!(
                 !is_cancelled(&oplog, dropped),
-                "the Cancelled stays queued while A holds the turn\n{}",
+                "a dispatched statement is not cancelled\n{}",
                 describe_calls(&oplog)
             );
             break;
@@ -2485,20 +2500,11 @@ async fn rdbms_postgres_cancelled_statement_is_durable_before_the_next_effect(
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    lock.commit().await?;
-
-    tokio::time::timeout(Duration::from_secs(30), entered)
-        .await
-        .expect("the next statement reaches its End in time")
-        .expect("the next statement reaches its End");
-    assert_eq!(inserted_ids(&pool, &table).await?, vec![3]);
-    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     assert!(
-        is_cancelled(&oplog, dropped),
-        "Cancelled is committed before the next statement's End is appended\n{}",
-        describe_calls(&oplog)
+        !invocation.is_finished(),
+        "A still waits on the database lock"
     );
-    release.send(()).expect("the End is still waiting");
+    lock.commit().await?;
     let outcome = tokio::time::timeout(Duration::from_secs(60), invocation)
         .await???
         .into_typed::<Result<String, String>>()?;
@@ -2509,23 +2515,31 @@ async fn rdbms_postgres_cancelled_statement_is_durable_before_the_next_effect(
     executor
         .invoke_and_await_agent(&component, &agent, "check", data_value!())
         .await?;
-    assert_eq!(inserted_ids(&pool, &table).await?, vec![3], "B never runs");
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![2, 3], "replay repeats neither effect");
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert!(!has_end(&oplog, dropped), "{}", describe_calls(&oplog));
+    assert!(has_end(&oplog, dropped), "{}", describe_calls(&oplog));
+    let consumption_markers = oplog
+        .iter()
+        .filter(|entry| match &entry.entry {
+            PublicOplogEntry::CompletionDelivered(delivered) => delivered.start_index == dropped,
+            PublicOplogEntry::CompletionDiscarded(discarded) => discarded.start_index == dropped,
+            _ => false,
+        })
+        .count();
+    assert_eq!(consumption_markers, 1, "{}", describe_calls(&oplog));
     sqlx::query(&format!("DROP TABLE {table}"))
         .execute(&pool)
         .await?;
     Ok(())
 }
 
-/// A transaction's result stream holds the turn; B and C wait behind it. The guest drops B and
-/// then the stream, which gives the turn up without recording anything, so only C can make B's
-/// queued `Cancelled` durable. C does that at its turn: while C waits in the database for an
-/// advisory lock the test holds, the committed oplog already holds `Cancelled(B)`. After a
-/// restart, replay never runs B.
+/// A statement issued behind a native cursor executes once the cursor is released. Dropping
+/// its pending completion at a gated End preserves its effect and later replay.
 #[test]
 #[test_r::timeout("120s")]
-async fn rdbms_postgres_cancelled_statement_behind_stream_is_durable_before_the_next_effect(
+async fn rdbms_postgres_dropped_statement_behind_stream_completes_and_replays(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     postgres: &DockerPostgresRdb,
@@ -2546,6 +2560,10 @@ async fn rdbms_postgres_cancelled_statement_behind_stream_is_durable_before_the_
         .invoke_and_await_agent(&component, &agent, "create_gate", data_value!())
         .await?
         .into_typed()?;
+    let drop_statement: PromiseId = executor
+        .invoke_and_await_agent(&component, &agent, "create_gate", data_value!())
+        .await?
+        .into_typed()?;
     let invocation = {
         let executor = executor.clone();
         let component = component.clone();
@@ -2553,7 +2571,8 @@ async fn rdbms_postgres_cancelled_statement_behind_stream_is_durable_before_the_
         let input = data_value!(
             postgres.public_connection_string(),
             table.clone(),
-            gate.clone()
+            gate.clone(),
+            drop_statement.clone()
         );
         tokio::spawn(async move {
             executor
@@ -2572,19 +2591,34 @@ async fn rdbms_postgres_cancelled_statement_behind_stream_is_durable_before_the_
         executor.commit_oplog(&worker.agent_id).await?;
         let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
         let executes = starts_of(&oplog, "db-transaction::execute");
-        if executes.len() == 3 {
+        if executes.len() == 2 {
             break executes;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the three transaction statements start\n{}",
+            "the cursor and waiting statement start\n{}",
             describe_calls(&oplog)
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    let (dropped, next) = (executes[1], executes[2]);
+    let dropped = executes[1];
+    let (child_ended, release_child) = executor.gate_oplog_function_end_at(
+        &worker.agent_id,
+        HostFunctionName::RdbmsPostgresDbTransactionExecute,
+        dropped,
+        false,
+    );
     executor
         .complete_promise(&context.default_environment_id, &gate, vec![])
+        .await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the insert executes after cursor release",
+        child_ended,
+    )
+    .await??;
+    executor
+        .complete_promise(&context.default_environment_id, &drop_statement, vec![])
         .await?;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -2606,35 +2640,40 @@ async fn rdbms_postgres_cancelled_statement_behind_stream_is_durable_before_the_
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let next = starts_of(&oplog, "db-transaction::execute")[2];
     assert!(
-        is_cancelled(&oplog, dropped) && !has_end(&oplog, next),
-        "Cancelled is committed before the next statement takes effect\n{}",
+        !is_cancelled(&oplog, dropped) && !has_end(&oplog, next),
+        "the dispatched call is not cancelled while its sibling waits\n{}",
         describe_calls(&oplog)
     );
+    release_child.send(()).expect("the child End is waiting");
     lock.commit().await?;
     let outcome = tokio::time::timeout(Duration::from_secs(60), invocation)
         .await???
         .into_typed::<Result<String, String>>()?;
     assert_eq!(outcome, Ok(String::new()));
-    assert_eq!(inserted_ids(&pool, &table).await?, vec![1, 3]);
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2, 3]);
 
     drop(executor);
     let executor = start(deps, &context).await?;
     executor
         .invoke_and_await_agent(&component, &agent, "check", data_value!())
         .await?;
-    assert_eq!(
-        inserted_ids(&pool, &table).await?,
-        vec![1, 3],
-        "B never runs"
-    );
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2, 3], "replay repeats no effect");
     let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
     let cancelled = oplog
         .iter()
         .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == dropped))
         .count();
     assert!(
-        cancelled == 1 && !has_end(&oplog, dropped) && has_end(&oplog, next),
+        cancelled == 0
+            && has_end(&oplog, dropped)
+            && is_discarded(&oplog, dropped)
+            && has_end(&oplog, next),
         "{}",
         describe_calls(&oplog)
     );

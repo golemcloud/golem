@@ -243,21 +243,31 @@ where
     T: RdbmsType + 'static,
     dyn RdbmsService: RdbmsTypeService<T>,
 {
-    // The guest does not wait for the drop: a result stream of this transaction can hold the turn
-    // until the guest drops it. The task waits behind the statements that the lane already runs,
-    // so a dispatched commit, rollback or statement finishes, and its `End` is appended, before
-    // the drop reads the transaction's state. The entry stays in the table until then, so its
-    // handle is not reused and trapped-Store cleanup still finds its open protocol.
-    let (ticket, begin, activity) = store.with(|mut access| {
+    // Do not block guest cursor release while rollback waits for the native connection.
+    // An explicitly selected closer retains its entry until its task finishes, so trapped
+    // Store cleanup can still find the protocol after that task is cancelled.
+    let selected = store.with(|mut access| {
         let ctx = get_ctx(access.data_mut());
         ctx.observe_function_call(T::durability_transaction_interface(), "drop");
         let tx = ctx.table().get(&resource)?;
-        let (ticket, begin) = (tx.lane.ticket(), tx.begin_index);
-        Ok::<_, anyhow::Error>((ticket, begin, ctx.tail_work_tracker().activity()))
+        if tx.terminal.set(TransactionTerminal::Drop).is_err() {
+            tx.dropped.store(true, std::sync::atomic::Ordering::Release);
+            if matches!(tx.state, RdbmsTransactionState::Closed(_)) {
+                ctx.table()
+                    .delete(Resource::<RdbmsTransactionEntry<T>>::new_own(
+                        resource.rep(),
+                    ))?;
+            }
+            return Ok::<_, anyhow::Error>(None);
+        }
+        Ok(Some((tx.begin_index, ctx.tail_work_tracker().activity())))
     })?;
+    let Some((begin, activity)) = selected else {
+        return Ok(());
+    };
     store
         .spawn(async move |store| {
-            drop_transaction_at_turn(store, get_ctx, resource, ticket, activity)
+            finish_drop_transaction(store, get_ctx, resource, activity)
                 .await
                 .map_err(|error| {
                     mark_durable_call_trap_context(
@@ -276,11 +286,10 @@ where
     Ok(())
 }
 
-async fn drop_transaction_at_turn<U, D, Ctx, T>(
+async fn finish_drop_transaction<U, D, Ctx, T>(
     store: &Accessor<U, D>,
     get_ctx: fn(&mut U) -> &mut DurableWorkerCtx<Ctx>,
     resource: Resource<RdbmsTransactionEntry<T>>,
-    ticket: lane::LaneTicket,
     activity: TailActivity,
 ) -> anyhow::Result<()>
 where
@@ -290,12 +299,6 @@ where
     T: RdbmsType + 'static,
     dyn RdbmsService: RdbmsTypeService<T>,
 {
-    let turn = ticket.ready().await;
-    if let Err(error) = super::access::record_queued_drops(store, get_ctx, false).await {
-        // The failure traps the Store; the lane stays closed until then.
-        std::mem::forget(turn);
-        return Err(error);
-    }
     let (tx, protocol, suppressed) = store.with(|mut access| {
         let ctx = get_ctx(access.data_mut());
         let tx = ctx.table().delete(resource)?;
@@ -406,7 +409,6 @@ where
         suppressed,
         get_ctx,
         activity,
-        turn,
     };
     task.finish(store).await
 }
@@ -418,8 +420,6 @@ struct TransactionDrop<U, Ctx: WorkerCtx, T: RdbmsType + 'static> {
     suppressed: bool,
     get_ctx: fn(&mut U) -> &mut DurableWorkerCtx<Ctx>,
     activity: TailActivity,
-    /// The transaction's turn, held until the terminal is recorded.
-    turn: lane::LaneLease,
 }
 
 impl<U, Ctx, T> TransactionDrop<U, Ctx, T>
@@ -437,7 +437,6 @@ where
             suppressed,
             get_ctx,
             activity,
-            turn,
         } = self;
         let begin = tx.begin_index;
         let (replay_state, oplog, worker, service, agent_id) = store.with(|mut access| {
@@ -472,8 +471,6 @@ where
                 }
             }
         }
-        // No statement `End` of the transaction follows its terminal.
-        let _turn = turn;
         let confirmed = replay_state
             .transaction_marker(begin, |e| e.is_rolled_back_remote_transaction(begin))
             .is_some();

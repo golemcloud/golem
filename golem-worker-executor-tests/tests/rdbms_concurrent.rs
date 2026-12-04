@@ -482,7 +482,8 @@ impl Database {
     async fn await_inserted(&self, table: &str, ids: &[i32]) -> anyhow::Result<()> {
         let deadline = tokio::time::Instant::now() + SETTLE;
         loop {
-            let actual = self.inserted_ids(table).await?;
+            let mut actual = self.inserted_ids(table).await?;
+            actual.sort_unstable();
             if actual == ids {
                 return Ok(());
             }
@@ -678,10 +679,10 @@ async fn independent_connections(fixture: Fixture) -> anyhow::Result<()> {
     fixture.finish().await
 }
 
-/// Three statements on one connection or one transaction, issued before any is awaited, run in
-/// issue order, each once: the second and third do not reach the database while the first one
-/// is blocked.
-async fn statements_run_in_issue_order(fixture: Fixture, scenario: &str) -> anyhow::Result<()> {
+/// Independent statements on one connection complete while the first is blocked. Concurrent
+/// statements on one transaction all succeed through the adapter mutex. Neither case requires
+/// issue ordering, and each statement has its effect exactly once.
+async fn concurrent_statements(fixture: Fixture, scenario: &str) -> anyhow::Result<()> {
     let Fixture {
         ref database,
         ref table,
@@ -691,17 +692,18 @@ async fn statements_run_in_issue_order(fixture: Fixture, scenario: &str) -> anyh
     let invocation = fixture.spawn_scenario(scenario);
     database.await_lock_waiter(table).await?;
 
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(
-        database.inserted_ids(table).await?,
-        Vec::<i32>::new(),
-        "{scenario}: the queued statements wait for the blocked one"
-    );
-    assert_eq!(
-        database.lock_waiters(table).await?,
-        1,
-        "{scenario}: only the first statement reached the database"
-    );
+    let expected = if scenario == "connection-statements" {
+        // The guest inserts 4 only after it has awaited both independent statements.
+        database.await_inserted(table, &[2, 3, 4]).await?;
+        assert!(
+            !invocation.is_finished(),
+            "the first statement is still blocked when the independent statements complete"
+        );
+        assert_eq!(database.lock_waiters(table).await?, 1);
+        vec![2, 3, 4]
+    } else {
+        vec![2, 3]
+    };
 
     lock.release().await?;
     assert_eq!(
@@ -709,7 +711,9 @@ async fn statements_run_in_issue_order(fixture: Fixture, scenario: &str) -> anyh
         Ok("Ok(1);Ok(1);Ok(1)".to_string()),
         "{scenario}: every statement succeeds, without a busy error"
     );
-    assert_eq!(database.inserted_ids(table).await?, vec![2, 3]);
+    let mut actual = database.inserted_ids(table).await?;
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
     assert_eq!(database.lock_updates(table).await?, 1);
     fixture.finish().await
 }
@@ -1015,32 +1019,32 @@ async fn rdbms_postgres_independent_connections(
 
 #[test]
 #[timeout("300s")]
-async fn rdbms_postgres_connection_statements_run_in_issue_order(
+async fn rdbms_postgres_connection_statements_complete_while_first_blocked(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     postgres: &DockerPostgresRdb,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    statements_run_in_issue_order(
+    concurrent_statements(
         postgres_database_fixture(last_unique_id, deps, host_api_tests, postgres).await?,
-        "connection-order",
+        "connection-statements",
     )
     .await
 }
 
 #[test]
 #[timeout("300s")]
-async fn rdbms_postgres_transaction_statements_run_in_issue_order(
+async fn rdbms_postgres_transaction_statements_succeed_once(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     postgres: &DockerPostgresRdb,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    statements_run_in_issue_order(
+    concurrent_statements(
         postgres_database_fixture(last_unique_id, deps, host_api_tests, postgres).await?,
-        "transaction-order",
+        "transaction-statements",
     )
     .await
 }
@@ -1107,32 +1111,32 @@ async fn rdbms_mysql_independent_connections(
 
 #[test]
 #[timeout("300s")]
-async fn rdbms_mysql_connection_statements_run_in_issue_order(
+async fn rdbms_mysql_connection_statements_complete_while_first_blocked(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     mysql: &DockerMysqlRdb,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    statements_run_in_issue_order(
+    concurrent_statements(
         mysql_database_fixture(last_unique_id, deps, host_api_tests, mysql).await?,
-        "connection-order",
+        "connection-statements",
     )
     .await
 }
 
 #[test]
 #[timeout("300s")]
-async fn rdbms_mysql_transaction_statements_run_in_issue_order(
+async fn rdbms_mysql_transaction_statements_succeed_once(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     mysql: &DockerMysqlRdb,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    statements_run_in_issue_order(
+    concurrent_statements(
         mysql_database_fixture(last_unique_id, deps, host_api_tests, mysql).await?,
-        "transaction-order",
+        "transaction-statements",
     )
     .await
 }
@@ -1209,32 +1213,32 @@ async fn rdbms_ignite_independent_connections(
 
 #[test]
 #[timeout("300s")]
-async fn rdbms_ignite_connection_statements_run_in_issue_order(
+async fn rdbms_ignite_connection_statements_complete_while_first_blocked(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     ignite: &DockerIgniteRdb,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    statements_run_in_issue_order(
+    concurrent_statements(
         ignite_database_fixture(last_unique_id, deps, host_api_tests, ignite).await?,
-        "connection-order",
+        "connection-statements",
     )
     .await
 }
 
 #[test]
 #[timeout("300s")]
-async fn rdbms_ignite_transaction_statements_run_in_issue_order(
+async fn rdbms_ignite_transaction_statements_succeed_once(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     ignite: &DockerIgniteRdb,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    statements_run_in_issue_order(
+    concurrent_statements(
         ignite_database_fixture(last_unique_id, deps, host_api_tests, ignite).await?,
-        "transaction-order",
+        "transaction-statements",
     )
     .await
 }

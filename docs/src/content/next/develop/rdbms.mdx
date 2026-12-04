@@ -1379,17 +1379,21 @@ run several of them at once, for example on two connections with `Promise.all`, 
 calls continue while a query waits for the database. Concurrent invocations of a
 non-serial agent also run their database calls side by side.
 
-Each connection, each transaction and each result stream keeps its own queue:
+Pool calls on one connection handle may overlap. Overlapping operations have no issue-order
+guarantee. Await each operation before starting the next when order matters.
 
-- The operations of one connection, one transaction or one stream run one at a time, in the
-  order the agent issued them. A later statement waits for an earlier one on the same resource;
-  it does not fail with a "busy" error. Operations on different connections run in parallel.
-- Golem records the operations in this order, and replays them in the same order after a
-  restart.
-- If the agent drops a call while it waits in the queue, for example by abandoning the promise
-  or future, the statement never reaches the database, unless the agent restarts before Golem
-  records the drop: then Golem can run the statement when it recovers the agent. A call that the
-  database already runs is not stopped: it finishes, and its result is discarded.
+- Database adapters serialize transaction connection and cursor access. This does not impose
+  an issue order on overlapping operations.
+- Once Golem dispatches database work, it retains ownership until it records the result, even
+  if the agent discards the promise or future. Cancellation before dispatch follows the durable
+  async call policy. Cancellation does not guarantee withdrawal of SQL blocked in the driver
+  after dispatch, or that another operation records the cancellation before its own effect.
+- Commit, rollback and transaction drop select one closer. A later terminal call receives a
+  typed error. On PostgreSQL and MySQL, preparation for commit or rollback stops admission of
+  application statements under the connection lock; native finalization remains permitted.
+  Await all statements before closing a transaction. A transaction terminal can be recorded
+  before the result of a statement whose database work already finished; replay associates
+  each result with its own call, not with an issue-order queue.
 - On PostgreSQL and MySQL, a result stream opened on a transaction holds that transaction until
   the stream ends or the agent drops it. A later statement on the same transaction waits for it.
   Read or drop the stream before you issue the next statement of the transaction from the same

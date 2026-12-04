@@ -2312,6 +2312,7 @@ impl Streaming for StreamingImpl {
         }
         if let Some(arguments) = mode.strip_prefix("rdbms-drop-trap:") {
             use golem_rust::bindings::golem::rdbms::postgres::DbConnection;
+            let (behavior, arguments) = arguments.split_once('|').expect("behavior and database");
             let (address, table) = arguments.split_once('|').expect("database and table");
             let connection = DbConnection::open(address.to_string())
                 .await
@@ -2328,6 +2329,47 @@ impl Streaming for StreamingImpl {
                 .await
                 .expect("insert uncommitted row");
             let schedule = unsafe { std::ptr::read_volatile(&DISPOSAL_SCHEDULE[24]) };
+            let cursor = if behavior.starts_with("cursor-") {
+                let cursor = transaction
+                    .query_stream("SELECT generate_series(1, 101)".to_string(), vec![])
+                    .await
+                    .expect("open transaction cursor larger than one batch");
+                let first = cursor
+                    .get_next()
+                    .await
+                    .expect("read first cursor batch")
+                    .expect("nonempty cursor");
+                assert_eq!(first.len(), 2, "configured cursor batch size");
+                Some(cursor)
+            } else {
+                assert_eq!(behavior, "drop");
+                None
+            };
+            if behavior == "cursor-commit" {
+                let mut commit = Box::pin(transaction.commit());
+                std::future::poll_fn(|cx| {
+                    assert!(commit.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                if schedule == b'1' {
+                    drop(commit);
+                } else {
+                    std::mem::forget(commit);
+                }
+                connection
+                    .query("SELECT 1".to_string(), vec![])
+                    .await
+                    .expect("recorded query after selecting commit");
+                // Keep the SQLx cursor's transaction mutex held until trapped Store cleanup.
+                std::mem::forget(cursor);
+                stdout
+                    .write(b"transaction-ready".to_vec())
+                    .await
+                    .expect("ready marker");
+                stdout.finish().await.expect("finish ready marker");
+                panic!("selected commit blocked on cursor followed by isolated tool trap");
+            }
             let mut transaction = Some(transaction);
             if schedule == b'1' {
                 drop(transaction.take());
@@ -2338,7 +2380,12 @@ impl Streaming for StreamingImpl {
                 .expect("intervening recorded query");
             // The live trapped Store owns the handle until disposal. Replay can collect it
             // earlier, but must retain the same rollback terminal through Store destruction.
-            std::mem::forget(transaction);
+            std::mem::forget((transaction, cursor));
+            stdout
+                .write(b"transaction-ready".to_vec())
+                .await
+                .expect("ready marker");
+            stdout.finish().await.expect("finish ready marker");
             panic!("transaction drop followed by isolated tool trap");
         }
         if mode.starts_with("http-") {

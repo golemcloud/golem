@@ -70,7 +70,4 @@ describes a different client path, not this thin-client API.
 
 ## Concurrency
 
-Statements on one connection or one transaction run one at a time, in the order the
-agent issued them: a later statement waits for the earlier ones, it does not fail.
-Statements on different connections run in parallel, so open one connection per
-independent unit of work when you want to run them concurrently.
+Pool calls on one connection handle may overlap. Overlapping operations have no issue-order guarantee; await each operation before starting the next when order matters. The database adapter serializes transaction access. On Ignite, another statement on the transaction can run between two stream reads.

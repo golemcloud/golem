@@ -355,6 +355,7 @@ pub(crate) async fn begin_transaction_function<Ctx: WorkerCtx, Tx>(
 }
 
 /// The recorded terminal of a transaction, and how its result reached the guest.
+#[derive(Clone)]
 pub(crate) struct ReplayedTerminal {
     pub outcome: golem_common::model::oplog::payload::types::SerializableRdbmsTransactionTerminal,
     /// `None` when the guest discarded the result of the terminal.
@@ -365,54 +366,119 @@ pub(crate) async fn replay_transaction_terminal<Ctx: WorkerCtx>(
     access: &mut impl concurrent::DurableContext<Ctx>,
     begin_index: OplogIndex,
 ) -> anyhow::Result<Option<ReplayedTerminal>> {
-    let Some((handle, replay_state, oplog)) = access.with_ctx(|ctx| {
-        ctx.state
-            .take_transaction_replay_handle(begin_index)
-            .map(|handle| {
-                (
-                    handle,
-                    ctx.state.replay_state.clone(),
-                    ctx.state.oplog.clone(),
-                )
+    replay_transaction_terminal_retained(access, begin_index, &Default::default()).await
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SharedTransactionError(Arc<anyhow::Error>);
+
+impl std::fmt::Display for SharedTransactionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for SharedTransactionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref().as_ref())
+    }
+}
+
+pub(super) type TransactionFuture<T> =
+    futures::future::Shared<futures::future::BoxFuture<'static, Result<T, SharedTransactionError>>>;
+
+pub(super) fn retain_transaction_future<T: Clone + Send + 'static>(
+    begin: OplogIndex,
+    future: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+) -> TransactionFuture<T> {
+    use futures::FutureExt;
+    future
+        .map(move |result| {
+            result.map_err(|error| {
+                SharedTransactionError(Arc::new(durability::mark_durable_call_trap_context(
+                    error,
+                    durability::DurableCallTrapContext { retry_from: begin },
+                )))
             })
-    }) else {
-        return Ok(None);
+        })
+        .boxed()
+        .shared()
+}
+
+/// Owned waits survive disposal of the accessor task in the retained resource table.
+#[derive(Default)]
+pub(super) struct TransactionTerminalProgress {
+    resolution: std::sync::Mutex<Option<TransactionFuture<Option<ReplayedTerminal>>>>,
+    recording: std::sync::Mutex<Option<TransactionFuture<()>>>,
+    delivery: Arc<std::sync::Mutex<Option<concurrent::CompletionDelivery>>>,
+}
+
+pub(super) async fn replay_transaction_terminal_retained<Ctx: WorkerCtx>(
+    access: &mut impl concurrent::DurableContext<Ctx>,
+    begin_index: OplogIndex,
+    progress: &TransactionTerminalProgress,
+) -> anyhow::Result<Option<ReplayedTerminal>> {
+    let retained = progress.resolution.lock().unwrap().clone();
+    let resolution = if let Some(retained) = retained {
+        retained
+    } else {
+        let Some((handle, replay_state, oplog)) = access.with_ctx(|ctx| {
+            ctx.state
+                .take_transaction_replay_handle(begin_index)
+                .map(|handle| {
+                    (
+                        handle,
+                        ctx.state.replay_state.clone(),
+                        ctx.state.oplog.clone(),
+                    )
+                })
+        }) else {
+            return Ok(None);
+        };
+        let resolution = retain_transaction_future(begin_index, async move {
+            let (response, delivery) = match replay_state.await_resolution_outcome(handle).await? {
+                concurrent::ResolutionOutcome::Resolved(concurrent::Resolution::Completed {
+                    response: Some(response),
+                    delivery_marker,
+                    ..
+                }) => (
+                    response,
+                    Some(delivery_marker.map_or(
+                        concurrent::ReplayDeliveryDisposition::AtReplayTail,
+                        concurrent::ReplayDeliveryDisposition::AtMarker,
+                    )),
+                ),
+                concurrent::ResolutionOutcome::Resolved(
+                    concurrent::Resolution::CompletedButDiscarded {
+                        response: Some(response),
+                        ..
+                    },
+                ) => (response, None),
+                concurrent::ResolutionOutcome::Incomplete => return Ok(None),
+                _ => return Err(anyhow!("Invalid transaction scope terminal")),
+            };
+            let response = oplog
+                .download_payload(response)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let golem_common::model::oplog::HostResponse::GolemRdbmsTransactionTerminal(response) =
+                response
+            else {
+                return Err(anyhow!("Invalid transaction terminal response"));
+            };
+            Ok(Some(ReplayedTerminal {
+                outcome: response.outcome,
+                delivery,
+            }))
+        });
+        *progress.resolution.lock().unwrap() = Some(resolution.clone());
+        resolution
     };
-    let (response, delivery) = match replay_state.await_resolution_outcome(handle).await? {
-        concurrent::ResolutionOutcome::Resolved(concurrent::Resolution::Completed {
-            response: Some(response),
-            delivery_marker,
-            ..
-        }) => (
-            response,
-            Some(delivery_marker.map_or(
-                concurrent::ReplayDeliveryDisposition::AtReplayTail,
-                concurrent::ReplayDeliveryDisposition::AtMarker,
-            )),
-        ),
-        concurrent::ResolutionOutcome::Resolved(
-            concurrent::Resolution::CompletedButDiscarded {
-                response: Some(response),
-                ..
-            },
-        ) => (response, None),
-        concurrent::ResolutionOutcome::Incomplete => return Ok(None),
-        _ => return Err(anyhow!("Invalid transaction scope terminal")),
-    };
-    let response = oplog
-        .download_payload(response)
-        .await
-        .map_err(anyhow::Error::msg)?;
-    let golem_common::model::oplog::HostResponse::GolemRdbmsTransactionTerminal(response) =
-        response
-    else {
-        return Err(anyhow!("Invalid transaction terminal response"));
-    };
-    access.with_ctx(|ctx| ctx.state.close_transaction_protocol(begin_index))?;
-    Ok(Some(ReplayedTerminal {
-        outcome: response.outcome,
-        delivery,
-    }))
+    let replayed = resolution.await?;
+    if replayed.is_some() {
+        access.with_ctx(|ctx| ctx.state.close_transaction_protocol(begin_index))?;
+    }
+    Ok(replayed)
 }
 
 /// Records the terminal of the transaction begun at `begin_index`. With `deliver`, the guest
@@ -423,6 +489,25 @@ pub(crate) async fn finish_transaction_terminal<Ctx: WorkerCtx>(
     outcome: golem_common::model::oplog::payload::types::SerializableRdbmsTransactionTerminal,
     marker: Option<OplogEntry>,
     deliver: bool,
+) -> anyhow::Result<Option<concurrent::CompletionDelivery>> {
+    finish_transaction_terminal_retained(
+        access,
+        begin_index,
+        outcome,
+        marker,
+        deliver,
+        &Default::default(),
+    )
+    .await
+}
+
+pub(super) async fn finish_transaction_terminal_retained<Ctx: WorkerCtx>(
+    access: &mut impl concurrent::DurableContext<Ctx>,
+    begin_index: OplogIndex,
+    outcome: golem_common::model::oplog::payload::types::SerializableRdbmsTransactionTerminal,
+    marker: Option<OplogEntry>,
+    deliver: bool,
+    progress: &TransactionTerminalProgress,
 ) -> anyhow::Result<Option<concurrent::CompletionDelivery>> {
     let (suppressed, live, oplog, worker) = access.with_ctx(|ctx| {
         (
@@ -438,47 +523,72 @@ pub(crate) async fn finish_transaction_terminal<Ctx: WorkerCtx>(
     if !live {
         access.publish_direct_replay_tail(begin_index).await?;
     }
-    let delivery =
-        if deliver {
-            let end = transaction_terminal_end(oplog.as_ref(), begin_index, outcome).await?;
-            if let Some(marker) = marker {
-                oplog.add(marker).await?;
+    let retained = progress.recording.lock().unwrap().clone();
+    let recording = if let Some(retained) = retained {
+        retained
+    } else {
+        let delivery = deliver.then(|| {
+            access.with_ctx(|ctx| durability::custom_completion_delivery(ctx, begin_index, None))
+        });
+        let retained_delivery = progress.delivery.clone();
+        let commit_owner = worker.clone();
+        let recording = retain_transaction_future(begin_index, async move {
+            let worker = commit_owner;
+            if let Some(mut delivery) = delivery {
+                let accepted = async {
+                    let end =
+                        transaction_terminal_end(oplog.as_ref(), begin_index, outcome).await?;
+                    if let Some(marker) = marker {
+                        oplog.add(marker).await?;
+                    }
+                    let recording = worker.runtime_append_tasks().register().ok_or(
+                        WorkerExecutorError::Interrupted {
+                            kind: InterruptKind::Restart,
+                        },
+                    )?;
+                    let commit_worker = worker.clone();
+                    let (handoff, terminal) = concurrent::prepare_access_terminal_effect(
+                        &worker.tasks,
+                        recording,
+                        async move {
+                            commit_worker
+                                .commit_oplog_and_update_state(CommitLevel::Always)
+                                .await?;
+                            Ok(())
+                        },
+                        |(), _| {},
+                        |_| async {},
+                    )?;
+                    let append = oplog.enqueue_add(end);
+                    assert!(handoff.send(((), append)).is_ok());
+                    Ok::<_, anyhow::Error>(terminal)
+                }
+                .await;
+                let terminal = match accepted {
+                    Ok(terminal) => terminal,
+                    Err(error) => {
+                        delivery.suppress();
+                        return Err(error);
+                    }
+                };
+                delivery.wait_terminal(terminal).await?;
+                *retained_delivery.lock().unwrap() = Some(delivery);
+            } else {
+                persist_transaction_terminal(
+                    oplog.as_ref(),
+                    worker.as_ref(),
+                    begin_index,
+                    outcome,
+                    marker,
+                )
+                .await?;
             }
-            let recording = worker.runtime_append_tasks().register().ok_or(
-                WorkerExecutorError::Interrupted {
-                    kind: InterruptKind::Restart,
-                },
-            )?;
-            let commit_worker = worker.clone();
-            let (handoff, terminal) = concurrent::prepare_access_terminal_effect(
-                &worker.tasks,
-                recording,
-                async move {
-                    commit_worker
-                        .commit_oplog_and_update_state(CommitLevel::Always)
-                        .await?;
-                    Ok(())
-                },
-                |(), _| {},
-                |_| async {},
-            )?;
-            let append = oplog.enqueue_add(end);
-            assert!(handoff.send(((), append)).is_ok());
-            let mut delivery = access
-                .with_ctx(|ctx| durability::custom_completion_delivery(ctx, begin_index, None));
-            delivery.wait_terminal(terminal).await?;
-            Some(delivery)
-        } else {
-            persist_transaction_terminal(
-                oplog.as_ref(),
-                worker.as_ref(),
-                begin_index,
-                outcome,
-                marker,
-            )
-            .await?;
-            None
-        };
+            Ok(())
+        });
+        *progress.recording.lock().unwrap() = Some(recording.clone());
+        recording
+    };
+    recording.await?;
     let checkpoint = access.with_ctx(|ctx| {
         ctx.state
             .close_transaction_protocol(begin_index)
@@ -487,16 +597,16 @@ pub(crate) async fn finish_transaction_terminal<Ctx: WorkerCtx>(
     if checkpoint {
         worker.checkpoint_status_mid_invocation().await;
     }
-    Ok(delivery)
+    Ok(progress.delivery.lock().unwrap().take())
 }
 
 /// Records, or checks in replay, the protocol marker that precedes a commit (`commit`) or a
 /// rollback of the transaction begun at `begin_index`.
-pub(crate) async fn prepare_transaction_terminal<Ctx: WorkerCtx>(
+pub(crate) fn prepare_transaction_terminal<Ctx: WorkerCtx>(
     access: &mut impl concurrent::DurableContext<Ctx>,
     begin_index: OplogIndex,
     commit: bool,
-) -> Result<(), WorkerExecutorError> {
+) -> futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>> {
     let (suppressed, live, oplog, worker, recorded) = access.with_ctx(|ctx| {
         (
             ctx.state.durability_is_suppressed(),
@@ -515,33 +625,35 @@ pub(crate) async fn prepare_transaction_terminal<Ctx: WorkerCtx>(
                 .is_some(),
         )
     });
-    if suppressed {
-        Ok(())
-    } else if live {
-        // There is some logic in the test code that intercepts oplogs adds for _just_ the oplog the is provided to the worker.
-        // make sure to write to the local oplog handle, but still commit to the parent for status consistency.
-        oplog
-            .add(if commit {
-                OplogEntry::pre_commit_remote_transaction(begin_index)
-            } else {
-                OplogEntry::pre_rollback_remote_transaction(begin_index)
-            })
-            .await?;
-        worker
-            .commit_oplog_and_update_state(CommitLevel::Always)
-            .await?;
-        Ok(())
-    } else if recorded {
-        Ok(())
-    } else if commit {
-        Err(WorkerExecutorError::runtime(
-            "Missing transaction pre-commit marker",
-        ))
-    } else {
-        Err(WorkerExecutorError::runtime(
-            "Missing transaction pre-rollback marker",
-        ))
-    }
+    Box::pin(async move {
+        if suppressed {
+            Ok(())
+        } else if live {
+            // There is some logic in the test code that intercepts oplogs adds for _just_ the oplog the is provided to the worker.
+            // make sure to write to the local oplog handle, but still commit to the parent for status consistency.
+            oplog
+                .add(if commit {
+                    OplogEntry::pre_commit_remote_transaction(begin_index)
+                } else {
+                    OplogEntry::pre_rollback_remote_transaction(begin_index)
+                })
+                .await?;
+            worker
+                .commit_oplog_and_update_state(CommitLevel::Always)
+                .await?;
+            Ok(())
+        } else if recorded {
+            Ok(())
+        } else if commit {
+            Err(WorkerExecutorError::runtime(
+                "Missing transaction pre-commit marker",
+            ))
+        } else {
+            Err(WorkerExecutorError::runtime(
+                "Missing transaction pre-rollback marker",
+            ))
+        }
+    })
 }
 
 /// The owner fields a `<scope:transaction>` `Start` records and its replay claim requires.

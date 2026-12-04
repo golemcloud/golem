@@ -104,19 +104,19 @@ pub trait RelationalDatabases {
         address: String,
         table: String,
     ) -> Result<String, String>;
-    /// Creates the promise that `postgres_cancelled_transaction_statement` waits on.
+    /// Creates a promise for the database concurrency scenarios.
     async fn create_gate(&self) -> golem_rust::PromiseId;
     /// A transaction statement waits behind a statement that blocks on the advisory lock
-    /// `hashtext(table)`. Once `gate` completes, the guest drops the waiting statement, runs a
-    /// connection statement, awaits the blocked one, inserts 1 and commits.
-    async fn postgres_cancelled_transaction_statement(
+    /// `hashtext(table)`. Once `gate` completes, the guest awaits the first statement, inserts
+    /// 1 and commits before awaiting the second statement's incomplete completion.
+    async fn postgres_transaction_commit_before_child_completion(
         &self,
         address: String,
         table: String,
         gate: golem_rust::PromiseId,
     ) -> Result<String, String>;
-    /// Three connection statements: one blocked on the advisory lock `hashtext(table)`, then
-    /// inserts of 2 and 3 waiting behind it. Once `gate` completes, the guest drops the insert
+    /// Three connection statements: one blocked on the advisory lock `hashtext(table)`, and
+    /// independent inserts of 2 and 3. Once `gate` completes, the guest drops the insert
     /// of 2, writes a line to stdout and awaits the other two, with no other durable call.
     async fn postgres_cancelled_connection_statement(
         &self,
@@ -124,15 +124,16 @@ pub trait RelationalDatabases {
         table: String,
         gate: golem_rust::PromiseId,
     ) -> Result<String, String>;
-    /// A transaction inserts 1 and opens a result stream, which holds the transaction's turn.
-    /// An insert of 2 and an insert of 3 that takes the advisory lock `hashtext(table)` wait
-    /// behind the stream. Once `gate` completes, the guest drops the insert of 2 and then the
-    /// stream, with no durable call in between, awaits the insert of 3 and commits.
+    /// A transaction inserts 1 and opens a result stream, which holds its native connection.
+    /// An insert of 2 waits behind the stream. The first gate releases the stream; the second
+    /// lets the guest drop the pending insert completion, insert 3 under an advisory lock,
+    /// and commit.
     async fn postgres_cancelled_statement_behind_stream(
         &self,
         address: String,
         table: String,
-        gate: golem_rust::PromiseId,
+        release_stream: golem_rust::PromiseId,
+        drop_statement: golem_rust::PromiseId,
     ) -> Result<String, String>;
 }
 
@@ -150,15 +151,18 @@ async fn issued<F: std::future::Future>(future: F) -> std::pin::Pin<Box<F>> {
 }
 
 /// Polls an import once, so the host issues it, and returns it.
-async fn started<F: std::future::Future + Unpin>(mut future: F) -> F {
+async fn started<F: std::future::Future + Unpin>(
+    mut future: F,
+) -> impl std::future::Future<Output = F::Output> {
     use std::future::poll_fn;
     use std::task::Poll;
-    poll_fn(|cx| {
-        let _ = std::pin::Pin::new(&mut future).poll(cx);
-        Poll::Ready(())
-    })
-    .await;
-    future
+    let result = poll_fn(|cx| Poll::Ready(std::pin::Pin::new(&mut future).poll(cx))).await;
+    async move {
+        match result {
+            Poll::Ready(result) => result,
+            Poll::Pending => future.await,
+        }
+    }
 }
 
 /// Issues a statement and returns it, still pending, once the database runs it. The observer
@@ -616,7 +620,28 @@ impl RelationalDatabases for RelationalDatabasesImpl {
             .map_err(error)?;
         let observer = PostgresDbConnection::open(address).await.map_err(error)?;
         let outcome = match scenario.as_str() {
-            // The commit is the lane's head, so the host dispatches it when it is issued.
+            "commit-then-rollback" | "rollback-then-commit" => {
+                let transaction = connection.begin_transaction().await.map_err(error)?;
+                transaction
+                    .execute(insert(1), vec![])
+                    .await
+                    .map_err(error)?;
+                if scenario == "commit-then-rollback" {
+                    let selected = started(Box::pin(transaction.commit())).await;
+                    if !matches!(transaction.rollback().await, Err(PostgresDbError::Other(_))) {
+                        return Err("the second terminal was not refused".to_string());
+                    }
+                    selected.await.map_err(error)?;
+                } else {
+                    let selected = started(Box::pin(transaction.rollback())).await;
+                    if !matches!(transaction.commit().await, Err(PostgresDbError::Other(_))) {
+                        return Err("the second terminal was not refused".to_string());
+                    }
+                    selected.await.map_err(error)?;
+                }
+                String::new()
+            }
+            // The Store retains a selected commit when the guest drops its future.
             "commit-dropped" => {
                 let transaction = connection.begin_transaction().await.map_err(error)?;
                 transaction
@@ -652,18 +677,32 @@ impl RelationalDatabases for RelationalDatabasesImpl {
                 drop(connection);
                 String::new()
             }
-            // The insert waits behind the slow statement, so dropping it cancels it.
+            // Dispatched pool statements do not wait for a sibling call on this resource.
             "waiting-dropped" => {
                 let first =
                     issued(connection.execute("SELECT pg_sleep(1)".to_string(), vec![])).await;
-                drop(issued(connection.execute(insert(1), vec![])).await);
+                drop(
+                    running(
+                        connection.execute(slow_insert(1), vec![]),
+                        &observer,
+                        &table,
+                    )
+                    .await?,
+                );
                 first.await.map_err(error)?;
                 String::new()
             }
             "waiting-dropped-then-begin" => {
                 let first =
                     issued(connection.execute("SELECT pg_sleep(1)".to_string(), vec![])).await;
-                drop(issued(connection.execute(insert(2), vec![])).await);
+                drop(
+                    running(
+                        connection.execute(slow_insert(2), vec![]),
+                        &observer,
+                        &table,
+                    )
+                    .await?,
+                );
                 let transaction = connection.begin_transaction().await.map_err(error)?;
                 first.await.map_err(error)?;
                 transaction
@@ -710,8 +749,7 @@ impl RelationalDatabases for RelationalDatabasesImpl {
                     None => "dropped".to_string(),
                 }
             }
-            // The connection statement queues behind the begin, which keeps the turn until its
-            // transaction scope starts.
+            // The pool statement can complete independently of transaction scope creation.
             "begin-with-queued" => {
                 let begin = issued(connection.begin_transaction()).await;
                 let queued = issued(connection.execute(insert(1), vec![])).await;
@@ -734,18 +772,18 @@ impl RelationalDatabases for RelationalDatabasesImpl {
                 let second = second.await.map(|_| ()).map_err(error);
                 format!("{first:?};{second:?}")
             }
-            // The cancelled insert holds its place in the lane; the successor is a query.
+            // Dropping a dispatched insert does not affect its independent successor.
             "cancelled-then-incomplete" => {
-                let first =
-                    issued(connection.execute(format!("SELECT pg_sleep(1) /* {table} */"), vec![]))
-                        .await;
                 let cancelled = issued(connection.execute(insert(1), vec![])).await;
+                while observer
+                    .execute(format!("SELECT id FROM {table} WHERE id = 1"), vec![])
+                    .await
+                    .map_err(error)?
+                    == 0
+                {}
+                drop(cancelled);
                 let successor =
                     issued(connection.query(format!("{} RETURNING id", insert(2)), vec![])).await;
-                // The waiting calls have started by the time the database runs the first one.
-                let first = running(first, &observer, &table).await?;
-                drop(cancelled);
-                first.await.map_err(error)?;
                 let successor = successor.await.map(|_| ()).map_err(error);
                 format!("{successor:?}")
             }
@@ -789,7 +827,7 @@ impl RelationalDatabases for RelationalDatabasesImpl {
                 }
                 format!("{next};{columns}")
             }
-            // The stream holds the transaction's turn until the guest drops it.
+            // The native cursor can outlive the transaction resource until it is dropped.
             "stream-outlives-transaction" => {
                 let transaction = connection.begin_transaction().await.map_err(error)?;
                 transaction
@@ -814,7 +852,7 @@ impl RelationalDatabases for RelationalDatabasesImpl {
         golem_rust::create_promise()
     }
 
-    async fn postgres_cancelled_transaction_statement(
+    async fn postgres_transaction_commit_before_child_completion(
         &self,
         address: String,
         table: String,
@@ -822,28 +860,34 @@ impl RelationalDatabases for RelationalDatabasesImpl {
     ) -> Result<String, String> {
         let error = |error: PostgresDbError| format!("{error:?}");
         let insert = |id: u32| format!("INSERT INTO {table} (id) VALUES ({id})");
-        let connection = PostgresDbConnection::open(address).await.map_err(error)?;
-        let transaction = connection.begin_transaction().await.map_err(error)?;
-        let first = issued(transaction.execute(
-            format!("SELECT pg_advisory_xact_lock(hashtext('{table}'))"),
-            vec![],
-        ))
-        .await;
-        let waiting = issued(transaction.execute(insert(2), vec![])).await;
-        golem_rust::await_promise(&gate).await;
-        drop(waiting);
-        // The next durable call records the `Cancelled` of the dropped statement.
-        connection
-            .execute("SELECT 1".to_string(), vec![])
+        let connection = PostgresDbConnection::open(address.clone())
             .await
             .map_err(error)?;
+        let observer = PostgresDbConnection::open(address).await.map_err(error)?;
+        let transaction = connection.begin_transaction().await.map_err(error)?;
+        let first = running(
+            transaction.execute(
+                format!("SELECT pg_advisory_xact_lock(hashtext('{table}'))"),
+                vec![],
+            ),
+            &observer,
+            &table,
+        )
+        .await?;
+        let waiting = issued(transaction.execute(insert(2), vec![])).await;
+        golem_rust::await_promise(&gate).await;
         first.await.map_err(error)?;
         transaction
             .execute(insert(1), vec![])
             .await
             .map_err(error)?;
         transaction.commit().await.map_err(error)?;
-        Ok(String::new())
+        match waiting.await {
+            Err(PostgresDbError::ResourceLost(_)) => Ok("resource-lost".to_string()),
+            outcome => Err(format!(
+                "unexpected incomplete statement outcome: {outcome:?}"
+            )),
+        }
     }
 
     async fn postgres_cancelled_connection_statement(
@@ -874,7 +918,8 @@ impl RelationalDatabases for RelationalDatabasesImpl {
         &self,
         address: String,
         table: String,
-        gate: golem_rust::PromiseId,
+        release_stream: golem_rust::PromiseId,
+        drop_statement: golem_rust::PromiseId,
     ) -> Result<String, String> {
         let error = |error: PostgresDbError| format!("{error:?}");
         let insert = |id: u32| format!("INSERT INTO {table} (id) VALUES ({id})");
@@ -890,6 +935,10 @@ impl RelationalDatabases for RelationalDatabasesImpl {
             .map_err(error)?;
         stream.get_next().await.map_err(error)?;
         let dropped = issued(transaction.execute(insert(2), vec![])).await;
+        golem_rust::await_promise(&release_stream).await;
+        drop(stream);
+        golem_rust::await_promise(&drop_statement).await;
+        drop(dropped);
         let next = issued(transaction.execute(
             format!(
                 "INSERT INTO {table} (id) SELECT 3 \
@@ -898,9 +947,6 @@ impl RelationalDatabases for RelationalDatabasesImpl {
             vec![],
         ))
         .await;
-        golem_rust::await_promise(&gate).await;
-        drop(dropped);
-        drop(stream);
         next.await.map_err(error)?;
         transaction.commit().await.map_err(error)?;
         Ok(String::new())

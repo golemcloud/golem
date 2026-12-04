@@ -84,7 +84,7 @@ alongside them, not an empty object or handlers. For the default counter templat
 the explicit type). The handlers belong in `methods: ({ state, sql }) => ({ ... })`.
 
 Do not call `IgniteClient.make` in every method. It opens a host connection when the agent
-implementation is initialized; reusing the client also serializes access correctly. The Ignite
+implementation is initialized. Pool calls on that connection may overlap, with no issue-order guarantee; sequence dependent operations explicitly. The Ignite
 host API has no explicit close operation.
 
 ## Add the Agent Method Contract

@@ -95,8 +95,6 @@ If you need transactional tables, create them with `ATOMICITY=TRANSACTIONAL` in 
 
 ## Concurrency
 
-Statements on one connection, one transaction or one `DbResultStream` run one at a time, in the
-order the agent issued them: a later statement waits for the earlier ones, it does not fail.
-Statements on different connections run in parallel. On Ignite, a stream from
+Pool calls on one connection handle may overlap. Overlapping operations have no issue-order guarantee; await each operation before starting the next when order matters. The database adapter serializes transaction access. On Ignite, a stream from
 `tx.query_stream(...)` does not hold the transaction: another statement of that transaction can run
 between two `get_next()` calls.

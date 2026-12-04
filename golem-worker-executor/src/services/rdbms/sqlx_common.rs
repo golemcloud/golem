@@ -482,11 +482,26 @@ pub(crate) trait QueryExecutor<T: RdbmsType, DB: Database> {
 struct TransactionConnection<DB: Database> {
     connection: PoolConnection<DB>,
     open: bool,
+    accepting_queries: bool,
 }
 
 impl<DB: Database> TransactionConnection<DB> {
     fn new(connection: PoolConnection<DB>, open: bool) -> Self {
-        Self { connection, open }
+        Self {
+            connection,
+            open,
+            accepting_queries: open,
+        }
+    }
+
+    fn ensure_accepting_queries(&self) -> Result<(), sqlx::Error> {
+        if self.open && self.accepting_queries {
+            Ok(())
+        } else {
+            Err(sqlx::Error::Protocol(
+                "Transaction is finalizing or closed".to_string(),
+            ))
+        }
     }
 }
 
@@ -588,6 +603,7 @@ where
         let tx = self.clone();
         Box::pin(sqlx_core::try_stream! {
             let mut tx_conn = tx.0.lock().await;
+            tx_conn.ensure_accepting_queries()?;
             let mut s = tx_conn.connection.fetch_many(query);
 
             while let Some(v) = s.try_next().await? {
@@ -610,6 +626,7 @@ where
 
         Box::pin(async move {
             let mut tx_conn = tx.0.lock().await;
+            tx_conn.ensure_accepting_queries()?;
             tx_conn.connection.fetch_optional(query).await
         })
     }
@@ -626,6 +643,7 @@ where
 
         Box::pin(async move {
             let mut tx_conn = tx.0.lock().await;
+            tx_conn.ensure_accepting_queries()?;
             tx_conn.connection.prepare_with(sql, parameters).await
         })
     }
@@ -642,6 +660,7 @@ where
 
         Box::pin(async move {
             let mut tx_conn = tx.0.lock().await;
+            tx_conn.ensure_accepting_queries()?;
             tx_conn.connection.describe(sql).await
         })
     }
@@ -675,6 +694,9 @@ where
         );
 
         let mut tx_conn = self.tx_connection.0.lock().await;
+        tx_conn
+            .ensure_accepting_queries()
+            .map_err(RdbmsError::query_execution_failure)?;
 
         let result = T::execute(statement, params, tx_conn.connection.deref_mut())
             .await
@@ -712,6 +734,9 @@ where
         );
 
         let mut tx_conn = self.tx_connection.0.lock().await;
+        tx_conn
+            .ensure_accepting_queries()
+            .map_err(RdbmsError::query_execution_failure)?;
         let result = T::query(statement, params, tx_conn.connection.deref_mut())
             .await
             .map_err(|e| {
@@ -777,6 +802,9 @@ where
             "pre-commit transaction"
         );
 
+        // Admission stays closed even if preparation fails or is cancelled. The physical
+        // transaction remains open until native finalization succeeds, so cleanup can roll it back.
+        self.tx_connection.0.lock().await.accepting_queries = false;
         let result = T::pre_commit_transaction(self.pool.deref(), self)
             .await
             .map_err(|e| {
@@ -802,6 +830,8 @@ where
             "pre-rollback transaction"
         );
 
+        // Do not hold the transaction connection while the status update uses the pool.
+        self.tx_connection.0.lock().await.accepting_queries = false;
         let result = T::pre_rollback_transaction(self.pool.deref(), self)
             .await
             .map_err(|e| {
@@ -828,6 +858,7 @@ where
         );
 
         let mut tx_conn = self.tx_connection.0.lock().await;
+        tx_conn.accepting_queries = false;
         let result = DB::TransactionManager::commit(tx_conn.connection.deref_mut()).await;
 
         if result.is_ok() {
@@ -859,6 +890,7 @@ where
         );
 
         let mut tx_conn = self.tx_connection.0.lock().await;
+        tx_conn.accepting_queries = false;
         let result = DB::TransactionManager::rollback(tx_conn.connection.deref_mut()).await;
 
         if result.is_ok() {
@@ -890,6 +922,7 @@ where
         );
 
         let mut tx_conn = self.tx_connection.0.lock().await;
+        tx_conn.accepting_queries = false;
 
         let result = if tx_conn.open {
             let result = DB::TransactionManager::rollback(&mut tx_conn.connection)
@@ -905,7 +938,9 @@ where
                     );
                     e
                 });
-            tx_conn.open = false;
+            if result.is_ok() {
+                tx_conn.open = false;
+            }
             result
         } else {
             Ok(())
@@ -1155,10 +1190,12 @@ where
         db_transaction: &SqlxDbTransaction<T, DB>,
     ) -> Result<(), RdbmsError> {
         let id = db_transaction.transaction_id();
+        let mut tx_conn = db_transaction.tx_connection.0.lock().await;
+        tx_conn.accepting_queries = false;
         let updated = <T as GolemTransactionRepo<DB>>::update_transaction_status(
             &id,
             RdbmsTransactionStatus::Committed,
-            db_transaction.tx_connection.clone(),
+            tx_conn.connection.deref_mut(),
         )
         .await?;
 

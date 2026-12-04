@@ -12,28 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Runs one RDBMS operation as an asynchronous guest import in the lane of its resource.
-//!
-//! The guest import takes its [`LaneTicket`] before its first await, starts its durable call and,
-//! for a live call, waits for its turn. A guest that drops the operation while it waits queues
-//! its `Cancelled` and gives its place up; the operation never reaches the database, and the next
-//! holder of the lane makes the `Cancelled` durable before it takes effect (see
-//! [`record_queued_drops`]). At its turn the operation moves
-//! into a store task that owns the database call, its in-function retries and its `End`: a guest
-//! that drops the operation after that point does not stop it, and the completion is recorded as
-//! discarded. The task gives the turn up only after the `End` is appended, so the operations of
-//! one lane reach the database in the order of their terminals.
-//!
-//! In replay, an operation with a recorded terminal gives up its place as soon as its terminal is
-//! known; only an operation that its recorded run did not finish waits for its turn.
+//! Runs RDBMS imports through shared concurrent durability. A Store task owns dispatched
+//! database work through its durable completion, even when the guest discards the result.
 
 use super::classify_rdbms_error;
-use super::lane::{LaneLease, LaneTicket};
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessPermissionCheck, Cancellable, CompletionDelivery,
-    DeferredCallReplayOutcome, DurableCallSession, drain_dropped_call_events_access,
+    DeferredCallReplayOutcome, DurableCallSession,
 };
 use crate::durable_host::durability::InternalRetryResult;
 use crate::services::HasWorker;
@@ -46,9 +33,8 @@ use golem_common::model::card::PermissionTarget;
 use golem_common::model::oplog::{DurableFunctionType, HostPayloadPair};
 use golem_common::model::retry_policy::RetryProperties;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use std::sync::Arc;
 use tokio::sync::oneshot;
-use wasmtime::component::{Accessor, HasData, HasSelf};
+use wasmtime::component::{Accessor, HasSelf};
 
 pub(super) type RdbmsAccessor<U, Ctx> = Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>;
 
@@ -67,19 +53,14 @@ pub(super) enum Repair<Resp> {
     Lost(Resp),
 }
 
-/// One operation of a resource's lane.
-pub(super) struct LaneCall<Pair: HostPayloadPair> {
-    pub ticket: LaneTicket,
+/// One durable database operation.
+pub(super) struct RdbmsCall<Pair: HostPayloadPair> {
     pub request: Pair::Req,
     pub function_type: DurableFunctionType,
     pub options: AccessClaimOptions,
     pub admission: Option<Admission>,
     pub denied: fn(&Pair::Req, &str) -> Pair::Resp,
     pub repair: Repair<Pair::Resp>,
-    pub companion: Option<Companion>,
-    /// Returns the turn with the response instead of giving it up after the `End`, for an
-    /// operation whose continuation must still run in the lane.
-    pub keep_turn: bool,
 }
 
 /// The database call of a live operation; it may run several times when the retry policy retries
@@ -87,26 +68,8 @@ pub(super) struct LaneCall<Pair: HostPayloadPair> {
 pub(super) type Runner<Resp> =
     Box<dyn Fn() -> BoxFuture<'static, Result<Resp, RdbmsError>> + Send + Sync>;
 
-/// The turn of a transaction that a stream operation holds besides the stream's own turn, while
-/// the driver keeps the transaction's connection for the open stream.
-pub(super) type HeldLease = Arc<std::sync::Mutex<Option<LaneLease>>>;
-
-/// A second lane an operation waits in after its own turn.
-pub(super) enum Companion {
-    /// Waits for the turn and keeps it in `slot` after the operation, while `needed` holds at the
-    /// operation's turn; otherwise gives the place up.
-    Hold {
-        ticket: LaneTicket,
-        slot: HeldLease,
-        needed: Box<dyn Fn() -> bool + Send>,
-    },
-    /// Holds the turn for this operation only.
-    ForCall(LaneTicket),
-}
-
 /// The database side of a live operation. `connect` runs once; its failure is the operation's
-/// result, without in-function retry. `prepare` runs on the Store at the operation's turn, so it
-/// sees the resource as the earlier operations of the lane left it, and returns the database
+/// result, without in-function retry. `prepare` runs on the Store and returns the database
 /// call; its failure is the result too. `retry` is `None` for an operation that must not run
 /// twice.
 pub(super) struct LiveOperation<Ctx: WorkerCtx, Resp> {
@@ -117,16 +80,11 @@ pub(super) struct LiveOperation<Ctx: WorkerCtx, Resp> {
     /// Commits the `Start` before the database call, for an operation whose later children
     /// name it as their parent.
     pub commit_start: bool,
-    /// Runs after the `End` is appended and before the lane moves on.
-    pub finish: Option<Finish<Resp>>,
 }
 
 /// Builds the database call of a live operation on the Store; see [`LiveOperation::prepare`].
 pub(super) type Prepare<Ctx, Resp> =
     Box<dyn FnOnce(&mut DurableWorkerCtx<Ctx>) -> Result<Runner<Resp>, RdbmsError> + Send>;
-
-/// Observes the response of a live operation; see [`LiveOperation::finish`].
-pub(super) type Finish<Resp> = Box<dyn FnOnce(&Resp) + Send>;
 
 /// The response of an operation, with the token that delivers it to the guest. The caller runs
 /// the deterministic continuation of the response (new resources, value conversions) and then
@@ -137,11 +95,9 @@ pub(super) struct Completed<Resp> {
     pub start_index: OplogIndex,
     /// The operation's `Start` was recorded before this run: its resources are reconstructed.
     pub replayed: bool,
-    /// The lane turn of a live operation that keeps it (see [`LaneCall::keep_turn`]).
-    pub turn: Option<LaneLease>,
 }
 
-impl<Pair> LaneCall<Pair>
+impl<Pair> RdbmsCall<Pair>
 where
     Pair: HostPayloadPair + Send + Sync + 'static,
     Pair::Req: Clone + Send + 'static,
@@ -156,16 +112,13 @@ where
         U: Send + 'static,
         Ctx: WorkerCtx,
     {
-        let LaneCall {
-            ticket,
+        let RdbmsCall {
             request,
             function_type,
             mut options,
             admission,
             denied,
             repair,
-            companion,
-            keep_turn,
         } = self;
         let decision = admission.map(|admission| {
             let (check, decision) = AccessPermissionCheck::new(admission.targets);
@@ -199,12 +152,10 @@ where
             delivery,
             start_index,
             replayed,
-            turn: None,
         };
         if call.is_live()
             && let Some(denial) = denial
         {
-            drop((ticket, companion));
             return Ok(completed(
                 call.complete_access_deferred(
                     accessor,
@@ -216,32 +167,15 @@ where
         }
 
         if !call.is_live() {
-            // A call recorded `Cancelled` parks inside the replay with its place in the lane
-            // until the guest drops it again. That is the order the recorded run had: it was
-            // cancelled while it waited, so every later operation of the lane waited behind it
-            // until the same drop.
             match call
                 .replay_access_deferred(accessor, accessor.getter())
                 .await?
             {
                 DeferredCallReplayOutcome::Replayed(response, delivery) => {
-                    drop(companion);
-                    // An operation whose continuation runs in the lane keeps its place for the
-                    // continuation, in replay as live.
-                    let turn = if keep_turn {
-                        Some(ticket.ready().await)
-                    } else {
-                        drop(ticket);
-                        None
-                    };
-                    return Ok(Completed {
-                        turn,
-                        ..completed((response, delivery))
-                    });
+                    return Ok(completed((response, delivery)));
                 }
                 DeferredCallReplayOutcome::Incomplete(live) => match repair {
                     Repair::Lost(loss) => {
-                        drop((ticket, companion));
                         return Ok(completed(
                             live.complete_access_deferred(accessor, accessor.getter(), loss)
                                 .await?,
@@ -251,40 +185,6 @@ where
                 },
             }
         }
-
-        // The session is declared before the turns. A guest drop while the operation waits
-        // queues its `Cancelled` and gives up its place in the lane. The next operation of the
-        // lane drains the queued drops, and commits what it drained, before it reaches the
-        // database. So a cancelled operation is recorded before any later operation of its
-        // resource takes effect.
-        struct Waiting<S, R> {
-            call: Option<S>,
-            ready: std::pin::Pin<Box<R>>,
-        }
-        let mut waiting = Waiting {
-            call: Some(call),
-            ready: Box::pin(async move {
-                let lease = ticket.ready().await;
-                let for_call = match companion {
-                    None => None,
-                    Some(Companion::ForCall(ticket)) => Some(ticket.ready().await),
-                    Some(Companion::Hold {
-                        ticket,
-                        slot,
-                        needed,
-                    }) => {
-                        if needed() {
-                            let held = ticket.ready().await;
-                            *slot.lock().unwrap() = Some(held);
-                        }
-                        None
-                    }
-                };
-                (lease, for_call)
-            }),
-        };
-        let lease = (&mut waiting.ready).await;
-        let call = waiting.call.take().expect("the session waits for its turn");
 
         let (sender, receiver) = oneshot::channel();
         let (activity, captured) = with_import_access(accessor, |mut access| {
@@ -298,26 +198,7 @@ where
             .spawn(async move |store: &RdbmsAccessor<U, Ctx>| {
                 let _activity = activity;
                 let result = captured.run(dispatch(store, call, operation)).await;
-                let result = match result {
-                    Ok((response, delivery)) => {
-                        let (turn, for_call) = lease;
-                        // The next operation of the lane runs only after this one's `End`
-                        // is appended.
-                        drop(for_call);
-                        Ok((response, delivery, keep_turn.then_some(turn)))
-                    }
-                    Err(error) => {
-                        // A failed operation traps the Store before its `End` is appended.
-                        // The lane stays closed, so no later operation of the resource
-                        // appends its `End` before this one is repaired.
-                        std::mem::forget(lease);
-                        Err(error)
-                    }
-                }
-                .map(|(response, delivery, turn)| Completed {
-                    turn,
-                    ..completed((response, delivery))
-                });
+                let result = result.map(completed);
                 match sender.send(result) {
                     Ok(()) => Ok(()),
                     // The guest dropped the operation; a failure that would have reached it
@@ -352,13 +233,16 @@ where
         fail,
         retry,
         commit_start,
-        finish,
     } = operation;
-    if let Err(error) =
-        record_queued_drops(store, store.getter(), commit_start && call.is_persisted()).await
-    {
-        call.abandon_for_trap();
-        return Err(error);
+    if commit_start && call.is_persisted() {
+        let worker = store.with(|mut access| access.get().public_state.worker());
+        if let Err(error) = worker
+            .commit_oplog_and_update_state(CommitLevel::Always)
+            .await
+        {
+            call.abandon_for_trap();
+            return Err(error.into());
+        }
     }
     let connected = match connect {
         Some(connect) => connect.await,
@@ -371,39 +255,9 @@ where
         Ok(run) => run_with_retry(store, &mut call, &run, retry.as_ref()).await?,
     };
     let response = result.unwrap_or_else(fail);
-    let completed = call
+    Ok(call
         .complete_access_deferred(store, store.getter(), response)
-        .await;
-    if let (Ok((response, _)), Some(finish)) = (&completed, finish) {
-        finish(response);
-    }
-    Ok(completed?)
-}
-
-/// Makes the `Cancelled` of every operation the guest dropped while it waited durable, and
-/// commits the oplog when it recorded one or when `commit` asks for it. Every holder of a lane
-/// calls it at its turn, before its database effect: a drop gives its place in the lane up at
-/// once but only queues its `Cancelled`, so without this a later operation of the same resource
-/// could take effect before the `Cancelled` is durable, and a crash in between would leave the
-/// dropped operation incomplete, to be repaired after that later effect.
-pub(super) async fn record_queued_drops<U, D, Ctx>(
-    store: &Accessor<U, D>,
-    get_ctx: fn(&mut U) -> &mut DurableWorkerCtx<Ctx>,
-    commit: bool,
-) -> anyhow::Result<()>
-where
-    U: 'static,
-    D: HasData + ?Sized,
-    Ctx: WorkerCtx,
-{
-    let drained = drain_dropped_call_events_access(store, get_ctx).await?;
-    if commit || drained > 0 {
-        let worker = store.with(|mut access| get_ctx(access.data_mut()).public_state.worker());
-        worker
-            .commit_oplog_and_update_state(CommitLevel::Always)
-            .await?;
-    }
-    Ok(())
+        .await?)
 }
 
 async fn run_with_retry<U, Ctx, Pair>(

@@ -13,9 +13,9 @@
 // limitations under the License.
 
 //! The statement operations of connections, transactions and result streams, as asynchronous
-//! guest imports. Each one runs in the lane of its resource (see [`super::access`]).
+//! guest imports using shared concurrent durability (see [`super::access`]).
 
-use super::access::{Companion, Completed, LaneCall, LiveOperation, RdbmsAccessor, Repair, Runner};
+use super::access::{Completed, LiveOperation, RdbmsAccessor, RdbmsCall, Repair, Runner};
 use super::serialized::RdbmsRequest;
 use super::*;
 use crate::durable_host::attribution::with_import_access;
@@ -73,7 +73,6 @@ fn invalid_payload(error: impl std::fmt::Display) -> anyhow::Error {
 /// A statement on a connection, read from the connection in the import's first poll.
 struct ConnectionStatement<T: RdbmsType + 'static> {
     initialized: Arc<std::sync::atomic::AtomicBool>,
-    ticket: lane::LaneTicket,
     options: AccessClaimOptions,
     owner: EnvironmentOwnerPattern,
     pool_key: RdbmsPoolKey,
@@ -107,7 +106,6 @@ where
         with_import_access(accessor, |mut access| {
             let ctx = access.get();
             let connection = ctx.table().get(entry)?;
-            let ticket = connection.lane.ticket();
             let pool_key = connection.pool_key.clone();
             let database_identity = connection.database_identity.clone();
             let initialized = connection.initialized.clone();
@@ -115,7 +113,6 @@ where
                 .map_err(RdbmsError::QueryParameterFailure);
             Ok(Self {
                 initialized,
-                ticket,
                 options,
                 owner: environment_owner(ctx),
                 retry: rdbms_retry_properties(ctx, verb, &pool_key),
@@ -180,7 +177,6 @@ where
         let admission = self.admission().await;
         let Self {
             initialized,
-            ticket,
             options,
             pool_key,
             service,
@@ -200,16 +196,13 @@ where
                     .map(|_| ())
             }) as futures::future::BoxFuture<'static, _>
         });
-        LaneCall::<Pair> {
-            ticket,
+        RdbmsCall::<Pair> {
             request,
             function_type: DurableFunctionType::WriteRemote,
             options,
             admission,
             denied: Pair::denied,
             repair: Repair::RunAgain,
-            companion: None,
-            keep_turn: false,
         }
         .run(
             accessor,
@@ -233,7 +226,6 @@ where
                 fail,
                 retry: Some(retry),
                 commit_start: false,
-                finish: None,
             },
         )
         .await
@@ -352,7 +344,6 @@ where
     let request = statement.request();
     let ConnectionStatement {
         initialized,
-        ticket,
         options,
         pool_key,
         service,
@@ -361,8 +352,7 @@ where
         params,
         ..
     } = statement;
-    let completed = LaneCall::<T::ConnQueryStream> {
-        ticket,
+    let completed = RdbmsCall::<T::ConnQueryStream> {
         request: HostRequestNoInput {},
         function_type: DurableFunctionType::WriteRemote,
         options,
@@ -371,8 +361,6 @@ where
         repair: Repair::Lost(HostResponseGolemRdbmsRequest {
             request: Err(rdbms_stream_lost().into()),
         }),
-        companion: None,
-        keep_turn: false,
     }
     .run(
         accessor,
@@ -403,7 +391,6 @@ where
             retry: Some(retry),
             // Its stream's operations name its `Start` as their parent.
             commit_start: true,
-            finish: None,
         },
     )
     .await?;
@@ -454,10 +441,8 @@ where
 
 /// A read of a result stream, read from the stream in the import's first poll.
 struct StreamRead<T: RdbmsType + 'static> {
-    ticket: lane::LaneTicket,
     options: AccessClaimOptions,
     stream: RdbmsResultStreamEntry<T>,
-    companion: Option<Companion>,
     service: Arc<dyn Rdbms<T>>,
     agent_id: AgentId,
     retry: Option<RetryProperties>,
@@ -477,39 +462,16 @@ where
         with_import_access(accessor, |mut access| {
             let ctx = access.get();
             let stream = ctx.table().get(entry)?.clone();
-            let ticket = stream.lane.ticket();
-            let companion = match &stream.transaction {
-                None => None,
-                Some(transaction) => {
-                    let ticket = transaction.lane.ticket();
-                    Some(match T::ENGINE {
-                        // The cursor does not keep the transaction's connection between reads.
-                        RdbmsEngine::Ignite => Companion::ForCall(ticket),
-                        // The driver keeps the transaction's connection for the open stream.
-                        RdbmsEngine::Postgres | RdbmsEngine::Mysql => {
-                            let opened = stream.opened.clone();
-                            let lost = stream.lost;
-                            Companion::Hold {
-                                ticket,
-                                slot: stream.transaction_lease.clone(),
-                                needed: Box::new(move || !lost && !opened.initialized()),
-                            }
-                        }
-                    })
-                }
-            };
             // Transaction children cannot retry independently; lost cursors cannot resume.
             let retry = (stream.transaction.is_none() && !stream.lost)
                 .then(|| rdbms_retry_properties(ctx, verb, &stream.request.pool_key));
             Ok(Self {
-                ticket,
                 options: AccessClaimOptions {
                     invocation_id,
                     parent_start_index: Some(stream.begin_index),
                     incomplete_repair_authorized_by_scope: true,
                     ..Default::default()
                 },
-                companion,
                 service: ctx.state.rdbms_service.rdbms_type_service(),
                 agent_id: ctx.state.owned_agent_id.agent_id,
                 retry,
@@ -524,7 +486,6 @@ where
         call: F,
         lost: Pair::Resp,
         fail: fn(RdbmsError) -> Pair::Resp,
-        ends_stream: fn(&Pair::Resp) -> bool,
     ) -> anyhow::Result<Completed<Pair::Resp>>
     where
         U: Send + 'static,
@@ -535,26 +496,19 @@ where
         Fut: Future<Output = Result<Pair::Resp, RdbmsError>> + Send + 'static,
     {
         let Self {
-            ticket,
             options,
             stream,
-            companion,
             service,
             agent_id,
             retry,
         } = self;
-        let opened = stream.opened.clone();
-        let slot = stream.transaction_lease.clone();
-        LaneCall::<Pair> {
-            ticket,
+        RdbmsCall::<Pair> {
             request: HostRequestNoInput {},
             function_type: DurableFunctionType::WriteRemote,
             options,
             admission: None,
             denied: |_, _| unreachable!("a result stream read has no permission check"),
             repair: Repair::Lost(lost),
-            companion,
-            keep_turn: false,
         }
         .run(
             accessor,
@@ -580,12 +534,6 @@ where
                 fail,
                 retry,
                 commit_start: false,
-                // A stream that ended, or that never opened, keeps no transaction turn.
-                finish: Some(Box::new(move |response| {
-                    if ends_stream(response) || !opened.initialized() {
-                        slot.lock().unwrap().take();
-                    }
-                })),
             },
         )
         .await
@@ -677,7 +625,6 @@ where
             |error| HostResponseGolemRdbmsColumns {
                 result: Err(error.into()),
             },
-            |_| false,
         )
         .await?;
     let result = match completed.response.result {
@@ -736,7 +683,6 @@ where
             |error| HostResponseGolemRdbmsResultChunk {
                 result: Err(error.into()),
             },
-            |response| matches!(response.result, Ok(None)),
         )
         .await?;
     let result = match completed.response.result {
@@ -770,8 +716,7 @@ where
 
 /// A statement in a transaction, read from the transaction in the import's first poll.
 struct TransactionStatement<T: RdbmsType + 'static> {
-    rep: u32,
-    ticket: lane::LaneTicket,
+    transaction: Result<Arc<dyn DbTransaction<T> + Send + Sync>, RdbmsError>,
     options: AccessClaimOptions,
     owner: EnvironmentOwnerPattern,
     pool_key: RdbmsPoolKey,
@@ -801,10 +746,9 @@ where
             let ctx = access.get();
             let params = to_db_values::<T, P>(params, ctx.as_wasi_view().table())
                 .map_err(RdbmsError::QueryParameterFailure);
-            let transaction = ctx.table().get(entry)?;
+            let transaction = ctx.table().get(entry)?.clone();
             Ok(Self {
-                rep: entry.rep(),
-                ticket: transaction.lane.ticket(),
+                transaction: get_db_transaction(ctx, entry).map(|(_, transaction)| transaction),
                 options: AccessClaimOptions {
                     invocation_id,
                     parent_start_index: Some(transaction.begin_index),
@@ -832,7 +776,7 @@ where
         })
     }
 
-    /// Runs `call` in the transaction, as the transaction stands at the operation's turn.
+    /// Runs `call` using the transaction captured before the import's first await.
     async fn run<U, Ctx, Pair, F, Fut>(
         self,
         accessor: &RdbmsAccessor<U, Ctx>,
@@ -863,31 +807,27 @@ where
         )
         .await;
         let Self {
-            rep,
-            ticket,
+            transaction,
             options,
             statement,
             params,
             ..
         } = self;
-        LaneCall::<Pair> {
-            ticket,
+        RdbmsCall::<Pair> {
             request,
             function_type: DurableFunctionType::WriteRemote,
             options,
             admission: Some(admission),
             denied: Pair::denied,
             repair: Repair::Lost(lost),
-            companion: None,
-            keep_turn: false,
         }
         .run(
             accessor,
             LiveOperation {
                 connect: None,
-                prepare: Box::new(move |ctx| {
+                prepare: Box::new(move |_| {
                     let params = params?;
-                    let (_, transaction) = get_db_transaction(ctx, &Resource::new_borrow(rep))?;
+                    let transaction = transaction?;
                     let statement = execution_statement::<T>(T::ENGINE, &statement, &params);
                     let call = Arc::new(call);
                     Ok(Box::new(move || {
@@ -900,7 +840,6 @@ where
                 // repeat effects.
                 retry: None,
                 commit_start: false,
-                finish: None,
             },
         )
         .await
@@ -999,7 +938,6 @@ where
         Ok::<_, anyhow::Error>(StreamTransaction {
             rep: entry.rep(),
             begin_index: transaction.begin_index,
-            lane: transaction.lane.clone(),
         })
     })?;
     let admission = match &statement.params {
@@ -1017,14 +955,12 @@ where
     };
     let request = statement.request();
     let TransactionStatement {
-        rep,
-        ticket,
+        transaction: captured,
         options,
         params,
         ..
     } = statement;
-    let completed = LaneCall::<T::TxnQueryStream> {
-        ticket,
+    let completed = RdbmsCall::<T::TxnQueryStream> {
         request: HostRequestNoInput {},
         function_type: DurableFunctionType::WriteRemote,
         options,
@@ -1033,23 +969,15 @@ where
         repair: Repair::Lost(HostResponseGolemRdbmsRequest {
             request: Err(rdbms_transaction_lost().into()),
         }),
-        companion: None,
-        keep_turn: false,
     }
     .run(
         accessor,
         LiveOperation {
             connect: None,
             // The query runs at the stream's first read, in the transaction as it then stands.
-            prepare: Box::new(move |ctx| {
+            prepare: Box::new(move |_| {
                 params?;
-                let transaction = ctx
-                    .table()
-                    .get(&Resource::<RdbmsTransactionEntry<T>>::new_borrow(rep))
-                    .map_err(RdbmsError::other_response_failure)?;
-                if matches!(transaction.state, RdbmsTransactionState::Reconstructed(_)) {
-                    return Err(rdbms_transaction_lost());
-                }
+                captured?;
                 let request = request.ok_or_else(|| {
                     RdbmsError::other_response_failure("query-stream request is missing")
                 })?;
@@ -1067,7 +995,6 @@ where
             },
             retry: None,
             commit_start: false,
-            finish: None,
         },
     )
     .await?;
@@ -1120,38 +1047,27 @@ where
     let custom_invocation_context = accessor
         .guest_task_context::<GuestTaskContext>()
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-    let (
-        ticket,
-        initialized,
-        pool_key,
-        database_identity,
-        owner,
-        scope_owner,
-        rdbms_service,
-        agent_id,
-    ) = with_import_access(accessor, |mut access| {
-        let ctx = access.get();
-        let connection = ctx.table().get(&entry)?;
-        let ticket = connection.lane.ticket();
-        let initialized = connection.initialized.clone();
-        let pool_key = connection.pool_key.clone();
-        let database_identity = connection.database_identity.clone();
-        let observational_owner =
-            resolve_current_observational_owner(ctx, custom_invocation_context.as_deref())?;
-        Ok::<_, anyhow::Error>((
-            ticket,
-            initialized,
-            pool_key,
-            database_identity,
-            environment_owner(ctx),
-            TransactionScopeOwner::new(import_id, observational_owner),
-            ctx.state.rdbms_service.clone(),
-            ctx.state.owned_agent_id.agent_id,
-        ))
-    })?;
+    let (initialized, pool_key, database_identity, owner, scope_owner, rdbms_service, agent_id) =
+        with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            let connection = ctx.table().get(&entry)?;
+            let initialized = connection.initialized.clone();
+            let pool_key = connection.pool_key.clone();
+            let database_identity = connection.database_identity.clone();
+            let observational_owner =
+                resolve_current_observational_owner(ctx, custom_invocation_context.as_deref())?;
+            Ok::<_, anyhow::Error>((
+                initialized,
+                pool_key,
+                database_identity,
+                environment_owner(ctx),
+                TransactionScopeOwner::new(import_id, observational_owner),
+                ctx.state.rdbms_service.clone(),
+                ctx.state.owned_agent_id.agent_id,
+            ))
+        })?;
     let admission = transaction_admission::<T>(owner, &pool_key, &database_identity).await;
-    let completed = LaneCall::<T::ConnBeginTransaction> {
-        ticket,
+    let completed = RdbmsCall::<T::ConnBeginTransaction> {
         request: HostRequestNoInput {},
         function_type: DurableFunctionType::ReadLocal,
         options: AccessClaimOptions {
@@ -1161,9 +1077,6 @@ where
         admission: Some(admission),
         denied: <T::ConnBeginTransaction as DeniablePair>::denied,
         repair: Repair::RunAgain,
-        companion: None,
-        // The transaction begins in the connection's turn.
-        keep_turn: true,
     }
     .run(
         accessor,
@@ -1180,18 +1093,13 @@ where
             },
             retry: None,
             commit_start: false,
-            finish: None,
         },
     )
     .await?;
     let Completed {
-        response,
-        delivery,
-        turn,
-        ..
+        response, delivery, ..
     } = completed;
     if let Err(error) = response.result {
-        drop(turn);
         delivery.deliver_at_accessor_terminal(accessor).await?;
         return Ok(Err(error.into()));
     }
@@ -1221,13 +1129,6 @@ where
                 agent_id,
             ))
             .await;
-        if begun.is_ok() {
-            drop(turn);
-        } else {
-            // The failure traps the Store; the lane stays closed until then, so no later
-            // operation of the connection appends its `End` first.
-            std::mem::forget(turn);
-        }
         let created = match &begun {
             Ok(Ok(resource)) => Some(resource.rep()),
             _ => None,
@@ -1350,8 +1251,7 @@ where
     db_transaction_end(accessor, entry, TransactionTerminal::Rollback).await
 }
 
-/// Commits or rolls back the transaction in its turn. A guest that drops the call before the
-/// turn leaves no trace; from the turn on, a store task finishes the terminal.
+/// Selects one closer before the first await. A Store task owns the complete terminal protocol.
 async fn db_transaction_end<U, Ctx, T>(
     accessor: &RdbmsAccessor<U, Ctx>,
     entry: Resource<RdbmsTransactionEntry<T>>,
@@ -1363,11 +1263,14 @@ where
     T: RdbmsType + 'static,
     dyn RdbmsService: RdbmsTypeService<T>,
 {
-    let rep = entry.rep();
-    let ticket = with_import_access(accessor, |mut access| {
-        access.get().table().get(&entry).map(|tx| tx.lane.ticket())
+    let tx = with_import_access(accessor, |mut access| {
+        access.get().table().get(&entry).cloned()
     })?;
-    let turn = ticket.ready().await;
+    if tx.terminal.set(terminal).is_err() {
+        return Ok(Err(RdbmsError::other_response_failure(
+            "Transaction terminal is already selected",
+        )));
+    }
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let (activity, captured) = with_import_access(accessor, |mut access| {
         let ctx = access.get();
@@ -1383,18 +1286,25 @@ where
                 crate::durable_host::concurrent::AccessorContext::new(store, store.getter());
             let ended = captured
                 .run(async {
-                    super::access::record_queued_drops(store, store.getter(), false).await?;
-                    end_transaction::<Ctx, T>(&mut access, rep, terminal).await
+                    let ended =
+                        end_transaction::<Ctx, T>(&mut access, tx.clone(), terminal).await?;
+                    if tx.dropped.load(std::sync::atomic::Ordering::Acquire) {
+                        access.with_ctx(|ctx| {
+                            if ctx
+                                .table()
+                                .get(&entry)
+                                .is_ok_and(|current| current.begin_index == tx.begin_index)
+                            {
+                                ctx.table().delete(
+                                    Resource::<RdbmsTransactionEntry<T>>::new_own(entry.rep()),
+                                )?;
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        })?;
+                    }
+                    Ok::<_, anyhow::Error>(ended)
                 })
                 .await;
-            if ended.is_ok() {
-                // The next operation of the lane sees the transaction closed.
-                drop(turn);
-            } else {
-                // The failure traps the Store; the lane stays closed until then, so no later
-                // operation of the transaction appends its `End` first.
-                std::mem::forget(turn);
-            }
             match sender.send(ended) {
                 Ok(()) | Err(Ok(_)) => Ok(()),
                 Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),

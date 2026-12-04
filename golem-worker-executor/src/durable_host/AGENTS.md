@@ -163,26 +163,15 @@ recovered Store keeps the locks its history holds and a live waiter waits for th
 records nothing: it has no result, and the guest releases at the same points in every run. A
 Store that holds a file lock is not at a snapshot boundary (`SnapshotBoundaryBlocker::HeldFileLock`).
 
-## RDBMS operation lanes
+## RDBMS concurrency
 
-The `golem:rdbms` imports are async accessor imports (`rdbms/access.rs`, `rdbms/ops.rs`). Each
-connection, transaction and result stream has one FIFO lane (`rdbms/lane.rs`) in its table entry.
-An operation takes its lane ticket in the import's first poll, before its first await, so lane
-order is the guest's issue order, not `Start` order; replay reproduces it. A replayed call with a
-recorded `End` gives its place up when its terminal resolves, unless its continuation keeps the
-turn (`keep_turn`, begin-transaction), which waits for its turn. A replayed call with a recorded
-`Cancelled` parks with its place until the replayed guest drops it again, as it did live. Only an
-incomplete call waits for its turn and runs live. At its turn the operation moves into a store task that owns the
-database call, its in-function retries and its `End`, and releases the turn only after the `End` is
-enqueued. A guest drop while waiting queues `Cancelled` and gives the place up at once; every lane
-holder (dispatch, commit, rollback, transaction drop) first calls `record_queued_drops`, which
-records queued drops and commits when it recorded one (dispatch can also ask for a commit), so a `Cancelled` is durable before any later effect of the same
-resource. A dispatched call is never stopped by a drop or a cancel request. A failed operation
-forgets its lease, so the lane stays closed until the Store traps. On PostgreSQL and MySQL a
-transaction stream holds the transaction lane until it ends or is dropped; on Ignite each
-`get-next` takes it only for its own call. A transaction drop waits for its turn in a store task,
-never on the guest thread. Tests: `tests/rdbms_concurrent.rs` and the cancellation rows of
-`tests/rdbms_guest.rs`.
+The `golem:rdbms` async accessor imports use the shared durable async helpers (`rdbms/access.rs`, `rdbms/ops.rs`). Pool calls on one connection handle may overlap; overlapping operations have no issue-order guarantee. Resource identity checks still apply. Use the adapters' existing transaction connection and cursor locks, not a host FIFO, active-operation counter or child-`End` drain.
+
+Select the transaction closer before the first await. That sticky selection gives one commit, rollback or drop operation ownership of the protocol; refuse duplicate terminals with a typed error after a closer is selected. SQLx stops admitting application statements under its existing connection lock during precommit or pre-rollback preparation. Native finalization remains permitted, but application statements after closure do not. A transaction terminal may precede the `End` of a child statement whose database work already finished; replay resolves each call by its `Start`, not by cross-operation terminal order.
+
+Retain the selected closer's replay resolution, native finalization and accepted terminal recording in the context-owned resource entry. Trapped-Store cleanup resumes those continuations rather than repeating a native commit or an accepted `End`. Release retained result-stream entries before awaiting transaction cleanup, because a partial SQLx cursor can hold the connection mutex that finalization needs.
+
+Native SQLx transaction cursors retain the physical connection until exhaustion or drop; preserve their cursor mutex and `OnceCell`. On Ignite, another statement can run between stream reads. Dispatched database work remains Store-owned through its `End` even if the guest discards the future. Before dispatch, use the shared helpers' cancellation policy. Do not promise that cancellation withdraws driver-blocked SQL after dispatch, or that another operation persists its cancellation before an effect. Resource-loss handling and transaction protocol/status recovery remain unchanged.
 
 ## Durable streams
 

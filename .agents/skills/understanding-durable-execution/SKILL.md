@@ -4524,33 +4524,17 @@ threads, so a second connection of the same Store gets `SQLITE_BUSY` at once.
 
 Tests: `tool_streaming::file_locks`, and the units in `worker::file_locks`.
 
-### RDBMS operation lanes
+### RDBMS concurrency
 
 Every `golem:rdbms` function except the `get` methods of `lazy-db-value` and
 `lazy-db-column-type` is an `async func`, implemented as an
-accessor import. Each connection, transaction and result stream keeps a FIFO lane
-(`durable_host/rdbms/lane.rs`):
+accessor import using the shared durable async helpers (`durable_host/rdbms/access.rs`, `ops.rs`).
 
-- **Issue order.** The ticket is taken in the import's first poll, so the lane runs operations in
-  the order the guest issued them, which can differ from `Start` order. Replay reproduces it: a
-  call with a recorded `End` releases its ticket when its terminal resolves (a begin-transaction,
-  whose continuation keeps the turn, waits for it); a call with a recorded `Cancelled` parks with
-  its ticket until the replayed guest drops it again; only an incomplete call waits for its turn
-  and runs live.
-- **Dispatch.** At its turn the session moves into a store task that owns the database call, the
-  in-function retry loop and the `End`; the turn passes on only after the `End` is enqueued, so the
-  database effect order on a lane equals the oplog terminal order.
-- **Drops.** A drop while waiting queues `Cancelled` and gives the place up. Each lane holder calls
-  `record_queued_drops` (drain, and commit when it recorded one) before its effect, so the `Cancelled` is durable first.
-  A drop after dispatch does not stop the call; its completion is discarded.
-- **Streams.** On PostgreSQL and MySQL a transaction stream holds the transaction lane until it
-  ends or is dropped (the driver forces this). On Ignite each `get-next` takes the lane only for
-  itself. Connection-level streams hold no connection lane.
-- **Transaction terminals.** Commit, rollback and the drop terminal wait in the transaction lane;
-  the drop waits in a store task, so no statement `End` follows the `<scope:transaction>` terminal.
-
-Tests: `tests/rdbms_concurrent.rs`, `rdbms_guest::rdbms_postgres_cancelled_*`,
-`rdbms_postgres_repairs_statements_in_issue_order`, and the units in `rdbms::lane`.
+- **Overlap.** Pool calls on one connection handle may overlap. There is no issue-order guarantee for overlapping operations and no host FIFO. The adapters' existing locks serialize transaction connection and cursor access. Resource identity checks remain in place.
+- **Dispatch and cancellation.** Dispatched database work remains Store-owned through its `End`, even if the guest discards the future. Cancellation before dispatch uses the shared helpers. Cancellation does not promise to withdraw driver-blocked SQL after dispatch, and one operation does not persist another operation's cancellation before its own effect.
+- **Streams.** PostgreSQL and MySQL transaction cursors retain the physical SQLx connection until exhaustion or drop. Their existing cursor mutex and `OnceCell` remain. Read or drop such a stream before awaiting another statement on that transaction from the same task. On Ignite, another statement may run between `get-next` calls. Connection-level streams do not block other pool calls on the connection handle.
+- **Transaction terminals.** A sticky closer selection before the first await gives one commit, rollback or drop operation protocol ownership. Duplicate terminal calls receive a typed refusal after selection. SQLx closes application statement admission under its existing connection lock during precommit or pre-rollback preparation; native finalization is still permitted. No application statement runs after closure. There is no active-operation counter or child-`End` drain: a transaction terminal may record before an already-executed child statement's `End`. Replay resolves each call by its own `Start`.
+- **Recovery.** Resource-loss handling and transaction protocol/status recovery are unchanged. Removing host ordering does not reopen lost streams or transactions or repeat completed effects.
 
 ## Streaming invocations
 

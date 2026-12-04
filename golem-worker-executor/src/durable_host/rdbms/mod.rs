@@ -52,7 +52,6 @@ use wasmtime_wasi::IoView;
 mod access;
 mod drop;
 pub mod ignite;
-mod lane;
 pub mod mysql;
 mod ops;
 pub mod postgres;
@@ -66,6 +65,12 @@ pub(crate) async fn cleanup_trapped_transactions<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
 ) -> anyhow::Result<()> {
     use crate::services::rdbms::{ignite::IgniteType, mysql::MysqlType, postgres::PostgresType};
+
+    // A partially consumed native cursor owns the transaction connection mutex. No guest
+    // remains to release it after Store destruction, so discard cursors before finalization.
+    discard_trapped_streams::<Ctx, MysqlType>(ctx)?;
+    discard_trapped_streams::<Ctx, PostgresType>(ctx)?;
+    discard_trapped_streams::<Ctx, IgniteType>(ctx)?;
 
     drop::cleanup_pending::<Ctx, MysqlType>(ctx).await?;
     drop::cleanup_pending::<Ctx, PostgresType>(ctx).await?;
@@ -102,6 +107,21 @@ pub(crate) async fn cleanup_trapped_transactions<Ctx: WorkerCtx>(
         ctx.state.transaction_protocols.is_empty(),
         "Trapped Store has a transaction protocol without a resource"
     );
+    Ok(())
+}
+
+fn discard_trapped_streams<Ctx: WorkerCtx, T: RdbmsType + 'static>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+) -> anyhow::Result<()> {
+    let streams: Vec<_> = ctx
+        .table()
+        .iter_mut()
+        .filter_map(|(rep, entry)| entry.is::<RdbmsResultStreamEntry<T>>().then_some(rep))
+        .collect();
+    for rep in streams {
+        ctx.table()
+            .delete(Resource::<RdbmsResultStreamEntry<T>>::new_own(rep))?;
+    }
     Ok(())
 }
 
@@ -420,10 +440,10 @@ struct EndedTransaction {
     discarded: bool,
 }
 
-/// Runs the terminal of the transaction resource `rep`, or replays its recorded outcome.
+/// Runs the selected terminal using the captured transaction, or replays its recorded outcome.
 async fn end_transaction<Ctx, T>(
     access: &mut impl crate::durable_host::concurrent::DurableContext<Ctx>,
-    rep: u32,
+    tx: RdbmsTransactionEntry<T>,
     terminal: TransactionTerminal,
 ) -> anyhow::Result<EndedTransaction>
 where
@@ -435,14 +455,16 @@ where
     use golem_common::model::oplog::OplogEntry;
     use golem_common::model::oplog::payload::types::SerializableRdbmsTransactionTerminal as Outcome;
     let deliver = terminal != TransactionTerminal::Drop;
-    let resource = Resource::<RdbmsTransactionEntry<T>>::new_borrow(rep);
-    let (tx, service, agent_id) = access.with_ctx(|ctx| {
-        Ok::<_, anyhow::Error>((
-            ctx.table().get(&resource)?.clone(),
+    let resource = Resource::<RdbmsTransactionEntry<T>>::new_borrow(
+        tx.resource_rep
+            .ok_or_else(|| anyhow!("Transaction resource handle was not installed"))?,
+    );
+    let (service, agent_id) = access.with_ctx(|ctx| {
+        (
             ctx.state.rdbms_service.rdbms_type_service(),
             ctx.state.owned_agent_id.agent_id,
-        ))
-    })?;
+        )
+    });
     let ended = |result| EndedTransaction {
         result,
         delivery: None,
@@ -480,7 +502,9 @@ where
                 .is_some(),
         )
     });
-    if let Some(replayed) = calls::replay_transaction_terminal(access, begin).await? {
+    if let Some(replayed) =
+        calls::replay_transaction_terminal_retained(access, begin, &tx.progress.terminal).await?
+    {
         let result = match (terminal, replayed.outcome) {
             (TransactionTerminal::Commit, Outcome::Commit(r))
             | (TransactionTerminal::Rollback, Outcome::Rollback(r))
@@ -507,85 +531,107 @@ where
             discarded: deliver && replayed.delivery.is_none(),
         });
     }
-    let result = match tx.state {
-        RdbmsTransactionState::Reconstructed(_) if confirmed => Ok(()),
-        RdbmsTransactionState::Reconstructed(ref id) if pre => {
-            let status = service
-                .get_transaction_status(&tx.pool_key, &agent_id, id)
-                .await;
-            match status {
-                Err(error) => {
-                    return retry_transaction_resolution(access, begin, &tx.pool_key, error).await;
-                }
-                Ok(RdbmsTransactionStatus::InProgress) | Ok(RdbmsTransactionStatus::NotFound)
-                    if terminal == TransactionTerminal::Commit =>
-                {
-                    return retry_transaction_resolution(
-                        access,
-                        begin,
-                        &tx.pool_key,
-                        RdbmsError::ConnectionFailure(
-                            "Database transaction outcome is not known".to_string(),
-                        ),
-                    )
+    let retained_result = tx.progress.result.lock().unwrap().clone();
+    let result = if let Some(result) = retained_result {
+        result
+    } else {
+        let result = match tx.state {
+            RdbmsTransactionState::Reconstructed(_) if confirmed => Ok(()),
+            RdbmsTransactionState::Reconstructed(ref id) if pre => {
+                let status = service
+                    .get_transaction_status(&tx.pool_key, &agent_id, id)
                     .await;
-                }
-                Ok(RdbmsTransactionStatus::InProgress) => {
-                    return retry_transaction_resolution(
-                        access,
-                        begin,
-                        &tx.pool_key,
-                        RdbmsError::ConnectionFailure(
-                            "Database transaction outcome is still pending".to_string(),
-                        ),
-                    )
-                    .await;
-                }
-                Ok(RdbmsTransactionStatus::Committed)
-                    if terminal == TransactionTerminal::Commit =>
-                {
-                    Ok(())
-                }
-                Ok(RdbmsTransactionStatus::RolledBack | RdbmsTransactionStatus::NotFound)
-                    if terminal != TransactionTerminal::Commit =>
-                {
-                    Ok(())
-                }
-                _ => Err(rdbms_transaction_lost()),
-            }
-        }
-        RdbmsTransactionState::Reconstructed(_) => Err(rdbms_transaction_lost()),
-        RdbmsTransactionState::Open(ref transaction) => {
-            let commit = terminal == TransactionTerminal::Commit;
-            let prepared = if commit {
-                transaction.pre_commit().await
-            } else {
-                transaction.pre_rollback().await
-            };
-            match prepared {
-                Err(error) => Err(error),
-                Ok(()) => {
-                    calls::prepare_transaction_terminal(access, begin, commit).await?;
-                    if commit {
-                        match transaction.commit().await {
-                            Ok(()) => Ok(()),
-                            Err(error) => {
-                                return retry_transaction_resolution(
-                                    access,
-                                    begin,
-                                    &tx.pool_key,
-                                    error,
-                                )
-                                .await;
-                            }
-                        }
-                    } else {
-                        transaction.rollback().await
+                match status {
+                    Err(error) => {
+                        return retry_transaction_resolution(access, begin, &tx.pool_key, error)
+                            .await;
                     }
+                    Ok(RdbmsTransactionStatus::InProgress)
+                    | Ok(RdbmsTransactionStatus::NotFound)
+                        if terminal == TransactionTerminal::Commit =>
+                    {
+                        return retry_transaction_resolution(
+                            access,
+                            begin,
+                            &tx.pool_key,
+                            RdbmsError::ConnectionFailure(
+                                "Database transaction outcome is not known".to_string(),
+                            ),
+                        )
+                        .await;
+                    }
+                    Ok(RdbmsTransactionStatus::InProgress) => {
+                        return retry_transaction_resolution(
+                            access,
+                            begin,
+                            &tx.pool_key,
+                            RdbmsError::ConnectionFailure(
+                                "Database transaction outcome is still pending".to_string(),
+                            ),
+                        )
+                        .await;
+                    }
+                    Ok(RdbmsTransactionStatus::Committed)
+                        if terminal == TransactionTerminal::Commit =>
+                    {
+                        Ok(())
+                    }
+                    Ok(RdbmsTransactionStatus::RolledBack | RdbmsTransactionStatus::NotFound)
+                        if terminal != TransactionTerminal::Commit =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(rdbms_transaction_lost()),
                 }
             }
-        }
-        RdbmsTransactionState::Closed(_) => unreachable!(),
+            RdbmsTransactionState::Reconstructed(_) => Err(rdbms_transaction_lost()),
+            RdbmsTransactionState::Open(ref transaction) => {
+                let commit = terminal == TransactionTerminal::Commit;
+                let retained = tx.progress.native.lock().unwrap().clone();
+                let completion = if let Some(retained) = retained {
+                    retained
+                } else {
+                    let transaction = transaction.clone();
+                    let prepare = calls::prepare_transaction_terminal(access, begin, commit);
+                    let completion = calls::retain_transaction_future(begin, async move {
+                        let prepared = if commit {
+                            transaction.pre_commit().await
+                        } else {
+                            transaction.pre_rollback().await
+                        };
+                        let result = match prepared {
+                            Err(error) => return Ok((Err(error), false)),
+                            Ok(()) => {
+                                prepare.await?;
+                                if commit {
+                                    transaction.commit().await
+                                } else {
+                                    transaction.rollback().await
+                                }
+                            }
+                        };
+                        let resolve = commit && result.is_err();
+                        Ok((result, resolve))
+                    });
+                    *tx.progress.native.lock().unwrap() = Some(completion.clone());
+                    completion
+                };
+                let (result, resolve) = completion.await?;
+                if resolve {
+                    return retry_transaction_resolution(
+                        access,
+                        begin,
+                        &tx.pool_key,
+                        result.unwrap_err(),
+                    )
+                    .await;
+                }
+                result
+            }
+            RdbmsTransactionState::Closed(_) => unreachable!(),
+        };
+        *tx.progress.result.lock().unwrap() = Some(result.clone());
+        result
     };
     let marker = if result.is_ok() && !confirmed {
         Some(if terminal == TransactionTerminal::Commit {
@@ -602,8 +648,15 @@ where
         TransactionTerminal::Rollback => Outcome::Rollback(recorded),
         TransactionTerminal::Drop => Outcome::Drop(recorded),
     };
-    let delivery =
-        calls::finish_transaction_terminal(access, begin, outcome, marker, deliver).await?;
+    let delivery = calls::finish_transaction_terminal_retained(
+        access,
+        begin,
+        outcome,
+        marker,
+        deliver,
+        &tx.progress.terminal,
+    )
+    .await?;
     access.with_ctx(|ctx| {
         ctx.table()
             .get_mut(&resource)
@@ -710,7 +763,9 @@ where
     dyn RdbmsService: RdbmsTypeService<T>,
 {
     ctx.observe_function_call(T::durability_transaction_interface(), "drop");
-    end_transaction::<Ctx, T>(ctx, entry.rep(), TransactionTerminal::Drop).await?;
+    let tx = ctx.table().get(&entry)?.clone();
+    let terminal = *tx.terminal.get_or_init(|| TransactionTerminal::Drop);
+    end_transaction::<Ctx, T>(ctx, tx, terminal).await?;
     ctx.table().delete(entry)?;
     Ok(())
 }
@@ -722,7 +777,6 @@ pub struct RdbmsConnection<T: RdbmsType> {
     /// The connection created its pool. Operations capture the flag when they are issued, so
     /// one that finishes after the guest dropped the connection sets only its own.
     initialized: Arc<std::sync::atomic::AtomicBool>,
-    lane: lane::OpLane,
     _owner: PhantomData<T>,
 }
 
@@ -732,7 +786,6 @@ impl<T: RdbmsType> RdbmsConnection<T> {
             pool_key,
             database_identity: Arc::new(OnceCell::new()),
             initialized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            lane: lane::OpLane::default(),
             _owner: PhantomData,
         }
     }
@@ -745,7 +798,6 @@ type OpenedStream<T> =
 struct StreamTransaction {
     rep: u32,
     begin_index: OplogIndex,
-    lane: lane::OpLane,
 }
 
 #[derive(Clone)]
@@ -756,14 +808,9 @@ pub struct RdbmsResultStreamEntry<T: RdbmsType + 'static> {
     lost: bool,
     /// The cursor, opened by the stream's first read. Clones of the entry share it.
     opened: OpenedStream<T>,
-    /// The transaction's identity and lane survive its table entry's removal and rep reuse.
+    /// Retains the original transaction identity across table entry removal and rep reuse.
     transaction: Option<StreamTransaction>,
     begin_index: OplogIndex,
-    lane: lane::OpLane,
-    /// The turn of the stream's transaction, held from the stream's first execution until it
-    /// ends, where the driver keeps the transaction's connection for the stream. Clones of the
-    /// entry share the slot, so the turn ends with the last read that still runs.
-    transaction_lease: access::HeldLease,
 }
 
 impl<T: RdbmsType + 'static> RdbmsResultStreamEntry<T> {
@@ -785,8 +832,6 @@ impl<T: RdbmsType + 'static> RdbmsResultStreamEntry<T> {
             opened: Arc::new(OnceCell::new()),
             transaction,
             begin_index,
-            lane: lane::OpLane::default(),
-            transaction_lease: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }
@@ -799,6 +844,16 @@ fn rdbms_transaction_lost() -> RdbmsError {
     RdbmsError::ResourceLost("Database transaction is no longer available".to_string())
 }
 
+type NativeTransactionCompletion =
+    crate::durable_host::calls::TransactionFuture<(Result<(), RdbmsError>, bool)>;
+
+#[derive(Default)]
+struct TransactionProgress {
+    terminal: crate::durable_host::calls::TransactionTerminalProgress,
+    result: std::sync::Mutex<Option<Result<(), RdbmsError>>>,
+    native: std::sync::Mutex<Option<NativeTransactionCompletion>>,
+}
+
 #[derive(Clone)]
 pub struct RdbmsTransactionEntry<T: RdbmsType + 'static> {
     pool_key: RdbmsPoolKey,
@@ -808,7 +863,12 @@ pub struct RdbmsTransactionEntry<T: RdbmsType + 'static> {
     persisted: bool,
     replay_drop:
         Option<Arc<std::sync::Mutex<Option<crate::durable_host::concurrent::ReplayCallHandle>>>>,
-    lane: lane::OpLane,
+    /// Chosen before the terminal import's first await, independently of task scheduling.
+    terminal: Arc<std::sync::OnceLock<TransactionTerminal>>,
+    /// Selected waits and effects remain resumable after physical Store disposal.
+    progress: Arc<TransactionProgress>,
+    /// A detached terminal task retains the entry until cleanup can find its protocol.
+    dropped: Arc<std::sync::atomic::AtomicBool>,
     // ResourceTable iteration exposes values without handles. Retain the handle so
     // host cleanup can invoke the typed Drop path without allocating another slot.
     resource_rep: Option<u32>,
@@ -828,7 +888,9 @@ impl<T: RdbmsType + 'static> RdbmsTransactionEntry<T> {
             begin_index,
             persisted,
             replay_drop: None,
-            lane: lane::OpLane::default(),
+            terminal: Arc::new(std::sync::OnceLock::new()),
+            progress: Arc::new(TransactionProgress::default()),
+            dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resource_rep: None,
         }
     }

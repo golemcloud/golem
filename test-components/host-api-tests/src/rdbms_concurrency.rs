@@ -2,6 +2,7 @@
 //! databases. The test blocks the first statement of a scenario: it holds the row lock of
 //! `<table>_lock` on Postgres and MySQL, and gates statements marked `/* gate */` on Ignite.
 
+use futures_concurrency::future::Join;
 use golem_rust::bindings::golem::rdbms::ignite2::{
     DbConnection as IgniteConnection, DbResultStream as IgniteStream,
     DbTransaction as IgniteTransaction,
@@ -232,13 +233,14 @@ async fn issued<F: Future>(future: F) -> Pin<Box<F>> {
 }
 
 /// Polls an import once, so the host issues it, and returns it.
-async fn started<F: Future + Unpin>(mut future: F) -> F {
-    poll_fn(|cx| {
-        let _ = Pin::new(&mut future).poll(cx);
-        Poll::Ready(())
-    })
-    .await;
-    future
+async fn started<F: Future + Unpin>(mut future: F) -> impl Future<Output = F::Output> {
+    let result = poll_fn(|cx| Poll::Ready(Pin::new(&mut future).poll(cx))).await;
+    async move {
+        match result {
+            Poll::Ready(result) => result,
+            Poll::Pending => future.await,
+        }
+    }
 }
 
 /// The name of the `db-error` case of a failed call.
@@ -311,22 +313,34 @@ impl RdbmsConcurrency for RdbmsConcurrencyImpl {
                 first.await?;
                 "b-before-a".to_string()
             }
-            // Three statements on one connection, issued before any is awaited.
-            "connection-order" => {
+            // Independent pool statements complete on the same connection while the first
+            // statement is blocked. The last insert witnesses both completed guest awaits.
+            "connection-statements" => {
                 let connection = Connection::open(&engine, &address).await?;
                 let first = issued(connection.execute(blocked(&table))).await;
-                let second = issued(connection.execute(insert(&table, 2))).await;
-                let third = issued(connection.execute(insert(&table, 3))).await;
-                format!("{:?};{:?};{:?}", first.await, second.await, third.await)
+                let (second, third) = (
+                    connection.execute(insert(&table, 2)),
+                    connection.execute(insert(&table, 3)),
+                )
+                    .join()
+                    .await;
+                connection.execute(insert(&table, 4)).await?;
+                format!("{:?};{:?};{:?}", first.await, second, third)
             }
-            // Three statements on one transaction, issued before any is awaited.
-            "transaction-order" => {
+            // Concurrent statements share the adapter's transaction mutex. Their execution
+            // order is unspecified; each statement must succeed exactly once.
+            "transaction-statements" => {
                 let connection = Connection::open(&engine, &address).await?;
                 let transaction = connection.begin().await?;
                 let first = issued(transaction.execute(blocked(&table))).await;
-                let second = issued(transaction.execute(insert(&table, 2))).await;
-                let third = issued(transaction.execute(insert(&table, 3))).await;
-                let results = format!("{:?};{:?};{:?}", first.await, second.await, third.await);
+                let (first, second, third) = (
+                    first,
+                    transaction.execute(insert(&table, 2)),
+                    transaction.execute(insert(&table, 3)),
+                )
+                    .join()
+                    .await;
+                let results = format!("{first:?};{second:?};{third:?}");
                 transaction.commit().await?;
                 results
             }
