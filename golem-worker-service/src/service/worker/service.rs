@@ -5200,6 +5200,10 @@ impl WorkerService {
         auth: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<NativeToolDefinition> {
+        // A tool name that is not valid names no tool, so the request is refused before any
+        // check, and reveals nothing.
+        let tool_name = ToolName::try_from(request.tool_name.as_str())
+            .map_err(WorkerServiceError::TypeChecker)?;
         let (component, owner) = match (request.agent_id, request.component_id) {
             (Some(agent_id), None) => {
                 self.require_agent_address(
@@ -5210,22 +5214,12 @@ impl WorkerService {
                     surface,
                 )
                 .await?;
-                // A tool name that is not valid keeps today's view of the agent, and the lookup
-                // of the tool then refuses the name.
-                let access = match ToolName::try_from(request.tool_name.as_str()) {
-                    Ok(tool) => AgentAccess::hosted_tool(tool),
-                    Err(_) => AgentAccess::agent(
-                        CatalogOperation::ViewAgent,
-                        AgentVerb::View,
-                        AgentResourcePattern::Any,
-                    ),
-                };
                 let agent = self
                     .managed_agent(
                         &OwnedAgentId::new(environment_id, &agent_id),
                         None,
                         &auth,
-                        &access,
+                        &AgentAccess::hosted_tool(tool_name.clone()),
                         surface,
                     )
                     .await?;
@@ -5250,7 +5244,7 @@ impl WorkerService {
                 let component = self
                     .creating_component(environment_id, Some(component_id))
                     .await?;
-                self.authorize_component_tool(&auth, &component, &request.tool_name, surface)
+                self.authorize_component_tool(&auth, &component, &tool_name, surface)
                     .await?;
                 (
                     component,
@@ -5264,7 +5258,7 @@ impl WorkerService {
             }
         };
         let (definition, deployment_revision) = self
-            .effective_tool_definition(&component, &owner, &request.tool_name)
+            .effective_tool_definition(&component, &owner, tool_name.as_str())
             .await?;
         Ok(NativeToolDefinition {
             definition,
@@ -5274,27 +5268,21 @@ impl WorkerService {
     }
 
     /// Decides the description of a tool of `component`'s environment by name: `tool : view` on
-    /// the tool, which today's `view : *` on every agent of the component answers. A tool name
-    /// that is not valid keeps today's check, and the lookup of the tool then refuses the name.
+    /// the tool, which today's `view : *` on every agent of the component answers.
     async fn authorize_component_tool(
         &self,
         auth: &AuthCtx,
         component: &Component,
-        tool_name: &str,
+        tool_name: &ToolName,
         surface: Surface,
     ) -> WorkerResult<()> {
         let check = component_agents_check(component, AgentVerb::View, AgentResourcePattern::Any);
-        let Ok(tool_name) = ToolName::try_from(tool_name) else {
-            auth.authorize_permission(&check)
-                .map_err(AuthServiceError::Unauthorized)?;
-            return Ok(());
-        };
         let operation = Operation::single(
             CatalogOperation::ViewTool,
             Resource::None,
             DecisionTarget::Tool(ToolTarget {
                 environment_id: component.environment_id,
-                tool_name,
+                tool_name: tool_name.clone(),
             }),
         )
         .map_err(|error| WorkerServiceError::Internal(error.to_string()))?;
@@ -13538,6 +13526,16 @@ mod tests {
             component_id: Option<ComponentId>,
             auth: AuthCtx,
         ) -> WorkerResult<NativeToolDefinition> {
+            describe_tool(harness, "weather", agent_id, component_id, auth).await
+        }
+
+        async fn describe_tool(
+            harness: &RestHarness,
+            tool_name: &str,
+            agent_id: Option<AgentId>,
+            component_id: Option<ComponentId>,
+            auth: AuthCtx,
+        ) -> WorkerResult<NativeToolDefinition> {
             harness
                 .worker_service
                 .describe_tool_rest(
@@ -13545,7 +13543,7 @@ mod tests {
                     NativeToolDescribeRequest {
                         agent_id,
                         component_id,
-                        tool_name: "weather".into(),
+                        tool_name: tool_name.into(),
                     },
                     auth,
                     Surface::Rest,
@@ -13641,6 +13639,35 @@ mod tests {
                     ("tool", "weather".to_string())
                 ]
             );
+        }
+
+        #[test]
+        async fn a_description_of_a_malformed_tool_name_is_refused_before_any_check() {
+            let sink = TestAuditSink::keeping();
+            let (mut harness, components) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+
+            for (agent_id, component_id) in
+                [(None, Some(harness.component_id)), (Some(agent_id), None)]
+            {
+                for auth in [agent_viewer(), auth_ctx_with_permissions(Vec::new())] {
+                    let error = describe_tool(&harness, "Not_Kebab", agent_id, component_id, auth)
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        matches!(error, WorkerServiceError::TypeChecker(_)),
+                        "{agent_id:?} {component_id:?}: {error:?}"
+                    );
+                }
+            }
+
+            let records = sink.records();
+            assert!(records.is_empty(), "{records:?}");
+            assert!(components.tool_queries.lock().unwrap().is_empty());
         }
 
         fn is_type_not_found(error: &WorkerServiceError) -> bool {
