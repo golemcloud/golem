@@ -277,7 +277,8 @@ oplog_entry! {
             error: String,
             start_index: OplogIndex,
             /// An `AgentInvocationSettled` entry closes the invocation; when false, this entry
-            /// closes it.
+            /// closes it, unless an entity body recorded it (entity attribution): such an entry
+            /// ends only that entity body.
             awaits_settlement: bool,
         }
     },

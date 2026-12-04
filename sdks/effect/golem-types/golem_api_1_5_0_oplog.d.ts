@@ -320,7 +320,8 @@ declare module 'golem:api/oplog@1.5.0' {
     /**
      * The error was recorded at the export's return: the invocation's background work
      * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
-     * When false, this entry closes the invocation.
+     * When false, this entry closes the invocation, unless an entity body recorded it: such
+     * an entry ends only that entity body.
      */
     awaitsSettlement: boolean;
   };
