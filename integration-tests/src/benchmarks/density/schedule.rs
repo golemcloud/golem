@@ -77,49 +77,72 @@ pub async fn run_cell(
     let target_count = target_count(config.target_pattern, *rates.last().unwrap());
     let target_names = target_names(config, target_count);
     let targets = target_ids(&target_names);
-    warm_targets(&user, &component, &targets).await?;
     let emitters = emitter_ids(config, *rates.last().unwrap());
-    warm_emitters(&user, &component, &emitters).await?;
+    let workers = std::sync::Mutex::new(Vec::new());
+    let recorder = BenchmarkRecorder::new();
     let mut outcome = ScheduleOutcome::default();
+    let result = async {
+        warm_targets(&recorder, &user, &component, &targets, &workers).await?;
+        warm_emitters(&recorder, &user, &component, &emitters, &workers).await?;
 
-    match config.residency {
-        ScheduleTargetResidency::Warm => {
-            for &rate in rates {
-                let period = run_rate_period(
+        match config.residency {
+            ScheduleTargetResidency::Warm => {
+                let mut last_due_at = None;
+                for &rate in rates {
+                    let period = run_rate_period(
+                        &recorder,
+                        &user,
+                        &component,
+                        &emitters,
+                        &target_names,
+                        config.context_spans,
+                        rate,
+                        config.rate_period,
+                    )
+                    .await?;
+                    last_due_at = period.last_due_at;
+                    outcome.record_period(rate, config.rate_period, period);
+                }
+                drain_scheduled_tail(last_due_at).await;
+            }
+            ScheduleTargetResidency::Cold => {
+                let rate = *rates.last().unwrap();
+                let batch = schedule_batch(
+                    &recorder,
                     &user,
                     &component,
                     &emitters,
                     &target_names,
                     config.context_spans,
                     rate,
-                    config.rate_period,
                 )
                 .await?;
-                outcome.record_period(rate, config.rate_period, period);
+                outcome.record(rate, batch.scheduled.into(), batch.registration_latency);
+                probe.restart_executor().await?;
+                tokio::time::sleep(SCHEDULE_LEAD + DELIVERY_GRACE).await;
+                let recovery_start = Instant::now();
+                super::record_invocation(
+                    &recorder,
+                    "ScheduleCounter/poll",
+                    user.invoke_and_await_agent(&component, &targets[0], "poll", data_value!()),
+                )
+                .await?;
+                outcome.recovery_latency = Some(recovery_start.elapsed());
             }
         }
-        ScheduleTargetResidency::Cold => {
-            let rate = *rates.last().unwrap();
-            let batch = schedule_batch(
-                &user,
-                &component,
-                &emitters,
-                &target_names,
-                config.context_spans,
-                rate,
-            )
-            .await?;
-            outcome.record(rate, batch.scheduled.into(), batch.registration_latency);
-            probe.restart_executor().await?;
-            tokio::time::sleep(SCHEDULE_LEAD + DELIVERY_GRACE).await;
-            let recovery_start = Instant::now();
-            user.invoke_and_await_agent(&component, &targets[0], "poll", data_value!())
-                .await?;
-            outcome.recovery_latency = Some(recovery_start.elapsed());
-        }
-    }
 
-    Ok(outcome.into_benchmark_result(config, target_count, measurement_environment))
+        Ok::<_, anyhow::Error>(())
+    };
+    super::finish_cell(&recorder, "density-schedule", result, async {
+        let workers = workers.lock().unwrap().clone();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            crate::benchmarks::delete_workers(&user, &workers, &recorder).await;
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("schedule agent cleanup timed out"))
+    })
+    .await;
+    Ok(outcome.into_benchmark_result(config, target_count, recorder, measurement_environment))
 }
 
 async fn resolve_uniform_component(
@@ -176,25 +199,39 @@ fn emitter_ids(config: &CellConfig, count: u32) -> Vec<ParsedAgentKey> {
 }
 
 async fn warm_targets(
+    recorder: &BenchmarkRecorder,
     user: &TestUserContext<BenchmarkTestDependencies>,
     component: &ComponentDto,
     targets: &[ParsedAgentKey],
+    workers: &std::sync::Mutex<Vec<golem_common::model::agent::OwnedAgentId>>,
 ) -> anyhow::Result<()> {
     for target in targets {
-        user.invoke_and_await_agent(component, target, "poll", data_value!())
-            .await?;
+        let result = super::record_invocation(
+            recorder,
+            "ScheduleCounter/poll",
+            user.invoke_and_await_agent(component, target, "poll", data_value!()),
+        )
+        .await?;
+        workers.lock().unwrap().push(result.agent_id().clone());
     }
     Ok(())
 }
 
 async fn warm_emitters(
+    recorder: &BenchmarkRecorder,
     user: &TestUserContext<BenchmarkTestDependencies>,
     component: &ComponentDto,
     emitters: &[ParsedAgentKey],
+    workers: &std::sync::Mutex<Vec<golem_common::model::agent::OwnedAgentId>>,
 ) -> anyhow::Result<()> {
     for emitter in emitters {
-        user.invoke_and_await_agent(component, emitter, "warm", data_value!())
-            .await?;
+        let result = super::record_invocation(
+            recorder,
+            "ScheduleEmitter/warm",
+            user.invoke_and_await_agent(component, emitter, "warm", data_value!()),
+        )
+        .await?;
+        workers.lock().unwrap().push(result.agent_id().clone());
     }
     Ok(())
 }
@@ -205,6 +242,7 @@ struct Batch {
 }
 
 async fn schedule_batch(
+    recorder: &BenchmarkRecorder,
     user: &TestUserContext<BenchmarkTestDependencies>,
     component: &ComponentDto,
     emitters: &[ParsedAgentKey],
@@ -222,11 +260,15 @@ async fn schedule_batch(
         async move {
             tokio::time::sleep_until(registration_at.into()).await;
             let (seconds, nanoseconds) = scheduled_at(due_at);
-            user.invoke_and_await_agent(
-                component,
-                emitter,
-                "schedule_poll_at",
-                data_value!(target_name, seconds, nanoseconds, context_spans),
+            super::record_invocation(
+                recorder,
+                "ScheduleEmitter/schedule_poll_at",
+                user.invoke_and_await_agent(
+                    component,
+                    emitter,
+                    "schedule_poll_at",
+                    data_value!(target_name, seconds, nanoseconds, context_spans),
+                ),
             )
             .await
         }
@@ -239,6 +281,7 @@ async fn schedule_batch(
 }
 
 async fn run_rate_period(
+    recorder: &BenchmarkRecorder,
     user: &TestUserContext<BenchmarkTestDependencies>,
     component: &ComponentDto,
     emitters: &[ParsedAgentKey],
@@ -259,11 +302,15 @@ async fn run_rate_period(
             async move {
                 tokio::time::sleep_until(registration_at.into()).await;
                 let (seconds, nanoseconds) = scheduled_at(due_at);
-                user.invoke_and_await_agent(
-                    component,
-                    emitter,
-                    "schedule_poll_at",
-                    data_value!(target_name, seconds, nanoseconds, context_spans),
+                super::record_invocation(
+                    recorder,
+                    "ScheduleEmitter/schedule_poll_at",
+                    user.invoke_and_await_agent(
+                        component,
+                        emitter,
+                        "schedule_poll_at",
+                        data_value!(target_name, seconds, nanoseconds, context_spans),
+                    ),
                 )
                 .await
             }
@@ -274,7 +321,18 @@ async fn run_rate_period(
     Ok(PeriodOutcome {
         scheduled,
         registration_latency: started.elapsed(),
+        last_due_at: scheduled
+            .checked_sub(1)
+            .map(|index| due_start + Duration::from_secs_f64(index as f64 / rate as f64)),
     })
+}
+
+async fn drain_scheduled_tail(last_due_at: Option<SystemTime>) {
+    if let Some(last_due_at) = last_due_at
+        && let Ok(remaining) = (last_due_at + DELIVERY_GRACE).duration_since(SystemTime::now())
+    {
+        tokio::time::sleep(remaining).await;
+    }
 }
 
 fn expected_actions(rate: u32, rate_period: Duration) -> u64 {
@@ -292,6 +350,7 @@ fn scheduled_at(deadline: SystemTime) -> (u64, u32) {
 struct PeriodOutcome {
     scheduled: u64,
     registration_latency: Duration,
+    last_due_at: Option<SystemTime>,
 }
 
 struct RatePeriod {
@@ -334,9 +393,9 @@ impl ScheduleOutcome {
         self,
         config: &CellConfig,
         targets: u32,
+        recorder: BenchmarkRecorder,
         measurement_environment: golem_test_framework::benchmark::MeasurementEnvironment,
     ) -> BenchmarkResult {
-        let recorder = BenchmarkRecorder::new();
         recorder.count(&ResultKey::primary("scheduled-actions"), self.scheduled);
         if self.expected_scheduled > 0 {
             recorder.count(
@@ -431,6 +490,43 @@ impl ScheduleOutcome {
 mod tests {
     use super::*;
     use test_r::test;
+
+    #[test]
+    async fn warm_schedule_cleanup_waits_for_delivery_but_failed_cells_do_not() {
+        for failed in [false, true] {
+            let recorder = BenchmarkRecorder::new();
+            let last_due_at = SystemTime::now() + Duration::from_millis(30);
+            let drained_at = last_due_at + DELIVERY_GRACE;
+            let deleted = std::sync::Mutex::new(None);
+            super::super::finish_cell(
+                &recorder,
+                "schedule",
+                async {
+                    if failed {
+                        anyhow::bail!("registration failed after partial warmup");
+                    }
+                    drain_scheduled_tail(Some(last_due_at)).await;
+                    Ok(())
+                },
+                async {
+                    *deleted.lock().unwrap() = Some(SystemTime::now());
+                    Ok(())
+                },
+            )
+            .await;
+            let deleted_at = deleted.lock().unwrap().unwrap();
+            if failed {
+                assert!(deleted_at < drained_at);
+                assert_eq!(
+                    recorder.failures()[&ResultKey::primary("schedule")].len(),
+                    1
+                );
+            } else {
+                assert!(deleted_at >= drained_at);
+                assert!(recorder.failures().is_empty());
+            }
+        }
+    }
 
     #[test]
     fn rate_validation_rejects_non_geometric_ordering_errors() {
