@@ -183,35 +183,50 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
             denied = live_denied;
         }
         if !call.is_live() {
-            request.substitutions = call
-                .recorded_request_access(accessor, accessor.getter())
-                .await
-                .map_err(|error| call.trap(error))?
-                .substitutions;
+            let start_index = call.start_index();
+            let trap_context = call.trap_context();
             match call
                 .replay_access_deferred(accessor, accessor.getter())
                 .await?
             {
                 DeferredCallReplayOutcome::Replayed(resp, delivery) => {
                     let resp: HostResponseWebsocketConnectResponse = resp;
-                    let result = match resp.result {
+                    let (result, delivery) = match resp.result {
                         Ok(()) => {
-                            let resource = accessor.with(|mut access| {
-                                let ctx = access.get();
-                                let resource = ctx.as_wasi_view().table().push(
-                                    WebSocketConnectionEntry::Replay(Arc::new(Mutex::new(()))),
-                                )?;
-                                ctx.register_open_websocket(resource.rep(), request);
-                                Ok::<_, anyhow::Error>(resource)
-                            })?;
-                            Ok(Ok(resource))
+                            let (resource, delivery) = delivery.continue_with(async {
+                                let recorded = DurableCallSession::<
+                                    host_functions::WebsocketClientConnect,
+                                    NotCancellable,
+                                >::recorded_request_at_access(start_index, accessor, accessor.getter())
+                                .await
+                                .map_err(|error| crate::durable_host::durability::mark_durable_call_trap_context(
+                                    error.into(), trap_context,
+                                ))?;
+                                request.substitutions = recorded.substitutions;
+                                accessor.with(|mut access| {
+                                    let ctx = access.get();
+                                    let resource = ctx.as_wasi_view().table().push(
+                                        WebSocketConnectionEntry::Replay(Arc::new(Mutex::new(()))),
+                                    )?;
+                                    ctx.register_open_websocket(resource.rep(), request);
+                                    Ok::<_, anyhow::Error>(resource)
+                                })
+                            }).await?;
+                            (Ok(resource), delivery)
                         }
-                        Err(e) => Ok(Err(serializable_error_to_error(e))),
+                        Err(e) => (Err(serializable_error_to_error(e)), delivery),
                     };
                     delivery.deliver_at_accessor_terminal(accessor).await?;
-                    return result;
+                    return Ok(result);
                 }
-                DeferredCallReplayOutcome::Incomplete(live) => call = live,
+                DeferredCallReplayOutcome::Incomplete(live) => {
+                    call = live;
+                    request.substitutions = call
+                        .recorded_request_access(accessor, accessor.getter())
+                        .await
+                        .map_err(|error| call.trap(error))?
+                        .substitutions;
+                }
             }
         }
 
