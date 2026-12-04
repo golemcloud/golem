@@ -313,6 +313,7 @@ sealed trait JsAgentError extends js.Object {
   def tag: String = js.native
 }
 object JsAgentError {
+  def cancelled: JsAgentError                              = JsShape.tagOnly[JsAgentError]("cancelled")
   def invalidInput(message: String): JsAgentError          = JsShape.tagged[JsAgentError]("invalid-input", message)
   def invalidMethod(message: String): JsAgentError         = JsShape.tagged[JsAgentError]("invalid-method", message)
   def invalidType(message: String): JsAgentError           = JsShape.tagged[JsAgentError]("invalid-type", message)

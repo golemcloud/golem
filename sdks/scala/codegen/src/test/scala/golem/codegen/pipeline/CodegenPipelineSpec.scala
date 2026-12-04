@@ -2008,7 +2008,10 @@ class CodegenPipelineSpec extends munit.FunSuite {
     assert(result.rpc.files.nonEmpty)
     val content = result.rpc.files.head.content
     // InvocationContext param should be filtered out
-    assert(content.contains("def apply(data: String)"), s"missing filtered apply in:\n$content")
+    assert(
+      content.contains("def apply(data: String, signal: _root_.golem.CancellationSignal"),
+      s"missing filtered apply in:\n$content"
+    )
     assert(!content.contains("caller: InvocationContext"), s"context param should be filtered:\n$content")
   }
 
@@ -2038,7 +2041,12 @@ class CodegenPipelineSpec extends munit.FunSuite {
       content.startsWith("package example\n\nimport java.util.UUID\nimport scala.concurrent.Future\n\n"),
       content
     )
-    assert(content.contains("def apply(id: UUID): _root_.scala.concurrent.Future[Option[UUID]]"), content)
+    assert(
+      content.contains(
+        "def apply(id: UUID, signal: _root_.golem.CancellationSignal = _root_.golem.CancellationSignal.never): _root_.scala.concurrent.Future[Option[UUID]]"
+      ),
+      content
+    )
     assert(content.contains("def upsert(tenant: UUID): UsersRemote"), content)
     assert(content.contains("_root_.golem.AgentCompanionBase[_root_.example.Users]"), content)
   }
@@ -2067,7 +2075,7 @@ class CodegenPipelineSpec extends munit.FunSuite {
       ),
       content
     )
-    assert(content.contains("def apply(key: Key, amount: Quantity)"), content)
+    assert(content.contains("def apply(key: Key, amount: Quantity, signal: _root_.golem.CancellationSignal"), content)
   }
 
   test("rpc client keeps package-level imports at their package clause") {

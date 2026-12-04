@@ -26,6 +26,7 @@ import scala.scalajs.js.JSConverters._
 import scala.scalajs.js.typedarray.Uint8Array
 import scala.concurrent.{Future, Promise}
 import golem.concurrent.Implicits.global
+import golem.concurrent.InvocationCancellation
 import scala.util.{Failure, Success, Try}
 import golem.FutureInterop
 import zio.blocks.async.*
@@ -824,6 +825,7 @@ object SchemaWireInterop {
         transferred += new PreparedStream(stream)
         Future.successful(JsSchemaValueNode.streamValue(stream.raw.asInstanceOf[js.Any]))
       case Some(stream: GuestSchemaValueStream.Native[?]) =>
+        val signal   = InvocationCancellation.current
         val prepared = new PreparedStream(stream)
         transferred += prepared
         val lifecycle = new NativeSchemaValueIteratorLifecycle(stream)
@@ -833,60 +835,65 @@ object SchemaWireInterop {
           private def doneResult: js.Object =
             js.Dynamic.literal("done" -> true).asInstanceOf[js.Object]
 
-          def next(): js.Promise[js.Object] = {
-            if (completed) return FutureInterop.toPromise(Future.successful(doneResult))
-            val ownership = stream.activeOwnership
-            lifecycle.begin() match {
-              case Left(error) => FutureInterop.toPromise(Future.failed(error))
-              case Right(_)    =>
-                val pulling = AgentStreamOwnership.capture(ownership)(stream.pull()).flatMap {
-                  case None =>
-                    lifecycle.close().map { _ =>
-                      completed = true
-                      outcome.trySuccess(
-                        js.Dynamic.literal("tag" -> "ok", "val" -> js.undefined).asInstanceOf[JsStreamOutcome]
-                      )
-                      doneResult
-                    }
-                  case Some(value) =>
-                    AgentStreamOwnership
-                      .capture(ownership) {
-                        prepareValueTreeToJsAsync(value)
-                      }
-                      .flatMap(lifecycle.accept)
-                      .map(tree => js.Dynamic.literal("done" -> false, "value" -> tree).asInstanceOf[js.Object])
-                }
-
-                FutureInterop.toPromise(
-                  pulling.transformWith {
-                    case success @ Success(_) => Future.fromTry(success)
-                    case Failure(error)       =>
-                      completed = true
-                      val failure = error match {
-                        case StreamError.Failed(value) => value
-                        case other                     =>
-                          TypedSchemaValue(
-                            SchemaGraph(scala.collection.immutable.ListMap.empty, t.string),
-                            SchemaValue.StringValue(Option(other.getMessage).getOrElse(other.toString))
-                          )
-                      }
-                      AgentStreamOwnership.cleanup(lifecycle.close()).flatMap { _ =>
-                        typedToJsAsync(SchemaWire.typedSchemaValueToWit(failure)).map { value =>
+          def next(): js.Promise[js.Object] =
+            if (completed) FutureInterop.toPromise(Future.successful(doneResult))
+            else
+              InvocationCancellation.run(signal) {
+                val ownership = stream.activeOwnership
+                lifecycle.begin() match {
+                  case Left(error) => FutureInterop.toPromise(Future.failed(error))
+                  case Right(_)    =>
+                    val pulling = AgentStreamOwnership.capture(ownership)(stream.pull()).flatMap {
+                      case None =>
+                        lifecycle.close().map { _ =>
+                          completed = true
                           outcome.trySuccess(
-                            js.Dynamic
-                              .literal("tag" -> "err", "val" -> js.Dynamic.literal("tag" -> "failed", "val" -> value))
-                              .asInstanceOf[JsStreamOutcome]
+                            js.Dynamic.literal("tag" -> "ok", "val" -> js.undefined).asInstanceOf[JsStreamOutcome]
                           )
                           doneResult
                         }
+                      case Some(value) =>
+                        AgentStreamOwnership
+                          .capture(ownership) {
+                            prepareValueTreeToJsAsync(value)
+                          }
+                          .flatMap(lifecycle.accept)
+                          .map(tree => js.Dynamic.literal("done" -> false, "value" -> tree).asInstanceOf[js.Object])
+                    }
+
+                    FutureInterop.toPromise(
+                      pulling.transformWith {
+                        case success @ Success(_) => Future.fromTry(success)
+                        case Failure(error)       =>
+                          completed = true
+                          val failure = error match {
+                            case StreamError.Failed(value) => value
+                            case other                     =>
+                              TypedSchemaValue(
+                                SchemaGraph(scala.collection.immutable.ListMap.empty, t.string),
+                                SchemaValue.StringValue(Option(other.getMessage).getOrElse(other.toString))
+                              )
+                          }
+                          AgentStreamOwnership.cleanup(lifecycle.close()).flatMap { _ =>
+                            typedToJsAsync(SchemaWire.typedSchemaValueToWit(failure)).map { value =>
+                              outcome.trySuccess(
+                                js.Dynamic
+                                  .literal(
+                                    "tag" -> "err",
+                                    "val" -> js.Dynamic.literal("tag" -> "failed", "val" -> value)
+                                  )
+                                  .asInstanceOf[JsStreamOutcome]
+                              )
+                              doneResult
+                            }
+                          }
                       }
-                  }
-                )
-            }
-          }
+                    )
+                }
+              }
 
           @scala.scalajs.js.annotation.JSName("return")
-          def close(): js.Promise[js.Object] = {
+          def close(): js.Promise[js.Object] = InvocationCancellation.run(signal) {
             completed = true
             outcome.trySuccess(js.undefined)
             FutureInterop.toPromise(lifecycle.close().map(_ => doneResult))

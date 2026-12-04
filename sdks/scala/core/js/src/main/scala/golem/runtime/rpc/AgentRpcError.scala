@@ -41,8 +41,8 @@ object AgentRpcError {
   final case class Conflict(detail: String) extends AgentRpcError { val message = s"conflict: $detail" }
 
   /**
-   * The awaited invocation was cancelled: withdrawn before it started, or
-   * ended early because a cancel request reached it.
+   * The awaited invocation was cancelled: withdrawn before it started, or ended
+   * early because a cancel request reached it.
    */
   final case class Cancelled(detail: String) extends AgentRpcError { val message = s"cancelled: $detail" }
 
