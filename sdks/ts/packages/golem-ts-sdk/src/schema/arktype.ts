@@ -40,9 +40,11 @@ import {
   v,
 } from '../internal/schema-model';
 import { readDeclaredField, SchemaCodec, SchemaWalker } from './codec';
-import { registerSchemaWalker } from './adapter';
+import { registerSchemaWalker } from './registry';
 import { RecursionRegistry } from './recursion';
 import { buildDiscriminatedVariantCodec } from './union';
+import type { StandardSchemaV1 } from './standardSchema';
+import { collectConfigDefault, nativeConfigDefault } from './configDefault';
 
 type Node = any;
 
@@ -161,7 +163,18 @@ function walkNode(node: Node, reg: RecursionRegistry): SchemaCodec {
     }
     n = resolved;
   }
-  return reg.compile(n, () => walkNodeBody(n, reg));
+  return reg.compile(n, () => {
+    const codec = walkNodeBody(n, reg);
+    return reg.config
+      ? collectConfigDefault(codec, [
+          ...(codec.fields?.map((field) => field.codec) ?? []),
+          ...(codec.tupleItems ?? []),
+          ...[codec.optionInner, codec.listItem, codec.mapKey, codec.mapValue].filter(
+            (child): child is SchemaCodec => child !== undefined,
+          ),
+        ])
+      : codec;
+  });
 }
 
 /** Structural dispatch for an (already alias-resolved) ArkType internal node. */
@@ -240,8 +253,14 @@ function walkUnion(node: Node, reg: RecursionRegistry): SchemaCodec {
   }
 
   if (branches.length === 0) throw new Error('ArkType union has no branches');
+  const memberCodecs = branches.map((b) => walkNode(b, reg));
+  if (reg.config && memberCodecs.some((codec) => codec.configDefault !== undefined)) {
+    throw new TypeError(
+      'Nested config defaults cannot be exported in a union; use s.default on the whole static field',
+    );
+  }
   return buildDiscriminatedVariantCodec(
-    branches.map((b) => walkNode(b, reg)),
+    memberCodecs,
     branches.map((branch) =>
       Object.fromEntries(
         (branch.inner?.structure?.inner?.required ?? []).map((entry: Node) => {
@@ -322,11 +341,20 @@ function walkStructure(node: Node, reg: RecursionRegistry): SchemaCodec {
       codec: walkNode(nodeOf(r.value), reg),
       optional: false,
     })),
-    ...optional.map((o) => ({
-      name: o.key as string,
-      codec: optionCodec(walkNode(nodeOf(o.value), reg)),
-      optional: true,
-    })),
+    ...optional.map((o) => {
+      const inner = walkNode(nodeOf(o.value), reg);
+      const codec = optionCodec(inner);
+      const configDefault = reg.config ? nativeConfigDefault(o.inner, 'default', codec) : undefined;
+      if (reg.config && configDefault === undefined) collectConfigDefault(codec, [inner]);
+      return {
+        name: o.key as string,
+        codec: {
+          ...codec,
+          configDefault,
+        },
+        optional: true,
+      };
+    }),
   ];
   const fields: NamedFieldType[] = fieldCodecs.map((f) => field(f.name, f.codec.graph.root));
   const defs = mergeGraphDefs(fieldCodecs.map((f) => f.codec.graph));
@@ -383,6 +411,9 @@ function walkSequence(node: Node, reg: RecursionRegistry): SchemaCodec {
   const inner = node.inner ?? node;
 
   if (inner.variadic) {
+    if (reg.config && (inner.prefix?.length || inner.postfix?.length || inner.optionals?.length)) {
+      throw new TypeError('Static config cannot export a tuple with a variadic segment');
+    }
     const elemCodec = walkNode(nodeOf(inner.variadic), reg);
     return {
       graph: { defs: elemCodec.graph.defs, root: t.list(elemCodec.graph.root) },
@@ -393,16 +424,41 @@ function walkSequence(node: Node, reg: RecursionRegistry): SchemaCodec {
     };
   }
 
-  if (Array.isArray(inner.prefix) && inner.prefix.length > 0) {
-    const itemCodecs = (inner.prefix as Node[]).map((p) => walkNode(nodeOf(p), reg));
+  if (
+    Array.isArray(inner.prefix) ||
+    Array.isArray(inner.optionals) ||
+    Array.isArray(inner.postfix)
+  ) {
+    const itemCodecs = [
+      ...(inner.prefix ?? []).map((item: Node) => walkNode(nodeOf(item), reg)),
+      ...(inner.optionals ?? []).map((item: Node) => {
+        const child = walkNode(nodeOf(item), reg);
+        const wrapped = optionCodec(child);
+        return reg.config ? collectConfigDefault(wrapped, [child]) : wrapped;
+      }),
+      ...(inner.postfix ?? []).map((item: Node) => walkNode(nodeOf(item), reg)),
+    ] as SchemaCodec[];
     const defs = mergeGraphDefs(itemCodecs.map((c) => c.graph));
+    const optionalStart =
+      inner.optionals?.length && !inner.postfix?.length ? (inner.prefix?.length ?? 0) : undefined;
     return {
       graph: { defs, root: t.tuple(itemCodecs.map((c) => c.graph.root)) },
-      toValue: (value) => v.tuple((value as unknown[]).map((e, i) => itemCodecs[i].toValue(e))),
-      fromValue: (sv) =>
-        (sv as Extract<SchemaValue, { tag: 'tuple' }>).elements.map((e, i) =>
-          itemCodecs[i].fromValue(e),
-        ),
+      tupleItems: itemCodecs,
+      tupleOptionalStart: optionalStart,
+      toValue: (value) =>
+        v.tuple(itemCodecs.map((codec, index) => codec.toValue((value as unknown[])[index]))),
+      fromValue: (sv) => {
+        const elements = (sv as Extract<SchemaValue, { tag: 'tuple' }>).elements;
+        const values = elements.map((element, index) => itemCodecs[index].fromValue(element));
+        if (optionalStart !== undefined) {
+          while (values.length > optionalStart) {
+            const last = elements[values.length - 1];
+            if (last.tag !== 'option' || last.value !== undefined) break;
+            values.pop();
+          }
+        }
+        return values;
+      },
     };
   }
 
@@ -411,11 +467,21 @@ function walkSequence(node: Node, reg: RecursionRegistry): SchemaCodec {
   );
 }
 
-const arktypeWalker: SchemaWalker = (schema): SchemaCodec => {
+const arktypeWalker: SchemaWalker = (schema, _recurse, context): SchemaCodec => {
   // One registry per top-level compile: ArkType recurses over its node tree
   // internally, so it drives its own cycle detection rather than the adapter's
   // `recurse`.
-  return walkNode(nodeOf(schema), new RecursionRegistry());
+  const codec = walkNode(nodeOf(schema), new RecursionRegistry(context?.config));
+  return context?.config
+    ? {
+        ...codec,
+        validateConfigContainer: (value) => {
+          const result = (schema as StandardSchemaV1)['~standard'].validate(value);
+          if (result instanceof Promise || result.issues)
+            throw new TypeError('Invalid static config default');
+        },
+      }
+    : codec;
 };
 
 registerSchemaWalker('arktype', arktypeWalker);

@@ -107,6 +107,12 @@ export interface SchemaCodec {
   readonly invocationDirect?: DirectSchemaCodec;
   /** Source validator retained for metadata literals whose constraints are not representable in WIT. */
   readonly sourceSchema?: StandardSchemaV1;
+  /** Late-bound target of a recursive reference, available after compilation. */
+  readonly resolveRef?: () => SchemaCodec;
+  /** Native container checks, without parsing structural children that may be SDK markers. */
+  readonly validateConfigContainer?: (value: unknown) => void;
+  /** Portable canonical JSON default, exported as metadata, never applied by the codec. */
+  readonly configDefault?: import('./ref').JsonValue;
   /**
    * True for the unit/void type: the method's `returns` maps to WIT
    * `output-schema.unit`, so `graph` is a placeholder and is never encoded.
@@ -151,6 +157,12 @@ export interface SchemaCodec {
   readonly mapValue?: SchemaCodec;
   readonly mapKind?: 'record' | 'map';
   readonly tupleItems?: readonly SchemaCodec[];
+  /** First optional tuple slot whose absent trailing value is omitted natively. */
+  readonly tupleOptionalStart?: number;
+  /** Payload codecs in Variant case order; payloadless cases have no codec. */
+  readonly variantCases?: readonly (SchemaCodec | undefined)[];
+  /** Selected branch codecs for canonical config unions. */
+  readonly unionBranches?: ReadonlyArray<{ readonly tag: string; readonly codec: SchemaCodec }>;
   /** Arms for a WIT result. */
   readonly resultOk?: SchemaCodec;
   readonly resultErr?: SchemaCodec;
@@ -390,11 +402,17 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
         write: (value, writer) => {
           const values = value as unknown[];
           assertDenseModelArray(values, 'tuple elements');
-          if (!invocation && values.length !== items.length)
+          if (
+            !invocation &&
+            (values.length < (codec.tupleOptionalStart ?? items.length) ||
+              values.length > items.length)
+          )
             throw new TypeError('tuple length does not match schema');
           return writer.add({
             tag: 'tuple-value',
-            val: values.map((v, i) => requiredIndex(items[i]!.write(v, writer), 'tuple item')),
+            val: (invocation ? values : items).map((_, i) =>
+              requiredIndex(items[i]!.write(values[i], writer), 'tuple item'),
+            ),
           });
         },
         read: (reader, index) =>
@@ -403,7 +421,15 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
             assertDenseModelArray(indices, 'tuple elements');
             if (!invocation && indices.length !== items.length)
               throw new TypeError('tuple length does not match schema');
-            return indices.map((i, position) => items[position]!.read(reader, i));
+            const values = indices.map((i, position) => items[position]!.read(reader, i));
+            if (codec.tupleOptionalStart !== undefined) {
+              while (values.length > codec.tupleOptionalStart) {
+                const last = reader.valueNodes[indices[values.length - 1]];
+                if (last.tag !== 'option-value' || last.val !== undefined) break;
+                values.pop();
+              }
+            }
+            return values;
           }),
       },
       'tuple-value',
@@ -763,10 +789,17 @@ function freezeCodec(
   if (seenCodecs.has(codec)) return;
   seenCodecs.add(codec);
 
+  if (codec.resolveRef) freezeCodec(codec.resolveRef(), seenCodecs, seenGraphValues);
   freezeSchemaValue(codec.graph, seenGraphValues);
   if (codec.tupleItems) {
     codec.tupleItems.forEach((item) => freezeCodec(item, seenCodecs, seenGraphValues));
     Object.freeze(codec.tupleItems);
+  }
+  if (codec.variantCases) {
+    codec.variantCases.forEach((item) => {
+      if (item) freezeCodec(item, seenCodecs, seenGraphValues);
+    });
+    Object.freeze(codec.variantCases);
   }
   if (codec.fields) {
     codec.fields.forEach((entry) => {
@@ -774,6 +807,13 @@ function freezeCodec(
       Object.freeze(entry);
     });
     Object.freeze(codec.fields);
+  }
+  if (codec.unionBranches) {
+    codec.unionBranches.forEach((entry) => {
+      freezeCodec(entry.codec, seenCodecs, seenGraphValues);
+      Object.freeze(entry);
+    });
+    Object.freeze(codec.unionBranches);
   }
   [codec.optionInner, codec.listItem, codec.mapKey, codec.mapValue, codec.secretInner].forEach(
     (child) => {
@@ -791,6 +831,7 @@ function freezeCodec(
 export type SchemaWalker = (
   schema: unknown,
   recurse: (child: unknown) => SchemaCodec,
+  options?: { readonly config?: boolean },
 ) => SchemaCodec;
 
 /**
@@ -859,7 +900,7 @@ function peekCapabilityHandle(value: unknown): unknown {
   return undefined;
 }
 
-function graphMayContainCapability(graph: SchemaGraph): boolean {
+export function graphMayContainCapability(graph: SchemaGraph): boolean {
   const cached = capabilityGraphCache.get(graph);
   if (cached !== undefined) return cached;
 

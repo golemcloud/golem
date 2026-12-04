@@ -77,6 +77,7 @@ import type {
   QuotaToken as RawQuotaToken,
 } from 'golem:core/types@2.0.0';
 import { hasDeclaredField, readDeclaredField, SchemaCodec, sourceValueIsCanonical } from './codec';
+import { portableDefault } from './configDefault';
 import { schemaValueConforms } from '../internal/tool/validation';
 import { compileSchema } from './adapter';
 import { discriminatorMatches, toCanonicalJson } from './render';
@@ -119,7 +120,10 @@ export const WIT_MARKER: unique symbol = Symbol('golem.witMarker');
  * Standard Schema (the same `compileSchema` callback the vendor walkers use), so
  * capability wrappers (e.g. `s.secret(inner)`) can descend into their payload.
  */
-export type MarkerDescriptor = (recurse: (child: unknown) => SchemaCodec) => SchemaCodec;
+export type MarkerDescriptor = (
+  recurse: (child: unknown) => SchemaCodec,
+  context?: { readonly config?: boolean },
+) => SchemaCodec;
 
 /**
  * Type-level wire classification used by HTTP binding checks. Scalars bind
@@ -166,6 +170,17 @@ export interface MarkerSchema<
  * Zod / Valibot / ArkType schema).
  */
 export type MarkerKindOf<V> = V extends MarkerSchema<any, infer K> ? K : undefined;
+
+declare const DEFAULT_INNER: unique symbol;
+
+/** Retain structural config inference through a data-only default wrapper. */
+export interface DefaultMarkerSchema<S extends StandardSchemaV1> extends MarkerSchema<
+  StandardSchemaV1.InferOutput<S>
+> {
+  readonly [DEFAULT_INNER]: S;
+}
+
+export type DefaultInnerOf<S> = S extends DefaultMarkerSchema<infer Inner> ? Inner : never;
 
 /**
  * Runtime brand key carried by every secret marker; its value is the marker's
@@ -1558,6 +1573,7 @@ export const s = {
               entries.map(([name], index) => variantCase(name, codecs[index]?.graph.root)),
             ),
           },
+          variantCases: codecs,
           toValue: (input) => {
             const index = entries.findIndex(([name]) => name === readDeclaredField(input, 'tag'));
             if (index < 0) throw new TypeError('Unknown variant case');
@@ -1656,6 +1672,18 @@ export const s = {
         };
       },
     ),
+
+  /** A canonical JSON code default. The host applies it only when static config is absent. */
+  default: <Schema extends StandardSchemaV1>(
+    schema: Schema,
+    value: JsonValue,
+  ): DefaultMarkerSchema<Schema> => {
+    const data = portableDefault(value);
+    return marker(
+      (input) => schema['~standard'].validate(input),
+      (recurse) => ({ ...recurse(schema), configDefault: data }),
+    ) as DefaultMarkerSchema<Schema>;
+  },
 
   /** A record with exactly the declared fields, which can be vendor-neutral markers. */
   record: <const Fields extends Record<string, StandardSchemaV1>>(
@@ -1834,6 +1862,7 @@ export const s = {
               })),
             }),
           },
+          unionBranches: codecs.map((codec, index) => ({ tag: branches[index].tag, codec })),
           toValue: encode,
           fromValue: (value) => {
             if (value.tag !== 'union') throw new TypeError('Expected a union value');
