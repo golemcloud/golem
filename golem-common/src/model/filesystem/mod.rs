@@ -191,12 +191,14 @@ impl FileReadMetadata {
 /// Which files a read gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileReadMode {
-    /// The live files of a loaded agent. The newest filesystem snapshot of an unloaded or failed
-    /// agent, as a start restores it. Without a snapshot, the live files of an unloaded agent,
-    /// which the read loads; a failed agent gives `FilesNotReconstructible`.
+    /// The live files of a loaded agent that can run. The newest filesystem snapshot of an
+    /// unloaded agent or of an agent that cannot run, as a start restores it. An agent cannot run
+    /// when it failed, exited or is never-live. Without a snapshot, the live files of an unloaded
+    /// agent, which the read loads; an agent that cannot run gives `FilesNotReconstructible`.
     NewestSnapshot,
     /// The live files of an agent that can run, which the read loads when it is unloaded. The
-    /// newest filesystem snapshot of a failed agent, or `FilesNotReconstructible` without one.
+    /// newest filesystem snapshot of an agent that cannot run, or `FilesNotReconstructible`
+    /// without one.
     Latest,
     /// The live files, which the read loads, as a file route reads them.
     Live,

@@ -10,7 +10,7 @@ The `<AGENT_ID>` format depends on the agent's language — refer to the languag
 golem agent files <AGENT_ID> [PATH]
 ```
 
-Lists the files and directories in the given agent's virtual filesystem. If `[PATH]` is omitted it defaults to `/` (the root directory).
+Lists the files and directories in the given agent's virtual filesystem. If `[PATH]` is omitted it defaults to `/` (the root directory). A never-live agent, such as a sandbox fork, is never started for a listing and gives the error `AGENT_NEVER_LIVE`.
 
 ### Arguments
 
@@ -44,7 +44,7 @@ golem agent file-contents <AGENT_ID> <PATH> [--output <LOCAL_FILE|->] [--latest]
 
 Downloads one file from the agent's virtual filesystem and saves it to the host filesystem.
 
-A loaded agent gives its live file. An unloaded or failed agent gives the file of its newest filesystem snapshot, without a start of the agent. An unloaded agent without a snapshot is loaded and gives its live file. A failed agent without a snapshot gives the error `AGENT_FILES_NOT_RECONSTRUCTIBLE`. The native macOS local server enables filesystem snapshots by default; elsewhere they are off by default, and the operator of the executor turns them on.
+A loaded agent gives its live file. An unloaded or failed agent gives the file of its newest filesystem snapshot, without a start of the agent. An unloaded agent without a snapshot is loaded and gives its live file. A failed agent without a snapshot gives the error `AGENT_FILES_NOT_RECONSTRUCTIBLE`. A never-live agent, such as a sandbox fork, reads like a failed agent, without a start. The native macOS local server enables filesystem snapshots by default; elsewhere they are off by default, and the operator of the executor turns them on.
 
 ### Arguments
 
@@ -53,7 +53,7 @@ A loaded agent gives its live file. An unloaded or failed agent gives the file o
 | `<AGENT_ID>` | The agent to inspect, e.g. `CounterAgent("c1")` |
 | `<PATH>` | Absolute file path inside the agent filesystem, e.g. `/data/log.txt` |
 | `--output <LOCAL_FILE>` | Local host path to write. Use `-` to stream raw bytes to stdout. If omitted, the file is saved in the current directory using the guest file basename, or `output.bin` if no basename is available. |
-| `--latest` | Load an unloaded agent and read its live file instead of its newest snapshot. A failed agent still gives the file of its newest snapshot. |
+| `--latest` | Load an unloaded agent and read its live file instead of its newest snapshot. A failed or never-live agent still gives the file of its newest snapshot. |
 
 ### Examples
 

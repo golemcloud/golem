@@ -1257,8 +1257,9 @@ pub trait TestDsl {
     ) -> anyhow::Result<Vec<AgentFileSystemNode>>;
 
     /// Reads the file at `path` of the agent and gives where the read found it. Without `latest`,
-    /// an unloaded or failed agent gives the file of its newest filesystem snapshot; with
-    /// `latest`, an agent that can run is loaded and gives its live file.
+    /// an unloaded agent gives the file of its newest filesystem snapshot; with `latest`, an agent
+    /// that can run is loaded and gives its live file. An agent that cannot run (failed, exited or
+    /// never-live) gives the file of its newest filesystem snapshot in both modes.
     async fn read_file(
         &self,
         agent_id: &OwnedAgentId,

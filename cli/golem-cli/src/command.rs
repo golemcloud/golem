@@ -2051,8 +2051,9 @@ pub mod worker {
             /// or output.bin if no basename is available.
             #[arg(long)]
             output: Option<String>,
-            /// Read the live file: load an unloaded agent instead of reading its newest
-            /// filesystem snapshot. A failed agent still gives the file of its newest snapshot.
+            /// Read the live file: load an unloaded agent that can run instead of reading its
+            /// newest filesystem snapshot. A failed, exited or never-live agent still gives the
+            /// file of its newest snapshot, or AGENT_FILES_NOT_RECONSTRUCTIBLE without one.
             #[arg(long)]
             latest: bool,
         },
