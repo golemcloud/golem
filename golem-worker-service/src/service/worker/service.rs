@@ -59,10 +59,11 @@ use golem_common::model::agent::{
 };
 use golem_common::model::application::ApplicationName;
 use golem_common::model::authority::{
-    AgentTarget as DecisionAgentTarget, AuthorizationRequest, CatalogOperation, DesignatedKind,
-    EntityIdText, EnvironmentTarget, Grantors, InvocationOwner as DecisionInvocationOwner,
-    InvocationTarget, Operation, OperationShapeError, PromiseOwner, PromiseTarget, Resource,
-    Target as DecisionTarget, ToolTarget,
+    AgentTarget as DecisionAgentTarget, AgentVerb as DecisionAgentVerb, AuthorizationRequest,
+    CatalogOperation, DesignatedKind, EntityIdText, EnvironmentTarget, Grantors,
+    InvocationOwner as DecisionInvocationOwner, InvocationTarget, Operation, OperationPart,
+    OperationShapeError, PromiseOwner, PromiseTarget, Resource, Target as DecisionTarget,
+    ToolTarget, ToolVerb as DecisionToolVerb,
 };
 use golem_common::model::caller::{Caller, ClaimVisibility};
 use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
@@ -462,27 +463,23 @@ fn list_agents(component: &Component) -> WorkerResult<Operation> {
     .map_err(|error| WorkerServiceError::Internal(error.to_string()))
 }
 
-/// Authorizes a request to every agent of a component, such as describing its baseline tools.
-fn authorize_component_agents(
-    auth_ctx: &AuthCtx,
+/// Today's check of a request to every agent of a component, such as describing its baseline
+/// tools.
+fn component_agents_check(
     component: &Component,
     verb: AgentVerb,
     resource: AgentResourcePattern,
-) -> WorkerResult<()> {
-    auth_ctx
-        .authorize_permission(&PermissionTarget::Agent(ClassPermissionTarget {
-            owner: AgentOwnerPattern::ComponentAgents {
-                account: component.account_email.clone(),
-                application: component.application_name.clone(),
-                environment: component.environment_name.clone(),
-                component: component.component_name.clone(),
-            },
-            verb: Some(verb),
-            resource,
-        }))
-        .map_err(AuthServiceError::Unauthorized)?;
-
-    Ok(())
+) -> PermissionTarget {
+    PermissionTarget::Agent(ClassPermissionTarget {
+        owner: AgentOwnerPattern::ComponentAgents {
+            account: component.account_email.clone(),
+            application: component.application_name.clone(),
+            environment: component.environment_name.clone(),
+            component: component.component_name.clone(),
+        },
+        verb: Some(verb),
+        resource,
+    })
 }
 
 /// An agent operation as the decision request names it, with the card checks that today's code
@@ -515,6 +512,9 @@ enum AccessTarget {
         tool: ToolName,
         command: String,
     },
+    /// The tool part of the description of a tool bound to the agent. It has no card check
+    /// today.
+    HostedTool(ToolName),
     /// No decision yet; see `AgentAccess::unclassified`.
     Unclassified,
 }
@@ -718,6 +718,19 @@ impl AgentAccess {
         }
     }
 
+    /// The description of a tool bound to the agent: `agent : view` on the agent, which today's
+    /// `view : *` answers, and `tool : view`, which today's REST path does not check.
+    fn hosted_tool(tool: ToolName) -> Self {
+        Self {
+            other: AccessTarget::HostedTool(tool),
+            ..Self::agent(
+                CatalogOperation::ViewHostedTool,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )
+        }
+    }
+
     /// The error of a denial of this access on `agent_id`. Its target is the target that the
     /// request names, so that REST answers as for a missing target of that kind: a promise, an
     /// invocation, or else the agent (5.3 Rule 21, D27).
@@ -730,9 +743,10 @@ impl AgentAccess {
                 DesignatedKind::Invocation,
                 OwnedInvocationId::new(owner.clone().unwrap_or_else(|| agent_id.into()), *id),
             ),
-            AccessTarget::Agent | AccessTarget::HostedExec { .. } | AccessTarget::Unclassified => {
-                UnknownId::new(DesignatedKind::Agent, agent_id)
-            }
+            AccessTarget::Agent
+            | AccessTarget::HostedExec { .. }
+            | AccessTarget::HostedTool(_)
+            | AccessTarget::Unclassified => UnknownId::new(DesignatedKind::Agent, agent_id),
         };
         WorkerServiceError::AgentAccessDenied { agent_id, target }
     }
@@ -790,6 +804,30 @@ impl AgentAccess {
                         vec![exec_check(owner.clone())].into(),
                         PartChecks::NotCheckedToday,
                     ],
+                ))
+            }
+            AccessTarget::HostedTool(tool) => {
+                let tool = ToolTarget {
+                    environment_id: agent.environment_id,
+                    tool_name: tool.clone(),
+                };
+                Ok((
+                    Operation::new(
+                        CatalogOperation::ViewHostedTool,
+                        vec![
+                            OperationPart::new(
+                                DecisionAgentVerb::View,
+                                Resource::None,
+                                DecisionTarget::Agent(agent),
+                            ),
+                            OperationPart::new(
+                                DecisionToolVerb::View,
+                                Resource::None,
+                                DecisionTarget::Tool(tool),
+                            ),
+                        ],
+                    )?,
+                    vec![checks.into(), PartChecks::NotCheckedToday],
                 ))
             }
         }
@@ -5172,16 +5210,22 @@ impl WorkerService {
                     surface,
                 )
                 .await?;
+                // A tool name that is not valid keeps today's view of the agent, and the lookup
+                // of the tool then refuses the name.
+                let access = match ToolName::try_from(request.tool_name.as_str()) {
+                    Ok(tool) => AgentAccess::hosted_tool(tool),
+                    Err(_) => AgentAccess::agent(
+                        CatalogOperation::ViewAgent,
+                        AgentVerb::View,
+                        AgentResourcePattern::Any,
+                    ),
+                };
                 let agent = self
                     .managed_agent(
                         &OwnedAgentId::new(environment_id, &agent_id),
                         None,
                         &auth,
-                        &AgentAccess::agent(
-                            CatalogOperation::ViewAgent,
-                            AgentVerb::View,
-                            AgentResourcePattern::Any,
-                        ),
+                        &access,
                         surface,
                     )
                     .await?;
@@ -5206,12 +5250,8 @@ impl WorkerService {
                 let component = self
                     .creating_component(environment_id, Some(component_id))
                     .await?;
-                authorize_component_agents(
-                    &auth,
-                    &component,
-                    AgentVerb::View,
-                    AgentResourcePattern::Any,
-                )?;
+                self.authorize_component_tool(&auth, &component, &request.tool_name, surface)
+                    .await?;
                 (
                     component,
                     ToolBindingOwner::ComponentBaseline { component_id },
@@ -5231,6 +5271,43 @@ impl WorkerService {
             component_revision: component.revision,
             deployment_revision,
         })
+    }
+
+    /// Decides the description of a tool of `component`'s environment by name: `tool : view` on
+    /// the tool, which today's `view : *` on every agent of the component answers. A tool name
+    /// that is not valid keeps today's check, and the lookup of the tool then refuses the name.
+    async fn authorize_component_tool(
+        &self,
+        auth: &AuthCtx,
+        component: &Component,
+        tool_name: &str,
+        surface: Surface,
+    ) -> WorkerResult<()> {
+        let check = component_agents_check(component, AgentVerb::View, AgentResourcePattern::Any);
+        let Ok(tool_name) = ToolName::try_from(tool_name) else {
+            auth.authorize_permission(&check)
+                .map_err(AuthServiceError::Unauthorized)?;
+            return Ok(());
+        };
+        let operation = Operation::single(
+            CatalogOperation::ViewTool,
+            Resource::None,
+            DecisionTarget::Tool(ToolTarget {
+                environment_id: component.environment_id,
+                tool_name,
+            }),
+        )
+        .map_err(|error| WorkerServiceError::Internal(error.to_string()))?;
+        self.decide_with(
+            &self.audit,
+            auth,
+            self.entry_request(auth, operation),
+            vec![vec![check].into()],
+            surface,
+        )
+        .await
+        .map_err(AuthServiceError::Unauthorized)?;
+        Ok(())
     }
 
     /// The definition of the tool named `tool_name` as `owner` of `component` sees it, with the
@@ -5721,8 +5798,8 @@ mod tests {
     };
     use crate::api::agents::{
         AgentInvocationMode, AgentInvocationRequest, AgentKeyRequest, CreateAgentRequest,
-        NativeToolDescribeRequest, NativeToolInvocationMode, NativeToolInvocationRequest,
-        NativeToolResult,
+        NativeToolDefinition, NativeToolDescribeRequest, NativeToolInvocationMode,
+        NativeToolInvocationRequest, NativeToolResult,
     };
     use crate::service::agent_resolution_cache::AgentResolutionCache;
     use crate::service::agent_types::AgentTypeResolver;
@@ -13444,6 +13521,126 @@ mod tests {
             assert_eq!(records[0].operation, CatalogOperation::SimulateCrash.name());
             assert_eq!(records[0].parts[0].verb, "simulate-crash");
             assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+        }
+
+        /// May view every agent, which today's check of a tool description asks.
+        fn agent_viewer() -> AuthCtx {
+            auth_ctx_with_permissions(vec![PermissionTarget::Agent(ClassPermissionTarget {
+                owner: AgentOwnerPattern::AnyAgents,
+                verb: Some(AgentVerb::View),
+                resource: AgentResourcePattern::Any,
+            })])
+        }
+
+        async fn describe_weather(
+            harness: &RestHarness,
+            agent_id: Option<AgentId>,
+            component_id: Option<ComponentId>,
+            auth: AuthCtx,
+        ) -> WorkerResult<NativeToolDefinition> {
+            harness
+                .worker_service
+                .describe_tool_rest(
+                    harness.environment_id,
+                    NativeToolDescribeRequest {
+                        agent_id,
+                        component_id,
+                        tool_name: "weather".into(),
+                    },
+                    auth,
+                    Surface::Rest,
+                )
+                .await
+        }
+
+        #[test]
+        async fn a_description_of_a_component_tool_writes_one_record_of_view_tool() {
+            let sink = TestAuditSink::keeping();
+            let (mut harness, _) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(sink.clone());
+            let component_id = Some(harness.component_id);
+
+            describe_weather(&harness, None, component_id, agent_viewer())
+                .await
+                .unwrap();
+            let denied = describe_weather(
+                &harness,
+                None,
+                component_id,
+                auth_ctx_with_permissions(Vec::new()),
+            )
+            .await
+            .unwrap_err();
+
+            // The denial keeps today's error.
+            assert!(
+                matches!(
+                    denied,
+                    WorkerServiceError::AuthError(AuthServiceError::Unauthorized(
+                        AuthorizationError::PermissionNotAllowed(_)
+                    ))
+                ),
+                "{denied:?}"
+            );
+            let records = sink.records();
+            assert_eq!(records.len(), 2, "{records:?}");
+            for record in &records {
+                assert_eq!(record.operation, CatalogOperation::ViewTool.name());
+                assert_eq!(record.parts.len(), 1);
+                assert_eq!(record.parts[0].target.kind, "tool");
+                assert_eq!(record.parts[0].target.id, "weather");
+                assert_eq!(record.target_environment_id(), Some(harness.environment_id));
+            }
+            assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+            assert!(records[1].outcome != AuditOutcome::Allowed);
+        }
+
+        #[test]
+        async fn a_description_of_a_component_tool_whose_record_cannot_be_written_describes_nothing()
+         {
+            let (mut harness, components) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+
+            let error =
+                describe_weather(&harness, None, Some(harness.component_id), agent_viewer())
+                    .await
+                    .unwrap_err();
+
+            assert!(is_audit_unavailable(&error), "{error:?}");
+            assert!(components.tool_queries.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        async fn a_description_of_a_hosted_tool_writes_one_record_of_view_hosted_tool() {
+            let sink = TestAuditSink::keeping();
+            let (mut harness, _) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+
+            describe_weather(&harness, Some(agent_id), None, agent_viewer())
+                .await
+                .unwrap();
+
+            let records = sink.records();
+            assert_eq!(records.len(), 1, "{records:?}");
+            let record = &records[0];
+            assert_eq!(record.operation, CatalogOperation::ViewHostedTool.name());
+            assert_eq!(record.outcome, AuditOutcome::Allowed);
+            let targets = record
+                .parts
+                .iter()
+                .map(|part| (part.target.kind.as_str(), part.target.id.clone()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                targets,
+                [
+                    ("agent", agent_id.as_uuid().to_string()),
+                    ("tool", "weather".to_string())
+                ]
+            );
         }
 
         fn is_type_not_found(error: &WorkerServiceError) -> bool {

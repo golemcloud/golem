@@ -135,6 +135,9 @@ pub fn check_belongs_to_part(verb: Verb, check: &PermissionTarget) -> bool {
         (Verb::Promise(decision::PromiseVerb::Send), Check::Agent(check)) => {
             check.verb == Some(AgentVerb::Invoke)
         }
+        (Verb::Tool(decision::ToolVerb::View), Check::Agent(check)) => {
+            check.verb == Some(AgentVerb::View)
+        }
         (Verb::Tool(decision::ToolVerb::Invoke), Check::Agent(check)) => {
             check.verb == Some(AgentVerb::Invoke)
         }
