@@ -352,6 +352,20 @@ object ReflectionConformanceSpec extends ZIOSpecDefault {
         val rendered = SchemaRef(SchemaGraph(ListMap.empty, root)).toJsonSchema(false)
         Predef.assert(fields(rendered)("examples") == Json.Array(Json.parse(string(text)).fold(throw _, identity)))
       }
+      elements(examples("paired")).foreach { value =>
+        val pair     = fields(value)
+        val rendered = scala.util.Try {
+          val child = t.string.copy(metadata = MetadataEnvelope(examples = elements(pair("child")).map(string)))
+          val root  = t.record(
+            List(NamedFieldType("name", child, MetadataEnvelope(examples = elements(pair("field")).map(string))))
+          )
+          SchemaRef(SchemaGraph(ListMap.empty, root)).toJsonSchema(false)
+        }
+        Predef.assert(rendered.isSuccess == boolean(pair("accepted")))
+        rendered.foreach { schema =>
+          Predef.assert(fields(fields(fields(schema)("properties"))("name"))("examples") == pair("fieldFirst"))
+        }
+      }
       assertTrue(true)
     } :: test("has a valid version, unique declared case IDs, and recognized operations") {
       val ids        = corpusCases.map(testCase => string(fields(testCase)("id")))
