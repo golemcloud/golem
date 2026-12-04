@@ -1354,8 +1354,9 @@ pub fn check_oplog_cursor_query(
 /// A page hands out a cursor only while the oplog has entries after it, and the oplog only grows,
 /// so a cursor that points past the last entry did not come from a page of this oplog: the agent
 /// was deleted and created again since, or the cursor was made up. It is refused as stale, instead
-/// of read as an empty page, which a caller would take for the end of the oplog. The revision of
-/// the cursor is not checked, because that would scan the oplog up to the cursor on every page.
+/// of read as an empty page, which a caller would take for the end of the oplog. The executor does
+/// not check the cursor's revision against the folded history, because that would acquire the
+/// agent status on every page.
 pub(crate) async fn oplog_page_start(
     owned_agent_id: &OwnedAgentId,
     retention: OplogRetention,

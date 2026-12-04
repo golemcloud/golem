@@ -148,6 +148,8 @@ mod tests {
     use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageNamespace};
     use integration_tests::api_error::assert_api_error;
     use pretty_assertions::assert_eq;
+    use sqlx::Connection;
+    use sqlx::sqlite::SqliteConnectOptions;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use test_r::{test, timeout};
@@ -811,21 +813,30 @@ mod tests {
                 rows
             }
             DbInfo::Sqlite(path) => {
-                let file = path.join("golem_worker_executor-indexed.db");
-                let pool =
-                    sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=ro", file.display()))
+                let root = path.join("kv-store");
+                let file_key = format!("{}_{}", agent_id.environment_id, agent_id.agent_id);
+                let mut rows = 0;
+                for layer in ["oplog", "compressed-oplog-l1"] {
+                    let file = root.join(format!("durable-{layer}-{file_key}.db"));
+                    // MultiSQLite can remove the per-agent database when it trims the last row.
+                    if !tokio::fs::try_exists(&file).await.ok()? {
+                        continue;
+                    }
+                    let mut connection = sqlx::SqliteConnection::connect_with(
+                        &SqliteConnectOptions::new().filename(file).read_only(true),
+                    )
+                    .await
+                    .ok()?;
+                    let query = ROWS
+                        .replace("{table}", "index_storage")
+                        .replace("{key}", "key = ?");
+                    rows += sqlx::query_scalar::<_, i64>(&query)
+                        .bind(agent_id.storage_key())
+                        .fetch_one(&mut connection)
                         .await
                         .ok()?;
-                let query = ROWS
-                    .replace("{table}", "index_storage")
-                    .replace("{key}", "key = ?");
-                let rows = sqlx::query_scalar::<_, i64>(&query)
-                    .bind(agent_id.storage_key())
-                    .fetch_one(&pool)
-                    .await
-                    .ok();
-                pool.close().await;
-                rows
+                }
+                Some(rows)
             }
             DbInfo::Mysql(_) => None,
         }
