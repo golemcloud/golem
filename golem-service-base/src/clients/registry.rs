@@ -103,8 +103,8 @@ pub trait RegistryInvalidationHandler: Send + Sync {
     async fn on_event(&self, event: RegistryInvalidationEvent);
 }
 
-/// The answer of [`RegistryService::batch_get_cards`]. A hidden card exists, but its environment
-/// is deleted and can still be restored, so it is neither live nor revoked.
+/// The answer of [`RegistryService::batch_get_cards`]. A hidden card exists, but its environment,
+/// application or account is deleted, so the card is neither live nor revoked.
 #[derive(Debug, Clone, Default)]
 pub struct BatchCards {
     pub cards: Vec<StoredCard>,
@@ -244,7 +244,8 @@ pub trait RegistryService: Send + Sync {
     }
 
     /// The live cards of `card_ids`, and the IDs of the requested cards that are hidden. A card
-    /// in neither list does not exist.
+    /// in neither list is not found. A card that exists but does not match, for example an old
+    /// default card, is in neither list.
     async fn batch_get_cards(
         &self,
         _card_ids: Vec<CardId>,

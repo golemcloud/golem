@@ -185,7 +185,8 @@ pub trait EnvironmentRepo: Send + Sync {
         revision: EnvironmentRevisionRecord,
     ) -> Result<EnvironmentScopedExtRevisionRecord, EnvironmentRepoError>;
 
-    /// Marks the environment deleted. It can be restored until `restore_deadline`.
+    /// Marks the environment deleted and stores `restore_deadline`, the time until which a restore
+    /// can bring it back.
     async fn delete(
         &self,
         revision: EnvironmentRevisionRecord,
@@ -1197,7 +1198,7 @@ impl EnvironmentRepo for DbEnvironmentRepo<PostgresPool> {
                 let revision: EnvironmentRevisionRecord =
                     Self::insert_revision(tx, revision).await?;
 
-                // The deleted state and the deadline are checked again here, so that a restore
+                // The update checks the deleted state and the deadline again, so that a restore
                 // that races another restore, or that reaches the deadline, changes nothing.
                 let environment_record: EnvironmentScopedRecord = tx
                     .fetch_optional_as(

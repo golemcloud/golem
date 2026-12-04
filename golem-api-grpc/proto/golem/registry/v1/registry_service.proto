@@ -221,8 +221,8 @@ message CardData {
 
 message BatchGetCardsSuccessResponse {
   repeated CardData cards = 1;
-  // The requested cards that exist but are hidden, because their environment is deleted and can
-  // still be restored. A hidden card is neither live nor revoked.
+  // The requested cards that exist but are hidden, because their environment, its application or
+  // its account is deleted. A hidden card is neither live nor revoked.
   repeated golem.common.UUID hidden_card_ids = 2;
 }
 

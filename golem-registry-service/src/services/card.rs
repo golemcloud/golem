@@ -355,8 +355,9 @@ impl CardService {
         card_id: CardId,
         auth: &AuthCtx,
     ) -> Result<Vec<CardId>, CardError> {
-        // A hidden card can be revoked, so that the revoke stays after a restore. The default
-        // card of a deleted environment is not found: it cannot be revoked in any case.
+        // A revoke accepts a hidden card, so that the revoke stays after a restore. A revoke does
+        // not find the default card of a deleted environment, and it refuses a default card in
+        // any case.
         let card = match self.lookup_card(card_id).await? {
             CardLookup::Live(card) => card,
             CardLookup::Hidden(card)
@@ -506,8 +507,8 @@ impl CardService {
         }
     }
 
-    /// The component revision, or `None` when its environment, application or account is
-    /// deleted.
+    /// The component revision, or `None` when the revision, its component, its environment, its
+    /// application or its account is missing or deleted.
     async fn live_component_revision(
         &self,
         component_id: ComponentId,
@@ -578,7 +579,8 @@ impl CardService {
         card_id: CardId,
         environment_id: EnvironmentId,
     ) -> Result<(AccountId, AccountEmail), CardError> {
-        // A deleted environment is found too, so that a hidden card of it can be revoked.
+        // The lookup also finds a deleted environment, so that a revoke can remove a hidden card
+        // of it.
         let environment = self
             .environment_service
             .get(environment_id, true, &AuthCtx::System)

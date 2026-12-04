@@ -261,8 +261,8 @@ pub struct EnvironmentExtRevisionRecord {
     pub current_deployment_deployment_hash: Option<SqlBlake3Hash>,
 }
 
-/// An environment with the deleted state of its application and its account. A restore reads
-/// it, because a restore must not hide a deleted parent.
+/// An environment, also when it, its application or its account is deleted, with the deleted
+/// state of the application and the account.
 #[derive(Debug, Clone, FromRow, PartialEq)]
 pub struct EnvironmentRestoreTargetRecord {
     #[sqlx(flatten)]
