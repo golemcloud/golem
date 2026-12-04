@@ -345,7 +345,7 @@ fn webhook_and_promise_records_survive_a_serialized_checkpoint() {
             .into_iter()
             .partition(|(index, _)| *index <= OplogIndex::from_u64(at));
         let baseline = fold(AgentStatusRecord::default(), prefix);
-        if at >= 3 && at < 5 {
+        if (3..5).contains(&at) {
             assert_eq!(baseline.promises[&4].state, PromiseState::Open);
             assert_eq!(baseline.promises[&4].creating_invocation_id, creator);
             assert_eq!(
