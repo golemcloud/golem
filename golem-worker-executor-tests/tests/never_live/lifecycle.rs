@@ -145,7 +145,7 @@ async fn push_shards(
 /// Never-live forks whose folded status is `Idle`, `Running` (cut inside an
 /// invocation) and `Interrupted` each report `Sandboxed` over that status, and each applies a
 /// first and a second automatic update to its own revision: one `SuccessfulUpdate` per update and
-/// no live entry. After the shard of the forks is revoked and assigned again, each applies a third.
+/// no live entry. After every shard is revoked and assigned again, each applies a third.
 /// After a cold restart of the executor, no fork starts by itself, and each applies a fourth.
 /// Each fork appends only the entries of its updates: no `Resumed` for the interrupted
 /// invocation, and no live work.
