@@ -29,13 +29,7 @@ use golem_common::model::{AgentFingerprint, AgentStatus, InvocationId, OwnedAgen
 use golem_common::serialization::{deserialize, serialize};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 
-/// An agent incarnation that waits on an invocation's result.
-#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
-#[desert(evolution())]
-pub struct RpcWaiter {
-    pub owned_agent_id: OwnedAgentId,
-    pub fingerprint: AgentFingerprint,
-}
+pub use golem_common::model::agent::RpcWaiter;
 
 #[derive(Default, BinaryCodec)]
 #[desert(evolution())]
