@@ -87,22 +87,26 @@ Do not use `Effect.fork` as a substitute for `.trigger()`: an awaited remote inv
 a fiber is withdrawn or detached when the fiber is interrupted, and it holds the call open. Use the SDK's trigger form when the
 result is intentionally not needed.
 
-## Calling Back the Caller
+## Break an Awaited RPC Cycle
 
-A trigger does **not** break an RPC cycle. Golem records the call tree of every invocation, and a triggered invocation descends from the invocation that triggered it. When B calls back A, which called or triggered B, Golem refuses the call with the `reentrant-call` RPC error: on a serial agent (the default) always, even after A's invocation finished. Schedule the callback for the current time instead. A scheduled invocation starts a new call tree, so A accepts it and runs it after its current invocation.
+If agent A awaits agent B and B then awaits A, B's call back would wait for the invocation that
+waits for it, so Golem refuses it with the `reentrant-call` RPC error. Trigger the callback so B does
+not wait for A to become available:
 
 ```typescript
 // Agent A may await work performed by B.
 const worker = yield* AgentB.client.upsert({ name: "b1" });
 const result = yield* worker.doWork({ data });
 
-// B schedules the callback; a trigger here fails with reentrant-call.
+// While handling that work, B submits the callback but does not await its result.
 const caller = yield* AgentA.client.upsert({ name: "a1" });
-yield* caller.onWorkDone.schedule(new Date(), { result });
+yield* caller.onWorkDone.trigger({ result });
 ```
 
 The callback can run only after the currently active invocation on A finishes. Do not read its
-result or assume its side effects are already visible when `.schedule(...)` returns.
+result or assume its side effects are already visible when `.trigger(...)` returns.
+
+The direction matters. If A *triggers* B instead, an awaited call from B back to a serial A is refused with `reentrant-call`, even after A's invocation finished: trigger or schedule that call too.
 
 ## Background Work and Fan-Out
 
@@ -141,6 +145,7 @@ For a separately deployed component, declare `dependencies.agents` in `golem.yam
 
 ## When to Use
 
+- **Breaking RPC cycles** when a callback must not wait for the original caller
 - **Background work** whose return value and remote domain error are intentionally ignored
 - **Fan-out** to enqueue work on multiple target agents
 - **Event notifications** that should not couple the sender to receiver completion time

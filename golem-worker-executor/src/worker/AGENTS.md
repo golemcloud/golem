@@ -25,8 +25,11 @@ rewinding a cursor.
   the folded status, for a new method or tool invocation of a durable agent without `not_before`
   (`AdmissionPolicy::check_append` in `invocation_loop/admission.rs`). A request whose call tree
   (`InvocationAncestors`, persisted as `ancestors_here` in the fold) lists this agent is a
-  `reentrant-call` on a serial agent, and also when it lists an invocation held in a synchronous
-  import (`HeldInvocations`, held by the creating `upsert` while the target's constructor runs).
+  `reentrant-call` on a serial agent when its caller waits for the result; a request whose caller
+  does not wait (`requires_own_record`, a trigger) is appended and waits for its turn, and counts
+  against the pending bound only when no listed invocation occupies the agent. A request that lists
+  an invocation held in a synchronous import (`HeldInvocations`, held by the creating `upsert`
+  while the target's constructor runs) is also a `reentrant-call`.
   On an agent that is not serial it is a `reentrant-call` only when a listed invocation runs or
   settles here, or listed agent work runs (`agent_work_window`), and `would_wait` holds it behind
   the due entries ahead; otherwise it is appended and never counts against the pending bound.
@@ -36,7 +39,8 @@ rewinding a cursor.
   The decision is made once, live, and stored as a refusal or an entry; replay never makes it
   again. The selection-time guard (`end_reentrant_pending_invocations`) ends a due entry that the
   loop finds still occupied when it selects `Idle`, with the `CancelPendingInvocation` and
-  rejection `Error` pair. The call tree, `AgentWorkWindow` and `HeldInvocations` are the only
+  rejection `Error` pair, on an agent that is not serial only: on a serial agent such an entry is
+  one that no caller waits for. The call tree, `AgentWorkWindow` and `HeldInvocations` are the only
   inputs; do not add another resident input or decide admission elsewhere.
 - Successful completion appends `AgentInvocationFinished`, then waits for the state actor's commit
   receipt before notifying waiters (`on_agent_invocation_success`; failures go through
