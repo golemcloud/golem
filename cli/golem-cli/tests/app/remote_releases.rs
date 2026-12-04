@@ -844,7 +844,7 @@ environments:
 
     let environment = consumer
         .client
-        .get_environment(&consumer_environment.id.0)
+        .get_environment(&consumer_environment.id.0, None)
         .await?;
     let pinned = environment
         .current_deployment
@@ -914,7 +914,7 @@ environments:
     assert!(no_op.success_or_dump());
     let after_no_op = consumer
         .client
-        .get_environment(&consumer_environment.id.0)
+        .get_environment(&consumer_environment.id.0, None)
         .await?;
     assert_eq!(after_no_op.current_deployment.unwrap(), pinned);
 
@@ -1002,7 +1002,7 @@ environments:
         .expect("metadata update deployment must reconcile the 1.3.0 grant");
     let updated_environment = consumer
         .client
-        .get_environment(&consumer_environment.id.0)
+        .get_environment(&consumer_environment.id.0, None)
         .await?;
     let updated_pinned = updated_environment.current_deployment.unwrap();
     assert_ne!(updated_pinned.deployment_hash, pinned.deployment_hash);

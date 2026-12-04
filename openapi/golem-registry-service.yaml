@@ -6330,6 +6330,14 @@ paths:
         required: true
         deprecated: false
         explode: true
+      - name: include_deleted
+        schema:
+          type: boolean
+        in: query
+        description: Also find a deleted environment. Without it, a deleted environment is not found.
+        required: false
+        deprecated: false
+        explode: true
       responses:
         '200':
           description: ''
@@ -6563,6 +6571,94 @@ paths:
       - Cookie: []
       - Token: []
       operationId: delete_environment
+  /v1/envs/{environment_id}/restore:
+    post:
+      tags:
+      - RegistryService
+      - Environment
+      summary: Restore a deleted environment before its restore deadline.
+      parameters:
+      - name: environment_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: current_revision
+        schema:
+          type: integer
+          format: uint64
+        in: query
+        required: true
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/Environment'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: restore_environment
   /v1/envs/{environment_id}/plan:
     get:
       tags:
@@ -8764,6 +8860,14 @@ paths:
         schema:
           type: string
         in: query
+        required: false
+        deprecated: false
+        explode: true
+      - name: include_deleted
+        schema:
+          type: boolean
+        in: query
+        description: Also list deleted environments.
         required: false
         deprecated: false
         explode: true
@@ -18308,6 +18412,7 @@ components:
       - toolCompatibilityMode
       - versionCheck
       - securityOverrides
+      - deleted
       - ownerAccountId
       - ownerAccountEmail
       properties:
@@ -18335,6 +18440,14 @@ components:
           type: boolean
         securityOverrides:
           type: boolean
+        deleted:
+          type: boolean
+          description: |-
+            Whether the environment is deleted. A deleted environment can be restored until its
+            restore deadline.
+        restoreDeadline:
+          type: string
+          format: date-time
         ownerAccountId:
           type: string
           format: uuid
@@ -18447,6 +18560,7 @@ components:
       - toolCompatibilityMode
       - versionCheck
       - securityOverrides
+      - deleted
       properties:
         id:
           type: string
@@ -18467,6 +18581,14 @@ components:
           type: boolean
         securityOverrides:
           type: boolean
+        deleted:
+          type: boolean
+          description: |-
+            Whether the environment is deleted. A deleted environment can be restored until its
+            restore deadline.
+        restoreDeadline:
+          type: string
+          format: date-time
         currentDeployment:
           $ref: '#/components/schemas/EnvironmentCurrentDeploymentView'
     EnvironmentToolGrant:

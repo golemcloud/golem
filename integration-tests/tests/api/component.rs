@@ -54,7 +54,7 @@ use integration_tests::api_error::{assert_api_error, assert_api_status};
 use integration_tests::registry::{ManualDeployEnv, config_entry, grpc_registry};
 use pretty_assertions::{assert_eq, assert_ne};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test};
@@ -67,6 +67,8 @@ const EMPTY_COMPONENT_WASM: [u8; 8] = [0, b'a', b's', b'm', 0x0d, 0, 1, 0];
 /// How long the registry may take to collect unreferenced component uploads.
 const BLOB_COLLECTION_TIMEOUT: Duration = Duration::from_secs(30);
 const BLOB_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Longer than two runs of the upload cleanup sweep, which runs every 5 seconds.
+const UPLOAD_SURVIVAL_CHECK: Duration = Duration::from_secs(12);
 
 /// Three environments: two of one owner in one application, and one of another user.
 struct UploadDedup {
@@ -126,6 +128,14 @@ impl UploadDedup {
 
     async fn list(&self, namespace: BlobStorageNamespace) -> anyhow::Result<Vec<PathBuf>> {
         self.blobs().list_dir(namespace, Path::new("")).await
+    }
+
+    async fn owner_object_set(&self) -> anyhow::Result<BTreeSet<PathBuf>> {
+        Ok(self
+            .list(self.owner_namespace())
+            .await?
+            .into_iter()
+            .collect())
     }
 
     /// Lists the owner's uploads every [`BLOB_POLL_INTERVAL`] until `done` accepts them, for
@@ -190,9 +200,10 @@ async fn component_upload_deduplication_is_account_scoped(
     let fixture = UploadDedup::new(deps).await?;
 
     let uploads = store_deduplicated_uploads(&fixture).await?;
-    deleting_an_environment_removes_its_unshared_upload(&fixture, &uploads).await?;
-    shared_upload_survives_peer_deletion(deps, &fixture, &uploads).await?;
-    deleting_the_last_environment_removes_the_upload(&fixture, &uploads).await?;
+    let kept_objects =
+        deleting_an_environment_keeps_its_unshared_upload(&fixture, &uploads).await?;
+    shared_upload_survives_peer_deletion(deps, &fixture, &uploads, &kept_objects).await?;
+    deleting_the_last_environment_keeps_the_upload(&fixture, &uploads, &kept_objects).await?;
     Ok(())
 }
 
@@ -241,11 +252,12 @@ async fn store_deduplicated_uploads(fixture: &UploadDedup) -> anyhow::Result<Sto
     })
 }
 
-/// Deleting the first environment collects the upload that only it references.
-async fn deleting_an_environment_removes_its_unshared_upload(
+/// Deleting the first environment keeps the upload that only it references while the
+/// environment is in its grace period. Returns the owner's uploads that stay.
+async fn deleting_an_environment_keeps_its_unshared_upload(
     fixture: &UploadDedup,
     uploads: &StoredUploads,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<BTreeSet<PathBuf>> {
     let client = fixture.owner.registry_service_client().await;
     let sentinel = serde_json::from_value(json!({"componentName": "probe:collection"}))?;
     client
@@ -262,14 +274,22 @@ async fn deleting_an_environment_removes_its_unshared_upload(
         .into_iter()
         .find(|key| !uploads.owner_objects.contains(key))
         .expect("the first environment's unshared upload exists before deletion");
+    let kept_objects = uploads
+        .owner_objects
+        .iter()
+        .cloned()
+        .chain([sentinel_key])
+        .collect::<BTreeSet<_>>();
     client
         .delete_environment(&fixture.first.id.0, fixture.first.revision.into())
         .await?;
-    fixture
-        .wait_for_owner_blobs("the collection of the unshared upload", |keys| {
-            !keys.contains(&sentinel_key)
-        })
-        .await
+    tokio::time::sleep(UPLOAD_SURVIVAL_CHECK).await;
+    assert_eq!(
+        fixture.owner_object_set().await?,
+        kept_objects,
+        "the cleanup sweep keeps the uploads of an environment in its grace period"
+    );
+    Ok(kept_objects)
 }
 
 /// The shared upload still serves the second environment after the first one is deleted, also
@@ -278,6 +298,7 @@ async fn shared_upload_survives_peer_deletion(
     deps: &EnvBasedTestDependencies,
     fixture: &UploadDedup,
     uploads: &StoredUploads,
+    kept_objects: &BTreeSet<PathBuf>,
 ) -> anyhow::Result<()> {
     let reused = &uploads.reused;
     let expected = tokio::fs::read(
@@ -306,18 +327,16 @@ async fn shared_upload_survives_peer_deletion(
         .invoke_and_await_agent(reused, &agent, "increment", data_value!())
         .await?;
     assert_eq!(result.into_return_value(), Some(SchemaValue::U32(1)));
-    assert_eq!(
-        fixture.list(fixture.owner_namespace()).await?,
-        uploads.owner_objects
-    );
+    assert_eq!(&fixture.owner_object_set().await?, kept_objects);
     Ok(())
 }
 
-/// Deleting the second environment collects the owner's last upload and leaves the other
-/// account's upload alone.
-async fn deleting_the_last_environment_removes_the_upload(
+/// Deleting the second environment keeps the owner's uploads while every environment that
+/// references them is in its grace period, and leaves the other account's upload alone.
+async fn deleting_the_last_environment_keeps_the_upload(
     fixture: &UploadDedup,
     uploads: &StoredUploads,
+    kept_objects: &BTreeSet<PathBuf>,
 ) -> anyhow::Result<()> {
     fixture
         .owner
@@ -325,9 +344,12 @@ async fn deleting_the_last_environment_removes_the_upload(
         .await
         .delete_environment(&fixture.second.id.0, fixture.second.revision.into())
         .await?;
-    fixture
-        .wait_for_owner_blobs("no owner uploads", |keys| keys.is_empty())
-        .await?;
+    tokio::time::sleep(UPLOAD_SURVIVAL_CHECK).await;
+    assert_eq!(
+        &fixture.owner_object_set().await?,
+        kept_objects,
+        "the cleanup sweep keeps an upload while every environment that references it is in its grace period"
+    );
     assert_eq!(
         fixture.list(fixture.separate_namespace()).await?,
         uploads.separate_objects

@@ -53,6 +53,11 @@ pub struct ComponentUpload {
     pub(crate) bytes: Arc<[u8]>,
 }
 
+/// The time after the restore deadline of a deleted environment during which the upload cleanup
+/// keeps the uploads of the environment. It covers a clock difference between registry nodes, so
+/// that a restore that one node accepts just before the deadline finds its uploads.
+pub const RESTORE_DEADLINE_MARGIN: std::time::Duration = std::time::Duration::from_secs(3600);
+
 #[async_trait]
 pub trait ComponentRepo: Send + Sync {
     async fn create(
@@ -144,6 +149,10 @@ pub trait ComponentRepo: Send + Sync {
         component_id: Uuid,
         revision_id: i64,
     ) -> RepoResult<Option<ComponentExactRevisionRecord>>;
+
+    /// Returns the environment of the component, also when the component or the environment is
+    /// deleted.
+    async fn get_environment_id(&self, component_id: Uuid) -> RepoResult<Option<Uuid>>;
 
     async fn list_staged(
         &self,
@@ -356,6 +365,13 @@ impl<Repo: ComponentRepo> ComponentRepo for LoggedComponentRepo<Repo> {
             .await
     }
 
+    async fn get_environment_id(&self, component_id: Uuid) -> RepoResult<Option<Uuid>> {
+        self.repo
+            .get_environment_id(component_id)
+            .instrument(Self::span_id(component_id))
+            .await
+    }
+
     async fn list_staged(
         &self,
         environment_id: Uuid,
@@ -466,6 +482,12 @@ impl ComponentRepo for DbComponentRepo<PostgresPool> {
         now: SqlDateTime,
         after: &str,
     ) -> RepoResult<(String, Vec<(Uuid, String)>)> {
+        // A deleted environment keeps its uploads until the margin after its restore deadline.
+        let restorable_after: SqlDateTime = now
+            .as_utc()
+            .checked_sub(RESTORE_DEADLINE_MARGIN)
+            .map_err(|error| RepoError::InternalError(anyhow::anyhow!(error)))?
+            .into();
         let batch: Vec<(String, bool)> = self
             .db_pool
             .with_rw(METRICS_SVC_NAME, "find_uploads_to_collect")
@@ -482,12 +504,14 @@ impl ComponentRepo for DbComponentRepo<PostgresPool> {
                     JOIN applications ap ON ap.application_id = e.application_id
                     JOIN accounts a ON a.account_id = ap.account_id
                     WHERE cr.object_store_key = u.object_key
-                      AND e.deleted_at IS NULL AND ap.deleted_at IS NULL AND a.deleted_at IS NULL
+                      AND (e.deleted_at IS NULL OR e.restore_deadline > $3)
+                      AND ap.deleted_at IS NULL AND a.deleted_at IS NULL
                 ) AS eligible
                 FROM page u ORDER BY u.object_key
             "# })
                 .bind(&now)
-                .bind(after),
+                .bind(after)
+                .bind(&restorable_after),
             )
             .await?;
 
@@ -505,6 +529,7 @@ impl ComponentRepo for DbComponentRepo<PostgresPool> {
                 continue;
             }
             let now = now.clone();
+            let restorable_after = restorable_after.clone();
             if let Some(row) = self.with_tx_err::<_, RepoError, _>("retire_upload", |tx| async move {
                 let row: Option<(Uuid, String)> = tx.fetch_optional_as(sqlx::query_as(
                     "UPDATE component_uploads SET pending = FALSE WHERE object_key = $1 AND collect_after <= $2 RETURNING account_id, object_key"
@@ -521,9 +546,10 @@ impl ComponentRepo for DbComponentRepo<PostgresPool> {
                     JOIN applications ap ON ap.application_id = e.application_id
                     JOIN accounts a ON a.account_id = ap.account_id
                     WHERE cr.object_store_key = $1
-                      AND e.deleted_at IS NULL AND ap.deleted_at IS NULL AND a.deleted_at IS NULL
+                      AND (e.deleted_at IS NULL OR e.restore_deadline > $2)
+                      AND ap.deleted_at IS NULL AND a.deleted_at IS NULL
                     LIMIT 1
-                "# }).bind(&key)).await?;
+                "# }).bind(&key).bind(restorable_after)).await?;
                 if reference.is_some() { return Ok(None); }
                 tx.execute(sqlx::query("DELETE FROM account_component_digests WHERE object_key = $1").bind(&key)).await?;
                 Ok(Some(row))
@@ -1142,6 +1168,17 @@ impl ComponentRepo for DbComponentRepo<PostgresPool> {
             Some(revision) => Ok(Some(revision)),
             None => Ok(None),
         }
+    }
+
+    async fn get_environment_id(&self, component_id: Uuid) -> RepoResult<Option<Uuid>> {
+        let environment_id: Option<(Uuid,)> = self
+            .with_ro("get_environment_id")
+            .fetch_optional_as(
+                sqlx::query_as("SELECT environment_id FROM components WHERE component_id = $1")
+                    .bind(component_id),
+            )
+            .await?;
+        Ok(environment_id.map(|(environment_id,)| environment_id))
     }
 
     async fn list_initial_permission_card_ids_by_account(

@@ -268,7 +268,10 @@ impl Handler {
                 })
             })
             .collect::<Result<_, _>>()?;
-        Ok(BatchGetCardsSuccessResponse { cards: found })
+        Ok(BatchGetCardsSuccessResponse {
+            cards: found,
+            hidden_card_ids: Vec::new(),
+        })
     }
 
     fn create_runtime_card(

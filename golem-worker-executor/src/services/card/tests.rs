@@ -76,6 +76,8 @@ struct TestRegistryService {
     existing_cards: ExistingCards,
     lookup_count: Arc<AtomicUsize>,
     revoke_result: Option<Result<Vec<CardId>, RegistryServiceError>>,
+    /// Cards that the registry reports hidden, as for a deleted environment in grace.
+    hidden_cards: Arc<RwLock<HashSet<CardId>>>,
 }
 
 impl TestRegistryService {
@@ -84,6 +86,7 @@ impl TestRegistryService {
             existing_cards: ExistingCards::All,
             lookup_count: Arc::new(AtomicUsize::new(0)),
             revoke_result: None,
+            hidden_cards: Default::default(),
         }
     }
 
@@ -92,6 +95,7 @@ impl TestRegistryService {
             existing_cards: ExistingCards::Fixed(existing_cards),
             lookup_count,
             revoke_result: None,
+            hidden_cards: Default::default(),
         }
     }
 
@@ -105,6 +109,7 @@ impl TestRegistryService {
             ),
             lookup_count,
             revoke_result: None,
+            hidden_cards: Default::default(),
         }
     }
 
@@ -113,6 +118,7 @@ impl TestRegistryService {
             existing_cards: ExistingCards::All,
             lookup_count: Arc::new(AtomicUsize::new(0)),
             revoke_result: Some(Ok(revoked_card_ids)),
+            hidden_cards: Default::default(),
         }
     }
 
@@ -121,6 +127,7 @@ impl TestRegistryService {
             existing_cards: ExistingCards::Cards(HashMap::from([(card.card_id(), card)])),
             lookup_count: Arc::new(AtomicUsize::new(0)),
             revoke_result: Some(Err(error)),
+            hidden_cards: Default::default(),
         }
     }
 
@@ -132,6 +139,7 @@ impl TestRegistryService {
             existing_cards: ExistingCards::Shared(existing_cards),
             lookup_count,
             revoke_result: None,
+            hidden_cards: Default::default(),
         }
     }
 
@@ -166,7 +174,49 @@ impl TestRegistryService {
             },
             lookup_count,
             revoke_result: None,
+            hidden_cards: Default::default(),
         }
+    }
+
+    async fn live_cards(
+        &self,
+        card_ids: Vec<CardId>,
+    ) -> Result<Vec<StoredCard>, RegistryServiceError> {
+        let call_index = self.lookup_count.fetch_add(1, Ordering::SeqCst);
+        if let ExistingCards::DelayedFirstShared {
+            delayed_call_index,
+            existing_cards,
+            first_lookup_started,
+            release_first_lookup,
+        } = &self.existing_cards
+            && call_index == *delayed_call_index
+        {
+            let existing_cards = existing_cards.read().await;
+            let snapshot = card_ids
+                .into_iter()
+                .filter(|card_id| existing_cards.contains(card_id))
+                .collect::<Vec<_>>();
+            drop(existing_cards);
+
+            first_lookup_started.notify_one();
+            release_first_lookup.notified().await;
+
+            return Ok(snapshot.into_iter().map(stored_card).collect());
+        }
+
+        if let ExistingCards::Cards(cards) = &self.existing_cards {
+            return Ok(card_ids
+                .into_iter()
+                .filter_map(|card_id| cards.get(&card_id).cloned())
+                .collect());
+        }
+
+        Ok(self
+            .keep_existing(card_ids)
+            .await
+            .into_iter()
+            .map(stored_card)
+            .collect())
     }
 
     async fn keep_existing(&self, card_ids: Vec<CardId>) -> Vec<CardId> {
@@ -267,42 +317,15 @@ impl RegistryService for TestRegistryService {
     async fn batch_get_cards(
         &self,
         card_ids: Vec<CardId>,
-    ) -> Result<Vec<StoredCard>, RegistryServiceError> {
-        let call_index = self.lookup_count.fetch_add(1, Ordering::SeqCst);
-        if let ExistingCards::DelayedFirstShared {
-            delayed_call_index,
-            existing_cards,
-            first_lookup_started,
-            release_first_lookup,
-        } = &self.existing_cards
-            && call_index == *delayed_call_index
-        {
-            let existing_cards = existing_cards.read().await;
-            let snapshot = card_ids
-                .into_iter()
-                .filter(|card_id| existing_cards.contains(card_id))
-                .collect::<Vec<_>>();
-            drop(existing_cards);
-
-            first_lookup_started.notify_one();
-            release_first_lookup.notified().await;
-
-            return Ok(snapshot.into_iter().map(stored_card).collect());
-        }
-
-        if let ExistingCards::Cards(cards) = &self.existing_cards {
-            return Ok(card_ids
-                .into_iter()
-                .filter_map(|card_id| cards.get(&card_id).cloned())
-                .collect());
-        }
-
-        Ok(self
-            .keep_existing(card_ids)
-            .await
+    ) -> Result<BatchCards, RegistryServiceError> {
+        let hidden_cards = self.hidden_cards.read().await.clone();
+        let (hidden, requested): (Vec<_>, Vec<_>) = card_ids
             .into_iter()
-            .map(stored_card)
-            .collect())
+            .partition(|card_id| hidden_cards.contains(card_id));
+        Ok(BatchCards {
+            cards: self.live_cards(requested).await?,
+            hidden,
+        })
     }
 
     async fn create_runtime_card(
@@ -538,7 +561,7 @@ impl RegistryService for BlockingRegistryService {
     async fn batch_get_cards(
         &self,
         card_ids: Vec<CardId>,
-    ) -> Result<Vec<StoredCard>, RegistryServiceError> {
+    ) -> Result<BatchCards, RegistryServiceError> {
         let snapshot = {
             let existing_cards = self.existing_cards.read().await;
             let stored_cards = self.stored_cards.read().await;
@@ -562,7 +585,10 @@ impl RegistryService for BlockingRegistryService {
             })
             .unwrap();
         release.notified().await;
-        Ok(snapshot)
+        Ok(BatchCards {
+            cards: snapshot,
+            hidden: Vec::new(),
+        })
     }
 
     async fn create_runtime_card(
@@ -990,7 +1016,10 @@ async fn registry_revoke_result_immediately_invalidates_the_full_cascade() {
 #[test]
 async fn missing_registry_revoke_target_is_a_cached_typed_revocation() {
     let target_id = CardId::new();
-    let service = CardServiceDefault::new(Arc::new(TestRegistryService::all_existing()));
+    let service = CardServiceDefault::new(Arc::new(TestRegistryService::with_existing(
+        HashSet::new(),
+        Arc::new(AtomicUsize::new(0)),
+    )));
 
     assert!(matches!(
         service.revoke_card(target_id).await.unwrap(),
@@ -1278,6 +1307,54 @@ async fn invalidate_all_drops_live_cache_and_rediscovers_revocation() {
     // The flushed live cache forces a re-fetch, which rediscovers the revocation.
     assert_revoked(&service.check_cards(vec![card_id]).await.unwrap(), card_id);
     assert_eq!(lookup_count.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+async fn a_hidden_card_is_unknown_until_the_restore_and_is_not_recorded_as_revoked() {
+    let lookup_count = Arc::new(AtomicUsize::new(0));
+    let card_id = CardId::new();
+    let existing_cards = Arc::new(RwLock::new(HashSet::new()));
+    let registry =
+        TestRegistryService::with_shared_existing(existing_cards.clone(), lookup_count.clone());
+    let hidden_cards = registry.hidden_cards.clone();
+    hidden_cards.write().await.insert(card_id);
+    let service = CardServiceDefault::new(Arc::new(registry));
+
+    let during_grace = service.check_cards(vec![card_id]).await.unwrap();
+    let again_during_grace = service.check_cards(vec![card_id]).await.unwrap();
+    let revoke = service.revoke_card(card_id).await.unwrap();
+    hidden_cards.write().await.remove(&card_id);
+    existing_cards.write().await.insert(card_id);
+    let after_restore = service.check_cards(vec![card_id]).await.unwrap();
+
+    assert!(
+        matches!(during_grace.get(&card_id), Some(CardState::Unknown)),
+        "a hidden card is neither live nor revoked, got {during_grace:?}"
+    );
+    assert!(matches!(
+        again_during_grace.get(&card_id),
+        Some(CardState::Unknown)
+    ));
+    assert!(
+        matches!(revoke, CardRevokeResult::NotPermitted(_)),
+        "a revoke that finds no card must not record a hidden card as revoked, got {revoke:?}"
+    );
+    assert_eq!(
+        lookup_count.load(Ordering::SeqCst),
+        4,
+        "the two checks in grace, the lookup inside the revoke and the check after the restore \
+         each ask the registry, because a hidden card is not cached"
+    );
+    assert_live(&after_restore, card_id);
+
+    // The registry answers this revoke with not found while the lookup finds the card live, as
+    // when a restore commits between the registry revoke and the lookup.
+    let revoke_after_restore = service.revoke_card(card_id).await.unwrap();
+    assert!(
+        matches!(revoke_after_restore, CardRevokeResult::NotPermitted(_)),
+        "a revoke that finds no card must not record a live card as revoked, got {revoke_after_restore:?}"
+    );
+    assert_live(&service.check_cards(vec![card_id]).await.unwrap(), card_id);
 }
 
 #[test]

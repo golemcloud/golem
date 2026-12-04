@@ -268,6 +268,19 @@ impl ComponentService {
         Ok(component)
     }
 
+    /// Returns the environment of the component, also when the component or the environment is
+    /// deleted.
+    pub(crate) async fn get_environment_id(
+        &self,
+        component_id: ComponentId,
+    ) -> Result<EnvironmentId, ComponentError> {
+        self.component_repo
+            .get_environment_id(component_id.0)
+            .await?
+            .map(EnvironmentId)
+            .ok_or(ComponentError::ComponentNotFound(component_id))
+    }
+
     pub async fn list_initial_permission_card_ids_by_account(
         &self,
         account_id: AccountId,
@@ -651,6 +664,9 @@ pub(super) fn environment_from_component_record(
         .map_err(anyhow::Error::new)?,
         version_check: record.environment_version_check,
         security_overrides: record.environment_security_overrides,
+        // The component lookups find components of live environments only.
+        deleted: false,
+        restore_deadline: None,
         owner_account_id: AccountId(record.owner_account_id),
         owner_account_email: AccountEmail::new(record.owner_account_email.clone()),
         current_deployment: None,

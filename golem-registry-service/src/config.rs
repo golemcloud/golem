@@ -279,6 +279,8 @@ pub struct RegistryServiceConfig {
     #[serde(default)]
     pub deployment_events: DeploymentEventsConfig,
     #[serde(default)]
+    pub deletion: DeletionConfig,
+    #[serde(default)]
     pub resource_grants: ResourceGrantsConfig,
     #[serde(default)]
     pub security_scheme: SecuritySchemeConfig,
@@ -444,6 +446,12 @@ impl SafeDisplay for RegistryServiceConfig {
             "  cleanup_interval: {:?}",
             self.deployment_events.cleanup_interval
         );
+        let _ = writeln!(&mut result, "deletion:");
+        let _ = writeln!(
+            &mut result,
+            "  grace_period: {:?}",
+            self.deletion.grace_period
+        );
 
         let _ = writeln!(
             &mut result,
@@ -583,6 +591,7 @@ impl Default for RegistryServiceConfig {
             builtin_plugins: BuiltinPluginsConfig::default(),
             builtin_artifacts: BuiltinArtifactsConfig::default(),
             deployment_events: DeploymentEventsConfig::default(),
+            deletion: DeletionConfig::default(),
             resource_grants: ResourceGrantsConfig::default(),
             security_scheme: SecuritySchemeConfig::default(),
             mcp_oauth: golem_mcp_import::oauth::Limits::default(),
@@ -912,6 +921,23 @@ impl Default for DeploymentEventsConfig {
         Self {
             retention: std::time::Duration::from_secs(24 * 3600), // 24 hours
             cleanup_interval: std::time::Duration::from_secs(3600), // 1 hour
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeletionConfig {
+    /// How long a deleted environment can be restored. The delete stores its restore deadline,
+    /// so a change of this value does not move the deadline of an environment that is already
+    /// deleted.
+    #[serde(with = "humantime_serde")]
+    pub grace_period: std::time::Duration,
+}
+
+impl Default for DeletionConfig {
+    fn default() -> Self {
+        Self {
+            grace_period: std::time::Duration::from_secs(30 * 24 * 3600), // 30 days
         }
     }
 }

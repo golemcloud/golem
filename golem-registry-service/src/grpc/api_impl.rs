@@ -442,10 +442,12 @@ impl RegistryServiceGrpcApi {
             .into_iter()
             .map(|id| CardId(id.into()))
             .collect::<Vec<_>>();
-        let cards = self.card_service.get_cards(card_ids).await?;
+        let found = self.card_service.get_cards(card_ids).await?;
 
         Ok(BatchGetCardsSuccessResponse {
-            cards: cards
+            hidden_card_ids: found.hidden.into_iter().map(|id| id.0.into()).collect(),
+            cards: found
+                .cards
                 .into_iter()
                 .map(|card| {
                     let card_id = card.card_id();

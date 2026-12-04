@@ -272,7 +272,7 @@ async fn check_cached_provider_context(
     let provider_agent_id = AgentId(json["x-provider-agent"].as_str().unwrap().parse()?);
     let registry = context.user.registry_service_client().await;
     let deployment = registry
-        .get_environment(&context.env_id.0)
+        .get_environment(&context.env_id.0, None)
         .await?
         .current_deployment
         .expect("the provider's environment is deployed");

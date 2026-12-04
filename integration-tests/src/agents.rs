@@ -228,7 +228,7 @@ pub async fn agent_type_id<Deps: TestDependencies>(
 ) -> anyhow::Result<TypeId> {
     let client = user.registry_service_client().await;
     let deployment = client
-        .get_environment(&component.environment_id.0)
+        .get_environment(&component.environment_id.0, None)
         .await?
         .current_deployment
         .ok_or_else(|| anyhow!("Environment {} has no deployment", component.environment_id))?;

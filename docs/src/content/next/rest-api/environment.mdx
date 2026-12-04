@@ -43,6 +43,8 @@ Path|Method|Protected
       "toolCompatibilityMode": "strict-equality",
       "versionCheck": true,
       "securityOverrides": true,
+      "deleted": true,
+      "restoreDeadline": "2019-08-24T14:15:22Z",
       "ownerAccountId": "2936251c-eefb-44ec-9d94-a810fc3cf72b",
       "ownerAccountEmail": "string",
       "currentDeployment": {
@@ -87,6 +89,8 @@ Path|Method|Protected
   "toolCompatibilityMode": "strict-equality",
   "versionCheck": true,
   "securityOverrides": true,
+  "deleted": true,
+  "restoreDeadline": "2019-08-24T14:15:22Z",
   "ownerAccountId": "2936251c-eefb-44ec-9d94-a810fc3cf72b",
   "ownerAccountEmail": "string",
   "currentDeployment": {
@@ -118,6 +122,8 @@ Path|Method|Protected
   "toolCompatibilityMode": "strict-equality",
   "versionCheck": true,
   "securityOverrides": true,
+  "deleted": true,
+  "restoreDeadline": "2019-08-24T14:15:22Z",
   "ownerAccountId": "2936251c-eefb-44ec-9d94-a810fc3cf72b",
   "ownerAccountEmail": "string",
   "currentDeployment": {
@@ -135,6 +141,12 @@ Path|Method|Protected
 ---|---|---
 `/v1/envs/{environment_id}`|GET|Yes
 
+**Query Parameters**
+
+Name|Type|Required|Description
+---|---|---|---
+include_deleted|boolean|No|Also find a deleted environment. Without it, a deleted environment is not found.
+
 **Example Response JSON**
 
 ```json copy
@@ -149,6 +161,8 @@ Path|Method|Protected
   "toolCompatibilityMode": "strict-equality",
   "versionCheck": true,
   "securityOverrides": true,
+  "deleted": true,
+  "restoreDeadline": "2019-08-24T14:15:22Z",
   "ownerAccountId": "2936251c-eefb-44ec-9d94-a810fc3cf72b",
   "ownerAccountEmail": "string",
   "currentDeployment": {
@@ -204,6 +218,47 @@ Path|Method|Protected
   "toolCompatibilityMode": "strict-equality",
   "versionCheck": true,
   "securityOverrides": true,
+  "deleted": true,
+  "restoreDeadline": "2019-08-24T14:15:22Z",
+  "ownerAccountId": "2936251c-eefb-44ec-9d94-a810fc3cf72b",
+  "ownerAccountEmail": "string",
+  "currentDeployment": {
+    "revision": 0,
+    "deploymentRevision": 0,
+    "deploymentVersion": "string",
+    "deploymentHash": "string"
+  }
+}
+```
+
+## Restore a deleted environment before its restore deadline.
+
+Path|Method|Protected
+---|---|---
+`/v1/envs/{environment_id}/restore`|POST|Yes
+
+**Query Parameters**
+
+Name|Type|Required|Description
+---|---|---|---
+current_revision|integer|Yes|-
+
+**Example Response JSON**
+
+```json copy
+{
+  "id": "497f6eca-6276-4993-bfeb-53cbbbba6f08",
+  "revision": 0,
+  "applicationId": "97ab27fa-30e2-43e3-92a3-160e80f4c0d5",
+  "applicationName": "string",
+  "name": "string",
+  "diffModelVersion": 0,
+  "compatibilityCheck": true,
+  "toolCompatibilityMode": "strict-equality",
+  "versionCheck": true,
+  "securityOverrides": true,
+  "deleted": true,
+  "restoreDeadline": "2019-08-24T14:15:22Z",
   "ownerAccountId": "2936251c-eefb-44ec-9d94-a810fc3cf72b",
   "ownerAccountEmail": "string",
   "currentDeployment": {

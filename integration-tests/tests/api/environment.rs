@@ -14,7 +14,9 @@
 
 use golem_client::api::{RegistryServiceClient, RegistryServiceClientLive};
 use golem_common::model::api::error_code;
-use golem_common::model::environment::{EnvironmentCreation, EnvironmentId, EnvironmentUpdate};
+use golem_common::model::environment::{
+    Environment, EnvironmentCreation, EnvironmentId, EnvironmentUpdate,
+};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDslExtended, environment_update};
 use integration_tests::api_error::assert_api_error;
@@ -33,7 +35,7 @@ async fn visible_env_ids(
     environment_name: Option<&str>,
 ) -> anyhow::Result<HashSet<EnvironmentId>> {
     Ok(client
-        .list_visible_environments(account_email, app_name, environment_name)
+        .list_visible_environments(account_email, app_name, environment_name, None)
         .await?
         .values
         .into_iter()
@@ -445,7 +447,7 @@ async fn list_visible_environments_filters_by_account_email(
 
     // Filter by user_1 email
     let filtered_1 = client_1
-        .list_visible_environments(Some(user_1.account_email.as_str()), None, None)
+        .list_visible_environments(Some(user_1.account_email.as_str()), None, None, None)
         .await?
         .values;
     assert!(
@@ -458,7 +460,7 @@ async fn list_visible_environments_filters_by_account_email(
 
     // Filter by user_2 email
     let filtered_2 = client_2
-        .list_visible_environments(Some(user_2.account_email.as_str()), None, None)
+        .list_visible_environments(Some(user_2.account_email.as_str()), None, None, None)
         .await?
         .values;
     assert!(
@@ -533,6 +535,225 @@ async fn list_visible_environments_combined_filters(
     .await?;
     assert!(env_ids.contains(&env_1.id));
     assert!(!env_ids.contains(&env_2.id));
+
+    Ok(())
+}
+
+/// Deletes the environment and returns the revision that a restore must name.
+async fn delete(client: &impl RegistryServiceClient, env: &Environment) -> anyhow::Result<u64> {
+    client
+        .delete_environment(&env.id.0, env.revision.into())
+        .await?;
+    Ok(u64::from(env.revision) + 1)
+}
+
+#[test]
+#[tracing::instrument]
+async fn deleted_environment_is_found_and_listed_only_with_include_deleted(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let client = deps.registry_service().client(&user.token).await;
+    let (app, env) = user.app_and_env().await?;
+    let live = user.env(&app.id).await?;
+    let live = client.get_environment(&live.id.0, None).await?;
+    assert!(!live.deleted && live.restore_deadline.is_none());
+
+    delete(&client, &env).await?;
+
+    assert_api_error(
+        &client.get_environment(&env.id.0, None).await,
+        404,
+        error_code::ENVIRONMENT_NOT_FOUND,
+    );
+    assert_api_error(
+        &client.get_environment(&env.id.0, Some(false)).await,
+        404,
+        error_code::ENVIRONMENT_NOT_FOUND,
+    );
+    let deleted = client.get_environment(&env.id.0, Some(true)).await?;
+    assert!(deleted.deleted);
+    assert!(deleted.restore_deadline.is_some());
+
+    let listed = |include_deleted| {
+        let client = &client;
+        async move {
+            anyhow::Ok(
+                client
+                    .list_visible_environments(None, None, None, include_deleted)
+                    .await?
+                    .values
+                    .into_iter()
+                    .map(|summary| {
+                        (
+                            summary.environment.id,
+                            summary.environment.deleted,
+                            summary.environment.restore_deadline.is_some(),
+                        )
+                    })
+                    .collect::<HashSet<_>>(),
+            )
+        }
+    };
+    assert_eq!(
+        listed(None).await?,
+        HashSet::from([(live.id, false, false)])
+    );
+    assert_eq!(
+        listed(Some(true)).await?,
+        HashSet::from([(live.id, false, false), (env.id, true, true)])
+    );
+
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn restore_with_a_stale_revision_is_refused(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let client = deps.registry_service().client(&user.token).await;
+    let (_, env) = user.app_and_env().await?;
+    let revision = delete(&client, &env).await?;
+
+    assert_api_error(
+        &client.restore_environment(&env.id.0, revision - 1).await,
+        409,
+        error_code::CONCURRENT_UPDATE,
+    );
+
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn restore_is_refused_while_a_live_environment_has_the_name(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let client = deps.registry_service().client(&user.token).await;
+    let (app, env) = user.app_and_env().await?;
+    let revision = delete(&client, &env).await?;
+
+    let successor = client
+        .create_environment(
+            &app.id.0,
+            &EnvironmentCreation {
+                name: env.name.clone(),
+                compatibility_check: false,
+                tool_compatibility_mode: Default::default(),
+                version_check: false,
+                security_overrides: false,
+            },
+        )
+        .await?;
+    // A live environment holds the name.
+    assert_api_error(
+        &client.restore_environment(&env.id.0, revision).await,
+        409,
+        error_code::ENVIRONMENT_ALREADY_EXISTS,
+    );
+
+    delete(&client, &successor).await?;
+    let restored = client.restore_environment(&env.id.0, revision).await?;
+    assert_eq!(u64::from(restored.revision), revision + 1);
+    assert!(!restored.deleted && restored.restore_deadline.is_none());
+    assert_eq!(client.get_environment(&env.id.0, None).await?, restored);
+
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn restore_is_refused_while_the_application_is_deleted(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let client = deps.registry_service().client(&user.token).await;
+    let (app, env) = user.app_and_env().await?;
+    let revision = delete(&client, &env).await?;
+    client
+        .delete_application(&app.id.0, app.revision.into())
+        .await?;
+
+    assert_api_error(
+        &client.restore_environment(&env.id.0, revision).await,
+        409,
+        error_code::ENVIRONMENT_APPLICATION_DELETED,
+    );
+
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn restore_needs_the_view_and_the_delete_permission(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let owner = deps.user().await?;
+    let viewer = deps.user().await?;
+    let stranger = deps.user().await?;
+    let owner_client = deps.registry_service().client(&owner.token).await;
+    let (app, env) = owner.app_and_env().await?;
+    share_permissions(
+        &owner,
+        &viewer,
+        "restore-view-access",
+        vec![
+            format!(
+                "application({}/{}) @ {} : view :",
+                owner.account_email.as_str(),
+                app.name.0,
+                viewer.account_email.as_str(),
+            ),
+            format!(
+                "environment({}) @ {} : view :",
+                env_path(&owner, &env),
+                viewer.account_email.as_str(),
+            ),
+        ],
+    )
+    .await?;
+    let revision = delete(&owner_client, &env).await?;
+    // A live environment holds the name, so a restore that passes the checks of the caller
+    // is refused for the name conflict.
+    owner_client
+        .create_environment(
+            &app.id.0,
+            &EnvironmentCreation {
+                name: env.name.clone(),
+                compatibility_check: false,
+                tool_compatibility_mode: Default::default(),
+                version_check: false,
+                security_overrides: false,
+            },
+        )
+        .await?;
+
+    // A caller without the view permission does not learn that the environment exists.
+    let stranger_client = deps.registry_service().client(&stranger.token).await;
+    assert_api_error(
+        &stranger_client
+            .restore_environment(&env.id.0, revision)
+            .await,
+        404,
+        error_code::ENVIRONMENT_NOT_FOUND,
+    );
+    // The view permission alone does not permit a restore. The delete permission is checked
+    // before the name conflict.
+    let viewer_client = deps.registry_service().client(&viewer.token).await;
+    assert_api_error(
+        &viewer_client.restore_environment(&env.id.0, revision).await,
+        403,
+        error_code::AUTH_FORBIDDEN,
+    );
+    assert!(
+        owner_client
+            .get_environment(&env.id.0, Some(true))
+            .await?
+            .deleted
+    );
 
     Ok(())
 }

@@ -1276,7 +1276,10 @@ async fn mcp_serve_keeps_its_environment_when_it_is_renamed() {
             ),
         },
     };
-    let environment = registry.get_environment(&environment_id).await.unwrap();
+    let environment = registry
+        .get_environment(&environment_id, None)
+        .await
+        .unwrap();
     registry
         .update_environment(
             &environment_id,

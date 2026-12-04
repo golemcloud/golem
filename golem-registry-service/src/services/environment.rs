@@ -44,7 +44,7 @@ use golem_common::model::environment::{
 use golem_common::model::plugin_registration::PluginRegistrationId;
 use golem_common::{IntoAnyhow, SafeDisplay, error_forwarding};
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
-use golem_service_base::repo::RepoError;
+use golem_service_base::repo::{RepoError, SqlDateTime};
 use std::fmt::Debug;
 use std::sync::Arc;
 use tap::Pipe;
@@ -63,6 +63,14 @@ pub enum EnvironmentError {
     ParentApplicationNotFound(ApplicationId),
     #[error("Concurrent update attempt")]
     ConcurrentModification,
+    #[error("Environment {0} is not deleted")]
+    EnvironmentNotDeleted(EnvironmentId),
+    #[error("The restore deadline of environment {0} has passed")]
+    RestoreDeadlinePassed(EnvironmentId),
+    #[error("The application of environment {0} is deleted")]
+    ApplicationOfEnvironmentDeleted(EnvironmentId),
+    #[error("The account of environment {0} is deleted")]
+    AccountOfEnvironmentDeleted(EnvironmentId),
     #[error(transparent)]
     LimitExceeded(LimitExceededError),
     #[error(transparent)]
@@ -80,6 +88,10 @@ impl SafeDisplay for EnvironmentError {
             Self::EnvironmentByNameNotFound(_) => self.to_string(),
             Self::ParentApplicationNotFound(_) => self.to_string(),
             Self::ConcurrentModification => self.to_string(),
+            Self::EnvironmentNotDeleted(_) => self.to_string(),
+            Self::RestoreDeadlinePassed(_) => self.to_string(),
+            Self::ApplicationOfEnvironmentDeleted(_) => self.to_string(),
+            Self::AccountOfEnvironmentDeleted(_) => self.to_string(),
             Self::LimitExceeded(inner) => inner.to_safe_string(),
             Self::Unauthorized(inner) => inner.to_safe_string(),
             Self::InternalError(_) => "Internal error".to_string(),
@@ -111,6 +123,7 @@ pub struct EnvironmentService {
     builtin_plugin_owner_account_id: AccountId,
     registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
     decisions: Decisions,
+    deletion_grace_period: std::time::Duration,
 }
 
 impl EnvironmentService {
@@ -122,6 +135,7 @@ impl EnvironmentService {
         builtin_plugin_owner_account_id: AccountId,
         registry_change_notifier: Arc<dyn RegistryChangeNotifier>,
         decisions: Decisions,
+        deletion_grace_period: std::time::Duration,
     ) -> Self {
         Self {
             environment_repo,
@@ -131,6 +145,7 @@ impl EnvironmentService {
             builtin_plugin_owner_account_id,
             registry_change_notifier,
             decisions,
+            deletion_grace_period,
         }
     }
 
@@ -236,6 +251,19 @@ impl EnvironmentService {
             .await?)
     }
 
+    /// Returns whether the registry has the environment, also when the environment, its
+    /// application or its account is deleted.
+    pub async fn exists_including_deleted(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<bool, EnvironmentError> {
+        Ok(self
+            .environment_repo
+            .get_restore_target(environment_id.0)
+            .await?
+            .is_some())
+    }
+
     pub async fn update(
         &self,
         environment_id: EnvironmentId,
@@ -311,10 +339,15 @@ impl EnvironmentService {
         environment.revision = current_revision.next()?;
 
         let audit = DeletableRevisionAuditFields::deletion(auth.actor_account_id().0);
+        let restore_deadline = audit
+            .created_at
+            .as_utc()
+            .checked_add(self.deletion_grace_period)
+            .map_err(|error| anyhow::anyhow!("Invalid restore deadline: {error}"))?;
         let record = EnvironmentRevisionRecord::from_model(environment, audit);
 
         self.environment_repo
-            .delete(record)
+            .delete(record, restore_deadline.into())
             .await
             .map_err(|err| match err {
                 EnvironmentRepoError::ConcurrentModification => {
@@ -325,6 +358,59 @@ impl EnvironmentService {
             .signal_new_events_available(&self.registry_change_notifier);
 
         Ok(())
+    }
+
+    /// Restores a deleted environment. It needs the permission that delete needs. A caller
+    /// that cannot view the environment gets `EnvironmentNotFound` before each other refusal.
+    pub async fn restore(
+        &self,
+        environment_id: EnvironmentId,
+        current_revision: EnvironmentRevision,
+        auth: &AuthCtx,
+    ) -> Result<Environment, EnvironmentError> {
+        let target = self
+            .environment_repo
+            .get_restore_target(environment_id.0)
+            .await?
+            .ok_or(EnvironmentError::EnvironmentNotFound(environment_id))?;
+        let application_deleted = target.application_deleted;
+        let account_deleted = target.account_deleted;
+        let restore_deadline = target.environment.restore_deadline.clone();
+        let environment_deleted = target.environment_deleted_at.is_some();
+        let mut environment: Environment = target.environment.try_into()?;
+
+        let audit = DeletableRevisionAuditFields::new(auth.actor_account_id().0);
+        restore_refusal(
+            auth,
+            &environment,
+            environment_deleted,
+            account_deleted,
+            application_deleted,
+            restore_deadline.as_ref(),
+            current_revision,
+            &audit.created_at,
+        )?;
+
+        environment.revision = current_revision.next()?;
+        let application_name = environment.application_name.clone();
+        let owner_account_id = environment.owner_account_id;
+        let owner_account_email = environment.owner_account_email.clone();
+        let record = EnvironmentRevisionRecord::from_model(environment, audit);
+
+        self.environment_repo
+            .restore(record)
+            .await
+            .map_err(|err| match err {
+                EnvironmentRepoError::EnvironmentViolatesUniqueness => {
+                    EnvironmentError::EnvironmentWithNameAlreadyExists
+                }
+                EnvironmentRepoError::ConcurrentModification => {
+                    EnvironmentError::ConcurrentModification
+                }
+                other => other.into(),
+            })?
+            .try_into_model(application_name, owner_account_id, owner_account_email)
+            .map_err(Into::into)
     }
 
     pub async fn get(
@@ -463,6 +549,7 @@ impl EnvironmentService {
         account_email: Option<&AccountEmail>,
         app_name: Option<&ApplicationName>,
         env_name: Option<&EnvironmentName>,
+        include_deleted: bool,
         auth: &AuthCtx,
     ) -> Result<Vec<EnvironmentWithDetails>, EnvironmentError> {
         // When we go for an admin ui / view, this should be extended with an optional, admin-only parameter that allows listing for a different account.
@@ -475,6 +562,7 @@ impl EnvironmentService {
                 account_email.map(|ae| ae.as_str()),
                 app_name.map(|an| an.0.as_str()),
                 env_name.map(|en| en.0.as_str()),
+                include_deleted,
             )
             .await?
             .into_iter()
@@ -635,6 +723,46 @@ pub(crate) fn environment_permission_target(
         },
         resource: EnvironmentResourcePattern::Any,
     })
+}
+
+/// Decides whether a restore of `environment` at `now` is refused, and with which error. The
+/// checks run in this order: the view permission, the delete permission, the deleted state, the
+/// revision, the deleted account, the deleted application and the deadline.
+fn restore_refusal(
+    auth: &AuthCtx,
+    environment: &Environment,
+    environment_deleted: bool,
+    account_deleted: bool,
+    application_deleted: bool,
+    restore_deadline: Option<&SqlDateTime>,
+    current_revision: EnvironmentRevision,
+    now: &SqlDateTime,
+) -> Result<(), EnvironmentError> {
+    let environment_id = environment.id;
+    authorize_environment_model(auth, environment, EnvironmentVerb::View)
+        .map_err(|_| EnvironmentError::EnvironmentNotFound(environment_id))?;
+    authorize_environment_model(auth, environment, EnvironmentVerb::Delete)?;
+
+    if !environment_deleted {
+        return Err(EnvironmentError::EnvironmentNotDeleted(environment_id));
+    }
+    if current_revision != environment.revision {
+        return Err(EnvironmentError::ConcurrentModification);
+    }
+    if account_deleted {
+        return Err(EnvironmentError::AccountOfEnvironmentDeleted(
+            environment_id,
+        ));
+    }
+    if application_deleted {
+        return Err(EnvironmentError::ApplicationOfEnvironmentDeleted(
+            environment_id,
+        ));
+    }
+    if restore_deadline.is_none_or(|deadline| *now.as_utc() >= *deadline.as_utc()) {
+        return Err(EnvironmentError::RestoreDeadlinePassed(environment_id));
+    }
+    Ok(())
 }
 
 fn authorize_environment_model(

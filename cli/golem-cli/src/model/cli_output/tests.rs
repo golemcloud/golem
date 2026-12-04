@@ -8341,6 +8341,7 @@ fn arb_environment_summary() -> BoxedStrategy<golem_common::model::environment::
         any::<bool>(),
         any::<bool>(),
         proptest::option::of(arb_environment_current_deployment()),
+        proptest::option::of(arb_datetime()),
     )
         .prop_map(
             |(
@@ -8352,6 +8353,7 @@ fn arb_environment_summary() -> BoxedStrategy<golem_common::model::environment::
                 version_check,
                 security_overrides,
                 current_deployment,
+                restore_deadline,
             )| {
                 golem_common::model::environment::EnvironmentSummary {
                     id: golem_common::model::environment::EnvironmentId(id),
@@ -8363,6 +8365,8 @@ fn arb_environment_summary() -> BoxedStrategy<golem_common::model::environment::
                     tool_compatibility_mode: Default::default(),
                     version_check,
                     security_overrides,
+                    deleted: restore_deadline.is_some(),
+                    restore_deadline,
                     current_deployment,
                 }
             },

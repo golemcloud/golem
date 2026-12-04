@@ -7370,6 +7370,8 @@
         "toolCompatibilityMode",
         "versionCheck",
         "securityOverrides",
+        "deleted",
+        "restoreDeadline",
         "currentDeployment"
       ],
       "properties": {
@@ -7384,6 +7386,10 @@
         },
         "versionCheck": { "type": "boolean" },
         "securityOverrides": { "type": "boolean" },
+        "deleted": { "type": "boolean" },
+        "restoreDeadline": {
+          "oneOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }]
+        },
         "currentDeployment": {
           "oneOf": [
             { "$ref": "#/definitions/EnvironmentCurrentDeployment" },

@@ -2556,6 +2556,8 @@ mod initial_agent_file_tests {
             tool_compatibility_mode: Default::default(),
             version_check: false,
             security_overrides: false,
+            deleted: false,
+            restore_deadline: None,
             owner_account_id: AccountId::new(),
             owner_account_email: AccountEmail::new("owner@example.com"),
             current_deployment: None,

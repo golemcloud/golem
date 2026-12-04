@@ -130,6 +130,7 @@ mod tests {
     use golem_common::model::{
         AgentFingerprint, AgentStatus, AgentStatusRecord, OwnedAgentId, PromiseId,
     };
+    use golem_common::schema::SchemaValue;
     use golem_common::serialization::{deserialize, serialize};
     use golem_common::{agent_key, data_value};
     use golem_test_framework::components::rdb::DbInfo;
@@ -383,6 +384,57 @@ mod tests {
         let result: Result<(), _> =
             Err(error.downcast::<golem_client::Error<AgentError>>().unwrap());
         assert_api_error(&result, 404, error_code::RESOURCE_NOT_FOUND);
+
+        Ok(())
+    }
+
+    /// A restore in the grace period makes the environment live again, and its existing agent
+    /// continues with the state that it had before the delete.
+    #[test]
+    #[tracing::instrument]
+    #[timeout("2m")]
+    async fn restored_environment_runs_its_existing_agent_with_its_state(
+        #[dimension(db)] deps: &EnvBasedTestDependencies,
+        _tracing: &Tracing,
+    ) -> anyhow::Result<()> {
+        let user = deps.user().await?;
+        let registry_client = user.registry_service_client().await;
+        let (_, env) = user.app_and_env().await?;
+        let component = user
+            .component(&env.id, "it_agent_counters_release")
+            .name("it:agent-counters")
+            .store()
+            .await?;
+        let agent = agent_key!("Counter", "env-restore-existing");
+        user.invoke_and_await_agent(&component, &agent, "increment", data_value!())
+            .await?;
+
+        registry_client
+            .delete_environment(&env.id.0, env.revision.into())
+            .await?;
+        // Allow the invalidation event to propagate to the executor.
+        tokio::time::sleep(INVALIDATION_PROPAGATION).await;
+        let restored = registry_client
+            .restore_environment(&env.id.0, u64::from(env.revision) + 1)
+            .await?;
+
+        assert!(!restored.deleted);
+        assert!(
+            restored.current_deployment.is_some(),
+            "the restore response shows the deployment that the environment kept"
+        );
+        assert_eq!(
+            restored,
+            registry_client.get_environment(&env.id.0, None).await?
+        );
+        let result = user
+            .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+            .await?;
+        assert_eq!(
+            result.into_return_value(),
+            Some(SchemaValue::U32(2)),
+            "the agent keeps the state from before the delete"
+        );
 
         Ok(())
     }

@@ -41,14 +41,16 @@ use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::card::owner::{ComponentOwnerPattern, EnvironmentOwnerPattern};
 use golem_common::model::card::{
     Card, CardId, CardManagedBy, CardManagedByAccountRoot, CardManagedByAgentInitial,
-    CardManagedByRuntimeDerived, PermissionPattern, PolymorphicCard, StoredCard,
+    CardManagedByComponentInitial, CardManagedByRuntimeDerived, PermissionPattern, PolymorphicCard,
+    StoredCard,
 };
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::component_metadata::{AgentTypeProvisionConfig, ComponentMetadata};
 use golem_common::model::deployment::{DeploymentRevision, DeploymentSummary};
 use golem_common::model::diff::{self, Hashable};
 use golem_common::model::environment::{
-    EnvironmentCreation, EnvironmentId, EnvironmentName, EnvironmentUpdate,
+    Environment, EnvironmentCreation, EnvironmentId, EnvironmentName, EnvironmentRevision,
+    EnvironmentUpdate,
 };
 use golem_common::model::http_api_deployment::HttpApiDeploymentAgentOptions;
 use golem_common::model::json::NormalizedJsonValue;
@@ -78,7 +80,7 @@ use golem_common::schema::{
     AgentConstructorSchema, AgentMethodSchema, AgentTypeKind, AgentTypeSchema, InputSchema,
     NamedField, OutputSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue,
 };
-use golem_registry_service::config::RegistryServiceConfig;
+use golem_registry_service::config::{DeletionConfig, RegistryServiceConfig};
 use golem_registry_service::repo::account::DbAccountRepo;
 use golem_registry_service::repo::account_resource_override::{
     AdminResourceGrantRepoError, OverridePolicyViolation, SetAccountResourceOverrideError,
@@ -86,7 +88,9 @@ use golem_registry_service::repo::account_resource_override::{
 use golem_registry_service::repo::account_usage::{DbAccountUsageRepo, SetMonthlyUsageModeError};
 use golem_registry_service::repo::application::DbApplicationRepo;
 use golem_registry_service::repo::card::{CardRepo, DbCardRepo};
-use golem_registry_service::repo::component::{ComponentRepo, DbComponentRepo};
+use golem_registry_service::repo::component::{
+    ComponentRepo, DbComponentRepo, RESTORE_DEADLINE_MARGIN,
+};
 use golem_registry_service::repo::deployment::{DbDeploymentRepo, DeploymentRepo};
 use golem_registry_service::repo::environment::{
     DbEnvironmentRepo, EnvironmentExtRevisionRecord, EnvironmentRevisionRecord,
@@ -1348,7 +1352,7 @@ pub async fn test_card_revoke_whose_record_cannot_be_written_is_unavailable_and_
     };
 
     let services =
-        environment_service_deps_with_card_decisions(deps, Some(crate::repo::failing_decisions()));
+        environment_service_deps_with(deps, Some(crate::repo::failing_decisions()), None);
     let account = deps.create_account().await;
     let application = deps.create_application(account.revision.account_id).await;
     let environment = deps.create_env(application.revision.application_id).await;
@@ -2225,154 +2229,6 @@ pub async fn test_component_deletion_racing_runtime_derivation_from_descendant(d
     }
 }
 
-pub async fn test_environment_deletion_racing_runtime_derivation_from_descendant(deps: &Deps) {
-    let TestDb::Postgres(pool) = &deps.test_db else {
-        panic!("this race depends on PostgreSQL row-lock and statement-snapshot semantics");
-    };
-    let pool = pool.clone();
-    let services = environment_service_deps(deps);
-    let environment_service = services.environment_service.clone();
-    let card_service = Arc::new(services.card_service);
-
-    let owner = deps.create_account().await;
-    let app = deps.create_application(owner.revision.account_id).await;
-    let env = environment_service
-        .create(
-            ApplicationId(app.revision.application_id),
-            EnvironmentCreation {
-                name: EnvironmentName("environment-runtime-delete-race".to_string()),
-                compatibility_check: false,
-                tool_compatibility_mode: Default::default(),
-                version_check: false,
-                security_overrides: false,
-            },
-            &AuthCtx::System,
-        )
-        .await
-        .unwrap();
-    let default_card_id = deps
-        .environment_repo
-        .get_default_card_ref_by_environment(env.id.0)
-        .await
-        .unwrap()
-        .unwrap()
-        .card_id;
-
-    let descendant_id = CardId::new();
-    let mut provenance = runtime_card_provenance();
-    provenance.environment_id = env.id;
-    card_service
-        .create_runtime_card(
-            runtime_card(descendant_id, vec![default_card_id]),
-            provenance.clone(),
-            &AuthCtx::System,
-        )
-        .await
-        .unwrap();
-
-    let mut blocker = pool
-        .with_rw("test", "block_environment_runtime_descendant_parent")
-        .begin()
-        .await
-        .unwrap();
-    blocker
-        .execute(
-            sqlx::query("SELECT card_id FROM cards WHERE card_id = $1 FOR UPDATE")
-                .bind(descendant_id.0),
-        )
-        .await
-        .unwrap();
-
-    let child_id = CardId::new();
-    let create_task = tokio::spawn({
-        let card_service = card_service.clone();
-        async move {
-            card_service
-                .create_runtime_card(
-                    runtime_card(child_id, vec![descendant_id]),
-                    provenance,
-                    &AuthCtx::System,
-                )
-                .await
-        }
-    });
-    let mut creation_is_blocked = false;
-    for _ in 0..100 {
-        let mut api = pool.with_ro("test", "observe_blocked_environment_child_create");
-        if api
-            .fetch_optional(sqlx::query(
-                "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%FROM cards%' AND query LIKE '%FOR UPDATE%'",
-            ))
-            .await
-            .unwrap()
-            .is_some()
-        {
-            creation_is_blocked = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(
-        creation_is_blocked,
-        "failed to block runtime creation on the existing descendant"
-    );
-
-    let delete_task = tokio::spawn({
-        let environment_service = environment_service.clone();
-        async move {
-            environment_service
-                .delete(env.id, env.revision, &AuthCtx::System)
-                .await
-        }
-    });
-    let mut deletion_is_blocked = false;
-    for _ in 0..100 {
-        let mut api = pool.with_ro("test", "observe_blocked_environment_delete");
-        if api
-            .fetch_optional(sqlx::query(
-                "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%WITH RECURSIVE to_delete%'",
-            ))
-            .await
-            .unwrap()
-            .is_some()
-        {
-            deletion_is_blocked = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(
-        deletion_is_blocked,
-        "failed to block environment deletion on the runtime descendant"
-    );
-
-    blocker.commit().await.unwrap();
-    create_task.await.unwrap().unwrap();
-    let delete_result = delete_task.await.unwrap();
-
-    match delete_result {
-        Ok(()) => assert!(
-            card_service
-                .existing(vec![default_card_id, descendant_id, child_id])
-                .await
-                .unwrap()
-                .is_empty(),
-            "a successful environment deletion must remove the default-card DAG"
-        ),
-        Err(EnvironmentError::ConcurrentModification) => assert_eq!(
-            card_service
-                .existing(vec![default_card_id, descendant_id, child_id])
-                .await
-                .unwrap(),
-            vec![default_card_id, descendant_id, child_id],
-            "a rejected environment deletion must roll back the revocation boundary"
-        ),
-        Err(error) => panic!(
-            "runtime derivation versus environment deletion must complete atomically or use the environment concurrency category, but returned {error:?}"
-        ),
-    }
-}
-
 pub async fn test_account_deletion_holds(deps: &Deps) {
     let owner = deps.create_account().await;
     let holder = deps.create_account().await;
@@ -3023,7 +2879,7 @@ pub async fn test_environment_list_visible_to_account_uses_visibility_filter(dep
         )]);
     let account_filtered = environment_ids(
         deps.environment_repo
-            .list_visible_to_account(new_repo_uuid(), &account_filter, None, None, None)
+            .list_visible_to_account(new_repo_uuid(), &account_filter, None, None, None, false)
             .await
             .unwrap(),
     );
@@ -3040,6 +2896,7 @@ pub async fn test_environment_list_visible_to_account_uses_visibility_filter(dep
                 Some(&owner_1.revision.email),
                 Some(&app_2.revision.name),
                 None,
+                false,
             )
             .await
             .unwrap(),
@@ -3054,7 +2911,14 @@ pub async fn test_environment_list_visible_to_account_uses_visibility_filter(dep
         )]);
     let application_filtered = environment_ids(
         deps.environment_repo
-            .list_visible_to_account(new_repo_uuid(), &application_filter, None, None, None)
+            .list_visible_to_account(
+                new_repo_uuid(),
+                &application_filter,
+                None,
+                None,
+                None,
+                false,
+            )
             .await
             .unwrap(),
     );
@@ -3068,7 +2932,14 @@ pub async fn test_environment_list_visible_to_account_uses_visibility_filter(dep
         )]);
     let environment_filtered = environment_ids(
         deps.environment_repo
-            .list_visible_to_account(new_repo_uuid(), &environment_filter, None, None, None)
+            .list_visible_to_account(
+                new_repo_uuid(),
+                &environment_filter,
+                None,
+                None,
+                None,
+                false,
+            )
             .await
             .unwrap(),
     );
@@ -3082,6 +2953,7 @@ pub async fn test_environment_list_visible_to_account_uses_visibility_filter(dep
             None,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -3095,6 +2967,7 @@ pub async fn test_environment_list_visible_to_account_uses_visibility_filter(dep
                 Some(&owner_2.revision.email),
                 None,
                 None,
+                false,
             )
             .await
             .unwrap(),
@@ -3212,10 +3085,13 @@ pub async fn test_agent_secret_get_revision_include_deleted(deps: &Deps) {
     let secret = create_test_agent_secret(deps).await;
     let _ = deps
         .environment_repo
-        .delete(EnvironmentRevisionRecord {
-            revision_id: secret.env.revision.revision_id + 1,
-            ..secret.env.revision.clone()
-        })
+        .delete(
+            EnvironmentRevisionRecord {
+                revision_id: secret.env.revision.revision_id + 1,
+                ..secret.env.revision.clone()
+            },
+            crate::repo::deadline_in_grace(),
+        )
         .await
         .unwrap();
     check!(!get_agent_secret_initial_revision(deps, &secret, false).await);
@@ -3805,29 +3681,25 @@ pub async fn test_agent_secret_environment_restore(deps: &Deps) {
     }
     let _ = deps
         .environment_repo
-        .delete(EnvironmentRevisionRecord {
-            revision_id: context.env.revision.revision_id + 1,
-            ..context.env.revision.clone()
-        })
+        .delete(
+            EnvironmentRevisionRecord {
+                revision_id: context.env.revision.revision_id + 1,
+                ..context.env.revision.clone()
+            },
+            crate::repo::deadline_in_grace(),
+        )
         .await
         .unwrap();
     for restored in [false, true] {
         if restored {
-            let sql = "UPDATE environments SET deleted_at = NULL WHERE environment_id = $1";
-            match &deps.test_db {
-                TestDb::Postgres(pool) => pool
-                    .with_rw("test", "restore_environment")
-                    .execute(sqlx::query(sql).bind(context.env.revision.environment_id))
-                    .await
-                    .map(|_| ())
-                    .unwrap(),
-                TestDb::Sqlite(pool) => pool
-                    .with_rw("test", "restore_environment")
-                    .execute(sqlx::query(sql).bind(context.env.revision.environment_id))
-                    .await
-                    .map(|_| ())
-                    .unwrap(),
-            };
+            deps.environment_repo
+                .restore(EnvironmentRevisionRecord {
+                    revision_id: context.env.revision.revision_id + 2,
+                    audit: DeletableRevisionAuditFields::new(new_repo_uuid()),
+                    ..context.env.revision.clone()
+                })
+                .await
+                .unwrap();
         }
         for ((owner, destinations), id) in owners.iter().zip(&ids) {
             for mode in [AgentSecretReadMode::Live, AgentSecretReadMode::Historical] {
@@ -4714,10 +4586,13 @@ pub async fn test_environment_default_card_ids_by_account_excludes_deleted(deps:
 
     let _ = deps
         .environment_repo
-        .delete(EnvironmentRevisionRecord {
-            revision_id: env.revision.revision_id + 1,
-            ..env.revision.clone()
-        })
+        .delete(
+            EnvironmentRevisionRecord {
+                revision_id: env.revision.revision_id + 1,
+                ..env.revision.clone()
+            },
+            crate::repo::deadline_in_grace(),
+        )
         .await
         .unwrap();
 
@@ -4876,6 +4751,7 @@ pub async fn test_deleted_environment_default_card_is_not_reported_existing(deps
             .get_cards(vec![default_card_id])
             .await
             .unwrap()
+            .cards
             .is_empty()
     );
 
@@ -4964,7 +4840,7 @@ pub async fn test_runtime_descendants_of_deleted_environment_default_card_are_no
     assert!(matches!(error, CardError::CardNotFound(card_id) if card_id == child_id));
 }
 
-pub async fn test_environment_deletion_revokes_component_card_runtime_descendants(deps: &Deps) {
+pub async fn test_environment_deletion_hides_component_card_runtime_descendants(deps: &Deps) {
     let owner = deps.create_account().await;
     let app = deps.create_application(owner.revision.account_id).await;
     let services = environment_service_deps(deps);
@@ -4984,60 +4860,8 @@ pub async fn test_environment_deletion_revokes_component_card_runtime_descendant
         .await
         .unwrap();
 
-    let component_id = ComponentId(new_repo_uuid());
-    let agent_type = AgentTypeName("agent".to_string());
-    let initial_card = PolymorphicCard {
-        card_id: CardId(new_repo_uuid()),
-        parent_ids: Vec::new(),
-        lower_positive: Vec::new(),
-        lower_negative: Vec::new(),
-        upper_positive: Vec::new(),
-        upper_negative: Vec::new(),
-        created_at: Timestamp::now(),
-        expires_at: None,
-        system_card: false,
-    };
-    let metadata = ComponentMetadata::from_parts(
-        KnownExports::default(),
-        vec![],
-        vec![],
-        BTreeMap::from([(
-            agent_type.clone(),
-            AgentTypeProvisionConfig {
-                initial_permissions: initial_card.clone(),
-                env: BTreeMap::new(),
-                config: Vec::new(),
-                plugins: Vec::new(),
-                files: Vec::new(),
-            },
-        )]),
-    );
-    deps.component_repo
-        .create(
-            env.id.0,
-            "component",
-            ComponentRevisionRecord {
-                component_id: component_id.0,
-                revision_id: ComponentRevision::INITIAL.into(),
-                hash: SqlBlake3Hash::empty(),
-                audit: DeletableRevisionAuditFields::new(owner.revision.account_id),
-                size: 0.into(),
-                metadata: Blob::new(metadata),
-                object_store_key: "component".to_string(),
-                binary_hash: SqlBlake3Hash::empty(),
-                package_metadata: None,
-            },
-            vec![CardRecord::polymorphic_creation(
-                initial_card.clone(),
-                Some(CardManagedBy::AgentInitial(CardManagedByAgentInitial {
-                    component_id,
-                    component_revision: ComponentRevision::INITIAL,
-                    agent_type,
-                })),
-            )],
-        )
-        .await
-        .unwrap();
+    let (initial_card_id, _) =
+        create_component_with_agent_initial_card(deps, env.id, owner.revision.account_id).await;
 
     let child_id = CardId::new();
     let mut provenance = runtime_card_provenance();
@@ -5045,7 +4869,7 @@ pub async fn test_environment_deletion_revokes_component_card_runtime_descendant
     services
         .card_service
         .create_runtime_card(
-            runtime_card(child_id, vec![initial_card.card_id]),
+            runtime_card(child_id, vec![initial_card_id]),
             provenance.clone(),
             &AuthCtx::System,
         )
@@ -5069,15 +4893,419 @@ pub async fn test_environment_deletion_revokes_component_card_runtime_descendant
         .await;
     let existing = services
         .card_service
-        .existing(vec![initial_card.card_id, child_id, grandchild_id])
+        .existing(vec![initial_card_id, child_id, grandchild_id])
         .await
         .unwrap();
 
     assert!(
         matches!(creation, Err(CardError::CardNotFound(card_id)) if card_id == child_id)
             && existing.is_empty(),
-        "environment deletion must revoke component cards and their runtime descendants; creation result: {creation:?}, existing cards: {existing:?}"
+        "environment deletion must hide component cards and their runtime descendants; creation result: {creation:?}, existing cards: {existing:?}"
     );
+}
+
+/// Creates a component in the environment with a component-initial card and an agent type that
+/// has an agent-initial card. Returns the agent-initial card ID and the component-initial card ID.
+async fn create_component_with_agent_initial_card(
+    deps: &Deps,
+    environment_id: EnvironmentId,
+    account_id: Uuid,
+) -> (CardId, CardId) {
+    let component_id = ComponentId(new_repo_uuid());
+    let agent_type = AgentTypeName("agent".to_string());
+    let initial_card = PolymorphicCard {
+        card_id: CardId(new_repo_uuid()),
+        parent_ids: Vec::new(),
+        lower_positive: Vec::new(),
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        created_at: Timestamp::now(),
+        expires_at: None,
+        system_card: false,
+    };
+    let component_card = PolymorphicCard {
+        card_id: CardId(new_repo_uuid()),
+        ..initial_card.clone()
+    };
+    let metadata = ComponentMetadata::from_parts(
+        KnownExports::default(),
+        vec![],
+        vec![],
+        BTreeMap::from([(
+            agent_type.clone(),
+            AgentTypeProvisionConfig {
+                initial_permissions: initial_card.clone(),
+                env: BTreeMap::new(),
+                config: Vec::new(),
+                plugins: Vec::new(),
+                files: Vec::new(),
+            },
+        )]),
+    );
+    deps.component_repo
+        .create(
+            environment_id.0,
+            "component",
+            ComponentRevisionRecord {
+                component_id: component_id.0,
+                revision_id: ComponentRevision::INITIAL.into(),
+                hash: SqlBlake3Hash::empty(),
+                audit: DeletableRevisionAuditFields::new(account_id),
+                size: 0.into(),
+                metadata: Blob::new(metadata),
+                object_store_key: "component".to_string(),
+                binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
+            },
+            vec![
+                CardRecord::polymorphic_creation(
+                    initial_card.clone(),
+                    Some(CardManagedBy::AgentInitial(CardManagedByAgentInitial {
+                        component_id,
+                        component_revision: ComponentRevision::INITIAL,
+                        agent_type,
+                    })),
+                ),
+                CardRecord::polymorphic_creation(
+                    component_card.clone(),
+                    Some(CardManagedBy::ComponentInitial(
+                        CardManagedByComponentInitial {
+                            component_id,
+                            component_revision: ComponentRevision::INITIAL,
+                        },
+                    )),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+
+    (initial_card.card_id, component_card.card_id)
+}
+
+pub async fn test_environment_restore_in_grace_period(deps: &Deps) {
+    use futures::{StreamExt, TryStreamExt};
+    use golem_common::model::card::owner::AccountOwnerPattern;
+    use golem_common::model::card::{
+        CardResourcePattern, CardVerb, ClassPermissionTarget, EffectiveSurface, GrantSurface,
+        PermissionTarget,
+    };
+
+    let owner = deps.create_account().await;
+    let app = deps.create_application(owner.revision.account_id).await;
+    let services = environment_service_deps(deps);
+    let card_repo: Arc<dyn CardRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbCardRepo::new(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbCardRepo::new(pool.clone())),
+    };
+
+    let env = services
+        .environment_service
+        .create(
+            ApplicationId(app.revision.application_id),
+            EnvironmentCreation {
+                name: EnvironmentName("restored-env".to_string()),
+                compatibility_check: false,
+                tool_compatibility_mode: Default::default(),
+                version_check: false,
+                security_overrides: false,
+            },
+            &AuthCtx::System,
+        )
+        .await
+        .unwrap();
+    let default_card_id = deps
+        .environment_repo
+        .list_default_card_refs_by_account(owner.revision.account_id)
+        .await
+        .unwrap()[0]
+        .card_id;
+    let (initial_card_id, component_card_id) =
+        create_component_with_agent_initial_card(deps, env.id, owner.revision.account_id).await;
+    let mut provenance = runtime_card_provenance();
+    provenance.environment_id = env.id;
+    let default_child_id = CardId::new();
+    let initial_child_id = CardId::new();
+    futures::stream::iter([
+        (default_child_id, default_card_id),
+        (initial_child_id, initial_card_id),
+    ])
+    .then(|(child_id, parent_id)| {
+        services.card_service.create_runtime_card(
+            runtime_card(child_id, vec![parent_id]),
+            provenance.clone(),
+            &AuthCtx::System,
+        )
+    })
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    let all_cards = vec![
+        default_card_id,
+        default_child_id,
+        initial_card_id,
+        initial_child_id,
+        component_card_id,
+    ];
+
+    let grace_period = DeletionConfig::default().grace_period;
+    let before_delete = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
+    services
+        .environment_service
+        .delete(env.id, env.revision, &AuthCtx::System)
+        .await
+        .unwrap();
+    let after_delete = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1);
+
+    let deleted = services
+        .environment_service
+        .get(env.id, true, &AuthCtx::System)
+        .await
+        .unwrap();
+    let deadline = deleted.restore_deadline.unwrap();
+    assert!(deleted.deleted);
+    assert!(
+        deadline >= before_delete.checked_add(grace_period).unwrap()
+            && deadline <= after_delete.checked_add(grace_period).unwrap(),
+        "the restore deadline is the delete time plus the grace period: {deadline}"
+    );
+    assert!(
+        services
+            .environment_service
+            .get(env.id, false, &AuthCtx::System)
+            .await
+            .is_err()
+    );
+
+    let card_rows = futures::stream::iter(all_cards.clone())
+        .then(|card_id| card_repo.get(card_id))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(
+        card_rows.iter().all(Option::is_some),
+        "the delete keeps the card rows of the environment"
+    );
+    let found = services
+        .card_service
+        .get_cards(all_cards.clone())
+        .await
+        .unwrap();
+    assert!(found.cards.is_empty());
+    assert_eq!(
+        found.hidden.iter().collect::<BTreeSet<_>>(),
+        all_cards.iter().collect::<BTreeSet<_>>(),
+        "the cards of a deleted environment are hidden, not revoked"
+    );
+
+    // A caller that may revoke the cards of the environment's owner.
+    let revoker = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("revoker@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive: vec![PermissionTarget::Card(ClassPermissionTarget {
+                    verb: Some(CardVerb::Revoke),
+                    owner: AccountOwnerPattern::Account {
+                        account: AccountEmail::new(app.account_email.clone()),
+                    },
+                    resource: CardResourcePattern::Any,
+                })],
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    );
+    let revoked = services
+        .card_service
+        .revoke_card(initial_card_id, &revoker)
+        .await
+        .unwrap();
+    assert_eq!(
+        revoked.into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([initial_card_id, initial_child_id]),
+        "a user revoke in the grace period finds the hidden card and its runtime descendant"
+    );
+
+    let zero_grace = environment_service_deps_with(deps, None, Some(std::time::Duration::ZERO));
+    let restored = zero_grace
+        .environment_service
+        .restore(env.id, deleted.revision, &AuthCtx::System)
+        .await
+        .unwrap();
+    assert!(!restored.deleted);
+    assert_eq!(restored.restore_deadline, None);
+    assert_eq!(restored.revision, deleted.revision.next().unwrap());
+    assert_eq!(
+        services
+            .environment_service
+            .get(env.id, false, &AuthCtx::System)
+            .await
+            .unwrap()
+            .revision,
+        restored.revision
+    );
+
+    assert_eq!(
+        services
+            .card_service
+            .existing(all_cards)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([default_card_id, default_child_id, component_card_id]),
+        "the restore makes the hidden cards live again, and a revoke in the grace period stays"
+    );
+    assert!(matches!(
+        services
+            .environment_service
+            .restore(env.id, restored.revision, &AuthCtx::System)
+            .await,
+        Err(EnvironmentError::EnvironmentNotDeleted(id)) if id == env.id
+    ));
+}
+
+pub async fn test_environment_restore_refusals(deps: &Deps) {
+    let owner = deps.create_account().await;
+    let app = deps.create_application(owner.revision.account_id).await;
+    let services = environment_service_deps(deps);
+    let create = |services: &EnvironmentServiceDeps, application_id: Uuid, name: &str| {
+        let environment_service = services.environment_service.clone();
+        let name = name.to_string();
+        async move {
+            environment_service
+                .create(
+                    ApplicationId(application_id),
+                    EnvironmentCreation {
+                        name: EnvironmentName(name),
+                        compatibility_check: false,
+                        tool_compatibility_mode: Default::default(),
+                        version_check: false,
+                        security_overrides: false,
+                    },
+                    &AuthCtx::System,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let delete = |services: &EnvironmentServiceDeps, env: Environment| {
+        let environment_service = services.environment_service.clone();
+        async move {
+            environment_service
+                .delete(env.id, env.revision, &AuthCtx::System)
+                .await
+                .unwrap();
+            env.revision.next().unwrap()
+        }
+    };
+
+    assert!(matches!(
+        services
+            .environment_service
+            .restore(
+                EnvironmentId::new(),
+                EnvironmentRevision::INITIAL,
+                &AuthCtx::System
+            )
+            .await,
+        Err(EnvironmentError::EnvironmentNotFound(_))
+    ));
+
+    let live = create(&services, app.revision.application_id, "live").await;
+    assert!(matches!(
+        services
+            .environment_service
+            .restore(live.id, live.revision, &AuthCtx::System)
+            .await,
+        Err(EnvironmentError::EnvironmentNotDeleted(id)) if id == live.id
+    ));
+
+    let stale = create(&services, app.revision.application_id, "stale").await;
+    let (stale_id, stale_revision) = (stale.id, stale.revision);
+    delete(&services, stale).await;
+    assert!(matches!(
+        services
+            .environment_service
+            .restore(stale_id, stale_revision, &AuthCtx::System)
+            .await,
+        Err(EnvironmentError::ConcurrentModification)
+    ));
+
+    let renamed = create(&services, app.revision.application_id, "taken").await;
+    let renamed_id = renamed.id;
+    let renamed_revision = delete(&services, renamed).await;
+    create(&services, app.revision.application_id, "taken").await;
+    assert!(matches!(
+        services
+            .environment_service
+            .restore(renamed_id, renamed_revision, &AuthCtx::System)
+            .await,
+        Err(EnvironmentError::EnvironmentWithNameAlreadyExists)
+    ));
+
+    let zero_grace = environment_service_deps_with(deps, None, Some(std::time::Duration::ZERO));
+    let expired = create(&zero_grace, app.revision.application_id, "expired").await;
+    let expired_id = expired.id;
+    let expired_revision = delete(&zero_grace, expired).await;
+    assert!(matches!(
+        services
+            .environment_service
+            .restore(expired_id, expired_revision, &AuthCtx::System)
+            .await,
+        Err(EnvironmentError::RestoreDeadlinePassed(id)) if id == expired_id
+    ));
+
+    let doomed_app = deps.create_application(owner.revision.account_id).await;
+    let orphan = create(&services, doomed_app.revision.application_id, "orphan").await;
+    let orphan_id = orphan.id;
+    let orphan_revision = delete(&services, orphan).await;
+    let _ = deps
+        .application_repo
+        .delete(ApplicationRevisionRecord {
+            revision_id: doomed_app.revision.revision_id + 1,
+            ..doomed_app.revision.clone()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        services
+            .environment_service
+            .restore(orphan_id, orphan_revision, &AuthCtx::System)
+            .await,
+        Err(EnvironmentError::ApplicationOfEnvironmentDeleted(id)) if id == orphan_id
+    ));
+
+    let doomed_owner = deps.create_account().await;
+    let doomed_owner_app = deps
+        .create_application(doomed_owner.revision.account_id)
+        .await;
+    let ownerless = create(
+        &services,
+        doomed_owner_app.revision.application_id,
+        "ownerless",
+    )
+    .await;
+    let ownerless_id = ownerless.id;
+    let ownerless_revision = delete(&services, ownerless).await;
+    let _ = deps
+        .account_repo
+        .delete(AccountRevisionRecord {
+            revision_id: doomed_owner.revision.revision_id + 1,
+            ..doomed_owner.revision.clone()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        services
+            .environment_service
+            .restore(ownerless_id, ownerless_revision, &AuthCtx::System)
+            .await,
+        Err(EnvironmentError::AccountOfEnvironmentDeleted(id)) if id == ownerless_id
+    ));
 }
 
 pub async fn test_environment_default_card_tracks_environment_rename(deps: &Deps) {
@@ -5201,15 +5429,18 @@ struct EnvironmentServiceDeps {
 }
 
 fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
-    environment_service_deps_with_card_decisions(deps, None)
+    environment_service_deps_with(deps, None, None)
 }
 
 /// The services of `environment_service_deps`, with `card_decisions` as the card service's
-/// decision step when it is given.
-fn environment_service_deps_with_card_decisions(
+/// decision step and `deletion_grace_period` as the environment grace period when they are given.
+fn environment_service_deps_with(
     deps: &Deps,
     card_decisions: Option<golem_registry_service::services::decision::Decisions>,
+    deletion_grace_period: Option<std::time::Duration>,
 ) -> EnvironmentServiceDeps {
+    let deletion_grace_period =
+        deletion_grace_period.unwrap_or(DeletionConfig::default().grace_period);
     match &deps.test_db {
         TestDb::Postgres(pool) => {
             let notifier = deps.test_registry_change_notifier();
@@ -5244,6 +5475,7 @@ fn environment_service_deps_with_card_decisions(
                 AccountId::SYSTEM,
                 notifier.clone(),
                 crate::repo::test_decisions(pool.clone()),
+                deletion_grace_period,
             );
             let environment_service = Arc::new(environment_service);
             let permission_share_service = Arc::new(PermissionShareService::new(
@@ -5316,6 +5548,7 @@ fn environment_service_deps_with_card_decisions(
                 AccountId::SYSTEM,
                 notifier.clone(),
                 crate::repo::test_decisions(pool.clone()),
+                deletion_grace_period,
             );
             let environment_service = Arc::new(environment_service);
             let permission_share_service = Arc::new(PermissionShareService::new(
@@ -5496,19 +5729,62 @@ pub async fn test_component_upload_reference_lifetime(deps: &Deps) {
     assert!(candidates.contains(&duplicate_row));
     repo.confirm_upload_deleted(&duplicate_row.1).await.unwrap();
 
-    for (env, eligible) in [(first, false), (second, true)] {
+    // Both environments are deleted with the same restore deadline, a day from now.
+    let deadline = jiff::Timestamp::now()
+        .checked_add(std::time::Duration::from_secs(24 * 3600))
+        .unwrap();
+    let at = |offset: jiff::SignedDuration| -> SqlDateTime {
+        deadline
+            .checked_add(RESTORE_DEADLINE_MARGIN)
+            .unwrap()
+            .checked_add(offset)
+            .unwrap()
+            .into()
+    };
+    let inside_margin = at(jiff::SignedDuration::from_secs(-60));
+    let after_margin = at(jiff::SignedDuration::from_secs(60));
+    let primary_row = &primary_row;
+    let collects_primary = |now: SqlDateTime| async move {
+        repo.collect_uploads(now, "")
+            .await
+            .unwrap()
+            .1
+            .contains(primary_row)
+    };
+    let delete = |env: EnvironmentExtRevisionRecord| async move {
         let _ = deps
             .environment_repo
-            .delete(EnvironmentRevisionRecord {
-                revision_id: env.revision.revision_id + 1,
-                audit: DeletableRevisionAuditFields::deletion(account),
-                ..env.revision
-            })
+            .delete(
+                EnvironmentRevisionRecord {
+                    revision_id: env.revision.revision_id + 1,
+                    audit: DeletableRevisionAuditFields::deletion(account),
+                    ..env.revision
+                },
+                deadline.into(),
+            )
             .await
             .unwrap();
-        let (_, candidates) = repo.collect_uploads(SqlDateTime::now(), "").await.unwrap();
-        assert_eq!(candidates.contains(&primary_row), eligible);
-    }
+    };
+
+    delete(first).await;
+    assert!(
+        !collects_primary(after_margin.clone()).await,
+        "an upload that a live environment shares is kept after the deadline of a deleted one"
+    );
+
+    delete(second).await;
+    assert!(
+        !collects_primary(SqlDateTime::now()).await,
+        "the uploads of a deleted environment are kept through its grace period"
+    );
+    assert!(
+        !collects_primary(inside_margin).await,
+        "the uploads are kept inside the margin after the deadline"
+    );
+    assert!(
+        collects_primary(after_margin).await,
+        "after the deadline and the margin, an upload that only deleted environments reference is removed"
+    );
     repo.confirm_upload_deleted(&primary_row.1).await.unwrap();
     assert!(
         !repo
@@ -5516,7 +5792,7 @@ pub async fn test_component_upload_reference_lifetime(deps: &Deps) {
             .await
             .unwrap()
             .1
-            .contains(&primary_row)
+            .contains(primary_row)
     );
 }
 
@@ -6067,6 +6343,7 @@ pub async fn test_agent_initial_card_from_older_component_revision_remains_live(
             .get_cards(vec![initial_card.card_id])
             .await
             .unwrap()
+            .cards
             .into_iter()
             .map(|card| card.card_id())
             .collect::<Vec<_>>(),
@@ -6328,6 +6605,7 @@ pub async fn test_deleted_component_agent_initial_card_is_not_reported_existing(
             .get_cards(vec![initial_card.card_id])
             .await
             .unwrap()
+            .cards
             .is_empty(),
         "deleted component agent-initial cards are no longer account cards and must not remain live through batch_get_cards"
     );
@@ -6582,6 +6860,7 @@ pub async fn test_initial_permission_card_ids_by_account_excludes_pre_recreate_r
             .get_cards(vec![initial_card.card_id])
             .await
             .unwrap()
+            .cards
             .is_empty(),
         "agent-initial cards from a deleted component incarnation must not remain live through batch_get_cards after same-name recreation"
     );
@@ -9875,10 +10154,13 @@ pub async fn test_account_usage(deps: &Deps) {
         .unwrap();
     let _ = deps
         .environment_repo
-        .delete(EnvironmentRevisionRecord {
-            revision_id: environment.revision.revision_id + 1,
-            ..environment.revision.clone()
-        })
+        .delete(
+            EnvironmentRevisionRecord {
+                revision_id: environment.revision.revision_id + 1,
+                ..environment.revision.clone()
+            },
+            crate::repo::deadline_in_grace(),
+        )
         .await
         .unwrap();
 
@@ -15174,12 +15456,15 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
     ));
 
     deps.environment_repo
-        .delete({
-            let mut revision = strict_consumer.revision.clone();
-            revision.revision_id += 1;
-            revision.audit = DeletableRevisionAuditFields::new(consumer.revision.account_id);
-            revision
-        })
+        .delete(
+            {
+                let mut revision = strict_consumer.revision.clone();
+                revision.revision_id += 1;
+                revision.audit = DeletableRevisionAuditFields::new(consumer.revision.account_id);
+                revision
+            },
+            crate::repo::deadline_in_grace(),
+        )
         .await
         .unwrap()
         .signal_new_events_available(&deps.test_registry_change_notifier());

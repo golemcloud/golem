@@ -1315,7 +1315,7 @@ pub trait TestDslExtended: TestDsl {
 
     async fn get_environment(&self, environment_id: &EnvironmentId) -> anyhow::Result<Environment> {
         let client = self.registry_service_client().await;
-        let environment = client.get_environment(&environment_id.0).await?;
+        let environment = client.get_environment(&environment_id.0, None).await?;
         Ok(environment)
     }
 

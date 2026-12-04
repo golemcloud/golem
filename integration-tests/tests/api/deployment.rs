@@ -473,7 +473,7 @@ async fn deploy_environment(deps: &EnvBasedTestDependencies) -> anyhow::Result<(
 
     // Can get hash and current revision from environment
     {
-        let fetched_environment = test.client.get_environment(&test.env.id.0).await?;
+        let fetched_environment = test.client.get_environment(&test.env.id.0, None).await?;
         let Some(current_deployment) = fetched_environment.current_deployment else {
             panic!("expected current_deployment to be Some");
         };
@@ -800,7 +800,7 @@ async fn rollback(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
     }
 
     {
-        let env = client.get_environment(&env.id.0).await?;
+        let env = client.get_environment(&env.id.0, None).await?;
         assert_eq!(
             env.current_deployment,
             Some(EnvironmentCurrentDeploymentView {
@@ -834,7 +834,7 @@ async fn rollback(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
     assert_eq!(rollback_result.version, deployment_1.version);
 
     {
-        let env = client.get_environment(&env.id.0).await?;
+        let env = client.get_environment(&env.id.0, None).await?;
         assert_eq!(
             env.current_deployment,
             Some(EnvironmentCurrentDeploymentView {
@@ -1414,7 +1414,7 @@ async fn check_consumer_pinned_to_v12(
     let current_consumer_environment = consumer
         .test
         .client
-        .get_environment(&consumer.test.env.id.0)
+        .get_environment(&consumer.test.env.id.0, None)
         .await?;
     let current_consumer_deployment = current_consumer_environment
         .current_deployment

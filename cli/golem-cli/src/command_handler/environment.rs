@@ -86,7 +86,7 @@ impl EnvironmentCommandHandler {
             .golem_clients()
             .await?
             .me
-            .list_visible_environments(None, None, None)
+            .list_visible_environments(None, None, None, None)
             .await
             .map_service_error()?
             .values;
@@ -163,6 +163,7 @@ impl EnvironmentCommandHandler {
                             Some(account),
                             Some(&env.application_name.0),
                             Some(&env.environment_name.0),
+                            None,
                         )
                         .await
                         .map_service_error()?
@@ -284,6 +285,7 @@ impl EnvironmentCommandHandler {
                         Some(account_email),
                         Some(&application_name.0),
                         Some(&environment_name.0),
+                        None,
                     )
                     .await
                     .map_service_error()?
@@ -405,7 +407,7 @@ impl EnvironmentCommandHandler {
             .golem_clients()
             .await?
             .environment
-            .get_environment(&pinned.environment_id.0)
+            .get_environment(&pinned.environment_id.0, None)
             .await
             .map_service_error()?;
         self.ensure_diff_model_version_compatible(ResolvedEnvironmentIdentity {
@@ -581,7 +583,7 @@ impl EnvironmentCommandHandler {
             .golem_clients()
             .await?
             .me
-            .list_visible_environments(None, None, None)
+            .list_visible_environments(None, None, None, None)
             .await
             .map_service_error()?
             .values;

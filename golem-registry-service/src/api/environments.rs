@@ -236,6 +236,8 @@ impl EnvironmentsApi {
     pub async fn get_environment(
         &self,
         environment_id: Path<EnvironmentId>,
+        /// Also find a deleted environment. Without it, a deleted environment is not found.
+        include_deleted: Query<Option<bool>>,
         token: GolemSecurityScheme,
     ) -> ApiResult<Json<Environment>> {
         let record = recorded_http_api_request!(
@@ -246,7 +248,7 @@ impl EnvironmentsApi {
         let auth = self.auth_service.authenticate_token(token.secret()).await?;
 
         let response = self
-            .get_environment_internal(environment_id.0, auth)
+            .get_environment_internal(environment_id.0, include_deleted.0.unwrap_or(false), auth)
             .instrument(record.span.clone())
             .await;
 
@@ -256,11 +258,12 @@ impl EnvironmentsApi {
     async fn get_environment_internal(
         &self,
         environment_id: EnvironmentId,
+        include_deleted: bool,
         auth: AuthCtx,
     ) -> ApiResult<Json<Environment>> {
         let environment = self
             .environment_service
-            .get(environment_id, false, &auth)
+            .get(environment_id, include_deleted, &auth)
             .await?;
         Ok(Json(environment))
     }
@@ -342,6 +345,46 @@ impl EnvironmentsApi {
             .delete(environment_id, current_revision, &auth)
             .await?;
         Ok(NoContentResponse::NoContent)
+    }
+
+    /// Restore a deleted environment before its restore deadline.
+    #[oai(
+        path = "/envs/:environment_id/restore",
+        method = "post",
+        operation_id = "restore_environment"
+    )]
+    pub async fn restore_environment(
+        &self,
+        environment_id: Path<EnvironmentId>,
+        current_revision: Query<EnvironmentRevision>,
+        token: GolemSecurityScheme,
+    ) -> ApiResult<Json<Environment>> {
+        let record = recorded_http_api_request!(
+            "restore_environment",
+            environment_id = environment_id.0.to_string()
+        );
+
+        let auth = self.auth_service.authenticate_token(token.secret()).await?;
+
+        let response = self
+            .restore_environment_internal(environment_id.0, current_revision.0, auth)
+            .instrument(record.span.clone())
+            .await;
+
+        record.result(response)
+    }
+
+    async fn restore_environment_internal(
+        &self,
+        environment_id: EnvironmentId,
+        current_revision: EnvironmentRevision,
+        auth: AuthCtx,
+    ) -> ApiResult<Json<Environment>> {
+        let environment = self
+            .environment_service
+            .restore(environment_id, current_revision, &auth)
+            .await?;
+        Ok(Json(environment))
     }
 
     /// Get the current deployment plan

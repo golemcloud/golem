@@ -14,7 +14,9 @@
 
 use crate::api::make_open_api_service;
 use crate::bootstrap::Services;
-use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
+use crate::config::{
+    ComponentCompilationConfig, DeletionConfig, LoginConfig, RegistryServiceConfig,
+};
 use golem_common::config::{DbConfig, DbSqliteConfig};
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
 use golem_common::model::environment::{EnvironmentCreation, EnvironmentId, EnvironmentName};
@@ -37,6 +39,10 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with_deletion(DeletionConfig::default()).await
+}
+
+async fn fixture_with_deletion(deletion: DeletionConfig) -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let db = DbSqliteConfig {
         database: directory
@@ -52,6 +58,7 @@ async fn fixture() -> Fixture {
         login: LoginConfig::Disabled(Empty {}),
         blob_storage: BlobStorageConfig::default_in_memory(),
         component_compilation: ComponentCompilationConfig::Disabled(Empty {}),
+        deletion,
         ..Default::default()
     };
     let root = &config.initial_accounts["root"];
@@ -173,6 +180,64 @@ async fn unknown_tool_middleware_name_is_a_client_error_and_the_registry_keeps_s
         .await;
     list.assert_status_is_ok();
     list.assert_json(json!({ "values": [] })).await;
+}
+
+#[test]
+#[timeout("120s")]
+async fn restore_after_the_deadline_is_refused_and_is_not_found_without_the_view_permission() {
+    let fixture = fixture_with_deletion(DeletionConfig {
+        grace_period: std::time::Duration::ZERO,
+    })
+    .await;
+    let api = TestClient::new(make_open_api_service(&fixture.services));
+    let marketing = RegistryServiceConfig::default().initial_accounts["marketing"].clone();
+    let marketing_bearer = format!("Bearer {}", marketing.token.as_ref().unwrap().secret());
+    let path = format!("/v1/envs/{}", fixture.environment_id);
+
+    let deletion = api
+        .delete(&path)
+        .query("current_revision", &0)
+        .header("Authorization", &fixture.bearer)
+        .send()
+        .await;
+    deletion.assert_status(StatusCode::NO_CONTENT);
+    let deleted = api
+        .get(&path)
+        .query("include_deleted", &true)
+        .header("Authorization", &fixture.bearer)
+        .send()
+        .await;
+    deleted.assert_status_is_ok();
+    let deleted: Value = deleted.0.into_body().into_json().await.unwrap();
+    assert_eq!(deleted["deleted"], json!(true));
+    assert!(deleted["restoreDeadline"].is_string());
+
+    let restore = |bearer: String| {
+        api.post(format!("{path}/restore"))
+            .query("current_revision", &1)
+            .header("Authorization", bearer)
+            .send()
+    };
+
+    let without_view = restore(marketing_bearer).await;
+    without_view.assert_status(StatusCode::NOT_FOUND);
+    assert_eq!(
+        without_view
+            .0
+            .into_body()
+            .into_json::<Value>()
+            .await
+            .unwrap()["code"],
+        json!("ENVIRONMENT_NOT_FOUND"),
+        "a caller without the view permission does not learn that the deadline has passed"
+    );
+
+    let expired = restore(fixture.bearer.clone()).await;
+    expired.assert_status(StatusCode::CONFLICT);
+    assert_eq!(
+        expired.0.into_body().into_json::<Value>().await.unwrap()["code"],
+        json!("ENVIRONMENT_RESTORE_DEADLINE_PASSED")
+    );
 }
 
 async fn body_text(response: poem::test::TestResponse) -> String {
