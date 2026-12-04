@@ -122,11 +122,13 @@ fn public_agent_config_is_transcoded_to_canonical_json() {
     let declarations = vec![
         AgentConfigDeclarationSchema {
             source: AgentConfigSource::Local,
+            default_value: None,
             path: vec!["optional".to_string()],
             value_type: SchemaType::option(SchemaType::string()),
         },
         AgentConfigDeclarationSchema {
             source: AgentConfigSource::Local,
+            default_value: None,
             path: vec!["result".to_string()],
             value_type: SchemaType::result(golem_common::schema::ResultSpec {
                 ok: Some(Box::new(SchemaType::string())),
@@ -135,6 +137,7 @@ fn public_agent_config_is_transcoded_to_canonical_json() {
         },
         AgentConfigDeclarationSchema {
             source: AgentConfigSource::Local,
+            default_value: None,
             path: vec!["variant".to_string()],
             value_type: SchemaType::variant(vec![golem_common::schema::VariantCaseType {
                 name: "payload".to_string(),
@@ -144,6 +147,7 @@ fn public_agent_config_is_transcoded_to_canonical_json() {
         },
         AgentConfigDeclarationSchema {
             source: AgentConfigSource::Local,
+            default_value: None,
             path: vec!["union".to_string()],
             value_type: SchemaType::union(golem_common::schema::UnionSpec {
                 branches: vec![golem_common::schema::UnionBranch {
@@ -1992,7 +1996,7 @@ fn test_component(
             system_card: false,
         },
         env: BTreeMap::new(),
-        config: Vec::new(),
+        config: Default::default(),
         plugins: vec![InstalledPlugin {
             installation_id: Default::default(),
             installation_name: "test-installation".to_string(),

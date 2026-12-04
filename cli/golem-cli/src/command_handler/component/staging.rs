@@ -666,7 +666,6 @@ impl<'a> ComponentStager<'a> {
                 &component_initial_permission_recipient_context(environment, component_name),
             ),
             env: self.component_deploy_properties.component_env.clone(),
-            config: self.component_deploy_properties.component_config.clone(),
             plugin_installations: self
                 .resolve_plugins(&self.component_deploy_properties.component_plugins)?,
             files,
@@ -1895,8 +1894,7 @@ mod tests {
         let mut properties = ComponentDeployProperties {
             wasm_path,
             package_metadata: None,
-            config_schema: Default::default(),
-            component_config: vec![],
+            static_config: vec![],
             component_initial_card: None,
             component_env: BTreeMap::new(),
             component_files: vec![manifest_file(
@@ -2199,8 +2197,7 @@ mod tests {
         let properties = ComponentDeployProperties {
             wasm_path,
             package_metadata: None,
-            config_schema: Default::default(),
-            component_config: vec![],
+            static_config: vec![],
             component_initial_card: None,
             component_env: BTreeMap::new(),
             component_files: vec![],

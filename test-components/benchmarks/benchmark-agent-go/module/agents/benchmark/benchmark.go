@@ -3,6 +3,8 @@ package benchmark
 import "github.com/golemcloud/golem/sdks/go/golem"
 
 type ID struct{ Name string }
+type EphemeralID struct{ Name string }
+type RPCID struct{ Name string }
 type EchoIn struct{ Message string }
 type LargeInputIn struct{ Input []uint8 }
 type CPUIn struct{ Length float64 }
@@ -19,9 +21,9 @@ var CPU = Agent.Method[CPUIn, uint32]("cpu_intensive", golem.HTTP(golem.POST("/c
 var Oplog = Agent.Method[OplogIn, uint32]("oplog_heavy")
 var Sleep = Agent.Method[SleepIn, bool]("sleep")
 
-var Ephemeral = golem.DefineAgent[ID](golem.Spec{Name: "GoEphemeralBenchmarkAgent", Mode: golem.Ephemeral})
+var Ephemeral = golem.DefineAgent[EphemeralID](golem.Spec{Name: "GoEphemeralBenchmarkAgent", Mode: golem.Ephemeral})
 var EphemeralOplog = Ephemeral.Method[OplogIn, uint32]("oplog_heavy")
-var RPC = golem.DefineAgent[ID](golem.Spec{Name: "GoRpcBenchmarkAgent"})
+var RPC = golem.DefineAgent[RPCID](golem.Spec{Name: "GoRpcBenchmarkAgent"})
 var RPCEcho = RPC.Method[EchoIn, string]("echo")
 var RPCLarge = RPC.Method[LargeInputIn, uint32]("large_input")
 var RPCCPU = RPC.Method[CPUIn, uint32]("cpu_intensive")

@@ -2,6 +2,7 @@ use super::{Output, TestContext, cmd, flag};
 use anyhow::{Context, bail, ensure};
 use golem_cli::model::agent::AgentGetView;
 use golem_cli::model::agent::oplog::{AgentOplogEntryContent, AgentOplogEntryView};
+use golem_cli::model::app::BuildResult;
 use golem_cli::model::component::ComponentGetView;
 use golem_cli::model::invoke_result_view::InvokeResultView;
 use golem_cli::model::tool_deployment::DeployedToolView;
@@ -63,6 +64,46 @@ async fn selected_wasm(
             .as_str()
             .context("missing resolved componentWasm")?,
     ))
+}
+
+async fn build_sizes(ctx: &TestContext, preset: &str, force: bool) -> anyhow::Result<BuildResult> {
+    let mut args = vec![
+        flag::YES.into(),
+        "-P".into(),
+        preset.into(),
+        cmd::BUILD.into(),
+        "--gzip-size".into(),
+        flag::FORMAT.into(),
+        "json".into(),
+    ];
+    if force {
+        args.push("--force-build".into());
+    }
+    let output = command(ctx, args).await?;
+    let documents = output.stdout_json::<BuildResult>();
+    ensure!(documents.len() == 1, "expected one build summary");
+    let result = documents.into_iter().next().unwrap();
+    ensure!(!result.components.is_empty(), "missing build size rows");
+    ensure!(
+        result
+            .components
+            .windows(2)
+            .all(|rows| rows[0].component_name < rows[1].component_name),
+        "build rows are not sorted"
+    );
+    for row in &result.components {
+        let path = selected_wasm(ctx, preset, row.component_name.as_str()).await?;
+        let bytes = std::fs::read(path)?;
+        ensure!(
+            row.raw_bytes == bytes.len() as u64,
+            "build measured a different artifact"
+        );
+        ensure!(
+            row.gzip_bytes == Some(golem_size_analysis::gzip::gzip_size(&bytes)),
+            "build gzip differs from collector"
+        );
+    }
+    Ok(result)
 }
 
 async fn uploaded_wasm(
@@ -1602,16 +1643,38 @@ async fn sdk_fixtures(sdk: Sdk) {
                         &format!("domain: {app}.localhost:9006"),
                     ),
                 )?;
-                command(
-                    &ctx,
-                    vec![
-                        flag::YES.into(),
-                        "-P".into(),
-                        preset.into(),
-                        cmd::BUILD.into(),
-                    ],
-                )
-                .await?;
+                let first_build = build_sizes(&ctx, preset, false).await?;
+                let prepared_provider = kind == FixtureKind::RepresentativeAgent
+                    && matches!(sdk, Sdk::Rust | Sdk::Moonbit);
+                for row in &first_build.components {
+                    let expected_delta = if prepared_provider && row.component_name.as_str() == "size-fixture:provider" {
+                        Some(0)
+                    } else {
+                        None
+                    };
+                    ensure!(row.delta_bytes == expected_delta, "unexpected initial delta for {}: expected {expected_delta:?}, got {:?}", row.component_name, row.delta_bytes);
+                }
+                let cached = build_sizes(&ctx, preset, false).await?;
+                ensure!(cached.components.iter().all(|row| row.delta_bytes == Some(0)), "cached build is not unchanged");
+                ensure!(first_build.components.len() == cached.components.len() && first_build.components.iter().zip(&cached.components).all(|(a,b)| a.component_name == b.component_name && a.raw_bytes == b.raw_bytes && a.gzip_bytes == b.gzip_bytes), "cached sizes differ");
+                if kind == FixtureKind::StarterAgent && preset == sdk.presets()[1] {
+                    let raw = command(&ctx, vec![flag::YES.into(), "-P".into(), preset.into(), cmd::BUILD.into(), flag::FORMAT.into(), "json".into()]).await?;
+                    let raw = raw.stdout_json::<BuildResult>();
+                    ensure!(raw.len() == 1, "expected one raw build summary");
+                    ensure!(raw[0].components.len() == cached.components.len() && raw[0].components.iter().zip(&cached.components).all(|(a,b)| a.component_name == b.component_name && a.raw_bytes == b.raw_bytes && a.gzip_bytes.is_none() && a.delta_bytes == Some(0)), "default report must omit cached gzip sizes and preserve raw sizes");
+                    let alternate = sdk.presets()[0];
+                    ensure!(build_sizes(&ctx, alternate, false).await?.components.iter().all(|row| row.delta_bytes.is_none()), "alternate preset inherited history");
+                    // Go's debug build overwrites the release target; rebuild it before comparing sizes.
+                    let returned = build_sizes(&ctx, preset, sdk == Sdk::Go).await?;
+                    ensure!(returned.components.iter().all(|row| row.delta_bytes == Some(0)), "returning to preset lost its baseline");
+                    let text = command(&ctx, vec![flag::YES.into(), "-P".into(), preset.into(), cmd::BUILD.into(), flag::FORMAT.into(), "text".into()]).await?;
+                    let noun = if returned.components.len() == 1 { "component" } else { "components" };
+                    ensure!(text.stdout_contains(format!("Built {} {noun} (preset: {preset})", returned.components.len())), "missing build header");
+                    ensure!(text.stdout_contains("unchanged"), "missing unchanged text");
+                    for row in returned.components {
+                        ensure!(text.stdout_contains(row.component_name.as_str()), "missing text build row");
+                    }
+                }
                 if kind != FixtureKind::StarterAgent {
                     let provider = "size-fixture:provider";
                     let path = selected_wasm(&ctx, preset, provider).await?;
