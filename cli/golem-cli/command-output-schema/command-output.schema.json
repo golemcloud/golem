@@ -4493,6 +4493,29 @@
       },
       "additionalProperties": false
     },
+    "ComponentUploadSize": {
+      "type": "object",
+      "description": "Raw artifact bytes selected for staging a component. Counts any selected Wasm, including resends triggered by package metadata, and uncompressed contents of the selected provision files across all scopes. Files are deduplicated by source URL within the archive. Does not count JSON request metadata, ZIP framing or transport overhead.",
+      "required": ["wasmBytes", "fileBytes"],
+      "properties": {
+        "wasmBytes": { "type": "integer", "minimum": 0 },
+        "fileBytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "UploadSizes": {
+      "type": "object",
+      "description": "Staging-relative raw artifact sizes. Only components with a selected Wasm or files upload appear, including uploads of empty files. The total is zero when staging is skipped or there are no component artifacts to upload.",
+      "required": ["components", "totalBytes"],
+      "properties": {
+        "components": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/ComponentUploadSize" }
+        },
+        "totalBytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
     "deploy.plan": {
       "type": "object",
       "description": "May be emitted by `golem deploy` when planning includes deployment or environment setup changes. Other deploy output documents may also appear in the same command run.",
@@ -4502,7 +4525,8 @@
         "$type",
         "deploymentDiff",
         "environmentSetup",
-        "toolPublications"
+        "toolPublications",
+        "uploadSizes"
       ],
       "properties": {
         "$type": {
@@ -4513,6 +4537,9 @@
         },
         "toolPublications": {
           "$ref": "#/definitions/ToolPublicationPlan"
+        },
+        "uploadSizes": {
+          "$ref": "#/definitions/UploadSizes"
         },
         "environmentSetup": {
           "oneOf": [

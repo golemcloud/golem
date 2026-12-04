@@ -18,7 +18,6 @@ use crate::command_handler::component::ifs::{
     ComponentFilesArchive, IfsFileManager, expand_component_files,
     resolve_archive_paths_for_sources,
 };
-use crate::context::Context;
 use crate::log::LogColorize;
 use crate::model::app::{
     Agents, BuildConfig, CanonicalFilePathWithPermissions, InitialComponentFile,
@@ -30,6 +29,7 @@ use crate::model::component::{
     component_initial_permission_recipient_context, initial_permission_recipient_context,
     resolve_component_initial_permission,
 };
+use crate::model::deploy::ComponentUploadSize;
 use crate::model::environment::ResolvedEnvironmentIdentity;
 use crate::model::plugin::PluginGrantKey;
 use anyhow::{Context as AnyhowContext, anyhow};
@@ -51,7 +51,6 @@ use golem_common::schema::agent::AgentTypeSchema;
 use golem_common::schema::tool::{Tool, ToolMiddleware};
 use golem_package::PluginSource;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
 use tokio::fs::File;
 use tokio::sync::OnceCell;
 
@@ -452,7 +451,7 @@ pub fn plugin_installation_diff(
 }
 
 pub struct ComponentStager<'a> {
-    ctx: Arc<Context>,
+    file_download_client: reqwest::Client,
     component_deploy_properties: &'a ComponentDeployProperties,
     diff: ComponentDiff,
     plugin_grants: HashMap<PluginGrantKey, EnvironmentPluginGrantWithDetails>,
@@ -468,14 +467,14 @@ impl<'a> ComponentStager<'a> {
         self.diff.component_config_changed()
     }
     pub fn new(
-        ctx: Arc<Context>,
+        file_download_client: reqwest::Client,
         component_deploy_properties: &'a ComponentDeployProperties,
         plugin_grants: HashMap<PluginGrantKey, EnvironmentPluginGrantWithDetails>,
         // NOTE: none means ALL changed (e.g. new component)
         diff: Option<&diff::DiffForHashOf<diff::Component>>,
     ) -> anyhow::Result<Self> {
         Ok(Self {
-            ctx,
+            file_download_client,
             component_deploy_properties,
             diff: ComponentDiff::new(diff)?,
             plugin_grants,
@@ -674,15 +673,18 @@ impl<'a> ComponentStager<'a> {
         })
     }
 
-    async fn changed_manifest_files(&self) -> anyhow::Result<Vec<InitialComponentFile>> {
+    async fn changed_agent_manifest_files(&self) -> anyhow::Result<Vec<InitialComponentFile>> {
         if matches!(self.diff, ComponentDiff::All) {
-            return self.all_manifest_files().await;
+            return Ok(self
+                .manifest_files_by_agent()
+                .await?
+                .values()
+                .flatten()
+                .cloned()
+                .collect());
         }
 
         let mut result = Vec::new();
-        if self.diff.component_config_changed() {
-            result.extend(self.manifest_component_files().await?.clone());
-        }
         if let Some(changed) = self.diff.changed_agent_types()
             && !changed.is_empty()
         {
@@ -725,6 +727,63 @@ impl<'a> ComponentStager<'a> {
                 }
             }
         }
+
+        Ok(result)
+    }
+
+    pub async fn upload_size(
+        &self,
+        file_sizes: &BTreeMap<String, u64>,
+    ) -> anyhow::Result<Option<ComponentUploadSize>> {
+        let wasm = self.open_wasm_if_changed().await?;
+        let files = self.changed_manifest_files().await?;
+        if wasm.is_none() && files.is_empty() {
+            return Ok(None);
+        }
+
+        let wasm_bytes = match wasm {
+            Some(wasm) => wasm.metadata().await?.len(),
+            None => 0,
+        };
+        let sources = files
+            .into_iter()
+            .map(|file| file.source.into_url())
+            .collect::<BTreeSet<_>>();
+        let mut file_bytes = 0;
+        for source in sources {
+            let key = if source.scheme() == "file" {
+                let path = source
+                    .to_file_path()
+                    .map_err(|_| anyhow!("Invalid local initial-file URL: {source}"))?;
+                url::Url::from_file_path(&path).map_err(|_| {
+                    anyhow!(
+                        "Failed to convert local IFS file path to URL: {}",
+                        path.display()
+                    )
+                })?
+            } else {
+                source.clone()
+            };
+            file_bytes += file_sizes
+                .get(key.as_str())
+                .ok_or_else(|| anyhow!("Missing hashed file size for source {source}"))?;
+        }
+        Ok(Some(ComponentUploadSize {
+            wasm_bytes,
+            file_bytes,
+        }))
+    }
+
+    async fn changed_manifest_files(&self) -> anyhow::Result<Vec<InitialComponentFile>> {
+        if matches!(self.diff, ComponentDiff::All) {
+            return self.all_manifest_files().await;
+        }
+
+        let mut result = Vec::new();
+        if self.diff.component_config_changed() {
+            result.extend(self.manifest_component_files().await?.clone());
+        }
+        result.extend(self.changed_agent_manifest_files().await?);
 
         if let Some(changed_tools) = self.diff.changed_tool_names() {
             for raw_name in changed_tools {
@@ -778,7 +837,7 @@ impl<'a> ComponentStager<'a> {
             return Ok(None);
         }
         Ok(Some(
-            IfsFileManager::new(self.ctx.file_download_client().clone())
+            IfsFileManager::new(self.file_download_client.clone())
                 .build_files_archive(&files)
                 .await?,
         ))
@@ -811,7 +870,7 @@ impl<'a> ComponentStager<'a> {
             None
         } else {
             Some(
-                IfsFileManager::new(self.ctx.file_download_client().clone())
+                IfsFileManager::new(self.file_download_client.clone())
                     .build_files_archive(&files_to_archive)
                     .await?,
             )
@@ -1777,6 +1836,416 @@ mod tests {
     use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
     use std::path::Path;
     use test_r::test;
+
+    #[test]
+    async fn upload_sizes_count_selected_wasm_and_deduplicate_file_contents() -> anyhow::Result<()>
+    {
+        use crate::model::app::ProvisionFile;
+        use crate::model::component::{ToolManifestDeploymentConfig, ToolManifestProvisionConfig};
+        use crate::model::deploy::UploadSizes;
+        use golem_common::model::json::NormalizedJsonValue;
+
+        let dir = tempfile::tempdir()?;
+        let wasm_path = dir.path().join("component.wasm");
+        std::fs::write(&wasm_path, [0; 137])?;
+        let files = dir.path().join("files");
+        std::fs::create_dir(&files)?;
+        std::fs::write(files.join("a.txt"), [1; 19])?;
+        std::fs::write(files.join("zero.txt"), [])?;
+        let component_only = dir.path().join("component.txt");
+        std::fs::write(&component_only, [4; 11])?;
+        let tool_only = dir.path().join("tool.txt");
+        std::fs::write(&tool_only, [5; 7])?;
+        let middleware_only = dir.path().join("middleware.txt");
+        std::fs::write(&middleware_only, [6; 13])?;
+        let scope_provision = |sources: &[&Path]| ToolManifestProvisionConfig {
+            config: NormalizedJsonValue::new(serde_json::json!({})),
+            env: BTreeMap::new(),
+            files: sources
+                .iter()
+                .map(|source| ProvisionFile {
+                    source: dir.path().join("golem.yaml"),
+                    file: app_raw::InitialComponentFile {
+                        source_path: source.to_str().unwrap().into(),
+                        target_path: AgentFilePath::from_abs_str(&format!(
+                            "/{}",
+                            source.file_name().unwrap().to_str().unwrap()
+                        ))
+                        .unwrap()
+                        .0,
+                        permissions: Some(AgentFilePermissions::ReadOnly),
+                    },
+                })
+                .collect(),
+            plugins: vec![],
+        };
+        let tool_name = ToolName::try_from("test-tool").unwrap();
+        let middleware_name = ToolMiddlewareName::try_from("test-middleware").unwrap();
+        let provision = AgentTypeManifestProvisionConfig {
+            files: vec![ProvisionFile {
+                source: dir.path().join("golem.yaml"),
+                file: app_raw::InitialComponentFile {
+                    source_path: files.to_str().unwrap().into(),
+                    target_path: AgentFilePath::from_abs_str("/data").unwrap().0,
+                    permissions: Some(AgentFilePermissions::ReadOnly),
+                },
+            }],
+            ..Default::default()
+        };
+        let mut properties = ComponentDeployProperties {
+            wasm_path,
+            package_metadata: None,
+            config_schema: Default::default(),
+            component_config: vec![],
+            component_initial_card: None,
+            component_env: BTreeMap::new(),
+            component_files: vec![manifest_file(
+                url::Url::from_file_path(&component_only).unwrap().as_str(),
+                "/component.txt",
+            )],
+            component_plugins: vec![],
+            agent_types: vec![],
+            tools: vec![],
+            tool_middlewares: vec![],
+            agent_type_configs: BTreeMap::from([
+                (AgentTypeName("First".into()), provision.clone()),
+                (AgentTypeName("Second".into()), provision),
+            ]),
+            tool_deployment_configs: BTreeMap::from([(
+                tool_name.clone(),
+                ToolManifestDeploymentConfig {
+                    provision: scope_provision(&[&tool_only, &component_only]),
+                    environment_binding: None,
+                    component_bindings: BTreeMap::new(),
+                    agent_bindings: BTreeMap::new(),
+                },
+            )]),
+            tool_middleware_provision_configs: BTreeMap::from([(
+                middleware_name.clone(),
+                scope_provision(&[&middleware_only]),
+            )]),
+        };
+        let client = reqwest::Client::new();
+        let stager = ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?;
+        let manager = IfsFileManager::new(client.clone());
+        manager
+            .collect_file_hashes("component", stager.manifest_component_files().await?)
+            .await?;
+        for name in properties.agent_type_configs.keys() {
+            manager
+                .collect_file_hashes(&name.0, &stager.manifest_files_for_agent(name).await?)
+                .await?;
+        }
+        manager
+            .collect_file_hashes("tool", &stager.manifest_files_for_tool(&tool_name).await?)
+            .await?;
+        manager
+            .collect_file_hashes(
+                "middleware",
+                &stager.manifest_files_by_tool_middleware().await?[&middleware_name],
+            )
+            .await?;
+        let file_sizes = manager.into_file_sizes();
+        std::fs::write(files.join("a.txt"), [2; 31])?;
+        let created = ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?
+            .upload_size(&file_sizes)
+            .await?
+            .unwrap();
+        assert_eq!(
+            created,
+            ComponentUploadSize {
+                wasm_bytes: 137,
+                file_bytes: 50
+            }
+        );
+
+        let mut change = diff::ComponentDiff {
+            wasm_changed: false,
+            package_metadata_changed: true,
+            agent_type_changes: BTreeMap::new(),
+            component_config_changed: true,
+            agent_type_provision_config_changes: BTreeMap::new(),
+            tool_deployment_config_changes: BTreeMap::new(),
+            tool_middleware_deployment_config_changes: BTreeMap::new(),
+        };
+        let mut sizes = BTreeMap::from([("new".into(), created)]);
+        for wasm_changed in [false, true] {
+            change.wasm_changed = wasm_changed;
+            let wrapped = diff::DiffForHashOf::ValueDiff {
+                diff: change.clone(),
+            };
+            let size =
+                ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
+                    .upload_size(&file_sizes)
+                    .await?
+                    .unwrap();
+            assert_eq!(size.wasm_bytes, 137);
+            assert_eq!(size.file_bytes, 11);
+            sizes.insert("changed".into(), size);
+        }
+        let sizes = UploadSizes::from(sizes);
+        assert_eq!(sizes.total_bytes, 335);
+        assert_eq!(sizes.components.len(), 2);
+
+        change.wasm_changed = false;
+        change.package_metadata_changed = false;
+        change.component_config_changed = false;
+        for (file_change, expected_bytes) in [
+            (diff::BTreeMapDiffValue::Create, 19),
+            (
+                diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff {
+                    diff: AgentFileDiff {
+                        content_changed: true,
+                        permissions_changed: false,
+                    },
+                }),
+                19,
+            ),
+            (
+                diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff {
+                    diff: AgentFileDiff {
+                        content_changed: false,
+                        permissions_changed: true,
+                    },
+                }),
+                0,
+            ),
+            (diff::BTreeMapDiffValue::Delete, 0),
+        ] {
+            let mut agent_diff = empty_agent_diff();
+            agent_diff
+                .file_changes
+                .insert("/data/a.txt".into(), file_change);
+            change.agent_type_provision_config_changes = ["First", "Second"]
+                .into_iter()
+                .map(|name| {
+                    (
+                        name.into(),
+                        diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff {
+                            diff: agent_diff.clone(),
+                        }),
+                    )
+                })
+                .collect();
+            let wrapped = diff::DiffForHashOf::ValueDiff {
+                diff: change.clone(),
+            };
+            let size =
+                ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
+                    .upload_size(&file_sizes)
+                    .await?;
+            assert_eq!(
+                size,
+                (expected_bytes != 0).then_some(ComponentUploadSize {
+                    wasm_bytes: 0,
+                    file_bytes: expected_bytes
+                })
+            );
+        }
+        let mut agent_diff = empty_agent_diff();
+        agent_diff
+            .file_changes
+            .insert("/data/zero.txt".into(), diff::BTreeMapDiffValue::Create);
+        change.agent_type_provision_config_changes = BTreeMap::from([(
+            "First".into(),
+            diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff { diff: agent_diff }),
+        )]);
+        let wrapped = diff::DiffForHashOf::ValueDiff {
+            diff: change.clone(),
+        };
+        assert_eq!(
+            ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
+                .upload_size(&file_sizes)
+                .await?,
+            Some(ComponentUploadSize::default())
+        );
+
+        change.agent_type_provision_config_changes.clear();
+        let wrapped = diff::DiffForHashOf::ValueDiff { diff: change };
+        assert_eq!(
+            ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
+                .upload_size(&file_sizes)
+                .await?,
+            None
+        );
+        assert_eq!(UploadSizes::default().total_bytes, 0);
+        std::fs::remove_dir_all(files)?;
+        assert!(
+            ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?
+                .upload_size(&file_sizes)
+                .await
+                .is_err()
+        );
+
+        let local_file = dir.path().join("ü-a.txt");
+        let canonical_source = url::Url::from_file_path(&local_file).unwrap().to_string();
+        properties.component_files.clear();
+        properties.tool_deployment_configs.clear();
+        properties.tool_middleware_provision_configs.clear();
+        for (source, expected_entries) in [
+            (canonical_source.clone(), 1),
+            (canonical_source.replace("%C3%BC", "%c3%bc"), 2),
+            (canonical_source.replace("-a.txt", "%2Da.txt"), 2),
+            (format!("{canonical_source}?download=1"), 2),
+            (format!("{canonical_source}#fragment"), 2),
+        ] {
+            std::fs::write(&local_file, [3; 23])?;
+            properties.agent_type_configs = BTreeMap::from([(
+                AgentTypeName("First".into()),
+                AgentTypeManifestProvisionConfig {
+                    files: [
+                        (source.as_str(), "/first"),
+                        (source.as_str(), "/duplicate"),
+                        (canonical_source.as_str(), "/canonical"),
+                    ]
+                    .into_iter()
+                    .map(|(source, target)| ProvisionFile {
+                        source: dir.path().join("golem.yaml"),
+                        file: app_raw::InitialComponentFile {
+                            source_path: source.into(),
+                            target_path: AgentFilePath::from_abs_str(target).unwrap().0,
+                            permissions: Some(AgentFilePermissions::ReadOnly),
+                        },
+                    })
+                    .collect(),
+                    ..Default::default()
+                },
+            )]);
+            let stager = ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?;
+            let manager = IfsFileManager::new(client.clone());
+            manager
+                .collect_file_hashes(
+                    "First",
+                    &stager
+                        .manifest_files_for_agent(&AgentTypeName("First".into()))
+                        .await?,
+                )
+                .await?;
+            let file_sizes = manager.into_file_sizes();
+            assert_eq!(file_sizes, BTreeMap::from([(canonical_source.clone(), 23)]));
+            std::fs::remove_file(&local_file)?;
+            assert_eq!(
+                stager
+                    .upload_size(&file_sizes)
+                    .await
+                    .with_context(|| format!("Upload sizes for {source}"))?,
+                Some(ComponentUploadSize {
+                    wasm_bytes: 137,
+                    file_bytes: 23 * expected_entries,
+                })
+            );
+            std::fs::write(&local_file, [3; 23])?;
+            let archive = stager.all_files().await?.unwrap();
+            let reader = async_zip::tokio::read::seek::ZipFileReader::with_tokio(
+                tokio::io::BufReader::new(archive.open_archive().await?),
+            )
+            .await?;
+            assert_eq!(reader.file().entries().len() as u64, expected_entries);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn upload_sizes_reuse_remote_hash_pass_without_loading_contents() -> anyhow::Result<()> {
+        use crate::model::app::ProvisionFile;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let chunks = if uri.path() == "/empty" {
+                        vec![]
+                    } else {
+                        vec![Ok::<_, std::io::Error>("hello"), Ok(" world!")]
+                    };
+                    axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+                }
+            });
+            axum::serve(listener, app).await.unwrap();
+        }));
+        let dir = tempfile::tempdir()?;
+        let wasm_path = dir.path().join("component.wasm");
+        std::fs::write(&wasm_path, [0; 137])?;
+        let provision = AgentTypeManifestProvisionConfig {
+            files: ["/first", "/second", "/empty"]
+                .into_iter()
+                .map(|target| ProvisionFile {
+                    source: dir.path().join("golem.yaml"),
+                    file: app_raw::InitialComponentFile {
+                        source_path: format!(
+                            "{base}/{}",
+                            if target == "/empty" {
+                                "empty"
+                            } else {
+                                "shared"
+                            }
+                        )
+                        .as_str()
+                        .into(),
+                        target_path: AgentFilePath::from_abs_str(target).unwrap().0,
+                        permissions: Some(AgentFilePermissions::ReadOnly),
+                    },
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let properties = ComponentDeployProperties {
+            wasm_path,
+            package_metadata: None,
+            config_schema: Default::default(),
+            component_config: vec![],
+            component_initial_card: None,
+            component_env: BTreeMap::new(),
+            component_files: vec![],
+            component_plugins: vec![],
+            agent_types: vec![],
+            tools: vec![],
+            tool_middlewares: vec![],
+            agent_type_configs: BTreeMap::from([
+                (AgentTypeName("First".into()), provision.clone()),
+                (AgentTypeName("Second".into()), provision),
+            ]),
+            tool_deployment_configs: BTreeMap::new(),
+            tool_middleware_provision_configs: BTreeMap::new(),
+        };
+        let client = reqwest::Client::new();
+        let stager = ComponentStager::new(client.clone(), &properties, HashMap::new(), None)?;
+        let manager = IfsFileManager::new(client.clone());
+        for name in properties.agent_type_configs.keys() {
+            let hashes = manager
+                .collect_file_hashes(&name.0, &stager.manifest_files_for_agent(name).await?)
+                .await?;
+            assert_eq!(hashes[0].hash, blake3::hash(b"hello world!"));
+            assert_eq!(hashes[1].hash, blake3::hash(b"hello world!"));
+            assert_eq!(hashes[2].hash, blake3::hash(b""));
+        }
+        let file_sizes = manager.into_file_sizes();
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            file_sizes,
+            BTreeMap::from([(format!("{base}/shared"), 12), (format!("{base}/empty"), 0)])
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                stager.upload_size(&file_sizes).await?,
+                Some(ComponentUploadSize {
+                    wasm_bytes: 137,
+                    file_bytes: 12,
+                })
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+        }
+        let _archive = stager.all_files().await?.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+        Ok(())
+    }
 
     fn manifest_file(source: &str, target: &str) -> InitialComponentFile {
         InitialComponentFile {
