@@ -2893,18 +2893,21 @@ reads queued on the same state actor wait behind it. Actual traps and constructo
 **Call-tree admission.** `PendingAgentInvocation` and `AgentInvocationStarted` carry the raw
 `ancestors` field (`InvocationAncestors`: agent ID → invocation IDs or `AgentWork`), outside the
 payload and outside the same-key comparison; the status fold keeps the target's own subset per
-pending entry (`ancestors_here`). The append job decides admission once, live, after the dedupe
-(`AdmissionPolicy::check_append`): a serial agent refuses a request whose tree lists it with
-`ReentrantCall` when its caller waits, and appends one whose caller does not wait (a trigger,
-`requires_own_record`), which waits for its turn, and which the selection-time guard leaves alone;
-any agent refuses one whose tree lists an invocation held in a synchronous import
-(`HeldInvocations`, held by `upsert` while the created agent's constructor runs); an agent that is
-not serial refuses one only while a listed invocation runs or settles there (or listed agent work
-runs, `AgentWorkWindow`) and the request would wait. Other immediate method and tool requests are
-refused with `PendingBoundFull` (429, `Retry-After`) when the due pending invocations reach the
-bound. The refusal stores nothing, so replay never decides again. Besides the folded status, the
-only inputs are the resident `AgentWorkWindow` and `HeldInvocations`. Both describe the running
-Store, and a reconstructed Store starts with neither a window nor a hold.
+pending entry (`ancestors_here`) and the raw `caller_waits` flag of the entry. The append job
+decides admission once, live, after the dedupe (`AdmissionPolicy::check_append`): a request whose
+tree lists the agent and whose caller does not wait (a trigger, `requires_own_record`) is appended
+on every agent and waits for its turn; a serial agent refuses any other request whose tree lists
+it with `ReentrantCall`; any agent refuses one whose tree lists an invocation held in a
+synchronous import (`HeldInvocations`, held by `upsert` while the created agent's constructor
+runs); an agent that is not serial refuses one only while a listed invocation runs or settles there
+(or listed agent work runs, `AgentWorkWindow`) and the request would wait. Other immediate method
+and tool requests are refused with `PendingBoundFull` (429, `Retry-After`) when the due pending
+invocations reach the bound. The refusal stores nothing, so replay never decides again. Besides
+the folded status, the only inputs are the resident `AgentWorkWindow` and `HeldInvocations`. Both
+describe the running Store, and a reconstructed Store starts with neither a window nor a hold.
+The selection-time guard ends only a pending entry that a caller waits for (`Worker::waited_for`:
+the entry's `caller_waits`, or a resident mark of an `await()` on its handle, taken before the
+await's own check), so a pending trigger nobody awaits waits for its turn.
 
 Method Pending and Started share the original `AgentMethodInput` payload: Native values with
 request-local stream ordinals and foreign handles, or PublicJson. HTTP routes encode Native values

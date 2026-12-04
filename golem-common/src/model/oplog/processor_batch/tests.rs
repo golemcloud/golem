@@ -240,6 +240,7 @@ fn pending(payload: OplogPayload<StoredAgentInvocationPayload>) -> OplogEntry {
         trace_id: TraceId::generate(),
         trace_states: Vec::new(),
         invocation_context: Vec::new(),
+        caller_waits: true,
     }
 }
 

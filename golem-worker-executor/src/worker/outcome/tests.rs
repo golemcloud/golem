@@ -1108,6 +1108,7 @@ async fn a_result_lookup_on_a_detached_status_gives_the_read_error() {
             context.trace_states.clone(),
             context.to_oplog_data(),
             Default::default(),
+            true,
         ))
         .await
         .unwrap();
@@ -1418,6 +1419,7 @@ async fn a_terminal_standalone_owner_with_an_unanswered_error_history_has_no_com
             context.trace_states.clone(),
             context.to_oplog_data(),
             Default::default(),
+            true,
         ))
         .await
         .unwrap();

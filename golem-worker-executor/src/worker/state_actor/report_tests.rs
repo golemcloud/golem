@@ -236,6 +236,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                     context.trace_states.clone(),
                     context.to_oplog_data(),
                 Default::default(),
+    true,
 );
                 let append = || async {
                     actor
@@ -702,6 +703,7 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
                         context.trace_states.clone(),
                         context.to_oplog_data(),
                         Default::default(),
+                        true,
                     ))
                     .await
                     .unwrap();

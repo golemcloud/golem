@@ -186,9 +186,8 @@ for an unexpectedly long time.
   state concurrently.
 - Keep the scheduled method idempotent because durable recovery can retry an invocation.
 - Use `schedule`, not `trigger`, for a self-loop, even to run the next step at once. Every step of
-  a trigger chain carries the full list of its predecessors in its call tree, and an agent that is not
-  serial refuses a self-trigger with a `reentrant-call` RPC error when it would have to wait; a
-  scheduled invocation starts a new call tree.
+  a trigger chain carries the full list of its predecessors in its call tree, so the list grows with
+  every step; a scheduled invocation starts a new call tree.
 - Schedule the next occurrence after the current work finishes. Scheduling first can create
   overlapping intent if the current work fails and retries.
 - Treat the scheduled datetime as a lower bound, not an exact timer. The host scheduler polls for

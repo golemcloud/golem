@@ -760,6 +760,10 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// The invocations of the running Store that wait in a synchronous import that waits for
     /// another agent, such as `upsert` waiting for the constructor of the agent it creates.
     held_invocations: Arc<invocation_loop::HeldInvocations>,
+    /// The pending invocations of the agent that an `await()` on an invocation handle waits for.
+    /// The awaiters are resident too: an awaiter whose wait broke awaits again and is checked
+    /// again (`Worker::await_reenters`).
+    awaited_invocations: Arc<invocation_loop::HeldInvocations>,
     /// The read-only cache misses that callers watch, and whether each one ran alone.
     read_only_misses: Arc<read_only_cache::ReadOnlyMisses>,
     /// The filesystem generation that external file reads and listings use while the agent is
@@ -1020,6 +1024,28 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         invocation: InvocationId,
     ) -> invocation_loop::HeldInvocation {
         self.held_invocations.hold(invocation)
+    }
+
+    /// Marks the pending invocation `invocation` as awaited through a handle until the returned
+    /// guard drops.
+    pub(crate) fn await_invocation(
+        &self,
+        invocation: InvocationId,
+    ) -> invocation_loop::HeldInvocation {
+        self.awaited_invocations.hold(invocation)
+    }
+
+    /// Whether a caller waits for the result of the pending invocation: the caller that appended
+    /// it, or an `await()` on its handle. A pending invocation that nobody waits for may wait
+    /// behind the call tree it descends from, because nothing waits for it in turn.
+    pub(in crate::worker) fn waited_for(
+        &self,
+        pending: &golem_common::model::agent::PendingInvocationRef,
+    ) -> bool {
+        pending.caller_waits
+            || pending
+                .idempotency_key()
+                .is_some_and(|key| self.awaited_invocations.holds(key))
     }
 
     pub(crate) fn owned_agent_id(&self) -> &OwnedAgentId {

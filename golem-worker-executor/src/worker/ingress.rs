@@ -1366,6 +1366,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         oplog: &Arc<dyn Oplog>,
         invocation: AgentInvocation,
         not_before: Option<Timestamp>,
+        caller_waits: bool,
     ) -> Result<(Option<InvocationId>, OplogEntry), WorkerExecutorError> {
         let (semantic_key, idempotency_key, invocation_payload, invocation_context, ancestors) =
             into_pending_invocation_parts(invocation);
@@ -1391,6 +1392,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 invocation_context.trace_states,
                 invocation_context_spans,
                 Box::new(ancestors),
+                caller_waits,
             ),
         ))
     }
@@ -1530,7 +1532,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 }
             }
             let (semantic_idempotency_key, entry) = self
-                .pending_invocation_entry(&self.oplog, invocation, not_before)
+                .pending_invocation_entry(&self.oplog, invocation, not_before, caller_waits)
                 .await?;
 
             // Snapshot the epoch for a later read-only cache fill. Keyed admission releases and

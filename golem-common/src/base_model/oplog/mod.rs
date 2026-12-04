@@ -374,6 +374,7 @@ oplog_entry! {
             trace_states: Vec<String>,
             invocation_context: Vec<SpanData>,
             ancestors: Box<InvocationAncestors>,
+            caller_waits: bool,
         }
         public {
             invocation: PublicAgentInvocation,

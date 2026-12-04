@@ -1191,6 +1191,8 @@ pub struct PendingInvocationRef {
     /// The invocations of this agent that the request's call tree lists: the subset of its
     /// [`InvocationAncestors`] that names the agent holding the pending entry.
     pub ancestors_here: std::collections::BTreeSet<crate::base_model::AncestorInvocation>,
+    /// Whether the caller that appended the entry waits for its result. A trigger does not.
+    pub caller_waits: bool,
 }
 
 impl PendingInvocationRef {

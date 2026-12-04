@@ -1976,6 +1976,7 @@ fn agent_status_record_has_pending_work_for_pending_invocations() {
         idempotency_key: None,
         manual_update_target_revision: Some(ComponentRevision::INITIAL),
         operation: None,
+        caller_waits: true,
     });
 
     assert!(status.has_pending_work(Timestamp::now_utc()));
@@ -1993,6 +1994,7 @@ fn scheduled_invocations_become_pending_work_only_when_due() {
             idempotency_key: Some(InvocationId::new()),
             manual_update_target_revision: None,
             operation: None,
+            caller_waits: true,
         }],
         ..Default::default()
     };

@@ -1051,6 +1051,7 @@ async fn deletion_joins_removed_shell_status_actor_before_storage_removal(
                     Vec::new(),
                     Vec::new(),
                     Default::default(),
+                    true,
                 ))
                 .await
             }

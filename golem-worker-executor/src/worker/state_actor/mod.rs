@@ -2058,6 +2058,7 @@ mod tests {
             idempotency_key: Some(key),
             manual_update_target_revision: None,
             operation: None,
+            caller_waits: true,
         }
     }
 

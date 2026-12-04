@@ -1352,6 +1352,8 @@ declare module 'golem:api/oplog@1.5.0' {
     invocationContext: SpanData[];
     /** The call-tree ancestry of the invocation, by agent. */
     ancestors: AgentAncestors[];
+    /** Whether the caller waits for the result. A trigger does not. */
+    callerWaits: boolean;
   };
   export type RawSnapshotAssistedAutomaticUpdate = {
     targetRevision: ComponentRevision;

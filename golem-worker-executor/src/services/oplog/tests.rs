@@ -6220,6 +6220,7 @@ async fn external_payload_indeterminate_append_survives_cold_takeover(_tracing: 
             context.trace_states,
             spans,
             Default::default(),
+            true,
         )
         .rounded();
         let second = old.add(pending.clone()).await.unwrap();
@@ -6609,6 +6610,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
                 pending_context.trace_states,
                 pending_spans,
                 Box::new(ancestors.clone()),
+                true,
             ))
             .await
             .unwrap();

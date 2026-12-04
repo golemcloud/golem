@@ -391,6 +391,7 @@ message RawPendingAgentInvocationParameters {
   google.protobuf.Timestamp not_before = 6;
   RawInvocationRequestOperation operation = 7;
   InvocationAncestors ancestors = 8;
+  bool caller_waits = 9;
 }
 
 message RawPendingUpdateParameters {

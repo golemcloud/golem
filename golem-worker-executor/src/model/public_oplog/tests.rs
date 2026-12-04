@@ -3607,6 +3607,7 @@ async fn pending_and_started_methods_expose_original_input_without_component_met
         context.trace_states.clone(),
         context.to_oplog_data(),
         Default::default(),
+        true,
     );
     let started = OplogEntry::AgentInvocationStarted {
         ancestors: Default::default(),
@@ -4751,6 +4752,7 @@ async fn add_invocation_entries(
                 trace_id: golem_common::model::invocation_context::TraceId::generate(),
                 trace_states: Vec::new(),
                 invocation_context: Vec::new(),
+                caller_waits: true,
             })
             .await
             .unwrap();
@@ -4991,6 +4993,7 @@ async fn pending_update_public_form_shows_the_requester() {
             trace_id: golem_common::model::invocation_context::TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         })
         .await
         .unwrap();

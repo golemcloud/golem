@@ -193,7 +193,9 @@ async fn answer<Ctx: WorkerCtx>(
 
 /// Waits for the invocation's result. An invocation that has not started is refused with
 /// `reentrant-call` when its wait would wait for an invocation of the awaiter's call tree, so it
-/// would never end; a started one is awaited whatever the call tree.
+/// would never end; a started one is awaited whatever the call tree. The await is marked before
+/// the check, so an invocation that starts to wait after the check is ended by the invocation
+/// loop's guard, which sees the mark.
 async fn awaited<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
     target: &OwnedAgentId,
@@ -201,6 +203,7 @@ async fn awaited<Ctx: WorkerCtx>(
     state: InvocationState,
     ancestors: &golem_common::base_model::InvocationAncestors,
 ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
+    let _awaiting = worker.await_invocation(key);
     if matches!(state, InvocationState::Pending | InvocationState::Scheduled)
         && worker.await_reenters(&key, ancestors).await?
     {

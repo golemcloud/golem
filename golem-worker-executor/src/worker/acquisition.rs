@@ -1298,6 +1298,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             read_only_cache_epoch: Arc::new(AtomicU64::new(0)),
             agent_work_window: Arc::default(),
             held_invocations: Arc::default(),
+            awaited_invocations: Arc::default(),
             read_only_misses: Arc::default(),
             external_reads: Arc::default(),
             durable_stream_producer: Arc::default(),
@@ -1346,6 +1347,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         caller,
                     },
                     None,
+                    true,
                 )
                 .await?;
             let status = worker.state_actor.status().await;

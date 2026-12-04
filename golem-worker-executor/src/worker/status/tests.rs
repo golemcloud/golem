@@ -811,6 +811,7 @@ fn a_pending_invocation_keeps_only_the_ancestors_on_its_own_agent() {
         Vec::new(),
         Vec::new(),
         Box::new(ancestors),
+        true,
     );
 
     let created = update_status_with_new_entries(
@@ -2574,6 +2575,7 @@ fn pending_invocation_entry(key: &InvocationId) -> OplogEntry {
         Vec::new(),
         Vec::new(),
         Default::default(),
+        true,
     )
 }
 
@@ -6454,6 +6456,7 @@ impl TestCaseBuilder {
             invocation_context.trace_states.clone(),
             invocation_context.to_oplog_data(),
             Box::new(ancestors),
+            true,
         )
         .rounded();
         let oplog_idx = OplogIndex::from_u64(self.entries.len() as u64 + 1);
@@ -6479,6 +6482,7 @@ impl TestCaseBuilder {
                 idempotency_key: ref_idempotency_key,
                 manual_update_target_revision,
                 operation,
+                caller_waits: true,
             });
             status
         })
@@ -10274,6 +10278,7 @@ mod region_fold {
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         }
     }
 
@@ -10897,6 +10902,7 @@ mod invocation_payloads {
         match entry {
             OplogEntry::PendingAgentInvocation {
                 ancestors: _,
+                caller_waits,
                 timestamp,
                 not_before,
                 invocation_id,
@@ -10907,6 +10913,7 @@ mod invocation_payloads {
                 invocation_context,
             } => OplogEntry::PendingAgentInvocation {
                 ancestors: Default::default(),
+                caller_waits,
                 timestamp,
                 not_before,
                 invocation_id,
@@ -10960,6 +10967,7 @@ mod invocation_payloads {
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         }
     }
 
@@ -11765,6 +11773,7 @@ fn an_external_payload_keeps_the_operation_of_its_entry() {
         trace_id,
         trace_states,
         invocation_context,
+        caller_waits: true,
     };
     let status = update_status_with_new_entries(
         AgentMode::Durable,

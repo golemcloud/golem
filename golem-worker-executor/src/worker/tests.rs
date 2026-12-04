@@ -1881,6 +1881,7 @@ fn invocation_rejection_fails_only_the_rejected_pending_key() {
             idempotency_key: Some(still_pending),
             manual_update_target_revision: None,
             operation: None,
+            caller_waits: true,
         }],
         ..AgentStatusRecord::default()
     };
@@ -1908,6 +1909,7 @@ fn giving_up_after_a_recorded_result_fails_only_the_other_invocations() {
             idempotency_key: Some(queued),
             manual_update_target_revision: None,
             operation: None,
+            caller_waits: true,
         }],
         ..status_with_current_key(AgentStatus::Running, &current)
     };
@@ -2469,6 +2471,7 @@ fn pending(key: &InvocationId, not_before: Option<Timestamp>) -> PendingInvocati
         idempotency_key: Some(*key),
         manual_update_target_revision: None,
         operation: None,
+        caller_waits: true,
     }
 }
 

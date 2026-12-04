@@ -80,6 +80,7 @@ fn pending_invocation_deadline_survives_raw_and_public_wit_conversion() {
             trace_id: TraceId::generate(),
             trace_states: vec![],
             invocation_context: vec![],
+            caller_waits: true,
         };
         let encoded = oplog::OplogEntry::try_from(raw.clone()).unwrap();
         assert_eq!(

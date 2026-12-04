@@ -1812,6 +1812,7 @@ mod tests {
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         }
     }
 
@@ -1992,6 +1993,7 @@ mod tests {
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         };
         let entries = [
             automatic_admission(3),
@@ -2085,6 +2087,7 @@ mod tests {
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         };
         assert!(matches!(
             ForkUpdates::update_entry(stored, Some(revision(4))),

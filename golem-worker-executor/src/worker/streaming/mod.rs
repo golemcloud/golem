@@ -477,6 +477,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             invocation_context.trace_states,
             invocation_context_spans,
             Box::new(ancestors),
+            true,
         ))
     }
     /// Accepts a durable streaming invocation with metering and attempt reporting.

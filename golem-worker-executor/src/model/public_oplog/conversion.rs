@@ -724,6 +724,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 trace_states,
                 invocation_context,
                 ancestors,
+                caller_waits: _,
             } => {
                 let invocation_payload = oplog_service
                     .download_payload(owned_agent_id, agent_mode, payload)

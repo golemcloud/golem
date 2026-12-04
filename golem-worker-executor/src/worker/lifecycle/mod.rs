@@ -1322,6 +1322,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let reentrant = status.pending_invocations.iter().any(|pending| {
                     pending.has_idempotency_key(key)
                         && pending.is_due(now)
+                        && self.waited_for(pending)
                         && super::invocation_loop::occupies(
                             &pending.ancestors_here,
                             &status.running,

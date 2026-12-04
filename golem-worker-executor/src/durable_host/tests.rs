@@ -2523,6 +2523,7 @@ fn shard_assignment_recovery_restarts_idle_workers_with_pending_invocations() {
         idempotency_key: None,
         manual_update_target_revision: Some(ComponentRevision::INITIAL),
         operation: None,
+        caller_waits: true,
     });
 
     assert!(should_restart_after_shard_assignment_change(&status));
@@ -2580,6 +2581,7 @@ fn shard_assignment_recovery_preserves_explicit_interrupt_with_pending_work() {
         idempotency_key: Some(Uuid::new_v4().into()),
         manual_update_target_revision: None,
         operation: None,
+        caller_waits: true,
     });
     status.pending_updates.push_back(PendingUpdateRef {
         timestamp: Timestamp::now_utc(),

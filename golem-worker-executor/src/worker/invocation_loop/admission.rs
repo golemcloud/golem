@@ -221,12 +221,13 @@ impl AdmissionPolicy {
 
     /// What admission does with `request`, checked against the folded `status` of the agent:
     ///
-    /// - On a serial agent, a request whose call tree lists the agent at all is a reentrant call
-    ///   when its caller waits: every invocation of a serial agent waits for the one before it.
-    ///   A request whose caller does not wait, such as a trigger, is appended and waits for its
-    ///   turn. It counts against the pending bound only when no listed invocation occupies the
-    ///   agent, so a call back into the call tree never gets `PendingBoundFull`. An `await()` on
-    ///   it while it waits is refused by [`Self::await_reenters`].
+    /// - A request whose call tree lists the agent and whose caller does not wait, such as a
+    ///   trigger, is appended and waits for its turn: nothing waits for it, so it closes no
+    ///   cycle. It counts against the pending bound only when no listed invocation occupies the
+    ///   agent or is held, so a call back into the call tree never gets `PendingBoundFull`. An
+    ///   `await()` on it while it would wait is refused by [`Self::await_reenters`].
+    /// - On a serial agent, any other request whose call tree lists the agent is a reentrant
+    ///   call: every invocation of a serial agent waits for the one before it.
     /// - A request whose call tree lists an invocation that `held` reports blocked in a
     ///   synchronous import is a reentrant call: nothing of that invocation's Store runs until
     ///   the import returns, and the import waits for the request.
@@ -245,17 +246,18 @@ impl AdmissionPolicy {
         pending_bound: NonZeroUsize,
         now: Timestamp,
     ) -> AppendCheck {
-        if !self.overlapping() && !request.ancestors_here.is_empty() {
-            if request.caller_waits {
-                return AppendCheck::ReentrantCall;
-            }
+        if !request.ancestors_here.is_empty() && !request.caller_waits {
             return if occupies(request.ancestors_here, &status.running, agent_work_runs)
+                || held.holds_any(request.ancestors_here)
                 || !pending_bound_full(status, pending_bound, now)
             {
                 AppendCheck::Append
             } else {
                 AppendCheck::PendingBoundFull
             };
+        }
+        if !self.overlapping() && !request.ancestors_here.is_empty() {
+            return AppendCheck::ReentrantCall;
         }
         if held.holds_any(request.ancestors_here) {
             return AppendCheck::ReentrantCall;
@@ -368,7 +370,8 @@ impl AdmissionPolicy {
 /// waiting for the constructor of the agent it creates. No other code of the agent's Store runs
 /// until the import returns, so a call that descends from such an invocation and must start
 /// before the import returns never starts. The set is resident: it describes the running Store,
-/// and a reconstructed Store starts with none.
+/// and a reconstructed Store starts with none. The worker counts the handle awaits of its pending
+/// invocations with the same type.
 #[derive(Debug, Default)]
 pub struct HeldInvocations(std::sync::Mutex<std::collections::BTreeMap<InvocationId, usize>>);
 
@@ -380,6 +383,11 @@ impl HeldInvocations {
             held: self.clone(),
             invocation,
         }
+    }
+
+    /// Whether `invocation` is held.
+    pub fn holds(&self, invocation: &InvocationId) -> bool {
+        self.0.lock().unwrap().contains_key(invocation)
     }
 
     /// Whether one of `ancestors_here` is an invocation held in a synchronous import.
@@ -456,6 +464,7 @@ mod tests {
             idempotency_key: Some(InvocationId(Uuid::from_u128(index as u128))),
             manual_update_target_revision: None,
             operation: None,
+            caller_waits: true,
         }
     }
 
@@ -786,28 +795,38 @@ mod tests {
         }
 
         #[test]
-        fn a_serial_agent_queues_a_trigger_its_call_tree_lists() {
-            let trigger = |status: &AgentStatusRecord, ancestors: &[AncestorInvocation]| {
-                check_request(serial(), status, ancestors, false, false)
-            };
-            // No caller waits for a trigger, so it waits for its turn behind its running
+        fn a_trigger_its_call_tree_lists_waits_for_its_turn() {
+            // On a serial agent, and on an agent whose running bound is full so the trigger would
+            // wait: no caller waits for a trigger, so it waits for its turn behind its running
             // ancestor, or runs after a finished one.
-            assert_eq!(
-                trigger(&status(vec![]), &[invocation(1)]),
-                AppendCheck::Append
-            );
-            assert_eq!(
-                trigger(&status(vec![]), &[invocation(9)]),
-                AppendCheck::Append
-            );
-            // A full pending bound refuses it only when no listed invocation occupies the agent:
-            // a trigger back into a running invocation's call tree never gets `429`.
-            let full = status(vec![method_call(6), method_call(7)]);
-            assert_eq!(trigger(&full, &[invocation(1)]), AppendCheck::Append);
-            assert_eq!(
-                trigger(&full, &[invocation(9)]),
-                AppendCheck::PendingBoundFull
-            );
+            for policy in [serial(), overlapping(1)] {
+                let trigger = |status: &AgentStatusRecord, ancestors: &[AncestorInvocation]| {
+                    check_request(policy, status, ancestors, false, false)
+                };
+                assert_eq!(
+                    trigger(&status(vec![]), &[invocation(1)]),
+                    AppendCheck::Append,
+                    "{policy:?}"
+                );
+                assert_eq!(
+                    trigger(&status(vec![]), &[invocation(9)]),
+                    AppendCheck::Append,
+                    "{policy:?}"
+                );
+                // A full pending bound refuses it only when no listed invocation occupies the
+                // agent: a trigger back into a running invocation's call tree never gets `429`.
+                let full = status(vec![method_call(6), method_call(7)]);
+                assert_eq!(
+                    trigger(&full, &[invocation(1)]),
+                    AppendCheck::Append,
+                    "{policy:?}"
+                );
+                assert_eq!(
+                    trigger(&full, &[invocation(9)]),
+                    AppendCheck::PendingBoundFull,
+                    "{policy:?}"
+                );
+            }
         }
 
         #[test]

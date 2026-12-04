@@ -376,6 +376,7 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
         idempotency_key: Some(InvocationId(Uuid::from_u128(3))),
         manual_update_target_revision: None,
         operation: None,
+        caller_waits: true,
     };
     let ready = PendingInvocationRef {
         not_before: None,
@@ -438,6 +439,7 @@ fn a_busy_period_answers_reads_and_admits_nothing_while_an_update_waits() {
         idempotency_key: Some(InvocationId(Uuid::from_u128(3))),
         manual_update_target_revision: None,
         operation: None,
+        caller_waits: true,
     };
     let mut queue = ResidentQueue::default();
     queue.push_snapshot_front();

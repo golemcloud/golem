@@ -342,6 +342,7 @@ fn a_cut_between_a_manual_admission_and_its_failure_without_a_pending_update_is_
                 trace_id: golem_common::model::invocation_context::TraceId::generate(),
                 trace_states: Vec::new(),
                 invocation_context: Vec::new(),
+                caller_waits: true,
             },
         ),
         (
@@ -387,6 +388,7 @@ fn a_manual_admission_does_not_change_the_boundaries_of_a_snapshot_based_update(
         trace_id: golem_common::model::invocation_context::TraceId::generate(),
         trace_states: Vec::new(),
         invocation_context: Vec::new(),
+        caller_waits: true,
     };
     let without = BTreeMap::from([
         (

@@ -223,6 +223,7 @@ before (value) {}
                         trace_states: params.trace_states,
                         invocation_context,
                         ancestors: Box::new(invocation_ancestors_from_wit(params.ancestors)),
+                        caller_waits: params.caller_waits,
                     })
                 } }
     PendingUpdate { record (params) {
@@ -744,6 +745,7 @@ before (value) {}
         trace_states: trace_states,
         invocation_context: invocation_context.into_iter().map(|s| s.into()).collect(),
         ancestors: invocation_ancestors_to_wit(&ancestors),
+        caller_waits: caller_waits,
     } }
     PendingUpdate { record () => RawPendingUpdateParameters {
         timestamp: timestamp.into(),

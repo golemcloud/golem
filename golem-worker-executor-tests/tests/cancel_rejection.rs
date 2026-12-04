@@ -591,6 +591,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
             Vec::new(),
             Vec::new(),
             Default::default(),
+            true,
         ))
         .await?;
     worker
