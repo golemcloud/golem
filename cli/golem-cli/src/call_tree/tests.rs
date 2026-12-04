@@ -1229,6 +1229,7 @@ async fn an_external_tool_invocation_is_read_at_its_terminal_although_a_long_his
     let billing = agent(2);
     let receipt = agent(3);
     let invocation = Uuid::from_u128(0x10);
+    let other = Uuid::from_u128(0x11);
     let mut oplog = Oplog::new(root_agent);
     let started = oplog.started_external_tool(invocation, "checkout");
     let body = oplog.start(
@@ -1237,12 +1238,15 @@ async fn an_external_tool_invocation_is_read_at_its_terminal_although_a_long_his
         "tool".to_string().into_typed_schema_value().unwrap(),
     );
     oplog.awaited_call(Owner::Anchor(body), billing, "charge", 0x20);
-    // The tool body records its own failure; only the terminal of the agent ends the read.
+    // The tool body records its own failure, and another invocation of the agent fails; neither
+    // entry ends the read.
     oplog.tool_failed(invocation, body);
+    oplog.failed(other, false);
     oplog.awaited_call(Owner::Anchor(started), receipt, "send", 0x21);
     // An external tool invocation records its terminal after its work and writes no
-    // `AgentInvocationSettled`.
-    oplog.failed(invocation, false);
+    // `AgentInvocationSettled`. The page omits the terminal, as it omits a large entry.
+    let terminal = oplog.failed(invocation, false);
+    oplog.omitted.push(terminal);
     for _ in 0..20 {
         oplog.host_call(Owner::Anchor(1), "later work");
     }
@@ -1252,7 +1256,7 @@ async fn an_external_tool_invocation_is_read_at_its_terminal_although_a_long_his
         (receipt, callee_oplog(receipt, "send", 0x21)),
     ]);
     // The allowance reaches the terminal, and ends long before the end of the oplog.
-    server.scan_entries = 8;
+    server.scan_entries = 9;
 
     let tree = server
         .trace(
@@ -1285,42 +1289,63 @@ async fn an_external_tool_invocation_is_read_at_its_terminal_although_a_long_his
 
 #[test]
 async fn an_invocation_that_awaits_its_settlement_and_has_none_is_partial() {
-    let root_agent = agent(1);
-    let billing = agent(2);
-    let invocation = Uuid::from_u128(0x10);
-    let mut oplog = Oplog::new(root_agent);
-    let started = oplog.started(invocation, "run");
-    oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
-    // The result was recorded at the return: background work of the invocation can follow.
-    oplog.finished(invocation, true);
-    for _ in 0..20 {
-        oplog.host_call(Owner::Anchor(1), "later work");
+    type Terminal = fn(&mut Oplog, Uuid, bool) -> u64;
+    let terminals: [(&str, Terminal); 2] =
+        [("finished", Oplog::finished), ("failed", Oplog::failed)];
+    for (kind, terminal) in terminals {
+        for (history, settled) in [("long", false), ("none", false), ("none", true)] {
+            let root_agent = agent(1);
+            let billing = agent(2);
+            let invocation = Uuid::from_u128(0x10);
+            let mut oplog = Oplog::new(root_agent);
+            let started = oplog.started(invocation, "run");
+            oplog.awaited_call(Owner::Anchor(started), billing, "charge", 0x20);
+            // The result was recorded at the return: background work of the invocation can
+            // follow.
+            terminal(&mut oplog, invocation, true);
+            if history == "long" {
+                for _ in 0..20 {
+                    oplog.host_call(Owner::Anchor(1), "later work");
+                }
+            }
+            if settled {
+                oplog.settled(invocation);
+            }
+            let mut server = FakeServer::new([
+                (root_agent, oplog),
+                (billing, callee_oplog(billing, "charge", 0x20)),
+            ]);
+            server.scan_entries = 8;
+
+            let tree = server
+                .trace(
+                    &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+                    10,
+                )
+                .await;
+
+            let expected = if settled {
+                CallTreeNodeState::Read
+            } else {
+                CallTreeNodeState::Partial
+            };
+            assert_eq!(
+                tree.root.state, expected,
+                "{kind} terminal, {history} history after it, settled: {settled}"
+            );
+            let children: Vec<_> = tree
+                .root
+                .children
+                .iter()
+                .map(|child| (child.invocation_id.clone(), child.state))
+                .collect();
+            assert_eq!(
+                children,
+                vec![(
+                    Some(awaited_id(billing, "charge", 0x20).to_string()),
+                    CallTreeNodeState::Read
+                )]
+            );
+        }
     }
-    let mut server = FakeServer::new([
-        (root_agent, oplog),
-        (billing, callee_oplog(billing, "charge", 0x20)),
-    ]);
-    server.scan_entries = 8;
-
-    let tree = server
-        .trace(
-            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
-            10,
-        )
-        .await;
-
-    assert_eq!(tree.root.state, CallTreeNodeState::Partial);
-    let children: Vec<_> = tree
-        .root
-        .children
-        .iter()
-        .map(|child| (child.invocation_id.clone(), child.state))
-        .collect();
-    assert_eq!(
-        children,
-        vec![(
-            Some(awaited_id(billing, "charge", 0x20).to_string()),
-            CallTreeNodeState::Read
-        )]
-    );
 }
