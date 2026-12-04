@@ -129,6 +129,11 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "invocation.list",
         arb_invocation_list_result
     ),
+    registry_entry!(
+        "InvocationTraceView",
+        "invocation.trace",
+        arb_invocation_trace_result
+    ),
     registry_entry!("AgentDeleteView", "agent.delete", arb_agent_delete_result),
     registry_entry!(
         "AgentDeleteAllView",
@@ -6354,6 +6359,65 @@ fn arb_invocation_list_result() -> OutputDocumentStrategy {
                     next_cursor,
                 })
             }),
+    )
+}
+
+fn arb_call_tree_leaf() -> BoxedStrategy<crate::call_tree::CallTreeNode> {
+    use crate::call_tree::{CallTreeCall, CallTreeNode, CallTreeNodeState};
+    let call = proptest::option::of(proptest::sample::select(vec![
+        CallTreeCall::Await,
+        CallTreeCall::Trigger,
+        CallTreeCall::Schedule,
+        CallTreeCall::Tool,
+        CallTreeCall::ToolMiddleware,
+    ]));
+    let state = proptest::sample::select(vec![
+        CallTreeNodeState::Read,
+        CallTreeNodeState::Partial,
+        CallTreeNodeState::Opaque,
+        CallTreeNodeState::NotStarted,
+    ]);
+    (
+        call,
+        any::<u128>(),
+        proptest::option::of(arb_small_string()),
+        proptest::option::of(arb_small_string()),
+        proptest::option::of(any::<u64>()),
+        state,
+    )
+        .prop_map(
+            |(call, agent, invocation_id, operation, start_index, state)| CallTreeNode {
+                call,
+                agent_id: golem_common::model::AgentId(uuid::Uuid::from_u128(agent)),
+                invocation_id,
+                operation,
+                start_index,
+                state,
+                children: vec![],
+            },
+        )
+        .boxed()
+}
+
+fn arb_call_tree_node() -> impl Strategy<Value = crate::call_tree::CallTreeNode> {
+    arb_call_tree_leaf().prop_recursive(3, 12, 3, |inner| {
+        (arb_call_tree_leaf(), proptest::collection::vec(inner, 0..3)).prop_map(
+            |(mut node, children)| {
+                node.children = children;
+                node
+            },
+        )
+    })
+}
+
+fn arb_invocation_trace_result() -> OutputDocumentStrategy {
+    serialized_output(
+        (arb_call_tree_node(), any::<bool>()).prop_map(|(root, complete)| {
+            crate::model::invocation::InvocationTraceView(crate::call_tree::CallTree {
+                root,
+                complete,
+            })
+        }),
     )
 }
 
