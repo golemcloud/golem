@@ -112,8 +112,7 @@ impl Benchmark for ColdStartUnknownSmall {
         context: &Self::IterationContext,
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue {
-        benchmark_context.run(context, recorder).await;
-        Ok(())
+        benchmark_context.run(context, recorder).await
     }
 
     async fn cleanup_iteration(
@@ -215,8 +214,7 @@ impl<const SDK: usize> Benchmark for ColdStartUnknownMedium<SDK> {
         context: &Self::IterationContext,
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue {
-        benchmark_context.run(context, recorder).await;
-        Ok(())
+        benchmark_context.run(context, recorder).await
     }
 
     async fn cleanup_iteration(
@@ -326,13 +324,22 @@ impl ColdStartUnknownBenchmark {
         }
     }
 
-    pub async fn run(&self, iteration: &IterationContext, recorder: BenchmarkRecorder) {
+    pub async fn run(
+        &self,
+        iteration: &IterationContext,
+        recorder: BenchmarkRecorder,
+    ) -> BenchmarkResultValue {
+        let recorder = &recorder;
         let result_futures = iteration
             .agents
             .iter()
-            .map(move |(component, agent_id)| async move {
+            .enumerate()
+            .map(move |(idx, (component, agent_id))| async move {
                 let user_clone = iteration.user.clone();
                 invoke_and_await_agent(
+                    recorder,
+                    "",
+                    Some(idx),
                     &user_clone,
                     component,
                     agent_id,
@@ -343,10 +350,12 @@ impl ColdStartUnknownBenchmark {
             })
             .collect::<Vec<_>>();
 
-        let results = result_futures.join().await;
-        for (idx, result) in results.iter().enumerate() {
-            result.record(&recorder, "", idx.to_string().as_str());
-        }
+        result_futures
+            .join()
+            .await
+            .into_iter()
+            .collect::<BenchmarkResultValue<Vec<_>>>()?;
+        Ok(())
     }
 
     pub async fn cleanup_iteration(
