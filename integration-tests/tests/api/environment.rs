@@ -609,12 +609,12 @@ async fn deleted_environment_is_found_and_listed_only_with_include_deleted(
 
 #[test]
 #[tracing::instrument]
-async fn restore_is_refused_for_a_name_conflict_and_a_stale_revision(
+async fn restore_with_a_stale_revision_is_refused(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?;
     let client = deps.registry_service().client(&user.token).await;
-    let (app, env) = user.app_and_env().await?;
+    let (_, env) = user.app_and_env().await?;
     let revision = delete(&client, &env).await?;
 
     assert_api_error(
@@ -622,6 +622,19 @@ async fn restore_is_refused_for_a_name_conflict_and_a_stale_revision(
         409,
         error_code::CONCURRENT_UPDATE,
     );
+
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn restore_is_refused_while_a_live_environment_has_the_name(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let client = deps.registry_service().client(&user.token).await;
+    let (app, env) = user.app_and_env().await?;
+    let revision = delete(&client, &env).await?;
 
     let successor = client
         .create_environment(
