@@ -251,35 +251,6 @@ pub trait WorkerService: Send + Sync {
         operation: BoxFuture<'a, Result<bool, WorkerExecutorError>>,
     ) -> Result<bool, WorkerExecutorError>;
 
-    /// Registers `waiter` to be woken when the completion of `invocation` of the given agent
-    /// incarnation is published (`crate::services::rpc_waiters`). Returns false, writing nothing,
-    /// when the incarnation no longer exists. The check and the write run excluding the agent's
-    /// removal, so no registration outlives the incarnation's deletion on this executor.
-    async fn register_rpc_waiter(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        fingerprint: AgentFingerprint,
-        invocation: &InvocationId,
-        waiter: crate::services::rpc_waiters::RpcWaiter,
-    ) -> Result<bool, WorkerExecutorError>;
-
-    /// Removes `waiter` from the waiters of `invocation`.
-    async fn unregister_rpc_waiter(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        fingerprint: AgentFingerprint,
-        invocation: &InvocationId,
-        waiter: &crate::services::rpc_waiters::RpcWaiter,
-    ) -> Result<(), WorkerExecutorError>;
-
-    /// Removes and returns the waiters of `invocation`.
-    async fn take_rpc_waiters(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        fingerprint: AgentFingerprint,
-        invocation: &InvocationId,
-    ) -> Result<Vec<crate::services::rpc_waiters::RpcWaiter>, WorkerExecutorError>;
-
     /// Deletes every cached status blob for the worker (live cache, clean checkpoint, the legacy
     /// key and the dedicated `agent_mode` key), leaving the oplog untouched.
     async fn remove_cached_status(
