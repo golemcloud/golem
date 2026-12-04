@@ -14,13 +14,24 @@
 
 //! Management reads of the files of unloaded, failed and never-live agents: a read without
 //! `latest` gives the file of the newest filesystem snapshot without a start, an agent that cannot
-//! run reads its snapshot in either mode, and without a snapshot it has no readable files.
+//! run reads its snapshot in either mode, and without a snapshot it has no readable files. No read
+//! starts a never-live agent.
 
 use super::*;
+use golem_api_grpc::proto::golem::worker::{
+    AgentTarget as ProtoAgentTarget, FileReadMode as ProtoFileReadMode, agent_target,
+};
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    GetAgentWalletRequest, GetFileContentsRequest, get_agent_wallet_response,
+    get_file_contents_response,
+};
 use golem_common::model::AgentStatus;
 use golem_common::model::RetryConfig;
 use golem_common::model::agent::{AgentFileSystemNode, AgentFileSystemNodeKind};
-use golem_common::model::filesystem::{FileReadError, FileReadHead, FileReadMode, FileReadSource};
+use golem_common::model::caller::Caller;
+use golem_common::model::filesystem::{
+    FileByteSelection, FileReadError, FileReadHead, FileReadMode, FileReadSource,
+};
 use golem_schema::model::CardId as SchemaCardId;
 use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
@@ -489,6 +500,109 @@ async fn assert_not_started(
         tip,
         "a read wrote to the oplog of {fork}"
     );
+    Ok(())
+}
+
+/// Whether the metadata of `agent` holds a pending update.
+async fn has_pending_update(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+) -> anyhow::Result<bool> {
+    Ok(executor
+        .get_worker_metadata(agent)
+        .await?
+        .updates
+        .iter()
+        .any(|update| matches!(update, UpdateRecord::PendingUpdate(_))))
+}
+
+/// Whether `error` is the `AgentNeverLive` refusal of `fork`.
+fn is_never_live_refusal(error: &anyhow::Error, fork: &OwnedAgentId) -> bool {
+    matches!(
+        error.downcast_ref::<WorkerExecutorError>(),
+        Some(WorkerExecutorError::AgentNeverLive { agent_id }) if *agent_id == fork.agent_id
+    )
+}
+
+/// The wallet cards of `agent`. A failed read gives the worker error as a typed error.
+async fn read_wallet(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let response = executor
+        .client
+        .clone()
+        .get_agent_wallet(GetAgentWalletRequest {
+            agent_id: Some(agent.agent_id.into()),
+            component_owner_account_id: Some(executor.context.account_id.into()),
+            environment_id: Some(agent.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(Caller::anonymous().into()),
+        })
+        .await?
+        .into_inner();
+    match response.result {
+        Some(get_agent_wallet_response::Result::Success(success)) => Ok(success.wallet_cards),
+        Some(get_agent_wallet_response::Result::Failure(error)) => Err(anyhow::Error::new(
+            WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+        )),
+        None => Err(anyhow!("the wallet read gave no result")),
+    }
+}
+
+/// Reads the file at `path` of `agent` in `Live` mode, as a file route of an HTTP API reads it,
+/// and gives the head of the response. A failed read gives the worker error as a typed error.
+async fn read_live_file(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    path: &str,
+) -> anyhow::Result<get_file_contents_response::Result> {
+    let mut stream = executor
+        .client
+        .clone()
+        .get_file_contents(GetFileContentsRequest {
+            target: Some(ProtoAgentTarget {
+                target: Some(agent_target::Target::Id(agent.agent_id.into())),
+            }),
+            component_id: None,
+            file_path: path.to_string(),
+            environment_id: Some(agent.environment_id.into()),
+            component_owner_account_id: Some(executor.context.account_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(Caller::anonymous().into()),
+            selection: Some(FileByteSelection::Full.into()),
+            mode: ProtoFileReadMode::Live as i32,
+        })
+        .await?
+        .into_inner();
+    match stream.message().await?.and_then(|message| message.result) {
+        Some(get_file_contents_response::Result::Failure(error)) => Err(anyhow::Error::new(
+            WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+        )),
+        Some(head) => Ok(head),
+        None => Err(anyhow!("the live read gave no result")),
+    }
+}
+
+/// Asserts that a listing, a `Live` mode file read and a wallet read of `fork` are refused with
+/// `AgentNeverLive`.
+async fn assert_inspections_refused(
+    executor: &TestWorkerExecutor,
+    fork: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    let listing = executor
+        .get_file_system_node(fork, "/")
+        .await
+        .expect_err("a never-live fork gives no listing");
+    assert!(is_never_live_refusal(&listing, fork), "{listing:#}");
+    let live = read_live_file(executor, fork, "/a.txt")
+        .await
+        .expect_err("a never-live fork has no live files");
+    assert!(is_never_live_refusal(&live, fork), "{live:#}");
+    let wallet = read_wallet(executor, fork)
+        .await
+        .expect_err("a never-live fork gives no wallet");
+    assert!(is_never_live_refusal(&wallet, fork), "{wallet:#}");
     Ok(())
 }
 
@@ -1082,6 +1196,107 @@ async fn an_unloaded_agent_lists_its_newest_snapshot_and_latest_loads_it(
         assert!(listed(&latest_nodes).contains(&a_txt), "{latest_nodes:?}");
         // The start of the listing with `latest` restores the snapshot.
         assert_eq!(store.restored_names(), vec![name]);
+        Ok(())
+    })
+    .await
+}
+
+/// A never-live fork refuses a listing, a `Live` mode file read and a wallet read with
+/// `AgentNeverLive`, and none of them starts it, also after a real executor restart.
+#[test]
+#[timeout("4m")]
+async fn a_never_live_fork_refuses_listings_live_reads_and_wallet_reads(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor =
+            start_with_overrides(deps, &context, without_snapshot_records(&store)).await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "never-live-inspections",
+            &[],
+        )
+        .await?;
+        agent.apply_all(&executor, &[write("a.txt")]).await?;
+        let fork = never_live_fork(&executor, &agent).await?;
+        let tip = crate::never_live::tip(&executor, &fork).await?;
+
+        assert_inspections_refused(&executor, &fork).await?;
+        assert_not_started(&executor, &fork, tip).await?;
+        let executor = executor.restart(Teardown::Release).await?;
+        assert_inspections_refused(&executor, &fork).await?;
+        assert_not_started(&executor, &fork, tip).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// A never-live fork with a queued automatic update starts only to apply that update, so no read
+/// starts it. A file read in either mode reads the snapshot that the start of the update would
+/// restore. The start of an automatic update to the current revision selects no snapshot record,
+/// so the read gives `FilesNotReconstructible`. A listing, a `Live` mode file read and a wallet read
+/// are refused with `AgentNeverLive`. The update stays pending.
+#[test]
+#[timeout("4m")]
+async fn no_read_starts_a_never_live_fork_with_a_pending_update(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            failing_without_retries(snapshotting(&store, CONFIRMATION_WAIT, None)),
+        )
+        .await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "never-live-pending-update",
+            &[],
+        )
+        .await?;
+        agent.apply_and_confirm(&executor, write("a.txt")).await?;
+        let fork = never_live_fork(&executor, &agent).await?;
+        let revision = executor
+            .get_worker_metadata(&fork)
+            .await?
+            .component_revision;
+        executor.auto_update_worker(&fork, revision, true).await?;
+        assert!(
+            has_pending_update(&executor, &fork).await?,
+            "the update of {fork} is not pending"
+        );
+        let tip = crate::never_live::tip(&executor, &fork).await?;
+
+        for latest in [false, true] {
+            let error = executor
+                .read_file(&fork, "/a.txt", latest)
+                .await
+                .expect_err("the start of the update restores no snapshot");
+            assert!(
+                error
+                    .to_string()
+                    .contains("FILE_READ_ERROR_FILES_NOT_RECONSTRUCTIBLE"),
+                "latest: {latest}: {error:#}"
+            );
+        }
+        assert_inspections_refused(&executor, &fork).await?;
+        assert_not_started(&executor, &fork, tip).await?;
+        assert!(
+            has_pending_update(&executor, &fork).await?,
+            "a read applied the update of {fork}"
+        );
         Ok(())
     })
     .await

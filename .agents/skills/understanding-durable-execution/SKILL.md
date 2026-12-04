@@ -1663,6 +1663,11 @@ recheck-and-stop for it. An activated automatic update, also to its current revi
 the history and writes one `SuccessfulUpdate` or `FailedUpdate`; an exited agent refuses it, and
 `disable_wakeup` only queues it. Ingress refuses new work and update dispatch refuses a manual
 update with `AgentNeverLive`, because a manual update runs the save hook as a live invocation.
+No management read starts it, also while an update is pending: a file read in `NewestSnapshot` or
+`Latest` mode reads the filesystem snapshot that `filesystem_snapshot_of_start` selects, as for a
+failed agent, or gives `FilesNotReconstructible` without one
+(`grpc/filesystem.rs::read_file_without_start`), and `get_existing_running` refuses a listing, a
+wallet read and a `Live` mode file read with `AgentNeverLive` before `start_if_needed`.
 Its replay cursor never publishes Live: settling
 ends in `ReplayTransitionPhase::Ended`, which releases the replay events, and every consumer of
 `FinishReplayToLive::Ended` stops with `InterruptKind::NeverLive`, which writes nothing. Ordinary
@@ -1675,8 +1680,8 @@ Native peer boundaries (P2 TCP connect, a native DNS lookup, a P3 HTTP send, an 
 transaction terminal, a quota throttle, whose `Resume` and suspension a recorded throttle
 reaches on replay) are refused before the native call. Stream maintenance, the oplog processors and the constructor
 re-enqueue do not run for a marked agent. Tests: `durable_host/never_live/mod.rs` and
-`tests/never_live.rs`, and the `*_load_hook*_replay*_on_a_never_live_fork` cases in
-`tests/filesystem_snapshots.rs`.
+`tests/never_live.rs`, the `*_load_hook*_replay*_on_a_never_live_fork` cases in
+`tests/filesystem_snapshots.rs`, and the never-live cases in `tests/filesystem_snapshots/file_reads.rs`.
 
 Lifecycle operations acquire the cached or persisted `Worker` through an existing-only path, so
 interrupt, delete, resume, update, revert, plugin changes, file reads and listings, wallet
