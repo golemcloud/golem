@@ -72,6 +72,7 @@ async fn build_sizes(ctx: &TestContext, preset: &str, force: bool) -> anyhow::Re
         "-P".into(),
         preset.into(),
         cmd::BUILD.into(),
+        "--gzip-size".into(),
         flag::FORMAT.into(),
         "json".into(),
     ];
@@ -98,7 +99,7 @@ async fn build_sizes(ctx: &TestContext, preset: &str, force: bool) -> anyhow::Re
             "build measured a different artifact"
         );
         ensure!(
-            row.gzip_bytes == golem_size_analysis::gzip::gzip_size(&bytes),
+            row.gzip_bytes == Some(golem_size_analysis::gzip::gzip_size(&bytes)),
             "build gzip differs from collector"
         );
     }
@@ -1652,6 +1653,10 @@ async fn sdk_fixtures(sdk: Sdk) {
                 ensure!(cached.components.iter().all(|row| row.delta_bytes == Some(0)), "cached build is not unchanged");
                 ensure!(first_build.components.len() == cached.components.len() && first_build.components.iter().zip(&cached.components).all(|(a,b)| a.component_name == b.component_name && a.raw_bytes == b.raw_bytes && a.gzip_bytes == b.gzip_bytes), "cached sizes differ");
                 if kind == FixtureKind::StarterAgent && preset == sdk.presets()[1] {
+                    let raw = command(&ctx, vec![flag::YES.into(), "-P".into(), preset.into(), cmd::BUILD.into(), flag::FORMAT.into(), "json".into()]).await?;
+                    let raw = raw.stdout_json::<BuildResult>();
+                    ensure!(raw.len() == 1, "expected one raw build summary");
+                    ensure!(raw[0].components.len() == cached.components.len() && raw[0].components.iter().zip(&cached.components).all(|(a,b)| a.component_name == b.component_name && a.raw_bytes == b.raw_bytes && a.gzip_bytes.is_none() && a.delta_bytes == Some(0)), "default report must omit cached gzip sizes and preserve raw sizes");
                     let alternate = sdk.presets()[0];
                     ensure!(build_sizes(&ctx, alternate, false).await?.components.iter().all(|row| row.delta_bytes.is_none()), "alternate preset inherited history");
                     // Go's debug build overwrites the release target; rebuild it before comparing sizes.

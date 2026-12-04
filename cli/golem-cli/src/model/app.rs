@@ -6526,7 +6526,7 @@ pub struct BuildComponentSize {
     pub component_name: ComponentName,
     pub preset: Vec<BuildPreset>,
     pub raw_bytes: u64,
-    pub gzip_bytes: u64,
+    pub gzip_bytes: Option<u64>,
     pub delta_bytes: Option<i64>,
 }
 
@@ -6583,12 +6583,15 @@ impl BuildResult {
             } else {
                 String::new()
             };
+            let gzip = row
+                .gzip_bytes
+                .map(|bytes| format!("  ({})", format_decimal_size(&bytes)))
+                .unwrap_or_default();
             writeln!(
                 text,
-                "  {}{preset}  {}  ({})  {change}",
+                "  {}{preset}  {}{gzip}  {change}",
                 row.component_name,
-                format_decimal_size(&row.raw_bytes),
-                format_decimal_size(&row.gzip_bytes)
+                format_decimal_size(&row.raw_bytes)
             )
             .unwrap();
         }

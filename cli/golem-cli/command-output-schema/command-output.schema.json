@@ -4489,7 +4489,11 @@
                 }
               },
               "rawBytes": { "type": "integer", "minimum": 0 },
-              "gzipBytes": { "type": "integer", "minimum": 0 },
+              "gzipBytes": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "description": "Gzip analysis size when --gzip-size is requested; null otherwise."
+              },
               "deltaBytes": {
                 "type": ["integer", "null"],
                 "description": "Raw-byte change since this component's previous successful explicit build with the same effective preset; null means new."

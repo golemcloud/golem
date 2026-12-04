@@ -519,7 +519,12 @@ impl AppCommandHandler {
                 .await?;
             let app_ctx = self.ctx.app_context_lock().await;
             let app_ctx = app_ctx.some_or_err()?;
-            crate::app::build::sizes::record(app_ctx.application(), &completed).await
+            crate::app::build::sizes::record(
+                app_ctx.application(),
+                &completed,
+                build_args.gzip_size,
+            )
+            .await
         }
         .await;
 

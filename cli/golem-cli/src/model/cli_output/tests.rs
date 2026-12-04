@@ -3736,7 +3736,7 @@ fn arb_build_result() -> OutputDocumentStrategy {
         "[a-z]{1,8}:[a-z]{1,8}",
         preset,
         any::<u64>(),
-        any::<u64>(),
+        prop::option::of(any::<u64>()),
         prop_oneof![Just(None), Just(Some(0)), any::<i64>().prop_map(Some)],
     )
         .prop_map(
