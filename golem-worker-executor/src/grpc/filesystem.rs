@@ -116,15 +116,18 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         }
     }
 
-    /// Reads the file of an unloaded or failed agent in `mode` without a start: from the
-    /// filesystem snapshot that a start restores now, which is not the agent's live files. A read
-    /// in `NewestSnapshot` mode does this for an agent that can run, and a read in either mode for
-    /// an agent that failed or exited, which gives `FilesNotReconstructible` without a snapshot.
-    /// `None` leaves the read to the live files, which a start loads: the agent is starting, it is
-    /// loaded and has not failed, it is ephemeral or reserved, it can run and has no snapshot to
-    /// read, or it is never-live, which the start refuses. A failed agent can stay loaded, but its instance refuses all work. As a start does,
-    /// the read skips a periodic record whose snapshot the store cannot restore and selects again;
-    /// the skip holds for this read only.
+    /// Reads the file of an unloaded agent or of an agent that cannot run in `mode` without a
+    /// start: from the filesystem snapshot that a start restores now, which is not the agent's live
+    /// files. A read in `NewestSnapshot` mode does this for an unloaded agent that can run, and a
+    /// read in either mode for an agent that cannot run, which gives `FilesNotReconstructible`
+    /// without a snapshot. An agent cannot run when it failed or exited, or when it is never-live:
+    /// a never-live agent starts only for a pending update and never goes live, so its read never
+    /// takes the live path, also while it is loaded or starting for its update. `None` leaves the
+    /// read to the live files, which a start loads: the agent can run, and it is starting, it is
+    /// loaded, it is ephemeral or reserved, or it has no snapshot to read. A failed agent can stay
+    /// loaded, but its instance refuses all work. As a start does, the read skips a periodic record
+    /// whose snapshot the store cannot restore and selects again; the skip holds for this read
+    /// only.
     async fn read_file_without_start(
         &self,
         request: &GetFileContentsRequest,
@@ -140,6 +143,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         }
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         if let Some(worker) = self.ensure_not_being_deleted(&owned_agent_id).await?
+            && !worker.never_live()
             && (worker.pending_startup_attempt().is_some()
                 || (worker.is_loaded().await
                     && !has_failed(
@@ -176,10 +180,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         .await?;
         let status =
             Self::not_found_if_deleting(&worker, worker.try_get_last_known_status().await).await?;
-        let failed = has_failed(status.status);
-        if status.never_live
-            || worker.pending_startup_attempt().is_some()
-            || (!failed && (mode == FileReadMode::Latest || worker.is_loaded().await))
+        let cannot_run = status.never_live || has_failed(status.status);
+        if !status.never_live
+            && (worker.pending_startup_attempt().is_some()
+                || (!cannot_run && (mode == FileReadMode::Latest || worker.is_loaded().await)))
         {
             return Ok(None);
         }
@@ -193,7 +197,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             )
             .await?;
             let Some(snapshot) = snapshot else {
-                return Ok(failed.then_some(Err(FileReadError::FilesNotReconstructible)));
+                return Ok(cannot_run.then_some(Err(FileReadError::FilesNotReconstructible)));
             };
             let result = self
                 .active_agents()

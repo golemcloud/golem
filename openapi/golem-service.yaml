@@ -1343,7 +1343,8 @@ paths:
         filesystem snapshot, as a recovery of the agent restores it, without a start of the agent.
         An unloaded agent without a snapshot is loaded and gives its live file. A failed agent
         without a snapshot gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. With `latest`, an agent that can
-        run is loaded and gives its live file. The `Golem-File-Source` header is `live` or
+        run is loaded and gives its live file. A never-live agent cannot run, so it reads like a
+        failed agent in both modes, without a start. The `Golem-File-Source` header is `live` or
         `snapshot`; for `snapshot`, the `Golem-File-Snapshot-Index` header is the oplog index of
         the snapshot.
       operationId: get_file_content
