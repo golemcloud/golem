@@ -28,6 +28,7 @@ mod permissions;
 mod plugins;
 mod quota;
 mod rich_types;
+mod timeline;
 mod worker;
 
 #[cfg(unix)]
