@@ -355,14 +355,17 @@ fn check_invocations(
     assert_eq!(
         steps(invocations.waiting),
         [
+            "pending add_when_released",
             "started add_when_released",
             "wait golem::api::get_promise_result",
             "finished",
+            "settled",
         ]
     );
     assert_eq!(
         steps(invocations.leaving),
         [
+            "pending leave_waiter",
             "started leave_waiter",
             "finished",
             "wait clocks::monotonic-clock::wait-for",
@@ -371,7 +374,12 @@ fn check_invocations(
     );
     assert_eq!(
         steps(invocations.waking),
-        ["started wake_waiters", "finished"]
+        [
+            "pending wake_waiters",
+            "started wake_waiters",
+            "finished",
+            "settled",
+        ]
     );
     assert_eq!(
         steps(invocations.cancelled),
