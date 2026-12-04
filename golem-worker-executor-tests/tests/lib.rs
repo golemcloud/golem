@@ -496,6 +496,12 @@ test_component!(
     "scala:static-config"
 );
 test_component!(
+    agent_config_moonbit,
+    "agent_config_moonbit",
+    "golem_it_agent_config_moonbit",
+    "golem-it:agent-config-moonbit"
+);
+test_component!(
     http_tests,
     "http_tests",
     "golem_it_http_tests_release",

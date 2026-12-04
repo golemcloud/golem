@@ -69,7 +69,7 @@ function numberRestrictions(schema: any): NumericRestrictions | undefined {
     unit: undefined,
   };
 }
-import { registerSchemaWalker } from './adapter';
+import { registerSchemaWalker } from './registry';
 
 interface NormalizedDef {
   kind: string;
@@ -196,7 +196,68 @@ function leaf(
   return { graph: { defs: new Map(), root }, toValue, fromValue };
 }
 
-const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
+function validateConfigContainer(schema: any, value: unknown): void {
+  const payload = { value, issues: [] };
+  if (schema._def?.effect?.type === 'refinement') {
+    const result = schema._def.effect.refinement(value, {
+      addIssue: () => {
+        throw new TypeError('Invalid static config default');
+      },
+      path: [],
+    });
+    if (result instanceof Promise) {
+      void result.catch(() => {});
+      throw new TypeError('Static config defaults cannot use asynchronous validation');
+    }
+  }
+  for (const check of schema._zod?.def.checks ?? []) {
+    if (check._zod.def.check === 'overwrite')
+      throw new TypeError('Static config defaults cannot use Zod overwrites');
+    if (check._zod.def.when && !check._zod.def.when(payload)) continue;
+    const result = check._zod.check(payload);
+    if (result instanceof Promise) {
+      void result.catch(() => {});
+      throw new TypeError('Static config defaults cannot use asynchronous validation');
+    }
+    if (payload.issues.length > 0) throw new TypeError('Invalid static config default');
+  }
+  if (!schema._zod && Array.isArray(value)) {
+    const def = schema._def;
+    if (
+      (def.minLength && value.length < def.minLength.value) ||
+      (def.maxLength && value.length > def.maxLength.value) ||
+      (def.exactLength && value.length !== def.exactLength.value)
+    )
+      throw new TypeError('Invalid static config default');
+  }
+}
+
+function rejectConfigTransformations(schema: any): void {
+  const def = schema._zod?.def ?? schema._def;
+  for (const check of def.checks ?? []) {
+    if (
+      check._zod?.def.check === 'overwrite' ||
+      ['trim', 'toLowerCase', 'toUpperCase'].includes(check.kind)
+    ) {
+      throw new TypeError('Static config cannot use Zod transformations or overwrites');
+    }
+  }
+}
+
+const zodWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
+  const validateContainer = context?.config
+    ? (value: unknown) => validateConfigContainer(schema, value)
+    : undefined;
+  const withWrapperChecks = (codec: SchemaCodec): SchemaCodec => {
+    if (!validateContainer || (!codec.validateConfigContainer && !codec.resolveRef)) return codec;
+    return {
+      ...codec,
+      validateConfigContainer: (value) => {
+        codec.validateConfigContainer?.(value);
+        validateContainer(value);
+      },
+    };
+  };
   const {
     kind,
     inner,
@@ -212,21 +273,38 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
     getter,
   } = normalize(schema);
 
+  if (
+    context?.config &&
+    (['default', 'prefault', 'catch', 'pipe'].includes(kind) ||
+      (kind === 'effects' && (schema as any)._def?.effect?.type !== 'refinement'))
+  ) {
+    throw new TypeError(
+      `Cannot extract Zod ${kind} as static config; use s.default(schema, JSON data)`,
+    );
+  }
+
+  if (context?.config) rejectConfigTransformations(schema);
+
   if (kind === 'lazy') {
     // `z.lazy(() => S)` defers to its (stable) inner schema. Recursion is handled
     // by the cycle-aware `recurse`: a self-reference resolves to the same schema
     // object and closes to a `ref`.
     if (typeof getter !== 'function') throw new Error('Zod lazy schema has no getter thunk');
-    return recurse(getter());
+    return withWrapperChecks(recurse(getter()));
   }
 
   if (OPTIONAL.has(kind)) {
     let mode = kind as 'optional' | 'nullable' | 'nullish';
     let valueSchema = inner;
     let nested = normalize(valueSchema);
+    const wrappers = context?.config ? [{ schema, kind }] : [];
     // Zod represents nullish values with adjacent optional/nullable wrappers,
     // not distinct nested option states.
     while (OPTIONAL.has(nested.kind)) {
+      if (context?.config) {
+        rejectConfigTransformations(valueSchema);
+        wrappers.push({ schema: valueSchema, kind: nested.kind });
+      }
       if (nested.kind !== kind) mode = 'nullish';
       valueSchema = nested.inner;
       nested = normalize(valueSchema);
@@ -239,6 +317,17 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
       ((value === null || value === undefined) && innerCodec.graph.root.body.tag !== 'option');
     const optionCodec: SchemaCodec = {
       graph: { defs: innerCodec.graph.defs, root },
+      validateConfigContainer: context?.config
+        ? (value) => {
+            let last = 0;
+            while (
+              last + 1 < wrappers.length &&
+              value !== (wrappers[last].kind === 'nullable' ? null : undefined)
+            )
+              last++;
+            for (; last >= 0; last--) validateConfigContainer(wrappers[last].schema, value);
+          }
+        : undefined,
       optionKind: mode,
       optionInner: innerCodec,
       toValue: (value) =>
@@ -260,7 +349,7 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
   }
 
   if (TRANSPARENT.has(kind)) {
-    return recurse(inner);
+    return withWrapperChecks(recurse(inner));
   }
 
   switch (kind) {
@@ -303,6 +392,7 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
       const elemCodec = recurse(element);
       return {
         graph: { defs: elemCodec.graph.defs, root: t.list(elemCodec.graph.root) },
+        validateConfigContainer: validateContainer,
         listItem: elemCodec,
         toValue: (value) => v.list((value as unknown[]).map((e) => elemCodec.toValue(e))),
         fromValue: (sv) =>
@@ -317,6 +407,7 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
       const defs = mergeGraphDefs(fieldCodecs.map((f) => f.codec.graph));
       return {
         graph: { defs, root: t.record(fields) },
+        validateConfigContainer: validateContainer,
         toValue: (value) =>
           v.record(fieldCodecs.map((f) => f.codec.toValue(readDeclaredField(value, f.name)))),
         fromValue: (sv) => {
@@ -334,6 +425,7 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
       const defs = mergeGraphDefs(itemCodecs.map((c) => c.graph));
       return {
         graph: { defs, root: t.tuple(itemCodecs.map((c) => c.graph.root)) },
+        validateConfigContainer: validateContainer,
         tupleItems: itemCodecs,
         toValue: (value) => v.tuple((value as unknown[]).map((e, i) => itemCodecs[i].toValue(e))),
         fromValue: (sv) =>
@@ -405,6 +497,7 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
         mapKind: 'record',
         mapKey: keyCodec,
         mapValue: valCodec,
+        validateConfigContainer: validateContainer,
         toValue: (value) =>
           v.map(
             Object.entries(value as Record<string, unknown>).map(([k, val]) => ({
@@ -431,6 +524,7 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
         mapKind: 'map',
         mapKey: keyCodec,
         mapValue: valCodec,
+        validateConfigContainer: validateContainer,
         toValue: (value) =>
           v.map(
             Array.from((value as Map<unknown, unknown>).entries()).map(([k, val]) => ({
@@ -479,6 +573,7 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
           ),
         ),
         discriminator,
+        validateContainer,
       );
     }
     default:

@@ -314,12 +314,14 @@ RPC overrides.
 
 ```ts
 import { Effect, Redacted, Schema } from "effect"
-import { defineAgent, defineConfig, method } from "@golemcloud/effect-golem"
+import { Config, defineAgent, defineConfig, method } from "@golemcloud/effect-golem"
 
 class ServiceConfig extends defineConfig("Service.Config", {
-  endpoint: Schema.String,
+  endpoint: Config.static(Schema.String, { defaultValue: "https://example.test" }),
   apiKey: Schema.Redacted(Schema.String),
-  tuning: Schema.Struct({ retries: Schema.Number }),
+  tuning: Config.static(Schema.Struct({ retries: Schema.Number }), {
+    defaultValue: { retries: 2 },
+  }),
 }) {}
 
 const Service = defineAgent({
@@ -355,7 +357,40 @@ yield *
   )
 ```
 
-Config is never stored in snapshots. Restoration reads current host values.
+`Config.static(schema, { defaultValue })` declares one whole static value. Its record fields do not
+become config path segments. The SDK exports the default as canonical schema JSON in the agent
+metadata. The host fills missing settings below deployment and creation values. Invalid supplied
+values and broken catalog selectors fail; reads never fall back to the code default. Omit the
+options to declare no default. An explicit null default is distinct from no default. Defaults must
+be schema-valid data, with no capabilities, nonliteral constructor defaults or transformations.
+Literal constructor defaults, including `Schema.TaggedStruct` tags, are allowed but never run or
+exported as portable defaults. Supplied values must still contain the required tag.
+The SDK projects config fields, Enum/Variant case names and union discriminator fields to
+lowerCamelCase in metadata, examples, defaults and creation values. Native service properties and method schemas retain their names.
+This also changes ordinary local and secret config paths, including `api_key` to `apiKey`.
+Colliding names and reserved `$` fields are rejected. Recursive records and optional tuple
+positions retain their shape. Catalog paths are exact and are not recased by the SDK.
+
+`defineConfig` returns an explicit Context service and a `.layer`. Setting an agent's `config`
+provides that service during initialization, invocation and snapshot hooks. User Layers can depend
+on it normally; `.layer` can also construct the service from the provided config and secret hosts,
+without an SDK owner token.
+Non-secret leaves, including `Config.static` values, cache their first read within that
+service. The dispatcher supplies a fresh service for each invocation; retaining a service also
+retains its cached values, including through a retained Layer. Secret reads remain fresh.
+Values saved by application code remain application state.
+
+Config is never stored in SDK snapshots. Restoration obtains the host's recorded owner capture,
+not a new SDK-local evaluation of defaults.
+
+The focused real guest in `test-components/permissions-effect/src/static-config.ts` declares
+the common config corpus's reference schema. Its `read` method returns canonical JSON (the choice
+is a string, not Rust's enum wrapper). Build it with the repository's targeted test-component
+workflow after refreshing the SDK template. Creation overrides can supply
+`{ settings: { label: "creation", count: 59 } }` through the typed client's `config` option.
+With those overrides, `read` returns
+`{"settings":{"label":"creation","count":59},"choice":"selected:value","slots":[null,7,"retained"],"omitted":null}`.
+Building this component alone does not verify deployment, host resolution or executor reconstruction.
 
 ## Snapshots and restoration
 

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import * as valibot from 'valibot';
 import { type } from 'arktype';
+import { compileConfig } from '../src/config';
 import { KeyValue, s } from '../src/schema/markers';
 import { Result } from '../src/host/result';
 import {
@@ -469,9 +470,10 @@ describe.each(['Zod', 'Valibot', 'ArkType'])('%s native type/value corpus', (ven
     expect(Object.values(unsupported).every((reason) => reason.length > 0)).toBe(true);
   });
 
-  describe('schema consumer', () => {
+  describe.each(['schema', 'config'])('%s consumer', (consumer) => {
     const declarations = new Map(
       Object.entries(authored).map(([name, schema]) => {
+        if (consumer === 'config') return [name, compileConfig({ setting: schema })[0]];
         const codec = compileSchema(schema);
         return [name, { graph: codec.graph, codec }];
       }),
@@ -519,7 +521,10 @@ describe.each(['Zod', 'Valibot', 'ArkType'])('%s native type/value corpus', (ven
         expect(codec.fromValue(schemaValueFromWit(schemaValueToWit(encoded)))).toEqual(native);
         for (const peer of ['Zod', 'Valibot', 'ArkType']) {
           const schema = schemas(peer)[row.type];
-          const target = compileSchema(schema);
+          const target =
+            consumer === 'config'
+              ? compileConfig({ setting: schema })[0].codec
+              : compileSchema(schema);
           const transferred = new SchemaRef(target.graph).packJson(json);
           expect(target.fromValue(schemaValueFromWit(schemaValueToWit(transferred)))).toEqual(
             native,

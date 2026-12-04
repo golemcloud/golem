@@ -7,7 +7,7 @@ rust_test_apps=("tool-streaming" "agent-initializer" "external-durable-streams" 
 ts_test_apps=("agent-constructor-parameter-echo" "agent-promise" "agent-sdk-ts" "agent-self-rpc" "agent-rpc" "tool-streaming-ts" "git-network-probe" "fault-matrix-ts")
 effect_test_apps=("tool-streaming-effect" "snapshot-sqlite-effect" "permissions-effect" "http-update-effect" "custom-durability-effect" "fault-matrix-effect")
 scala_test_apps=("tool-streaming-scala" "fault-matrix-scala" "static-config-scala")
-moonbit_test_apps=("tool-streaming-moonbit" "tool-streaming-moonbit-lifecycle-gol40" "agent-sdk-moonbit" "fault-matrix-moonbit")
+moonbit_test_apps=("tool-streaming-moonbit" "tool-streaming-moonbit-lifecycle-gol40" "agent-sdk-moonbit" "agent-config-moonbit" "fault-matrix-moonbit")
 go_test_apps=("agent-sdk-go" "agent-rpc-go" "tool-streaming-go" "fault-matrix-go")
 benchmark_apps=("benchmarks")
 
@@ -455,6 +455,9 @@ build_sdk_apps() {
           "$GOLEM_CLI" --preset release-gc build --yes --skip-check
           "$GOLEM_CLI" --preset release-gc exec copy
           test -s ../golem_it_agent_sdk_moonbit_gc.wasm
+          ;;
+        agent-config-moonbit)
+          test -s ../golem_it_agent_config_moonbit.wasm
           ;;
         fault-matrix-moonbit)
           test -s ../golem_it_fault_matrix_moonbit.wasm

@@ -155,6 +155,10 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(
+    #[tagged_as("agent_config_moonbit")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
     #[tagged_as("host_api_tests")]
     PrecompiledComponent
 );
@@ -2029,6 +2033,17 @@ async fn scala_static_config_defaults_and_creation_overrides_survive_reconstruct
     Ok(())
 }
 
+#[test]
+#[timeout("120s")]
+async fn moonbit_static_config_defaults_and_creation_overrides_survive_reconstruction(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_config_moonbit")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_static_config_reconstruction(last_unique_id, deps, component).await
+}
+
 async fn check_static_config_reconstruction(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -2095,18 +2110,7 @@ async fn check_static_config_reconstruction(
         );
     }
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    for entry in &oplog {
-        if let PublicOplogEntry::Start(_) = &entry.entry {
-            assert!(
-                oplog.iter().any(|terminal| matches!(
-                    &terminal.entry,
-                    PublicOplogEntry::End(end) if end.start_index == entry.oplog_index
-                )),
-                "config call at {} must have its recorded result",
-                entry.oplog_index
-            );
-        }
-    }
+    OplogShape::of(&oplog).assert_settled();
     assert_eq!(
         oplog
             .iter()
@@ -2114,6 +2118,128 @@ async fn check_static_config_reconstruction(
             .count(),
         3,
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("300s")]
+async fn rust_static_corpus_values_survive_reconstruction(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+
+    let corpus: Value =
+        serde_json::from_str(include_str!("../../test-data/config-conformance/v1.json"))?;
+    let mut executed = 0;
+    for case in corpus["staticCases"].as_array().unwrap() {
+        // The CLI corpus runner owns manifest and catalog rejection, before owner creation.
+        if case.get("error").is_some() {
+            continue;
+        }
+        let agent_type = match case["schema"].as_str().unwrap() {
+            "reference" => "StaticDefaultsAgent",
+            "recordUnion" => "StaticDeliveryAgent",
+            "recursive" => "StaticRecursiveAgent",
+            "canonicalName" => "StaticNamedAgent",
+            "required" => "StaticRequiredAgent",
+            "optionalDefault" => "StaticOptionalAgent",
+            "emptyValues" => "StaticEmptyAgent",
+            other => anyhow::bail!("uncovered static schema {other}"),
+        };
+        let id = case["id"].as_str().unwrap();
+        let layers = case["layers"].as_array().unwrap();
+        let mut fills = Vec::new();
+        for (name, value) in case["expected"].as_object().unwrap() {
+            // Supply independently resolved values; leave absent fields to metadata defaults.
+            if !layers.iter().any(|layer| layer.get(name).is_some()) {
+                continue;
+            }
+            fills.push(AgentConfigEntryDto {
+                path: vec![name.clone()],
+                value: value.clone().into(),
+            });
+        }
+        let mut expected = case["expected"].clone();
+        if case["schema"] == "reference" {
+            let choice = expected["choice"].as_str().unwrap().to_string();
+            let tag = if choice.starts_with("selected:") {
+                "Text"
+            } else {
+                assert!(choice.starts_with("other:"));
+                "Other"
+            };
+            expected["choice"] = json!({tag: choice});
+        }
+        for mode in ["deployment", "creation"] {
+            let context = TestContext::new(last_unique_id);
+            let executor = start(deps, &context).await?;
+            let component = executor
+                .component_dep(&context.default_environment_id, agent_sdk_rust)
+                .with_agent_config(
+                    agent_type,
+                    if mode == "deployment" {
+                        fills.clone()
+                    } else {
+                        vec![]
+                    },
+                )
+                .store()
+                .await?;
+            let agent_id = agent_key!(agent_type, format!("{id}-{mode}"));
+            let worker_id = executor
+                .start_agent_with(
+                    &component.id,
+                    agent_id.clone(),
+                    HashMap::new(),
+                    if mode == "creation" {
+                        fills.clone()
+                    } else {
+                        vec![]
+                    },
+                )
+                .await?;
+            let actual = executor
+                .invoke_and_await_agent(&component, &agent_id, "read", data_value!())
+                .await?
+                .into_typed::<String>()?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&actual)?,
+                expected,
+                "{id}/{mode}"
+            );
+            executor.shutdown_and_wait_for_invocation_loops().await?;
+            drop(executor);
+            let executor = start(deps, &context).await?;
+            let actual = executor
+                .invoke_and_await_agent(&component, &agent_id, "read", data_value!())
+                .await?
+                .into_typed::<String>()?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&actual)?,
+                expected,
+                "{id}/{mode}/reconstructed"
+            );
+            let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+            OplogShape::of(&oplog).assert_settled();
+            assert_eq!(
+                oplog
+                    .iter()
+                    .filter(|entry| matches!(
+                        &entry.entry,
+                        PublicOplogEntry::AgentInvocationFinished(_)
+                    ))
+                    .count(),
+                3,
+                "{id}/{mode}: constructor and two reads must finish"
+            );
+            executor.shutdown_and_wait_for_invocation_loops().await?;
+            executed += 1;
+        }
+    }
+    assert_eq!(executed, 22);
     Ok(())
 }
 
