@@ -1423,7 +1423,11 @@ impl TestDsl for TestWorkerExecutor {
                     }
                 }
                 Some(workerexecutor::v1::get_file_contents_response::Result::Failure(err)) => {
-                    return Err(anyhow!("Error from get_file_contents: {err:?}"));
+                    let message = format!("Error from get_file_contents: {err:?}");
+                    return Err(anyhow::Error::new(
+                        WorkerExecutorError::try_from(err).map_err(anyhow::Error::msg)?,
+                    )
+                    .context(message));
                 }
                 Some(workerexecutor::v1::get_file_contents_response::Result::ReadFailure(err)) => {
                     let err = golem_api_grpc::proto::golem::worker::FileReadError::try_from(err)?;
