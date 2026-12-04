@@ -4468,7 +4468,8 @@
       "x-golem-command": "build",
       "required": [
         "$type",
-        "built"
+        "built",
+        "components"
       ],
       "properties": {
         "$type": {
@@ -4476,6 +4477,41 @@
         },
         "built": {
           "type": "boolean"
+        },
+        "components": {
+          "type": "array",
+          "description": "Final artifacts in component-name order. Empty for commands without the build step.",
+          "items": {
+            "type": "object",
+            "required": ["componentName", "preset", "rawBytes", "gzipBytes", "deltaBytes"],
+            "properties": {
+              "componentName": { "type": "string" },
+              "preset": {
+                "type": "array",
+                "description": "Applied custom preset layers and ordered selections. Empty means no custom preset.",
+                "items": {
+                  "type": "object",
+                  "required": ["layer", "selections"],
+                  "properties": {
+                    "layer": { "type": "string" },
+                    "selections": { "type": "array", "items": { "type": "string" } }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "rawBytes": { "type": "integer", "minimum": 0 },
+              "gzipBytes": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "description": "Gzip analysis size when --gzip-size is requested; null otherwise."
+              },
+              "deltaBytes": {
+                "type": ["integer", "null"],
+                "description": "Raw-byte change since this component's previous successful explicit build with the same effective preset; null means new."
+              }
+            },
+            "additionalProperties": false
+          }
         }
       },
       "additionalProperties": false
@@ -4566,6 +4602,29 @@
       },
       "additionalProperties": false
     },
+    "ComponentUploadSize": {
+      "type": "object",
+      "description": "Raw artifact bytes selected for staging a component. Counts any selected Wasm, including resends triggered by package metadata, and uncompressed contents of the selected provision files across all scopes. Files are deduplicated by source URL within the archive. Does not count JSON request metadata, ZIP framing or transport overhead.",
+      "required": ["wasmBytes", "fileBytes"],
+      "properties": {
+        "wasmBytes": { "type": "integer", "minimum": 0 },
+        "fileBytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "UploadSizes": {
+      "type": "object",
+      "description": "Staging-relative raw artifact sizes. Only components with a selected Wasm or files upload appear, including uploads of empty files. The total is zero when staging is skipped or there are no component artifacts to upload.",
+      "required": ["components", "totalBytes"],
+      "properties": {
+        "components": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/ComponentUploadSize" }
+        },
+        "totalBytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
     "deploy.plan": {
       "type": "object",
       "description": "May be emitted by `golem deploy` when planning includes deployment or environment setup changes. Other deploy output documents may also appear in the same command run.",
@@ -4575,7 +4634,8 @@
         "$type",
         "deploymentDiff",
         "environmentSetup",
-        "toolPublications"
+        "toolPublications",
+        "uploadSizes"
       ],
       "properties": {
         "$type": {
@@ -4586,6 +4646,9 @@
         },
         "toolPublications": {
           "$ref": "#/definitions/ToolPublicationPlan"
+        },
+        "uploadSizes": {
+          "$ref": "#/definitions/UploadSizes"
         },
         "environmentSetup": {
           "oneOf": [
@@ -7789,7 +7852,7 @@
     },
     "PublicEntityInvocation": {
       "type": "object",
-      "required": ["entity", "startIndex", "callMode", "operation"],
+      "required": ["entity", "startIndex", "callMode", "operation", "envOverlay"],
       "properties": {
         "entity": { "$ref": "#/definitions/PublicAgentEntity" },
         "startIndex": { "type": "integer", "minimum": 1 },
@@ -7797,6 +7860,13 @@
         "operation": {
           "oneOf": [
             { "$ref": "#/definitions/PublicEntityInvocationOperation" },
+            { "type": "null" }
+          ]
+        },
+        "envOverlay": {
+          "description": "Environment variables the starter of the invocation supplied; null when it supplied none.",
+          "oneOf": [
+            { "type": "object", "additionalProperties": { "type": "string" } },
             { "type": "null" }
           ]
         }
