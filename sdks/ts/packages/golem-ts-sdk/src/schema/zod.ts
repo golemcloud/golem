@@ -33,7 +33,7 @@ import {
 } from '../internal/schema-model';
 import { SchemaCodec, SchemaWalker } from './codec';
 import { StandardSchemaV1 } from './standardSchema';
-import { buildUnionVariantCodec, matchesStandard } from './union';
+import { buildUnionVariantCodec, standardMemberPicker } from './union';
 
 const F64_BITS_VIEW = new DataView(new ArrayBuffer(8));
 function f64Bits(x: number): bigint {
@@ -71,7 +71,7 @@ function numberRestrictions(schema: any): NumericRestrictions | undefined {
     unit: undefined,
   };
 }
-import { registerSchemaWalker } from './adapter';
+import { noteObjectKeepingUnknownKeys, registerSchemaWalker } from './adapter';
 
 interface NormalizedDef {
   kind: string;
@@ -180,6 +180,17 @@ function normalize(schema: any): NormalizedDef {
     };
   }
   throw new Error('Unrecognised Zod schema shape (expected Zod v3 or v4 internals)');
+}
+
+/** Whether a Zod (v3 or v4) object schema keeps keys that its shape does not declare. */
+function keepsUnknownKeys(schema: any): boolean {
+  const v4Catchall = schema?._zod?.def?.catchall;
+  if (v4Catchall !== undefined) return v4Catchall?._zod?.def?.type !== 'never';
+  const v3 = schema?._def;
+  return (
+    v3?.unknownKeys === 'passthrough' ||
+    (v3?.catchall !== undefined && v3.catchall?._def?.typeName !== 'ZodNever')
+  );
 }
 
 /** Wrappers that pass through their inner schema unchanged. */
@@ -300,6 +311,7 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
     }
     case 'object': {
       if (!shape) throw new Error('Zod object schema has no shape');
+      if (keepsUnknownKeys(schema)) noteObjectKeepingUnknownKeys();
       const keys = Object.keys(shape); // declaration order = authoritative field order
       const fieldCodecs = keys.map((k) => ({ name: k, codec: recurse(shape[k]) }));
       const fields: NamedFieldType[] = fieldCodecs.map((f) => field(f.name, f.codec.graph.root));
@@ -474,14 +486,14 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
     }
     case 'union': {
       // Plain (non-discriminated) union → WIT `variant` with auto-named cases
-      // `case0..caseN-1`. Decode by `caseIndex`; encode disambiguates by running
-      // each member's own `~standard.validate` in declaration order.
+      // `case0..caseN-1`. Decode by `caseIndex`; encode disambiguates in
+      // declaration order (see `standardMemberPicker`).
       const opts = (options ?? []) as StandardSchemaV1[];
       if (opts.length === 0) throw new Error('z.union(...) has no members');
       const memberCodecs = opts.map((o) => recurse(o));
       return buildUnionVariantCodec(
         memberCodecs,
-        (value) => opts.findIndex((o) => matchesStandard(o, value)),
+        standardMemberPicker(opts, memberCodecs),
         'z.union',
       );
     }

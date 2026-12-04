@@ -6,6 +6,10 @@ import {
   "golemcloud/golem_sdk/schema_model" @model,
 }
 
+import {
+  "moonbitlang/core/json",
+} for "wbtest"
+
 supported_targets = "+wasm+wasm-gc"
 
 warnings = "-79"

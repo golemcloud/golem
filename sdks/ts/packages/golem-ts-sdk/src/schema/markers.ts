@@ -199,6 +199,49 @@ export function isMarkerSchema(value: unknown): value is MarkerSchema<unknown, M
   );
 }
 
+/**
+ * The child schema of a lazy schema: the result of the thunk that a Zod v4
+ * definition (`type: 'lazy'`), a Zod v3 definition (`typeName: 'ZodLazy'`) or a
+ * Valibot schema (`type: 'lazy'`) keeps on `getter`. The walkers call the same
+ * thunk; a Valibot thunk ignores its input for a schema definition.
+ */
+function lazyChild(value: object): unknown {
+  const node = value as { type?: unknown; typeName?: unknown; getter?: unknown };
+  if (typeof node.getter !== 'function') return undefined;
+  if (node.type !== 'lazy' && node.typeName !== 'ZodLazy') return undefined;
+  try {
+    return (node.getter as (input: unknown) => unknown)(undefined);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether an SDK marker is reachable from `schema` through its own properties
+ * and the thunks of lazy schemas. It does not depend on the order in which a
+ * walker visits the fields.
+ */
+export function containsMarker(schema: unknown): boolean {
+  const seen = new WeakSet<object>();
+  const pending: unknown[] = [schema];
+  while (pending.length > 0) {
+    const value = pending.pop();
+    if (value === null || typeof value !== 'object' || seen.has(value)) continue;
+    seen.add(value);
+    if (isMarkerSchema(value)) return true;
+    const lazy = lazyChild(value);
+    if (lazy !== undefined) pending.push(lazy);
+    for (const key of Object.keys(value)) {
+      try {
+        pending.push((value as Record<string, unknown>)[key]);
+      } catch {
+        // A throwing getter holds no marker that the walker could compile.
+      }
+    }
+  }
+  return false;
+}
+
 // ============================================================
 // Marker construction helpers
 // ============================================================

@@ -9,11 +9,19 @@ import { z } from 'zod';
 import { defineAgent } from '../src/defineAgent';
 import { method } from '../src/method';
 import { AgentInitiatorRegistry } from '../src/internal/registry/agentInitiatorRegistry';
-import { schemaValueToWit, v } from '../src/internal/schema-model';
+import { AgentTypeRegistry } from '../src/internal/registry/agentTypeRegistry';
+import {
+  schemaValueFromWit,
+  schemaValueToWit,
+  v,
+  type SchemaValue,
+} from '../src/internal/schema-model';
 import type { ResolvedAgent, SnapshotTransport } from '../src/internal/resolvedAgent';
 import type { SnapshotDatabases } from '../src/internal/databaseSnapshot';
 import { selectSelfAgent, SELF_AGENT_ID } from './selfAgentTestSupport';
 import { anonymousContext } from './callerTestSupport';
+import { PrincipalRef } from '../src/caller';
+import { s } from '../src/schema/markers';
 
 type Resolved = ResolvedAgent;
 
@@ -280,6 +288,423 @@ defineAgent({
 });
 
 describe('snapshot — typed state', () => {
+  it('restores state-held PrincipalRef values without converting ordinary records', async () => {
+    const original = new PrincipalRef('https://login.example/', 'Subject-1');
+    const other = new PrincipalRef('https://other.example/', 'Subject-2');
+    const name = 'PrincipalSnapshot';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({
+          creator: s.principalRef(),
+          nested: z.object({ approver: s.principalRef() }),
+          ordinary: z.object({ issuer: z.string(), subject: z.string() }),
+        }),
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    }).implement({
+      init: () => ({
+        creator: original,
+        nested: { approver: other },
+        ordinary: { issuer: 'https://login.example/', subject: 'Subject-1' },
+      }),
+      methods: {
+        check() {
+          expect(this.creator).toBeInstanceOf(PrincipalRef);
+          expect(this.creator.equals(new PrincipalRef('https://login.example/', 'Subject-1'))).toBe(
+            true,
+          );
+          expect(this.creator.equals(new PrincipalRef('https://login.example', 'Subject-1'))).toBe(
+            false,
+          );
+          expect(this.creator.equals(new PrincipalRef('https://login.example/', 'subject-1'))).toBe(
+            false,
+          );
+          expect(this.nested.approver).toBeInstanceOf(PrincipalRef);
+          expect(this.nested.approver.equals(other)).toBe(true);
+          expect(Object.getPrototypeOf(this.ordinary)).toBe(Object.prototype);
+        },
+      },
+    });
+    const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+    expect(jsonOf(snapshot.data)).toEqual({
+      creator: { issuer: 'https://login.example/', subject: 'Subject-1' },
+      nested: {
+        approver: { issuer: 'https://other.example/', subject: 'Subject-2' },
+      },
+      ordinary: { issuer: 'https://login.example/', subject: 'Subject-1' },
+    });
+    const restored = await restore(name, snapshot.data);
+    expect(
+      await restored.invoke('check', schemaValueToWit(v.record([])), anonymousContext),
+    ).toEqual({ tag: 'ok', val: undefined });
+    await expect(
+      restore(
+        name,
+        new TextEncoder().encode(
+          JSON.stringify({
+            ...jsonOf(snapshot.data),
+            creator: { issuer: 'https://login.example/', subject: 42 },
+          }),
+        ),
+      ),
+    ).rejects.toThrow('restoration failed');
+  });
+
+  it('refuses at save a state that holds a PrincipalRef and a field of the wrong type', async () => {
+    for (const [label, wrong] of [
+      ['number', 5],
+      ['missing', undefined],
+    ] as const) {
+      const name = `PrincipalSnapshotWrongField${label}`;
+      defineAgent({
+        name,
+        id: { name: z.string() },
+        snapshotting: { state: z.object({ creator: s.principalRef(), label: z.string() }) },
+        methods: { check: method({ input: {}, returns: z.void() }) },
+      }).implement({
+        init: () => ({
+          creator: new PrincipalRef('https://login.example/', 'Subject-1'),
+          label: wrong as unknown as string,
+        }),
+        methods: { check() {} },
+      });
+      await expect((await initiate(name)).saveSnapshot()).rejects.toContain(
+        'snapshot state does not match its declared schema',
+      );
+    }
+  });
+
+  it('refuses at registration a state with a PrincipalRef and a field type the SDK cannot snapshot', () => {
+    const name = 'PrincipalSnapshotWithDate';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: { state: z.object({ at: z.date(), creator: s.principalRef() }) },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    });
+    expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
+      expect.stringContaining("Zod schema of kind 'date' is not yet supported"),
+    ]);
+  });
+
+  it('refuses at registration a state with a PrincipalRef and an object that keeps unknown keys', () => {
+    for (const [label, meta] of [
+      ['loose', z.looseObject({ a: z.string() })],
+      ['passthrough', z.object({ a: z.string() }).passthrough()],
+      ['catchall', z.object({ a: z.string() }).catchall(z.number())],
+    ] as const) {
+      const name = `PrincipalSnapshotWith${label}`;
+      defineAgent({
+        name,
+        id: { name: z.string() },
+        snapshotting: {
+          state: z.object({ creator: s.principalRef(), nested: z.object({ meta }) }),
+        },
+        methods: { check: method({ input: {}, returns: z.void() }) },
+      });
+      expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
+        expect.stringContaining('keeps unknown keys'),
+      ]);
+    }
+  });
+
+  it('restores a root option and a root discriminated union state with a marker', async () => {
+    const creator = new PrincipalRef('https://login.example/', 'Subject-1');
+    let seen: Record<string, unknown> = {};
+    const cases = [
+      {
+        name: 'MarkerRootOption',
+        state: s.option(z.object({ note: z.string() })),
+        init: { note: 'retained' },
+      },
+      {
+        name: 'MarkerRootUnion',
+        state: z.discriminatedUnion('kind', [
+          z.object({ kind: z.literal('a'), creator: s.principalRef() }),
+          z.object({ kind: z.literal('b') }),
+        ]),
+        init: { kind: 'a', creator },
+      },
+    ];
+    for (const { name, state, init } of cases) {
+      defineAgent({
+        name,
+        id: { name: z.string() },
+        snapshotting: { state: state as never },
+        methods: { check: method({ input: {}, returns: z.void() }) },
+      }).implement({
+        init: () => init as never,
+        methods: {
+          check(this: Record<string, unknown>) {
+            seen = { ...this };
+          },
+        },
+      } as never);
+      const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+      const restored = await restore(name, snapshot.data);
+      await restored.invoke('check', schemaValueToWit(v.record([])), anonymousContext);
+      for (const [key, value] of Object.entries(init)) {
+        if (value instanceof PrincipalRef) {
+          expect(seen[key]).toBeInstanceOf(PrincipalRef);
+          expect((seen[key] as PrincipalRef).equals(value)).toBe(true);
+        } else {
+          expect(seen[key]).toEqual(value);
+        }
+      }
+    }
+  });
+
+  it('keeps an absent, a null and a present nullable optional field next to a marker', async () => {
+    const creator = new PrincipalRef('https://login.example/', 'Subject-1');
+    for (const [label, note, json] of [
+      ['Absent', undefined, {}],
+      ['Null', null, { note: null }],
+      ['Present', 'x', { note: 'x' }],
+    ] as const) {
+      const name = `PrincipalSnapshotNullable${label}`;
+      let seen: { hasNote: boolean; note: unknown } | undefined;
+      defineAgent({
+        name,
+        id: { name: z.string() },
+        snapshotting: {
+          state: z.object({ creator: s.principalRef(), note: z.string().nullable().optional() }),
+        },
+        methods: { check: method({ input: {}, returns: z.void() }) },
+      }).implement({
+        init: () => (note === undefined ? { creator } : { creator, note }),
+        methods: {
+          check() {
+            seen = { hasNote: this.note !== undefined, note: this.note };
+          },
+        },
+      });
+      const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+      expect(jsonOf(snapshot.data)).toEqual({
+        creator: { issuer: 'https://login.example/', subject: 'Subject-1' },
+        ...json,
+      });
+      const restored = await restore(name, snapshot.data);
+      await restored.invoke('check', schemaValueToWit(v.record([])), anonymousContext);
+      expect(seen).toEqual({ hasNote: note !== undefined, note });
+    }
+  });
+
+  it('refuses at registration a state with a marker and an option of an option outside a field', () => {
+    const name = 'PrincipalSnapshotNestedOptionList';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({
+          creator: s.principalRef(),
+          notes: z.array(z.string().nullable().optional()),
+        }),
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    });
+    expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
+      expect.stringContaining('an option of an option at state.notes'),
+    ]);
+  });
+
+  it('restores a PrincipalRef inside a plain union member', async () => {
+    const creator = new PrincipalRef('https://login.example/', 'Subject-1');
+    const name = 'PrincipalSnapshotPlainUnion';
+    let seen: unknown;
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({
+          owner: z.union([z.object({ creator: s.principalRef() }), z.string()]),
+        }),
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    }).implement({
+      init: () => ({ owner: { creator } }),
+      methods: {
+        check() {
+          seen = typeof this.owner === 'string' ? this.owner : this.owner.creator;
+        },
+      },
+    });
+    const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+    const restored = await restore(name, snapshot.data);
+    await restored.invoke('check', schemaValueToWit(v.record([])), anonymousContext);
+    expect(seen).toBeInstanceOf(PrincipalRef);
+    expect((seen as PrincipalRef).equals(creator)).toBe(true);
+  });
+
+  it('saves a negative zero and maps keyed by objects or PrincipalRef values next to a marker', async () => {
+    const creator = new PrincipalRef('https://login.example/', 'Subject-1');
+    const approver = new PrincipalRef('https://other.example/', 'Subject-2');
+    const name = 'PrincipalSnapshotMapKeys';
+    let seen: { n: number; byObject: Map<{ k: string }, number>; votes: Map<PrincipalRef, number> };
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({
+          n: z.number(),
+          byObject: z.map(z.object({ k: z.string() }), z.number()),
+          votes: z.map(s.principalRef() as unknown as z.ZodType<PrincipalRef>, z.number()),
+        }),
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    }).implement({
+      init: () => ({
+        n: Math.round(-0.4),
+        byObject: new Map([
+          [{ k: 'a' }, 1],
+          [{ k: 'b' }, 2],
+        ]),
+        votes: new Map([
+          [creator, 3],
+          [approver, 4],
+        ]),
+      }),
+      methods: {
+        check() {
+          seen = { n: this.n, byObject: this.byObject, votes: this.votes };
+        },
+      },
+    });
+    const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+    const restored = await restore(name, snapshot.data);
+    await restored.invoke('check', schemaValueToWit(v.record([])), anonymousContext);
+    expect(seen!.n).toBe(0);
+    expect([...seen!.byObject]).toEqual([
+      [{ k: 'a' }, 1],
+      [{ k: 'b' }, 2],
+    ]);
+    const votes = [...seen!.votes];
+    expect(votes.map(([, count]) => count)).toEqual([3, 4]);
+    expect(votes[0][0]).toBeInstanceOf(PrincipalRef);
+    expect(votes[0][0].equals(creator)).toBe(true);
+    expect(votes[1][0].equals(approver)).toBe(true);
+  });
+
+  it('refuses at save a state with a marker whose map key loses a key at restore', async () => {
+    const name = 'PrincipalSnapshotChangedMapKey';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({
+          creator: s.principalRef(),
+          byObject: z.map(z.object({ k: z.string() }), z.number()),
+        }),
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    }).implement({
+      init: () => ({
+        creator: new PrincipalRef('https://login.example/', 'Subject-1'),
+        byObject: new Map([[{ k: 'a', extra: 1 } as { k: string }, 1]]),
+      }),
+      methods: { check() {} },
+    });
+    await expect((await initiate(name)).saveSnapshot()).rejects.toContain(
+      'the restored state differs at byObject.0.key.extra',
+    );
+  });
+
+  it('returns the member of a tagged plain union that the method chose', async () => {
+    const creator = new PrincipalRef('https://login.example/', 'Subject-1');
+    const name = 'PrincipalTaggedUnionResult';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      methods: {
+        pick: method({
+          input: {},
+          returns: z.union([
+            z.object({ kind: z.literal('a'), creator: s.principalRef() }),
+            z.object({ kind: z.literal('b'), creator: s.principalRef() }),
+          ]),
+        }),
+      },
+    }).implement({
+      init: () => ({}),
+      methods: { pick: () => ({ kind: 'b' as const, creator }) },
+    });
+    const result = await (
+      await initiate(name)
+    ).invoke('pick', schemaValueToWit(v.record([])), anonymousContext);
+    expect(result.tag).toBe('ok');
+    const wire = schemaValueFromWit(result.val as never) as Extract<
+      SchemaValue,
+      { tag: 'variant' }
+    >;
+    expect(wire.tag).toBe('variant');
+    expect(wire.caseIndex).toBe(1);
+  });
+
+  it('restores a PrincipalRef inside a lazy plain union member', async () => {
+    const creator = new PrincipalRef('https://login.example/', 'Subject-1');
+    const name = 'PrincipalSnapshotLazyUnion';
+    let seen: unknown;
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({
+          owner: z.union([z.lazy(() => z.object({ creator: s.principalRef() })), z.string()]),
+        }),
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    }).implement({
+      init: () => ({ owner: { creator } }),
+      methods: {
+        check() {
+          seen = typeof this.owner === 'string' ? this.owner : this.owner.creator;
+        },
+      },
+    });
+    const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+    const restored = await restore(name, snapshot.data);
+    await restored.invoke('check', schemaValueToWit(v.record([])), anonymousContext);
+    expect(seen).toBeInstanceOf(PrincipalRef);
+    expect((seen as PrincipalRef).equals(creator)).toBe(true);
+  });
+
+  it('refuses at registration a lazy state with a PrincipalRef and a field type the SDK cannot snapshot', () => {
+    const name = 'PrincipalSnapshotLazyDate';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.lazy(() => z.object({ at: z.date(), creator: s.principalRef() })) as never,
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    });
+    expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
+      expect.stringContaining("Zod schema of kind 'date' is not yet supported"),
+    ]);
+  });
+
+  it('refuses at save a state with a marker that holds a key its schema drops', async () => {
+    const name = 'PrincipalSnapshotExtraKey';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({ creator: s.principalRef(), nested: z.object({ a: z.string() }) }),
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    }).implement({
+      init: () => ({
+        creator: new PrincipalRef('https://login.example/', 'Subject-1'),
+        nested: { a: 'x', extra: 1 } as { a: string },
+      }),
+      methods: { check() {} },
+    });
+    await expect((await initiate(name)).saveSnapshot()).rejects.toContain(
+      'the restored state differs at nested.extra',
+    );
+  });
+
   it.each(['config', 'getId'])(
     'rejects the reserved top-level state field %s during initialization and restoration',
     async (key) => {

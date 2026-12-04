@@ -16,7 +16,7 @@
 
 package golem.runtime
 
-import golem.{BaseAgent, FutureInterop, Snapshotted}
+import golem.{BaseAgent, FutureInterop, PrincipalRef, Snapshotted}
 import golem.config.{AgentConfig, Config, ConfigHolder}
 import golem.host.js.{JsAgentId, JsSnapshot}
 import golem.runtime.annotations.{agentDefinition, agentImplementation}
@@ -209,6 +209,38 @@ object SnapshottingSpec extends ZIOSpecDefault {
       )
     )
   }
+
+  final case class CreatorState(creator: PrincipalRef, approvers: List[PrincipalRef])
+  object CreatorState {
+    implicit val schema: Schema[CreatorState] = Schema.derived
+  }
+
+  @agentDefinition("creator-snapshot-agent", snapshotting = "enabled")
+  trait CreatorSnapshotAgent extends BaseAgent {
+    class Id()
+    def creator(): Future[PrincipalRef]
+  }
+
+  @agentImplementation()
+  final class CreatorSnapshotAgentImpl() extends CreatorSnapshotAgent with Snapshotted[CreatorState] {
+    var state: CreatorState = CreatorState(
+      PrincipalRef("https://login.example/", "Subject-1"),
+      List(PrincipalRef("https://other.example/", "Subject-2"))
+    )
+    override def creator(): Future[PrincipalRef] = Future.successful(state.creator)
+  }
+
+  object CreatorSnapshotAgentImpl {
+    def loadSnapshot(state: CreatorState, context: SnapshotRestoreContext): Future[CreatorSnapshotAgentImpl] =
+      Future.successful {
+        val instance = new CreatorSnapshotAgentImpl()
+        instance.state = state
+        instance
+      }
+  }
+
+  private lazy val creatorDefn: AgentDefinition[CreatorSnapshotAgent] =
+    AgentImplementation.registerClass[CreatorSnapshotAgent, CreatorSnapshotAgentImpl]
 
   // ---------------------------------------------------------------------------
   // 3. Agent without snapshotting (disabled)
@@ -547,6 +579,35 @@ object SnapshottingSpec extends ZIOSpecDefault {
               json.contains("counter")
             )
           }
+        }
+      },
+      test("save/load roundtrip restores a PrincipalRef held in state") {
+        ZIO.fromFuture { implicit ec =>
+          val instance = new CreatorSnapshotAgentImpl()
+          instance.state = CreatorState(
+            PrincipalRef("https://saved.example/", "Subject-3"),
+            List(
+              PrincipalRef("https://other.example/", "Subject-4"),
+              PrincipalRef("https://third.example/", "Subject-5")
+            )
+          )
+          for {
+            payload  <- creatorDefn.snapshotHandlers.get.save(instance).map(_.asInstanceOf[SnapshotPayload])
+            restored <- creatorDefn.snapshotHandlers.get.load(payload, restoreContext)
+            creator  <- restored.creator()
+          } yield assertTrue(
+            new String(payload.bytes, "UTF-8") ==
+              """{"creator":{"issuer":"https://saved.example/","subject":"Subject-3"},""" +
+              """"approvers":[{"issuer":"https://other.example/","subject":"Subject-4"},""" +
+              """{"issuer":"https://third.example/","subject":"Subject-5"}]}""",
+            creator == PrincipalRef("https://saved.example/", "Subject-3"),
+            creator != PrincipalRef("https://saved.example", "Subject-3"),
+            creator != PrincipalRef("https://saved.example/", "subject-3"),
+            restored.asInstanceOf[CreatorSnapshotAgentImpl].state.approvers == List(
+              PrincipalRef("https://other.example/", "Subject-4"),
+              PrincipalRef("https://third.example/", "Subject-5")
+            )
+          )
         }
       },
       test("save/load roundtrip restores state") {

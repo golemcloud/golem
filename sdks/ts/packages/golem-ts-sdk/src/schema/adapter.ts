@@ -24,8 +24,10 @@
 
 import { SchemaCodec, freezeSchemaCodec, SchemaWalker, withDirectCodec } from './codec';
 import { isStandardSchema, type StandardSchemaV1 } from './standardSchema';
-import { isMarkerSchema, WIT_MARKER } from './markers';
+import { containsMarker, isMarkerSchema, WIT_MARKER } from './markers';
 import { RecursionRegistry } from './recursion';
+import { nestedOptionElement } from './render';
+import type { SchemaGraph, SchemaType } from '../internal/schema-model';
 import {
   isolateCapabilityRoot,
   withCapabilityAdoptionTransaction,
@@ -55,6 +57,117 @@ export function compileSchema(schema: unknown): SchemaCodec {
   );
 }
 
+let markersCompiled = 0;
+let objectsKeepingUnknownKeysCompiled = 0;
+
+/**
+ * Walkers call this for an object schema that keeps unknown keys (a loose,
+ * passthrough or catchall object). Its codec holds only the declared keys.
+ */
+export function noteObjectKeepingUnknownKeys(): void {
+  objectsKeepingUnknownKeysCompiled++;
+}
+
+/**
+ * Compile `schema` when it contains an SDK marker at any depth, else `undefined`.
+ * A vendor validator cannot run a nested marker, so such a schema needs the codec.
+ * A schema without a marker that the walkers cannot compile also yields
+ * `undefined`. A schema with a marker must compile, and must not hold an object
+ * that keeps unknown keys, because the codec would drop those keys.
+ */
+export function compileSchemaWithMarkers(schema: unknown): SchemaCodec | undefined {
+  const markersBefore = markersCompiled;
+  const objectsBefore = objectsKeepingUnknownKeysCompiled;
+  let codec: SchemaCodec;
+  try {
+    codec = compileSchema(schema);
+  } catch (error) {
+    if (containsMarker(schema)) throw error;
+    return undefined;
+  }
+  if (markersCompiled === markersBefore) return undefined;
+  if (objectsKeepingUnknownKeysCompiled > objectsBefore) {
+    throw new Error(
+      'A snapshot state schema that contains an SDK marker holds an object that keeps unknown ' +
+        'keys (a loose, passthrough or catchall object). The snapshot cannot save those keys; ' +
+        'declare every key of the object.',
+    );
+  }
+  const nestedOption = nestedOptionOutsideRecordField(codec.graph, codec.graph.root, false);
+  if (nestedOption !== undefined) {
+    throw new Error(
+      'A snapshot state schema that contains an SDK marker holds an option of an option at ' +
+        `${nestedOption}. The snapshot keeps the two empty values of such an option apart only ` +
+        'as the type of an object field; declare a single option here.',
+    );
+  }
+  return codec;
+}
+
+/**
+ * Where a type `option<option<T>>` occurs anywhere but as the direct type of a
+ * record field, or `undefined`. Snapshot JSON writes `null` for an inner `None`
+ * and leaves out the key of a record field for its outer `None`, so only such a
+ * field keeps the two apart.
+ */
+function nestedOptionOutsideRecordField(
+  graph: SchemaGraph,
+  type: SchemaType,
+  isRecordField: boolean,
+  path = 'state',
+  seen = new Set<string>(),
+): string | undefined {
+  if (type.body.tag === 'ref') {
+    const key = `${type.body.id}:${isRecordField}`;
+    const definition = graph.defs.get(type.body.id);
+    if (seen.has(key) || definition === undefined) return undefined;
+    seen.add(key);
+    return nestedOptionOutsideRecordField(graph, definition.body, isRecordField, path, seen);
+  }
+  if (!isRecordField && nestedOptionElement(graph, type) !== undefined) return path;
+  const visit = (child: SchemaType | undefined, label: string, field = false) =>
+    child === undefined
+      ? undefined
+      : nestedOptionOutsideRecordField(graph, child, field, label, seen);
+  const body = type.body;
+  switch (body.tag) {
+    case 'record':
+      for (const field of body.fields) {
+        const found = visit(field.body, `${path}.${field.name}`, true);
+        if (found !== undefined) return found;
+      }
+      return undefined;
+    case 'variant':
+      for (const entry of body.cases) {
+        const found = visit(entry.payload, `${path}.${entry.name}`);
+        if (found !== undefined) return found;
+      }
+      return undefined;
+    case 'union':
+      for (const branch of body.branches) {
+        const found = visit(branch.body, `${path}.${branch.tag}`);
+        if (found !== undefined) return found;
+      }
+      return undefined;
+    case 'tuple':
+      for (const [index, element] of body.elements.entries()) {
+        const found = visit(element, `${path}.${index}`);
+        if (found !== undefined) return found;
+      }
+      return undefined;
+    case 'list':
+    case 'fixed-list':
+    case 'option':
+      return visit(body.element, path);
+    case 'map':
+      return visit(body.key, `${path} (map key)`) ?? visit(body.value, `${path} (map value)`);
+    case 'result':
+      return visit(body.ok, `${path}.ok`) ?? visit(body.err, `${path}.err`);
+    default:
+      return undefined;
+  }
+}
+
 /**
  * The cycle-aware recursive entry point walkers call for child schemas: it
  * carries the shared {@link RecursionRegistry} so a recursive back-reference
@@ -67,6 +180,7 @@ function compileSchemaWith(schema: unknown, registry: RecursionRegistry): Schema
   // can express WIT kinds Standard Schema can't. Intercept them BEFORE the
   // vendor dispatch; non-markers fall through to the per-vendor walker path.
   if (isMarkerSchema(schema)) {
+    markersCompiled++;
     return withSourceSchema(schema[WIT_MARKER](recurse), schema);
   }
   if (!isStandardSchema(schema)) {

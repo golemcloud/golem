@@ -183,3 +183,33 @@ test "a context made from a caller never refuses" {
   context.end()
   assert_eq(context.caller().original.kind(), PrincipalKind::Anonymous)
 }
+
+///|
+#derive(ToJson, FromJson)
+priv struct CreatorState {
+  creator : PrincipalRef
+  approvers : Array[PrincipalRef]
+}
+
+///|
+test "a default snapshot saves and restores a PrincipalRef held in state" {
+  let creator = PrincipalRef::new("https://login.example/", "Subject-1")
+  let approver = PrincipalRef::new("https://other.example/", "Subject-2")
+  let saved = ToJson::to_json(CreatorState::{ creator, approvers: [approver], }).stringify()
+  assert_eq(
+    saved, "{\"creator\":{\"issuer\":\"https://login.example/\",\"subject\":\"Subject-1\"},\"approvers\":[{\"issuer\":\"https://other.example/\",\"subject\":\"Subject-2\"}]}",
+  )
+  let restored : CreatorState = @json.from_json(@json.parse(saved))
+  assert_true(restored.creator.equals(creator))
+  assert_false(
+    restored.creator.equals(
+      PrincipalRef::new("https://login.example", "Subject-1"),
+    ),
+  )
+  assert_false(
+    restored.creator.equals(
+      PrincipalRef::new("https://login.example/", "subject-1"),
+    ),
+  )
+  assert_true(restored.approvers[0].equals(approver))
+}

@@ -23,7 +23,9 @@
 // whichever fits its member representation:
 //   - `matchesStandard` — for vendors whose union members are directly available
 //     as Standard Schema values (Zod / Valibot `.options`): runs the member's
-//     own `~standard.validate` synchronously.
+//     own `~standard.validate` synchronously. A member that contains an SDK
+//     marker uses `matchesSchemaType` and an encode-decode trial instead (see
+//     `standardMemberPicker`).
 //   - `matchesSchemaType` — a vendor-agnostic structural predicate over the
 //     compiled schema-model type, for vendors whose members are internal nodes
 //     (ArkType branch nodes / Effect AST members) rather than Standard Schemas.
@@ -42,6 +44,8 @@ import {
   VariantCaseType,
 } from '../internal/schema-model';
 import { StandardSchemaV1 } from './standardSchema';
+import { containsMarker } from './markers';
+import { valueDifference } from '../internal/valueDifference';
 
 /**
  * Structural acceptance via a member's Standard Schema: runs
@@ -52,8 +56,96 @@ import { StandardSchemaV1 } from './standardSchema';
  */
 export function matchesStandard(schema: StandardSchemaV1, value: unknown): boolean {
   const result = schema['~standard'].validate(value);
-  if (result instanceof Promise) return false;
+  if (result instanceof Promise) {
+    result.catch(() => undefined);
+    return false;
+  }
   return (result as { issues?: unknown }).issues === undefined;
+}
+
+/**
+ * Encode branch choice for the members of a Zod or Valibot plain union: the
+ * index of the first member that accepts `value`. A vendor validator cannot run
+ * a nested SDK marker, so a member that contains one must match structurally
+ * with {@link matchesSchemaType}, and must encode and decode `value` without a
+ * difference, so that a literal tag selects its own member. A member that holds
+ * a capability is refused when the union has another member, because a
+ * capability handle is an opaque object that no shape check can tell apart, and
+ * its encode adopts owned handles, so it cannot run the trial. Every other
+ * member runs its own validator.
+ */
+export function standardMemberPicker(
+  members: readonly StandardSchemaV1[],
+  memberCodecs: readonly SchemaCodec[],
+): (value: unknown) => number {
+  const marked = members.map((member) => containsMarker(member));
+  const capability = memberCodecs.map((codec) =>
+    holdsCapability(codec.graph.defs, codec.graph.root),
+  );
+  const holder = capability.indexOf(true);
+  if (members.length > 1 && holder >= 0) {
+    throw new Error(
+      `Plain union member ${holder} holds a capability (a secret, a quota token, a permission ` +
+        'card, a future or a stream). A plain union chooses its member by shape, and a ' +
+        'capability handle has no shape that tells it apart from a plain object. Use a ' +
+        'discriminated union.',
+    );
+  }
+  return (value) =>
+    members.findIndex((member, index) => {
+      if (!marked[index]) return matchesStandard(member, value);
+      const codec = memberCodecs[index];
+      if (!matchesSchemaType(codec.graph.defs, codec.graph.root, value)) return false;
+      return capability[index] || roundTrips(codec, value);
+    });
+}
+
+function roundTrips(codec: SchemaCodec, value: unknown): boolean {
+  try {
+    return valueDifference(value, codec.fromValue(codec.toValue(value)), []) === undefined;
+  } catch {
+    return false;
+  }
+}
+
+const CAPABILITY_TAGS = new Set(['secret', 'quota-token', 'permission-card', 'future', 'stream']);
+
+/** Whether a value of `type` can hold an owned capability handle. */
+function holdsCapability(
+  defs: ReadonlyMap<TypeId, SchemaTypeDef>,
+  type: SchemaType,
+  seen = new Set<TypeId>(),
+): boolean {
+  const body = type.body;
+  if (CAPABILITY_TAGS.has(body.tag)) return true;
+  const visit = (child: SchemaType | undefined) =>
+    child !== undefined && holdsCapability(defs, child, seen);
+  switch (body.tag) {
+    case 'ref': {
+      if (seen.has(body.id)) return false;
+      seen.add(body.id);
+      const def = defs.get(body.id);
+      return def !== undefined && visit(def.body);
+    }
+    case 'record':
+      return body.fields.some((field) => visit(field.body));
+    case 'variant':
+      return body.cases.some((entry) => visit(entry.payload));
+    case 'union':
+      return body.branches.some((branch) => visit(branch.body));
+    case 'tuple':
+      return body.elements.some(visit);
+    case 'list':
+    case 'fixed-list':
+    case 'option':
+      return visit(body.element);
+    case 'map':
+      return visit(body.key) || visit(body.value);
+    case 'result':
+      return visit(body.ok) || visit(body.err);
+    default:
+      return false;
+  }
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

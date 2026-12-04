@@ -33,7 +33,7 @@ import {
 } from '../internal/schema-model';
 import { SchemaCodec, SchemaWalker } from './codec';
 import { StandardSchemaV1 } from './standardSchema';
-import { buildUnionVariantCodec, matchesStandard } from './union';
+import { buildUnionVariantCodec, standardMemberPicker } from './union';
 import { registerSchemaWalker } from './adapter';
 
 interface NormalizedDef {
@@ -397,14 +397,14 @@ const valibotWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
     }
     case 'union': {
       // Plain (non-discriminated) union → WIT `variant` with auto-named cases
-      // `case0..caseN-1`. Decode by `caseIndex`; encode disambiguates by running
-      // each member's own `~standard.validate` in declaration order.
+      // `case0..caseN-1`. Decode by `caseIndex`; encode disambiguates in
+      // declaration order (see `standardMemberPicker`).
       const opts = (options ?? []) as StandardSchemaV1[];
       if (opts.length === 0) throw new Error('v.union(...) has no members');
       const memberCodecs = opts.map((o) => recurse(o));
       return buildUnionVariantCodec(
         memberCodecs,
-        (value) => opts.findIndex((o) => matchesStandard(o, value)),
+        standardMemberPicker(opts, memberCodecs),
         'v.union',
       );
     }

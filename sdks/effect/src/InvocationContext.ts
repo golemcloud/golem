@@ -9,7 +9,7 @@
  *
  * @since 2.0.0
  */
-import { Context, Schema } from "effect"
+import { Context, Schema, SchemaGetter } from "effect"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type { AgentId } from "./AgentId.js"
 import { agentIdFromWit } from "./internal/agentId.js"
@@ -64,15 +64,25 @@ export class PrincipalRef {
 
 /**
  * Schema for a {@link PrincipalRef} as data: the named record `principal-ref { issuer, subject }`.
+ * It decodes that record to a {@link PrincipalRef} and encodes a {@link PrincipalRef} to it, so a
+ * default snapshot saves the record and restores a reference that compares equal.
  * Unlike a {@link Principal} or a {@link Caller}, a reference can be a method parameter, a result,
  * part of an agent id and a field of stored state.
  *
  * @since 2.0.0
  * @category schemas
  */
-export const PrincipalRefSchema: Schema.Schema<PrincipalRef> = Schema.declare(
-  (value): value is PrincipalRef => value instanceof PrincipalRef,
-).pipe(Schema.annotate({ [witPrincipalRefAnnotationKey]: true }))
+export const PrincipalRefSchema = Schema.Struct({ issuer: Schema.String, subject: Schema.String })
+  .annotate({ [witPrincipalRefAnnotationKey]: true })
+  .pipe(
+    Schema.decodeTo(
+      Schema.declare((value): value is PrincipalRef => value instanceof PrincipalRef),
+      {
+        decode: SchemaGetter.transform(({ issuer, subject }) => new PrincipalRef(issuer, subject)),
+        encode: SchemaGetter.transform((ref) => ({ issuer: ref.issuer, subject: ref.subject })),
+      },
+    ),
+  )
 
 /** Prints a string the way RFC 8785 serializes JSON strings. */
 const printString = (value: string): string => {

@@ -27,7 +27,7 @@ import {
 } from "../src/internal/snapshotEnvelope.js"
 import { schemaValueFromWit, schemaValueToWit } from "../src/internal/schema-model/wit.js"
 import { v, type SchemaValue } from "../src/internal/schema-model/model.js"
-import { InvocationContext } from "../src/InvocationContext.js"
+import { InvocationContext, PrincipalRef, PrincipalRefSchema } from "../src/InvocationContext.js"
 import type { AgentId } from "../src/AgentId.js"
 import * as Ids from "../src/Ids.js"
 import { withCaller } from "./mocks/golem-agent-invocation-context.js"
@@ -333,6 +333,73 @@ describe("snapshotting", () => {
   // -------------------------------------------------------------------------
   // Auto round-trip
   // -------------------------------------------------------------------------
+
+  it.each(["direct", "ref"])("auto: %s state restores PrincipalRef values", async (kind) => {
+    const schema = Schema.Struct({
+      creator: PrincipalRefSchema,
+      references: Schema.Array(PrincipalRefSchema),
+      ordinary: Schema.Struct({ issuer: Schema.String, subject: Schema.String }),
+    })
+    const original = new PrincipalRef("https://login.example/", "Subject-1")
+    const other = new PrincipalRef("https://other.example/", "Subject-2")
+    const initial: typeof schema.Type = {
+      creator: original,
+      references: [other, original],
+      ordinary: { issuer: "https://login.example/", subject: "Subject-1" },
+    }
+    const spec = defineAgent({
+      name: "PrincipalSnapshot",
+      id: {},
+      snapshotting: Snapshot.define({ schema, policy: Snapshot.policy.default }),
+      methods: { check: method({ input: {}, success: Schema.Void }) },
+    })
+    const check = (state: typeof schema.Type) =>
+      Effect.sync(() => {
+        expect(state.creator).toBeInstanceOf(PrincipalRef)
+        expect(state.creator.equals(new PrincipalRef("https://login.example/", "Subject-1"))).toBe(
+          true,
+        )
+        expect(state.creator.equals(new PrincipalRef("https://login.example", "Subject-1"))).toBe(
+          false,
+        )
+        expect(state.creator.equals(new PrincipalRef("https://login.example/", "subject-1"))).toBe(
+          false,
+        )
+        expect(state.references[0]).toBeInstanceOf(PrincipalRef)
+        expect(state.references[0].equals(other)).toBe(true)
+        expect(state.references[1].equals(original)).toBe(true)
+        expect(Object.getPrototypeOf(state.ordinary)).toBe(Object.prototype)
+      })
+    if (kind === "direct") {
+      spec.implement({
+        init: () => Effect.succeed(initial),
+        methods: (state) => ({ check: () => check(state) }),
+      })
+    } else {
+      spec.implement({
+        init: () => Ref.make(initial),
+        methods: (state) => ({ check: () => Ref.get(state).pipe(Effect.flatMap(check)) }),
+        snapshot: Snapshot.ref(),
+      })
+    }
+    await withCaller(anonymous, () => guest.initialize("PrincipalSnapshot", wire()))
+    const snapshot = await dispatchSaveSnapshot()
+    expect(JSON.parse(new TextDecoder().decode(snapshot.payload))).toEqual({
+      version: 2,
+      state: {
+        creator: { issuer: "https://login.example/", subject: "Subject-1" },
+        references: [
+          { issuer: "https://other.example/", subject: "Subject-2" },
+          { issuer: "https://login.example/", subject: "Subject-1" },
+        ],
+        ordinary: { issuer: "https://login.example/", subject: "Subject-1" },
+      },
+    })
+    await __resetAgents()
+    __setGetEnvironmentForTest([["GOLEM_AGENT_TYPE", "PrincipalSnapshot"]])
+    await dispatchLoadSnapshot(snapshot, wire())
+    await withCaller(oidcBob, () => guest.invoke("check", wire()))
+  })
 
   it.each(["direct", "ref"])(
     "auto: %s state preserves PromiseId, unions and marker collisions",
