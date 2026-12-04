@@ -2423,6 +2423,7 @@ fn pending_invocation_deadline_raw_and_public_roundtrips() {
             trace_states: vec![],
             invocation_context: vec![],
             ancestors: Box::new(sample_ancestors()),
+            caller_waits: true,
         };
         assert!(raw.is_hint());
         let bytes = crate::serialization::serialize(&raw).unwrap();
@@ -2515,6 +2516,7 @@ fn request_entries_keep_their_operation_outside_the_payload() {
             trace_states: vec![],
             invocation_context: vec![],
             ancestors: Default::default(),
+            caller_waits: true,
         };
         let decoded: OplogEntry =
             crate::serialization::deserialize(&crate::serialization::serialize(&pending).unwrap())

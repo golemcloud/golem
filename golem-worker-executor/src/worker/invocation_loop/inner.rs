@@ -393,26 +393,23 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     }
 
     /// Every due pending invocation waits when the loop selects no work. One whose call tree
-    /// lists an invocation that occupies the agent waits for work that waits for it, so it is
-    /// ended with `reentrant-call`. The append job refuses most of them; this catches the ones
-    /// that became due or started waiting after their append. On a serial agent the append job
-    /// refuses every such request whose caller waits, whatever the agent runs, so a pending
-    /// invocation whose call tree lists the agent is one that no caller waits for, such as a
-    /// trigger: it waits for its turn and is not ended.
+    /// lists an invocation that occupies the agent, and that a caller waits for, waits for work
+    /// that waits for it, so it is ended with `reentrant-call`. The append job and the await
+    /// check refuse most of them; this catches the ones that became due or started waiting after
+    /// their caller began to wait. One that nobody waits for, such as a trigger, waits for its
+    /// turn and is not ended.
     async fn end_reentrant_waits(
         &self,
         status: &AgentStatusRecord,
         now: Timestamp,
     ) -> Result<(), WorkerExecutorError> {
-        if !self.admission_policy.overlapping() {
-            return Ok(());
-        }
         let agent_work_runs = self.parent.agent_work_runs();
         let reentrant = status
             .pending_invocations
             .iter()
             .filter(|pending| {
                 pending.is_due(now)
+                    && self.parent.waited_for(pending)
                     && occupies(&pending.ancestors_here, &status.running, agent_work_runs)
             })
             .filter_map(|pending| pending.idempotency_key().copied())

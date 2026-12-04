@@ -3212,6 +3212,7 @@ async fn prepare_session(
                 trace_states.clone(),
                 invocation_context.clone(),
                 Default::default(),
+                true,
             ))
             .await?,
         pending_index
@@ -3319,6 +3320,7 @@ async fn completion_receipt_precedes_fifo_status_fold(
             context.trace_states.clone(),
             invocation_context.clone(),
             Default::default(),
+            true,
         ))
         .await
         .unwrap();

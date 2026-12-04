@@ -287,6 +287,7 @@ mod retained_admission {
                     context.trace_states.clone(),
                     context.to_oplog_data(),
                     Box::new(ancestors),
+                    true,
                 ))
                 .await
                 .unwrap(),

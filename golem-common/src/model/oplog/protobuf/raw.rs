@@ -743,6 +743,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 trace_states,
                 invocation_context,
                 ancestors,
+                caller_waits,
                 ..
             } => Entry::PendingAgentInvocation(RawPendingAgentInvocationParameters {
                 not_before: not_before.map(Into::into),
@@ -756,6 +757,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                     .map(span_data_to_proto)
                     .collect(),
                 ancestors: Some(ancestors.as_ref().into()),
+                caller_waits,
             }),
             OplogEntry::PendingUpdate {
                 timestamp: _,
@@ -1535,6 +1537,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                     trace_states: p.trace_states,
                     invocation_context,
                     ancestors: Box::new(p.ancestors.ok_or("Missing ancestors")?.try_into()?),
+                    caller_waits: p.caller_waits,
                 })
             }
             Entry::PendingUpdate(p) => {

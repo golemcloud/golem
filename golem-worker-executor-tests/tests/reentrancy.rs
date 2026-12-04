@@ -28,8 +28,8 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start, start_with_overrides,
+    LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, start, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::num::NonZeroUsize;
@@ -188,6 +188,23 @@ async fn started(
         .count())
 }
 
+/// The `PendingAgentInvocation` entries of `method` in the agent's oplog.
+async fn pending(
+    executor: &TestWorkerExecutor,
+    agent: &HopAgent,
+    method: &str,
+) -> anyhow::Result<usize> {
+    let oplog = executor.get_oplog(&agent.id, OplogIndex::INITIAL).await?;
+    Ok(oplog
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(params)
+                if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                    if call.method_name == method))
+        })
+        .count())
+}
+
 /// Polls `read` until `done` holds for its value, for at most 60 seconds.
 async fn eventually<T: std::fmt::Debug, F: Future<Output = anyhow::Result<T>>>(
     what: &str,
@@ -269,9 +286,11 @@ async fn a_serial_agent_queues_a_triggered_call_back_and_refuses_awaiting_it(
     Ok(())
 }
 
-/// A→B→A with A not serial: the call back into A runs next to the invocation it descends from
-/// while A has a free running slot, and is refused when A's running bound is full, because it
-/// would wait for that invocation.
+/// A→B→A with A not serial: B triggers the call back into A and awaits its handle. The call
+/// runs next to the invocation it descends from while A has a free running slot. When A's
+/// running bound is full, the trigger is accepted, because nothing waits for it, but the await
+/// would wait for A's running invocation and fails with `reentrant-call`; A runs the triggered
+/// call after that invocation.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
@@ -281,7 +300,7 @@ async fn a_non_serial_agent_runs_a_call_back_only_while_it_has_room(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    for (bound, expected, added) in [(2, "ok:1", 1), (1, "err:reentrant-call", 0)] {
+    for (bound, expected) in [(2, "ok:1"), (1, "err:reentrant-call")] {
         let context = TestContext::new(last_unique_id);
         let executor = start_with_overrides(deps, &context, running_bound(bound)).await?;
         let component = executor
@@ -301,10 +320,15 @@ async fn a_non_serial_agent_runs_a_call_back_only_while_it_has_room(
         )
         .await?;
         assert_eq!(outcome, expected, "running bound {bound}");
-        assert_eq!(total(&executor, &component, &a).await?, added);
+        eventually(
+            "A runs the call back",
+            || total(&executor, &component, &a),
+            |total| *total == 1,
+        )
+        .await?;
         assert_eq!(
             started(&executor, &a, "route").await?,
-            1 + added as usize,
+            2,
             "running bound {bound}"
         );
         drop(executor);
@@ -389,9 +413,10 @@ async fn a_call_from_a_sibling_branch_waits_instead_of_being_refused(
     Ok(())
 }
 
-/// X on non-serial A, whose running bound is full, triggers Y on B, and Y calls A. While X runs,
-/// Y's call would wait for X and is refused; once X settled, the same call runs, on a serial A
-/// too, because Y triggers it and nothing waits for X.
+/// X on non-serial A, whose running bound is full, triggers Y on B, and Y triggers a call on A
+/// and awaits it. While X runs, the await would wait for X and is refused, and A runs the
+/// triggered call after X; once X settled, the same call runs and the await gets its result, on
+/// a serial A too.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
@@ -443,12 +468,17 @@ async fn a_call_from_a_triggered_descendant_is_refused_only_while_its_ancestor_o
         outcomes(&executor, &component, &b).await?,
         vec!["err:reentrant-call"]
     );
-    assert_eq!(total(&executor, &component, &a).await?, 0);
+    eventually(
+        "A runs the triggered call after X",
+        || total(&executor, &component, &a),
+        |total| *total == 1,
+    )
+    .await?;
+    assert_eq!(started(&executor, &a, "route").await?, 2);
 
     // After X settled: Y waits for `release` before it calls A, and the test completes it only
     // after `total` ran on A, which with a running bound of 1 starts after X settled.
     for shared in [true, false] {
-        let (expected, added) = ("ok:1", 1);
         let a = HopAgent::start(
             &executor,
             &component,
@@ -486,8 +516,8 @@ async fn a_call_from_a_triggered_descendant_is_refused_only_while_its_ancestor_o
             |outcomes| !outcomes.is_empty(),
         )
         .await?;
-        assert_eq!(y, vec![expected.to_string()], "shared {shared}");
-        assert_eq!(total(&executor, &component, &a).await?, added);
+        assert_eq!(y, vec!["ok:1"], "shared {shared}");
+        assert_eq!(total(&executor, &component, &a).await?, 1);
     }
 
     drop(executor);
@@ -605,6 +635,66 @@ async fn a_self_trigger_runs_on_serial_and_non_serial_agents(
             "shared {shared}"
         );
     }
+
+    drop(executor);
+    Ok(())
+}
+
+/// X on non-serial A, whose running bound is full, triggers a call on A and waits for `release`.
+/// The trigger would wait for X, but nothing waits for it, so it stays pending across a restart
+/// of the executor and runs after X.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_pending_self_trigger_that_waits_for_its_caller_survives_a_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(deps, &context, running_bound(1)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let a = HopAgent::start(&executor, &component, &context, "a", true).await?;
+    let release = create_release(&executor, &component, &a).await?;
+    let key = IdempotencyKey::fresh();
+    let params = || {
+        data_value!(
+            Option::<PromiseId>::None,
+            vec![Hop::to(&a).detached()],
+            1u64,
+            Some(release.clone())
+        )
+    };
+    executor
+        .invoke_agent_with_key(&component, &a.key, &key, "route", params())
+        .await?;
+    eventually(
+        "X triggers the call on A",
+        || pending(&executor, &a, "route"),
+        |pending| *pending == 2,
+    )
+    .await?;
+
+    let executor = executor.restart(Teardown::Shutdown).await?;
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+    let x: String = executor
+        .invoke_and_await_agent_with_key(&component, &a.key, &key, "route", params())
+        .await?
+        .into_typed()?;
+    assert_eq!(x, "triggered");
+    eventually(
+        "A runs the triggered call after X",
+        || total(&executor, &component, &a),
+        |total| *total == 1,
+    )
+    .await?;
+    assert_eq!(started(&executor, &a, "route").await?, 2);
 
     drop(executor);
     Ok(())
@@ -889,9 +979,8 @@ async fn a_cycle_from_background_work_of_a_serial_agent_is_refused(
 /// A call that creates its target runs the constructor with the call's call tree. A creator
 /// that calls `upsert` waits in that synchronous import until the constructor ends, so a
 /// constructor that awaits a call back to its creator is refused, on a serial creator and on a
-/// creator that is not serial and has a free running slot, instead of hanging. A serial creator
-/// accepts the triggered call and runs it after its invocation; a creator that is not serial
-/// refuses the trigger, because it would start at once and wait for the blocked creator.
+/// creator that is not serial and has a free running slot, instead of hanging. Each creator
+/// accepts the triggered call, because nothing waits for it, and runs it after its invocation.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
@@ -925,11 +1014,10 @@ async fn a_constructor_that_calls_its_creator_back_is_refused(
         )
         .await?;
         assert_eq!(outcome, "err:reentrant-call", "shared {shared}");
-        let expected_starts = if shared { 0 } else { 1 };
         eventually(
-            "the creator runs only the accepted trigger",
+            "the creator runs the triggered call",
             || started(&executor, &creator, "total"),
-            |starts| *starts == expected_starts,
+            |starts| *starts == 1,
         )
         .await?;
     }
@@ -938,13 +1026,13 @@ async fn a_constructor_that_calls_its_creator_back_is_refused(
     Ok(())
 }
 
-/// A non-serial agent's constructor that triggers a call on the agent itself is refused, because
-/// nothing starts while the constructor runs; a schedule from the constructor is accepted and
-/// runs after it.
+/// A non-serial agent's constructor that triggers a call on the agent itself and awaits it is
+/// refused at the await, because nothing starts while the constructor runs; the triggered call,
+/// like a schedule from the constructor, is accepted and runs after it.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
-async fn a_constructor_self_call_is_refused_and_its_self_schedule_runs_after_it(
+async fn a_constructor_self_await_is_refused_and_its_self_call_runs_after_it(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
@@ -956,8 +1044,7 @@ async fn a_constructor_self_call_is_refused_and_its_self_schedule_runs_after_it(
         .component_dep(&context.default_environment_id, agent_sdk_rust)
         .store()
         .await?;
-    for (schedule, expected, bumps) in [(false, "err:reentrant-call", 0u64), (true, "scheduled", 1)]
-    {
+    for (schedule, expected) in [(false, "err:reentrant-call"), (true, "scheduled")] {
         let key = agent_key!(
             "SelfCallingConstructor",
             format!("{}-{schedule}", context.redis_prefix()),
@@ -975,8 +1062,7 @@ async fn a_constructor_self_call_is_refused_and_its_self_schedule_runs_after_it(
                 .await?
                 .into_typed::<u64>()
         };
-        let observed = eventually("the scheduled bump runs", read, |n| *n == bumps).await?;
-        assert_eq!(observed, bumps);
+        eventually("the bump runs after the constructor", read, |n| *n == 1).await?;
     }
 
     drop(executor);

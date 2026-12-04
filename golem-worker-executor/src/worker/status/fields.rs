@@ -59,6 +59,7 @@ pub(super) fn calculate_pending_invocations(
                     not_before,
                     invocation_id: idempotency_key,
                     ancestors,
+                    caller_waits,
                     ..
                 } => {
                     // A manual update is the only invocation variant without a semantic
@@ -82,6 +83,7 @@ pub(super) fn calculate_pending_invocations(
                         ancestors_here: agent_id
                             .map(|agent_id| ancestors.on(agent_id).cloned().collect())
                             .unwrap_or_default(),
+                        caller_waits: *caller_waits,
                     });
                 }
                 OplogEntry::AgentInvocationStarted {

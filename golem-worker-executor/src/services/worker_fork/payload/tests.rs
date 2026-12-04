@@ -72,6 +72,7 @@ async fn shared_pending_and_started_payloads_rehome_independently() {
             context.trace_states.clone(),
             context.to_oplog_data(),
             Default::default(),
+            true,
         ),
         OplogEntry::AgentInvocationStarted {
             ancestors: Default::default(),

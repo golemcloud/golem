@@ -72,6 +72,7 @@ fn pending(key: InvocationId, at: u64, not_before: Option<u64>) -> PendingInvoca
         idempotency_key: Some(key),
         manual_update_target_revision: None,
         operation: method("m"),
+        caller_waits: true,
     }
 }
 
