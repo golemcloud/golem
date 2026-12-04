@@ -2986,6 +2986,8 @@ async fn outgoing_http_post_cancel_before_replay_start_admission(
         .get_oplog(&client.worker_id, OplogIndex::INITIAL)
         .await?;
     OplogRules::of(&oplog)
+        .no_calls("http::types::request::contents-write")
+        .no_calls("http::types::request::trailers-write")
         .cancelled_calls("http::client::send", 2)
         .check();
     assert_cancelled_send_spans(&oplog, PublicSpanOutcome::Cancelled);

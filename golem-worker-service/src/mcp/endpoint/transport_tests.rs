@@ -14,7 +14,7 @@
 
 use super::{mcp_http_transport_config, stateless_transport};
 use crate::mcp::McpDeployment;
-use crate::mcp::serving::{McpServing, StatelessServing};
+use crate::mcp::serving::StatelessServing;
 use futures::StreamExt;
 use poem::endpoint::TowerCompatExt;
 use poem::{
@@ -81,7 +81,6 @@ async fn idle_mcp_call(keep_alive: bool) -> (bool, Vec<u8>) {
         } else {
             std::time::Duration::from_secs(3600)
         },
-        ..McpConfig::default()
     };
     let harness = InvocationHarness::with_run_method(AgentMode::Durable);
     harness.answer_native_sessions(NativeSessions::Hold);
@@ -96,8 +95,7 @@ async fn idle_mcp_call(keep_alive: bool) -> (bool, Vec<u8>) {
         &config,
     )
     .before(move |mut request: Request| {
-        let serving: Arc<dyn McpServing> = Arc::new(StatelessServing(deployment.clone()));
-        request.extensions_mut().insert(deployment.clone());
+        let serving = StatelessServing(deployment.clone());
         request.extensions_mut().insert(serving);
         async move { Ok(request) }
     })

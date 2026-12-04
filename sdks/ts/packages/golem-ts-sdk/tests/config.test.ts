@@ -50,6 +50,7 @@ describe('agent config (single-record + s.secret marker)', () => {
     const at = get('configured')!;
     expect(at).toBeDefined();
     expect(at.config).toHaveLength(2);
+    expect(at.config.every((declaration) => declaration.defaultValue === undefined)).toBe(true);
 
     const byPath = Object.fromEntries(at.config.map((c) => [c.path.join('.'), c]));
 
@@ -206,10 +207,13 @@ describe('agent config (single-record + s.secret marker)', () => {
     expect(b.required).toBe(false);
   });
 
-  it('records optional-group presence (requiredKeys) in the compiled tree', () => {
+  it.each([
+    ['optional', z.object({ a: z.number(), b: z.string().optional() }).optional()],
+    ['nullish', z.object({ a: z.number(), b: z.string().optional() }).nullish()],
+  ] as const)('records %s-group presence (requiredKeys) in the compiled tree', (_name, schema) => {
     const tree = compileConfigTree({
       required: z.string(),
-      optionalGroup: z.object({ a: z.number(), b: z.string().optional() }).optional(),
+      optionalGroup: schema,
     });
 
     const group = tree.children.find(

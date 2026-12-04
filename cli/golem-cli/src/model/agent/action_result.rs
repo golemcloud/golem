@@ -237,16 +237,16 @@ pub struct AgentDeletionMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AgentPluginToggleResult {
+pub struct AgentProcessorToggleResult {
     pub activated: bool,
     pub agent_id: AgentId,
-    pub plugin: String,
+    pub processor: String,
     pub priority: i32,
 }
 
-impl NoTextOutput for AgentPluginToggleResult {}
-impl TextOutput for AgentPluginToggleResult {}
+impl NoTextOutput for AgentProcessorToggleResult {}
+impl TextOutput for AgentProcessorToggleResult {}
 
-impl StructuredOutput for AgentPluginToggleResult {
-    const KIND: &'static str = "agent.plugin-toggle";
+impl StructuredOutput for AgentProcessorToggleResult {
+    const KIND: &'static str = "agent.processor-toggle";
 }

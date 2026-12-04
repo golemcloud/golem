@@ -88,8 +88,11 @@ use serde_json::json;
 
 let method = counter_type.method("add")?;
 let input = method.input().pack_json(&json!({ "by": 5 }))?;
-let json_schema = method.input().to_json_schema(true);
+let json_schema = method.input().to_json_schema(true)?;
 ```
+
+Malformed JSON examples in schema metadata make `to_json_schema` return
+`GolemReflectError::SchemaRender`.
 
 Use `invoke_json` for automatic JSON packing and unpacking. Use explicit
 `pack_json`, `invoke_value`, and `unpack_json` when the boundary needs access to

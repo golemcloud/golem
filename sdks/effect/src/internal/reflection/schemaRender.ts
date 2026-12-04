@@ -26,12 +26,7 @@ import { parseUuid, uuidToString } from "golem:core/types@2.0.0"
 import { parseJsonValue, stringifyJsonValue } from "../schema-model/json.js"
 
 export type JsonValue =
-  | null
-  | boolean
-  | number
-  | string
-  | JsonValue[]
-  | { readonly [key: string]: JsonValue }
+  null | boolean | number | string | JsonValue[] | { readonly [key: string]: JsonValue }
 export interface RenderIssue {
   readonly path: ReadonlyArray<string | number>
   readonly message: string
@@ -933,14 +928,13 @@ function attachMetadata(
   schema: Record<string, JsonValue>,
   metadata: SchemaType["metadata"],
 ): Record<string, JsonValue> {
+  const examples = metadata.examples.map(parseJsonValue)
   return {
     ...schema,
     ...(metadata.doc === undefined || schema.description !== undefined
       ? {}
       : { description: metadata.doc }),
-    ...(metadata.examples.length === 0 || schema.examples !== undefined
-      ? {}
-      : { examples: metadata.examples }),
+    ...(examples.length === 0 || schema.examples !== undefined ? {} : { examples }),
     ...(metadata.deprecated === undefined
       ? {}
       : {
@@ -1106,7 +1100,7 @@ function discriminatorMatches(rule: { tag: string; val?: unknown }, value: JsonV
       value !== null &&
       !Array.isArray(value) &&
       typeof value === "object" &&
-      field.fieldName in value &&
+      Object.hasOwn(value, field.fieldName) &&
       (field.literal === undefined ||
         (value as Record<string, JsonValue>)[field.fieldName] === field.literal)
     )
@@ -1116,7 +1110,7 @@ function discriminatorMatches(rule: { tag: string; val?: unknown }, value: JsonV
       value !== null &&
       !Array.isArray(value) &&
       typeof value === "object" &&
-      !((rule.val as string) in value)
+      !Object.hasOwn(value, rule.val as string)
     )
   }
   return false

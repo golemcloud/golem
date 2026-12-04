@@ -142,6 +142,8 @@ lazy val model = crossProject(JVMPlatform, JSPlatform)
     // The shared PrincipalRef text-form vectors.
     Test / unmanagedResourceDirectories += (ThisBuild / baseDirectory).value.getParentFile.getParentFile /
       "test-data" / "caller-identity",
+    Test / unmanagedResources += (ThisBuild / baseDirectory).value.getParentFile.getParentFile /
+      "test-data" / "schema-conformance" / "types-v1.json",
     Compile / unmanagedSourceDirectories ++= Seq(
       (ThisBuild / baseDirectory).value / "model" / ".jvm" / "src" / "main" / "scala"
     ),
