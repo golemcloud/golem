@@ -38,7 +38,9 @@ fn s32_graph() -> @model.SchemaGraph {
 /// Assemble an agent type that reuses `test.Foo` in the constructor, a method
 /// input, and a config declaration, plus an auto-injected principal parameter
 /// and an s32 method output.
-fn sample_agent_type() -> @common.AgentType raise {
+fn sample_agent_type(
+  default_value~ : @model.SchemaValue = @model.Record([@model.S32(42)]),
+) -> @common.AgentType raise {
   let def : AgentTypeDef = {
     type_name: "Sample",
     kind: REGULAR,
@@ -70,12 +72,26 @@ fn sample_agent_type() -> @common.AgentType raise {
         source: LOCAL,
         path: ["a", "b"],
         value_type: foo_graph(),
-        default_value: Some(@model.Record([@model.S32(42)])),
+        default_value: Some(default_value),
       },
     ],
     a2a: None,
   }
   def.to_agent_type()
+}
+
+///|
+test "unencodable config defaults return schema errors without trapping" {
+  try
+    sample_agent_type(default_value=@model.Record([@model.S16(32768)]))
+  catch {
+    @model.SchemaModelError::EncodeError(message) =>
+      assert_true(message.contains("s16 value out of range"))
+    other => fail(repr(other))
+  } noraise {
+    _ => fail("expected an invalid config default diagnostic")
+  }
+  assert_true(sample_agent_type().config[0].default_value is Some(_))
 }
 
 ///|
