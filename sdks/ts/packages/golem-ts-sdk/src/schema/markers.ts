@@ -1749,8 +1749,16 @@ export const s = {
       discriminator: DiscriminatorRule;
     }[],
   >(
-    branches: Branches,
+    inputBranches: Branches,
   ): MarkerSchema<StandardSchemaV1.InferOutput<Branches[number]['schema']>, 'rich'> => {
+    const branches = inputBranches.map(({ tag, schema, discriminator }) => ({
+      tag,
+      schema,
+      discriminator:
+        discriminator.tag === 'field-equals'
+          ? { ...discriminator, val: { ...discriminator.val } }
+          : { ...discriminator },
+    }));
     if (
       branches.length === 0 ||
       new Set(branches.map((branch) => branch.tag)).size !== branches.length
