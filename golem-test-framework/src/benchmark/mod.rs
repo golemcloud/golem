@@ -36,7 +36,8 @@ pub use invocation_error::{
 pub use results::{
     BenchmarkArtifact, BenchmarkArtifacts, BenchmarkResult, BenchmarkRunResult, BenchmarkRunner,
     BenchmarkSource, BenchmarkSuiteResult, BenchmarkSuiteResultCollection, CeilingMeasurement,
-    HARNESS_VERSION, MeasurementEnvironment, ResultKey, RunMetadata, benchmark_sockets_enabled,
+    HARNESS_VERSION, MeasurementEnvironment, ResultKey, RpcRoute, RunMetadata,
+    benchmark_sockets_enabled,
 };
 
 use crate::config::benchmark::TestMode;

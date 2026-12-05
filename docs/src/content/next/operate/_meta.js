@@ -10,4 +10,5 @@ export default {
   durable_streams: "Durable Streams",
   invocation_context: "Invocation Context",
   plugins: "Oplog Processor Plugins",
+  "measurement-shapes": "Measurement Shapes",
 }

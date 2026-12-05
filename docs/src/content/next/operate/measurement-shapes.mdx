@@ -1,0 +1,32 @@
+# Measurement shapes
+
+A shape specifies the compute layout for a scalability ceiling run. The table gives the Golem Cloud layouts. CPU and memory values are per node.
+
+| Shape | Worker executors | Executor node | Worker service, registry, and compilation | Shard managers and etcd |
+| --- | ---: | --- | --- | --- |
+| `single` | 1 | `c8gd.2xlarge`, 8 vCPU, 16 GiB | All services share the executor node | One shard manager in single mode |
+| `small` | 2 | `c8gd.4xlarge`, 16 vCPU, 32 GiB | 3 nodes per service, `m7g.xlarge`, 4 vCPU, 16 GiB | 3 shard managers and 3 etcd nodes |
+| `medium` | 5 | `c8gd.4xlarge`, 16 vCPU, 32 GiB | 5 nodes per service, `m7g.xlarge`, 4 vCPU, 16 GiB | 3 shard managers and 3 etcd nodes |
+| `large` | 10 | `c8gd.4xlarge`, 16 vCPU, 32 GiB | 10 nodes per service, `m7g.xlarge`, 4 vCPU, 16 GiB | 3 shard managers and 3 etcd nodes |
+
+Single mode is the shard manager mode used by the Golem Cloud `single` reference layout. The mode does not define the shape. A published ceiling must record the shard manager mode used for the run.
+
+The `c8gd` and `m7g` nodes use ARM64. Do not use an ARM64 result to infer an x86 ceiling.
+
+When a run scales out, its shape is the starting layout, including the node size and per-node layout. The executors-per-cluster run starts from `large` and reports the executor count it reaches. For example, a run that reaches 12 executors reports `large` as its shape and 12 as the count reached.
+
+## Evidence for a published ceiling
+
+A published scalability ceiling records the shape and CPU architecture. If the run scales out, record the starting shape. Record the shard manager mode used for the run and whether agent-to-agent calls traveled directly between executors or through the worker service.
+
+In `stores`, the writer uses the exact keys `cache` and `blob`. It names the cache backend under `cache`, or writes lowercase `none` if no cache ran. It records the blob backend used under `blob` and reports the actual state store roles and their backends. Record the applicable capacities for the stores used in the run. For each store role that uses Aurora PostgreSQL, writers emit `aurora` as the canonical value in `stores`. For that role, writers record a positive value in Aurora Capacity Units (ACU) in `capacity`. The key is `aurora_acu_{role}`, where `{role}` must match the key in `stores`.
+
+In `capacity`, `executor_disk_read_bytes_per_second` and `executor_disk_write_bytes_per_second` record the executor disk bandwidth. `executor_disk_read_iops` and `executor_disk_write_iops` record the executor disk input and output operations per second. The Cloud executors use local NVMe. The disk bandwidth and IOPS are separate from the per-agent disk limit.
+
+Ordinary benchmark records can omit ceiling evidence. When a result is selected as a ceiling, it must declare one of the four shape names (`single`, `small`, `medium`, or `large`), a `blob` store, at least one state store, a `cache` entry, and a positive per-agent memory bound. The literal value `none` cannot satisfy the required blob or state store evidence. Selection also requires positive values for the four executor disk capacities and each declared Aurora role's ACU. Both maps can contain other entries. Selection checks what the file declares. The writer is responsible for using the correct state role names and reporting what the cluster used.
+
+## Workloads and bounds
+
+Each ceiling states the workload agent and its SDK. The six workload agents are `echo`, `stateful`, `waiting`, `heavy`, `coding`, and `SupportCall`. "Designing for scale" will give workload-mix advice. The mix is advice only and is not a ceiling.
+
+Golem Cloud plans set 1 GiB of memory and 1 GiB of disk per agent. The self-hosted default plan sets 1 GiB of memory per agent and has no disk limit. The implemented default is 32 running invocations per agent. The planned Golem 2.0 default is 1,024 pending invocations per agent. Each ceiling result records the bounds that were in effect for the run, even if they differ from the defaults.
