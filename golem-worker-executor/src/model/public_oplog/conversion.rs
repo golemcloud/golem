@@ -17,6 +17,7 @@ use crate::services::oplog::{
     OplogPayloadDownloadError, OplogReadError, OplogReadSource, UnreadableOplog,
 };
 use golem_common::model::durable_stream::StreamSessionRecord;
+use golem_common::model::oplog::payload::public_egress::host_request_to_public_value;
 use golem_common::model::oplog::payload::types::{
     PublicRpcResponse, PublicSecretDisguised, PublicToolOperationTerminal, RecordedRpcResult,
     RecordedToolResult, RemoteResultReference, SerializableCustomToolError, SerializableToolError,
@@ -1469,9 +1470,7 @@ async fn public_host_request(
                 .into_typed_schema_value()
                 .map_err(|error| error.to_string())?)
         }
-        other => Ok(other
-            .into_typed_schema_value()
-            .map_err(|error| error.to_string())?),
+        other => Ok(host_request_to_public_value(other)?),
     }
 }
 

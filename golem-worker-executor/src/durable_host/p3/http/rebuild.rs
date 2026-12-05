@@ -493,6 +493,7 @@ mod tests {
             path_with_query: Some("/stream?x=1".to_string()),
             headers,
             options: None,
+            substitutions: Vec::new(),
         }
     }
 
