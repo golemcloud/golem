@@ -33,10 +33,12 @@ use test_r::test;
 use uuid::Uuid;
 
 /// Lifetimes and tombstones as the loader observed them. Every agent of the world is live with
-/// its current fingerprint unless `lifetimes` says otherwise.
+/// its current fingerprint unless `lifetimes` says otherwise, and every invocation runs unless
+/// `ended_invocations` records its final outcome.
 #[derive(Default)]
 struct Facts {
     revoked: Vec<CardId>,
+    ended_invocations: Vec<InvocationRef>,
     lifetimes: Vec<(AgentId, Option<AgentFingerprint>)>,
     agents: Vec<(AgentId, AgentFingerprint)>,
     invalid_sessions: Vec<SessionRef>,
@@ -90,8 +92,8 @@ impl Observations for Facts {
             .map(|(_, fingerprint)| *fingerprint))
     }
 
-    fn invocation_live(&self, _: &InvocationRef) -> Result<bool, ObservationError> {
-        Ok(true)
+    fn invocation_ended(&self, invocation: &InvocationRef) -> Result<bool, ObservationError> {
+        Ok(self.ended_invocations.contains(invocation))
     }
 
     fn session_valid(&self, session: &SessionRef) -> Result<bool, ObservationError> {
@@ -2115,6 +2117,243 @@ fn ended_and_revoked_cards_and_tokens_give_nothing() {
         ),
         Evaluation::Deny(Refusal::Error(EvaluationError::TokenCard))
     );
+}
+
+fn invocation(w: &World, n: usize, id: u128) -> InvocationRef {
+    InvocationRef::Agent {
+        agent_id: w.agents[n].id,
+        fingerprint: w.agents[n].fingerprint,
+        invocation_id: crate::base_model::InvocationId(Uuid::from_u128(id)),
+    }
+}
+
+#[test]
+fn an_instance_bound_ends_at_deletion_or_final_outcome_only() {
+    let w = world();
+    let grant = "agent(/acme/customer-1/-/shop/prod/Worker(*)) @ * : invoke : *";
+    let bound = |bounds: Vec<Bound>| Card {
+        bounds,
+        ..w.card(1, &[grant], &[])
+    };
+    let usable = |card: &Card, facts: &Facts| usable_here(card, None, at(NOW), facts).unwrap();
+    let live = Facts::of(&w);
+
+    let on_agent = bound(vec![Bound::Agent {
+        agent_id: w.agents[1].id,
+        fingerprint: w.agents[1].fingerprint,
+    }]);
+    let deleted = Facts {
+        lifetimes: vec![(w.agents[1].id, None)],
+        ..Facts::of(&w)
+    };
+    let recreated = Facts {
+        lifetimes: vec![(w.agents[1].id, Some(AgentFingerprint(Uuid::from_u128(999))))],
+        ..Facts::of(&w)
+    };
+    assert_eq!(usable(&on_agent, &live), Usability::Usable);
+    assert_eq!(usable(&on_agent, &deleted), Usability::Ended);
+    assert_eq!(usable(&on_agent, &recreated), Usability::Ended);
+
+    let (mine, other) = (invocation(&w, 0, 11), invocation(&w, 0, 12));
+    let on_invocation = bound(vec![Bound::Invocation(mine.clone())]);
+    let ended = |invocation: &InvocationRef| Facts {
+        ended_invocations: vec![invocation.clone()],
+        ..Facts::of(&w)
+    };
+    // A running, suspended or crashed invocation, or one asked to cancel, has no final outcome.
+    assert_eq!(usable(&on_invocation, &live), Usability::Usable);
+    assert_eq!(usable(&on_invocation, &ended(&other)), Usability::Usable);
+    assert_eq!(usable(&on_invocation, &ended(&mine)), Usability::Ended);
+
+    assert_eq!(
+        usable(&bound(vec![Bound::SelfBound]), &live),
+        Usability::Ended
+    );
+    assert_eq!(
+        usable(&bound(vec![Bound::Time(at(NOW + 1))]), &live),
+        Usability::Usable
+    );
+    assert_eq!(
+        usable(&bound(vec![Bound::Time(at(NOW))]), &live),
+        Usability::Ended
+    );
+
+    let me = w.agent_pair(0);
+    let parts = [w.invoke(1)];
+    for (card, facts, allowed) in [
+        (&on_agent, &live, true),
+        (&on_agent, &recreated, false),
+        (&on_invocation, &live, true),
+        (&on_invocation, &ended(&mine), false),
+    ] {
+        assert_eq!(
+            matches!(
+                run(
+                    &w,
+                    facts,
+                    Some(&me),
+                    &[wallet(card)],
+                    &[],
+                    &parts,
+                    request(None)
+                ),
+                Evaluation::Allow(_)
+            ),
+            allowed
+        );
+    }
+}
+
+#[test]
+fn a_confined_card_works_only_for_its_invocation_until_its_final_outcome() {
+    let w = world();
+    let (lender, callee) = (invocation(&w, 0, 11), invocation(&w, 1, 12));
+    let id = |n: u128| CardId::Stored(Uuid::from_u128(n));
+    let held = Card {
+        token_permission: true,
+        ..w.card(
+            1,
+            &["agent(/acme/customer-1/-/shop/prod/Worker(*)) @ * : invoke : *"],
+            &[],
+        )
+    };
+    let lent = held
+        .attach(&w.agent_pair(0), lender.clone(), id(2), at(NOW), &w)
+        .unwrap();
+    let passed_on = lent
+        .attach(&w.agent_pair(1), callee.clone(), id(3), at(NOW), &w)
+        .unwrap();
+    let derived = lent
+        .derive(
+            Derivation {
+                grants: lent.grants.clone(),
+                token_permission: true,
+                ..Derivation::default()
+            },
+            id(4),
+            at(NOW),
+            &w,
+        )
+        .unwrap();
+    let live = Facts::of(&w);
+    let ended = |invocation: &InvocationRef| Facts {
+        ended_invocations: vec![invocation.clone()],
+        ..Facts::of(&w)
+    };
+    let usable = |card: &Card, attributed: Option<&InvocationRef>, facts: &Facts| {
+        usable_here(card, attributed, at(NOW), facts).unwrap()
+    };
+
+    let confined_only = Card {
+        bounds: vec![],
+        ..lent.clone()
+    };
+    for card in [&lent, &derived, &confined_only] {
+        assert_eq!(usable(card, Some(&lender), &live), Usability::Usable);
+        assert_eq!(
+            usable(card, Some(&callee), &live),
+            Usability::ConfinedElsewhere
+        );
+        assert_eq!(usable(card, None, &live), Usability::ConfinedElsewhere);
+        assert_eq!(
+            usable(card, Some(&lender), &ended(&lender)),
+            Usability::Ended
+        );
+        assert_eq!(
+            usable(card, Some(&lender), &ended(&callee)),
+            Usability::Usable
+        );
+    }
+    assert_eq!(usable(&passed_on, Some(&callee), &live), Usability::Usable);
+    assert_eq!(
+        usable(&passed_on, Some(&lender), &live),
+        Usability::ConfinedElsewhere
+    );
+    assert_eq!(
+        usable(&passed_on, Some(&callee), &ended(&lender)),
+        Usability::Ended
+    );
+    assert_eq!(
+        usable(&passed_on, Some(&callee), &ended(&callee)),
+        Usability::Ended
+    );
+
+    // No candidate of the evaluator comes with an attributed invocation, so a confined card
+    // gives running code nothing, but a token made from it gives every presenter its authority
+    // until the card ends.
+    let me = w.agent_pair(0);
+    let parts = [w.invoke(1)];
+    assert!(!matches!(
+        run(
+            &w,
+            &live,
+            Some(&me),
+            &[wallet(&derived)],
+            &[],
+            &parts,
+            Mode::Execution
+        ),
+        Evaluation::Allow(_)
+    ));
+    let token = token_for(&derived, 1);
+    let presented = |presenter: Option<&Pair>, facts: &Facts| {
+        matches!(
+            run(
+                &w,
+                facts,
+                presenter,
+                &[Candidate {
+                    card: &derived,
+                    provenance: Provenance::Token(&token),
+                }],
+                &[],
+                &parts,
+                request(None)
+            ),
+            Evaluation::Allow(_)
+        )
+    };
+    let account = w.account_pair(0);
+    for presenter in [None, Some(&account)] {
+        assert!(presented(presenter, &live));
+        assert!(!presented(presenter, &ended(&lender)));
+    }
+
+    // Inspecting the ended card and revoking it under one's own authority are not uses of it.
+    let facts = Facts {
+        card_ancestors: vec![(derived.id.clone(), derived.ancestors.clone())],
+        ..ended(&lender)
+    };
+    for name in ["inspect", "revoke"] {
+        let own = w.card(
+            9,
+            &[&format!(
+                "card(/acme/customer-1) @ * : {name} : {}",
+                derived.id
+            )],
+            &[],
+        );
+        let parts = [Part {
+            verb: verb(Class::Card, name),
+            target: PartTarget::Account(customer()),
+            resource: ResourcePattern::Card(derived.id.clone()),
+        }];
+        assert!(
+            matches!(
+                run(
+                    &w,
+                    &facts,
+                    Some(&account),
+                    &[wallet(&own)],
+                    &[],
+                    &parts,
+                    request(None)
+                ),
+                Evaluation::Allow(_)
+            ),
+            "{name}"
+        );
+    }
 }
 
 #[test]
