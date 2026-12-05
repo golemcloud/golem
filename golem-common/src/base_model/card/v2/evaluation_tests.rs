@@ -25,7 +25,7 @@ use crate::base_model::card::{
 };
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::tool::ToolName;
-use crate::base_model::{AgentFingerprint, AgentId};
+use crate::base_model::{AgentFingerprint, AgentId, InvocationId};
 use proptest::prelude::*;
 use std::cell::Cell;
 use std::net::IpAddr;
@@ -226,6 +226,7 @@ fn run<'a>(
         &Check {
             principal,
             candidates,
+            invocation: None,
             limits,
             parts,
             mode,
@@ -1756,6 +1757,339 @@ fn supports_carry_the_full_ancestry_and_the_presenting_token() {
             request(None)
         ),
         Evaluation::Deny(Refusal::NotCovered { part: 1 })
+    );
+}
+
+fn invocation_of(world: &World, n: usize, id: u128) -> InvocationRef {
+    InvocationRef::Agent {
+        agent_id: world.agents[n].id,
+        fingerprint: world.agents[n].fingerprint,
+        invocation_id: InvocationId(Uuid::from_u128(id)),
+    }
+}
+
+fn tool_invocation(tool_name: &str, id: u128) -> InvocationRef {
+    InvocationRef::Tool {
+        environment_id: EnvironmentId(Uuid::from_u128(100 + SHOP_PROD as u128)),
+        tool_name: ToolName::try_from(tool_name).unwrap(),
+        invocation_id: InvocationId(Uuid::from_u128(id)),
+    }
+}
+
+/// The child that attaching a card with `grants` installs in the wallet of `invocation`.
+fn lent_child(world: &World, invocation: &InvocationRef, grants: &[&str]) -> Card {
+    Card {
+        id: CardId::Lent {
+            invocation: invocation.clone(),
+            ordinal: 0,
+        },
+        bounds: vec![Bound::Invocation(invocation.clone())],
+        confinement: Some(invocation.clone()),
+        ..world.card(0, grants, &[])
+    }
+}
+
+fn confined(card: Card, invocation: &InvocationRef) -> Card {
+    Card {
+        confinement: Some(invocation.clone()),
+        ..card
+    }
+}
+
+fn run_in<'a>(
+    world: &World,
+    facts: &Facts,
+    principal: &'a Pair,
+    candidates: &'a [Candidate<'a>],
+    invocation: &'a InvocationWallet,
+    limits: &'a [Limit],
+    parts: &'a [Part],
+) -> Evaluation<'a> {
+    evaluate(
+        &Check {
+            principal: Some(principal),
+            candidates,
+            invocation: Some(invocation),
+            limits,
+            parts,
+            mode: Mode::Execution,
+            now: at(NOW),
+        },
+        world,
+        facts,
+    )
+}
+
+#[test]
+fn the_invocation_wallet_supports_only_what_the_principal_does_not_cover() {
+    let w = world();
+    let facts = Facts::of(&w);
+    let me = w.agent_pair(0);
+    let id = w.id(0);
+    let i7 = invocation_of(&w, 0, 7);
+    let own = w.card(
+        1,
+        &[&format!("filesystem({id}) @ {id} : read : /data/**")],
+        &[],
+    );
+    let child = lent_child(
+        &w,
+        &i7,
+        &[&format!("filesystem({id}) @ {id} : * : /data/**")],
+    );
+    let lent = InvocationWallet::new(i7, Some(child.clone()), vec![], vec![]).unwrap();
+    let candidates = [wallet(&own)];
+    let read = [w.files(0, "read", "/data/x")];
+    let write = [w.files(0, "write", "/data/x")];
+
+    assert_eq!(
+        support_ids(&run_in(&w, &facts, &me, &candidates, &lent, &[], &read)),
+        vec![(own.id.clone(), None)]
+    );
+    assert_eq!(
+        support_ids(&run_in(&w, &facts, &me, &candidates, &lent, &[], &write)),
+        vec![(child.id.clone(), None)]
+    );
+    assert_eq!(
+        support_ids(&run_in(&w, &facts, &me, &[], &lent, &[], &read)),
+        vec![(child.id.clone(), None)]
+    );
+    assert_eq!(
+        run(
+            &w,
+            &facts,
+            Some(&me),
+            &candidates,
+            &[],
+            &write,
+            Mode::Execution
+        ),
+        Evaluation::Deny(Refusal::NotCovered { part: 0 })
+    );
+
+    let deploy = w.tool_pair(SHOP_PROD, "deploy");
+    let git = "tool(/acme/customer-1/-/shop/prod/git) @ *";
+    let tool_own = w.card(3, &[&format!("{git} : invoke : status")], &[]);
+    let installed = w.card(4, &[&format!("{git} : invoke : *")], &[]);
+    let tool_lent = InvocationWallet::new(
+        tool_invocation("deploy", 9),
+        None,
+        vec![installed.clone()],
+        vec![],
+    )
+    .unwrap();
+    let status = [Part {
+        verb: verb(Class::Tool, "invoke"),
+        target: w.git(),
+        resource: opaque_status(),
+    }];
+    assert_eq!(
+        support_ids(&run_in(
+            &w,
+            &facts,
+            &deploy,
+            &[wallet(&tool_own)],
+            &tool_lent,
+            &[],
+            &status
+        )),
+        vec![(tool_own.id.clone(), None)]
+    );
+    assert_eq!(
+        support_ids(&run_in(&w, &facts, &deploy, &[], &tool_lent, &[], &status)),
+        vec![(installed.id.clone(), None)]
+    );
+}
+
+#[test]
+fn the_principal_comes_first_for_each_part_of_an_operation() {
+    let w = world();
+    let facts = Facts::of(&w);
+    let me = w.agent_pair(0);
+    let id = w.id(0);
+    let i7 = invocation_of(&w, 0, 7);
+    let reads = format!("filesystem({id}) @ {id} : read : /data/**");
+    let own = w.card(1, &[&reads], &[]);
+    let issued = confined(w.card(2, &[&reads], &[]), &i7);
+    let child = lent_child(
+        &w,
+        &i7,
+        &[&format!("filesystem({id}) @ {id} : * : /data/**")],
+    );
+    let lent =
+        InvocationWallet::new(i7, Some(child.clone()), vec![], vec![issued.clone()]).unwrap();
+    let parts = [
+        w.files(0, "read", "/data/x"),
+        w.files(0, "write", "/data/x"),
+    ];
+
+    assert_eq!(
+        support_ids(&run_in(
+            &w,
+            &facts,
+            &me,
+            &[wallet(&own)],
+            &lent,
+            &[],
+            &parts
+        )),
+        vec![(own.id.clone(), None), (child.id.clone(), None)]
+    );
+    assert_eq!(
+        support_ids(&run_in(&w, &facts, &me, &[], &lent, &[], &parts)),
+        vec![(child.id.clone(), None), (issued.id.clone(), None)]
+    );
+}
+
+#[test]
+fn a_confined_card_gives_authority_only_from_its_own_invocation_wallet() {
+    let w = world();
+    let facts = Facts::of(&w);
+    let me = w.agent_pair(0);
+    let id = w.id(0);
+    let i7 = invocation_of(&w, 0, 7);
+    let i8 = invocation_of(&w, 0, 8);
+    let child = lent_child(
+        &w,
+        &i7,
+        &[&format!("filesystem({id}) @ {id} : write : /data/**")],
+    );
+    let lent7 = InvocationWallet::new(i7, Some(child.clone()), vec![], vec![]).unwrap();
+    let lent8 = InvocationWallet::new(i8, None, vec![], vec![]).unwrap();
+    let write = [w.files(0, "write", "/data/x")];
+    let denied = Evaluation::Deny(Refusal::NotCovered { part: 0 });
+
+    assert_eq!(
+        support_ids(&run_in(&w, &facts, &me, &[], &lent7, &[], &write)),
+        vec![(child.id.clone(), None)]
+    );
+    assert_eq!(run_in(&w, &facts, &me, &[], &lent8, &[], &write), denied);
+    assert_eq!(
+        run_in(&w, &facts, &me, &[wallet(&child)], &lent8, &[], &write),
+        denied
+    );
+    assert_eq!(
+        run(
+            &w,
+            &facts,
+            Some(&me),
+            &[wallet(&child)],
+            &[],
+            &write,
+            Mode::Execution
+        ),
+        denied
+    );
+}
+
+#[test]
+fn the_principal_limits_cap_the_invocation_wallet() {
+    let w = world();
+    let facts = Facts::of(&w);
+    let me = w.agent_pair(0);
+    let id = w.id(0);
+    let i7 = invocation_of(&w, 0, 7);
+    let child = lent_child(
+        &w,
+        &i7,
+        &[&format!("filesystem({id}) @ {id} : * : /data/**")],
+    );
+    let lent = InvocationWallet::new(i7, Some(child.clone()), vec![], vec![]).unwrap();
+    let reads = Limit::new(
+        LimitTarget::AgentType {
+            environment_id: EnvironmentId(Uuid::from_u128(100 + SHOP_PROD as u128)),
+            agent_type: AgentTypeName("Support".into()),
+        },
+        vec![w.grant("filesystem(?agent) @ * : read : /data/**")],
+        vec![],
+    )
+    .unwrap();
+    let limits = [reads];
+
+    assert_eq!(
+        run_in(
+            &w,
+            &facts,
+            &me,
+            &[],
+            &lent,
+            &limits,
+            &[w.files(0, "write", "/data/x")]
+        ),
+        Evaluation::Deny(Refusal::NotCovered { part: 0 })
+    );
+    assert_eq!(
+        support_ids(&run_in(
+            &w,
+            &facts,
+            &me,
+            &[],
+            &lent,
+            &limits,
+            &[w.files(0, "read", "/data/x")]
+        )),
+        vec![(child.id.clone(), None)]
+    );
+}
+
+#[test]
+fn an_invocation_wallet_holds_only_the_cards_of_its_invocation() {
+    let w = world();
+    let id = w.id(0);
+    let grant = format!("filesystem({id}) @ {id} : read : /data/**");
+    let card = w.card(1, &[&grant], &[]);
+    let i7 = invocation_of(&w, 0, 7);
+    let i8 = invocation_of(&w, 0, 8);
+    let t9 = tool_invocation("deploy", 9);
+    let child = lent_child(&w, &i7, &[&grant]);
+    let new = InvocationWallet::new;
+
+    assert!(
+        new(
+            i7.clone(),
+            Some(child.clone()),
+            vec![],
+            vec![confined(card.clone(), &i7)]
+        )
+        .is_ok()
+    );
+    assert!(new(t9.clone(), None, vec![card.clone()], vec![card.clone()]).is_ok());
+
+    for wrong in [
+        confined(card.clone(), &i7),
+        Card {
+            confinement: None,
+            ..child.clone()
+        },
+        confined(child.clone(), &i8),
+        Card {
+            id: CardId::Lent {
+                invocation: i8.clone(),
+                ordinal: 0,
+            },
+            ..child.clone()
+        },
+    ] {
+        assert_eq!(
+            new(i7.clone(), Some(wrong), vec![], vec![]),
+            Err(InvocationWalletError::Child)
+        );
+    }
+    assert_eq!(
+        new(i7.clone(), None, vec![confined(card.clone(), &i7)], vec![]),
+        Err(InvocationWalletError::AgentInstall)
+    );
+    assert_eq!(
+        new(i7.clone(), None, vec![], vec![card.clone()]),
+        Err(InvocationWalletError::AgentIssue)
+    );
+    assert_eq!(
+        new(i7.clone(), None, vec![], vec![confined(card.clone(), &i8)]),
+        Err(InvocationWalletError::ConfinedElsewhere)
+    );
+    assert_eq!(
+        new(t9.clone(), None, vec![confined(card.clone(), &i7)], vec![]),
+        Err(InvocationWalletError::ConfinedElsewhere)
     );
 }
 
