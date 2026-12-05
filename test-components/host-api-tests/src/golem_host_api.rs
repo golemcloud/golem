@@ -282,6 +282,22 @@ pub trait GolemHostApi {
         entry_index: u64,
         divergence_index: Option<u64>,
     ) -> Result<(), String>;
+    /// Enriches a forged raw failed update at `entry_index` of the oplog of `agent_id`, whose
+    /// divergence names `divergence_index` with an expected host call of unknown request.
+    fn enrich_forged_failed_update_of(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        divergence_index: u64,
+    ) -> Result<(), String>;
+    /// Enriches a forged raw `AgentInvocationFinished` at `entry_index` of the oplog of
+    /// `agent_id`, whose result refers to the `AgentInvocationReturned` at `returned_index`.
+    fn enrich_forged_finished_result(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        returned_index: u64,
+    ) -> Result<(), String>;
     fn get_config_value_result(&self, key: Vec<String>) -> Result<(), String>;
     fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String>;
     fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String>;
@@ -1170,6 +1186,78 @@ impl GolemHostApi for GolemHostApiImpl {
         oplog::enrich_oplog_entries(
             metadata.environment_id,
             metadata.agent_id,
+            vec![(entry_index, entry)],
+            metadata.component_revision,
+        )
+        .map(|_| ())
+    }
+
+    fn enrich_forged_failed_update_of(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        divergence_index: u64,
+    ) -> Result<(), String> {
+        use gated_host_bindings::golem::api::oplog;
+
+        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let entry = oplog::OplogEntry::FailedUpdate(oplog::FailedUpdateParameters {
+            timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+            target_revision: metadata.component_revision,
+            details: None,
+            snapshot_assisted_details: None,
+            update_attempt_index: None,
+            failure_class: oplog::UpdateFailureClass::Divergence,
+            divergence: Some(oplog::ReplayDivergence {
+                oplog_index: divergence_index,
+                expected: oplog::ReplayStep::HostCall(oplog::ReplayHostCall {
+                    function_name: "golem::api::get_self_metadata".to_string(),
+                    durable_function_type: oplog::WrappedFunctionType::ReadLocal,
+                    parent_start_index: None,
+                    invocation_id: None,
+                    observational_owner: None,
+                    carries_request: true,
+                    request: None,
+                }),
+                actual: oplog::ReplayStep::EndOfHistory,
+                mismatched: vec![],
+                replay_start: None,
+            }),
+        });
+        oplog::enrich_oplog_entries(
+            metadata.environment_id,
+            wire_agent_id(agent_id),
+            vec![(entry_index, entry)],
+            metadata.component_revision,
+        )
+        .map(|_| ())
+    }
+
+    fn enrich_forged_finished_result(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        returned_index: u64,
+    ) -> Result<(), String> {
+        use gated_host_bindings::golem::api::oplog;
+
+        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let entry = oplog::OplogEntry::AgentInvocationFinished(
+            oplog::RawAgentInvocationFinishedParameters {
+                timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+                invocation_id: oplog::Uuid {
+                    high_bits: 0x2244,
+                    low_bits: 0x2244,
+                },
+                result: oplog::FinishedResult::Returned(returned_index),
+                method_name: None,
+                consumed_fuel: 0,
+                component_revision: metadata.component_revision,
+            },
+        );
+        oplog::enrich_oplog_entries(
+            metadata.environment_id,
+            wire_agent_id(agent_id),
             vec![(entry_index, entry)],
             metadata.component_revision,
         )

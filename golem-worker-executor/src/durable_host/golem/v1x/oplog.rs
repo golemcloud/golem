@@ -33,6 +33,7 @@ use crate::preview2::golem_api_1_x::oplog::HostSearchOplog;
 use crate::preview2::golem_api_1_x::oplog::OplogReadError;
 use crate::preview2::golem_api_1_x::oplog::SearchOplog;
 use crate::services::HasOplogService;
+use crate::services::oplog::retention::OplogRetention;
 use crate::services::worker::ResolvedAgentIdentity;
 use crate::worker::status::calculate_last_known_status_with_checkpoint;
 use crate::worker::status::decoding_revision_at;
@@ -154,6 +155,35 @@ impl<Ctx: WorkerCtx> OwnerStartAccess for GuestOwnerStarts<'_, Ctx> {
     }
 }
 
+/// The access of the public form of the entries that a guest passes to `enrich-oplog-entries`.
+/// The grant check of the call covers the indexes of these entries. The public form fails as
+/// expired at an entry below the retained start, without a grant check and without a read, also
+/// at index 1, which the oplog lets a reader read alone. Any other entry that the public form
+/// reads needs `access`.
+struct EnrichedEntries<'a, A> {
+    passed: BTreeSet<OplogIndex>,
+    agent_id: &'a AgentId,
+    retention: OplogRetention,
+    access: &'a mut A,
+}
+
+impl<A: OwnerStartAccess> OwnerStartAccess for EnrichedEntries<'_, A> {
+    async fn check(&mut self, index: OplogIndex) -> Result<(), String> {
+        self.retained(index)?;
+        if self.passed.contains(&index) {
+            Ok(())
+        } else {
+            self.access.check(index).await
+        }
+    }
+
+    fn retained(&self, index: OplogIndex) -> Result<(), String> {
+        self.retention
+            .check_agent_from(self.agent_id, index)
+            .map_err(|error| WorkerExecutorError::from(error).to_string())
+    }
+}
+
 /// Reads the expected requests of the replay divergences in a guest batch of `count` indexes
 /// from `start` that lie outside the batch, which the grant check of the batch does not cover.
 /// Like `enrich-oplog-entries`, it checks the grant for each of these indexes first, and returns
@@ -204,10 +234,12 @@ async fn guest_divergences_denied<Ctx: WorkerCtx>(
 }
 
 /// The indexes enrichment reads, including a failed update's divergence and the standalone
-/// Create pin used to describe processor installations.
+/// Create pin used to describe processor installations. A divergence below the start that
+/// `retention` gives is not read, so it is not named.
 fn enrichment_read_indexes(
     entries: &[(u64, golem_api_1_x::oplog::OplogEntry)],
     owner_kind: OwnerKind,
+    retention: OplogRetention,
 ) -> Vec<OplogIndex> {
     entries
         .iter()
@@ -216,7 +248,8 @@ fn enrichment_read_indexes(
                 golem_api_1_x::oplog::OplogEntry::FailedUpdate(params) => params
                     .divergence
                     .as_ref()
-                    .map(|divergence| divergence.oplog_index),
+                    .map(|divergence| divergence.oplog_index)
+                    .filter(|index| retention.retains(OplogIndex::from_u64(*index))),
                 _ => None,
             };
             let pin = (owner_kind == OwnerKind::StandaloneTool
@@ -251,9 +284,15 @@ async fn oplog_enrichment_denial<Ctx: WorkerCtx>(
         .resolve_agent_identity(owned_agent_id)
         .await?
     {
+        let retention = ctx
+            .state
+            .oplog_service()
+            .retention(owned_agent_id, identity.agent_mode)
+            .await?;
         let read_indexes = enrichment_read_indexes(
             entries.as_ref().expect("raw oplog entries must be present"),
             identity.create_parameters().owner_kind,
+            retention,
         );
         oplog_entries_denied(ctx, owned_agent_id, &read_indexes).await?
     } else {
@@ -1124,13 +1163,29 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                 }
                 Err(error) => Err(error.clone()),
             };
+            let component_service = self.state.component_service.clone();
+            let oplog_service = self.state.oplog_service();
+            let mut access = GuestOwnerStarts::new(self, &owned_agent_id);
             let result = async {
                 let identity = identity?;
                 let attributions = attributions?;
-                let component_service = self.state.component_service.clone();
-                let oplog_service = self.state.oplog_service();
                 let mut current_revision = ComponentRevision::try_from(component_revision)?;
                 let agent_mode = identity.agent_mode;
+                let retention = oplog_service
+                    .retention(&owned_agent_id, agent_mode)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                // The grant check of the call covers the divergences that the oplog keeps.
+                let expected_request_window = retention.start()..=OplogIndex::from_u64(u64::MAX);
+                let mut access = EnrichedEntries {
+                    passed: entries
+                        .iter()
+                        .map(|(index, _)| OplogIndex::from_u64(*index))
+                        .collect(),
+                    agent_id: &owned_agent_id.agent_id,
+                    retention,
+                    access: &mut access,
+                };
                 let agent_type = &identity.create_parameters().agent_type_name;
                 let pinned_plugins =
                     identity
@@ -1168,7 +1223,8 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                         current_revision,
                         GUEST_CLAIM_VISIBILITY,
                         pinned_plugins.as_deref(),
-                        None,
+                        Some(&expected_request_window),
+                        &mut access,
                     )
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1181,6 +1237,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                 serde_json::to_vec(&result).map_err(|error| error.to_string())
             }
             .await;
+            let result = access.finish(result)?;
 
             handle
                 .complete(self, HostResponseGolemApiOplogEntries { result })
@@ -1352,14 +1409,24 @@ mod tests {
     mod retention;
 
     /// The enrichment of a failed update reads the recorded `Start` at the index of its
-    /// divergence, which the guest supplies, so the oplog grant must cover that index too.
+    /// divergence, which the guest supplies, so the oplog grant must cover that index too. A
+    /// divergence below the retained start is expired: the enrichment does not read its `Start`,
+    /// so the grant need not cover it.
     #[test]
     fn enrichment_authorizes_the_divergence_index_of_a_failed_update() {
         let indexes = enrichment_read_indexes(
             &[(9, failed_update(Some(1))), (10, failed_update(None))],
             OwnerKind::ComponentAgent,
+            OplogRetention::FULL,
         );
         assert_eq!(indexes, [9, 1, 10].map(OplogIndex::from_u64).to_vec());
+
+        let indexes = enrichment_read_indexes(
+            &[(9, failed_update(Some(2))), (10, failed_update(Some(3)))],
+            OwnerKind::ComponentAgent,
+            OplogRetention::at_boundary(OplogIndex::from_u64(3), ComponentRevision::INITIAL),
+        );
+        assert_eq!(indexes, [9, 10, 3].map(OplogIndex::from_u64).to_vec());
     }
 
     #[test]
@@ -1383,8 +1450,11 @@ mod tests {
             OwnerKind::EphemeralExternalTool,
             OwnerKind::OplogProcessor,
         ] {
-            let indexes =
-                enrichment_read_indexes(&[(5, checkpoint.clone().try_into().unwrap())], owner_kind);
+            let indexes = enrichment_read_indexes(
+                &[(5, checkpoint.clone().try_into().unwrap())],
+                owner_kind,
+                OplogRetention::FULL,
+            );
             for grant_start in [1, 5] {
                 let owner = AgentOwnerPattern::AnyAgents;
                 let grant = GrantSurface {
@@ -1412,7 +1482,11 @@ mod tests {
                 );
             }
             assert_eq!(
-                enrichment_read_indexes(&[(5, failed_update(None))], owner_kind),
+                enrichment_read_indexes(
+                    &[(5, failed_update(None))],
+                    owner_kind,
+                    OplogRetention::FULL
+                ),
                 vec![OplogIndex::from_u64(5)],
                 "entries that do not render pins need no Create authority"
             );

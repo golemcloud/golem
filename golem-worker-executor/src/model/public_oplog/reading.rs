@@ -15,6 +15,7 @@
 use super::*;
 use crate::services::golem_config::ScanBudget;
 use crate::services::oplog::retention::{OplogReadBatch, OplogRetention};
+use golem_common::model::AgentId;
 use golem_common::model::oplog::{OplogCursor, OplogScan, OplogScanAllowance};
 use golem_service_base::error::worker_executor::StaleCursorReason;
 use std::collections::BTreeMap;
@@ -65,12 +66,18 @@ impl ChunkBuilder for InProcessChunk {
 
 /// The chunk of a guest, whose oplog grant check covers only the indexes of its batch. The
 /// attribution of an entry reads an owning `Start` outside the batch only after `access` allows
-/// it. The chunk does not read the expected request of a replay divergence outside its batch;
-/// [`unread_expected_requests`] names these divergences, and the caller reads their requests with
-/// [`read_expected_requests`] after the grant check covers them.
+/// it, and so does the public form of an entry for the entry that holds a result that it refers
+/// to. The attribution reads no `Start` below the retained start. The public form fails as
+/// expired at a referred entry below the retained start, without a grant check and without a read,
+/// also at index 1, which the oplog lets a reader read alone. The chunk does not read the expected
+/// request of a replay divergence outside its batch; [`unread_expected_requests`] names these
+/// divergences, and the caller reads their requests with [`read_expected_requests`] after the
+/// grant check covers them.
 struct GuestChunk<'a, A> {
     /// The indexes that the grant check of the batch covers.
     window: RangeInclusive<OplogIndex>,
+    agent_id: &'a AgentId,
+    retention: OplogRetention,
     access: &'a mut A,
 }
 
@@ -83,10 +90,19 @@ fn guest_window(start: OplogIndex, count: usize) -> RangeInclusive<OplogIndex> {
 }
 
 impl<'a, A: OwnerStartAccess> GuestChunk<'a, A> {
-    /// The chunk of a guest batch of `count` indexes from `start`.
-    fn new(start: OplogIndex, count: usize, access: &'a mut A) -> Self {
+    /// The chunk of a guest batch of `count` indexes from `start` in the oplog of `agent_id`,
+    /// which has `retention`.
+    fn new(
+        start: OplogIndex,
+        count: usize,
+        agent_id: &'a AgentId,
+        retention: OplogRetention,
+        access: &'a mut A,
+    ) -> Self {
         Self {
             window: guest_window(start, count),
+            agent_id,
+            retention,
             access,
         }
     }
@@ -94,11 +110,18 @@ impl<'a, A: OwnerStartAccess> GuestChunk<'a, A> {
 
 impl<A: OwnerStartAccess> OwnerStartAccess for GuestChunk<'_, A> {
     async fn check(&mut self, index: OplogIndex) -> Result<(), String> {
+        self.retained(index)?;
         if self.window.contains(&index) {
             Ok(())
         } else {
             self.access.check(index).await
         }
+    }
+
+    fn retained(&self, index: OplogIndex) -> Result<(), String> {
+        self.retention
+            .check_agent_from(self.agent_id, index)
+            .map_err(|error| WorkerExecutorError::from(error).to_string())
     }
 }
 
@@ -546,6 +569,7 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
             claims,
             pinned_plugins.as_deref(),
             expected_request_window.as_ref(),
+            builder,
         )
         .await?;
         if filter.is_none_or(|query| entry.matches(query)) {
@@ -627,7 +651,13 @@ pub(crate) async fn search_public_oplog(
         query,
         budget,
         claims,
-        GuestChunk::new(window_start, count, access),
+        GuestChunk::new(
+            window_start,
+            count,
+            &owned_agent_id.agent_id,
+            retention,
+            access,
+        ),
     )
     .await
 }
@@ -1184,7 +1214,13 @@ pub(crate) async fn get_guest_oplog_chunk<R: Future<Output = Result<ComponentRev
         count,
         None,
         claims,
-        &mut GuestChunk::new(next_oplog_index, count, access),
+        &mut GuestChunk::new(
+            next_oplog_index,
+            count,
+            &owned_agent_id.agent_id,
+            retention,
+            access,
+        ),
         &mut None,
     )
     .await
