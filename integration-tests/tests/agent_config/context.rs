@@ -134,7 +134,7 @@ impl TestContext for RustTestContext {
 
 /// Invokes the config echo method of `agent` and parses the JSON string that it returns.
 pub async fn echoed_config(
-    user: &(impl TestDsl + Sync),
+    user: &impl TestDsl,
     component: &ComponentDto,
     agent: &ParsedAgentKey,
     ctx: &Arc<dyn TestContext>,

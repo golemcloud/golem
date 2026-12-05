@@ -67,7 +67,7 @@ use golem_common::model::environment::{Environment, EnvironmentId, EnvironmentUp
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::environment_tool_grant::EnvironmentToolGrantWithDetails;
 use golem_common::model::environment_tool_middleware_grant::EnvironmentToolMiddlewareGrantWithDetails;
-use golem_common::model::oplog::PublicOplogEntryWithIndex;
+use golem_common::model::oplog::{OplogRange, PublicOplogEntryWithIndex};
 use golem_common::model::tool::{RemoteToolDeployment, ToolBindingInput, ToolName};
 use golem_common::model::tool_middleware::{
     RemoteToolMiddlewareDeployment, ToolMiddlewareInstallation,
@@ -464,7 +464,7 @@ impl AgentResult {
 
 #[async_trait]
 // TestDsl for everything needed by the worker-executor tests
-pub trait TestDsl {
+pub trait TestDsl: Sync {
     type WorkerError: std::error::Error + Sync + Send + 'static;
 
     fn redis(&self) -> Arc<dyn Redis>;
@@ -790,11 +790,25 @@ pub trait TestDsl {
         target: RevertWorkerTarget,
     ) -> anyhow::Result<()>;
 
+    /// Reads the oplog entries of `range` that match `query`, in full and in index order. The read
+    /// follows the cursor of each page to the end of the range. So the page size does not limit it,
+    /// and the scan budget of a search page does not limit it. Without `query`, the read returns
+    /// every entry of the range.
+    async fn read_oplog(
+        &self,
+        agent_id: &OwnedAgentId,
+        range: OplogRange,
+        query: Option<&str>,
+    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>>;
+
     async fn get_oplog(
         &self,
         agent_id: &OwnedAgentId,
         from: OplogIndex,
-    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>>;
+    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        let range = OplogRange::new(Some(from), None)?;
+        self.read_oplog(agent_id, range, None).await
+    }
 
     /// Reads the oplog like [`TestDsl::get_oplog`], and asks for the verified claims of the users
     /// among the callers.
@@ -810,7 +824,10 @@ pub trait TestDsl {
         &self,
         agent_id: &OwnedAgentId,
         query: &str,
-    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>>;
+    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        self.read_oplog(agent_id, OplogRange::ALL, Some(query))
+            .await
+    }
 
     async fn check_oplog_is_queryable(&self, agent_id: &OwnedAgentId) -> crate::Result<()> {
         let entries = self.get_oplog(agent_id, OplogIndex::INITIAL).await?;

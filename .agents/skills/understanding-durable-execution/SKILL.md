@@ -1433,10 +1433,17 @@ so a new oplog starts at index 1; a later `open` reads the record. `Oplog::reten
 a walk in chunks reads with `chunk`, and a public page reads with `page`; `range`, `clamp`,
 `retains`, `create_read` and the agent checks give the rest. A walk with a fixed start, such as a
 fold from a status baseline, a replay cursor walk, `max_issued_epoch` or the creation receipt of
-a fork export, counts its reads itself and does not move its start. The lookup of the component
-revision of a fresh public read (`scan_component_revision`) uses the revision before the retained
-start, then folds the retained entries before the page's start. It charges each scanned batch to
-its allowance. An update at the retained start still applies when the reader reads that entry.
+a fork export, counts its reads itself and does not move its start.
+
+Remote pages, ranges, searches, and exact reads sample the storage tail before acquiring status.
+`RemoteOplogStart` uses the `Create` revision at index 1 and `revision_before_start` at a later
+retained start. Other admitted starts take the last switch strictly before the requested index
+from `component_revision_switches`, with the `Create` revision as fallback. A cursor or explicit
+revision hint bypasses that executor lookup. If the status ends before the sampled tail, the
+executor refuses the read and tells the caller to retry. If it covers the tail, the read still uses
+the sampled tail, even if acquiring status saw newer entries. A page starts its scan allowance
+after revision lookup. The worker service still reads metadata before authorizing each page.
+
 The replay cursor reads each deleted region from the
 retained start (`deleted_region_contains_start`), because a snapshot recovery skips the region
 from index 2 to the snapshot. Some walks need the

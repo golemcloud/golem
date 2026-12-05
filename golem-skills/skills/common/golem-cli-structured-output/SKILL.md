@@ -19,6 +19,8 @@ golem --format toon agent stream <AGENT_ID>
 
 For automation, prefer `--format json` unless you specifically need YAML or TOON.
 
+`golem agent oplog --format json` emits compact JSON records separated by newlines. `--output <FILE>` writes those records to a file instead of stdout. Use `--output-mode grouped` to emit one `agent.oplog-entries` document with an `entries` array instead.
+
 Human logs, prompts, progress, and diagnostics are written to stderr in structured formats. Parse stdout as the structured payload.
 
 ## Secret And Masking Behavior

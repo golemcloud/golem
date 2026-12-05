@@ -461,8 +461,8 @@ impl OplogScanAllowance {
 #[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
 #[serde(rename_all = "camelCase")]
 pub struct OplogScan {
-    // The allowance that the read applied: the requested allowance, or the configured allowance
-    // of the server without one, clamped to the configured allowance.
+    // The allowance that the read applied: the requested allowance, clamped to the configured
+    // allowance of the server. Without a requested allowance, the read uses the server limit.
     pub limit: OplogScanAllowance,
     /// The oplog entries that the read charged: the entries that it read to find the component
     /// revision at the start of the range, and the entries that it read for the page, also those
@@ -479,8 +479,9 @@ impl std::str::FromStr for OplogCursor {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let [index, revision, query_hash] = value.split('-').collect::<Vec<_>>()[..] else {
-            return Err("Invalid oplog cursor".to_string());
+        let (index, revision, query_hash) = match value.split('-').collect::<Vec<_>>()[..] {
+            [index, revision, query_hash] => (index, revision, query_hash),
+            _ => return Err("Invalid oplog cursor".to_string()),
         };
         let next_oplog_index = index
             .parse()

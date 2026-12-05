@@ -283,7 +283,7 @@ impl OplogProcessorCallbacks {
     /// received so far.
     pub async fn wait_for_oplog_completions(
         &self,
-        dsl: &(impl TestDsl + Send + Sync + ?Sized),
+        dsl: &(impl TestDsl + Send + ?Sized),
         agent: &OwnedAgentId,
         expected: usize,
         timeout: Duration,
