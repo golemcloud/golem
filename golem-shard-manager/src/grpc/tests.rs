@@ -34,7 +34,6 @@ fn registration_carries_the_installation_issuer() {
     let issuer = "https://issuer.golem-test.example".parse().unwrap();
     let registration = registration_to_proto(
         RegisterAck {
-            number_of_shards: 8,
             grant: ShardLeaseGrant {
                 shard_epochs: BTreeMap::new(),
                 expires_at: now + jiff::SignedDuration::from_secs(45),
@@ -72,7 +71,6 @@ fn registration_renewal_and_assignment_encode_the_delivered_executor_count() {
         };
         let registration = registration_to_proto(
             RegisterAck {
-                number_of_shards: 8,
                 grant: grant.clone(),
             },
             now,
@@ -81,7 +79,6 @@ fn registration_renewal_and_assignment_encode_the_delivered_executor_count() {
         )
         .unwrap();
         assert_eq!(registration.executor_count, registration_count);
-        assert_eq!(registration.number_of_shards, 8);
         assert_eq!(registration.revision, 7);
         assert_eq!(registration.lease_ttl.unwrap().seconds, 45);
         assert_eq!(registration.incarnation_id, INCARNATION);
@@ -89,7 +86,6 @@ fn registration_renewal_and_assignment_encode_the_delivered_executor_count() {
         let assignment = assignment_to_proto(
             &ShardAssignmentPush {
                 shard_epochs: grant.shard_epochs.clone(),
-                number_of_shards: 8,
                 executor_count: assignment_count as usize,
                 revision: ShardLeaseRevision(9),
             },
@@ -97,7 +93,6 @@ fn registration_renewal_and_assignment_encode_the_delivered_executor_count() {
         )
         .unwrap();
         assert_eq!(assignment.executor_count, assignment_count);
-        assert_eq!(assignment.number_of_shards, 8);
         assert_eq!(assignment.revision, 9);
         assert_eq!(assignment.incarnation_id, INCARNATION);
 
@@ -142,7 +137,6 @@ fn registration_and_renewal_refuse_invalid_executor_counts_as_internal_errors() 
         };
         let registration_error: ShardManagerError = registration_to_proto(
             RegisterAck {
-                number_of_shards: 8,
                 grant: grant.clone(),
             },
             now,

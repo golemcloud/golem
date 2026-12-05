@@ -59,7 +59,6 @@ pub(crate) fn assignment_to_proto(
             })
             .collect(),
         revision: assignment.revision.0,
-        number_of_shards: assignment.number_of_shards as u32,
         executor_count,
         incarnation_id,
     })
@@ -193,7 +192,6 @@ impl WorkerExecutorService for WorkerExecutorServiceDefault {
         info!(
             assigned_shards =
                 shard_assignments_to_string(pod, None, assignment.shard_epochs.keys()),
-            number_of_shards = assignment.number_of_shards,
             "Assigning shards",
         );
 

@@ -463,10 +463,10 @@ impl BenchmarkTestDependencies {
             SpawnedShardManager::new(
                 &build_root.join("golem-shard-manager"),
                 &workspace_root.join("golem-shard-manager"),
-                None,
                 Some(Duration::from_millis(
                     shard_manager_state_write_timeout_millis,
                 )),
+                None,
                 true,
                 shard_manager_http_port,
                 shard_manager_grpc_port,

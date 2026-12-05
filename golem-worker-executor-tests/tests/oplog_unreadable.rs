@@ -36,7 +36,8 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::worker::UpdateRecord;
 use golem_common::model::{
-    AgentId, AgentStatus, IdempotencyKey, OwnedAgentId, ScanCursor, ShardAssignment, ShardId,
+    AgentId, AgentStatus, IdempotencyKey, NUMBER_OF_SHARDS, OwnedAgentId, ScanCursor,
+    ShardAssignment, ShardId,
 };
 use golem_common::{agent_key, data_value};
 use golem_service_base::replayable_stream::ErasedReplayableStream;
@@ -328,7 +329,10 @@ async fn wait_until_archive_actions_finish(
         SqliteSchedulerStorage::configured(&scheduler_sqlite_storage_config(deps, context))
             .await
             .map_err(anyhow::Error::msg)?;
-    let assignment = ShardAssignment::unexpiring(1, [ShardId::new(0)]);
+    let assignment = ShardAssignment::unexpiring(
+        NUMBER_OF_SHARDS,
+        (0..NUMBER_OF_SHARDS as i64).map(ShardId::new),
+    );
     poll_until(
         Duration::from_secs(60),
         Duration::from_millis(200),

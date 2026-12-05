@@ -109,7 +109,6 @@ async fn registration_supplies_the_issuer_and_a_mismatch_stops_the_executor() {
                     "Register" => unary_response(shard_proto::RegisterResponse {
                         result: Some(shard_proto::register_response::Result::Success(
                             shard_proto::RegisterSuccess {
-                                number_of_shards: 8,
                                 lease_ttl: Some(prost_types::Duration {
                                     seconds: 300,
                                     nanos: 0,
@@ -192,7 +191,6 @@ async fn registration_supplies_the_issuer_and_a_mismatch_stops_the_executor() {
         .unwrap();
     let response = client
         .assign_shards(proto::golem::workerexecutor::v1::AssignShardsRequest {
-            number_of_shards: 8,
             revision: 1,
             incarnation_id: uuid::Uuid::from_u128(42).to_string(),
             executor_count: 1,

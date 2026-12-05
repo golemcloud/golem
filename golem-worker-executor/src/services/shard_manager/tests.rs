@@ -30,7 +30,7 @@ use test_r::test;
 
 test_r::enable!();
 
-const SHARDS: usize = 8;
+const SHARDS: usize = golem_common::model::NUMBER_OF_SHARDS;
 const ENDPOINT: ExecutorEndpoint = ExecutorEndpoint {
     port: 9000,
     advertised_ip: None,
@@ -68,7 +68,6 @@ fn registration(
     executor_count: usize,
 ) -> ShardRegistration {
     ShardRegistration {
-        number_of_shards: SHARDS as u32,
         golem_issuer: "https://issuer.golem-test.example".parse().unwrap(),
         lease: ShardLease {
             executor_count: NonZeroUsize::new(executor_count).unwrap(),
@@ -597,38 +596,6 @@ async fn a_shutdown_during_an_in_flight_renewal_still_deregisters() {
         mock.deregister_calls().len(),
         1,
         "cancellation must be observed while the renewal is still in flight, not after it"
-    );
-}
-
-#[test]
-// A shard count of zero would reach `ShardId::from_agent_id`, which divides by it, on the
-// first routing decision. The registration refuses it, so a misconfigured manager fails this
-// executor at startup rather than aborting it later - and installs nothing.
-async fn a_registration_granting_zero_shards_is_refused() {
-    let expiry = Instant::now() + Duration::from_secs(60);
-    let mock = Arc::new(MockShardManager::new().with_register(move |_| {
-        Ok(ShardRegistration {
-            number_of_shards: 0,
-            golem_issuer: "https://issuer.golem-test.example".parse().unwrap(),
-            lease: ShardLease {
-                executor_count: NonZeroUsize::MIN,
-                shard_epochs: BTreeMap::new(),
-                expires_at: expiry,
-                revision: revision_of(MANAGER, 1),
-            },
-        })
-    }));
-    let (service, shard_service) = make_service(mock, Shutdown::new());
-
-    let result = service.register(ENDPOINT, None).await;
-
-    assert!(
-        matches!(&result, Err(ShardManagerError::ConversionError(message)) if message.contains("must not be 0")),
-        "a zero shard count must be refused, got {result:?}"
-    );
-    assert!(
-        shard_service.try_get_current_assignment().is_none(),
-        "a refused registration must install nothing"
     );
 }
 
@@ -1975,4 +1942,20 @@ async fn failed_renewals_back_off_exponentially_and_reset_on_a_grant() {
         after_grant[4]
     );
     assert_eq!(after_grant[5], after_grant[4], "where it stays");
+}
+
+#[test]
+async fn the_single_shard_manager_grants_every_shard_of_the_cluster() {
+    let assignment = ShardManagerServiceSingleShard
+        .register(ENDPOINT, None)
+        .await
+        .unwrap();
+
+    assert_eq!(assignment.number_of_shards, SHARDS);
+    assert_eq!(
+        assignment.shard_id_set(),
+        (0..SHARDS as i64).map(ShardId::new).collect::<HashSet<_>>(),
+        "the only executor holds each shard of the cluster"
+    );
+    assert!(assignment.expires_at.is_none());
 }

@@ -20,7 +20,6 @@ use axum::routing::{get, post};
 use axum::{BoxError, Router};
 use bytes::Bytes;
 use futures::stream;
-use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::worker::{LogEvent, log_event};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
@@ -61,6 +60,7 @@ use golem_worker_executor_test_utils::{
     TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies, start,
     start_with_http_client_config, start_with_overrides,
 };
+use golem_worker_executor_test_utils::{every_shard, every_shard_at};
 use http::{HeaderMap, StatusCode};
 use pretty_assertions::assert_eq;
 use std::collections::{BTreeMap, HashMap};
@@ -1455,11 +1455,10 @@ async fn filesystem_full_replay_survives_lifecycle_transitions_impl(
     assert!(!executor.worker_is_loaded(&owned_agent_id).await);
     assert_reconstructed_writable_file(&executor, &component, &agent_id).await?;
 
-    let shard = ShardId { value: 0 };
     let mut client = executor.client.clone();
     let revoked = client
         .revoke_shards(RevokeShardsRequest {
-            shard_ids: vec![shard],
+            shard_ids: every_shard(),
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
             executor_count: 1,
@@ -1484,14 +1483,10 @@ async fn filesystem_full_replay_survives_lifecycle_transitions_impl(
     let assigned = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(shard),
-                epoch: 0,
-            }],
+            shard_epochs: every_shard_at(0),
             // A lease TTL is required on the wire; one long enough that this
             // round trip does not depend on timing.
             revision: 1,
-            number_of_shards: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
         })
         .await?

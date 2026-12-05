@@ -95,8 +95,8 @@ pub use retry_policy::{
     RetryVerdict, RngSource, ThreadRng,
 };
 pub use sharding::{
-    NumberOfShards, Pod, RoutingTable, RoutingTableEntry, ShardAssignment, ShardDeliveryOutcome,
-    ShardEpoch, ShardLeaseRevision,
+    NUMBER_OF_SHARDS, NumberOfShards, Pod, RoutingTable, RoutingTableEntry, ShardAssignment,
+    ShardDeliveryOutcome, ShardEpoch, ShardLeaseRevision,
 };
 use url::Url;
 

@@ -45,7 +45,7 @@ An executor runs agents. Each agent is an instance of an agent type, running in 
 
 ## Shards and ownership
 
-Every agent identity hashes to one of a fixed number of shards (1024 by default). The shard manager assigns shards to executors and rebalances them when executors join or leave.
+Every agent identity hashes to one of 1024 shards. The count is the same in every cluster and cannot change. The shard manager assigns shards to executors and rebalances them when executors join or leave.
 
 Ownership is fenced. Each executor holds a lease on its assignment and renews it periodically. An executor whose lease lapses stops admitting new work for those shards, and the shard manager reassigns the shards of an executor that stops renewing. Each shard also carries an epoch that advances whenever it moves. An agent's oplog records the epoch allowed to write to it, and indexed storage checks every write against that record atomically, so an executor that has lost a shard cannot append to the oplogs of its agents. The new owner recovers those agents by replaying their oplogs.
 

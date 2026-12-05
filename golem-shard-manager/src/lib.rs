@@ -39,6 +39,7 @@ use config::ShardManagerConfig;
 use golem_api_grpc::proto;
 use golem_api_grpc::proto::golem::shardmanager::v1::shard_manager_service_server::ShardManagerServiceServer;
 use golem_common::base_model::shard_lease;
+use golem_common::model::NUMBER_OF_SHARDS;
 use golem_service_base::clients::registry::{GrpcRegistryService, RegistryService};
 use golem_service_base::clients::shard_manager_leader::{LeaderAddress, valid_leader_address};
 use golem_service_base::grpc::server::GrpcServerTlsConfig;
@@ -978,16 +979,17 @@ async fn unless_a_task_fails<T>(
     }
 }
 
+/// Refuses a stored shard lease state whose shard count is not `expected`, the shard count of the
+/// cluster. The error names both counts.
 pub(crate) fn ensure_shard_count_matches(
     stored: usize,
-    configured: usize,
+    expected: usize,
 ) -> Result<(), ShardManagerError> {
-    if stored != configured {
+    if stored != expected {
         return Err(ShardManagerError::Internal(format!(
-            "the persisted shard lease state was written with {stored} shards, but this shard \
-             manager is configured for {configured}. The stored value governs routing, so \
-             starting would silently ignore the configuration; changing the shard count is not \
-             supported."
+            "the persisted shard lease state was written with {stored} shards, but the cluster \
+             has {expected} shards. The shard count of a cluster cannot change, and this shard \
+             manager does not convert the stored state."
         )));
     }
     Ok(())
@@ -1026,7 +1028,6 @@ fn count_retriable_failure(err: &ShardManagerError) {
 async fn start_distributed_mode(
     etcd: &EtcdConfig,
     deployment: &Deployment,
-    number_of_shards: usize,
     gate: &LeaderGate<ShardManagerGrpcService>,
     own: LeaderAddress,
     join_set: &mut JoinSet<anyhow::Result<()>>,
@@ -1133,7 +1134,7 @@ async fn start_distributed_mode(
     )
     .await?;
     if let Some(stored) = stored_count {
-        ensure_shard_count_matches(stored, number_of_shards)?;
+        ensure_shard_count_matches(stored, NUMBER_OF_SHARDS)?;
     }
 
     // A replica leads only if its advertised address reaches this very process: once it leads,
@@ -1695,7 +1696,7 @@ pub async fn run(
                 (
                     Arc::new(DbRoutingTablePersistence::new(
                         pool.clone(),
-                        shard_manager_config.number_of_shards,
+                        NUMBER_OF_SHARDS,
                     )),
                     Arc::new(DbQuotaRepo::logged(pool)),
                     None,
@@ -1709,7 +1710,7 @@ pub async fn run(
                 (
                     Arc::new(DbRoutingTablePersistence::new(
                         pool.clone(),
-                        shard_manager_config.number_of_shards,
+                        NUMBER_OF_SHARDS,
                     )),
                     Arc::new(DbQuotaRepo::logged(pool)),
                     None,
@@ -1741,7 +1742,6 @@ pub async fn run(
                 let (kv, fence, leadership, belief) = Box::pin(start_distributed_mode(
                     etcd,
                     &deployment,
-                    shard_manager_config.number_of_shards,
                     &gate,
                     own,
                     join_set,
@@ -1753,7 +1753,7 @@ pub async fn run(
                 (
                     Arc::new(EtcdRoutingTablePersistence::with_client(
                         kv.clone(),
-                        shard_manager_config.number_of_shards,
+                        NUMBER_OF_SHARDS,
                         fence.clone(),
                         etcd.compaction_retention_revisions,
                         ReadRetry::from_config(etcd),
@@ -1838,7 +1838,7 @@ pub async fn run(
                 shard_manager_config.state_read_timeout,
                 shard_manager_config.state_write_timeout,
                 shard_manager_config.initial_health_check_timeout,
-                shard_manager_config.number_of_shards,
+                NUMBER_OF_SHARDS,
                 matches!(deployment, Deployment::Embedded),
             )
             .await?)

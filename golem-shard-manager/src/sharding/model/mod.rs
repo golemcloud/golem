@@ -206,16 +206,14 @@ pub struct ShardLeaseGrant {
     pub revision: ShardLeaseRevision,
 }
 
-/// The acknowledgement of a registration: the granted lease plus the cluster shard count, which
-/// the renewal response does not carry.
+/// The acknowledgement of a registration: the granted lease.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisterAck {
-    pub number_of_shards: usize,
     pub grant: ShardLeaseGrant,
 }
 
-/// The complete shard set the manager wants one executor to hold, the ownership epoch of each
-/// shard, and the cluster shard count. No lease: a push has no request of the executor's to anchor
+/// The complete shard set the manager wants one executor to hold, and the ownership epoch of each
+/// shard. No lease: a push has no request of the executor's to anchor
 /// a lease to, so it cannot carry one - only the answer to a registration or a renewal does.
 ///
 /// This is the whole of `AssignShardsRequest`: the push is a full replace, so the executor holds
@@ -223,7 +221,6 @@ pub struct RegisterAck {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShardAssignmentPush {
     pub shard_epochs: BTreeMap<ShardId, ShardEpoch>,
-    pub number_of_shards: usize,
     /// The number of executors with a lease in the state at `revision`.
     pub executor_count: usize,
     /// See [`ShardLeaseGrant::revision`].
@@ -333,7 +330,6 @@ impl ShardLeaseState {
         }
         Some(ShardAssignmentPush {
             shard_epochs: self.owned_epochs(executor_id),
-            number_of_shards: self.number_of_shards,
             executor_count: self.executor_count(),
             // Read off a state that is already stored, so this state's own revision is the one
             // its set was stored under. The loop persists a rebalance before it pushes anything,
@@ -686,7 +682,6 @@ impl ShardLeaseState {
 impl From<ShardLeaseState> for golem::shardmanager::RoutingTable {
     fn from(shard_state: ShardLeaseState) -> golem::shardmanager::RoutingTable {
         golem::shardmanager::RoutingTable {
-            number_of_shards: shard_state.number_of_shards as u32,
             shard_assignments: shard_state
                 .shard_assignments
                 .iter()

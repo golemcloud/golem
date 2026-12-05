@@ -167,7 +167,7 @@ async fn a_registration_is_durable(
         start(client(&store).await, worker_executors.clone(), LEASE_TTL).await;
 
     let registering = pod(1, 9000);
-    let ack = shard_management
+    shard_management
         .register_executor(
             executor(1),
             ExecutorAddr::from(registering),
@@ -175,7 +175,6 @@ async fn a_registration_is_durable(
         )
         .await
         .expect("the registration should have been persisted");
-    assert_eq!(ack.number_of_shards, NUMBER_OF_SHARDS);
 
     // The whole cluster is one executor, so the rebalance that follows gives it every shard.
     let shard_state = wait_for_stored(
@@ -286,7 +285,6 @@ async fn a_renewal_extends_the_stored_lease(
                 assert_eq!(push.executor_count, 2);
                 assert_eq!(push.revision, joined_state.revision);
                 assert_eq!(push.shard_epochs, expected);
-                assert_eq!(push.number_of_shards, NUMBER_OF_SHARDS);
 
                 let renewed = shard_management
                     .renew_shard_lease(id, expected.clone())

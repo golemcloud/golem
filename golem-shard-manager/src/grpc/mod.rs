@@ -528,7 +528,6 @@ fn registration_to_proto(
     golem_issuer: &GolemIssuer,
 ) -> Result<golem::shardmanager::v1::RegisterSuccess, ShardManagerError> {
     Ok(golem::shardmanager::v1::RegisterSuccess {
-        number_of_shards: ack.number_of_shards as u32,
         shard_epochs: shard_epoch_entries(&ack.grant.shard_epochs),
         executor_count: executor_count_to_proto(
             ack.grant.executor_count,
