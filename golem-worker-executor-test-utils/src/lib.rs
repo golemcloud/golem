@@ -3335,6 +3335,9 @@ pub struct TestExecutorOverrides {
     /// The worker service that the executor calls; see
     /// [`TestExecutorOverrides::with_worker_service`].
     pub worker_service: Option<EmulatedWorkerService>,
+    /// The registry whose invalidation events the executor handles; see
+    /// [`TestExecutorOverrides::with_registry_invalidations`].
+    pub registry_invalidations: Option<EmulatedRegistryService>,
 }
 
 impl TestExecutorOverrides {
@@ -3398,6 +3401,30 @@ impl TestExecutorOverrides {
             create_card_service: Some(Arc::new(move || {
                 Arc::new(CardServiceDefault::new(Arc::new(registry.client())))
             })),
+            ..self
+        }
+    }
+
+    /// Points the executor's registry client at `registry`, after any `configure` already set. It
+    /// also starts the production registry invalidation handler, which handles the events that
+    /// `registry` sends. The card service does not change; [`Self::with_registry`] changes it.
+    /// The other registry users of the test executor do not call this client. The test bootstrap
+    /// builds most of them without the registry. The agent types service and the resource limits
+    /// call the registry only when a test selects a configuration other than the base one
+    /// (`AgentTypesServiceConfig::Local`, `ResourceLimitsConfig::Disabled`). The
+    /// production-context bootstrap does not start the handler.
+    pub fn with_registry_invalidations(self, registry: &EmulatedRegistryService) -> Self {
+        let configure = self.configure.clone();
+        let port = registry.port();
+        Self {
+            configure: Some(Arc::new(move |config| {
+                if let Some(configure) = &configure {
+                    configure(config);
+                }
+                config.registry_service.host = "127.0.0.1".to_string();
+                config.registry_service.port = port;
+            })),
+            registry_invalidations: Some(registry.clone()),
             ..self
         }
     }
@@ -4059,6 +4086,7 @@ async fn run(
 ) -> Result<RunDetails, Error> {
     info!("Golem Worker Executor starting up...");
 
+    let start_registry_invalidation_handler = overrides.registry_invalidations.is_some();
     bootstrap_and_run_worker_executor(
         &TestServerBootstrap {
             component_service_directory,
@@ -4070,7 +4098,7 @@ async fn run(
         prometheus_registry,
         runtime,
         join_set,
-        false,
+        start_registry_invalidation_handler,
     )
     .await
 }

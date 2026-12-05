@@ -185,6 +185,8 @@ impl<Ctx: WorkerCtx> RegistryInvalidationHandler
                 self.agent_types_service.invalidate_all().await;
                 self.card_service.invalidate_all().await;
                 self.reevaluate_tracked_cards(recovery_epoch).await;
+                // The executor can have missed a delete event.
+                self.active_agents.unload_deleted_environments().await;
             }
             RegistryInvalidationEvent::DeploymentChanged { environment_id, .. } => {
                 debug!(

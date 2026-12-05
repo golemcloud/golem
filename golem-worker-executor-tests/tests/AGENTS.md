@@ -40,6 +40,8 @@ service, such as card transfers, start an `EmulatedWorkerService` and pass it wi
 another executor, give it `WorkerServiceOptions::component_owner`, and reach it with
 `EmulatedWorkerService::remote_rpc`. For permission cards that the registry keeps,
 start an `EmulatedRegistryService`, add the initial cards, and pass it with `with_registry`.
+For registry invalidation events, pass it with `with_registry_invalidations`, which starts the
+production event handler, and send the events with `send_invalidation`.
 Do not write another wrapper of `BlobStorageBackend`, `WorkerProxy` or `CardService` for these
 cases.
 

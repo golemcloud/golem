@@ -1911,6 +1911,55 @@ deletes no filesystem snapshot; the caller retries on the new owner. See `crash-
 failure modes and `services/active_agents/mod.rs` for the sweep that retires agents on an
 assignment change.
 
+### Deleted environments
+
+The executor runs no agent of a deleted environment, and it keeps no record of the deletion.
+The registry does not find a component whose environment, application or account is deleted.
+The executor reads the deleted state through its component metadata lookups. A restored
+environment is usable again without an event.
+
+- **Cold agent.** A call to an agent that is not loaded fails before the start. Target
+  resolution (`worker/target.rs`) looks up the component only for a call by key or by
+  constructor, and that lookup gets `ComponentNotFound`. A call by agent ID fails with
+  `AgentNotFound`, as the construction of an existing agent (`worker/acquisition.rs`) does:
+  `WorkerService::get` gives no agent. These refusals write nothing to the agent's oplog.
+- **Unload.** The `EnvironmentDeleted` and `ApplicationDeleted` events invalidate the component
+  metadata of the environment. Then they retire its resolved agents
+  (`ActiveAgents::unload_environment`, `Worker::retire_for_deleted_environment`). The retirement
+  records `Interrupted` when the status of the agent is `Running`, `Retrying` or `Suspended`.
+- **Revision cache.** A revision lookup that was in flight during the invalidation does not
+  keep its answer (`revision_metadata_generations` in `ComponentServiceDefault`). Only
+  `invalidate_all_metadata_for_environment` and `invalidate_all` make a cached revision stale. A
+  deployment does not.
+- **Late construction.** An agent that is still being built is not in the snapshot of
+  `unload_environment`. After construction publishes the generation, it looks up the agent's
+  revision under the worker lifecycle lock. On `ComponentNotFound` it records the retirement, then
+  retires the generation before its completion reaches a caller. So no start of it runs, and it
+  writes no `Error` entry. The retirement can record `Interrupted`, as the unload does. A caller
+  that starts the generation gets the retirement error. Any other lookup result leaves the
+  generation as it is.
+- **Missed delete event.** A `CursorExpired` event means that the executor can have missed
+  `EnvironmentDeleted` or `ApplicationDeleted`. After the handler flushes the caches and checks
+  the tracked cards again, `ActiveAgents::unload_deleted_environments` looks up the revision of
+  each resolved agent. On `ComponentNotFound` it retires the agent through
+  `retire_for_deleted_environment`, as late construction does. Any other lookup result leaves
+  the agent as it is.
+- **Recovery.** After a restart, the recovery scan skips an agent whose revision lookup gives
+  `ComponentNotFound` (`enum_workers_at_key`). Its member stays in the recovery index, with its
+  oplog and filesystem snapshots. After a restore, an `Interrupted` agent runs again at its next
+  call. An agent with another tracked status resumes at the next shard assignment change or at its
+  next call. A never-live agent is the exception: it starts only for a pending update, and it
+  refuses new work with `AgentNeverLive`.
+- **Failed unload.** A retirement whose stop failed keeps its generation cached. The retirement
+  for a deleted environment tries the stop again (`StopRequest::RetryFailed`). The delay between
+  two tries grows to 30 seconds. It tries until it succeeds, the generation is no longer cached,
+  the shard moves, or the executor stops. It does not try again a stop that ended in a failed
+  cleanup (`WorkerInstance::CleanupFailed`), because a retry cannot change that state. Then it
+  ends (`must_retry`). It logs one error if the generation is still cached and the shard did not
+  move. The recorded retirement refuses each start of the
+  generation (`startup.rs`), and a call that waits for its successor gets the cleanup error
+  (`successor_generation`).
+
 ## Oplog model
 
 Entries are positional or hints (`OplogEntry::is_hint()`). Replay consumes positional entries in
