@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::context::{TestContext, echoed_config};
-use super::with_required_static_config;
 use crate::Tracing;
 use golem_client::Error;
 use golem_client::api::RegistryServiceDeployEnvironmentError;
@@ -55,23 +54,21 @@ async fn agent_with_only_component_agent_config(
     let user = deps.user().await?;
     let (_, env) = user.app_and_env().await?;
 
-    let component = with_required_static_config(
-        user.component(&env.id, ctx.test_component_file())
-            .name(ctx.test_component_name()),
-        ctx,
-        &["LocalConfigAgent"],
-    )
-    .with_agent_config(
-        "LocalConfigAgent",
-        ctx.local_config(json!({
-            "foo": 1,
-            "bar": "bar",
-            "nested": { "a": true, "b": [1, 2] },
-            "aliasedNested": { "c": 3 }
-        })),
-    )
-    .store()
-    .await?;
+    let component = user
+        .component(&env.id, ctx.test_component_file())
+        .name(ctx.test_component_name())
+        .with_required_static_config(&["LocalConfigAgent"])
+        .with_agent_config(
+            "LocalConfigAgent",
+            ctx.local_config(json!({
+                "foo": 1,
+                "bar": "bar",
+                "nested": { "a": true, "b": [1, 2] },
+                "aliasedNested": { "c": 3 }
+            })),
+        )
+        .store()
+        .await?;
 
     let agent_id = agent_key!("LocalConfigAgent", "test-agent");
     user.start_agent(&component.id, agent_id.clone()).await?;
@@ -106,23 +103,21 @@ async fn all_agent_config_values_overridden_at_creation(
     let user = deps.user().await?;
     let (_, env) = user.app_and_env().await?;
 
-    let component = with_required_static_config(
-        user.component(&env.id, ctx.test_component_file())
-            .name(ctx.test_component_name()),
-        ctx,
-        &["LocalConfigAgent"],
-    )
-    .with_agent_config(
-        "LocalConfigAgent",
-        ctx.local_config(json!({
-            "foo": 9,
-            "bar": "deployment",
-            "nested": { "a": false, "b": [8] },
-            "aliasedNested": { "c": 7 }
-        })),
-    )
-    .store()
-    .await?;
+    let component = user
+        .component(&env.id, ctx.test_component_file())
+        .name(ctx.test_component_name())
+        .with_required_static_config(&["LocalConfigAgent"])
+        .with_agent_config(
+            "LocalConfigAgent",
+            ctx.local_config(json!({
+                "foo": 9,
+                "bar": "deployment",
+                "nested": { "a": false, "b": [8] },
+                "aliasedNested": { "c": 7 }
+            })),
+        )
+        .store()
+        .await?;
 
     let agent_id = agent_key!("LocalConfigAgent", "test-agent");
     user.start_agent_with(
@@ -168,23 +163,21 @@ async fn agent_with_mixed_agent_config(
     let user = deps.user().await?;
     let (_, env) = user.app_and_env().await?;
 
-    let component = with_required_static_config(
-        user.component(&env.id, ctx.test_component_file())
-            .name(ctx.test_component_name()),
-        ctx,
-        &["LocalConfigAgent"],
-    )
-    .with_agent_config(
-        "LocalConfigAgent",
-        ctx.local_config(json!({
-            "foo": 1,
-            "bar": "bar",
-            "nested": { "a": false, "b": [8] },
-            "aliasedNested": { "c": 7 }
-        })),
-    )
-    .store()
-    .await?;
+    let component = user
+        .component(&env.id, ctx.test_component_file())
+        .name(ctx.test_component_name())
+        .with_required_static_config(&["LocalConfigAgent"])
+        .with_agent_config(
+            "LocalConfigAgent",
+            ctx.local_config(json!({
+                "foo": 1,
+                "bar": "bar",
+                "nested": { "a": false, "b": [8] },
+                "aliasedNested": { "c": 7 }
+            })),
+        )
+        .store()
+        .await?;
 
     let agent_id = agent_key!("LocalConfigAgent", "test-agent");
     user.start_agent_with(
@@ -229,23 +222,21 @@ async fn agent_with_mixed_agent_config_update(
     let user = deps.user().await?;
     let (_, env) = user.app_and_env().await?;
 
-    let component = with_required_static_config(
-        user.component(&env.id, ctx.test_component_file())
-            .name(ctx.test_component_name()),
-        ctx,
-        &["LocalConfigAgent"],
-    )
-    .with_agent_config(
-        "LocalConfigAgent",
-        ctx.local_config(json!({
-            "foo": 1,
-            "bar": "bar",
-            "nested": { "a": false, "b": [8] },
-            "aliasedNested": { "c": 7 }
-        })),
-    )
-    .store()
-    .await?;
+    let component = user
+        .component(&env.id, ctx.test_component_file())
+        .name(ctx.test_component_name())
+        .with_required_static_config(&["LocalConfigAgent"])
+        .with_agent_config(
+            "LocalConfigAgent",
+            ctx.local_config(json!({
+                "foo": 1,
+                "bar": "bar",
+                "nested": { "a": false, "b": [8] },
+                "aliasedNested": { "c": 7 }
+            })),
+        )
+        .store()
+        .await?;
 
     let agent_id = agent_key!("LocalConfigAgent", "test-agent");
 
@@ -323,23 +314,20 @@ async fn deployment_rejects_missing_required_agent_config(
     #[dimension(lang)] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
     let test = ManualDeployEnv::new(deps).await?;
-    with_required_static_config(
-        test.user
-            .component(&test.env.id, ctx.test_component_file())
-            .name(ctx.test_component_name()),
-        ctx,
-        &["LocalConfigAgent"],
-    )
-    .with_agent_config(
-        "LocalConfigAgent",
-        ctx.local_config(json!({
-            "bar": "bar",
-            "nested": { "a": true, "b": [1, 2] },
-            "aliasedNested": { "c": 3 }
-        })),
-    )
-    .store()
-    .await?;
+    test.user
+        .component(&test.env.id, ctx.test_component_file())
+        .name(ctx.test_component_name())
+        .with_required_static_config(&["LocalConfigAgent"])
+        .with_agent_config(
+            "LocalConfigAgent",
+            ctx.local_config(json!({
+                "bar": "bar",
+                "nested": { "a": true, "b": [1, 2] },
+                "aliasedNested": { "c": 3 }
+            })),
+        )
+        .store()
+        .await?;
 
     let plan = test.plan().await?;
     let result = test.deploy(&deployment_from_plan(&plan, "0.0.1")).await;
@@ -368,23 +356,21 @@ async fn mistyped_agent_config_key(
     let user = deps.user().await?;
     let (_, env) = user.app_and_env().await?;
 
-    let component = with_required_static_config(
-        user.component(&env.id, ctx.test_component_file())
-            .name(ctx.test_component_name()),
-        ctx,
-        &["LocalConfigAgent"],
-    )
-    .with_agent_config(
-        "LocalConfigAgent",
-        ctx.local_config(json!({
-            "foo": 1,
-            "bar": "bar",
-            "nested": { "a": true, "b": [1, 2] },
-            "aliasedNested": { "c": 3 }
-        })),
-    )
-    .store()
-    .await?;
+    let component = user
+        .component(&env.id, ctx.test_component_file())
+        .name(ctx.test_component_name())
+        .with_required_static_config(&["LocalConfigAgent"])
+        .with_agent_config(
+            "LocalConfigAgent",
+            ctx.local_config(json!({
+                "foo": 1,
+                "bar": "bar",
+                "nested": { "a": true, "b": [1, 2] },
+                "aliasedNested": { "c": 3 }
+            })),
+        )
+        .store()
+        .await?;
 
     let agent_id = agent_key!("LocalConfigAgent", "test-agent");
 
@@ -423,23 +409,21 @@ async fn optional_agent_config_does_not_need_to_be_provided(
     } else {
         json!({ "c": null })
     };
-    let component = with_required_static_config(
-        user.component(&env.id, ctx.test_component_file())
-            .name(ctx.test_component_name()),
-        ctx,
-        &["LocalConfigAgent"],
-    )
-    .with_agent_config(
-        "LocalConfigAgent",
-        ctx.local_config(json!({
-            "foo": 1,
-            "bar": "bar",
-            "nested": { "a": true, "b": [1, 2] },
-            "aliasedNested": aliased_nested
-        })),
-    )
-    .store()
-    .await?;
+    let component = user
+        .component(&env.id, ctx.test_component_file())
+        .name(ctx.test_component_name())
+        .with_required_static_config(&["LocalConfigAgent"])
+        .with_agent_config(
+            "LocalConfigAgent",
+            ctx.local_config(json!({
+                "foo": 1,
+                "bar": "bar",
+                "nested": { "a": true, "b": [1, 2] },
+                "aliasedNested": aliased_nested
+            })),
+        )
+        .store()
+        .await?;
 
     let agent_id = agent_key!("LocalConfigAgent", "test-agent");
     user.start_agent_with(

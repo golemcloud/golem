@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod debug_render;
+mod fixture_config;
 pub mod invocation_error;
 pub mod invocation_session;
 pub mod output_ledger;
@@ -486,7 +487,7 @@ pub trait TestDsl {
         environment_id: &EnvironmentId,
         precompiled: &PrecompiledComponent,
     ) -> StoreComponentBuilder<'_, Self> {
-        StoreComponentBuilder::new(self, *environment_id, precompiled.wasm_name.clone())
+        self.component(environment_id, &precompiled.wasm_name)
             .name(&precompiled.package_name)
     }
 

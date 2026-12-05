@@ -248,6 +248,7 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
     ctx.cd("installer");
     let installer = ctx.cwd_path_join(".");
     std::fs::copy(&counters, ctx.cwd_path_join("component.wasm"))?;
+    fs::write_str(ctx.cwd_path_join("fixture-config.txt"), "processor fixture")?;
     std::fs::copy(
         ctx.cwd_path_join("../publisher/processor-1.0.0.tar"),
         ctx.cwd_path_join("processor.tar"),
@@ -260,6 +261,10 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
               it:agent-counters:
                 componentWasm: component.wasm
             agents:
+              PackageFileAgent:
+                config:
+                  file: ./fixture-config.txt
+                  text: processor fixture
               Counter:
                 plugins:
                   - installationName: {INSTALLATION}
@@ -370,6 +375,7 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
         "golem.lock",
         "processor.tar",
         "component.wasm",
+        "fixture-config.txt",
     ] {
         std::fs::copy(installer.join(file), cold.path().join(file))?;
     }
@@ -450,6 +456,7 @@ async fn processor_component_that_changes_only_its_environment_re_pins_its_consu
 
     std::fs::copy(&processor, ctx.cwd_path_join("processor.wasm"))?;
     std::fs::copy(&counters, ctx.cwd_path_join("component.wasm"))?;
+    fs::write_str(ctx.cwd_path_join("fixture-config.txt"), "processor fixture")?;
     let write_manifest = |ctx: &TestContext, marker: &str| {
         fs::write_str(
             ctx.cwd_path_join("golem.yaml"),
@@ -463,6 +470,10 @@ async fn processor_component_that_changes_only_its_environment_re_pins_its_consu
                   it:agent-counters:
                     componentWasm: component.wasm
                 agents:
+                  PackageFileAgent:
+                    config:
+                      file: ./fixture-config.txt
+                      text: processor fixture
                   Counter:
                     plugins:
                       - installationName: {INSTALLATION}

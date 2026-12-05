@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::context::{TestContext, echoed_config};
-use super::with_required_static_config;
 use crate::Tracing;
 use golem_client::Error;
 use golem_client::api::RegistryServiceDeployEnvironmentError;
@@ -51,27 +50,25 @@ async fn rpc_provided_config_overrides_defaults(
     let user = deps.user().await?;
     let (_, env) = user.app_and_env().await?;
 
-    let component = with_required_static_config(
-        user.component(&env.id, ctx.test_component_file())
-            .name(ctx.test_component_name()),
-        ctx,
-        &["LocalConfigAgent", "RpcLocalConfigAgent"],
-    )
-    .with_agent_config(
-        "LocalConfigAgent",
-        ctx.local_config(json!({
-            "foo": 1,
-            "bar": "bar",
-            "nested": { "a": true, "b": [1, 2] },
-            "aliasedNested": { "c": 3 }
-        })),
-    )
-    .with_agent_config(
-        "RpcLocalConfigAgent",
-        vec![config_entry(&["foo"], json!(2))],
-    )
-    .store()
-    .await?;
+    let component = user
+        .component(&env.id, ctx.test_component_file())
+        .name(ctx.test_component_name())
+        .with_required_static_config(&["LocalConfigAgent", "RpcLocalConfigAgent"])
+        .with_agent_config(
+            "LocalConfigAgent",
+            ctx.local_config(json!({
+                "foo": 1,
+                "bar": "bar",
+                "nested": { "a": true, "b": [1, 2] },
+                "aliasedNested": { "c": 3 }
+            })),
+        )
+        .with_agent_config(
+            "RpcLocalConfigAgent",
+            vec![config_entry(&["foo"], json!(2))],
+        )
+        .store()
+        .await?;
 
     let agent_id = agent_key!("RpcLocalConfigAgent", "test-agent");
     user.start_agent(&component.id, agent_id.clone()).await?;
@@ -104,27 +101,24 @@ async fn deployment_rejects_missing_required_rpc_callee_config(
     #[dimension(lang)] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
     let test = ManualDeployEnv::new(deps).await?;
-    with_required_static_config(
-        test.user
-            .component(&test.env.id, ctx.test_component_file())
-            .name(ctx.test_component_name()),
-        ctx,
-        &["LocalConfigAgent", "RpcLocalConfigAgent"],
-    )
-    .with_agent_config(
-        "LocalConfigAgent",
-        ctx.local_config(json!({
-            "bar": "bar",
-            "nested": { "a": true, "b": [1, 2] },
-            "aliasedNested": { "c": 3 }
-        })),
-    )
-    .with_agent_config(
-        "RpcLocalConfigAgent",
-        vec![config_entry(&["foo"], json!(2))],
-    )
-    .store()
-    .await?;
+    test.user
+        .component(&test.env.id, ctx.test_component_file())
+        .name(ctx.test_component_name())
+        .with_required_static_config(&["LocalConfigAgent", "RpcLocalConfigAgent"])
+        .with_agent_config(
+            "LocalConfigAgent",
+            ctx.local_config(json!({
+                "bar": "bar",
+                "nested": { "a": true, "b": [1, 2] },
+                "aliasedNested": { "c": 3 }
+            })),
+        )
+        .with_agent_config(
+            "RpcLocalConfigAgent",
+            vec![config_entry(&["foo"], json!(2))],
+        )
+        .store()
+        .await?;
 
     let plan = test.plan().await?;
     let result = test.deploy(&deployment_from_plan(&plan, "0.0.1")).await;
@@ -153,27 +147,25 @@ async fn rpc_does_not_override_values_of_existing_agent(
     let user = deps.user().await?;
     let (_, env) = user.app_and_env().await?;
 
-    let component = with_required_static_config(
-        user.component(&env.id, ctx.test_component_file())
-            .name(ctx.test_component_name()),
-        ctx,
-        &["LocalConfigAgent", "RpcLocalConfigAgent"],
-    )
-    .with_agent_config(
-        "LocalConfigAgent",
-        ctx.local_config(json!({
-            "foo": 1,
-            "bar": "bar",
-            "nested": { "a": true, "b": [1, 2] },
-            "aliasedNested": { "c": 3 }
-        })),
-    )
-    .with_agent_config(
-        "RpcLocalConfigAgent",
-        vec![config_entry(&["foo"], json!(2))],
-    )
-    .store()
-    .await?;
+    let component = user
+        .component(&env.id, ctx.test_component_file())
+        .name(ctx.test_component_name())
+        .with_required_static_config(&["LocalConfigAgent", "RpcLocalConfigAgent"])
+        .with_agent_config(
+            "LocalConfigAgent",
+            ctx.local_config(json!({
+                "foo": 1,
+                "bar": "bar",
+                "nested": { "a": true, "b": [1, 2] },
+                "aliasedNested": { "c": 3 }
+            })),
+        )
+        .with_agent_config(
+            "RpcLocalConfigAgent",
+            vec![config_entry(&["foo"], json!(2))],
+        )
+        .store()
+        .await?;
 
     user.start_agent(&component.id, agent_key!("LocalConfigAgent", "test-agent"))
         .await?;
