@@ -24,7 +24,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
-    OplogErrorKind, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::{
     AgentStatus, IdempotencyKey, InvocationId, OwnedAgentId, PromiseId, RetryConfig,
@@ -1352,8 +1352,8 @@ pub async fn start_flaky_http_server(failures: usize) -> FlakyHttpServer {
     }
 }
 
-/// A fixed retry delay of `delay`, above the non-durable in-function retry limit.
-/// Durable HTTP calls wait out this delay in the call on a runtime timer.
+/// A fixed retry delay of `delay`, above the in-function retry limit, so that every transient
+/// failure falls back to a trap and a reconstruction.
 pub fn trap_retry_overrides(delay: Duration) -> TestExecutorOverrides {
     TestExecutorOverrides {
         configure: Some(Arc::new(move |config| {
@@ -1541,22 +1541,15 @@ async fn an_interrupt_while_the_drain_waits_to_retry_fails_the_queued_invocation
         agents.await_queued(&executor).await?;
         agents.complete(&executor, &release).await?;
         executor
-            .wait_for_oplog(
+            .wait_for_status(
                 &agents.worker_id,
+                AgentStatus::Retrying,
                 Duration::from_secs(5),
-                "the drain's committed in-function retry",
-                |oplog| {
-                    oplog.iter().any(|entry| match &entry.entry {
-                        PublicOplogEntry::Error(params) => {
-                            params.kind == OplogErrorKind::Invocation
-                                && params.retry_at.is_some()
-                                && params.retrying_start_index.is_some()
-                        }
-                        _ => false,
-                    })
-                },
             )
             .await?;
+        // The failure is committed before the Store stops; this aims the interrupt at the
+        // delayed retry that follows. An earlier interrupt reaches the stopping Store instead.
+        tokio::time::sleep(Duration::from_millis(500)).await;
         executor.interrupt(&agents.worker_id).await
     });
     interrupted?;
