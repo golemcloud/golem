@@ -20,6 +20,8 @@ use super::{
     find_component_revision_at, get_public_oplog_entry, get_public_oplog_page, golem, min,
     search_public_oplog_page,
 };
+use crate::model::public_oplog::PublicOplogSearchQuery;
+use golem_common::model::Timestamp;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
@@ -199,6 +201,25 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     "agent {owned_agent_id} does not exist"
                 ))
             })?;
+        if request.count == 0 {
+            return Err(WorkerExecutorError::invalid_request(
+                "oplog search count must be greater than zero",
+            ));
+        }
+        if request
+            .from_timestamp_millis
+            .zip(request.to_timestamp_millis)
+            .is_some_and(|(from, to)| from > to)
+        {
+            return Err(WorkerExecutorError::invalid_request(
+                "oplog search 'from' must not be later than 'to'",
+            ));
+        }
+        let query = PublicOplogSearchQuery {
+            text: request.text.as_deref(),
+            from: request.from_timestamp_millis.map(Timestamp::from),
+            to: request.to_timestamp_millis.map(Timestamp::from),
+        };
         let agent_mode = identity.agent_mode;
 
         let chunk = match request.cursor {
@@ -219,7 +240,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     current_component_revision,
                     OplogIndex::from_u64(cursor.next_oplog_index),
                     self.oplog_query_limits(request.count),
-                    &request.query,
+                    self.services.config().limits.max_oplog_search_scan_size,
+                    query,
                 )
                 .await
                 .map_err(WorkerExecutorError::unknown)?
@@ -242,20 +264,21 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     initial_component_revision,
                     start,
                     self.oplog_query_limits(request.count),
-                    &request.query,
+                    self.services.config().limits.max_oplog_search_scan_size,
+                    query,
                 )
                 .await
                 .map_err(WorkerExecutorError::unknown)?
             }
         };
 
-        let next = if chunk.entries.is_empty() {
-            None
-        } else {
+        let next = if chunk.next_oplog_index <= chunk.last_index {
             Some(golem::worker::OplogCursor {
                 next_oplog_index: chunk.next_oplog_index.into(),
                 current_component_revision: chunk.current_component_revision.into(),
             })
+        } else {
+            None
         };
 
         Ok(SearchOplogResponse {
@@ -264,6 +287,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     golem::workerexecutor::v1::SearchOplogSuccessResponse {
                         entries: chunk.entries,
                         next,
+                        scanned_through_index: chunk.scanned_through_index.map(Into::into),
+                        scan_limit_reached: chunk.scan_limit_reached,
                         last_index: chunk.last_index.into(),
                     },
                 ),

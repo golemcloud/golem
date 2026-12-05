@@ -22,6 +22,8 @@
 
 use crate::filesystem_config::{self, LocalPlatform};
 use crate::registry_db_path;
+#[cfg(feature = "local-observability")]
+use crate::well_known_secrets::accounts_with_well_known_token;
 use anyhow::{Context, anyhow, bail};
 use figment::providers::{Format, Serialized, Toml};
 use figment::value::{Dict, Value};
@@ -145,11 +147,18 @@ pub struct GolemServerConfig {
     /// File to write the bound ports to as JSON once the server has started.
     pub ports_file: Option<PathBuf>,
     pub router: RouterConfig,
+    pub local_observability: LocalObservabilityConfig,
     pub registry_service: RegistryServiceConfig,
     pub shard_manager: ShardManagerConfig,
     pub worker_service: WorkerServiceConfig,
     pub worker_executor: WorkerExecutorConfig,
     pub component_compilation_service: ComponentCompilationServiceConfig,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalObservabilityConfig {
+    pub enabled: bool,
 }
 
 /// The listener of the main API, which serves the registry and worker service APIs.
@@ -194,6 +203,7 @@ impl GolemServerConfig {
                 management_host: None,
                 http_server: HttpServerConfig::default(),
             },
+            local_observability: LocalObservabilityConfig::default(),
             registry_service: RegistryServiceConfig {
                 bind_address: INTERNAL_BIND_ADDRESS,
                 http_port: 0,
@@ -723,6 +733,7 @@ struct LocalServerSettings {
     mcp_port: Option<u16>,
     system_memory_override: Option<u64>,
     agent_filesystem_root: Option<PathBuf>,
+    observability: Option<bool>,
 }
 
 impl LocalServerSettings {
@@ -736,6 +747,7 @@ impl LocalServerSettings {
             mcp_port: local_server.mcp_port,
             system_memory_override: local_server.system_memory_override.map(|value| value.get()),
             agent_filesystem_root: local_server.agent_filesystem_root.clone(),
+            observability: local_server.observability,
         }
     }
 
@@ -749,6 +761,7 @@ impl LocalServerSettings {
             mcp_port: args.mcp_port,
             system_memory_override: args.system_memory_override.map(|value| value.get()),
             agent_filesystem_root: args.agent_filesystem_root.clone(),
+            observability: args.observability,
         }
     }
 
@@ -765,6 +778,7 @@ impl LocalServerSettings {
         let figment = set(figment, "ports_file", self.ports_file);
         let figment = set(figment, "router.address", self.router_addr);
         let figment = set(figment, "router.port", self.router_port);
+        let figment = set(figment, "local_observability.enabled", self.observability);
         let figment = set(
             figment,
             "worker_service.custom_request_port",
@@ -1198,6 +1212,27 @@ fn validate(config: &GolemServerConfig) -> anyhow::Result<()> {
             .map_err(|err| anyhow!("Invalid `router.management_host`: {err}"))?;
     }
 
+    if config.local_observability.enabled {
+        #[cfg(not(feature = "local-observability"))]
+        bail!(
+            "Local observability is enabled, but this binary was built without local observability support; set `local_observability.enabled = false` or pass `--observability false`"
+        );
+
+        #[cfg(feature = "local-observability")]
+        {
+            if config.router.management_host.is_some() {
+                bail!(
+                    "Local observability requires the conventional local management router without `router.management_host`; set `local_observability.enabled = false` or pass `--observability false`"
+                );
+            }
+            if accounts_with_well_known_token(config).is_empty() {
+                bail!(
+                    "Local observability requires the well-known local admin token; set `local_observability.enabled = false` or pass `--observability false`"
+                );
+            }
+        }
+    }
+
     // The store, its database and the schema it uses when the database sets none.
     let mut postgres: Vec<(&str, &DbPostgresConfig, &str)> = Vec::new();
     if let DbConfig::Postgres(db) = &config.registry_service.db {
@@ -1400,6 +1435,105 @@ mod tests {
             panic!("expected enabled filesystem snapshots")
         };
         store
+    }
+
+    #[test]
+    fn local_observability_is_opt_in_and_follows_layer_precedence() {
+        Jail::expect_with(|jail| {
+            assert!(
+                !load(None, &RunArgs::default())
+                    .unwrap()
+                    .local_observability
+                    .enabled
+            );
+
+            let manifest = local_server(LocalServer {
+                observability: Some(true),
+                ..LocalServer::default()
+            });
+            assert!(
+                load(Some(&manifest), &RunArgs::default())
+                    .unwrap()
+                    .local_observability
+                    .enabled
+            );
+
+            jail.create_file("golem.toml", "[local_observability]\nenabled = false\n")?;
+            let file_args = RunArgs {
+                config: Some(PathBuf::from("golem.toml")),
+                ..RunArgs::default()
+            };
+            assert!(
+                !load(Some(&manifest), &file_args)
+                    .unwrap()
+                    .local_observability
+                    .enabled
+            );
+
+            jail.set_env("GOLEM__LOCAL_OBSERVABILITY__ENABLED", "true");
+            assert!(
+                load(Some(&manifest), &file_args)
+                    .unwrap()
+                    .local_observability
+                    .enabled
+            );
+
+            let cli_args = RunArgs {
+                config: Some(PathBuf::from("golem.toml")),
+                observability: Some(false),
+                ..RunArgs::default()
+            };
+            assert!(
+                !load(Some(&manifest), &cli_args)
+                    .unwrap()
+                    .local_observability
+                    .enabled
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn local_observability_rejects_non_local_router_and_token_settings() {
+        Jail::expect_with(|jail| {
+            let manifest = local_server(LocalServer {
+                observability: Some(true),
+                ..LocalServer::default()
+            });
+
+            jail.create_file(
+                "management-host.toml",
+                "[router]\nmanagement_host = \"api.example.com\"\n",
+            )?;
+            let management_host_error = jail_error(load(
+                Some(&manifest),
+                &RunArgs {
+                    config: Some(PathBuf::from("management-host.toml")),
+                    ..RunArgs::default()
+                },
+            ));
+            assert!(
+                management_host_error.contains("conventional local management router"),
+                "{management_host_error}"
+            );
+
+            jail.create_file(
+                "other-token.toml",
+                "[registry_service.initial_accounts.root]\ntoken = \"00000000-0000-0000-0000-000000000001\"\n",
+            )?;
+            let token_error = jail_error(load(
+                Some(&manifest),
+                &RunArgs {
+                    config: Some(PathBuf::from("other-token.toml")),
+                    ..RunArgs::default()
+                },
+            ));
+            assert!(
+                token_error.contains("well-known local admin token"),
+                "{token_error}"
+            );
+            Ok(())
+        });
     }
 
     #[test]
@@ -1831,6 +1965,7 @@ mod tests {
                 mcp_port: Some(9009),
                 ports_file: Some(PathBuf::from("/tmp/test-app/.golem/ports.json")),
                 data_dir: Some(PathBuf::from("/tmp/test-app/.golem/data")),
+                observability: None,
                 agent_filesystem_root: Some(PathBuf::from("/tmp/test-app/.golem/agents")),
             });
 
@@ -1875,6 +2010,7 @@ mod tests {
                 mcp_port: Some(9009),
                 ports_file: Some(PathBuf::from("/tmp/test-app/.golem/ports.json")),
                 data_dir: Some(PathBuf::from("/tmp/test-app/.golem/data")),
+                observability: None,
                 agent_filesystem_root: Some(PathBuf::from("/tmp/test-app/.golem/agents")),
             });
             let run_args = RunArgs {
@@ -1886,6 +2022,7 @@ mod tests {
                 mcp_port: Some(10002),
                 ports_file: Some(PathBuf::from("cli-ports.json")),
                 data_dir: Some(PathBuf::from("cli-data")),
+                observability: None,
                 clean: false,
                 agent_filesystem_root: Some(PathBuf::from("cli-agents")),
             };

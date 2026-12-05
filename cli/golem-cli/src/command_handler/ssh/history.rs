@@ -16,7 +16,8 @@
 
 use super::contract::local_command;
 use reedline::{
-    FileBackedHistory, History, HistoryItem, HistoryItemId, HistorySessionId, SearchQuery,
+    FileBackedHistory, History, HistoryItem, HistoryItemId, HistorySessionId, SearchDirection,
+    SearchQuery,
 };
 use std::path::{Path, PathBuf};
 
@@ -100,6 +101,20 @@ impl SessionHistory {
     pub fn in_memory() -> Self {
         Self {
             inner: FileBackedHistory::new(CAPACITY).expect("the capacity is below the maximum"),
+        }
+    }
+
+    pub fn entries(&self) -> Vec<String> {
+        self.search(SearchQuery::everything(SearchDirection::Forward, None))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| item.command_line)
+            .collect()
+    }
+
+    pub fn record(&mut self, line: &str) {
+        if self.save(HistoryItem::from_command_line(line)).is_ok() {
+            let _ = self.sync();
         }
     }
 }

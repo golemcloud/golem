@@ -62,7 +62,6 @@ async fn export_processed_batch(
         Err(format!("OTLP export failed: {}", failures.join("; ")))
     }
 }
-
 struct OtlpExporterComponent;
 
 impl OplogProcessorGuest for OtlpExporterComponent {
