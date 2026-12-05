@@ -592,6 +592,7 @@ impl PrivateDurableWorkerState {
                     .replace_surface(agent_effective_surface);
                 invocations
             },
+            invocation_callers: Default::default(),
             entity_logical_key_position: None,
             rpc,
             worker_proxy,

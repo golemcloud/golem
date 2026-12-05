@@ -697,7 +697,8 @@ impl InvocationCall {
     ) -> Result<InvokeResult, WorkerExecutorError> {
         let durable_ctx = store.data_mut().durable_ctx_mut();
         durable_ctx.focus_invocation(self.key);
-        durable_ctx.set_invocation_caller(None);
+        // A call that settled earlier clears only its own caller, never a newer invocation's.
+        durable_ctx.clear_invocation_caller(self.key);
         let cleared_identity = durable_ctx.set_invocation_id(false);
         durable_ctx.set_invocation_in_flight(self.key, false);
 

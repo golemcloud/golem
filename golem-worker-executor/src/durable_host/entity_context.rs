@@ -136,14 +136,36 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.entity_tool_operation.clone()
     }
 
-    /// Installs the caller of the export call the invocation loop runs. Removing it also removes
-    /// the tool that a running middleware layer wraps.
+    /// Installs the caller of the export call the invocation loop runs, and keeps it for the tasks
+    /// of the invocation that outlive it (see [`outgoing_caller::InvocationCallers`]). Removing it
+    /// also removes the tool that a running middleware layer wraps.
     pub(crate) fn set_invocation_caller(&mut self, caller: Option<Caller>) {
+        if let Some(caller) = &caller {
+            let state = &mut self.state;
+            let key = state.invocations.loop_key();
+            if state.invocations.is_open(key) {
+                let (invocations, attribution) = (&state.invocations, &state.attribution);
+                state.invocation_callers.keep(key, caller, |kept| {
+                    invocations.is_open(kept) || attribution.has_task_group(kept)
+                });
+            }
+        }
         let state = self.state.loop_invocation_state_mut();
         if caller.is_none() {
             state.middleware_wrapped_tool = None;
         }
         state.caller = caller;
+    }
+
+    /// Removes the caller of the invocation `key` when the loop ends its call, together with the
+    /// tool that a middleware layer wraps. It changes only that invocation's own state: when the
+    /// invocation settled earlier and another invocation runs now, the newer invocation keeps
+    /// its caller.
+    pub(crate) fn clear_invocation_caller(&mut self, key: attribution::InvocationKey) {
+        if let Some(state) = self.state.invocations.own_mut(Some(key)) {
+            state.caller = None;
+            state.middleware_wrapped_tool = None;
+        }
     }
 
     /// Installs the tool that the running middleware layer wraps, whose identity the layer's own
@@ -188,14 +210,22 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
     }
 
-    /// The caller of the running invocation. Code that runs without a recorded caller is the agent
-    /// itself in both roles.
+    /// The caller of the running code (see [`outgoing_caller::running_code_caller`]): the caller
+    /// of its open invocation, the caller of the settled invocation that started its task, or the
+    /// agent itself in both roles for code that no invocation started. It never answers with the
+    /// caller of another invocation that runs at the same time.
+    ///
+    /// An open invocation whose caller is not installed yet also gets the agent itself in both
+    /// roles. That happens while a tool Store instantiates its component under the tool's
+    /// invocation, before the tool call installs its caller.
     pub(crate) fn invocation_caller(&self) -> Caller {
-        self.state
-            .invocation_state()
-            .caller
-            .clone()
-            .unwrap_or_else(|| Caller::entry(self.self_principal()))
+        outgoing_caller::running_code_caller(
+            &self.state.invocations,
+            &self.state.invocation_callers,
+            self.state.attribution.resolve(),
+            || self.self_principal(),
+        )
+        .unwrap_or_else(|_| Caller::entry(self.self_principal()))
     }
 
     /// This agent as a principal.

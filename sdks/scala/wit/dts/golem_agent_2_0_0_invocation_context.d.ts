@@ -12,8 +12,9 @@ declare module 'golem:agent/invocation-context@2.0.0' {
    */
   export function invocationId(): CurrentInvocationId | undefined;
   /**
-   * Returns the caller of the running invocation. Code that runs without a recorded caller
-   * gets the agent itself in both roles.
+   * Returns the caller of the invocation that the calling code belongs to: the invocation whose
+   * task makes the call, also after that invocation returned its result or settled. Code that
+   * no invocation started gets the agent itself in both roles.
    */
   export function caller(): InvocationCaller;
   export type CurrentInvocationId = golemCore200Types.InvocationId;
