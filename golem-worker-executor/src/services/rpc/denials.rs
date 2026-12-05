@@ -19,9 +19,13 @@
 //! denial and an unknown ID give the same answer.
 
 use super::RpcError;
+use golem_common::base_model::api::error_code;
 use golem_common::model::authority::{DesignatedKind, GrantText};
 use golem_common::model::security_scheme::SecuritySchemeId;
-use golem_service_base::model::auth::denial::{DenialRenderer, FORBIDDEN_MESSAGE, UnknownId};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::auth::denial::{
+    DenialRenderer, FORBIDDEN_MESSAGE, SELF_TARGET_MESSAGE, UnknownId,
+};
 
 /// `rpc-error` has no field for a grant, so a denial names none: Rule 21 only limits when a
 /// missing grant may be named.
@@ -50,6 +54,15 @@ impl DenialRenderer for HostDenials {
             details: "Sign-in required".to_string(),
         }
     }
+
+    /// The host's answer to a bad argument, with the code in its text. The host never decides a
+    /// self-target refusal: an agent's own host calls have the agent as the immediate principal.
+    fn self_target(&self) -> RpcError {
+        RpcError::from(WorkerExecutorError::invalid_request(format!(
+            "{}: {SELF_TARGET_MESSAGE}",
+            error_code::SELF_TARGET
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -57,8 +70,6 @@ mod tests {
     use super::*;
     use golem_common::model::AgentId;
     use golem_common::model::authority::{Denial, DesignatedKind};
-    use golem_service_base::error::worker_executor::WorkerExecutorError;
-    use golem_service_base::model::auth::denial::FORBIDDEN_MESSAGE;
     use test_r::test;
 
     #[test]
@@ -94,6 +105,20 @@ mod tests {
                 },
                 "{kind:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_host_self_target_answer_is_a_bad_argument_with_the_code() {
+        match HostDenials.render(&Denial::SelfTarget, &[]) {
+            RpcError::RemoteAgentError { error } => {
+                let golem_common::model::agent::AgentError::InvalidInput(details) = *error else {
+                    panic!("expected invalid input, got {error:?}");
+                };
+                assert!(details.starts_with("SELF_TARGET: "), "{details}");
+                assert!(details.ends_with(SELF_TARGET_MESSAGE), "{details}");
+            }
+            other => panic!("expected a bad argument, got {other:?}"),
         }
     }
 

@@ -56,7 +56,7 @@ inherit_test_dep!(Tracing);
 
 pub(super) struct RegistryUser {
     account_id: AccountId,
-    account_email: AccountEmail,
+    pub(super) account_email: AccountEmail,
     pub(super) token: TokenSecret,
     client: RegistryServiceClientLive,
 }

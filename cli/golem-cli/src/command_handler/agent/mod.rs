@@ -925,6 +925,14 @@ impl AgentCommandHandler {
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
         let agent_id = self.agent_id_of(&agent_id_match).await?;
 
+        if !self
+            .ctx
+            .interactive_handler()
+            .confirm_simulate_crash(&agent_id_match.display_name())?
+        {
+            bail!(NonSuccessfulExit);
+        }
+
         log_action(
             "Simulating crash",
             format!("for agent {}", format_agent_id_match(&agent_id_match)),
@@ -1507,7 +1515,12 @@ impl AgentCommandHandler {
                         &name.0,
                         Some(&agent_type.implemented_by.component_name),
                         &WorkersMetadataRequest {
-                            filter: Some(AgentFilter::new_id(FilterComparator::Equal, agent_id)),
+                            // Without a mode, the executor scans only durable agents; an
+                            // ephemeral agent has no key, so its ID is its only address.
+                            filter: Some(
+                                AgentFilter::new_id(FilterComparator::Equal, agent_id)
+                                    .and(all_modes_filter()),
+                            ),
                             cursor,
                             count: Some(self.ctx.http_batch_size()),
                             precise: Some(false),
@@ -2141,6 +2154,14 @@ impl AgentCommandHandler {
         self.ctx.silence_app_context_init().await;
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
         let agent_id = self.agent_id_of(&agent_id_match).await?;
+
+        if !self
+            .ctx
+            .interactive_handler()
+            .confirm_delete_agent(&agent_id_match.display_name())?
+        {
+            bail!(NonSuccessfulExit);
+        }
 
         log_warn_action(
             "Deleting",

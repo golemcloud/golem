@@ -143,6 +143,12 @@ There is a special command to simulate a crash on an agent:
 golem agent simulate-crash 'CounterAgent("my-counter")'
 ```
 
+The command asks for confirmation first. Pass `--yes` (`-Y`) to answer it, for example in a script. A non-interactive run without `--yes` exits with an error and does not crash the agent:
+
+```shell copy
+golem agent simulate-crash 'CounterAgent("my-counter")' --yes
+```
+
 ## Deleting agents
 
 Idle agents are not actively consuming resources but they take storage as their state is persisted. An agent can be deleted using the `agent delete` command:
@@ -151,12 +157,16 @@ Idle agents are not actively consuming resources but they take storage as their 
 golem agent delete 'CounterAgent("my-counter")'
 ```
 
-This command deletes agent state.
+This command deletes agent state. It asks for confirmation first. Pass `--yes` (`-Y`) to answer it, for example in a script. A non-interactive run without `--yes` exits with an error and deletes nothing:
+
+```shell copy
+golem agent delete 'CounterAgent("my-counter")' --yes
+```
 
 Please note that a next invocation to the same agent will recreate it with fresh state:
 
 ```shell
-golem agent delete 'CounterAgent("my-counter")'
+golem agent delete 'CounterAgent("my-counter")' --yes
 golem agent invoke 'CounterAgent("my-counter")' value
 ```
 

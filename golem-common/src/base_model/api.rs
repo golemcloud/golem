@@ -27,6 +27,8 @@ pub mod error_code {
     pub const AUTH_UNAUTHORIZED: &str = "AUTH_UNAUTHORIZED";
     /// The audit record of an allowed management read or control cannot be written; retry later.
     pub const AUDIT_UNAVAILABLE: &str = "AUDIT_UNAVAILABLE";
+    /// An agent asked to delete, revert, interrupt or crash itself through a management surface.
+    pub const SELF_TARGET: &str = "SELF_TARGET";
     pub const BUILTIN_PLUGIN_GRANT_CANNOT_BE_DELETED: &str =
         "BUILTIN_PLUGIN_GRANT_CANNOT_BE_DELETED";
     pub const FEATURE_DISABLED: &str = "FEATURE_DISABLED";
