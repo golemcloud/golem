@@ -576,6 +576,9 @@ object OplogApi {
     final case class SnapshotConfirmed(ts: ContextApi.DateTime, filesystemSnapshot: String) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
+    final case class PeriodicSnapshotRejections(ts: ContextApi.DateTime, indexes: List[OplogIndex]) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class SecretStandInCreated(ts: ContextApi.DateTime, secret: String) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
@@ -729,6 +732,12 @@ object OplogApi {
         case "snapshot-confirmed" =>
           val sc = v.asInstanceOf[JsSnapshotConfirmedParameters]
           SnapshotConfirmed(ts = parseDateTime(sc.timestamp), filesystemSnapshot = sc.filesystemSnapshot)
+        case "periodic-snapshot-rejections" =>
+          val rejections = v.asInstanceOf[JsPeriodicSnapshotRejectionsParameters]
+          PeriodicSnapshotRejections(
+            parseDateTime(rejections.timestamp),
+            rejections.indexes.toList.map(i => BigInt(i.toString))
+          )
         case "secret-stand-in-created" =>
           val sc = v.asInstanceOf[JsSecretStandInCreatedParameters]
           SecretStandInCreated(ts = parseDateTime(sc.timestamp), secret = sc.secret)

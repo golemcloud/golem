@@ -459,6 +459,10 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         secret: secret,
     } }
+    PeriodicSnapshotRejections { record PeriodicSnapshotRejectionsParams => PeriodicSnapshotRejectionsParameters {
+        timestamp: timestamp.into(),
+        indexes: indexes.into_iter().map(Into::into).collect(),
+    } }
 });
 
 /// The WIT form of a public caller. The WIT user record has no claims, so a guest never gets them,

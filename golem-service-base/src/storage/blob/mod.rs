@@ -149,6 +149,37 @@ fn validate_range(offset: u64, length: u64, total_size: u64) -> Result<(), Error
 /// applies a request that it got in full within one deadline.
 #[async_trait]
 pub trait BlobStorage: sealed::Sealed + Debug + Send + Sync {
+    /// Creates a reservation at a never-reused archive key. Do not retry this operation at the
+    /// same key, even after an error. The reservation bytes must differ from every valid chunk.
+    /// The result is an opaque validator for replacement.
+    async fn reserve_archive_chunk_once(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &Path,
+        reservation: &[u8],
+    ) -> Result<String, Error>;
+
+    /// Replaces only the exact reservation, atomically with respect to its removal. A missing
+    /// or changed reservation returns false. Reconcile an uncertain result by reading the key.
+    /// The empty validator names a zero-byte reservation whose validator the caller does not
+    /// hold: the key is replaced only while it holds no bytes.
+    async fn replace_archive_chunk_reservation(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &Path,
+        validator: &str,
+        chunk: &[u8],
+    ) -> Result<bool, Error>;
+
+    /// The bytes of an object in a compressed oplog namespace, with the validator that
+    /// [`Self::replace_archive_chunk_reservation`] compares to replace exactly these bytes, or
+    /// `None` when the key holds nothing.
+    async fn get_archive_chunk(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &Path,
+    ) -> Result<Option<(Vec<u8>, String)>, Error>;
+
     /// Verifies the bytes even on a deduplication hit. A failed stream or digest mismatch
     /// never publishes an object. The digest is of the bytes, not of metadata inside them.
     async fn store_published_blob(
@@ -391,6 +422,25 @@ pub trait BlobStorage: sealed::Sealed + Debug + Send + Sync {
         path: &Path,
     ) -> Result<Box<[ListedBlob]>, Error>;
 
+    /// Lists at most `max_keys` blobs below the directory `prefix`, at all depths, with sizes.
+    /// The empty prefix lists from the namespace root. The order is lexicographic by UTF-8 key
+    /// bytes, including `/` separators. `max_keys` must be in `1..=1000`. A backend can count
+    /// directory markers against the limit, but does not return them as blobs.
+    ///
+    /// `start_after` is an exclusive namespace-relative key. It need not still exist.
+    /// Resume with `next_cursor` for the same namespace and prefix, even if the page has no
+    /// blobs. Only a missing `next_cursor` indicates the end. Pages do not form a snapshot:
+    /// a blob added at or before the cursor cannot appear in later pages.
+    async fn list_page(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        prefix: &Path,
+        start_after: Option<&BlobListCursor>,
+        max_keys: u32,
+    ) -> Result<BlobListPage, Error>;
+
     /// Deletes the directory at the path and all the entries below it, at any depth.
     ///
     /// A root path changes nothing and returns `None`. A path is at the root when it has no
@@ -500,6 +550,33 @@ mod sealed {
 /// except where its own doc says otherwise.
 #[async_trait]
 pub trait BlobStorageBackend: Debug + Send + Sync {
+    async fn reserve_archive_chunk_once_at(
+        &self,
+        _namespace: &BlobStorageNamespace,
+        _path: &NormalizedBlobPath<'_>,
+        _reservation: &[u8],
+    ) -> Result<String, Error> {
+        anyhow::bail!("Archive chunk reservations are not supported by this backend")
+    }
+
+    async fn replace_archive_chunk_reservation_at(
+        &self,
+        _namespace: &BlobStorageNamespace,
+        _path: &NormalizedBlobPath<'_>,
+        _validator: &str,
+        _chunk: &[u8],
+    ) -> Result<bool, Error> {
+        anyhow::bail!("Archive chunk reservations are not supported by this backend")
+    }
+
+    async fn get_archive_chunk_at(
+        &self,
+        _namespace: &BlobStorageNamespace,
+        _path: &NormalizedBlobPath<'_>,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
+        anyhow::bail!("Archive chunk reservations are not supported by this backend")
+    }
+
     /// The default uses the process temp directory. Set TMPDIR to a disk-backed directory when the
     /// standard temp directory is in memory.
     async fn create_published_staging_file(&self) -> Result<NamedTempFile, Error> {
@@ -682,6 +759,33 @@ pub trait BlobStorageBackend: Debug + Send + Sync {
         path: &NormalizedBlobPath<'_>,
     ) -> Result<Box<[ListedBlob]>, Error>;
 
+    /// Backend implementation of [`BlobStorage::list_page`]. The default, used by filesystem
+    /// and memory storage, reads and materializes all blobs below the prefix before selecting
+    /// the page. Only the returned page is bounded. Remote and indexed stores can seek instead.
+    async fn list_page_at(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        prefix: &NormalizedBlobPath<'_>,
+        start_after: Option<&BlobListCursor>,
+        max_keys: u32,
+    ) -> Result<BlobListPage, Error> {
+        fn key(blob: &ListedBlob) -> &[u8] {
+            blob.path.as_os_str().as_encoded_bytes()
+        }
+
+        let mut blobs = self
+            .list_blobs_below_at(target_label, op_label, namespace, prefix)
+            .await?
+            .into_vec();
+        if let Some(after) = start_after {
+            blobs.retain(|blob| key(blob) > after.0.as_bytes());
+        }
+        blobs.sort_unstable_by(|a, b| key(a).cmp(key(b)));
+        BlobListPage::from_sorted_blobs(blobs, max_keys)
+    }
+
     /// Deletes the directory at the path and all the entries below it, at any depth. Returns
     /// the sum of the sizes of the deleted blobs if the path had a directory, and `None` if it
     /// had no directory.
@@ -766,6 +870,50 @@ fn blob_found(found: bool, guest_from: &Path) -> Result<(), Error> {
 /// the answers at a root path, and then gives the operation to the backend.
 #[async_trait]
 impl<B: BlobStorageBackend> BlobStorage for B {
+    async fn reserve_archive_chunk_once(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &Path,
+        reservation: &[u8],
+    ) -> Result<String, Error> {
+        anyhow::ensure!(
+            matches!(namespace, BlobStorageNamespace::CompressedOplog { .. }),
+            "Archive chunk reservations require a compressed oplog namespace"
+        );
+        let path = written_blob_path(path)?;
+        self.reserve_archive_chunk_once_at(namespace, &path, reservation)
+            .await
+    }
+
+    async fn replace_archive_chunk_reservation(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &Path,
+        validator: &str,
+        chunk: &[u8],
+    ) -> Result<bool, Error> {
+        anyhow::ensure!(
+            matches!(namespace, BlobStorageNamespace::CompressedOplog { .. }),
+            "Archive chunk reservations require a compressed oplog namespace"
+        );
+        let path = written_blob_path(path)?;
+        self.replace_archive_chunk_reservation_at(namespace, &path, validator, chunk)
+            .await
+    }
+
+    async fn get_archive_chunk(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &Path,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
+        anyhow::ensure!(
+            matches!(namespace, BlobStorageNamespace::CompressedOplog { .. }),
+            "Archive chunk reservations require a compressed oplog namespace"
+        );
+        let path = written_blob_path(path)?;
+        self.get_archive_chunk_at(namespace, &path).await
+    }
+
     async fn stage_published_blob(
         &self,
         digest: &str,
@@ -987,6 +1135,31 @@ impl<B: BlobStorageBackend> BlobStorage for B {
         let path = normalized_blob_path(path)?;
         self.list_blobs_below_at(target_label, op_label, namespace, &path)
             .await
+    }
+
+    async fn list_page(
+        &self,
+        target_label: &'static str,
+        op_label: &'static str,
+        namespace: BlobStorageNamespace,
+        prefix: &Path,
+        start_after: Option<&BlobListCursor>,
+        max_keys: u32,
+    ) -> Result<BlobListPage, Error> {
+        anyhow::ensure!(
+            (1..=1000).contains(&max_keys),
+            "blob page limit must be 1..=1000"
+        );
+        let prefix = normalized_blob_path(prefix)?;
+        self.list_page_at(
+            target_label,
+            op_label,
+            namespace,
+            &prefix,
+            start_after,
+            max_keys,
+        )
+        .await
     }
 
     async fn delete_dir(
@@ -1287,6 +1460,26 @@ impl<'a, S: BlobStorage + ?Sized + Sync> LabelledBlobStorage<'a, S> {
             .await
     }
 
+    pub async fn list_page(
+        &self,
+        namespace: BlobStorageNamespace,
+        prefix: &Path,
+        start_after: Option<&BlobListCursor>,
+        max_keys: u32,
+    ) -> Result<BlobListPage, Error> {
+        self.record("list_page");
+        self.storage
+            .list_page(
+                self.svc_name,
+                self.api_name,
+                namespace,
+                prefix,
+                start_after,
+                max_keys,
+            )
+            .await
+    }
+
     pub async fn delete_dir(
         &self,
         namespace: BlobStorageNamespace,
@@ -1503,6 +1696,42 @@ pub struct ListedBlob {
     pub path: Box<Path>,
     /// The size of the blob in bytes.
     pub size: u64,
+}
+
+/// An exclusive position in namespace-relative key order. It can point to a directory marker
+/// that has no corresponding [`ListedBlob`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobListCursor(String);
+
+impl BlobListCursor {
+    /// Creates a cursor after the normalized key of a blob, which need not exist.
+    pub fn from_blob_path(path: &Path) -> Result<Self, BlobNameError> {
+        Ok(Self(written_blob_path(path)?.text()?))
+    }
+}
+
+/// One page of a blob listing. A page can be empty and still have a next cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobListPage {
+    pub blobs: Vec<ListedBlob>,
+    pub next_cursor: Option<BlobListCursor>,
+}
+
+impl BlobListPage {
+    fn from_sorted_blobs(mut blobs: Vec<ListedBlob>, max_keys: u32) -> Result<Self, Error> {
+        let has_more = blobs.len() > max_keys as usize;
+        blobs.truncate(max_keys as usize);
+        let next_cursor = if has_more {
+            blobs
+                .last()
+                .map(|blob| BlobListCursor::from_blob_path(&blob.path))
+                .transpose()?
+        } else {
+            None
+        };
+        blobs.shrink_to_fit();
+        Ok(Self { blobs, next_cursor })
+    }
 }
 
 /// A ranged read asked for a byte that is not in the blob.
@@ -2163,6 +2392,248 @@ mod tests {
     use pretty_assertions::assert_eq;
     use std::path::{Path, PathBuf};
     use test_r::test;
+
+    #[test]
+    async fn list_page_resumes_after_a_deleted_blob() {
+        use super::{
+            BlobListCursor, BlobStorage, BlobStorageNamespace, ListedBlob, fs, memory, sqlite,
+        };
+        use crate::db::sqlite::SqlitePool;
+        use golem_common::config::DbSqliteConfig;
+        use golem_common::model::environment::EnvironmentId;
+
+        let root = tempfile::tempdir().unwrap();
+        let memory = memory::InMemoryBlobStorage::new();
+        let files = fs::FileSystemBlobStorage::new(root.path()).await.unwrap();
+        let sqlite = sqlite::SqliteBlobStorage::new(
+            SqlitePool::configured(&DbSqliteConfig {
+                database: root.path().join("blobs.db").to_string_lossy().into_owned(),
+                max_connections: 1,
+                foreign_keys: false,
+            })
+            .await
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let ns = BlobStorageNamespace::CustomStorage {
+            environment_id: EnvironmentId::new(),
+        };
+        let listed = |path: &str, size| ListedBlob {
+            path: Path::new(path).into(),
+            size,
+        };
+        for storage in [&memory as &dyn BlobStorage, &files, &sqlite] {
+            for (path, data) in [
+                ("tree/z", &b"zzzz"[..]),
+                ("tree0/other", &b"outside"[..]),
+                ("tree/a/b", &b"bbb"[..]),
+                ("tree/a-", &b"aa"[..]),
+                ("tree/a", &b"a"[..]),
+                ("tree", &b"at prefix"[..]),
+            ] {
+                storage
+                    .put_raw("test", "write", ns.clone(), Path::new(path), data)
+                    .await
+                    .unwrap();
+            }
+            storage
+                .create_dir("test", "dir", ns.clone(), Path::new("tree/empty"))
+                .await
+                .unwrap();
+
+            let page = storage
+                .list_page("test", "page", ns.clone(), Path::new("./tree/"), None, 2)
+                .await
+                .unwrap();
+            assert_eq!(page.blobs, vec![listed("tree/a", 1), listed("tree/a-", 2)]);
+            let cursor = page.next_cursor.unwrap();
+            assert_eq!(
+                cursor,
+                BlobListCursor::from_blob_path(Path::new("./tree/a-")).unwrap()
+            );
+            storage
+                .delete(
+                    "test",
+                    "delete",
+                    ns.clone(),
+                    &page.blobs.last().unwrap().path,
+                )
+                .await
+                .unwrap();
+            let page = storage
+                .list_page(
+                    "test",
+                    "page",
+                    ns.clone(),
+                    Path::new("tree"),
+                    Some(&cursor),
+                    2,
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.blobs, vec![listed("tree/a/b", 3), listed("tree/z", 4)]);
+            assert_eq!(page.next_cursor, None);
+            let last = BlobListCursor::from_blob_path(&page.blobs.last().unwrap().path).unwrap();
+            let root_page = storage
+                .list_page("test", "page", ns.clone(), Path::new(""), Some(&last), 2)
+                .await
+                .unwrap();
+            assert_eq!(root_page.blobs, vec![listed("tree0/other", 7)]);
+            assert_eq!(root_page.next_cursor, None);
+        }
+    }
+
+    #[test]
+    async fn archive_chunk_reservation_orders_replacement_and_deletion() {
+        use super::{BlobStorage, BlobStorageNamespace, fs, memory, sqlite};
+        use crate::db::sqlite::SqlitePool;
+        use golem_common::config::DbSqliteConfig;
+        use golem_common::model::{agent::AgentMode, environment::EnvironmentId};
+
+        let root = tempfile::tempdir().unwrap();
+        let memory = memory::InMemoryBlobStorage::new();
+        let files = fs::FileSystemBlobStorage::new(root.path()).await.unwrap();
+        let sqlite = sqlite::SqliteBlobStorage::new(
+            SqlitePool::configured(&DbSqliteConfig {
+                database: root.path().join("blobs.db").to_string_lossy().into_owned(),
+                max_connections: 1,
+                foreign_keys: false,
+            })
+            .await
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let ns = BlobStorageNamespace::CompressedOplog {
+            environment_id: EnvironmentId::new(),
+            type_tag: 42,
+            agent_mode: AgentMode::Durable,
+            level: 1,
+        };
+        for storage in [&memory as &dyn BlobStorage, &files, &sqlite] {
+            let path = Path::new("agent/chunk");
+            let validator = storage
+                .reserve_archive_chunk_once(&ns, path, b"reservation")
+                .await
+                .unwrap();
+            assert!(
+                storage
+                    .reserve_archive_chunk_once(&ns, path, b"different")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                storage
+                    .replace_archive_chunk_reservation(&ns, path, &validator, b"chunk")
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !storage
+                    .replace_archive_chunk_reservation(&ns, path, &validator, b"overwrite")
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                storage
+                    .get_raw("test", "read", ns.clone(), path)
+                    .await
+                    .unwrap(),
+                Some(b"chunk".to_vec())
+            );
+            storage
+                .delete("test", "delete", ns.clone(), path)
+                .await
+                .unwrap();
+            assert_eq!(
+                storage
+                    .get_raw("test", "read", ns.clone(), path)
+                    .await
+                    .unwrap(),
+                None
+            );
+
+            let path = Path::new("agent/other-chunk");
+            let validator = storage
+                .reserve_archive_chunk_once(&ns, path, b"other reservation")
+                .await
+                .unwrap();
+            storage
+                .delete("test", "delete", ns.clone(), path)
+                .await
+                .unwrap();
+            assert!(
+                !storage
+                    .replace_archive_chunk_reservation(&ns, path, &validator, b"late chunk")
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                storage
+                    .get_raw("test", "read", ns.clone(), path)
+                    .await
+                    .unwrap(),
+                None
+            );
+
+            // The empty validator replaces a zero-byte reservation that another writer made,
+            // and nothing else: not a landed chunk, and not a missing key.
+            let pending = Path::new("agent/pending");
+            let validator = storage
+                .reserve_archive_chunk_once(&ns, pending, b"")
+                .await
+                .unwrap();
+            assert!(
+                storage
+                    .replace_archive_chunk_reservation(&ns, pending, "", b"k")
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !storage
+                    .replace_archive_chunk_reservation(&ns, pending, &validator, b"late chunk")
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !storage
+                    .replace_archive_chunk_reservation(&ns, pending, "", b"k")
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                storage
+                    .get_raw("test", "read", ns.clone(), pending)
+                    .await
+                    .unwrap(),
+                Some(b"k".to_vec())
+            );
+            let landed = Path::new("agent/landed");
+            let validator = storage
+                .reserve_archive_chunk_once(&ns, landed, b"")
+                .await
+                .unwrap();
+            assert!(
+                storage
+                    .replace_archive_chunk_reservation(&ns, landed, &validator, b"chunk")
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !storage
+                    .replace_archive_chunk_reservation(&ns, landed, "", b"k")
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !storage
+                    .replace_archive_chunk_reservation(&ns, Path::new("agent/missing"), "", b"k")
+                    .await
+                    .unwrap()
+            );
+        }
+    }
 
     /// A range, a name and a missing blob are permanent, a refusal of the storage is refused, also
     /// under a context, and every other error of the storage is transient.

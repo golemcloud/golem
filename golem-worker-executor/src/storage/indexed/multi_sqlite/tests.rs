@@ -37,6 +37,142 @@ async fn warm(storage: &MultiSqliteIndexedStorage, db: &str) {
         .unwrap();
 }
 
+/// A root that another holder of its lock file uses is refused with an explanation, and the same
+/// process can open the root again once that holder releases it.
+#[test]
+fn a_root_locked_by_another_process_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    // A separate open of the lock file is a separate lock holder, as another process is.
+    let other = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.path().join(".indexed-storage.lock"))
+        .unwrap();
+    other.lock().unwrap();
+    let Err(refused) =
+        std::panic::catch_unwind(|| MultiSqliteIndexedStorage::new(dir.path(), 1, false))
+    else {
+        panic!("a locked root must be refused");
+    };
+    let message = refused
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(message.contains("Another process uses"), "{message}");
+
+    other.unlock().unwrap();
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let again = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    assert!(Arc::ptr_eq(&storage.root, &again.root));
+}
+
+#[test]
+async fn archive_claim_keeps_the_primary_file_until_the_exact_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let primary = oplog_namespace("archive-claim");
+    let IndexedStorageNamespace::OpLog {
+        owned_agent_id,
+        agent_mode,
+    } = &primary
+    else {
+        unreachable!()
+    };
+    let claim = IndexedStorageNamespace::ArchiveWriteClaim {
+        owned_agent_id: owned_agent_id.clone(),
+        agent_mode: *agent_mode,
+    };
+    let key = owned_agent_id.storage_key();
+    let db = MultiSqliteIndexedStorage::namespace_to_db(&primary);
+    let file = dir.path().join(&db);
+    let epoch = ShardEpoch(21);
+    assert!(matches!(
+        storage
+            .compare_and_swap_archive_claim(claim.clone(), &key, None, Some(b"stale"), Some(epoch))
+            .await,
+        Err(IndexedStorageError::Fenced { actual: None, .. })
+    ));
+    assert!(!file.exists());
+    storage
+        .root
+        .epoch_storage()
+        .await
+        .unwrap()
+        .save_database_epoch_snapshot(
+            &db,
+            vec![(
+                SqliteIndexedStorage::namespace(primary.clone()),
+                key.clone(),
+                21,
+            )],
+        )
+        .await
+        .unwrap();
+    assert!(!file.exists());
+    assert!(matches!(
+        storage
+            .compare_and_swap_archive_claim(
+                claim.clone(),
+                &key,
+                None,
+                Some(b"stale"),
+                Some(ShardEpoch(20))
+            )
+            .await,
+        Err(IndexedStorageError::Fenced {
+            actual: Some(ShardEpoch(21)),
+            ..
+        })
+    ));
+    assert!(
+        storage
+            .compare_and_swap_archive_claim(claim.clone(), &key, None, None, Some(epoch))
+            .await
+            .unwrap()
+    );
+    assert!(!file.exists());
+    assert!(
+        storage
+            .compare_and_swap_archive_claim(
+                claim.clone(),
+                &key,
+                None,
+                Some(b"current"),
+                Some(epoch)
+            )
+            .await
+            .unwrap()
+    );
+
+    assert!(
+        !storage
+            .compare_and_swap_archive_claim(claim.clone(), &key, Some(b"old"), None, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        file.exists(),
+        "a stale release must leave the live claim and file in place"
+    );
+
+    // The delete of the oplog removes the claim with it and leaves no file behind.
+    storage
+        .delete_with_epoch("test", "delete", primary, &key, Some(epoch))
+        .await
+        .unwrap();
+    assert!(
+        !file.exists(),
+        "the delete must not leave the claim or an empty primary file"
+    );
+    assert!(
+        !storage
+            .compare_and_swap_archive_claim(claim, &key, Some(b"current"), None, None)
+            .await
+            .unwrap()
+    );
+}
+
 #[test]
 #[test_r::timeout("30s")]
 async fn cancelled_warm_read_poisons_before_exclusive_admission() {
@@ -1927,17 +2063,6 @@ fn every_database_file_maps_to_the_listing_of_its_namespace() {
                 IndexedStorageMetaNamespace::CompressedOplog {
                     agent_mode,
                     level: 2,
-                },
-            ),
-            (
-                IndexedStorageNamespace::BlobOplogManifest {
-                    owned_agent_id: owned_agent_id.clone(),
-                    agent_mode,
-                    level: 3,
-                },
-                IndexedStorageMetaNamespace::BlobOplogManifest {
-                    agent_mode,
-                    level: 3,
                 },
             ),
         ];

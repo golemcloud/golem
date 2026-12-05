@@ -7952,6 +7952,7 @@
         { "$ref": "#/definitions/PublicOplogEntryRolledBackRemoteTransaction" },
         { "$ref": "#/definitions/PublicOplogEntrySnapshot" },
         { "$ref": "#/definitions/PublicOplogEntrySnapshotConfirmed" },
+        { "$ref": "#/definitions/PublicOplogEntryPeriodicSnapshotRejections" },
         { "$ref": "#/definitions/PublicOplogEntrySpanClosed" },
         { "$ref": "#/definitions/PublicOplogEntryOplogProcessorCheckpoint" },
         { "$ref": "#/definitions/PublicOplogEntrySecretStandInCreated" },
@@ -8373,6 +8374,12 @@
       "type": "object",
       "required": ["type", "timestamp", "filesystemSnapshot"],
       "properties": { "type": { "const": "SnapshotConfirmed" }, "timestamp": { "type": "string" }, "filesystemSnapshot": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryPeriodicSnapshotRejections": {
+      "type": "object",
+      "required": ["type", "timestamp", "indexes"],
+      "properties": { "type": { "const": "PeriodicSnapshotRejections" }, "timestamp": { "type": "string" }, "indexes": { "type": "array", "items": { "type": "integer", "minimum": 0 } } },
       "additionalProperties": false
     },
     "PublicOplogEntrySpanClosed": {

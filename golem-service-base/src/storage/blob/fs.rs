@@ -276,6 +276,87 @@ impl std::fmt::Debug for CommitGate {
 
 #[async_trait]
 impl BlobStorageBackend for FileSystemBlobStorage {
+    async fn reserve_archive_chunk_once_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        reservation: &[u8],
+    ) -> Result<String, Error> {
+        let outcome = self
+            .put_raw_if_absent_at(
+                "oplog_archive",
+                "reserve",
+                namespace.clone(),
+                path,
+                reservation,
+            )
+            .await?;
+        anyhow::ensure!(
+            outcome == PutIfAbsent::Written,
+            "Archive chunk key already exists"
+        );
+        Ok(hex::encode(reservation))
+    }
+
+    async fn replace_archive_chunk_reservation_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+        validator: &str,
+        chunk: &[u8],
+    ) -> Result<bool, Error> {
+        let target = self.blob_of(namespace, path)?;
+        self.ensure_path_is_inside_root(&target)?;
+        let root = self.root.clone();
+        let reservation = hex::decode(validator)?;
+        let chunk: Box<[u8]> = Box::from(chunk);
+        self.unless_dropped(move |commit| {
+            commit.go_on()?;
+            let staging = root.join(STAGING_DIRECTORY);
+            std::fs::create_dir_all(&staging)?;
+            let mut staged = staged_put_file(&staging)?;
+            staged.write_all(&chunk)?;
+            staged.as_file().sync_all()?;
+
+            let _lock = lock_archive_chunks(&root)?;
+            let Some(file) = absent_on_not_found(std::fs::File::open(&target))? else {
+                return Ok(false);
+            };
+            let mut actual = Vec::new();
+            file.take(reservation.len() as u64 + 1)
+                .read_to_end(&mut actual)?;
+            if actual != reservation {
+                return Ok(false);
+            }
+            commit.before_commit()?;
+            staged.persist(&target).map_err(|error| error.error)?;
+            #[cfg(unix)]
+            for dir in target.ancestors().skip(1) {
+                std::fs::File::open(dir)?.sync_all()?;
+                if dir == root {
+                    break;
+                }
+            }
+            Ok(true)
+        })
+        .await
+    }
+
+    /// The validator of a local backend is the hex form of the bytes it compares.
+    async fn get_archive_chunk_at(
+        &self,
+        namespace: &BlobStorageNamespace,
+        path: &NormalizedBlobPath<'_>,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
+        Ok(self
+            .get_raw_at("oplog_archive", "read_chunk", namespace.clone(), path)
+            .await?
+            .map(|bytes| {
+                let validator = hex::encode(&bytes);
+                (bytes, validator)
+            }))
+    }
+
     async fn create_published_staging_file(&self) -> Result<tempfile::NamedTempFile, Error> {
         let staging = self.root.join(STAGING_DIRECTORY);
         Ok(tokio::task::spawn_blocking(move || {
@@ -543,6 +624,16 @@ impl BlobStorageBackend for FileSystemBlobStorage {
         self.ensure_path_is_inside_root(&full_path)?;
         let namespace_root = self.namespace_path(&namespace);
 
+        if matches!(namespace, BlobStorageNamespace::CompressedOplog { .. }) {
+            let root = self.root.clone();
+            return self
+                .unless_dropped(move |commit| {
+                    let _lock = lock_archive_chunks(&root)?;
+                    remove_unless_dropped(commit, &full_path, &namespace_root)
+                })
+                .await;
+        }
+
         if matches!(namespace, BlobStorageNamespace::FilesystemSnapshots { .. }) {
             return self
                 .unless_dropped(move |commit| {
@@ -613,6 +704,17 @@ impl BlobStorageBackend for FileSystemBlobStorage {
         let full_path = self.directory_of(&namespace, path)?;
         self.ensure_path_is_inside_root(&full_path)?;
         let namespace_root = self.namespace_path(&namespace);
+
+        if matches!(namespace, BlobStorageNamespace::CompressedOplog { .. }) {
+            let root = self.root.clone();
+            return self
+                .unless_dropped(move |commit| {
+                    let _lock = lock_archive_chunks(&root)?;
+                    commit.before_commit()?;
+                    remove_directory(&full_path, &namespace_root)
+                })
+                .await;
+        }
 
         Ok(filesystem_work(move || remove_directory(&full_path, &namespace_root)).await??)
     }
@@ -791,6 +893,19 @@ fn write_staged(
     persist_in_directory_of(commit, file, target, |file| {
         file.persist(target).map(|_| ())
     })
+}
+
+// The lock file is never removed. Replacement and deletion must agree on the same lock even
+// when the target is absent or has been renamed. Only the final namespace mutation holds it.
+fn lock_archive_chunks(root: &Path) -> std::io::Result<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".archive-chunks.lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 #[cfg(unix)]

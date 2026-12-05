@@ -280,6 +280,75 @@ fn gated_storage(root: &Path, gate: &Gate) -> FileSystemBlobStorage {
     }
 }
 
+#[test]
+async fn archive_chunk_deletion_waits_for_replacement_at_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = FileSystemBlobStorage::new(root.path()).await.unwrap();
+    let namespace = BlobStorageNamespace::CompressedOplog {
+        environment_id: EnvironmentId::new(),
+        type_tag: 7,
+        agent_mode: golem_common::model::agent::AgentMode::Durable,
+        level: 0,
+    };
+    for (key, recursive) in [("agent/chunk", false), ("agent/other-chunk", true)] {
+        let path = Path::new(key);
+        let validator = storage
+            .reserve_archive_chunk_once(&namespace, path, b"reservation")
+            .await
+            .unwrap();
+        let (mut write_gate, mut delete_gate) = (Gate::new(), Gate::new());
+        let writer = gated_storage(root.path(), &write_gate);
+        let deleter = gated_storage(root.path(), &delete_gate);
+        let write =
+            writer.replace_archive_chunk_reservation(&namespace, path, &validator, b"chunk");
+        let (start_delete, may_delete) = tokio::sync::oneshot::channel();
+        let delete = async {
+            may_delete.await.unwrap();
+            if recursive {
+                deleter
+                    .delete_dir("test", "delete", namespace.clone(), Path::new("agent"))
+                    .await
+                    .unwrap();
+            } else {
+                deleter
+                    .delete("test", "delete", namespace.clone(), path)
+                    .await
+                    .unwrap();
+            }
+        };
+        let order = async {
+            write_gate.reached.recv().await.unwrap();
+            start_delete.send(()).unwrap();
+            let delete_waited =
+                tokio::time::timeout(Duration::from_millis(100), delete_gate.reached.recv())
+                    .await
+                    .is_err();
+            write_gate.release.send(()).unwrap();
+            if delete_waited {
+                delete_gate.reached.recv().await.unwrap();
+            }
+            delete_gate.release.send(()).unwrap();
+            assert!(
+                delete_waited,
+                "delete reached its commit while replacement held the lock"
+            );
+        };
+        let (written, (), ()) = tokio::join!(write, delete, async {
+            tokio::time::timeout(Duration::from_secs(10), order)
+                .await
+                .unwrap();
+        });
+        assert!(written.unwrap());
+        assert_eq!(
+            storage
+                .get_raw("test", "read", namespace.clone(), path)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+}
+
 /// Runs `call` until its blocking work reaches the gate, and then drops it.
 async fn drop_at_the_gate<T>(gate: &mut Gate, call: impl std::future::Future<Output = T>) {
     let call = std::pin::pin!(call);

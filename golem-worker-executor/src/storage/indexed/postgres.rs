@@ -112,6 +112,10 @@ impl PostgresIndexedStorage {
                 let mode = super::agent_mode_prefix(agent_mode);
                 format!("{mode}-worker-staged-oplog")
             }
+            IndexedStorageNamespace::ArchiveWriteClaim { agent_mode, .. } => {
+                let mode = super::agent_mode_prefix(agent_mode);
+                format!("{mode}-archive-write-claim")
+            }
             IndexedStorageNamespace::CompressedOpLog {
                 owned_agent_id: _,
                 agent_mode,
@@ -120,7 +124,7 @@ impl PostgresIndexedStorage {
                 let mode = super::agent_mode_prefix(agent_mode);
                 format!("{mode}-worker-c{level}-oplog")
             }
-            IndexedStorageNamespace::BlobOplogManifest {
+            IndexedStorageNamespace::BlobOplogFence {
                 owned_agent_id: _,
                 agent_mode,
                 level,
@@ -141,11 +145,29 @@ impl PostgresIndexedStorage {
                 let mode = super::agent_mode_prefix(agent_mode);
                 format!("{mode}-worker-c{level}-oplog")
             }
-            IndexedStorageMetaNamespace::BlobOplogManifest { agent_mode, level } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-b{level}-oplog")
-            }
         }
+    }
+
+    /// Removes the archive write claim in `claim_namespace` of the agent inside `tx`, if a
+    /// namespace is given.
+    async fn delete_archive_claim(
+        tx: &mut PostgresLabelledTransaction,
+        claim_namespace: Option<&str>,
+        env: Uuid,
+        agent: Uuid,
+    ) -> Result<(), RepoError> {
+        if let Some(claim_namespace) = claim_namespace {
+            tx.execute(
+                sqlx::query(
+                    "DELETE FROM index_storage WHERE namespace = $1 AND env = $2 AND agent = $3;",
+                )
+                .bind(claim_namespace.to_string())
+                .bind(env)
+                .bind(agent),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     fn key(namespace: &mut String, key: &str) -> Result<(Uuid, Uuid), IndexedStorageError> {
@@ -295,17 +317,160 @@ impl PostgresIndexedStorage {
         Self::classify_repo_error(err, true)
     }
 
-    /// A blob manifest insert under an index the key already holds is a conflict, which the blob
-    /// layer acts on. Its other failures are classified as any other write's are.
-    fn classify_repo_error_manifest_insert(err: RepoError) -> IndexedStorageError {
-        if err.is_unique_violation() {
-            IndexedStorageError::Conflict(format!(
-                "the blob oplog manifest already holds the index: {}",
-                err.to_safe_string()
-            ))
-        } else {
-            Self::classify_repo_error(err, false)
-        }
+    /// The transactional half of `append_many`, and with `claim` only while the archive write
+    /// claim in its namespace holds exactly its bytes. Answers whether it wrote.
+    #[allow(clippy::too_many_arguments)]
+    async fn append_many_in_tx(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        namespace: String,
+        env: Uuid,
+        agent: Uuid,
+        key: String,
+        pairs: Arc<[(u64, Bytes)]>,
+        expected_epoch: Option<ShardEpoch>,
+        claim: Option<(String, Vec<u8>)>,
+        classify: fn(RepoError) -> IndexedStorageError,
+    ) -> Result<bool, IndexedStorageError> {
+        self.pool
+            .with_tx_err::<bool, FencedTxError, _>(svc_name, api_name, |tx| {
+                async move {
+                    // Inside the insert transaction, and holding the row, so a writer that has
+                    // lost the shard cannot slip a batch in between the check and the insert.
+                    // `FOR UPDATE` is what serialises two executors racing over the same oplog.
+                    if let Some(expected) = expected_epoch {
+                        Self::check_epoch(tx, &namespace, &key, env, agent, expected).await?;
+                    }
+                    if let Some((claim_namespace, claim)) = &claim
+                        && !Self::holds_claim(tx, claim_namespace, env, agent, claim).await?
+                    {
+                        return Ok(false);
+                    }
+
+                    for chunk in pairs.chunks(Self::APPEND_MANY_CHUNK_SIZE) {
+                        let mut query_builder = QueryBuilder::<Postgres>::new(
+                            "INSERT INTO index_storage (namespace, env, agent, id, value) ",
+                        );
+
+                        query_builder.push_values(chunk.iter(), |mut builder, (id, value)| {
+                            builder
+                                .push_bind(namespace.as_str())
+                                .push_bind(env)
+                                .push_bind(agent)
+                                .push_bind(i64::try_from(*id).expect("validated oplog index"))
+                                .push_bind(value.as_ref());
+                        });
+
+                        let query = query_builder.build();
+                        tx.execute(query).await?;
+                    }
+
+                    Ok(true)
+                }
+                .boxed()
+            })
+            .await
+            .map_err(|err| err.into_indexed_storage_error(classify))
+    }
+    /// `drop_prefix`, and with `claim` only while the archive write claim in its namespace holds
+    /// exactly its bytes. Answers whether it trimmed.
+    #[allow(clippy::too_many_arguments)]
+    async fn drop_prefix_if_claim(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        last_dropped_id: u64,
+        expected_epoch: Option<ShardEpoch>,
+        claim: Option<(String, Vec<u8>)>,
+    ) -> Result<bool, IndexedStorageError> {
+        let _permit = self.acquire_permit().await;
+        let delete_if_empty = matches!(&namespace, IndexedStorageNamespace::CompressedOpLog { .. });
+        let mut namespace = Self::namespace(namespace);
+        let (env, agent) = Self::key(&mut namespace, key)?;
+        let key = key.to_string();
+        let last_dropped_id = Self::to_i64(last_dropped_id, "last_dropped_id")?;
+        let batch_size_i64 = Self::to_i64(
+            self.drop_prefix_delete_batch_size,
+            "drop_prefix_delete_batch_size",
+        )?;
+        let delete_batch_size = self.drop_prefix_delete_batch_size;
+        self.pool
+            .with_tx_err::<bool, FencedTxError, _>(svc_name, api_name, |tx| {
+                async move {
+                    // Holding the row, as an append does: the whole trim happens inside one
+                    // ownership generation, so a stale executor's archive transfer cannot
+                    // destroy entries the new owner accepted.
+                    if let Some(expected) = expected_epoch {
+                        Self::check_epoch(tx, &namespace, &key, env, agent, expected).await?;
+                    }
+                    if let Some((claim_namespace, claim)) = &claim
+                        && !Self::holds_claim(tx, claim_namespace, env, agent, claim).await?
+                    {
+                        return Ok(false);
+                    }
+                    tx.execute(sqlx::query(
+                        "INSERT INTO index_storage (namespace, env, agent, id, value) SELECT $1, $2, $3, 0, ''::bytea WHERE EXISTS (SELECT 1 FROM index_storage WHERE namespace = $4 AND env = $2 AND agent = $3) ON CONFLICT DO NOTHING;")
+                        .bind(format!("{namespace}-present")).bind(env).bind(agent).bind(&namespace)).await?;
+                    let mut deleted_rows = delete_batch_size;
+
+                    while deleted_rows >= delete_batch_size {
+                        let query = sqlx::query(
+                            "WITH rows AS (SELECT ctid FROM index_storage WHERE namespace = $1 AND env = $2 AND agent = $3 AND id <= $4 ORDER BY id LIMIT $5) DELETE FROM index_storage t USING rows WHERE t.ctid = rows.ctid;",
+                        )
+                        .bind(&namespace)
+                        .bind(env)
+                        .bind(agent)
+                        .bind(last_dropped_id)
+                        .bind(batch_size_i64);
+
+                        deleted_rows = tx.execute(query).await?.rows_affected();
+                    }
+
+                    if delete_if_empty {
+                        tx.execute(
+                            sqlx::query(
+                                "DELETE FROM index_storage WHERE namespace = $1 AND env = $2 AND agent = $3 AND NOT EXISTS (SELECT 1 FROM index_storage WHERE namespace = $4 AND env = $2 AND agent = $3);",
+                            )
+                            .bind(format!("{namespace}-present"))
+                            .bind(env)
+                            .bind(agent)
+                            .bind(&namespace),
+                        )
+                        .await?;
+                    }
+
+                    Ok(true)
+                }
+                .boxed()
+            })
+            .await
+            .map_err(|err| err.into_indexed_storage_error(Self::classify_repo_error_general))
+    }
+
+    /// Whether the archive write claim of the agent in `claim_namespace` holds exactly `claim`,
+    /// read inside `tx` and holding its row until `tx` ends, so a change of the claim waits for
+    /// this transaction.
+    async fn holds_claim(
+        tx: &mut PostgresLabelledTransaction,
+        claim_namespace: &str,
+        env: Uuid,
+        agent: Uuid,
+        claim: &[u8],
+    ) -> Result<bool, RepoError> {
+        let stored: Option<(Vec<u8>,)> = tx
+            .fetch_optional_as(
+                sqlx::query_as(
+                    "SELECT value FROM index_storage WHERE namespace = $1 AND env = $2 AND agent = $3 AND id = 0 FOR SHARE;",
+                )
+                .bind(claim_namespace.to_string())
+                .bind(env)
+                .bind(agent),
+            )
+            .await?;
+        Ok(stored.is_some_and(|(stored,)| stored == claim))
     }
 
     async fn acquire_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
@@ -478,10 +643,11 @@ impl IndexedStorage for PostgresIndexedStorage {
             IndexedStorageNamespace::OpLog { .. } | IndexedStorageNamespace::StagedOpLog { .. } => {
                 Self::classify_repo_error_oplog_insert
             }
-            IndexedStorageNamespace::BlobOplogManifest { .. } => {
-                Self::classify_repo_error_manifest_insert
+            IndexedStorageNamespace::CompressedOpLog { .. }
+            | IndexedStorageNamespace::BlobOplogFence { .. }
+            | IndexedStorageNamespace::ArchiveWriteClaim { .. } => {
+                Self::classify_repo_error_general
             }
-            IndexedStorageNamespace::CompressedOpLog { .. } => Self::classify_repo_error_general,
         };
         let mut namespace = Self::namespace((*namespace).clone());
         let (env, agent) = Self::key(&mut namespace, key)?;
@@ -560,40 +726,20 @@ impl IndexedStorage for PostgresIndexedStorage {
             .map_err(|err| err.into_indexed_storage_error(classify));
         }
 
-        self.pool
-            .with_tx_err::<(), FencedTxError, _>(svc_name, api_name, |tx| {
-                async move {
-                    // Inside the insert transaction, and holding the row, so a writer that has
-                    // lost the shard cannot slip a batch in between the check and the insert.
-                    // `FOR UPDATE` is what serialises two executors racing over the same oplog.
-                    if let Some(expected) = expected_epoch {
-                        Self::check_epoch(tx, &namespace, &key, env, agent, expected).await?;
-                    }
-
-                    for chunk in pairs.chunks(Self::APPEND_MANY_CHUNK_SIZE) {
-                        let mut query_builder = QueryBuilder::<Postgres>::new(
-                            "INSERT INTO index_storage (namespace, env, agent, id, value) ",
-                        );
-
-                        query_builder.push_values(chunk.iter(), |mut builder, (id, value)| {
-                            builder
-                                .push_bind(namespace.as_str())
-                                .push_bind(env)
-                                .push_bind(agent)
-                                .push_bind(i64::try_from(*id).expect("validated oplog index"))
-                                .push_bind(value.as_ref());
-                        });
-
-                        let query = query_builder.build();
-                        tx.execute(query).await?;
-                    }
-
-                    Ok(())
-                }
-                .boxed()
-            })
-            .await
-            .map_err(|err| err.into_indexed_storage_error(classify))
+        self.append_many_in_tx(
+            svc_name,
+            api_name,
+            namespace,
+            env,
+            agent,
+            key,
+            pairs,
+            expected_epoch,
+            None,
+            classify,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Postgres's half of [`IndexedStorage::set_key_epoch`], which states the rule this
@@ -662,6 +808,53 @@ impl IndexedStorage for PostgresIndexedStorage {
         Ok(())
     }
 
+    async fn compare_and_swap_archive_claim(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        expected: Option<&[u8]>,
+        replacement: Option<&[u8]>,
+        expected_epoch: Option<ShardEpoch>,
+    ) -> Result<bool, IndexedStorageError> {
+        let fence_namespace = Self::namespace(namespace.archive_claim_fence(key)?);
+        let _permit = self.acquire_permit().await;
+        let mut namespace = Self::namespace(namespace);
+        let (env, agent) = Self::key(&mut namespace, key)?;
+        let key = key.to_owned();
+        let expected = expected.map(<[u8]>::to_vec);
+        let replacement = replacement.map(<[u8]>::to_vec);
+        self.pool
+            .with_tx_err::<bool, FencedTxError, _>("oplog_archive", "compare_and_swap_claim", |tx| {
+                async move {
+                    if let Some(epoch) = expected_epoch {
+                        Self::check_epoch(tx, &fence_namespace, &key, env, agent, epoch).await?;
+                    }
+                    let query = match (expected, replacement) {
+                        (None, Some(new)) => sqlx::query("INSERT INTO index_storage (namespace, env, agent, id, value) VALUES ($1, $2, $3, 0, $4) ON CONFLICT DO NOTHING")
+                            .bind(namespace).bind(env).bind(agent).bind(new),
+                        (Some(old), Some(new)) => sqlx::query("UPDATE index_storage SET value = $5 WHERE namespace = $1 AND env = $2 AND agent = $3 AND id = 0 AND value = $4")
+                            .bind(namespace).bind(env).bind(agent).bind(old).bind(new),
+                        (Some(old), None) => sqlx::query("DELETE FROM index_storage WHERE namespace = $1 AND env = $2 AND agent = $3 AND id = 0 AND value = $4")
+                            .bind(namespace).bind(env).bind(agent).bind(old),
+                        (None, None) => {
+                            let (exists,): (bool,) = tx.fetch_one_as(sqlx::query_as("SELECT EXISTS(SELECT 1 FROM index_storage WHERE namespace = $1 AND env = $2 AND agent = $3 AND id = 0)")
+                                .bind(namespace).bind(env).bind(agent)).await?;
+                            return Ok(!exists);
+                        }
+                    };
+                    Ok(tx.execute(query).await?.rows_affected() == 1)
+                }.boxed()
+            })
+            .await
+            .map_err(|error| error.into_indexed_storage_error(|error| {
+                    if error.is_statement_completion_unknown() {
+                        IndexedStorageError::Indeterminate(error.to_string())
+                    } else {
+                        Self::classify_repo_error_oplog_insert(error)
+                    }
+                }))
+    }
+
     async fn delete_with_epoch(
         &self,
         svc_name: &'static str,
@@ -671,6 +864,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError> {
         let _permit = self.acquire_permit().await;
+        let claim_namespace = namespace.archive_claim_of_oplog().map(Self::namespace);
         let mut namespace = Self::namespace(namespace);
         let (env, agent) = Self::key(&mut namespace, key)?;
         let key = key.to_string();
@@ -698,6 +892,8 @@ impl IndexedStorage for PostgresIndexedStorage {
                                 )
                                 .await?;
                             if !has_entries {
+                                Self::delete_archive_claim(tx, claim_namespace.as_deref(), env, agent)
+                                    .await?;
                                 return Ok(());
                             }
                         }
@@ -708,6 +904,9 @@ impl IndexedStorage for PostgresIndexedStorage {
                             Self::negative_epoch_message,
                         )?;
                     }
+                    // The archive write claim goes with the oplog, locked after the epoch row
+                    // as a guarded write locks them.
+                    Self::delete_archive_claim(tx, claim_namespace.as_deref(), env, agent).await?;
                     tx.execute(
                         sqlx::query(
                             "DELETE FROM index_storage WHERE namespace IN ($1, $2) AND env = $3 AND agent = $4;",
@@ -1030,67 +1229,72 @@ impl IndexedStorage for PostgresIndexedStorage {
         last_dropped_id: u64,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError> {
+        self.drop_prefix_if_claim(
+            svc_name,
+            api_name,
+            namespace,
+            key,
+            last_dropped_id,
+            expected_epoch,
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn append_if_archive_claim(
+        &self,
+        namespace: &IndexedStorageNamespace,
+        key: &str,
+        pairs: Arc<[(u64, Bytes)]>,
+        expected_epoch: Option<ShardEpoch>,
+        claim: &[u8],
+    ) -> Result<bool, IndexedStorageError> {
+        let claim_namespace = Self::namespace(namespace.archive_claim_of_layer(key)?);
+        if pairs.is_empty() {
+            return Ok(true);
+        }
         let _permit = self.acquire_permit().await;
-        let delete_if_empty = matches!(
-            &namespace,
-            IndexedStorageNamespace::CompressedOpLog { .. }
-                | IndexedStorageNamespace::BlobOplogManifest { .. }
-        );
-        let mut namespace = Self::namespace(namespace);
+        let mut namespace = Self::namespace((*namespace).clone());
         let (env, agent) = Self::key(&mut namespace, key)?;
-        let key = key.to_string();
-        let last_dropped_id = Self::to_i64(last_dropped_id, "last_dropped_id")?;
-        let batch_size_i64 = Self::to_i64(
-            self.drop_prefix_delete_batch_size,
-            "drop_prefix_delete_batch_size",
-        )?;
-        let delete_batch_size = self.drop_prefix_delete_batch_size;
-        self.pool
-            .with_tx_err::<(), FencedTxError, _>(svc_name, api_name, |tx| {
-                async move {
-                    // Holding the row, as an append does: the whole trim happens inside one
-                    // ownership generation, so a stale executor's archive transfer cannot
-                    // destroy entries the new owner accepted.
-                    if let Some(expected) = expected_epoch {
-                        Self::check_epoch(tx, &namespace, &key, env, agent, expected).await?;
-                    }
-                    tx.execute(sqlx::query(
-                        "INSERT INTO index_storage (namespace, env, agent, id, value) SELECT $1, $2, $3, 0, ''::bytea WHERE EXISTS (SELECT 1 FROM index_storage WHERE namespace = $4 AND env = $2 AND agent = $3) ON CONFLICT DO NOTHING;")
-                        .bind(format!("{namespace}-present")).bind(env).bind(agent).bind(&namespace)).await?;
-                    let mut deleted_rows = delete_batch_size;
+        for (id, value) in pairs.iter() {
+            record_db_serialized_size(DB_TYPE, "oplog_archive", "entry", value.len());
+            Self::to_i64(*id, "id")?;
+        }
+        self.append_many_in_tx(
+            "oplog_archive",
+            "append_if_archive_claim",
+            namespace,
+            env,
+            agent,
+            key.to_string(),
+            pairs,
+            expected_epoch,
+            Some((claim_namespace, claim.to_vec())),
+            Self::classify_repo_error_general,
+        )
+        .await
+    }
 
-                    while deleted_rows >= delete_batch_size {
-                        let query = sqlx::query(
-                            "WITH rows AS (SELECT ctid FROM index_storage WHERE namespace = $1 AND env = $2 AND agent = $3 AND id <= $4 ORDER BY id LIMIT $5) DELETE FROM index_storage t USING rows WHERE t.ctid = rows.ctid;",
-                        )
-                        .bind(&namespace)
-                        .bind(env)
-                        .bind(agent)
-                        .bind(last_dropped_id)
-                        .bind(batch_size_i64);
-
-                        deleted_rows = tx.execute(query).await?.rows_affected();
-                    }
-
-                    if delete_if_empty {
-                        tx.execute(
-                            sqlx::query(
-                                "DELETE FROM index_storage WHERE namespace = $1 AND env = $2 AND agent = $3 AND NOT EXISTS (SELECT 1 FROM index_storage WHERE namespace = $4 AND env = $2 AND agent = $3);",
-                            )
-                            .bind(format!("{namespace}-present"))
-                            .bind(env)
-                            .bind(agent)
-                            .bind(&namespace),
-                        )
-                        .await?;
-                    }
-
-                    Ok(())
-                }
-                .boxed()
-            })
-            .await
-            .map_err(|err| err.into_indexed_storage_error(Self::classify_repo_error_general))
+    async fn drop_prefix_if_archive_claim(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        last_dropped_id: u64,
+        expected_epoch: Option<ShardEpoch>,
+        claim: &[u8],
+    ) -> Result<bool, IndexedStorageError> {
+        let claim_namespace = Self::namespace(namespace.archive_claim_of_layer(key)?);
+        self.drop_prefix_if_claim(
+            "oplog_archive",
+            "drop_prefix_if_archive_claim",
+            namespace,
+            key,
+            last_dropped_id,
+            expected_epoch,
+            Some((claim_namespace, claim.to_vec())),
+        )
+        .await
     }
 }
 

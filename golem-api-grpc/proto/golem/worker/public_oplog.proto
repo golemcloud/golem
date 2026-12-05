@@ -86,6 +86,7 @@ message OplogEntry {
     MemorySizeReconciledParameters MemorySizeReconciled = 72;
     FilesystemOrderingPointParameters FilesystemOrderingPoint = 75;
     SecretStandInCreatedParameters SecretStandInCreated = 76;
+    PeriodicSnapshotRejectionsParameters PeriodicSnapshotRejections = 77;
   }
 }
 
@@ -887,6 +888,11 @@ message SnapshotDataParameters {
 message SnapshotConfirmedParameters {
   google.protobuf.Timestamp timestamp = 1;
   string filesystem_snapshot = 2;
+}
+
+message PeriodicSnapshotRejectionsParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  repeated uint64 indexes = 2;
 }
 
 // The agent released a host resource whose only durable content is its span, and the span closed.

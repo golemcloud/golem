@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use crate::services::golem_config::KeyValueStoragePostgresConfig;
-use crate::storage::keyvalue::{KeyValueStorage, KeyValueStorageError, KeyValueStorageNamespace};
+use crate::storage::keyvalue::{
+    KeyValueStorage, KeyValueStorageError, KeyValueStorageNamespace, expiry_deadline_millis,
+    run_expiry_sweep_loop,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
@@ -83,6 +86,33 @@ impl PostgresKeyValueStorage {
         self.pool.run_metrics_loop(svc_name).await
     }
 
+    /// Removes up to `limit` namespaces whose expiry is at or before `now_millis`, with their
+    /// rows, and answers how many it removed. A namespace whose expiry a writer holds is left for
+    /// the next sweep.
+    pub async fn remove_expired_namespaces(
+        &self,
+        now_millis: i64,
+        limit: i64,
+    ) -> Result<u64, KeyValueStorageError> {
+        let query = sqlx::query(
+            "WITH expired AS (DELETE FROM kv_namespace_expiry WHERE namespace IN (SELECT namespace FROM kv_namespace_expiry WHERE expires_at <= $1 ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED) RETURNING namespace), removed AS (DELETE FROM kv_storage WHERE namespace IN (SELECT namespace FROM expired)) SELECT namespace FROM expired;",
+        )
+        .bind(now_millis)
+        .bind(limit);
+        self.pool
+            .with_rw("key_value_storage", "remove_expired_namespaces")
+            .execute(query)
+            .await
+            .map(|result| result.rows_affected())
+            .map_err(KeyValueStorageError::from)
+    }
+
+    /// Removes expired namespaces periodically, as Redis expires its keys.
+    pub async fn run_expiry_sweep_loop(&self) -> anyhow::Result<()> {
+        run_expiry_sweep_loop(|now_millis, limit| self.remove_expired_namespaces(now_millis, limit))
+            .await
+    }
+
     fn namespace(namespace: KeyValueStorageNamespace) -> String {
         match namespace {
             KeyValueStorageNamespace::RunningWorkers => "running-workers".to_string(),
@@ -122,12 +152,6 @@ impl PostgresKeyValueStorage {
             } => {
                 format!(
                     "agent:durable_stream_session_index:{}:{fingerprint}",
-                    owned_agent_id.storage_key()
-                )
-            }
-            KeyValueStorageNamespace::AgentRejectedPeriodicSnapshots { owned_agent_id } => {
-                format!(
-                    "agent:rejected_periodic_snapshots:{}",
                     owned_agent_id.storage_key()
                 )
             }
@@ -350,8 +374,11 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         expected: Option<&[u8]>,
         sets: &[(&str, &[u8])],
         deletions: &[&str],
-        _expiry: Duration,
+        expiry: Duration,
     ) -> Result<bool, KeyValueStorageError> {
+        let expires_at = namespace
+            .expires_as_a_whole()
+            .then(|| expiry_deadline_millis(expiry));
         let namespace = Self::namespace(namespace);
         let sets: Vec<(String, Vec<u8>)> = sets
             .iter()
@@ -367,6 +394,17 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         self.pool
             .with_tx(svc_name, api_name, move |tx| {
                 async move {
+                    // The expiry row is locked first, as the sweep locks it before the rows.
+                    if let Some(expires_at) = expires_at {
+                        tx.execute(
+                            sqlx::query(
+                                "INSERT INTO kv_namespace_expiry (namespace, expires_at) VALUES ($1, $2) ON CONFLICT (namespace) DO UPDATE SET expires_at = EXCLUDED.expires_at;",
+                            )
+                            .bind(&namespace)
+                            .bind(expires_at),
+                        )
+                        .await?;
+                    }
                     let matched = match &expected {
                         Some(expected) => {
                             tx.execute(
@@ -395,45 +433,54 @@ impl KeyValueStorage for PostgresKeyValueStorage {
                                 == 1
                         }
                     };
-                    if !matched {
-                        return Ok(false);
+                    if matched {
+                        for chunk in sets.chunks(Self::SET_MANY_WRITE_CHUNK_SIZE) {
+                            let mut builder = QueryBuilder::<Postgres>::new(
+                                "INSERT INTO kv_storage (namespace, key, value) ",
+                            );
+                            builder.push_values(chunk, |mut row, (field, value)| {
+                                row.push_bind(&namespace).push_bind(field).push_bind(value);
+                            });
+                            builder.push(
+                                " ON CONFLICT (namespace, key) DO UPDATE SET value = EXCLUDED.value;",
+                            );
+                            tx.execute(builder.build()).await?;
+                        }
+                        for chunk in deletions.chunks(Self::MANY_KEYS_DELETE_CHUNK_SIZE) {
+                            tx.execute(
+                                sqlx::query(
+                                    "DELETE FROM kv_storage WHERE namespace = $1 AND key = ANY($2);",
+                                )
+                                .bind(&namespace)
+                                .bind(chunk),
+                            )
+                            .await?;
+                        }
+                        if expected.is_none()
+                            && !sets.iter().any(|(field, _)| field == &key)
+                            && !deletions.iter().any(|field| field == &key)
+                        {
+                            tx.execute(
+                                sqlx::query(
+                                    "DELETE FROM kv_storage WHERE namespace = $1 AND key = $2;",
+                                )
+                                .bind(&namespace)
+                                .bind(&key),
+                            )
+                            .await?;
+                        }
                     }
-                    for chunk in sets.chunks(Self::SET_MANY_WRITE_CHUNK_SIZE) {
-                        let mut builder = QueryBuilder::<Postgres>::new(
-                            "INSERT INTO kv_storage (namespace, key, value) ",
-                        );
-                        builder.push_values(chunk, |mut row, (field, value)| {
-                            row.push_bind(&namespace).push_bind(field).push_bind(value);
-                        });
-                        builder.push(
-                            " ON CONFLICT (namespace, key) DO UPDATE SET value = EXCLUDED.value;",
-                        );
-                        tx.execute(builder.build()).await?;
-                    }
-                    for chunk in deletions.chunks(Self::MANY_KEYS_DELETE_CHUNK_SIZE) {
+                    // A namespace left empty keeps no expiry row.
+                    if expires_at.is_some() {
                         tx.execute(
                             sqlx::query(
-                                "DELETE FROM kv_storage WHERE namespace = $1 AND key = ANY($2);",
+                                "DELETE FROM kv_namespace_expiry WHERE namespace = $1 AND NOT EXISTS (SELECT 1 FROM kv_storage WHERE namespace = $1);",
                             )
-                            .bind(&namespace)
-                            .bind(chunk),
+                            .bind(&namespace),
                         )
                         .await?;
                     }
-                    if expected.is_none()
-                        && !sets.iter().any(|(field, _)| field == &key)
-                        && !deletions.iter().any(|field| field == &key)
-                    {
-                        tx.execute(
-                            sqlx::query(
-                                "DELETE FROM kv_storage WHERE namespace = $1 AND key = $2;",
-                            )
-                            .bind(&namespace)
-                            .bind(&key),
-                        )
-                        .await?;
-                    }
-                    Ok(true)
+                    Ok(matched)
                 }
                 .boxed()
             })
@@ -583,10 +630,21 @@ impl KeyValueStorage for PostgresKeyValueStorage {
             return Ok(());
         }
 
+        let expires_as_a_whole = namespace.expires_as_a_whole();
         let namespace = Self::namespace(namespace);
         self.pool
             .with_tx(svc_name, api_name, |tx| {
                 async move {
+                    // The expiry row is locked first, as every writer that refreshes it does.
+                    if expires_as_a_whole {
+                        tx.execute(
+                            sqlx::query(
+                                "SELECT 1 FROM kv_namespace_expiry WHERE namespace = $1 FOR UPDATE;",
+                            )
+                            .bind(namespace.clone()),
+                        )
+                        .await?;
+                    }
                     for chunk in keys.chunks(Self::MANY_KEYS_DELETE_CHUNK_SIZE) {
                         let query = sqlx::query(
                             "DELETE FROM kv_storage WHERE namespace = $1 AND key = ANY($2);",
@@ -595,6 +653,16 @@ impl KeyValueStorage for PostgresKeyValueStorage {
                         .bind(chunk);
 
                         tx.execute(query).await?;
+                    }
+                    // A namespace left empty keeps no expiry row.
+                    if expires_as_a_whole {
+                        tx.execute(
+                            sqlx::query(
+                                "DELETE FROM kv_namespace_expiry WHERE namespace = $1 AND NOT EXISTS (SELECT 1 FROM kv_storage WHERE namespace = $1);",
+                            )
+                            .bind(namespace.clone()),
+                        )
+                        .await?;
                     }
                     Ok(())
                 }

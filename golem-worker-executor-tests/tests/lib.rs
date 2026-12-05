@@ -30,6 +30,7 @@ pub mod agent_sdk_go;
 pub mod agent_sdk_moonbit;
 pub mod agent_sdk_ts;
 pub mod api;
+pub mod archive_footprint;
 pub mod background_work;
 mod blob_mutation_storage;
 pub mod blobstore;

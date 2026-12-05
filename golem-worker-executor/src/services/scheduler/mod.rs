@@ -78,6 +78,7 @@ pub trait SchedulerWorkerAccess {
     async fn archive_oplog(
         &self,
         owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
         last_oplog_index: OplogIndex,
         wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError>;
@@ -132,11 +133,12 @@ impl<Ctx: WorkerCtx> SchedulerWorkerAccess for Arc<dyn WorkerActivator<Ctx>> {
     async fn archive_oplog(
         &self,
         owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
         last_oplog_index: OplogIndex,
         wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError> {
         self.deref()
-            .archive_oplog(owned_agent_id, last_oplog_index, wait)
+            .archive_oplog(owned_agent_id, expected_fingerprint, last_oplog_index, wait)
             .await
     }
 
@@ -572,6 +574,7 @@ impl SchedulerServiceDefault {
                 account_id,
                 owned_agent_id,
                 agent_mode,
+                target_worker_fingerprint,
                 last_oplog_index,
                 next_after,
             } => {
@@ -595,7 +598,12 @@ impl SchedulerServiceDefault {
                     let start = Instant::now();
                     let archive_result = self
                         .worker_access
-                        .archive_oplog(&owned_agent_id, last_oplog_index, ArchiveWait::Queued)
+                        .archive_oplog(
+                            &owned_agent_id,
+                            Some(target_worker_fingerprint),
+                            last_oplog_index,
+                            ArchiveWait::Queued,
+                        )
                         .await;
                     match archive_result {
                         Ok(Some(more)) => {
@@ -607,6 +615,7 @@ impl SchedulerServiceDefault {
                                         account_id,
                                         owned_agent_id,
                                         agent_mode,
+                                        target_worker_fingerprint,
                                         last_oplog_index,
                                         next_after,
                                     },

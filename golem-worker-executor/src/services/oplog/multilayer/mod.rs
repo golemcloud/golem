@@ -22,14 +22,16 @@ use crate::services::oplog::multilayer::BackgroundTransferMessage::{
     TransferFromLower, TransferFromPrimary,
 };
 use crate::services::oplog::reader::{OplogRead, OplogReadError, OplogReadSource, UnreadableOplog};
+use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{
-    CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, OpenOplogs, Oplog,
-    OplogAddReceipt, OplogCloseCompletion, OplogConstructor, OplogError, OplogFence,
+    ArchiveClaim, CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, OpenOplogs,
+    Oplog, OplogAddReceipt, OplogCloseCompletion, OplogConstructor, OplogError, OplogFence,
     OplogLifecycleGuard, OplogService, OrderedOplogStart, RawOplogPayloadDownloadError,
     ReservedRawStartBuilder, ScanPage, StagePublication, decode_scan_cursor, downcast_oplog,
     first_scan_cursor,
 };
 use crate::storage::indexed::{IndexedStorageError, IndexedStorageMetaNamespace};
+use crate::storage::keyvalue::KeyValueStorage;
 use async_trait::async_trait;
 use futures::FutureExt;
 use golem_common::model::ShardEpoch;
@@ -175,6 +177,9 @@ pub(crate) struct TransferFiberState {
     transfer_fiber: Option<tokio::task::AbortHandle>,
     closed: Option<OplogCloseCompletion>,
     cancelled: bool,
+    /// Completes the close of a handle that may release its oplog rows when it is dropped. A
+    /// cancellation drops it, so that the close completes without a release.
+    release: Option<Sender<()>>,
 }
 
 pub(crate) fn new_transfer_fiber() -> TransferFiber {
@@ -182,6 +187,7 @@ pub(crate) fn new_transfer_fiber() -> TransferFiber {
         transfer_fiber: None,
         closed: None,
         cancelled: false,
+        release: None,
     }))
 }
 
@@ -210,12 +216,17 @@ pub trait OplogArchiveService: Debug + Send + Sync {
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>>;
 
     /// Deletes the oplog archive for a worker completely, together with any writer generation
-    /// recorded for it.
+    /// recorded for it. With `Some(expected_epoch)` the level first checks that its writer
+    /// generation is exactly that epoch, and removes the `Create` entry it holds while the check
+    /// still holds: a newer owner's record, or a writable open that pinned the `Create` entry
+    /// since, refuses with `OplogError::Fenced` and removes nothing. `None` deletes whatever
+    /// epoch recorded the level.
     async fn delete(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-    ) -> OplogArchiveResult<()>;
+        expected_epoch: Option<ShardEpoch>,
+    ) -> Result<(), OplogError>;
 
     /// Reads the entries physically present in this archive within the requested range.
     async fn read_source(
@@ -260,6 +271,17 @@ pub trait OplogArchiveService: Debug + Send + Sync {
     fn scan_namespace(&self, _agent_mode: AgentMode) -> Option<IndexedStorageMetaNamespace> {
         None
     }
+
+    /// The retention that a release of the agent's oplog rows left in this archive, or `None`
+    /// when it holds none. Only an archive that keeps the retention of a released oplog (see
+    /// [`OplogArchive::keep_released_retention`]) holds one.
+    async fn released_retention(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
+    ) -> OplogArchiveResult<Option<OplogRetention>> {
+        Ok(None)
+    }
 }
 
 /// Interface for secondary oplog archives - requires less functionality than the primary archive
@@ -279,6 +301,15 @@ pub trait OplogArchive: Debug {
     /// handle is refused too.
     async fn append(&self, chunk: &[(OplogIndex, OplogEntry)]) -> Result<u64, OplogError>;
 
+    /// `append` for an archive transfer that holds `claim`: a write that could land after the
+    /// claim changed, as a request still on its way when the agent is deleted and created again
+    /// at the same epoch, writes nothing.
+    async fn append_claimed(
+        &self,
+        chunk: &[(OplogIndex, OplogEntry)],
+        claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError>;
+
     /// Verifies that transferred entries can be read from persistent storage without consulting
     /// this archive handle's cache.
     async fn verify_persisted(
@@ -295,6 +326,14 @@ pub trait OplogArchive: Debug {
     /// This should only be called _after_ `append` succeeded in the archive below this one
     async fn drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError>;
 
+    /// `drop_prefix` for an archive transfer that holds `claim`, removing nothing once the claim
+    /// changed.
+    async fn drop_prefix_claimed(
+        &self,
+        last_dropped_id: OplogIndex,
+        claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError>;
+
     /// Gets the total number of entries in this oplog archive
     async fn length(&self) -> OplogArchiveResult<u64>;
 
@@ -305,6 +344,26 @@ pub trait OplogArchive: Debug {
     /// writes away. Every later write through this handle fails on it.
     fn fence(&self) -> Option<OplogFence> {
         None
+    }
+
+    /// Prepares this archive, the bottom level of an oplog whose rows are released, to hold the
+    /// whole oplog without them: it stores `retention`, the retention record of the oplog, when it
+    /// is `Some`. Answers `false` when this archive cannot hold a released oplog, and the rows
+    /// stay. The default answers `false`: only an archive outside the indexed storage can.
+    async fn keep_released_retention(
+        &self,
+        _retention: Option<OplogRetention>,
+    ) -> Result<bool, OplogError> {
+        Ok(false)
+    }
+
+    /// Removes the indexed storage rows of this level of a released oplog: its epoch record, only
+    /// while it is still this handle's. The caller has checked that the level holds no entries in
+    /// the indexed storage. The default refuses: an archive without a release keeps its rows.
+    async fn release_rows(&self) -> Result<(), OplogError> {
+        Err(OplogError::Maintenance(
+            "this oplog archive keeps its rows".to_string(),
+        ))
     }
 }
 
@@ -329,6 +388,9 @@ pub struct MultiLayerOplogService {
     oplogs: OpenOplogs,
     transfer_fibers: TransferFibers,
     archive_failures: ArchiveFailures,
+    /// The storage of the retention records, which a release of an agent's oplog rows moves into
+    /// the bottom archive. Without it no release runs.
+    retention_storage: Option<Arc<dyn KeyValueStorage + Send + Sync>>,
 
     entry_count_limit: u64,
     max_operations_before_commit_ephemeral: u64,
@@ -351,7 +413,6 @@ struct CreateOplogConstructor {
 
 pub struct MultiLayerOplog {
     owned_agent_id: OwnedAgentId,
-    #[allow(dead_code)] // retained for diagnostics and future use
     agent_mode: AgentMode,
     primary: Arc<dyn Oplog>,
     lower: NEVec<Arc<dyn OplogArchive + Send + Sync>>,
@@ -362,6 +423,10 @@ pub struct MultiLayerOplog {
     last_reported_commit_index: AtomicOplogIndex,
     last_transfer_point: AtomicOplogIndex,
     close_fn: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
+    /// The epoch the handle's layers record and assert, or `None` when they assert none.
+    shard_epoch: Option<ShardEpoch>,
+    /// The archive transfer's completion followed by the release's, if one runs at the drop.
+    closed: OplogCloseCompletion,
 }
 
 #[derive(Debug)]
@@ -416,6 +481,8 @@ mod transfer;
 use transfer::BackgroundTransfer;
 pub(crate) use transfer::transfer_between_lower_layers;
 
+#[cfg(test)]
+mod release_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod transfer_lifecycle_tests;

@@ -37,7 +37,6 @@ use crate::services::stream_session_index::StreamSessionIndexService;
 use crate::storage::keyvalue::{
     KeyValueStorage, KeyValueStorageLabelledApi, KeyValueStorageNamespace,
 };
-use crate::worker::snapshot_selection::kept_rejections;
 use crate::worker::status::calculate_last_known_status_with_checkpoint_reader;
 use crate::worker::status::{InvocationRequests, fold_invocation_result_entries};
 use async_trait::async_trait;
@@ -68,21 +67,6 @@ pub(crate) const DERIVED_CACHE_EXPIRY: std::time::Duration =
     std::time::Duration::from_secs(7 * 24 * 60 * 60);
 const INVOCATION_RESULT_INDEX_METADATA_FIELD: &str = "metadata";
 const INVOCATION_RESULT_INDEX_FIELD_PREFIX: &str = "ir:";
-
-/// The rejected automatic snapshot entries to store: `current` and `new` together, as
-/// [`kept_rejections`] keeps them for `status`, in index order. `None` when they equal `current`,
-/// so nothing needs a write.
-fn rejections_to_store(
-    current: Vec<OplogIndex>,
-    status: &AgentStatusRecord,
-    new: &HashSet<OplogIndex>,
-) -> Option<Vec<OplogIndex>> {
-    let current = current
-        .into_iter()
-        .collect::<std::collections::BTreeSet<_>>();
-    let kept = kept_rejections(status, current.iter().chain(new).copied());
-    (kept != current).then(|| kept.into_iter().collect())
-}
 
 /// Whether the index covered through `metadata` and the recent results of `status` hold every
 /// result of `status`: the index covers the whole oplog, or the recent results reach back to an
@@ -157,6 +141,9 @@ pub struct GetWorkerMetadataResult {
     pub initial_worker_metadata: AgentMetadata,
     // Last known cached status of the worker. Might be outdated
     pub last_known_status: Option<AgentStatusRecord>,
+    /// Whether `last_known_status` is the one in the status cache. A status folded from the oplog
+    /// on a cache miss is not written back.
+    pub status_is_cached: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -173,12 +160,6 @@ impl ResolvedAgentIdentity {
             _ => unreachable!("resolved identity requires an authoritative Create entry"),
         }
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, desert_rust::BinaryCodec)]
-struct CachedAgentMode {
-    agent_mode: AgentMode,
-    fingerprint: AgentFingerprint,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, desert_rust::BinaryCodec)]
@@ -253,39 +234,15 @@ pub trait WorkerService: Send + Sync {
         operation: BoxFuture<'a, Result<bool, WorkerExecutorError>>,
     ) -> Result<bool, WorkerExecutorError>;
 
-    /// Deletes every cached status blob for the worker (live cache, clean checkpoint, the legacy
-    /// key and the dedicated `agent_mode` key), leaving the oplog untouched.
+    /// Deletes every derived cache of the incarnation: the status, its clean checkpoint, the
+    /// invocation result index and the durable stream-session index, leaving the oplog untouched.
+    /// Deletion removes them, and so does the archival of the oplog, so that an archived agent
+    /// keeps nothing in the key-value storage.
     async fn remove_cached_status(
         &self,
         owned_agent_id: &OwnedAgentId,
         fingerprint: AgentFingerprint,
     ) -> Result<(), WorkerExecutorError>;
-
-    /// Gives the stored indexes of the rejected automatic snapshot entries of the incarnation
-    /// `fingerprint`, or an empty set when none is stored.
-    async fn get_rejected_periodic_snapshots(
-        &self,
-        _owned_agent_id: &OwnedAgentId,
-        _fingerprint: AgentFingerprint,
-    ) -> Result<HashSet<OplogIndex>, WorkerExecutorError> {
-        Ok(HashSet::new())
-    }
-
-    /// Adds `oplog_indexes` to the stored rejected automatic snapshot entries of the incarnation
-    /// `fingerprint`, and keeps only the entries that a start of `status` can still select, as
-    /// [`kept_rejections`] says. So the stored set holds at most two entries. Each set of one
-    /// incarnation is apart from the sets of the others. A write that changes nothing is skipped.
-    async fn reject_periodic_snapshots(
-        &self,
-        _owned_agent_id: &OwnedAgentId,
-        _fingerprint: AgentFingerprint,
-        _status: &AgentStatusRecord,
-        _oplog_indexes: &HashSet<OplogIndex>,
-    ) -> Result<(), WorkerExecutorError> {
-        Err(WorkerExecutorError::runtime(
-            "snapshot rejection storage is unavailable",
-        ))
-    }
 
     async fn lookup_durable_stream_session(
         &self,
@@ -653,18 +610,6 @@ impl DefaultWorkerService {
             owned_agent_id: owned_agent_id.clone(),
             fingerprint,
         }
-    }
-
-    fn rejected_periodic_snapshots_namespace(
-        owned_agent_id: &OwnedAgentId,
-    ) -> KeyValueStorageNamespace {
-        KeyValueStorageNamespace::AgentRejectedPeriodicSnapshots {
-            owned_agent_id: owned_agent_id.clone(),
-        }
-    }
-
-    fn rejected_periodic_snapshots_field(fingerprint: AgentFingerprint) -> String {
-        fingerprint.0.to_string()
     }
 
     /// Removes the persisted result index of the incarnation, under the lock that its catch-up

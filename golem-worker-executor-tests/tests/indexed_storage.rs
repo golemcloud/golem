@@ -631,6 +631,266 @@ async fn committed_oplog_records_survive_cold_reopen(
 }
 
 #[test]
+async fn archive_claim_updates_cannot_cross_a_same_epoch_reopen(
+    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
+) {
+    let (first, second) = is.get_two_writers().await;
+    let agent = crate::fresh_owned_agent_id();
+    let key = agent.storage_key();
+    let ns = IndexedStorageNamespace::ArchiveWriteClaim {
+        owned_agent_id: agent.clone(),
+        agent_mode: AgentMode::Durable,
+    };
+    let (a, b) = tokio::join!(
+        first.compare_and_swap_archive_claim(ns.clone(), &key, None, Some(b"claim-a"), None),
+        second.compare_and_swap_archive_claim(ns.clone(), &key, None, Some(b"claim-b"), None),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(a, b, "only one claim may acquire an absent row");
+    let old = if a { b"claim-a" } else { b"claim-b" };
+
+    assert!(
+        first
+            .compare_and_swap_archive_claim(ns.clone(), &key, Some(old), None, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        second
+            .compare_and_swap_archive_claim(ns.clone(), &key, None, Some(b"reopen"), None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        second
+            .compare_and_swap_archive_claim(
+                ns.clone(),
+                &key,
+                Some(b"reopen"),
+                Some(b"reopen/upload"),
+                None,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !first
+            .compare_and_swap_archive_claim(ns.clone(), &key, Some(old), Some(b"old-upload"), None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !first
+            .compare_and_swap_archive_claim(ns.clone(), &key, Some(old), None, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        second
+            .first("test", "read", "claim", ns.clone(), &key)
+            .await
+            .unwrap(),
+        Some((0, b"reopen/upload".to_vec()))
+    );
+    assert!(
+        second
+            .compare_and_swap_archive_claim(ns.clone(), &key, Some(b"reopen/upload"), None, None)
+            .await
+            .unwrap()
+    );
+
+    let primary = IndexedStorageNamespace::OpLog {
+        owned_agent_id: agent,
+        agent_mode: AgentMode::Durable,
+    };
+    let former = ShardEpoch(17);
+    let current = ShardEpoch(18);
+    second
+        .set_key_epoch("test", "takeover", primary, &key, current)
+        .await
+        .unwrap();
+    assert!(matches!(
+        first
+            .compare_and_swap_archive_claim(ns.clone(), &key, None, Some(b"stale"), Some(former))
+            .await,
+        Err(IndexedStorageError::Fenced { expected, actual: Some(actual), .. })
+            if expected == former && actual == current
+    ));
+    assert!(
+        second
+            .compare_and_swap_archive_claim(ns, &key, None, Some(b"current"), Some(current))
+            .await
+            .unwrap()
+    );
+}
+
+/// An append or a trim guarded by an archive write claim lands only while the agent's claim key
+/// holds exactly those bytes, and asserts its epoch as an unguarded one does. A refused guarded
+/// write changes nothing.
+#[test]
+async fn writes_guarded_by_an_archive_claim_land_only_while_it_holds(
+    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
+) {
+    let is = is.get_indexed_storage().await;
+    let agent = crate::fresh_owned_agent_id();
+    let key = agent.storage_key();
+    let claim = IndexedStorageNamespace::ArchiveWriteClaim {
+        owned_agent_id: agent.clone(),
+        agent_mode: AgentMode::Durable,
+    };
+    let primary = IndexedStorageNamespace::OpLog {
+        owned_agent_id: agent.clone(),
+        agent_mode: AgentMode::Durable,
+    };
+    let compressed = IndexedStorageNamespace::CompressedOpLog {
+        owned_agent_id: agent,
+        agent_mode: AgentMode::Durable,
+        level: 1,
+    };
+    let epoch = ShardEpoch(5);
+    for namespace in [&primary, &compressed] {
+        is.set_key_epoch("test", "open", namespace.clone(), &key, epoch)
+            .await
+            .unwrap();
+    }
+    append_fenced(&is, &primary, &key, &[1, 2, 3], Some(epoch))
+        .await
+        .unwrap();
+    let length = |namespace: IndexedStorageNamespace| {
+        let is = is.clone();
+        let key = key.clone();
+        async move { is.length("test", "length", namespace, &key).await.unwrap() }
+    };
+    let entry =
+        |id: u64| -> Arc<[(u64, Bytes)]> { Arc::from([(id, Bytes::from_static(b"chunk"))]) };
+
+    // A refused epoch is reported before a missing claim.
+    assert_fenced(
+        is.append_if_archive_claim(&compressed, &key, entry(1), Some(ShardEpoch(4)), b"claim-a")
+            .await
+            .map(|_| ()),
+        4,
+        Some(5),
+    );
+    assert_fenced(
+        is.drop_prefix_if_archive_claim(primary.clone(), &key, 2, Some(ShardEpoch(4)), b"claim-a")
+            .await
+            .map(|_| ()),
+        4,
+        Some(5),
+    );
+
+    // Without a claim, and with another claim, nothing lands.
+    assert!(
+        !is.append_if_archive_claim(&compressed, &key, entry(1), Some(epoch), b"claim-a")
+            .await
+            .unwrap()
+    );
+    assert!(
+        is.compare_and_swap_archive_claim(claim.clone(), &key, None, Some(b"claim-a"), Some(epoch))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !is.append_if_archive_claim(&compressed, &key, entry(1), Some(epoch), b"claim-b")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !is.drop_prefix_if_archive_claim(primary.clone(), &key, 2, Some(epoch), b"claim-b")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        (
+            length(compressed.clone()).await,
+            length(primary.clone()).await
+        ),
+        (0, 3)
+    );
+
+    // The holder's writes land, and still assert the epoch.
+    assert!(
+        is.append_if_archive_claim(&compressed, &key, entry(1), Some(epoch), b"claim-a")
+            .await
+            .unwrap()
+    );
+    assert!(
+        is.drop_prefix_if_archive_claim(primary.clone(), &key, 2, Some(epoch), b"claim-a")
+            .await
+            .unwrap()
+    );
+    assert_fenced(
+        is.append_if_archive_claim(&compressed, &key, entry(2), Some(ShardEpoch(4)), b"claim-a")
+            .await
+            .map(|_| ()),
+        4,
+        Some(5),
+    );
+    assert_eq!(
+        (
+            length(compressed.clone()).await,
+            length(primary.clone()).await
+        ),
+        (1, 1)
+    );
+
+    // Once the claim is released, its writes land nowhere.
+    assert!(
+        is.compare_and_swap_archive_claim(claim.clone(), &key, Some(b"claim-a"), None, Some(epoch))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !is.append_if_archive_claim(&compressed, &key, entry(2), Some(epoch), b"claim-a")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !is.drop_prefix_if_archive_claim(primary.clone(), &key, 3, Some(epoch), b"claim-a")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        (
+            length(compressed.clone()).await,
+            length(primary.clone()).await
+        ),
+        (1, 1)
+    );
+
+    // A trim of a compressed level checks the claim too.
+    assert!(
+        is.compare_and_swap_archive_claim(claim.clone(), &key, None, Some(b"claim-c"), Some(epoch))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !is.drop_prefix_if_archive_claim(compressed.clone(), &key, 1, Some(epoch), b"claim-a")
+            .await
+            .unwrap()
+    );
+    assert_eq!(length(compressed.clone()).await, 1);
+    assert!(
+        is.drop_prefix_if_archive_claim(compressed.clone(), &key, 1, Some(epoch), b"claim-c")
+            .await
+            .unwrap()
+    );
+    assert_eq!(length(compressed.clone()).await, 0);
+
+    // Deleting the primary oplog removes its claim with it.
+    is.delete_with_epoch("test", "delete", primary, &key, Some(epoch))
+        .await
+        .unwrap();
+    assert!(
+        !is.append_if_archive_claim(&compressed, &key, entry(2), Some(epoch), b"claim-c")
+            .await
+            .unwrap(),
+        "the claim outlived the delete of the agent's oplog"
+    );
+}
+
+#[test]
 async fn staged_publication_preserves_atomic_visibility(
     #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
 ) {
@@ -3387,50 +3647,6 @@ async fn a_repeated_id_in_a_staged_batch_is_a_conflict(
 
 #[test]
 #[tracing::instrument]
-async fn a_held_index_in_the_blob_manifest_is_a_conflict(
-    deps: &WorkerExecutorTestDependencies,
-    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
-) {
-    // The blob layer deletes the object of a manifest append that gets this answer. So it must be
-    // the storage's own answer that the index is held, with or without an asserted epoch, for one
-    // entry as for a batch.
-    let is = is.get_indexed_storage().await;
-    let manifest = IndexedStorageNamespace::BlobOplogManifest {
-        owned_agent_id: crate::fresh_owned_agent_id(),
-        agent_mode: AgentMode::Durable,
-        level: BLOB_MANIFEST_LEVEL,
-    };
-    let key = crate::fresh_owned_agent_id().storage_key();
-
-    is.set_key_epoch("svc", "api", manifest.clone(), &key, ShardEpoch(6))
-        .await
-        .unwrap();
-    append_fenced(&is, &manifest, &key, &[1], Some(ShardEpoch(6)))
-        .await
-        .unwrap();
-
-    for epoch in [Some(ShardEpoch(6)), None] {
-        let single = put(&*is, manifest.clone(), &key, 1, b"again".to_vec(), epoch).await;
-        assert!(
-            matches!(single, Err(IndexedStorageError::Conflict(_))),
-            "an append asserting {epoch:?} returned {single:?}"
-        );
-        let batch = append_fenced(&is, &manifest, &key, &[1], epoch).await;
-        assert!(
-            matches!(batch, Err(IndexedStorageError::Conflict(_))),
-            "a batch asserting {epoch:?} returned {batch:?}"
-        );
-    }
-    assert_eq!(
-        is.length("svc", "api", manifest.clone(), &key)
-            .await
-            .unwrap(),
-        1
-    );
-}
-
-#[test]
-#[tracing::instrument]
 async fn a_failed_batch_leaves_no_partial_write(
     deps: &WorkerExecutorTestDependencies,
     #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
@@ -3723,101 +3939,56 @@ async fn a_stale_epoch_delete_of_an_emptied_key_deletes_nothing(
     );
 }
 
-/// A blob manifest level no other test writes to, so a walk over it sees only this test's keys.
-const BLOB_MANIFEST_LEVEL: usize = 95;
+/// A blob fence level no other test writes to.
+const BLOB_FENCE_LEVEL: usize = 95;
 
-/// The blob manifest is fenced like every oplog namespace, and its entries, epoch record and scan
-/// are its own: the compressed level with the same agent and level number shares none of them.
+/// The blob level checks its writer's epoch by trimming its fence up to index 0. The check passes
+/// only for exactly the recorded epoch: an absent record, an older and a newer epoch are refused.
+/// The record is its own: the compressed level with the same agent and level number does not
+/// stand in for it, and a delete takes it.
 #[test]
 #[tracing::instrument]
-async fn the_blob_manifest_is_fenced_apart_from_the_compressed_level(
+async fn the_blob_fence_passes_only_the_recorded_epoch(
     deps: &WorkerExecutorTestDependencies,
     #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
 ) {
     let is = is.get_indexed_storage().await;
     let agent_id = crate::fresh_owned_agent_id();
-    let manifest = IndexedStorageNamespace::BlobOplogManifest {
+    let fence = IndexedStorageNamespace::BlobOplogFence {
         owned_agent_id: agent_id.clone(),
         agent_mode: AgentMode::Durable,
-        level: BLOB_MANIFEST_LEVEL,
+        level: BLOB_FENCE_LEVEL,
     };
     let compressed = IndexedStorageNamespace::CompressedOpLog {
         owned_agent_id: agent_id,
         agent_mode: AgentMode::Durable,
-        level: BLOB_MANIFEST_LEVEL,
+        level: BLOB_FENCE_LEVEL,
     };
     let key = crate::fresh_owned_agent_id().storage_key();
+    let check = |epoch: u64| {
+        let is = is.clone();
+        let fence = fence.clone();
+        let key = key.clone();
+        async move {
+            is.drop_prefix("svc", "api", fence, &key, 0, Some(ShardEpoch(epoch)))
+                .await
+        }
+    };
 
-    // The compressed level's record does not stand in for the manifest's.
-    is.set_key_epoch("svc", "api", compressed.clone(), &key, ShardEpoch(9))
+    is.set_key_epoch("svc", "api", compressed, &key, ShardEpoch(6))
         .await
         .unwrap();
-    assert_fenced(
-        append_fenced(&is, &manifest, &key, &[1], Some(ShardEpoch(9))).await,
-        9,
-        None,
-    );
+    assert_fenced(check(6).await, 6, None);
 
-    is.set_key_epoch("svc", "api", manifest.clone(), &key, ShardEpoch(6))
+    is.set_key_epoch("svc", "api", fence.clone(), &key, ShardEpoch(6))
         .await
         .unwrap();
-    assert_fenced(
-        append_fenced(&is, &manifest, &key, &[1], Some(ShardEpoch(5))).await,
-        5,
-        Some(6),
-    );
-    append_fenced(&is, &manifest, &key, &[1, 2], Some(ShardEpoch(6)))
+    check(6).await.unwrap();
+    assert_fenced(check(5).await, 5, Some(6));
+    assert_fenced(check(7).await, 7, Some(6));
+
+    is.delete_with_epoch("svc", "api", fence.clone(), &key, Some(ShardEpoch(6)))
         .await
         .unwrap();
-    assert_eq!(
-        is.length("svc", "api", manifest.clone(), &key)
-            .await
-            .unwrap(),
-        2
-    );
-    assert_eq!(
-        is.length("svc", "api", compressed.clone(), &key)
-            .await
-            .unwrap(),
-        0
-    );
-
-    let manifest_keys = scan_all(
-        &*is,
-        IndexedStorageMetaNamespace::BlobOplogManifest {
-            agent_mode: AgentMode::Durable,
-            level: BLOB_MANIFEST_LEVEL,
-        },
-        None,
-        100,
-    )
-    .await;
-    assert!(manifest_keys.contains(&key), "{manifest_keys:?}");
-    let compressed_keys = scan_all(
-        &*is,
-        IndexedStorageMetaNamespace::CompressedOplog {
-            agent_mode: AgentMode::Durable,
-            level: BLOB_MANIFEST_LEVEL,
-        },
-        None,
-        100,
-    )
-    .await;
-    assert!(!compressed_keys.contains(&key), "{compressed_keys:?}");
-
-    // The recorded writer's delete takes the record with the entries.
-    is.delete_with_epoch("svc", "api", manifest.clone(), &key, Some(ShardEpoch(6)))
-        .await
-        .unwrap();
-    assert_eq!(
-        is.length("svc", "api", manifest.clone(), &key)
-            .await
-            .unwrap(),
-        0
-    );
-    assert_fenced(
-        append_fenced(&is, &manifest, &key, &[3], Some(ShardEpoch(6))).await,
-        6,
-        None,
-    );
+    assert_fenced(check(6).await, 6, None);
 }

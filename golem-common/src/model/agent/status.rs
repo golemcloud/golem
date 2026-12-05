@@ -1038,6 +1038,8 @@ pub struct AgentStatusRecord {
     /// when the last entry does not load or restore. A successful update clears it together with
     /// the last automatic snapshot entry.
     pub previous_usable_automatic_snapshot: Option<UsableAutomaticSnapshot>,
+    /// The last committed replacement of periodic snapshot rejections and its incarnation.
+    pub rejected_periodic_snapshots: Option<(AgentFingerprint, Vec<OplogIndex>)>,
     /// The agent mode the worker was created with. Decided at create time and persisted in the
     /// `Create` oplog entry; immutable for the life of the worker. `#[transient]`: it is not part
     /// of the serialized record (it is persisted separately) and defaults to `Durable` on
@@ -1092,6 +1094,7 @@ impl Default for AgentStatusRecord {
             authoritative_snapshot: None,
             last_automatic_snapshot: None,
             previous_usable_automatic_snapshot: None,
+            rejected_periodic_snapshots: None,
             agent_mode: AgentMode::Durable,
         }
     }

@@ -15,11 +15,14 @@
 //! The oplog layer that keeps reads at or after the retained start.
 //!
 //! The layer sits directly on the base oplog service, and it is the only layer that reads the
-//! retention record. Every read through the oplog stack goes through it, except the reads of a
+//! retention record. Without a record it takes the retention of the base service, which answers
+//! from the bottom archive of a released agent. Every read through the oplog stack goes through it, except the reads of a
 //! staged oplog: `create_staged` gives the handle of the inner service. The layers below it move
 //! entries between storage tiers with their own handles and do not see the retained start.
 
-use super::{OplogRetention, read_oplog_retention, remove_oplog_retention};
+use super::{
+    OplogRetention, read_stored_oplog_retention, remove_oplog_retention, restore_oplog_retention,
+};
 use crate::model::ExecutionStatus;
 use crate::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog,
@@ -135,7 +138,7 @@ impl Oplog for RetentionOplog {
         self.inner.drop_prefix(last_dropped_id).await
     }
 
-    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, String> {
+    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError> {
         self.inner.try_drop_prefix(last_dropped_id).await
     }
 
@@ -498,7 +501,6 @@ impl OplogService for RetentionOplogService {
         execution_status: read_only_lock::std::ReadOnlyLock<ExecutionStatus>,
         shard_epoch: Option<ShardEpoch>,
     ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
-        let retention = self.retention(owned_agent_id, agent_mode).await?;
         let inner = self
             .inner
             .open(
@@ -512,6 +514,29 @@ impl OplogService for RetentionOplogService {
                 shard_epoch,
             )
             .await?;
+        // Read after the inner open, which waits for a release of the agent's rows by a closing
+        // handle of this executor: a record read before it could leave the key-value storage.
+        let stored = read_stored_oplog_retention(
+            self.key_value_storage.as_ref(),
+            owned_agent_id,
+            agent_mode,
+        )
+        .await?;
+        let retention = match stored {
+            Some(retention) => retention,
+            None => self.inner.retention(owned_agent_id, agent_mode).await?,
+        };
+        // The open of a released agent stores the retention that the release moved into the
+        // archive again: the agent writes rows again, and only the record says where they start.
+        if stored.is_none() && retention != OplogRetention::FULL && shard_epoch.is_some() {
+            restore_oplog_retention(
+                self.key_value_storage.as_ref(),
+                owned_agent_id,
+                agent_mode,
+                retention,
+            )
+            .await?;
+        }
         Ok(Arc::new(RetentionOplog::new(
             inner,
             self.inner.clone(),
@@ -544,7 +569,16 @@ impl OplogService for RetentionOplogService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> Result<OplogRetention, UnreadableOplog> {
-        read_oplog_retention(self.key_value_storage.as_ref(), owned_agent_id, agent_mode).await
+        match read_stored_oplog_retention(
+            self.key_value_storage.as_ref(),
+            owned_agent_id,
+            agent_mode,
+        )
+        .await?
+        {
+            Some(retention) => Ok(retention),
+            None => self.inner.retention(owned_agent_id, agent_mode).await,
+        }
     }
 
     async fn assert_owning_epoch(

@@ -71,6 +71,7 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         | OplogEntry::CancelPendingInvocation { .. }
         | OplogEntry::Snapshot { .. }
         | OplogEntry::SnapshotConfirmed { .. }
+        | OplogEntry::PeriodicSnapshotRejections { .. }
         | OplogEntry::SpanClosed { .. }
         | OplogEntry::SecretStandInCreated { .. }
         | OplogEntry::OplogProcessorCheckpoint { .. }
@@ -149,6 +150,7 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::RolledBackRemoteTransaction { .. }
         | OplogEntry::Snapshot { .. }
         | OplogEntry::SnapshotConfirmed { .. }
+        | OplogEntry::PeriodicSnapshotRejections { .. }
         | OplogEntry::SpanClosed { .. }
         | OplogEntry::SecretStandInCreated { .. }
         | OplogEntry::OplogProcessorCheckpoint { .. }

@@ -86,6 +86,7 @@ message RawOplogEntry {
     RawMemorySizeReconciledParameters memory_size_reconciled = 71;
     RawFilesystemOrderingPointParameters filesystem_ordering_point = 74;
     RawSecretStandInCreatedParameters secret_stand_in_created = 75;
+    RawPeriodicSnapshotRejectionsParameters periodic_snapshot_rejections = 76;
   }
 }
 
@@ -506,6 +507,11 @@ message RawSnapshotParameters {
 
 message RawSnapshotConfirmedParameters {
   string filesystem_snapshot = 1;
+}
+
+message RawPeriodicSnapshotRejectionsParameters {
+  golem.common.UUID fingerprint = 1;
+  repeated uint64 indexes = 2;
 }
 
 message RawSpanClosedParameters {
