@@ -272,6 +272,7 @@ fn update_status_with_precomputed_regions(
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
     let requests = InvocationRequests::of_status(&last_known);
+    let mut invocations_since_snapshot = last_known.invocations_since_snapshot;
     let mut terminal_failure_at = last_known.terminal_failure_at;
     let mut terminal_failure_index = last_known.terminal_failure_index;
     let (invocation_results, requests, running_after) = calculate_invocation_results(
@@ -279,6 +280,7 @@ fn update_status_with_precomputed_regions(
         requests,
         deleted_regions,
         &new_entries,
+        &mut invocations_since_snapshot,
     );
     let (status, last_error_kind, current_retry_state, current_retry_at, overridden_retry_config) =
         calculate_latest_worker_status(
@@ -509,6 +511,7 @@ fn update_status_with_precomputed_regions(
         authoritative_snapshot,
         last_automatic_snapshot,
         previous_usable_automatic_snapshot,
+        invocations_since_snapshot,
         agent_mode,
     })
 }
