@@ -2060,6 +2060,10 @@ pub mod worker {
             /// or output.bin if no basename is available.
             #[arg(long)]
             output: Option<String>,
+            /// Read the live file: load an unloaded agent instead of reading its newest
+            /// filesystem snapshot. A failed agent still gives the file of its newest snapshot.
+            #[arg(long)]
+            latest: bool,
         },
         /// Activate an oplog processor installation for a specific agent instance.
         ///

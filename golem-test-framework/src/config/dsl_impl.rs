@@ -62,6 +62,7 @@ use golem_common::model::deployment::{CurrentDeployment, DeploymentCreation};
 use golem_common::model::environment::{
     Environment, EnvironmentCreation, EnvironmentId, EnvironmentName,
 };
+use golem_common::model::filesystem::FileReadSource;
 use golem_common::model::oplog::{OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry};
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::tool::ToolName;
@@ -1063,20 +1064,33 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         Ok(result.nodes)
     }
 
-    async fn get_file_contents(
+    async fn read_file(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Bytes> {
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Bytes)> {
         let client = self
             .deps
             .worker_service()
             .worker_http_client(&self.token)
             .await;
-        let result = client
-            .get_file_content(&agent_id.environment_id.0, &agent_id.agent_id.0, path, None)
+        let (bytes, headers) = client
+            .get_file_content(
+                &agent_id.environment_id.0,
+                &agent_id.agent_id.0,
+                path,
+                None,
+                Some(latest),
+            )
             .await?;
-        Ok(result)
+        let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+        let source = FileReadSource::from_header_values(
+            header(FileReadSource::SOURCE_HEADER),
+            header(FileReadSource::SNAPSHOT_INDEX_HEADER),
+        )
+        .map_err(|error| anyhow!(error))?;
+        Ok((source, bytes))
     }
 
     async fn fork_worker(

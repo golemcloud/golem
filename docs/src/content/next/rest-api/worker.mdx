@@ -700,11 +700,20 @@ Path|Method|Protected
 ---|---|---
 `/v1/runtime/envs/{environment_id}/agents/{agent_id}/file-contents/{file_name}`|GET|Yes
 
+A loaded agent gives its live file. An unloaded or failed agent gives the file of its newest
+filesystem snapshot, as a recovery of the agent restores it, without a start of the agent.
+An unloaded agent without a snapshot is loaded and gives its live file. A failed agent
+without a snapshot gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. With `latest`, an agent that can
+run is loaded and gives its live file. The `Golem-File-Source` header is `live` or
+`snapshot`; for `snapshot`, the `Golem-File-Snapshot-Index` header is the oplog index of
+the snapshot.
+
 **Query Parameters**
 
 Name|Type|Required|Description
 ---|---|---|---
 expectedFingerprint|string|No|-
+latest|boolean|No|-
 
 **Response Body:** `WASM Binary File`
 
@@ -830,5 +839,6 @@ Status Code|Description|Body
 413||`{"code":"string","error":"string"}`
 415||`{"code":"string","error":"string"}`
 422|A limit was exceeded, or the idempotency key was already used for a different request.|`{"code":"string","error":"string"}`
+429|The executor runs as many operations of this kind as it allows; a new try can succeed.|`{"code":"string","error":"string"}`
 500||`{"code":"string","error":"string","workerError":{"cause":"string","stderr":"string"}}`
 503|The audit record of the operation cannot be written; the operation did not run.|`{"code":"string","error":"string"}`

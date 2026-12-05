@@ -1325,7 +1325,7 @@ async fn management_statuses(
             "get_file_content",
             status(
                 &client
-                    .get_file_content(&environment, &agent, "/missing.txt", None)
+                    .get_file_content(&environment, &agent, "/missing.txt", None, None)
                     .await,
             ),
         ),

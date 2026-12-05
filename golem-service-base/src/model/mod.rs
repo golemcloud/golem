@@ -31,7 +31,7 @@ use golem_common::model::agent::{AgentTypeName, DeployedRegisteredAgentType};
 use golem_common::model::component::{
     AgentFilePermissions, ComponentRevision, PluginInstallationAction,
 };
-use golem_common::model::filesystem::{FileReadError, FileReadHead};
+use golem_common::model::filesystem::{FileReadError, FileReadHead, FileReadSource};
 use golem_common::model::oplog::{OplogCursor, OplogScan, PublicOplogPageEntry};
 use golem_common::model::{
     AgentFilter, AgentFingerprint, AgentId, OplogIndex, PageScanRequest, ScanCursor,
@@ -414,6 +414,8 @@ pub enum GetFileSystemNodeResult {
 /// the body to EOF or drop it; errors after the head terminate the read without retrying it.
 pub struct FileReadResponse {
     pub head: FileReadHead,
+    /// Where the read found the file.
+    pub source: FileReadSource,
     pub body: Pin<Box<dyn Stream<Item = Result<Bytes, FileReadError>> + Send + 'static>>,
 }
 
@@ -421,6 +423,7 @@ impl std::fmt::Debug for FileReadResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileReadResponse")
             .field("head", &self.head)
+            .field("source", &self.source)
             .finish_non_exhaustive()
     }
 }

@@ -1800,6 +1800,20 @@ impl crate::filesystem_snapshot::FilesystemSnapshotStore for SpacedStore {
         self.memory.restore(agent, name, into, slots).await
     }
 
+    async fn restore_file(
+        &self,
+        agent: &AgentSnapshots,
+        name: &crate::filesystem_snapshot::SnapshotName,
+        path: &Path,
+        into: &Path,
+        slots: &dyn crate::filesystem_snapshot::RunSlots,
+    ) -> Result<crate::filesystem_snapshot::SavedEntry, crate::filesystem_snapshot::RestoreFailure>
+    {
+        self.memory
+            .restore_file(agent, name, path, into, slots)
+            .await
+    }
+
     async fn stat(
         &self,
         agent: &AgentSnapshots,

@@ -4648,4 +4648,5 @@ fn a_restore_gives_the_tree_and_the_step_results_that_a_replay_gives() {
     }
 }
 
+mod snapshot_reads;
 mod unchanged_trees;

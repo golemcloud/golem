@@ -265,6 +265,7 @@ fn file_read_metadata_rejects_malformed_or_wrong_selection() {
                     modified_at: None,
                 },
             )),
+            source: None,
         };
         assert_eq!(
             FileReadHead::try_from(head),
@@ -272,7 +273,10 @@ fn file_read_metadata_rejects_malformed_or_wrong_selection() {
         );
     }
     for head in [
-        proto::FileReadHead { outcome: None },
+        proto::FileReadHead {
+            outcome: None,
+            source: None,
+        },
         proto::FileReadHead {
             outcome: Some(proto::file_read_head::Outcome::File(
                 proto::FileReadMetadata {
@@ -281,6 +285,7 @@ fn file_read_metadata_rejects_malformed_or_wrong_selection() {
                     modified_at: None,
                 },
             )),
+            source: None,
         },
     ] {
         assert_eq!(
@@ -342,6 +347,7 @@ fn file_read_heads_preserve_lookup_status_and_timestamp() {
                     modified_at: Some(prost_types::Timestamp { seconds, nanos }),
                 },
             )),
+            source: None,
         };
         assert_eq!(
             FileReadHead::try_from(head),
@@ -386,14 +392,55 @@ fn file_read_errors_roundtrip_and_unknown_codes_fail_closed() {
         FileReadError::Lifecycle,
         FileReadError::Storage,
         FileReadError::InvalidResponse,
+        FileReadError::FilesNotReconstructible,
+        FileReadError::Busy,
     ] {
         let wire = proto::FileReadError::from(error) as i32;
         assert_eq!(FileReadError::try_from(wire), Ok(error));
     }
-    for code in [0, -1, 8, i32::MAX] {
+    for code in [0, -1, 10, i32::MAX] {
         assert_eq!(
             FileReadError::try_from(code),
             Err(FileReadError::InvalidResponse)
+        );
+    }
+}
+
+#[test]
+fn file_read_sources_roundtrip_and_malformed_sources_fail_closed() {
+    for source in [
+        FileReadSource::Live,
+        FileReadSource::Snapshot {
+            index: OplogIndex::from_u64(7),
+        },
+    ] {
+        assert_eq!(
+            FileReadSource::try_from(proto::FileReadSource::from(source)),
+            Ok(source)
+        );
+        let (value, index) = source.header_values();
+        assert_eq!(
+            FileReadSource::from_header_values(
+                Some(value),
+                index.map(|index| index.to_string()).as_deref()
+            ),
+            Ok(source)
+        );
+    }
+    assert_eq!(
+        FileReadSource::try_from(proto::FileReadSource { source: None }),
+        Err(FileReadError::InvalidResponse)
+    );
+    for (value, index) in [
+        (None, None),
+        (Some("live"), Some("7")),
+        (Some("snapshot"), None),
+        (Some("snapshot"), Some("-1")),
+        (Some("Live"), None),
+    ] {
+        assert!(
+            FileReadSource::from_header_values(value, index).is_err(),
+            "{value:?} {index:?}"
         );
     }
 }

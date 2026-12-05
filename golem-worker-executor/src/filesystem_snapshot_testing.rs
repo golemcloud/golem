@@ -21,8 +21,8 @@
 
 use crate::filesystem_snapshot::{
     AgentSnapshots, CallError, ChangeDetection, Failed, FilesystemSnapshotStore,
-    InMemorySnapshotStore, ReadError, RestoreFailure, RunSlots, SaveError, SnapshotInfo,
-    SnapshotName, Unlimited, WithdrawnCall, run_delay, withdrawn_call,
+    InMemorySnapshotStore, ReadError, RestoreFailure, RunSlots, SaveError, SavedEntry,
+    SnapshotInfo, SnapshotName, Unlimited, WithdrawnCall, run_delay, withdrawn_call,
 };
 use crate::services::agent_filesystem_snapshots::StoreSource;
 use crate::services::golem_config::FilesystemSnapshotUploadConfig;
@@ -55,6 +55,8 @@ struct Faults {
     publication_hold: Mutex<Option<SaveHold>>,
     publication_results: Mutex<std::collections::HashMap<String, Result<(), String>>>,
     restored: Mutex<Vec<Box<str>>>,
+    /// The names of the restores of one file, in the order of their starts.
+    file_reads: Mutex<Vec<Box<str>>>,
     /// The names of the restores that gave a tree, in the order of their ends.
     completed_restores: Mutex<Vec<Box<str>>>,
     copies: AtomicUsize,
@@ -328,7 +330,8 @@ impl TestFilesystemSnapshotStore {
         }
     }
 
-    /// Makes each restore of the snapshot `name` give `Corrupt`, which a new try does not change.
+    /// Makes each restore of the snapshot `name`, and each restore of one of its files, give
+    /// `Corrupt`, which a new try does not change.
     pub fn fail_restores_of(&self, name: &str) {
         self.faults
             .failing_restore_names
@@ -365,6 +368,17 @@ impl TestFilesystemSnapshotStore {
     pub fn restored_names(&self) -> Vec<String> {
         self.faults
             .restored
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|name| name.to_string())
+            .collect()
+    }
+
+    /// The names that the restores of one file asked for, in the order of the restores.
+    pub fn file_read_names(&self) -> Vec<String> {
+        self.faults
+            .file_reads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
@@ -649,6 +663,35 @@ impl FilesystemSnapshotStore for TestFilesystemSnapshotStore {
             .unwrap_or_else(PoisonError::into_inner)
             .push(Box::from(name.as_str()));
         Ok(restored)
+    }
+
+    async fn restore_file(
+        &self,
+        agent: &AgentSnapshots,
+        name: &SnapshotName,
+        path: &Path,
+        into: &Path,
+        slots: &dyn RunSlots,
+    ) -> Result<SavedEntry, RestoreFailure> {
+        self.faults
+            .file_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Box::from(name.as_str()));
+        if self
+            .faults
+            .failing_restore_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(name.as_str())
+        {
+            return Err(RestoreFailure::Corrupt(anyhow::anyhow!(
+                "an injected restore failure"
+            )));
+        }
+        self.inner
+            .restore_file(agent, name, path, into, slots)
+            .await
     }
 
     async fn stat(

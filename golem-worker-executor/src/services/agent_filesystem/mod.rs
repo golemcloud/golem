@@ -237,6 +237,30 @@ impl AgentFilesystems {
         })
     }
 
+    /// Reads the file at the guest path `path` from a filesystem snapshot, as
+    /// [`read_snapshot_file`] says, in the scratch directory of the executor.
+    pub(crate) async fn read_snapshot_file(
+        &self,
+        environment_id: golem_common::model::environment::EnvironmentId,
+        snapshot: StartSnapshot<'_, impl RestoreFile>,
+        path: &str,
+        selection: golem_common::model::filesystem::FileByteSelection,
+    ) -> Result<golem_service_base::model::FileReadResponse, SnapshotReadFailure> {
+        let _work = self
+            .admission
+            .enter()
+            .ok_or(golem_common::model::filesystem::FileReadError::Lifecycle)?;
+        read_snapshot_file(
+            self.scratch.path(),
+            &self.file_loader,
+            environment_id,
+            snapshot,
+            path,
+            selection,
+        )
+        .await
+    }
+
     /// Returns the file loader that owns the `.initial-files` host directory.
     ///
     /// Each call gives the same loader. No other loader can have the directory, because the loader
