@@ -36,6 +36,23 @@ pub(in crate::filesystem::sandbox) fn host_permissions(
     Ok(host)
 }
 
+pub(in crate::filesystem::sandbox) fn set_host_directory_attributes(
+    directory: &Path,
+    permissions: &cap_std::fs::Permissions,
+    modified: Option<std::time::SystemTime>,
+) -> std::io::Result<()> {
+    if let Some(modified) = modified {
+        fs_set_times::set_times(
+            directory,
+            None,
+            Some(fs_set_times::SystemTimeSpec::Absolute(modified)),
+        )?;
+    }
+    let mut host = std::fs::metadata(directory)?.permissions();
+    host.set_readonly(permissions.readonly());
+    std::fs::set_permissions(directory, host)
+}
+
 pub(in crate::filesystem::sandbox) fn sync_ordinary_descriptor<F: ?Sized>(
     _file: &F,
 ) -> std::io::Result<()> {

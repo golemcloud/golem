@@ -21,6 +21,8 @@
 //! with one of the causes below starts its details with a stable code.
 
 use crate::durable_host::revision_update::UpdateStateError;
+use crate::filesystem::blocking::BlockingTaskError;
+use crate::filesystem::sandbox::FilesystemStorageError;
 use crate::model::{FailureProvenance, SnapshotReplayPurpose};
 use crate::services::agent_filesystem::{Error as FilesystemError, RestoreClass};
 use crate::services::agent_filesystem_snapshots::SnapshotsDisabled;
@@ -313,7 +315,8 @@ pub(crate) fn success_details_of(head: &PendingUpdateRef) -> Option<SnapshotAssi
 }
 
 /// A full agent quota suspends the start. Transient filesystem failures require recovery;
-/// invalid initial files, refused sources and permanent restore failures fail the agent.
+/// invalid initial files, refused sources and permanent storage failures fail the agent.
+/// Failed cleanup requires recovery before a new start can classify the original failure again.
 pub(crate) fn reconstruction_startup_error(error: &FilesystemError) -> WorkerExecutorError {
     match error {
         FilesystemError::AgentQuota(_) => WorkerExecutorError::Interrupted {
@@ -331,8 +334,20 @@ pub(crate) fn reconstruction_startup_error(error: &FilesystemError) -> WorkerExe
                 stderr: String::new(),
             }
         }
+        FilesystemError::Sandbox(source) if permanent_storage_failure(source) => {
+            WorkerExecutorError::InvocationFailed {
+                error: AgentError::InternalError(error.to_string()),
+                stderr: String::new(),
+            }
+        }
         error => WorkerExecutorError::recovery_required(error.to_string()),
     }
+}
+
+fn permanent_storage_failure(source: &FilesystemStorageError) -> bool {
+    source.is_terminal_failure()
+        && !source.cleanup_failed()
+        && !matches!(source.task_error(), Some(BlockingTaskError::Join(error)) if error.is_cancelled())
 }
 
 /// The error of a failed initial-file rule at the update point: a full quota suspends, an
@@ -342,7 +357,8 @@ pub(crate) fn reconstruction_startup_error(error: &FilesystemError) -> WorkerExe
 /// for it.
 ///
 /// The update point can be inside a host call of a replayed invocation, where only a required
-/// recovery stays off the guest's failure path. An unavailable source is transient: the install
+/// recovery stays off the guest's failure path. The outcome table fails the pending update for a
+/// permanent sandbox refusal. An unavailable source is transient: the install
 /// loads every source before its first change, so the agent filesystem and the frozen attempt
 /// stay as they were, and the same attempt runs again.
 pub(crate) fn update_point_filesystem_error(error: &FilesystemError) -> WorkerExecutorError {
@@ -466,6 +482,8 @@ enum StartProblem {
     Disabled,
     Restore(RestoreClass),
     RestoreConflict,
+    PermanentStorage,
+    UpdateStorage,
     Quota,
     Reconstruction,
     /// The instance did not instantiate. `target_trap` tells that the core initializer of the
@@ -534,6 +552,9 @@ impl StartProblem {
                 FilesystemError::InitialFileRefused { refusal, .. } => {
                     Self::InitialFileRefused(*refusal)
                 }
+                FilesystemError::Sandbox(source) if permanent_storage_failure(source) => {
+                    Self::PermanentStorage
+                }
                 FilesystemError::AgentQuota(_) => Self::Quota,
                 FilesystemError::Access(_)
                 | FilesystemError::Sandbox(_)
@@ -582,7 +603,8 @@ impl StartProblem {
                 Self::UpdateState(FetchProblem::of(error))
             }
             // The initial-file rule at the update point fails the update for a conflict, an invalid
-            // source or a source that the blob storage refuses; other filesystem errors retry the start,
+            // source, a permanent sandbox refusal or a source that the blob storage refuses;
+            // other filesystem errors retry the start,
             // as they do at the restore. The update point restores nothing, so a restore error
             // counts as a reconstruction error. `update_point_filesystem_error` gives the error of
             // each passed one.
@@ -592,6 +614,9 @@ impl StartProblem {
                 }
                 FilesystemError::InitialFileRefused { refusal, .. } => {
                     Self::BlobStorageRefused(*refusal)
+                }
+                FilesystemError::Sandbox(source) if permanent_storage_failure(source) => {
+                    Self::UpdateStorage
                 }
                 FilesystemError::AgentQuota(_) => Self::Quota,
                 FilesystemError::Access(_)
@@ -788,6 +813,8 @@ fn cell(column: Column, problem: StartProblem) -> Cell {
             }
             Problem::ModeChange
             | Problem::RestoreConflict
+            | Problem::PermanentStorage
+            | Problem::UpdateStorage
             | Problem::ManualLoadFailed
             | Problem::ManualLoadExited
             | Problem::LoadUnavailable
@@ -816,10 +843,11 @@ fn cell(column: Column, problem: StartProblem) -> Cell {
             Problem::Target(fetch) | Problem::UpdateState(fetch) => target(fetch),
             Problem::TargetUnsupported => coded(Code::TargetUnsupported),
             Problem::BlobStorageRefused(refusal) => coded(Code::BlobStorageRefused(refusal)),
-            Problem::ModeChange => fail,
+            Problem::ModeChange | Problem::UpdateStorage => fail,
             Problem::Disabled
             | Problem::Restore(_)
             | Problem::RestoreConflict
+            | Problem::PermanentStorage
             | Problem::Quota
             | Problem::Reconstruction
             | Problem::InitialFileRefused(_) => cell(base.column(), problem),
@@ -844,6 +872,8 @@ fn cell(column: Column, problem: StartProblem) -> Cell {
             Problem::StaleSource
             | Problem::ModeChange
             | Problem::RestoreConflict
+            | Problem::PermanentStorage
+            | Problem::UpdateStorage
             | Problem::Instantiation {
                 interrupted: false, ..
             }
@@ -976,6 +1006,8 @@ fn problem_class(problem: StartProblem) -> UpdateFailureClass {
         | Problem::TargetExecutor
         | Problem::Quota
         | Problem::Reconstruction
+        | Problem::PermanentStorage
+        | Problem::UpdateStorage
         | Problem::Instantiation {
             interrupted: false, ..
         }

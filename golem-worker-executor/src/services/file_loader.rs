@@ -155,6 +155,9 @@ pub struct FileLoader {
     // We need to ensure that no one else is using the file while we are deleting it.
     // To do that, give every file a unique number.
     item_counter: AtomicU64,
+    /// Runs after persistence so a test can make protection and removal fail.
+    #[cfg(test)]
+    before_protect: Option<fn(&Path) -> std::io::Result<()>>,
 }
 
 impl FileLoader {
@@ -172,6 +175,8 @@ impl FileLoader {
             cache_dir: Arc::new(cache_dir),
             admission: WorkAdmission::default(),
             item_counter: AtomicU64::new(0),
+            #[cfg(test)]
+            before_protect: None,
         }
     }
 
@@ -313,11 +318,38 @@ impl FileLoader {
             tempfile::NamedTempFile::new_in(self.cache_dir.path().as_path()).map_err(failed)?;
         self.download_file(environment_id, &temporary, key, expected_size)
             .await?;
-        set_initial_file_read_only(temporary.as_file()).map_err(failed)?;
-        temporary.as_file().sync_all().map_err(failed)?;
-        temporary
+        // Windows persistence clears attributes. The cache entry stays locked until protection
+        // and sync finish, so no lease can observe the writable persisted file.
+        let file = temporary
             .persist_noclobber(path)
             .map_err(|error| failed(error.error))?;
+        let protected = self
+            .before_protect(path)
+            .and_then(|()| set_initial_file_read_only(&file))
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = protected {
+            if let Err(cleanup_error) = platform::remove_initial_file(path) {
+                // The loader still owns this path through cache_dir, which shutdown removes.
+                return Err(InitialFileLoadError::unavailable(
+                    key,
+                    format!(
+                        "{error}; failed to remove persisted initial file {}: {cleanup_error}; the cache directory retains the file",
+                        path.display()
+                    ),
+                ));
+            }
+            return Err(failed(error));
+        }
+        Ok(())
+    }
+
+    /// Runs the test hook before protection. Production code has no hook.
+    fn before_protect(&self, _path: &Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(before_protect) = self.before_protect {
+            before_protect(_path)?;
+        }
         Ok(())
     }
 
@@ -427,7 +459,7 @@ impl InitializedCacheEntry {
 impl Drop for InitializedCacheEntry {
     fn drop(&mut self) {
         debug!("Removing file {}", self.path.as_path().display());
-        std::fs::remove_file(self.path.as_path()).expect("Failed to remove cached component file — executor filesystem is in an inconsistent state");
+        platform::remove_initial_file(self.path.as_path()).expect("Failed to remove cached component file — executor filesystem is in an inconsistent state");
     }
 }
 
@@ -741,6 +773,48 @@ mod tests {
     }
 
     #[test]
+    async fn a_failed_protection_and_cleanup_returns_unavailable_and_keeps_cache_ownership() {
+        let content = b"unprotected persisted source";
+        let (mut loader, hash, environment) = setup(content).await;
+        let cache = loader.cache_dir.path().as_path().to_path_buf();
+        loader.before_protect = Some(|path| {
+            let retained = path.with_extension("retained");
+            std::fs::rename(path, retained)?;
+            std::fs::create_dir(path)?;
+            Err(std::io::Error::other("injected protection failure"))
+        });
+        let error = loader
+            .get_source(environment, hash, content.len() as u64)
+            .await
+            .unwrap_err();
+        assert_eq!(error.failure, InitialFileLoadFailure::Unavailable);
+        assert!(error.to_string().contains("injected protection failure"));
+        assert!(
+            error
+                .to_string()
+                .contains("failed to remove persisted initial file")
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("the cache directory retains the file")
+        );
+        let cleanup_error = std::fs::remove_file(cache.join("0")).unwrap_err();
+        assert!(error.to_string().contains(&cleanup_error.to_string()));
+        assert_eq!(std::fs::read(cache.join("0.retained")).unwrap(), content);
+
+        loader.before_protect = None;
+        let source = loader
+            .get_source(environment, hash, content.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(source.path().as_path()).unwrap(), content);
+        drop(source);
+        loader.shut_down().await.unwrap();
+        assert!(!cache.exists());
+    }
+
+    #[test]
     async fn shutdown_joins_downloads_and_source_leases_before_removing_cache_and_refuses_later_loads()
      {
         let content = b"download held through shutdown";
@@ -756,12 +830,16 @@ mod tests {
 
         let source = loading.await.unwrap();
         assert!(source.path().as_path().is_file());
+        let source_path = source.path().as_path().to_path_buf();
+        assert!(source_path.metadata().unwrap().permissions().readonly());
         let other = source.clone();
         assert!(futures::poll!(&mut closing).is_pending());
         drop(source);
         assert!(futures::poll!(&mut closing).is_pending());
         assert!(path.is_dir());
+        assert!(source_path.metadata().unwrap().permissions().readonly());
         drop(other);
+        assert!(!source_path.exists());
         closing.await.unwrap();
         assert!(!path.exists());
         let reads = storage.reads();
@@ -817,13 +895,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(source2.path().as_path(), path);
+        assert!(path.metadata().unwrap().permissions().readonly());
         drop(source1);
         assert!(path.exists());
+        assert!(path.metadata().unwrap().permissions().readonly());
         drop(loader);
         assert!(
             path.is_file(),
             "a source lease keeps its cache directory alive"
         );
+        assert!(path.metadata().unwrap().permissions().readonly());
         drop(source2);
         assert!(!path.exists());
     }
@@ -859,7 +940,11 @@ mod tests {
 
         assert_eq!(source.path().as_path().parent(), Some(cache.as_path()));
         assert_eq!(std::fs::read(source.path().as_path()).unwrap(), content);
+        let path = source.path().as_path().to_path_buf();
+        assert!(path.metadata().unwrap().permissions().readonly());
         drop(source);
+        assert!(!path.exists());
+        assert!(cache.is_dir());
         drop(loader);
         assert!(
             !cache.exists(),
