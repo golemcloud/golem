@@ -137,6 +137,7 @@ args = [
     "--src", "wit/deps", "--dst", "sdks/scala/wit/deps",
     "--src", "wit/deps", "--dst", "sdks/moonbit/golem_sdk/wit/deps",
     "--src", "wit/deps", "--dst", "sdks/go/golem/wit/deps",
+    "--src", "wit/deps", "--dst", "sdks/python/wit/deps",
 ]
 
 [tasks.wit-golem-cli]
@@ -155,7 +156,7 @@ args = [
 private = true
 script_runner = "@duckscript"
 script = '''
-status = exec git status --porcelain -- golem-common/wit/deps cli/golem-cli/wit/deps sdks/rust/golem-rust/wit/deps sdks/ts/wit/deps sdks/effect/wit/deps sdks/scala/wit/deps sdks/moonbit/golem_sdk/wit/deps sdks/go/golem/wit/deps
+status = exec git status --porcelain -- golem-common/wit/deps cli/golem-cli/wit/deps sdks/rust/golem-rust/wit/deps sdks/ts/wit/deps sdks/effect/wit/deps sdks/scala/wit/deps sdks/moonbit/golem_sdk/wit/deps sdks/go/golem/wit/deps sdks/python/wit/deps
 ok = eq ${status.code} 0
 if not ${ok}
     echo "git status failed (exit ${status.code}):"
@@ -3394,4 +3395,19 @@ end
 if ${failed}
     trigger_error "Cleanup finished with failures; see the errors above"
 end
+'''
+
+# Prepares the Python SDK's runtime and bindings for `golem-python-assembler`.
+# Installs componentize-py from the fork revision that the workspace's
+# `componentize-py` dependency pins; keep the two revisions equal. Building it
+# compiles CPython for WASI and needs `WASI_SDK_PATH`.
+[tasks.python-sdk-prepare]
+description = "Prepares the Python SDK runtime and bindings in sdks/python/target/prepared"
+script_runner = "@duckscript"
+script = '''
+rev = set 45416d06255c7f46fcb6627c1e150dc978aa8891
+tools = set sdks/python/target/tools
+exec --fail-on-error cargo install --locked --git https://github.com/golemcloud/componentize-py --rev ${rev} --root ${tools} componentize-py
+rm -r sdks/python/target/prepared
+exec --fail-on-error ${tools}/bin/componentize-py -d sdks/python/wit -w agent-guest prepare sdks/python/target/prepared
 '''
