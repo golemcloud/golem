@@ -540,44 +540,51 @@ oplog_entry! {
         raw {}
         public {}
     },
-    /// Activates a plugin for the worker
+    /// Activates a plugin for the worker. `requester` is who asked for the activation.
     ActivatePlugin {
         hint: true
         wit_raw_type: "raw-activate-plugin-parameters"
         wit_public_type: "activate-plugin-parameters"
         raw {
             installation_id: PluginInstallationId,
+            requester: Box<Caller>,
         }
         public {
-            plugin: PluginInstallationDescription
+            plugin: PluginInstallationDescription,
+            requester: PublicCaller,
         }
     },
-    /// Deactivates a plugin for the worker
+    /// Deactivates a plugin for the worker. `requester` is who asked for the deactivation.
     DeactivatePlugin {
         hint: true
         wit_raw_type: "raw-deactivate-plugin-parameters"
         wit_public_type: "deactivate-plugin-parameters"
         raw {
             installation_id: PluginInstallationId,
+            requester: Box<Caller>,
         }
         public {
-            plugin: PluginInstallationDescription
+            plugin: PluginInstallationDescription,
+            requester: PublicCaller,
         }
     },
-    /// Drops an oplog region after an external revert request.
+    /// Drops an oplog region after an external revert request. `requester` is who asked for the
+    /// revert.
     Revert {
         hint: true
-        wit_raw_type: "revert-parameters"
+        wit_raw_type: "raw-revert-parameters"
         wit_public_type: "revert-parameters"
         raw {
             dropped_region: OplogRegion,
             /// The component revision that the agent runs the entries after the revert with: the
             /// revision in effect at the end of the retained history.
             restored_revision: ComponentRevision,
+            requester: Box<Caller>,
         }
         public {
             dropped_region: OplogRegion,
             restored_revision: ComponentRevision,
+            requester: PublicCaller,
         }
     },
     /// Removes a pending invocation from the invocation queue
@@ -1165,6 +1172,25 @@ oplog_entry! {
         }
         public {
             secret: String,
+        }
+    },
+    /// Records an accepted management control of the agent and who requested it: an interrupt,
+    /// a simulated crash, a resume or the cancel of a pending invocation. It is committed before
+    /// the control's effect, so every oplog prefix that holds the effect also holds its
+    /// requester. The effect is recorded by the entries that follow (`Interrupted`, `Resumed`,
+    /// `CancelPendingInvocation`); an entry without a following effect records a request that
+    /// was accepted but whose effect did not happen, as after a crash.
+    Control {
+        hint: true
+        wit_raw_type: "raw-control-parameters"
+        wit_public_type: "control-parameters"
+        raw {
+            requester: Box<Caller>,
+            action: ControlAction,
+        }
+        public {
+            requester: PublicCaller,
+            action: ControlAction,
         }
     }
 }

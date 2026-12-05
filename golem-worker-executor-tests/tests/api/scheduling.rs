@@ -1272,7 +1272,7 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
                 within(
                     ARBITRATION_TIMEOUT,
                     "cancelling the selected invocation before Started",
-                    worker.cancel_invocation(key),
+                    worker.cancel_invocation(key, None),
                 )
                 .await??,
                 CancelInvocationOutcome::Withdrawn
@@ -1300,7 +1300,7 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
             let cancel = tokio::spawn({
                 let worker = worker.clone();
                 async move {
-                    let mut cancellation = Box::pin(worker.cancel_invocation(key));
+                    let mut cancellation = Box::pin(worker.cancel_invocation(key, None));
                     assert!(futures::poll!(&mut cancellation).is_pending());
                     blocked_tx.send(()).unwrap();
                     cancellation.await
@@ -1410,7 +1410,7 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
         .schedule_invocation(invocation(&key, 71), due)
         .await?;
     assert_eq!(
-        worker.cancel_invocation(key).await?,
+        worker.cancel_invocation(key, None).await?,
         CancelInvocationOutcome::Withdrawn
     );
     assert_eq!(
@@ -1466,7 +1466,12 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
         receipt
     );
     // A redundant cancellation must not replace a completed invocation's result.
-    worker.cancel_invocation(fresh_key).await?;
+    worker
+        .cancel_invocation(
+            fresh_key,
+            Some(&golem_common::model::caller::Caller::anonymous()),
+        )
+        .await?;
     assert_eq!(
         worker.lookup_invocation_result(&fresh_key).await?,
         LookupResult::Complete(Ok(result))

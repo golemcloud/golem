@@ -864,7 +864,7 @@ impl TestDsl for TestWorkerExecutor {
                 environment_id: Some(agent_id.environment_id.into()),
                 target: Some(target.into()),
                 auth_ctx: Some(self.auth_ctx().into()),
-                caller: Some(Caller::anonymous().into()),
+                caller: Some(self.requester().into()),
                 expected_fingerprint: None,
                 resolved_revert,
             })
@@ -999,7 +999,7 @@ impl TestDsl for TestWorkerExecutor {
                 environment_id: Some(agent_id.environment_id.into()),
                 recover_immediately,
                 auth_ctx: Some(self.auth_ctx().into()),
-                caller: Some(Caller::anonymous().into()),
+                caller: Some(self.requester().into()),
                 expected_fingerprint: None,
             })
             .await?
@@ -1024,7 +1024,7 @@ impl TestDsl for TestWorkerExecutor {
                 environment_id: Some(agent_id.environment_id.into()),
                 force: Some(force),
                 auth_ctx: Some(self.auth_ctx().into()),
-                caller: Some(Caller::anonymous().into()),
+                caller: Some(self.requester().into()),
                 expected_fingerprint: None,
             })
             .await?
@@ -1100,7 +1100,7 @@ impl TestDsl for TestWorkerExecutor {
             AgentUpdateMode::Automatic,
             target_revision,
             disable_wakeup,
-            Caller::anonymous(),
+            self.requester(),
         )
         .await
         .map(|_| ())
@@ -1118,7 +1118,7 @@ impl TestDsl for TestWorkerExecutor {
             AgentUpdateMode::Automatic,
             target_revision,
             disable_wakeup,
-            Caller::anonymous(),
+            self.requester(),
         )
         .await
         .map(|_| ())
@@ -1136,7 +1136,7 @@ impl TestDsl for TestWorkerExecutor {
             AgentUpdateMode::Manual,
             target_revision,
             disable_wakeup,
-            Caller::anonymous(),
+            self.requester(),
         )
         .await
         .map(|_| ())
@@ -1287,7 +1287,7 @@ impl TestDsl for TestWorkerExecutor {
                 idempotency_key: Some((*idempotency_key).into()),
                 environment_id: Some(agent_id.environment_id.into()),
                 auth_ctx: Some(self.auth_ctx().into()),
-                caller: Some(Caller::anonymous().into()),
+                caller: Some(self.requester().into()),
                 expected_fingerprint: None,
             })
             .await?

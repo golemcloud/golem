@@ -77,6 +77,17 @@ const (
 	OwnerKindOplogProcessor        = oplogwit.OwnerKindOplogProcessor
 )
 
+// ControlAction is what an accepted management control asked for. Its cases are the
+// ControlAction constants, for a switch on ControlAction.Tag().
+type ControlAction = oplogwit.ControlAction
+
+const (
+	ControlActionInterrupt        = oplogwit.ControlActionInterrupt
+	ControlActionSimulateCrash    = oplogwit.ControlActionSimulateCrash
+	ControlActionResume           = oplogwit.ControlActionResume
+	ControlActionCancelInvocation = oplogwit.ControlActionCancelInvocation
+)
+
 // The parameters of the commonly inspected cases.
 type (
 	CreateParameters                  = oplogwit.CreateParameters
@@ -85,6 +96,8 @@ type (
 	AgentInvocationFinishedParameters = oplogwit.AgentInvocationFinishedParameters
 	AgentInvocationFailedParameters   = oplogwit.AgentInvocationFailedParameters
 	AgentInvocationSettledParameters  = oplogwit.AgentInvocationSettledParameters
+	ControlParameters                 = oplogwit.ControlParameters
+	RevertParameters                  = oplogwit.RevertParameters
 	ErrorParameters                   = oplogwit.ErrorParameters
 	LogParameters                     = oplogwit.LogParameters
 	// Timestamp is the time of an entry: seconds and nanoseconds since the epoch.

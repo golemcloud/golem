@@ -193,6 +193,15 @@ impl AuthCtx {
         )))
     }
 
+    /// The caller of a request that an account token authenticated, as the actor: the acting
+    /// account in both roles. Under admin impersonation this is the admin, not the target account.
+    pub fn acting_caller(&self, issuer: impl Into<String>) -> Caller {
+        Caller::entry(Principal::Account(account_principal(
+            issuer,
+            self.actor_account_id(),
+        )))
+    }
+
     /// The decision request of `operation` for a request that an account token authenticated:
     /// the acting account asks, on the authority of the access account. Under admin impersonation
     /// the admin asks and the target account's cards decide; otherwise both are the same account.
@@ -202,12 +211,9 @@ impl AuthCtx {
         operation: Operation,
     ) -> AuthorizationRequest {
         let issuer = issuer.into();
-        let acting = account_principal(issuer.clone(), self.actor_account_id());
-        AuthorizationRequest::new(Caller::entry(Principal::Account(acting)), operation)
-            .on_authority_of(Principal::Account(account_principal(
-                issuer,
-                self.account_id(),
-            )))
+        AuthorizationRequest::new(self.acting_caller(issuer.clone()), operation).on_authority_of(
+            Principal::Account(account_principal(issuer, self.account_id())),
+        )
     }
 }
 

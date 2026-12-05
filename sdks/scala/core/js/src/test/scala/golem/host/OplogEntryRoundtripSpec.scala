@@ -750,17 +750,20 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
             pluginName = "my-plugin",
             pluginVersion = "1.0",
             parameters = js.Array(js.Tuple2("key", "val"))
-          )
+          ),
+          requester = callerJs
         )
       )
       val parsed = OplogEntry.fromJs(raw)
-      val p      = parsed.asInstanceOf[OplogEntry.ActivatePlugin].params.plugin
+      val params = parsed.asInstanceOf[OplogEntry.ActivatePlugin].params
+      val p      = params.plugin
       assertTrue(
         parsed.isInstanceOf[OplogEntry.ActivatePlugin],
         p.installationId == new java.util.UUID(0L, 1L),
         p.installationName == "first",
         p.name == "my-plugin",
-        p.parameters == Map("key" -> "val")
+        p.parameters == Map("key" -> "val"),
+        params.requester == expectedCaller
       )
     },
     test("DeactivatePlugin from dynamic") {
@@ -776,11 +779,15 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
             pluginName = "my-plugin",
             pluginVersion = "2.0",
             parameters = js.Array[js.Any]()
-          )
+          ),
+          requester = callerJs
         )
       )
       val parsed = OplogEntry.fromJs(raw)
-      assertTrue(parsed.isInstanceOf[OplogEntry.DeactivatePlugin])
+      assertTrue(
+        parsed.isInstanceOf[OplogEntry.DeactivatePlugin],
+        parsed.asInstanceOf[OplogEntry.DeactivatePlugin].params.requester == expectedCaller
+      )
     },
     test("Revert from dynamic") {
       val raw = wrapEntry(
@@ -788,7 +795,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         js.Dynamic.literal(
           timestamp = ts(),
           droppedRegion = js.Dynamic.literal(start = js.BigInt("0"), end = js.BigInt("10")),
-          restoredRevision = js.BigInt("3")
+          restoredRevision = js.BigInt("3"),
+          requester = callerJs
         )
       )
       val parsed = OplogEntry.fromJs(raw)
@@ -797,7 +805,31 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         parsed.isInstanceOf[OplogEntry.Revert],
         r.params.start == BigInt(0),
         r.params.end == BigInt(10),
-        r.params.restoredRevision == BigInt(3)
+        r.params.restoredRevision == BigInt(3),
+        r.params.requester == expectedCaller
+      )
+    },
+    test("Control from dynamic, for every action") {
+      def control(action: js.Any): OplogEntry =
+        OplogEntry.fromJs(
+          wrapEntry("control", js.Dynamic.literal(timestamp = ts(), requester = callerJs, action = action))
+        )
+      val parsed = List(
+        control(js.Dynamic.literal(tag = "interrupt")),
+        control(js.Dynamic.literal(tag = "simulate-crash")),
+        control(js.Dynamic.literal(tag = "resume", `val` = true)),
+        control(js.Dynamic.literal(tag = "resume", `val` = false)),
+        control(js.Dynamic.literal(tag = "cancel-invocation", `val` = invocationUuidJs))
+      ).map(_.asInstanceOf[OplogEntry.Control].params)
+      assertTrue(
+        parsed.map(_.action) == List(
+          ControlAction.Interrupt,
+          ControlAction.SimulateCrash,
+          ControlAction.Resume(force = true),
+          ControlAction.Resume(force = false),
+          ControlAction.CancelInvocation(invocationUuid)
+        ),
+        parsed.forall(_.requester == expectedCaller)
       )
     },
     test("FailedUpdate with details from dynamic") {

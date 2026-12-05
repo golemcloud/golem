@@ -1136,9 +1136,9 @@ mod tests {
     use golem_rust::bindings::golem::api::oplog::{
         EnvironmentId, LocalSpanData, OplogErrorKind, OplogPayload, OplogRegion,
         RawAgentInvocationSettledParameters, RawCreateResourceParameters, RawErrorParameters,
-        RawInvocationRequestOperation, RawInvocationWalletPin, RawSpanClosedParameters,
-        ResourceTypeId, RevertParameters, SpanLink, Timestamp, WalletVersionToken, WorkerError,
-        WrappedFunctionType,
+        RawInvocationRequestOperation, RawInvocationWalletPin, RawRevertParameters,
+        RawSpanClosedParameters, ResourceTypeId, SpanLink, Timestamp, WalletVersionToken,
+        WorkerError, WrappedFunctionType,
     };
     use golem_rust::schema::wit::wire::{AccountId, AgentId, Uuid};
     use golem_rust::wasip3::clocks::system_clock::Instant;
@@ -1615,10 +1615,11 @@ mod tests {
     }
 
     fn revert_original_start() -> OplogEntry {
-        OplogEntry::Revert(RevertParameters {
+        OplogEntry::Revert(RawRevertParameters {
             timestamp: instant(19, 0),
             dropped_region: OplogRegion { start: 1, end: 1 },
             restored_revision: 0,
+            requester: Vec::new(),
         })
     }
 
@@ -2078,10 +2079,11 @@ mod tests {
                 start("internal", Some(opening("outside"))),
                 start("internal", Some(opening("left-edge"))),
                 start("internal", Some(opening("right-edge"))),
-                OplogEntry::Revert(RevertParameters {
+                OplogEntry::Revert(RawRevertParameters {
                     timestamp: instant(12, 0),
                     dropped_region: OplogRegion { start: 40, end: 41 },
                     restored_revision: 0,
+                    requester: Vec::new(),
                 }),
             ],
         );
@@ -2110,10 +2112,11 @@ mod tests {
                     span_started: Some(opening("reverted")),
                     denial: None,
                 }),
-                OplogEntry::Revert(RevertParameters {
+                OplogEntry::Revert(RawRevertParameters {
                     timestamp: instant(12, 0),
                     dropped_region: OplogRegion { start: 40, end: 40 },
                     restored_revision: 0,
+                    requester: Vec::new(),
                 }),
             ],
         );

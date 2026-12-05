@@ -22,7 +22,7 @@
 //! under test, as the real worker service does when it routes a call to the executor that owns
 //! the agent.
 //!
-//! It emulates `DeliverCardTransfer`, `ResumeWorker` and the invocation session
+//! It emulates `DeliverCardTransfer`, `ResumeWorker`, `RevertWorker` and the invocation session
 //! `InvokeAgentSession`. With [`WorkerServiceOptions::component_owner`], it also emulates
 //! `PrepareWorker` and `ForkWorker`, and fills the owner into the start of a session: the calls
 //! that the executor sends through the worker service when the target agent lives on another
@@ -55,7 +55,7 @@ use golem_api_grpc::proto::golem::worker::v1::{
     ProcessOplogEntriesResponse, ResumeWorkerRequest, ResumeWorkerResponse, RevertWorkerRequest,
     RevertWorkerResponse, UpdateWorkerRequest, UpdateWorkerResponse, WorkerExecutionError,
     agent_error, deliver_card_transfer_response, fork_worker_response, launch_new_worker_response,
-    resume_worker_response,
+    resume_worker_response, revert_worker_response,
 };
 use golem_api_grpc::proto::golem::worker::{
     InvocationRequest, InvocationResponse, invocation_request, invocation_response,
@@ -386,7 +386,7 @@ impl Handler {
                 force: request.force,
                 environment_id: request.environment_id,
                 auth_ctx: request.auth_ctx,
-                caller: Some(crate::callers::anonymous().into()),
+                caller: request.caller,
                 expected_fingerprint: None,
             })
             .await
@@ -467,6 +467,32 @@ impl Handler {
                 Err(executor_failure(error))
             }
             None => Err(no_result("prepare_worker")),
+        }
+    }
+
+    async fn revert(&self, request: RevertWorkerRequest) -> Result<(), AgentError> {
+        let response = self
+            .executor()
+            .await?
+            .client
+            .revert_worker(executor::RevertWorkerRequest {
+                agent_id: request.agent_id,
+                target: request.target,
+                environment_id: request.environment_id,
+                auth_ctx: request.auth_ctx,
+                caller: request.caller,
+                resolved_revert: request.resolved_revert,
+                expected_fingerprint: None,
+            })
+            .await
+            .map_err(transport_error)?
+            .into_inner();
+        match response.result {
+            Some(executor::revert_worker_response::Result::Success(_)) => Ok(()),
+            Some(executor::revert_worker_response::Result::Failure(error)) => {
+                Err(executor_failure(error))
+            }
+            None => Err(no_result("revert_worker")),
         }
     }
 
@@ -634,9 +660,15 @@ impl WorkerService for Handler {
 
     async fn revert_worker(
         &self,
-        _request: Request<RevertWorkerRequest>,
+        request: Request<RevertWorkerRequest>,
     ) -> Result<Response<RevertWorkerResponse>, Status> {
-        unimplemented("RevertWorker")
+        let result = match self.revert(request.into_inner()).await {
+            Ok(()) => revert_worker_response::Result::Success(Empty {}),
+            Err(error) => revert_worker_response::Result::Error(error),
+        };
+        Ok(Response::new(RevertWorkerResponse {
+            result: Some(result),
+        }))
     }
 
     async fn complete_promise(

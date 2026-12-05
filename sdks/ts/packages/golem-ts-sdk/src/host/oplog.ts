@@ -97,6 +97,8 @@ export type LogParameters = OplogTypes.LogParameters;
 export type ActivatePluginParameters = OplogTypes.ActivatePluginParameters;
 export type DeactivatePluginParameters = OplogTypes.DeactivatePluginParameters;
 export type RevertParameters = OplogTypes.RevertParameters;
+export type ControlAction = OplogTypes.ControlAction;
+export type ControlParameters = OplogTypes.ControlParameters;
 export type CancelPendingInvocationParameters = OplogTypes.CancelPendingInvocationParameters;
 export type SpanKind = OplogTypes.SpanKind;
 export type SpanOutcome = OplogTypes.SpanOutcome;
@@ -147,6 +149,8 @@ export type RawCreateResourceParameters = OplogTypes.RawCreateResourceParameters
 export type RawDropResourceParameters = OplogTypes.RawDropResourceParameters;
 export type RawActivatePluginParameters = OplogTypes.RawActivatePluginParameters;
 export type RawDeactivatePluginParameters = OplogTypes.RawDeactivatePluginParameters;
+export type RawRevertParameters = OplogTypes.RawRevertParameters;
+export type RawControlParameters = OplogTypes.RawControlParameters;
 export type RawBeginRemoteTransactionParameters = OplogTypes.RawBeginRemoteTransactionParameters;
 export type RawSnapshotParameters = OplogTypes.RawSnapshotParameters;
 export type RawOplogProcessorCheckpointParameters =
@@ -225,7 +229,8 @@ export type PublicOplogEntry =
   | { tag: 'span-closed'; val: SpanClosedParameters }
   | { tag: 'filesystem-ordering-point'; val: FilesystemOrderingPointParameters }
   | { tag: 'secret-stand-in-created'; val: SecretStandInCreatedParameters }
-  | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters };
+  | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters }
+  | { tag: 'control'; val: ControlParameters };
 
 /** A public oplog entry with what executed it: the agent itself, or an entity inside it. */
 export type AttributedPublicOplogEntry = {

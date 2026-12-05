@@ -37,30 +37,31 @@ use crate::model::oplog::public_oplog_entry::{
     CancelPendingInvocationParams, CancelledParams, CardDerivedParams, CardExpiredParams,
     CardInstalledParams, CardRevokedCascadeParams, CardRevokedParams, CardTransferConfirmedParams,
     CardTransferStartedParams, CardTransferredParams, CommittedRemoteTransactionParams,
-    CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams, EndParams,
-    ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
-    InterruptedParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
-    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams,
-    RestartParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
-    SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams,
-    SuccessfulUpdateParams, SuspendParams,
+    ControlParams, CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams,
+    EndParams, ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams,
+    GrowMemoryParams, InterruptedParams, LogParams, PendingAgentInvocationParams,
+    PendingUpdateParams, PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams,
+    RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
+    RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
+    SnapshotParams, SpanClosedParams, StartParams, SuccessfulUpdateParams, SuspendParams,
 };
 use crate::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
-    AgentMethodInvocationParameters, AgentResourceId, DurableFunctionType, DurableInvocationId,
-    FilesystemSnapshotName, JsonSnapshotData, LogLevel, MultipartPartData, MultipartSnapshotData,
-    MultipartSnapshotPart, OmittedOplogEntry, OplogEntry, OplogErrorKind, OplogPayload,
-    PluginInstallationDescription, PublicAgentEntity, PublicAgentEntityKind, PublicAgentInvocation,
-    PublicAgentInvocationResult, PublicAttribute, PublicAttributeValue, PublicDurableFunctionType,
-    PublicEntityCallMode, PublicEntityInvocation, PublicEntityInvocationContext,
-    PublicEntityInvocationOperation, PublicFailedSnapshotAssistedUpdateDetails,
-    PublicLocalSpanData, PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
-    PublicOplogPageEntry, PublicQueuedCardEvent, PublicSnapshotAssistedUpdateDetails,
-    PublicSnapshotData, PublicSpanAttributes, PublicSpanData, PublicSpanFinished, PublicSpanKind,
-    PublicSpanLink, PublicSpanOutcome, PublicSpanStarted, PublicToolInvocationOperation,
+    AgentMethodInvocationParameters, AgentResourceId, CancelInvocationControl, ControlAction,
+    DurableFunctionType, DurableInvocationId, FilesystemSnapshotName, JsonSnapshotData, LogLevel,
+    MultipartPartData, MultipartSnapshotData, MultipartSnapshotPart, OmittedOplogEntry, OplogEntry,
+    OplogErrorKind, OplogPayload, PluginInstallationDescription, PublicAgentEntity,
+    PublicAgentEntityKind, PublicAgentInvocation, PublicAgentInvocationResult, PublicAttribute,
+    PublicAttributeValue, PublicDurableFunctionType, PublicEntityCallMode, PublicEntityInvocation,
+    PublicEntityInvocationContext, PublicEntityInvocationOperation,
+    PublicFailedSnapshotAssistedUpdateDetails, PublicLocalSpanData, PublicOplogEntry,
+    PublicOplogEntryAttribution, PublicOplogEntryWithIndex, PublicOplogPageEntry,
+    PublicQueuedCardEvent, PublicSnapshotAssistedUpdateDetails, PublicSnapshotData,
+    PublicSpanAttributes, PublicSpanData, PublicSpanFinished, PublicSpanKind, PublicSpanLink,
+    PublicSpanOutcome, PublicSpanStarted, PublicToolInvocationOperation,
     PublicTypedAgentConfigEntry, PublicUpdateDescription, QueuedCardEvent, RawSnapshotData,
-    SaveSnapshotParameters, SnapshotBasedUpdateParameters, StringAttributeValue, UpdateDescription,
-    UpdateFailureClass,
+    ResumeControl, SaveSnapshotParameters, SnapshotBasedUpdateParameters, StringAttributeValue,
+    UpdateDescription, UpdateFailureClass,
 };
 use crate::model::regions::OplogRegion;
 use crate::model::{
@@ -2690,6 +2691,7 @@ fn activate_plugin_serialization_poem_serde_equivalence() {
             plugin_version: "1.0.0".to_string(),
             parameters: BTreeMap::from_iter(vec![("key".to_string(), "value".to_string())]),
         },
+        requester: PublicCaller::new(&sample_caller(), ClaimVisibility::Hidden),
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -2708,6 +2710,7 @@ fn deactivate_plugin_serialization_poem_serde_equivalence() {
             plugin_version: "2.0.0".to_string(),
             parameters: BTreeMap::new(),
         },
+        requester: PublicCaller::new(&sample_caller(), ClaimVisibility::Hidden),
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -2723,6 +2726,7 @@ fn revert_serialization_poem_serde_equivalence() {
             end: OplogIndex::from_u64(10),
         },
         restored_revision: ComponentRevision::new(3).unwrap(),
+        requester: PublicCaller::new(&sample_caller(), ClaimVisibility::Hidden),
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -4043,6 +4047,7 @@ mod scope_projection {
                         end: idx(11),
                     },
                     ComponentRevision::INITIAL,
+                    Box::new(crate::base_model::caller::Caller::anonymous()),
                 ),
             ),
             (
@@ -4819,4 +4824,353 @@ fn oplog_search_matches_the_requester_pair_but_never_claims() {
             }
         }
     }
+}
+
+fn control_actions() -> Vec<ControlAction> {
+    vec![
+        ControlAction::Interrupt(Empty {}),
+        ControlAction::SimulateCrash(Empty {}),
+        ControlAction::Resume(ResumeControl { force: false }),
+        ControlAction::Resume(ResumeControl { force: true }),
+        ControlAction::CancelInvocation(CancelInvocationControl {
+            invocation_id: Uuid::from_u128(0xc1).into(),
+        }),
+        ControlAction::CancelInvocation(CancelInvocationControl {
+            invocation_id: Uuid::from_u128(0xc2).into(),
+        }),
+    ]
+}
+
+fn plugin_description() -> PluginInstallationDescription {
+    PluginInstallationDescription {
+        installation_id: PluginInstallationId(Uuid::from_u128(0x91)),
+        installation_name: "my-installation".to_string(),
+        plugin_priority: PluginPriority(1),
+        plugin_name: "my-plugin".to_string(),
+        plugin_version: "1.0.0".to_string(),
+        parameters: BTreeMap::new(),
+    }
+}
+
+/// Every raw entry that records the requester of a control: one `Control` for each action, and
+/// the `Revert`, `ActivatePlugin` and `DeactivatePlugin` effects.
+fn raw_control_records(requester: &Caller) -> Vec<OplogEntry> {
+    let timestamp = Timestamp::from(3_000);
+    let requester = Box::new(requester.clone());
+    let mut entries: Vec<OplogEntry> = control_actions()
+        .into_iter()
+        .map(|action| OplogEntry::Control {
+            timestamp,
+            requester: requester.clone(),
+            action,
+        })
+        .collect();
+    entries.extend([
+        OplogEntry::Revert {
+            timestamp,
+            dropped_region: OplogRegion {
+                start: OplogIndex::from_u64(5),
+                end: OplogIndex::from_u64(9),
+            },
+            restored_revision: ComponentRevision::new(4).unwrap(),
+            requester: requester.clone(),
+        },
+        OplogEntry::ActivatePlugin {
+            timestamp,
+            installation_id: plugin_description().installation_id,
+            requester: requester.clone(),
+        },
+        OplogEntry::DeactivatePlugin {
+            timestamp,
+            installation_id: plugin_description().installation_id,
+            requester,
+        },
+    ]);
+    entries
+}
+
+/// The public forms of [`raw_control_records`].
+fn public_control_records(requester: &PublicCaller) -> Vec<PublicOplogEntry> {
+    let timestamp = Timestamp::from(3_000);
+    let mut entries: Vec<PublicOplogEntry> = control_actions()
+        .into_iter()
+        .map(|action| {
+            PublicOplogEntry::Control(ControlParams {
+                timestamp,
+                requester: requester.clone(),
+                action,
+            })
+        })
+        .collect();
+    entries.extend([
+        PublicOplogEntry::Revert(RevertParams {
+            timestamp,
+            dropped_region: OplogRegion {
+                start: OplogIndex::from_u64(5),
+                end: OplogIndex::from_u64(9),
+            },
+            restored_revision: ComponentRevision::new(4).unwrap(),
+            requester: requester.clone(),
+        }),
+        PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
+            timestamp,
+            plugin: plugin_description(),
+            requester: requester.clone(),
+        }),
+        PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
+            timestamp,
+            plugin: plugin_description(),
+            requester: requester.clone(),
+        }),
+    ]);
+    entries
+}
+
+fn control_requester_of(entry: &OplogEntry) -> &Caller {
+    match entry {
+        OplogEntry::Control { requester, .. }
+        | OplogEntry::Revert { requester, .. }
+        | OplogEntry::ActivatePlugin { requester, .. }
+        | OplogEntry::DeactivatePlugin { requester, .. } => requester.as_ref(),
+        other => panic!("expected a control record, got {other:?}"),
+    }
+}
+
+/// The records of a control keep their requester (both roles, the tokens and the exact claims)
+/// and their parameters through the binary codec and the raw protobuf, and their public forms
+/// through JSON and the public protobuf, with claims only when they are shown. A protobuf
+/// message without its requester does not decode.
+#[test]
+fn control_records_round_trip_the_requester() {
+    use golem_api_grpc::proto::golem::worker::{
+        OplogEntry as PublicProtoEntry, RawOplogEntry, oplog_entry, raw_oplog_entry,
+    };
+
+    let requester = sample_caller();
+    assert!(!requester.original.equals(&requester.immediate));
+    for entry in raw_control_records(&requester) {
+        let bytes = crate::serialization::serialize(&entry).unwrap();
+        let binary = crate::serialization::deserialize::<OplogEntry>(&bytes).unwrap();
+        assert_eq!(binary, entry);
+        assert_eq!(control_requester_of(&binary), &requester);
+        assert_eq!(
+            original_claims_json(control_requester_of(&binary)),
+            original_claims_json(&requester)
+        );
+
+        let proto: RawOplogEntry = entry.clone().try_into().unwrap();
+        let decoded = OplogEntry::try_from(proto.clone()).unwrap();
+        assert_eq!(decoded, entry);
+        assert_eq!(
+            original_claims_json(control_requester_of(&decoded)),
+            original_claims_json(&requester)
+        );
+
+        let mut without = proto;
+        match without.entry.as_mut() {
+            Some(raw_oplog_entry::Entry::Control(params)) => params.requester = None,
+            Some(raw_oplog_entry::Entry::Revert(params)) => params.requester = None,
+            Some(raw_oplog_entry::Entry::ActivatePlugin(params)) => params.requester = None,
+            Some(raw_oplog_entry::Entry::DeactivatePlugin(params)) => params.requester = None,
+            other => panic!("expected a raw control record, got {other:?}"),
+        }
+        assert!(OplogEntry::try_from(without).is_err(), "{entry:?}");
+    }
+
+    for claims in [ClaimVisibility::Hidden, ClaimVisibility::Shown] {
+        let public_requester = PublicCaller::new(&requester, claims);
+        assert_eq!(
+            public_requester.original.claims().is_some(),
+            claims.is_shown()
+        );
+        for public in public_control_records(&public_requester) {
+            if !claims.is_shown() {
+                assert_eq!(
+                    serde_json::from_str::<PublicOplogEntry>(&public.to_json_string()).unwrap(),
+                    public
+                );
+            }
+            assert_eq!(
+                serde_json::from_str::<PublicOplogEntry>(&serde_json::to_string(&public).unwrap())
+                    .unwrap(),
+                public
+            );
+
+            let proto: PublicProtoEntry = public.clone().try_into().unwrap();
+            assert_eq!(PublicOplogEntry::try_from(proto.clone()).unwrap(), public);
+
+            let mut without = proto;
+            match without.entry.as_mut() {
+                Some(oplog_entry::Entry::Control(params)) => params.requester = None,
+                Some(oplog_entry::Entry::Revert(params)) => params.requester = None,
+                Some(oplog_entry::Entry::ActivatePlugin(params)) => params.requester = None,
+                Some(oplog_entry::Entry::DeactivatePlugin(params)) => params.requester = None,
+                other => panic!("expected a public control record, got {other:?}"),
+            }
+            assert!(PublicOplogEntry::try_from(without).is_err(), "{public:?}");
+        }
+    }
+}
+
+fn user_named(subject: &str) -> Principal {
+    Principal::User(UserPrincipal {
+        pair: Pair::new("http://test-idp.com", subject),
+        claims: Claims::from_json(
+            r#"{"email":"secretmarker@mail.example","groups":["auditors"]}"#.to_string(),
+        )
+        .unwrap(),
+        authenticated_at: Timestamp::from(1_000),
+    })
+}
+
+/// An oplog search finds the records of a control by each role of their requester, never by the
+/// other role and never by claims. `action:` scopes a search to the action of a `Control`, and
+/// `requester:/.+/` selects exactly the controls and the update admissions.
+#[test]
+fn oplog_search_finds_control_records_by_each_role_of_their_requester() {
+    let first = PublicCaller::new(
+        &Caller {
+            original: user_named("alpha"),
+            immediate: user_named("bravo"),
+            tokens: Vec::new(),
+        },
+        ClaimVisibility::Shown,
+    );
+    let second = PublicCaller::new(
+        &Caller {
+            original: user_named("charlie"),
+            immediate: user_named("delta"),
+            tokens: Vec::new(),
+        },
+        ClaimVisibility::Shown,
+    );
+    for (requester, original, immediate, other_original) in [
+        (&first, "alpha", "bravo", "charlie"),
+        (&second, "charlie", "delta", "alpha"),
+    ] {
+        for entry in public_control_records(requester) {
+            for query in [
+                format!("requester.original:{original}"),
+                format!("requester.immediate:{immediate}"),
+                format!("original:{original}"),
+                format!("immediate:{immediate}"),
+                format!("requester:{immediate}"),
+                "requester:/.+/".to_string(),
+            ] {
+                assert!(
+                    entry.matches(&Query::parse(&query).unwrap()),
+                    "{query} must match {entry:?}"
+                );
+            }
+            for query in [
+                format!("requester.original:{immediate}"),
+                format!("requester.immediate:{original}"),
+                format!("requester.original:{other_original}"),
+                "secretmarker".to_string(),
+                "requester:auditors".to_string(),
+                "caller:alpha".to_string(),
+            ] {
+                assert!(
+                    !entry.matches(&Query::parse(&query).unwrap()),
+                    "{query} must not match {entry:?}"
+                );
+            }
+        }
+    }
+
+    let control = |action: ControlAction| {
+        PublicOplogEntry::Control(ControlParams {
+            timestamp: Timestamp::from(3_000),
+            requester: first.clone(),
+            action,
+        })
+    };
+    let interrupted = PublicOplogEntry::Interrupted(InterruptedParams {
+        timestamp: Timestamp::from(3_000),
+    });
+    let cancelled = PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
+        timestamp: Timestamp::from(3_000),
+        invocation_id: Uuid::from_u128(0xc1).into(),
+    });
+    for (query, matching) in [
+        (
+            "action:interrupt",
+            control(ControlAction::Interrupt(Empty {})),
+        ),
+        (
+            "action:simulate-crash",
+            control(ControlAction::SimulateCrash(Empty {})),
+        ),
+        (
+            "action:resume",
+            control(ControlAction::Resume(ResumeControl { force: true })),
+        ),
+        (
+            "action:cancel-invocation",
+            control(ControlAction::CancelInvocation(CancelInvocationControl {
+                invocation_id: Uuid::from_u128(0xc1).into(),
+            })),
+        ),
+    ] {
+        let query = Query::parse(query).unwrap();
+        assert!(
+            matching.matches(&query),
+            "{query:?} must match {matching:?}"
+        );
+        for other in control_actions()
+            .into_iter()
+            .map(control)
+            .filter(|other| std::mem::discriminant(other) == std::mem::discriminant(&matching))
+            .filter(|other| match (other, &matching) {
+                (PublicOplogEntry::Control(a), PublicOplogEntry::Control(b)) => {
+                    a.action.name() != b.action.name()
+                }
+                _ => false,
+            })
+            .chain([interrupted.clone(), cancelled.clone()])
+        {
+            assert!(!other.matches(&query), "{query:?} must not match {other:?}");
+        }
+    }
+
+    let caller = PublicCaller::new(&Caller::entry(user_named("alpha")), ClaimVisibility::Shown);
+    let mut oplog: Vec<PublicOplogEntry> = public_invocations_with_caller(caller.clone())
+        .into_iter()
+        .map(|invocation| {
+            PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+                timestamp: Timestamp::from(2_000),
+                not_before: None,
+                invocation,
+            })
+        })
+        .collect();
+    oplog.extend([interrupted, cancelled]);
+    let admissions = vec![
+        PublicOplogEntry::PendingUpdate(PendingUpdateParams {
+            timestamp: Timestamp::from(2_000),
+            target_revision: ComponentRevision::new(3).unwrap(),
+            description: PublicUpdateDescription::Automatic(Empty {}),
+            update_attempt_index: OplogIndex::from_u64(4),
+            requester: caller.clone(),
+        }),
+        PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            timestamp: Timestamp::from(2_000),
+            not_before: None,
+            invocation: PublicAgentInvocation::ManualUpdate(
+                crate::model::oplog::ManualUpdateParameters {
+                    target_revision: ComponentRevision::new(3).unwrap(),
+                    requester: caller,
+                },
+            ),
+        }),
+    ];
+    let mut expected = public_control_records(&first);
+    expected.extend(admissions);
+    oplog.extend(expected.clone());
+    let query = Query::parse("requester:/.+/").unwrap();
+    let selected: Vec<PublicOplogEntry> = oplog
+        .into_iter()
+        .filter(|entry| entry.matches(&query))
+        .collect();
+    assert_eq!(selected, expected);
 }

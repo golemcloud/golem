@@ -1232,7 +1232,7 @@ async fn a_withdrawal_written_again_keeps_the_starters_authority(
             .schedule_invocation(invocation(other_key), due)
             .await?;
         assert_eq!(
-            worker.cancel_invocation(other_key).await?,
+            worker.cancel_invocation(other_key, None).await?,
             CancelInvocationOutcome::Withdrawn
         );
     }

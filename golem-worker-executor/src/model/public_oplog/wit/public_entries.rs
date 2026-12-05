@@ -268,10 +268,12 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     ActivatePlugin { record ActivatePluginParams => ActivatePluginParameters {
         timestamp: timestamp.into(),
         plugin: plugin.into(),
+        requester: public_caller_to_wit(requester),
     } }
     DeactivatePlugin { record DeactivatePluginParams => DeactivatePluginParameters {
         timestamp: timestamp.into(),
         plugin: plugin.into(),
+        requester: public_caller_to_wit(requester),
     } }
     Revert { record RevertParams => RevertParameters {
         timestamp: timestamp.into(),
@@ -280,6 +282,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
             end: dropped_region.end.into(),
         },
         restored_revision: restored_revision.get(),
+        requester: public_caller_to_wit(requester),
     } }
     CancelPendingInvocation { record CancelPendingInvocationParams => CancelPendingInvocationParameters {
         timestamp: timestamp.into(),
@@ -458,6 +461,11 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     SecretStandInCreated { record SecretStandInCreatedParams => SecretStandInCreatedParameters {
         timestamp: timestamp.into(),
         secret: secret,
+    } }
+    Control { record ControlParams => ControlParameters {
+        timestamp: timestamp.into(),
+        requester: public_caller_to_wit(requester),
+        action: control_action_to_wit(action),
     } }
 });
 

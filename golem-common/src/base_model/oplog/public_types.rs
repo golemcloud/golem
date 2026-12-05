@@ -654,6 +654,65 @@ pub enum PublicDurableFunctionType {
     WriteRemote(Empty),
 }
 
+/// What a management control that a `Control` entry records asked for. The entry records an
+/// accepted request; the effect is recorded by the entries that follow it (`Interrupted`,
+/// `Resumed`, `CancelPendingInvocation`), or by a restart for a simulated crash.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, Deserialize)]
+#[cfg_attr(
+    feature = "full",
+    derive(desert_rust::BinaryCodec, poem_openapi::Union)
+)]
+#[cfg_attr(feature = "full", oai(discriminator_name = "type", one_of = true))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(tag = "type")]
+pub enum ControlAction {
+    /// Interrupt the agent
+    Interrupt(Empty),
+    /// Restart the agent as after a crash
+    SimulateCrash(Empty),
+    /// Resume the agent
+    Resume(ResumeControl),
+    /// Cancel a pending invocation
+    CancelInvocation(CancelInvocationControl),
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, Deserialize)]
+#[cfg_attr(
+    feature = "full",
+    derive(desert_rust::BinaryCodec, poem_openapi::Object)
+)]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeControl {
+    /// Whether the resume was forced past a failed or exited previous invocation
+    pub force: bool,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, Deserialize)]
+#[cfg_attr(
+    feature = "full",
+    derive(desert_rust::BinaryCodec, poem_openapi::Object)
+)]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(rename_all = "camelCase")]
+pub struct CancelInvocationControl {
+    pub invocation_id: InvocationId,
+}
+
+impl ControlAction {
+    /// The action as the commands and the oplog search spell it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Interrupt(_) => "interrupt",
+            Self::SimulateCrash(_) => "simulate-crash",
+            Self::Resume(_) => "resume",
+            Self::CancelInvocation(_) => "cancel-invocation",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "full",

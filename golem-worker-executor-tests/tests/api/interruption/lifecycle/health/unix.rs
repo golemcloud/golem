@@ -259,7 +259,11 @@ async fn native_failed_cleanup(
         worker.await_ready_to_process_commands().await.unwrap_err(),
         error
     );
+    // A management resume of the shell whose cleanup failed is refused, and records nothing.
+    let before_resume = raw_history(&worker).await?.entries.len();
+    assert!(executor.resume(&owned, false).await.is_err());
     let history = raw_history(&worker).await?;
+    assert_eq!(history.entries.len(), before_resume);
     assert_eq!(history.suspends(), 1);
     assert!(!history.entries.values().any(|entry| matches!(
         entry,

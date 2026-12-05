@@ -76,7 +76,11 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
         | OplogEntry::PendingAgentInvocation { payload, .. } => {
             update_inline(payload, remove_claims_from_invocation)
         }
-        OplogEntry::PendingUpdate { requester, .. } => Ok(requester.remove_claims()),
+        OplogEntry::PendingUpdate { requester, .. }
+        | OplogEntry::Control { requester, .. }
+        | OplogEntry::Revert { requester, .. }
+        | OplogEntry::ActivatePlugin { requester, .. }
+        | OplogEntry::DeactivatePlugin { requester, .. } => Ok(requester.remove_claims()),
         OplogEntry::OplogProcessorCheckpoint { delivery, .. } => Ok(delivery.take().is_some()),
         OplogEntry::SecretStandInCreated { mapping, .. } => {
             mapping.redact_stand_in();
@@ -102,9 +106,6 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
         | OplogEntry::Log { .. }
         | OplogEntry::Restart { .. }
         | OplogEntry::Resumed { .. }
-        | OplogEntry::ActivatePlugin { .. }
-        | OplogEntry::DeactivatePlugin { .. }
-        | OplogEntry::Revert { .. }
         | OplogEntry::CancelPendingInvocation { .. }
         | OplogEntry::BeginRemoteTransaction { .. }
         | OplogEntry::PreCommitRemoteTransaction { .. }

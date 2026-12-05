@@ -406,21 +406,46 @@ object OplogApi {
     traceContext: Option[LogTraceContext]
   )
 
+  /** A plugin activation. The requester is who asked for it. */
   final case class ActivatePluginParameters(
     timestamp: ContextApi.DateTime,
-    plugin: PluginInstallationDescription
+    plugin: PluginInstallationDescription,
+    requester: PublicCaller
   )
 
+  /** A plugin deactivation. The requester is who asked for it. */
   final case class DeactivatePluginParameters(
     timestamp: ContextApi.DateTime,
-    plugin: PluginInstallationDescription
+    plugin: PluginInstallationDescription,
+    requester: PublicCaller
   )
 
+  /** A revert of the region from `start` to `end`. The requester is who asked for it. */
   final case class RevertParameters(
     timestamp: ContextApi.DateTime,
     start: OplogIndex,
     end: OplogIndex,
-    restoredRevision: BigInt
+    restoredRevision: BigInt,
+    requester: PublicCaller
+  )
+
+  /** What an accepted management control asked for. */
+  sealed trait ControlAction extends Product with Serializable
+  object ControlAction {
+    case object Interrupt                                extends ControlAction
+    case object SimulateCrash                            extends ControlAction
+    final case class Resume(force: Boolean)              extends ControlAction
+    final case class CancelInvocation(invocationId: UUID) extends ControlAction
+  }
+
+  /**
+   * An accepted management control and who requested it. The entries that
+   * follow it record its effect.
+   */
+  final case class ControlParameters(
+    timestamp: ContextApi.DateTime,
+    requester: PublicCaller,
+    action: ControlAction
   )
 
   final case class CancelPendingInvocationParameters(
@@ -593,6 +618,9 @@ object OplogApi {
     final case class OplogProcessorCheckpoint(params: OplogProcessorCheckpointParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
+    final case class Control(params: ControlParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
     final case class Start(params: StartParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
@@ -759,7 +787,8 @@ object OplogApi {
               lastBatchStart = BigInt(cp.lastBatchStart.toString)
             )
           )
-        case other =>
+        case "control" => Control(parseControlParameters(v.asInstanceOf[JsControlParameters]))
+        case other     =>
           throw new IllegalArgumentException(s"Unknown oplog entry tag: $other")
       }
     }
@@ -1263,13 +1292,15 @@ object OplogApi {
   private def parseActivatePluginParameters(raw: JsActivatePluginParameters): ActivatePluginParameters =
     ActivatePluginParameters(
       timestamp = parseDateTime(raw.timestamp),
-      plugin = parsePluginInstallationDescription(raw.plugin)
+      plugin = parsePluginInstallationDescription(raw.plugin),
+      requester = parsePublicCaller(raw.requester)
     )
 
   private def parseDeactivatePluginParameters(raw: JsDeactivatePluginParameters): DeactivatePluginParameters =
     DeactivatePluginParameters(
       timestamp = parseDateTime(raw.timestamp),
-      plugin = parsePluginInstallationDescription(raw.plugin)
+      plugin = parsePluginInstallationDescription(raw.plugin),
+      requester = parsePublicCaller(raw.requester)
     )
 
   private def parseRevertParameters(raw: JsRevertParameters): RevertParameters =
@@ -1277,8 +1308,29 @@ object OplogApi {
       timestamp = parseDateTime(raw.timestamp),
       start = BigInt(raw.droppedRegion.start.toString),
       end = BigInt(raw.droppedRegion.end.toString),
-      restoredRevision = BigInt(raw.restoredRevision.toString)
+      restoredRevision = BigInt(raw.restoredRevision.toString),
+      requester = parsePublicCaller(raw.requester)
     )
+
+  private def parseControlParameters(raw: JsControlParameters): ControlParameters = {
+    val action = raw.action.tag match {
+      case "interrupt"      => ControlAction.Interrupt
+      case "simulate-crash" => ControlAction.SimulateCrash
+      case "resume"         =>
+        ControlAction.Resume(raw.action.asInstanceOf[JsControlActionWithValue].value.asInstanceOf[Boolean])
+      case "cancel-invocation" =>
+        ControlAction.CancelInvocation(
+          JsUuid.toUuid(raw.action.asInstanceOf[JsControlActionWithValue].value.asInstanceOf[JsUuid])
+        )
+      case other =>
+        throw new IllegalArgumentException(s"Unknown ControlAction tag: $other")
+    }
+    ControlParameters(
+      timestamp = parseDateTime(raw.timestamp),
+      requester = parsePublicCaller(raw.requester),
+      action = action
+    )
+  }
 
   private def parseCancelPendingInvocationParameters(
     raw: JsCancelPendingInvocationParameters

@@ -8288,7 +8288,11 @@ async fn reverted_completion_marker_can_be_replaced_and_reconstructed() {
                 };
                 let suffix = [
                     old_marker.clone(),
-                    OplogEntry::revert(dropped_region.clone(), ComponentRevision::INITIAL),
+                    OplogEntry::revert(
+                        dropped_region.clone(),
+                        ComponentRevision::INITIAL,
+                        Box::new(golem_common::model::caller::Caller::anonymous()),
+                    ),
                     if delivered {
                         delivered_for(2)
                     } else {

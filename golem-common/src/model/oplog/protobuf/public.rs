@@ -49,12 +49,12 @@ use crate::model::oplog::public_oplog_entry::{
     CardExpiredParams, CardInstallFailedParams, CardInstalledParams, CardRevokedCascadeParams,
     CardRevokedParams, CardTransferConfirmedParams, CardTransferStartedParams,
     CardTransferredParams, CommittedRemoteTransactionParams, CompletionDeliveredParams,
-    CompletionDiscardedParams, CreateParams, CreateResourceParams, DeactivatePluginParams,
-    DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams,
-    FilesystemOrderingPointParams, GrowMemoryParams, HostStreamFrameParams, InterruptedParams,
-    LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
-    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RecoverySucceededParams,
-    RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
+    CompletionDiscardedParams, ControlParams, CreateParams, CreateResourceParams,
+    DeactivatePluginParams, DropResourceParams, EndParams, ErrorParams, ExitedParams,
+    FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams, HostStreamFrameParams,
+    InterruptedParams, LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams,
+    PendingUpdateParams, PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams,
+    RecoverySucceededParams, RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
     RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
     SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams, StreamRegisteredParams,
     StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams, SuspendParams,
@@ -505,6 +505,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                 Ok(PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
                     timestamp: activate.timestamp.ok_or("Missing timestamp field")?.into(),
                     plugin: activate.plugin.ok_or("Missing plugin field")?.try_into()?,
+                    requester: activate
+                        .requester
+                        .ok_or("Missing requester field")?
+                        .try_into()?,
                 }))
             }
             oplog_entry::Entry::DeactivatePlugin(deactivate) => {
@@ -517,6 +521,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         .plugin
                         .ok_or("Missing plugin field")?
                         .try_into()?,
+                    requester: deactivate
+                        .requester
+                        .ok_or("Missing requester field")?
+                        .try_into()?,
                 }))
             }
             oplog_entry::Entry::Revert(revert) => Ok(PublicOplogEntry::Revert(RevertParams {
@@ -526,6 +534,18 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     end: OplogIndex::from_u64(revert.end),
                 },
                 restored_revision: revert.restored_revision.try_into()?,
+                requester: revert
+                    .requester
+                    .ok_or("Missing requester field")?
+                    .try_into()?,
+            })),
+            oplog_entry::Entry::Control(control) => Ok(PublicOplogEntry::Control(ControlParams {
+                timestamp: control.timestamp.ok_or("Missing timestamp field")?.into(),
+                requester: control
+                    .requester
+                    .ok_or("Missing requester field")?
+                    .try_into()?,
+                action: control_action_from_proto(control.action)?,
             })),
             oplog_entry::Entry::CancelInvocation(cancel) => Ok(
                 PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
@@ -1256,6 +1276,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::ActivatePluginParameters {
                             timestamp: Some(activate.timestamp.into()),
                             plugin: Some(activate.plugin.into()),
+                            requester: Some(activate.requester.into()),
                         },
                     )),
                 }
@@ -1266,6 +1287,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::DeactivatePluginParameters {
                             timestamp: Some(deactivate.timestamp.into()),
                             plugin: Some(deactivate.plugin.into()),
+                            requester: Some(deactivate.requester.into()),
                         },
                     )),
                 }
@@ -1277,6 +1299,16 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         start: revert.dropped_region.start.0,
                         end: revert.dropped_region.end.0,
                         restored_revision: revert.restored_revision.into(),
+                        requester: Some(revert.requester.into()),
+                    },
+                )),
+            },
+            PublicOplogEntry::Control(control) => golem_api_grpc::proto::golem::worker::OplogEntry {
+                entry: Some(oplog_entry::Entry::Control(
+                    golem_api_grpc::proto::golem::worker::ControlParameters {
+                        timestamp: Some(control.timestamp.into()),
+                        requester: Some(control.requester.into()),
+                        action: Some(control_action_to_proto(&control.action)),
                     },
                 )),
             },
@@ -2284,19 +2316,19 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             PublicOplogEntry::Resumed(p) => Ok(OplogEntry::Resumed {
                 timestamp: p.timestamp,
             }),
-            PublicOplogEntry::ActivatePlugin(p) => Ok(OplogEntry::ActivatePlugin {
-                timestamp: p.timestamp,
-                installation_id: p.plugin.installation_id,
-            }),
-            PublicOplogEntry::DeactivatePlugin(p) => Ok(OplogEntry::DeactivatePlugin {
-                timestamp: p.timestamp,
-                installation_id: p.plugin.installation_id,
-            }),
-            PublicOplogEntry::Revert(p) => Ok(OplogEntry::Revert {
-                timestamp: p.timestamp,
-                dropped_region: p.dropped_region,
-                restored_revision: p.restored_revision,
-            }),
+            // The public form of a requester has no tokens to rebuild the recorded caller from.
+            PublicOplogEntry::ActivatePlugin(_) => {
+                Err("Cannot convert ActivatePlugin from public to raw oplog entry".to_string())
+            }
+            PublicOplogEntry::DeactivatePlugin(_) => {
+                Err("Cannot convert DeactivatePlugin from public to raw oplog entry".to_string())
+            }
+            PublicOplogEntry::Revert(_) => {
+                Err("Cannot convert Revert from public to raw oplog entry".to_string())
+            }
+            PublicOplogEntry::Control(_) => {
+                Err("Cannot convert Control from public to raw oplog entry".to_string())
+            }
             PublicOplogEntry::CancelPendingInvocation(p) => {
                 Ok(OplogEntry::CancelPendingInvocation {
                     timestamp: p.timestamp,
@@ -2545,4 +2577,44 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             }
         }.map(Self::Other)
     }
+}
+
+/// The protobuf form of a control's action, which the raw and the public entries share.
+pub(super) fn control_action_to_proto(
+    action: &crate::model::oplog::ControlAction,
+) -> golem_api_grpc::proto::golem::worker::ControlAction {
+    use crate::model::oplog::ControlAction;
+    use golem_api_grpc::proto::golem::worker::control_action::Action;
+    golem_api_grpc::proto::golem::worker::ControlAction {
+        action: Some(match action {
+            ControlAction::Interrupt(_) => Action::Interrupt(Default::default()),
+            ControlAction::SimulateCrash(_) => Action::SimulateCrash(Default::default()),
+            ControlAction::Resume(resume) => Action::ResumeForce(resume.force),
+            ControlAction::CancelInvocation(cancel) => {
+                Action::CancelInvocation(cancel.invocation_id.into())
+            }
+        }),
+    }
+}
+
+pub(super) fn control_action_from_proto(
+    action: Option<golem_api_grpc::proto::golem::worker::ControlAction>,
+) -> Result<crate::model::oplog::ControlAction, String> {
+    use crate::model::oplog::{CancelInvocationControl, ControlAction, ResumeControl};
+    use golem_api_grpc::proto::golem::worker::control_action::Action;
+    Ok(
+        match action
+            .and_then(|action| action.action)
+            .ok_or("Missing action field")?
+        {
+            Action::Interrupt(_) => ControlAction::Interrupt(Empty {}),
+            Action::SimulateCrash(_) => ControlAction::SimulateCrash(Empty {}),
+            Action::ResumeForce(force) => ControlAction::Resume(ResumeControl { force }),
+            Action::CancelInvocation(invocation_id) => {
+                ControlAction::CancelInvocation(CancelInvocationControl {
+                    invocation_id: invocation_id.into(),
+                })
+            }
+        },
+    )
 }

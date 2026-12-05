@@ -1300,6 +1300,17 @@ async fn an_interrupt_during_the_drain_keeps_the_result(
     agents
         .assert_executed_once(&executor, "add_after_release")
         .await?;
+    // The interrupt's record sits between the result and the settlement, and replay passes it.
+    let actions = executor
+        .stored_oplog(&agents.worker_id.agent_id)
+        .await
+        .into_iter()
+        .filter_map(|entry| match entry {
+            golem_common::model::oplog::OplogEntry::Control { action, .. } => Some(action.name()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actions, vec!["interrupt", "resume"]);
 
     drop(executor);
     Ok(())

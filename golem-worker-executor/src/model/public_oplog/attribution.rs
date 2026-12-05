@@ -330,6 +330,7 @@ impl<'a> PublicOplogAttributionResolver<'a> {
             | OplogEntry::ActivatePlugin { .. }
             | OplogEntry::DeactivatePlugin { .. }
             | OplogEntry::Revert { .. }
+            | OplogEntry::Control { .. }
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }

@@ -86,6 +86,7 @@ message RawOplogEntry {
     RawMemorySizeReconciledParameters memory_size_reconciled = 71;
     RawFilesystemOrderingPointParameters filesystem_ordering_point = 74;
     RawSecretStandInCreatedParameters secret_stand_in_created = 75;
+    RawControlParameters control = 76;
   }
 }
 
@@ -471,15 +472,28 @@ message RawLogParameters {
 
 message RawActivatePluginParameters {
   golem.component.PluginInstallationId installation_id = 1;
+  // Who requested the activation. Required.
+  golem.component.Caller requester = 2;
 }
 
 message RawDeactivatePluginParameters {
   golem.component.PluginInstallationId installation_id = 1;
+  // Who requested the deactivation. Required.
+  golem.component.Caller requester = 2;
 }
 
 message RawRevertParameters {
   RawOplogRegion dropped_region = 1;
   uint64 restored_revision = 2;
+  // Who requested the revert. Required.
+  golem.component.Caller requester = 3;
+}
+
+// An accepted management control and who requested it.
+message RawControlParameters {
+  // Required.
+  golem.component.Caller requester = 1;
+  ControlAction action = 2;
 }
 
 message RawCancelPendingInvocationParameters {

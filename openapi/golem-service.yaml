@@ -20019,6 +20019,15 @@ components:
       required:
       - default
       - negatable
+    CancelInvocationControl:
+      title: CancelInvocationControl
+      type: object
+      properties:
+        invocationId:
+          type: string
+          format: uuid
+      required:
+      - invocationId
     Card:
       title: Card
       type: object
@@ -20521,6 +20530,72 @@ components:
         required:
         - kind
         - value
+    ControlAction:
+      description: |-
+        What a management control that a `Control` entry records asked for. The entry records an
+        accepted request; the effect is recorded by the entries that follow it (`Interrupted`,
+        `Resumed`, `CancelPendingInvocation`), or by a restart for a simulated crash.
+      discriminator:
+        propertyName: type
+        mapping:
+          Interrupt: '#/components/schemas/ControlAction_Empty'
+          SimulateCrash: '#/components/schemas/ControlAction_Empty'
+          Resume: '#/components/schemas/ControlAction_ResumeControl'
+          CancelInvocation: '#/components/schemas/ControlAction_CancelInvocationControl'
+      type: object
+      oneOf:
+      - $ref: '#/components/schemas/ControlAction_Empty'
+      - $ref: '#/components/schemas/ControlAction_Empty'
+      - $ref: '#/components/schemas/ControlAction_ResumeControl'
+      - $ref: '#/components/schemas/ControlAction_CancelInvocationControl'
+    ControlAction_CancelInvocationControl:
+      description: |-
+        What a management control that a `Control` entry records asked for. The entry records an
+        accepted request; the effect is recorded by the entries that follow it (`Interrupted`,
+        `Resumed`, `CancelPendingInvocation`), or by a restart for a simulated crash.
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: CancelInvocation
+            type: string
+            enum:
+            - CancelInvocation
+        required:
+        - type
+      - $ref: '#/components/schemas/CancelInvocationControl'
+    ControlAction_Empty:
+      description: |-
+        What a management control that a `Control` entry records asked for. The entry records an
+        accepted request; the effect is recorded by the entries that follow it (`Interrupted`,
+        `Resumed`, `CancelPendingInvocation`), or by a restart for a simulated crash.
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: SimulateCrash
+            type: string
+            enum:
+            - SimulateCrash
+        required:
+        - type
+      - $ref: '#/components/schemas/Empty'
+    ControlAction_ResumeControl:
+      description: |-
+        What a management control that a `Control` entry records asked for. The entry records an
+        accepted request; the effect is recorded by the entries that follow it (`Interrupted`,
+        `Resumed`, `CancelPendingInvocation`), or by a restart for a simulated crash.
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: Resume
+            type: string
+            enum:
+            - Resume
+        required:
+        - type
+      - $ref: '#/components/schemas/ResumeControl'
     CreateAgentRequest:
       title: CreateAgentRequest
       type: object
@@ -23584,6 +23659,7 @@ components:
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
           SecretStandInCreated: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
+          Control: '#/components/schemas/PublicOplogEntry_r#ControlParams'
       type: object
       oneOf:
       - $ref: '#/components/schemas/PublicOplogEntry_r#CreateParams'
@@ -23647,6 +23723,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#ControlParams'
     PublicOplogEntryAttribution:
       discriminator:
         propertyName: type
@@ -23960,6 +24037,18 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#CompletionDiscardedParams'
+    PublicOplogEntry_r#ControlParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: Control
+            type: string
+            enum:
+            - Control
+        required:
+        - type
+      - $ref: '#/components/schemas/r#ControlParams'
     PublicOplogEntry_r#CreateParams:
       allOf:
       - type: object
@@ -25646,6 +25735,15 @@ components:
             - nullable: true
         required:
         - tag
+    ResumeControl:
+      title: ResumeControl
+      type: object
+      properties:
+        force:
+          description: Whether the resume was forced past a failed or exited previous invocation
+          type: boolean
+      required:
+      - force
     ResumeResponse:
       title: ResumeResponse
       type: object
@@ -27796,9 +27894,12 @@ components:
           format: date-time
         plugin:
           $ref: '#/components/schemas/PluginInstallationDescription'
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
       required:
       - timestamp
       - plugin
+      - requester
     r#AgentInvocationFailedParams:
       title: r#AgentInvocationFailedParams
       type: object
@@ -28195,6 +28296,21 @@ components:
       required:
       - timestamp
       - startIndex
+    r#ControlParams:
+      title: r#ControlParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
+        action:
+          $ref: '#/components/schemas/ControlAction'
+      required:
+      - timestamp
+      - requester
+      - action
     r#CreateParams:
       title: r#CreateParams
       type: object
@@ -28291,9 +28407,12 @@ components:
           format: date-time
         plugin:
           $ref: '#/components/schemas/PluginInstallationDescription'
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
       required:
       - timestamp
       - plugin
+      - requester
     r#DropResourceParams:
       title: r#DropResourceParams
       type: object
@@ -28639,10 +28758,13 @@ components:
         restoredRevision:
           type: integer
           format: uint64
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
       required:
       - timestamp
       - droppedRegion
       - restoredRevision
+      - requester
     r#RolledBackRemoteTransactionParams:
       title: r#RolledBackRemoteTransactionParams
       type: object

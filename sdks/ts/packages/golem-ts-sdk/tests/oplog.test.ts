@@ -117,4 +117,59 @@ describe('oplog checkpoint enrichment', () => {
     ]);
     expect(attributed.entry.tag).toBe('suspend');
   });
+
+  it('keeps the action and both roles of the requester of a control and a revert', () => {
+    const environmentId = { uuid: { highBits: 0n, lowBits: 1n } };
+    const agentId = AgentId.parse('00000007-0000-8000-8000-000000000002');
+    const timestamp = { seconds: 1700000000n, nanoseconds: 0 };
+    const requester = {
+      original: {
+        tag: 'user' as const,
+        val: {
+          pair: { issuer: 'http://test-idp.com', subject: 'bob' },
+          authenticatedAt: timestamp,
+        },
+      },
+      immediate: {
+        tag: 'account' as const,
+        val: {
+          pair: { issuer: 'https://golem.example', subject: 'account:7' },
+          accountId: { uuid: { highBits: 0n, lowBits: 7n } },
+          authentication: 'api-token' as const,
+        },
+      },
+      tokens: [{ id: { highBits: 0n, lowBits: 8n }, maker: undefined }],
+    };
+    const invocationId = { highBits: 1n, lowBits: 2n };
+    const raw: RawPublicOplogEntry[] = [
+      { tag: 'control', val: { timestamp, requester, action: { tag: 'resume', val: true } } },
+      {
+        tag: 'control',
+        val: { timestamp, requester, action: { tag: 'cancel-invocation', val: invocationId } },
+      },
+      {
+        tag: 'revert',
+        val: { timestamp, droppedRegion: { start: 3n, end: 9n }, restoredRevision: 4n, requester },
+      },
+    ];
+    vi.mocked(rawEnrichOplogEntries).mockReturnValue(
+      raw.map((entry) => ({ attribution: { tag: 'agent' as const }, entry })),
+    );
+
+    const [resume, cancel, revert] = enrichOplogEntries(environmentId, agentId, [], 99n).map(
+      (attributed) => attributed.entry,
+    );
+    if (resume?.tag !== 'control' || cancel?.tag !== 'control' || revert?.tag !== 'revert') {
+      throw new Error('Expected two controls and a revert');
+    }
+    expect(resume.val.action).toEqual({ tag: 'resume', val: true });
+    expect(cancel.val.action).toEqual({ tag: 'cancel-invocation', val: invocationId });
+    for (const entry of [resume, cancel, revert]) {
+      expect(entry.val.requester.original.tag).toBe('user');
+      expect(entry.val.requester.immediate.tag).toBe('account');
+      expect(entry.val.requester).toEqual(requester);
+    }
+    expect(revert.val.droppedRegion).toEqual({ start: 3n, end: 9n });
+    expect(revert.val.restoredRevision).toBe(4n);
+  });
 });

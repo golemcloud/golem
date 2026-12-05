@@ -83,8 +83,9 @@ Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled
 | `GROW MEMORY` | Memory growth — shows size increase |
 | `CREATE RESOURCE` / `DROP RESOURCE` | Resource lifecycle — shows resource id |
 | `ENQUEUED UPDATE` / `SUCCESSFUL UPDATE` / `FAILED UPDATE` | Component update lifecycle |
-| `ACTIVATE PLUGIN` / `DEACTIVATE PLUGIN` | Plugin lifecycle — shows plugin name, version, priority |
-| `REVERT` | Oplog revert — shows target oplog index |
+| `ACTIVATE PLUGIN` / `DEACTIVATE PLUGIN` | Plugin lifecycle — shows plugin name, version, priority, and who requested it |
+| `REVERT` | Oplog revert — shows the dropped region and who requested it |
+| `CONTROL` | Accepted control (interrupt, simulate-crash, resume, cancel-invocation): a management request, or the delete of an HTTP route's Durable Streams session that cancels its queued invocation — shows the action and who requested it |
 | `CANCEL INVOCATION` | Cancelled pending invocation — shows idempotency key |
 | `BEGIN REMOTE TRANSACTION` / `COMMITTED REMOTE TRANSACTION` / `ROLLED BACK REMOTE TRANSACTION` | Remote transaction lifecycle |
 | `SNAPSHOT` | Snapshot data — shows mime type and data (JSON or binary size), and the filesystem snapshot name when the record has one |
@@ -113,6 +114,11 @@ golem agent oplog <AGENT_ID> --from 100
 Search for specific entries:
 ```shell
 golem agent oplog <AGENT_ID> --query "error"
+```
+
+Find every control and update request, with who requested it (`requester.original:<subject>` narrows it to one actor):
+```shell
+golem agent oplog <AGENT_ID> --query "requester:/.+/"
 ```
 
 Read a search page by page, passing back the `cursor` of each page until a page has none:

@@ -140,4 +140,6 @@ const (
 	// An ordering point of a filesystem operation took place at this point in the
 	// recorded execution
 	FilesystemOrderingPoint = oplogwit.PublicOplogEntryFilesystemOrderingPoint
+	// An accepted management control and who requested it
+	Control = oplogwit.PublicOplogEntryControl
 )

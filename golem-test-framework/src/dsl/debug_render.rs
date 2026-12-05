@@ -14,7 +14,8 @@
 
 use golem_common::base_model::oplog::PublicSnapshotData;
 use golem_common::model::oplog::{
-    PluginInstallationDescription, PublicAgentInvocation, PublicOplogEntry, PublicUpdateDescription,
+    ControlAction, PluginInstallationDescription, PublicAgentInvocation, PublicOplogEntry,
+    PublicUpdateDescription,
 };
 use golem_common::schema::TypedSchemaValue;
 use golem_common::schema::render::value_to_cli_text;
@@ -396,6 +397,7 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 params.plugin.plugin_priority,
             );
             log_plugin_description(&mut result, pad, &params.plugin);
+            write_requester(&mut result, pad, &params.requester);
         }
         PublicOplogEntry::DeactivatePlugin(params) => {
             let _ = writeln!(result, "DEACTIVATE PLUGIN");
@@ -406,6 +408,7 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 params.plugin.plugin_priority,
             );
             log_plugin_description(&mut result, pad, &params.plugin);
+            write_requester(&mut result, pad, &params.requester);
         }
         PublicOplogEntry::Revert(params) => {
             let _ = writeln!(result, "REVERT");
@@ -415,6 +418,22 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 "{pad}to oplog index:    {}",
                 params.dropped_region.start.previous(),
             );
+            write_requester(&mut result, pad, &params.requester);
+        }
+        PublicOplogEntry::Control(params) => {
+            let _ = writeln!(result, "CONTROL");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}action:            {}", params.action.name());
+            match &params.action {
+                ControlAction::Resume(resume) => {
+                    let _ = writeln!(result, "{pad}force:             {}", resume.force);
+                }
+                ControlAction::CancelInvocation(cancel) => {
+                    let _ = writeln!(result, "{pad}invocation id:     {}", cancel.invocation_id);
+                }
+                ControlAction::Interrupt(_) | ControlAction::SimulateCrash(_) => {}
+            }
+            write_requester(&mut result, pad, &params.requester);
         }
         PublicOplogEntry::CancelPendingInvocation(params) => {
             let _ = writeln!(result, "CANCEL INVOCATION");

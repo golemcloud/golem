@@ -16,7 +16,8 @@ pub use super::PublicOplogEntry;
 use crate::base_model::caller::PublicCaller;
 use crate::model::lucene::{LeafQuery, Query};
 use crate::model::oplog::{
-    PublicAgentInvocation, PublicAttribute, PublicAttributeValue, StringAttributeValue,
+    ControlAction, PublicAgentInvocation, PublicAttribute, PublicAttributeValue,
+    StringAttributeValue,
 };
 use crate::schema::graph::SchemaGraph;
 use crate::schema::schema_type::SchemaType;
@@ -77,8 +78,8 @@ impl PublicOplogEntry {
         Self::roles_match("caller", caller, query_path, query)
     }
 
-    /// Matches the requester of an update as [`Self::caller_match`] matches a caller, under the
-    /// fields `requester`, `original`, `immediate`, `requester.original` and
+    /// Matches the requester of an update or a control as [`Self::caller_match`] matches a
+    /// caller, under the fields `requester`, `original`, `immediate`, `requester.original` and
     /// `requester.immediate`.
     fn requester_match(requester: &PublicCaller, query_path: &[String], query: &LeafQuery) -> bool {
         Self::roles_match("requester", requester, query_path, query)
@@ -569,16 +570,38 @@ impl PublicOplogEntry {
             PublicOplogEntry::Resumed(_params) => {
                 Self::string_match("resumed", &[], query_path, query)
             }
-            PublicOplogEntry::ActivatePlugin(_params) => {
+            PublicOplogEntry::ActivatePlugin(params) => {
                 Self::string_match("activateplugin", &[], query_path, query)
                     || Self::string_match("activate-plugin", &[], query_path, query)
+                    || Self::requester_match(&params.requester, query_path, query)
             }
-            PublicOplogEntry::DeactivatePlugin(_params) => {
+            PublicOplogEntry::DeactivatePlugin(params) => {
                 Self::string_match("deactivateplugin", &[], query_path, query)
                     || Self::string_match("deactivate-plugin", &[], query_path, query)
+                    || Self::requester_match(&params.requester, query_path, query)
             }
-            PublicOplogEntry::Revert(_params) => {
+            PublicOplogEntry::Revert(params) => {
                 Self::string_match("revert", &[], query_path, query)
+                    || Self::requester_match(&params.requester, query_path, query)
+            }
+            PublicOplogEntry::Control(params) => {
+                Self::string_match("control", &[], query_path, query)
+                    || Self::string_match(
+                        params.action.name(),
+                        &["action".to_string()],
+                        query_path,
+                        query,
+                    )
+                    || match &params.action {
+                        ControlAction::CancelInvocation(cancel) => Self::string_match(
+                            &cancel.invocation_id.to_string(),
+                            &[],
+                            query_path,
+                            query,
+                        ),
+                        _ => false,
+                    }
+                    || Self::requester_match(&params.requester, query_path, query)
             }
             PublicOplogEntry::CancelPendingInvocation(params) => {
                 Self::string_match("cancel", &[], query_path, query)

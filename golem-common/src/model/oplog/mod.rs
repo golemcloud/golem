@@ -207,6 +207,7 @@ impl OplogEntry {
             | OplogEntry::ActivatePlugin { .. }
             | OplogEntry::DeactivatePlugin { .. }
             | OplogEntry::Revert { .. }
+            | OplogEntry::Control { .. }
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }
@@ -294,6 +295,7 @@ impl OplogEntry {
             | OplogEntry::Resumed { .. }
             | OplogEntry::ActivatePlugin { .. }
             | OplogEntry::DeactivatePlugin { .. }
+            | OplogEntry::Control { .. }
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }
@@ -435,6 +437,7 @@ impl OplogScopeProjection {
             | OplogEntry::ActivatePlugin { .. }
             | OplogEntry::DeactivatePlugin { .. }
             | OplogEntry::Revert { .. }
+            | OplogEntry::Control { .. }
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }

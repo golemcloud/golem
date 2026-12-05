@@ -343,12 +343,14 @@ before (value) {}
         installation_id: golem_common::base_model::component::PluginInstallationId(
             uuid::Uuid::from_u64_pair(params.installation_id.uuid.high_bits, params.installation_id.uuid.low_bits),
         ),
+        requester: Box::new(requester_from_wit(&params.requester)?),
     } }
     DeactivatePlugin { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         installation_id: golem_common::base_model::component::PluginInstallationId(
             uuid::Uuid::from_u64_pair(params.installation_id.uuid.high_bits, params.installation_id.uuid.low_bits),
         ),
+        requester: Box::new(requester_from_wit(&params.requester)?),
     } }
     Revert { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -360,6 +362,7 @@ before (value) {}
         .restored_revision
         .try_into()
         .map_err(|e: String| e)?,
+        requester: Box::new(requester_from_wit(&params.requester)?),
     } }
     CancelPendingInvocation { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -562,6 +565,11 @@ before (value) {}
     SecretStandInCreated { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         mapping: serde_json::from_slice(&params.mapping).map_err(|error| error.to_string())?,
+    } }
+    Control { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        requester: Box::new(requester_from_wit(&params.requester)?),
+        action: control_action_from_wit(params.action),
     } }
 });
 
@@ -816,18 +824,21 @@ before (value) {}
     ActivatePlugin { record () => RawActivatePluginParameters {
         timestamp: timestamp.into(),
         installation_id: installation_id.into(),
+        requester: requester_to_wit(&requester)?,
     } }
     DeactivatePlugin { record () => RawDeactivatePluginParameters {
         timestamp: timestamp.into(),
         installation_id: installation_id.into(),
+        requester: requester_to_wit(&requester)?,
     } }
-    Revert { record () => RevertParameters {
+    Revert { record () => RawRevertParameters {
         timestamp: timestamp.into(),
         dropped_region: oplog::OplogRegion {
             start: dropped_region.start.into(),
             end: dropped_region.end.into(),
         },
         restored_revision: restored_revision.get(),
+        requester: requester_to_wit(&requester)?,
     } }
     CancelPendingInvocation { record () => CancelPendingInvocationParameters {
         timestamp: timestamp.into(),
@@ -1029,5 +1040,10 @@ before (value) {}
     SecretStandInCreated { record () => RawSecretStandInCreatedParameters {
         timestamp: timestamp.into(),
         mapping: serde_json::to_vec(&mapping).map_err(|error| error.to_string())?,
+    } }
+    Control { record () => RawControlParameters {
+        timestamp: timestamp.into(),
+        requester: requester_to_wit(&requester)?,
+        action: control_action_to_wit(action),
     } }
 });

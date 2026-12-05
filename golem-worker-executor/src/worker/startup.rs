@@ -29,17 +29,44 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             *this.last_resume_request.lock().await = Timestamp::now_utc();
         }
 
-        let mut instance_guard = this.lock_non_stopping_worker().await;
-        if let Some(error) = this.monthly_cleanup_failure() {
+        let instance_guard = this.lock_non_stopping_worker().await;
+        Self::start_if_needed_locked(
+            &this,
+            instance_guard,
+            oom_retry_count,
+            existing_start_attempt,
+        )
+        .await
+    }
+    /// The refusals of a start that hold whatever work the agent has. A management resume checks
+    /// them before it records its `Control`, so a refused resume records nothing.
+    pub(in crate::worker) fn ensure_may_start(
+        &self,
+        lifecycle: &WorkerLifecycle,
+    ) -> Result<(), WorkerExecutorError> {
+        if let Some(error) = self.monthly_cleanup_failure() {
             return Err(error);
         }
-        instance_guard.ensure_not_deleting()?;
+        lifecycle.ensure_not_deleting()?;
         // A handle kept past a retired generation must not start it again: the start would take
         // permits, could append `Resumed` to an oplog the new owner now writes, and a failure in
         // it would publish, by agent id, to the waiters of the generation that replaced this one.
-        if this.owner_retirement_requested.is_cancelled() {
-            return Err(this.retirement_error());
+        if self.owner_retirement_requested.is_cancelled() {
+            return Err(self.retirement_error());
         }
+        Ok(())
+    }
+
+    /// The part of [`Self::start_if_needed_internal`] that runs while `instance_guard` holds the
+    /// instance lock, so a management resume can decide, record its `Control` and start in one
+    /// hold of the lock.
+    pub(in crate::worker) async fn start_if_needed_locked(
+        this: &Arc<Worker<Ctx>>,
+        mut instance_guard: tokio::sync::MutexGuard<'_, WorkerLifecycle>,
+        oom_retry_count: u32,
+        existing_start_attempt: Option<Uuid>,
+    ) -> Result<Option<Uuid>, WorkerExecutorError> {
+        this.ensure_may_start(&instance_guard)?;
         // Terminal standalone owners retain results, not executable pending work. A failed
         // primary startup can leave its accepted entry pending in scheduler and recovery indexes.
         if let Some(invocation_id) = this.standalone_invocation_id()

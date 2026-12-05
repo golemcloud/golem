@@ -19,8 +19,9 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use golem_common::model::Timestamp;
 use golem_common::model::caller::{PublicCaller, PublicPrincipal};
+use golem_common::model::oplog::ControlAction;
 use golem_common::model::oplog::public_oplog_entry::FailedUpdateParams;
-use golem_common::model::oplog::public_oplog_entry::PendingUpdateParams;
+use golem_common::model::oplog::public_oplog_entry::{ControlParams, PendingUpdateParams};
 use golem_common::model::oplog::{
     MultipartPartData, OmittedOplogEntry, PluginInstallationDescription, PublicAgentInvocation,
     PublicAgentInvocationResult, PublicEntityCallMode, PublicEntityInvocation,
@@ -763,6 +764,9 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.plugin.plugin_priority.0),
                 ));
                 log_plugin_description(pad, &params.plugin);
+                for line in render_requester_lines(pad, &params.requester) {
+                    logln(line);
+                }
             }
             PublicOplogEntry::DeactivatePlugin(params) => {
                 logln(format_message_highlight("DEACTIVATE PLUGIN"));
@@ -775,6 +779,9 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.plugin.plugin_priority.0),
                 ));
                 log_plugin_description(pad, &params.plugin);
+                for line in render_requester_lines(pad, &params.requester) {
+                    logln(line);
+                }
             }
             PublicOplogEntry::Revert(params) => {
                 logln(format_message_highlight("REVERT"));
@@ -790,6 +797,15 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}restored revision: {}",
                     format_id(&params.restored_revision),
                 ));
+                for line in render_requester_lines(pad, &params.requester) {
+                    logln(line);
+                }
+            }
+            PublicOplogEntry::Control(params) => {
+                logln(format_message_highlight("CONTROL"));
+                for line in render_control_lines(pad, params) {
+                    logln(line);
+                }
             }
             PublicOplogEntry::CancelPendingInvocation(params) => {
                 logln(format_message_highlight("CANCEL INVOCATION"));
@@ -1420,7 +1436,37 @@ fn render_pending_update_lines(pad: &str, params: &PendingUpdateParams) -> Vec<S
     lines
 }
 
-/// The requester of an update: the caller of the update request, with its role and token lines.
+/// The lines of a `Control` entry below its title: the action, its parameters, and who requested
+/// it.
+fn render_control_lines(pad: &str, params: &ControlParams) -> Vec<String> {
+    let mut lines = vec![
+        format!("{pad}at:                {}", format_id(&params.timestamp)),
+        format!(
+            "{pad}action:            {}",
+            format_id(params.action.name())
+        ),
+    ];
+    match &params.action {
+        ControlAction::Resume(resume) => {
+            lines.push(format!(
+                "{pad}force:             {}",
+                format_id(&resume.force)
+            ));
+        }
+        ControlAction::CancelInvocation(cancel) => {
+            lines.push(format!(
+                "{pad}invocation id:     {}",
+                format_id(&cancel.invocation_id)
+            ));
+        }
+        ControlAction::Interrupt(_) | ControlAction::SimulateCrash(_) => {}
+    }
+    lines.extend(render_requester_lines(pad, &params.requester));
+    lines
+}
+
+/// The requester of a control or an update: the caller of the request, with its role and token
+/// lines.
 fn render_requester_lines(pad: &str, requester: &PublicCaller) -> Vec<String> {
     let mut lines = vec![format!("{pad}requested by:")];
     lines.extend(render_caller_lines(&format!("{pad}  "), requester));
@@ -2457,6 +2503,61 @@ mod tests {
             rendered.contains(r#"      claims:            {"email":"bob@mail.example"}"#),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn control_renders_its_action_and_requester_under_requested_by() {
+        let invocation_id = golem_common::model::InvocationId::new();
+        let requester_lines = [
+            "    requested by:",
+            "      original caller:   user bob (http://test-idp.com)",
+            "      immediate caller:  agent Relay 00000007-0000-8000-8000-0000000000c0 (env 00000000-0000-0000-0000-0000000000e0)",
+            "      tokens:",
+            r#"        - 00000000-0000-0000-0000-0000000070c1 made by ("https://golem.example","account:1")"#,
+            "        - 00000000-0000-0000-0000-0000000070c2 (no maker)",
+        ];
+        let at = format!("    at:                {}", timestamp());
+        let invocation_line = format!("    invocation id:     {invocation_id}");
+        for (action, action_lines) in [
+            (
+                ControlAction::Interrupt(golem_schema::Empty {}),
+                vec!["    action:            interrupt".to_string()],
+            ),
+            (
+                ControlAction::SimulateCrash(golem_schema::Empty {}),
+                vec!["    action:            simulate-crash".to_string()],
+            ),
+            (
+                ControlAction::Resume(golem_common::model::oplog::ResumeControl { force: true }),
+                vec![
+                    "    action:            resume".to_string(),
+                    "    force:             true".to_string(),
+                ],
+            ),
+            (
+                ControlAction::CancelInvocation(
+                    golem_common::model::oplog::CancelInvocationControl { invocation_id },
+                ),
+                vec![
+                    "    action:            cancel-invocation".to_string(),
+                    invocation_line.clone(),
+                ],
+            ),
+        ] {
+            let params = ControlParams {
+                timestamp: timestamp(),
+                requester: caller(),
+                action,
+            };
+            let rendered =
+                strip_ansi_escapes::strip_str(render_control_lines("    ", &params).join("\n"));
+            let expected = std::iter::once(at.clone())
+                .chain(action_lines)
+                .chain(requester_lines.iter().map(|line| line.to_string()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(rendered, expected);
+        }
     }
 
     #[test]
