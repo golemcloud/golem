@@ -240,6 +240,58 @@ impl PageRead {
 
 #[test]
 #[timeout("120s")]
+async fn a_fresh_agent_reads_from_index_two_without_folding_from_create(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::configured(|config| config.agent_status_flush.enabled = false),
+    )
+    .await?;
+    let CounterFixture {
+        component,
+        agent_id,
+        ..
+    } = counter(&executor, &context, agent_counters, "fresh-revision-switch").await?;
+    executor
+        .wait_for_status(&agent_id, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let status = executor.attached_agent_status(&agent_id.agent_id).await?;
+    assert_eq!(
+        status.component_revision_switches,
+        [(OplogIndex::INITIAL, component.revision)]
+    );
+
+    let reads = executor.oplog_service_reads(&agent_id.agent_id).len();
+    let response = get_page(&executor, &agent_id, 2, Some(2), None, 1).await?;
+    let get_oplog_response::Result::Success(page) = response else {
+        anyhow::bail!("the read from index 2 failed: {response:?}");
+    };
+    let entries = page_entries(page);
+    assert!(matches!(
+        entries.as_slice(),
+        [PublicOplogPageEntry::Included(entry)] if entry.oplog_index == OplogIndex::INITIAL.next()
+    ));
+    // Identity lookup reads Create separately, through read_source. A full fold would use
+    // read_exact from index 1, which is recorded here.
+    let oplog_reads = executor.oplog_service_reads(&agent_id.agent_id);
+    assert!(
+        oplog_reads[reads..]
+            .iter()
+            .all(|(start, _)| *start > OplogIndex::INITIAL),
+        "the page read folded from Create: {:?}",
+        &oplog_reads[reads..]
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
 async fn oplog_starts_around_a_reverted_update_match_the_full_read_after_restart(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
