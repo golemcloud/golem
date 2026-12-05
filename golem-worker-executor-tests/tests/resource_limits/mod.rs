@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+test_r::tag_suite!(snapshots, group5);
 test_r::tag_suite!(stop_cause, group5);
 
+mod snapshots;
 mod stop_cause;
 
 use crate::Tracing;

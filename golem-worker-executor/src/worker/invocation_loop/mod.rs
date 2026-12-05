@@ -669,7 +669,6 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         filesystem_snapshot_slot: &self.filesystem_snapshot_slot,
                         last_periodic_attempt: &mut self.last_periodic_attempt,
                         last_state_change,
-                        invocations_since_snapshot: 0,
                         idle_snapshot_task: None,
                         filesystem_turn_used: false,
                         permit_state: &mut self.permit_state,
@@ -1246,7 +1245,6 @@ struct InnerInvocationLoop<'a, Ctx: WorkerCtx> {
     /// it: a periodic snapshot is needed only when it is after the automatic snapshot record that a
     /// start would select.
     last_state_change: Option<OplogIndex>,
-    invocations_since_snapshot: u64,
     idle_snapshot_task: Option<JoinHandle<()>>,
     filesystem_turn_used: bool,
     /// Mutable reference to the concurrent-agent permit held by the outer

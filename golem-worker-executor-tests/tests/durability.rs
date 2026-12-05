@@ -30,8 +30,8 @@ use golem_common::{agent_id, data_value, phantom_agent_id};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
-    start_with_snapshot_policy,
+    LastUniqueId, PrecompiledComponent, TestContext, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, start, start_with_snapshot_policy,
 };
 use pretty_assertions::assert_eq;
 use serde::Deserialize;
@@ -1613,6 +1613,188 @@ async fn automatic_snapshot_disabled(
         "Expected no snapshots with disabled policy"
     );
     Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("120s")]
+async fn automatic_snapshot_counts_across_residency_and_executor_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let policy = SnapshotPolicy::EveryNInvocation { count: 3 };
+    let executor = start_with_snapshot_policy(deps, &context, policy.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_id!("JsonSnapshotCounter", "every-third-across-restarts");
+    // Construction is the first completed invocation.
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+            if entries
+                .iter()
+                .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(10))
+        .await?;
+    executor
+        .interrupt_loaded_worker(
+            &worker_id,
+            golem_service_base::error::worker_executor::InterruptKind::Suspend(
+                golem_common::model::Timestamp::now_utc(),
+            ),
+        )
+        .await?;
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10))
+        .await?;
+    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while executor.worker_is_loaded(&owned_agent_id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    executor.resume(&worker_id, false).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        1
+    );
+    assert!(
+        !executor
+            .get_oplog(&worker_id, OplogIndex::INITIAL)
+            .await?
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
+    );
+
+    drop(executor);
+    let executor = start_with_snapshot_policy(deps, &context, policy.clone()).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        2
+    );
+    wait_for_automatic_snapshot(&executor, &worker_id).await?;
+
+    drop(executor);
+    let executor = start_with_snapshot_policy(deps, &context, policy).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        2
+    );
+    assert_snapshot_recovery_loaded(&mut events).await;
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("120s")]
+async fn unsuccessful_snapshot_retries_after_the_next_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_snapshot_policy(
+        deps,
+        &context,
+        SnapshotPolicy::EveryNInvocation { count: 2 },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_id!("SnapshotRetryCounter");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        1
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.recv().await {
+            if golem_test_framework::dsl::stdout_event_matching(
+                &event,
+                "snapshot deliberately skipped\n",
+            ) {
+                return;
+            }
+        }
+        panic!("worker event stream ended before the unsuccessful save");
+    })
+    .await?;
+    // The second completed invocation attempted a save, but the guest refused it.
+    assert!(
+        !executor
+            .get_oplog(&worker_id, OplogIndex::INITIAL)
+            .await?
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
+    );
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        2
+    );
+    // The third completion is not a multiple of N: it must retry the unsuccessful save.
+    wait_for_automatic_snapshot(&executor, &worker_id).await?;
+    Ok(())
+}
+
+async fn wait_for_automatic_snapshot(
+    executor: &TestWorkerExecutor,
+    worker: &AgentId,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let entries = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
+            let snapshots = entries
+                .iter()
+                .filter(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
+                .count();
+            if snapshots > 0 {
+                assert_eq!(snapshots, 1);
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("automatic snapshot was not persisted"))?
 }
 
 #[test]
