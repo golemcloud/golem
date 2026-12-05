@@ -57,6 +57,7 @@ service WorkerExecutor {
   rpc GetOplog(GetOplogRequest) returns (GetOplogResponse);
   rpc SearchOplog(SearchOplogRequest) returns (SearchOplogResponse);
   rpc GetOplogEntry(GetOplogEntryRequest) returns (stream GetOplogEntryResponse);
+  rpc GetAgentLog(GetAgentLogRequest) returns (GetAgentLogResponse);
   rpc ForkWorker(ForkWorkerRequest) returns (ForkWorkerResponse);
   rpc ResolveRevertLastInvocations(ResolveRevertLastInvocationsRequest) returns (ResolveRevertLastInvocationsResponse);
   rpc RevertWorker(RevertWorkerRequest) returns (RevertWorkerResponse);
@@ -492,6 +493,25 @@ message SearchOplogSuccessResponse {
   repeated golem.worker.OplogPageEntry entries = 1;
   optional golem.worker.OplogCursor next = 2;
   uint64 last_index = 5;
+}
+
+// Reads a page of the recorded output of an agent: the `Log` entries of its oplog (stdout, stderr
+// and `wasi:logging`), in oplog order. The read never loads the agent, so it also reads an
+// unloaded or failed agent.
+message GetAgentLogRequest {
+  golem.worker.AgentId agent_id = 1;
+  golem.common.EnvironmentId environment_id = 2;
+  golem.auth.AuthCtx auth_ctx = 3;
+  // Without a value, the read starts at the retained start of the oplog.
+  optional golem.worker.OplogCursor cursor = 4;
+  uint64 count = 5;
+}
+
+message GetAgentLogResponse {
+  oneof result {
+    SearchOplogSuccessResponse success = 1;
+    golem.worker.v1.WorkerExecutionError failure = 2;
+  }
 }
 
 message GetFileSystemNodeRequest {

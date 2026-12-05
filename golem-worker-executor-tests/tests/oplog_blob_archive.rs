@@ -52,6 +52,7 @@ const PAGE: u64 = 100;
 fn log_entry(message: &str) -> OplogEntry {
     OplogEntry::log(
         None,
+        None,
         LogLevel::Debug,
         "test".to_string(),
         message.to_string(),

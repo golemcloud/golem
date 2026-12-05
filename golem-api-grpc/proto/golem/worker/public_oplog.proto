@@ -866,6 +866,7 @@ message LogParameters {
   string context = 3;
   string message = 4;
   optional LogTraceContext trace_context = 5;
+  optional golem.common.UUID invocation_id = 6;
 }
 
 message LogTraceContext {

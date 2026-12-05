@@ -491,6 +491,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
             oplog_entry::Entry::Log(log) => Ok(PublicOplogEntry::Log(LogParams {
                 level: log.level().into(),
                 timestamp: log.timestamp.ok_or("Missing timestamp field")?.into(),
+                invocation_id: log.invocation_id.map(Into::into),
                 context: log.context,
                 message: log.message,
                 trace_context: log.trace_context.map(TryInto::try_into).transpose()?,
@@ -1229,6 +1230,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         context: log.context,
                         message: log.message,
                         trace_context: log.trace_context.map(Into::into),
+                        invocation_id: log.invocation_id.map(Into::into),
                     },
                 )),
             },
@@ -2273,6 +2275,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             PublicOplogEntry::Log(p) => Ok(OplogEntry::Log {
                 timestamp: p.timestamp,
                 parent_start_index: None,
+                invocation_id: p.invocation_id,
                 level: p.level,
                 context: p.context,
                 message: p.message,

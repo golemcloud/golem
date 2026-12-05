@@ -99,6 +99,7 @@ impl guest::Guest for Component {
                 COUNT.get()
             }
             "decline" => {
+                println!("declining the next snapshot");
                 DECLINE.set(true);
                 COUNT.get()
             }

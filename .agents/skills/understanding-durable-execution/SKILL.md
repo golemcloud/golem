@@ -2749,7 +2749,7 @@ source agent as immediate. A unit test (`only_entry_points_build_an_anonymous_ca
 `worker/invocation.rs`. These callers serve an existing-only card transfer, an invocation status
 lookup and a validation placeholder, respectively; none starts a constructor or guest invocation. The export functions take no
 `caller` parameter; the guest reads the caller from the host. Agent events (`StdOut`, `StdErr`, `Log`) carry the invocation UUID of the
-writing Store, including the constructor invocation ID for constructor output; component bootstrap and snapshot save/load output remain outside an invocation. `InvocationStarted`/`InvocationFinished` carry the key's `to_uuid()`.
+writing Store, including the constructor invocation ID for constructor output; component bootstrap and snapshot save/load output remain outside an invocation. The `Log` oplog entry records the same ID (`invocation_id`, set in `InternalWorkerEvent::as_oplog_entry`), and `None` for output outside an invocation. `InvocationStarted`/`InvocationFinished` carry the key's `to_uuid()`.
 
 ## Invocation attribution and per-invocation state
 

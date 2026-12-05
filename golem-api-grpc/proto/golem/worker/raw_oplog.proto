@@ -467,6 +467,7 @@ message RawLogParameters {
   string message = 3;
   optional uint64 parent_start_index = 4;
   optional LogTraceContext trace_context = 5;
+  optional golem.common.UUID invocation_id = 6;
 }
 
 message RawActivatePluginParameters {

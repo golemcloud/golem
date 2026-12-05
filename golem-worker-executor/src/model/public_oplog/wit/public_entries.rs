@@ -254,6 +254,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     } }
     Log { record LogParams => LogParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.map(|id| id.0.into()),
         level: level.into(),
         context: context,
         message: message,

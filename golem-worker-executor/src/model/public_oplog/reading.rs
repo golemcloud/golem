@@ -42,6 +42,33 @@ trait ChunkBuilder: OwnerStartAccess {
     }
 }
 
+/// Selects the entries of an oplog read.
+#[derive(Clone, Copy)]
+enum EntryFilter<'a> {
+    /// The entries that match a search query.
+    Query(&'a Query),
+    /// The recorded output of the agent: its `Log` entries.
+    Log,
+}
+
+impl EntryFilter<'_> {
+    /// Whether the read converts `entry` to its public form: a `Log` read skips every other entry
+    /// before it converts it.
+    fn reads(&self, entry: &OplogEntry) -> bool {
+        match self {
+            Self::Query(_) => true,
+            Self::Log => matches!(entry, OplogEntry::Log { .. }),
+        }
+    }
+
+    fn keeps(&self, entry: &PublicOplogEntry) -> bool {
+        match self {
+            Self::Query(query) => entry.matches(query),
+            Self::Log => true,
+        }
+    }
+}
+
 /// The chunk of a reader in the executor process, which gets every entry in full.
 struct InProcessChunk;
 
@@ -398,7 +425,7 @@ async fn read_public_oplog_chunk<B: ChunkBuilder>(
     initial_component_revision: ComponentRevision,
     initial_oplog_index: OplogIndex,
     count: usize,
-    filter: Option<&Query>,
+    filter: Option<EntryFilter<'_>>,
     claims: ClaimVisibility,
     builder: &mut B,
     pinned_plugins: &mut Option<Vec<InstalledPlugin>>,
@@ -452,7 +479,7 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
     initial_oplog_index: OplogIndex,
     last_index: OplogIndex,
     range: Option<OplogReadBatch>,
-    filter: Option<&Query>,
+    filter: Option<EntryFilter<'_>>,
     claims: ClaimVisibility,
     builder: &mut B,
     pinned_plugins: &mut Option<Vec<InstalledPlugin>>,
@@ -529,39 +556,41 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
             .specifies_component_revision()
             .unwrap_or(current_component_revision);
 
-        let attribution = attribution_resolver
-            .attribution_for_entry(index, &raw_entry, builder)
+        if filter.is_none_or(|filter| filter.reads(&raw_entry)) {
+            let attribution = attribution_resolver
+                .attribution_for_entry(index, &raw_entry, builder)
+                .await?;
+            let entry = PublicOplogEntry::from_enrichment_entry(
+                index,
+                raw_entry.into(),
+                oplog_service.clone(),
+                components.clone(),
+                owned_agent_id,
+                agent_mode,
+                owner_component_id,
+                owner_kind,
+                agent_type_name,
+                entry_component_revision,
+                claims,
+                pinned_plugins.as_deref(),
+                expected_request_window.as_ref(),
+            )
             .await?;
-        let entry = PublicOplogEntry::from_enrichment_entry(
-            index,
-            raw_entry.into(),
-            oplog_service.clone(),
-            components.clone(),
-            owned_agent_id,
-            agent_mode,
-            owner_component_id,
-            owner_kind,
-            agent_type_name,
-            entry_component_revision,
-            claims,
-            pinned_plugins.as_deref(),
-            expected_request_window.as_ref(),
-        )
-        .await?;
-        if filter.is_none_or(|query| entry.matches(query)) {
-            let entry = PublicOplogEntryWithIndex {
-                oplog_index: index,
-                attribution,
-                entry,
-            };
-            match builder
-                .admit(entry, entry_component_revision)
-                .map_err(WorkerExecutorError::unknown)?
-            {
-                Some(chunk_entry) => entries.push(chunk_entry),
-                None => {
-                    page_full = true;
-                    break;
+            if filter.is_none_or(|filter| filter.keeps(&entry)) {
+                let entry = PublicOplogEntryWithIndex {
+                    oplog_index: index,
+                    attribution,
+                    entry,
+                };
+                match builder
+                    .admit(entry, entry_component_revision)
+                    .map_err(WorkerExecutorError::unknown)?
+                {
+                    Some(chunk_entry) => entries.push(chunk_entry),
+                    None => {
+                        page_full = true;
+                        break;
+                    }
                 }
             }
         }
@@ -624,7 +653,7 @@ pub(crate) async fn search_public_oplog(
         initial_oplog_index,
         last_oplog_index,
         count,
-        query,
+        EntryFilter::Query(query),
         budget,
         claims,
         GuestChunk::new(window_start, count, access),
@@ -668,9 +697,57 @@ pub async fn search_public_oplog_page(
         initial_oplog_index,
         None,
         limits.count,
-        &query,
+        EntryFilter::Query(&query),
         budget,
         claims,
+        RemotePage::new(limits),
+    )
+    .await
+}
+
+/// The query text that the cursors of the recorded-output pages of [`get_public_log_page`] carry,
+/// so that an oplog read or a search refuses such a cursor, and a recorded-output read refuses
+/// theirs. No search has this query, because the query parser refuses the unclosed group.
+pub const LOG_PAGE_CURSOR_QUERY: &str = "(recorded-output";
+
+/// Reads a page of the recorded output of an agent for a remote reader: the `Log` entries of its
+/// oplog (stdout, stderr and `wasi:logging`), in oplog order, with the limits of
+/// `get_public_oplog_page`. Only the `Log` entries count against the limits. The read stops early
+/// when `budget` is spent. It reads only the oplog, so it never loads the agent.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_public_log_page(
+    component_service: Arc<dyn ComponentService>,
+    oplog_service: Arc<dyn OplogService>,
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    retention: OplogRetention,
+    owner_component_id: ComponentId,
+    owner_kind: OwnerKind,
+    agent_type_name: Option<&AgentTypeName>,
+    initial_component_revision: ComponentRevision,
+    initial_oplog_index: OplogIndex,
+    limits: PublicOplogPageLimits,
+    budget: ScanBudget,
+) -> Result<
+    PublicOplogSearchResult<golem_api_grpc::proto::golem::worker::OplogPageEntry>,
+    WorkerExecutorError,
+> {
+    search_public_oplog_with(
+        component_service,
+        oplog_service,
+        owned_agent_id,
+        agent_mode,
+        retention,
+        owner_component_id,
+        owner_kind,
+        agent_type_name,
+        initial_component_revision,
+        initial_oplog_index,
+        None,
+        limits.count,
+        EntryFilter::Log,
+        budget,
+        ClaimVisibility::Hidden,
         RemotePage::new(limits),
     )
     .await
@@ -696,7 +773,7 @@ async fn search_public_oplog_with<B: ChunkBuilder>(
     initial_oplog_index: OplogIndex,
     last_oplog_index: Option<OplogIndex>,
     count: usize,
-    query: &Query,
+    filter: EntryFilter<'_>,
     budget: ScanBudget,
     claims: ClaimVisibility,
     mut builder: B,
@@ -729,7 +806,7 @@ async fn search_public_oplog_with<B: ChunkBuilder>(
             current_component_revision,
             current_index,
             chunk_size,
-            Some(query),
+            Some(filter),
             claims,
             &mut builder,
             &mut pinned_plugins,

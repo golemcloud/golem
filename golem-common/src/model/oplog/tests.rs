@@ -252,6 +252,7 @@ fn log_trace_context_binary_and_raw_protobuf_roundtrip() {
 
     let entry = OplogEntry::Log {
         timestamp: Timestamp::now_utc().rounded(),
+        invocation_id: Some(crate::model::InvocationId::new()),
         parent_start_index: Some(OplogIndex::from_u64(7)),
         level: LogLevel::Info,
         context: "request".to_string(),
@@ -871,6 +872,7 @@ fn entity_attribution_raw_protobuf_roundtrip() {
         ),
         OplogEntry::Log {
             timestamp: Timestamp::now_utc().rounded(),
+            invocation_id: None,
             parent_start_index,
             level: LogLevel::Info,
             context: "entity".to_string(),
@@ -2318,6 +2320,7 @@ fn drop_resource_serialization_poem_serde_equivalence() {
 fn log_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::Log(LogParams {
         timestamp: Timestamp::now_utc().rounded(),
+        invocation_id: Some(crate::model::InvocationId::new()),
         level: LogLevel::Stderr,
         context: "test".to_string(),
         message: "test".to_string(),
@@ -3948,6 +3951,7 @@ mod scope_projection {
                 11,
                 OplogEntry::Log {
                     timestamp: Timestamp::now_utc(),
+                    invocation_id: None,
                     parent_start_index: Some(idx(10)),
                     level: LogLevel::Info,
                     context: "entity".to_string(),
@@ -3959,6 +3963,7 @@ mod scope_projection {
                 12,
                 OplogEntry::Log {
                     timestamp: Timestamp::now_utc(),
+                    invocation_id: None,
                     parent_start_index: None,
                     level: LogLevel::Info,
                     context: "owner".to_string(),

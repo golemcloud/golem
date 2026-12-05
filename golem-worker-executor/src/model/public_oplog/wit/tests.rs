@@ -743,8 +743,15 @@ fn log_conversions_keep_asymmetric_fields_and_omit_the_raw_parent() {
         trace_id: TraceId::from_string("11112222333344445555666677778888").unwrap(),
         span_id: SpanId::from_string("9999aaaabbbbcccc").unwrap(),
     };
+    let raw_invocation = golem_common::model::InvocationId(Uuid::from_u128(
+        0x0123_4567_89ab_cdef_0011_2233_4455_6677,
+    ));
+    let public_invocation = golem_common::model::InvocationId(Uuid::from_u128(
+        0x7766_5544_3322_1100_fedc_ba98_7654_3210,
+    ));
     let raw = OplogEntry::Log {
         timestamp,
+        invocation_id: Some(raw_invocation),
         parent_start_index: Some(OplogIndex::from_u64(37)),
         level: LogLevel::Warn,
         context: "raw context".to_string(),
@@ -759,6 +766,7 @@ fn log_conversions_keep_asymmetric_fields_and_omit_the_raw_parent() {
     assert!(matches!(raw.level, oplog::LogLevel::Warn));
     assert_eq!(raw.context, "raw context");
     assert_eq!(raw.message, "raw message");
+    assert_eq!(raw.invocation_id.map(Uuid::from), Some(raw_invocation.0));
     assert_eq!(
         raw.trace_context.as_ref().unwrap().trace_id,
         trace_context.trace_id.to_string()
@@ -770,6 +778,7 @@ fn log_conversions_keep_asymmetric_fields_and_omit_the_raw_parent() {
 
     let public = PublicOplogEntry::Log(LogParams {
         timestamp,
+        invocation_id: Some(public_invocation),
         level: LogLevel::Error,
         context: "public context".to_string(),
         message: "public message".to_string(),
@@ -784,10 +793,15 @@ fn log_conversions_keep_asymmetric_fields_and_omit_the_raw_parent() {
     assert!(matches!(public.level, oplog::LogLevel::Error));
     assert_eq!(public.context, "public context");
     assert_eq!(public.message, "public message");
+    assert_eq!(
+        public.invocation_id.map(Uuid::from),
+        Some(public_invocation.0)
+    );
 
     let decoded = golem_common::model::oplog::OplogEnrichmentEntry::try_from(
         oplog::OplogEntry::Log(oplog::LogParameters {
             timestamp: Timestamp::from(1_800_000_321_654).into(),
+            invocation_id: Some(raw_invocation.0.into()),
             level: oplog::LogLevel::Debug,
             context: "decoded context".to_string(),
             message: "decoded message".to_string(),
@@ -802,6 +816,7 @@ fn log_conversions_keep_asymmetric_fields_and_omit_the_raw_parent() {
         decoded,
         OplogEntry::Log {
             timestamp: Timestamp::from(1_800_000_321_654),
+            invocation_id: Some(raw_invocation),
             parent_start_index: None,
             level: LogLevel::Debug,
             context: "decoded context".to_string(),
@@ -851,6 +866,7 @@ fn timestamp_payload_conversions_and_trace_validation_keep_their_contract() {
     let error = golem_common::model::oplog::OplogEnrichmentEntry::try_from(oplog::OplogEntry::Log(
         oplog::LogParameters {
             timestamp: timestamp.into(),
+            invocation_id: None,
             level: oplog::LogLevel::Info,
             context: String::new(),
             message: String::new(),

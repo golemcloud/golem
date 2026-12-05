@@ -121,20 +121,26 @@ impl InternalWorkerEvent {
     pub fn as_oplog_entry(&self) -> Option<OplogEntry> {
         match self {
             Self::StdOut {
-                timestamp, bytes, ..
+                timestamp,
+                bytes,
+                invocation_id,
             } => Some(OplogEntry::Log {
                 timestamp: *timestamp,
                 parent_start_index: None,
+                invocation_id: *invocation_id,
                 level: oplog::LogLevel::Stdout,
                 context: String::new(),
                 message: String::from_utf8_lossy(bytes).to_string(),
                 trace_context: None,
             }),
             Self::StdErr {
-                timestamp, bytes, ..
+                timestamp,
+                bytes,
+                invocation_id,
             } => Some(OplogEntry::Log {
                 timestamp: *timestamp,
                 parent_start_index: None,
+                invocation_id: *invocation_id,
                 level: oplog::LogLevel::Stderr,
                 context: String::new(),
                 message: String::from_utf8_lossy(bytes).to_string(),
@@ -145,10 +151,11 @@ impl InternalWorkerEvent {
                 level,
                 context,
                 message,
-                ..
+                invocation_id,
             } => Some(OplogEntry::Log {
                 timestamp: *timestamp,
                 parent_start_index: None,
+                invocation_id: *invocation_id,
                 level: match level {
                     LogLevel::Trace => oplog::LogLevel::Trace,
                     LogLevel::Debug => oplog::LogLevel::Debug,

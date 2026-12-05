@@ -1231,6 +1231,7 @@ mod tests {
             &mut state,
             vec![OplogEntry::Log(LogParameters {
                 timestamp: instant(12, 0),
+                invocation_id: None,
                 level: LogLevel::Info,
                 context: "test".to_string(),
                 message: "correlated".to_string(),

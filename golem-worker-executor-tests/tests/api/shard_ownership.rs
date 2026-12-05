@@ -1716,3 +1716,46 @@ async fn wallet_read_answered_before_an_executor_shutdown_is_retried_elsewhere(
     );
     Ok(())
 }
+
+/// A recorded-output read on an executor that no longer owns the agent's shard is refused with a
+/// shard error, which makes worker-service reroute it. The read never loads the agent, so the
+/// ownership check is the only thing that keeps an executor from reading an oplog it gave up.
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn an_agent_log_read_is_refused_while_the_agents_shard_is_away(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let worker_id = executor
+        .start_agent(&component.id, agent_key!("GolemHostApi", "agent-log-shard"))
+        .await?;
+    executor.get_agent_log(&worker_id).await?;
+
+    revoke_shard_zero(&executor).await?;
+    let error = executor
+        .get_agent_log(&worker_id)
+        .await
+        .expect_err("an executor without the agent's shard must refuse the read");
+    assert!(
+        matches!(
+            error.downcast_ref::<WorkerExecutorError>(),
+            Some(
+                WorkerExecutorError::ShardingNotReady | WorkerExecutorError::InvalidShardId { .. }
+            )
+        ),
+        "the read must fail with a shard error, which reroutes it: {error:#}"
+    );
+
+    assign_shard_zero(&executor, 0).await?;
+    executor.get_agent_log(&worker_id).await?;
+    Ok(())
+}

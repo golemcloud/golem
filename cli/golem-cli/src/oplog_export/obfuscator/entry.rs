@@ -1477,11 +1477,16 @@ impl Walker<'_, '_> {
                 .build(),
             PublicOplogEntry::Log(LogParams {
                 timestamp: _,
+                invocation_id,
                 level,
                 context,
                 message,
                 trace_context,
             }) => Fields::new()
+                .opt(
+                    "invocationId",
+                    invocation_id.as_ref().map(|id| self.tok(id)),
+                )
                 .add("level", name(level))
                 .add("context", self.str_leaf(context, Region::Customer))
                 .add("message", self.str_leaf(message, Region::Customer))

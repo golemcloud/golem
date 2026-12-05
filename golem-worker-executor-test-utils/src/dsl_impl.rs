@@ -25,14 +25,15 @@ use golem_api_grpc::proto::golem::workerexecutor;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     CancelInvocationRequest, CompletePromiseRequest, ConnectWorkerRequest, CreateWorkerRequest,
     CreateWorkerResponse, CreateWorkerSuccessResponse, DeleteWorkerRequest, ForkWorkerRequest,
-    GetAgentMetadataRequest, GetFileContentsRequest, GetFileSystemNodeRequest,
+    GetAgentLogRequest, GetAgentMetadataRequest, GetFileContentsRequest, GetFileSystemNodeRequest,
     GetOplogEntryRequest, GetWorkersMetadataRequest, GetWorkersMetadataSuccessResponse,
     InterruptWorkerRequest, ResolveRevertLastInvocationsRequest, ResumeWorkerRequest,
     RevertWorkerRequest, SearchOplogRequest, UpdateWorkerRequest, cancel_invocation_response,
     complete_promise_response, create_worker_response, delete_worker_response,
-    get_oplog_entry_response, get_oplog_response, get_workers_metadata_response,
-    interrupt_worker_response, resolve_revert_last_invocations_response, resume_worker_response,
-    revert_worker_response, search_oplog_response, update_worker_response,
+    get_agent_log_response, get_oplog_entry_response, get_oplog_response,
+    get_workers_metadata_response, interrupt_worker_response,
+    resolve_revert_last_invocations_response, resume_worker_response, revert_worker_response,
+    search_oplog_response, update_worker_response,
 };
 use golem_common::base_model::component_metadata::{
     AgentTypeProvisionConfig, ConfigBinding, ConfigBindings,
@@ -979,6 +980,56 @@ impl TestDsl for TestWorkerExecutor {
                 }
             } else {
                 break;
+            }
+        }
+
+        Ok(result)
+    }
+
+    async fn get_agent_log(
+        &self,
+        agent_id: &OwnedAgentId,
+    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        let mut result = Vec::new();
+        let mut cursor = None;
+
+        loop {
+            let response = self
+                .client
+                .clone()
+                .get_agent_log(GetAgentLogRequest {
+                    agent_id: Some(agent_id.agent_id.into()),
+                    environment_id: Some(agent_id.environment_id.into()),
+                    auth_ctx: Some(self.auth_ctx().into()),
+                    cursor,
+                    count: 100,
+                })
+                .await?
+                .into_inner();
+
+            match response.result {
+                Some(get_agent_log_response::Result::Success(page)) => {
+                    result.extend(
+                        self.full_oplog_entries(
+                            &agent_id.agent_id,
+                            agent_id.environment_id,
+                            page.entries,
+                            ClaimVisibility::Hidden,
+                        )
+                        .await?,
+                    );
+                    match page.next {
+                        Some(next) => cursor = Some(next),
+                        None => break,
+                    }
+                }
+                Some(get_agent_log_response::Result::Failure(error)) => {
+                    return Err(anyhow::Error::new(
+                        WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+                    )
+                    .context("Failed to read the agent log"));
+                }
+                None => return Err(anyhow!("Failed to read the agent log: empty response")),
             }
         }
 

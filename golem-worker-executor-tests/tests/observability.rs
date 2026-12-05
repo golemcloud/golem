@@ -21,7 +21,7 @@ use golem_common::model::caller::{ClaimVisibility, PublicCaller};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationStartedParams;
 use golem_common::model::oplog::{
-    OplogIndex, PublicAgentInvocation, PublicAttributeValue, PublicOplogEntry,
+    LogLevel, OplogIndex, PublicAgentInvocation, PublicAttributeValue, PublicOplogEntry,
     PublicOplogEntryWithIndex, PublicSpanData, PublicSpanOutcome,
 };
 use golem_common::model::tool::ToolName;
@@ -1371,6 +1371,134 @@ async fn invocation_context_test(
     assert_eq!(span_count(&dump[0]), 2); // root, invoke-exported-function
     assert_eq!(span_count(&dump[1]), 5); // + rpc-connection, rpc-invocation, invoke-exported-function
     assert_eq!(span_count(&dump[2]), 10); // + custom1, custom2, rpc-connection, rpc-invocation, invoke-exported-function
+
+    Ok(())
+}
+
+/// The lines that an agent's recorded output holds at `level`, in oplog order. Every entry of the
+/// output must be a `Log` entry.
+fn recorded_lines(output: &[PublicOplogEntryWithIndex], level: LogLevel) -> Vec<String> {
+    let mut text = String::new();
+    for entry in output {
+        let PublicOplogEntry::Log(log) = &entry.entry else {
+            panic!(
+                "the recorded output holds a non-log entry at {}: {:?}",
+                entry.oplog_index, entry.entry
+            );
+        };
+        if log.level == level {
+            text.push_str(&log.message);
+        }
+    }
+    text.lines().map(str::to_string).collect()
+}
+
+/// The number of successful `add` calls before the failing one, in
+/// `agent_log_reads_a_failed_agents_output_without_loading_it`.
+const ADDS_BEFORE_FAILURE: usize = 50;
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn agent_log_reads_a_failed_agents_output_without_loading_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
+    let agent_id = agent_key!("FailingCounter", "agent-log-failed");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    for _ in 0..ADDS_BEFORE_FAILURE {
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "add", data_value!(1u64))
+            .await?;
+    }
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "add", data_value!(50u64))
+        .await
+        .expect_err("adding a too large value fails the agent");
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert!(
+        !executor.worker_is_loaded(&worker_id).await,
+        "the failed agent is not loaded after the restart"
+    );
+
+    let output = executor.get_agent_log(&worker_id).await?;
+
+    // History lost after an unload: every add wrote one stderr line, and the failing add also
+    // wrote the panic message, after them.
+    let stderr = recorded_lines(&output, LogLevel::Stderr);
+    let log_lines = stderr
+        .iter()
+        .filter(|line| *line == "error log message")
+        .count();
+    assert_eq!(
+        log_lines,
+        ADDS_BEFORE_FAILURE + 1,
+        "one line for each add, the failing one included: {stderr:#?}"
+    );
+    let last_log_line = stderr
+        .iter()
+        .rposition(|line| line == "error log message")
+        .unwrap();
+    assert!(
+        stderr[last_log_line..]
+            .iter()
+            .any(|line| line.contains("value is too large")),
+        "the panic message follows the last line of the failing add: {stderr:#?}"
+    );
+
+    // The read never loads the agent: it stays unloaded and failed.
+    assert!(
+        !executor.worker_is_loaded(&worker_id).await,
+        "reading the recorded output loaded the failed agent"
+    );
+    let metadata = executor.get_worker_metadata(&worker_id).await?;
+    assert_eq!(metadata.status, AgentStatus::Failed);
+
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn agent_log_returns_every_line_across_an_unload_in_order(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, host_api_tests).await?;
+    let agent_id = agent_key!("Logging", "agent-log-unloaded");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "run_high_volume", data_value!())
+        .await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "run_high_volume", data_value!())
+        .await?;
+
+    let output = executor.get_agent_log(&worker_id).await?;
+
+    // A 128-event ring: each run wrote 100 lines, and the read returns all 200, in order, also
+    // the lines of the run before the unload.
+    let run = (1..=100).map(|n| format!("Iteration {n}"));
+    let expected = run.clone().chain(run).collect::<Vec<_>>();
+    assert_eq!(recorded_lines(&output, LogLevel::Stdout), expected);
 
     Ok(())
 }

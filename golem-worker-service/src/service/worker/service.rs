@@ -2423,6 +2423,43 @@ impl WorkerService {
             .await
     }
 
+    /// Reads a page of the agent's recorded output: the `Log` entries of its oplog, which hold
+    /// its stdout, stderr and `wasi:logging` output. It is the output that the live stream
+    /// shows, so it needs the stream's `agent : view`, not an oplog read. The read never loads
+    /// the agent.
+    pub async fn get_agent_log(
+        &self,
+        agent_id: &OwnedAgentId,
+        cursor: Option<OplogCursor>,
+        count: u64,
+        expected_fingerprint: Option<AgentFingerprint>,
+        auth_ctx: AuthCtx,
+        surface: Surface,
+    ) -> Result<GetOplogResponse, WorkerServiceError> {
+        self.managed_agent(
+            agent_id,
+            expected_fingerprint,
+            &auth_ctx,
+            &AgentAccess::agent(
+                CatalogOperation::ViewAgent,
+                AgentVerb::View,
+                AgentResourcePattern::Empty,
+            ),
+            surface,
+        )
+        .await?;
+
+        self.worker_client
+            .get_agent_log(
+                &agent_id.agent_id,
+                cursor,
+                count,
+                agent_id.environment_id,
+                auth_ctx,
+            )
+            .await
+    }
+
     pub async fn get_file_system_node(
         &self,
         agent_id: &OwnedAgentId,
@@ -6793,12 +6830,31 @@ mod tests {
                 entry: golem_common::model::oplog::PublicOplogEntry::Log(
                     golem_common::model::oplog::public_oplog_entry::LogParams {
                         timestamp: golem_common::model::Timestamp::now_utc(),
+                        invocation_id: None,
                         level: golem_common::model::oplog::LogLevel::Info,
                         context: String::new(),
                         message: String::new(),
                         trace_context: None,
                     },
                 ),
+            })
+        }
+
+        async fn get_agent_log(
+            &self,
+            _: &AgentId,
+            _: Option<OplogCursor>,
+            _: u64,
+            _: EnvironmentId,
+            _: AuthCtx,
+        ) -> Result<GetOplogResponse, super::WorkerServiceError> {
+            self.effects.lock().unwrap().push("agent-log");
+            Ok(GetOplogResponse {
+                entries: Vec::new(),
+                next: None,
+                first_index_in_chunk: 0,
+                last_index: 0,
+                scan: None,
             })
         }
 
@@ -8595,6 +8651,53 @@ mod tests {
                 "metadata",
                 "cancel-invocation",
             ]
+        );
+    }
+
+    #[test]
+    async fn agent_log_reads_need_the_agent_view_permission_not_an_oplog_read() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let agent_id = harness.keyed_agent_id();
+        let owned = harness.owned(&agent_id);
+        let read = |auth_ctx: AuthCtx| {
+            harness
+                .worker_service
+                .get_agent_log(&owned, None, 10, None, auth_ctx, Surface::Rest)
+        };
+
+        let oplog_reader =
+            auth_ctx_with_permissions(vec![oplog_target(&agent_id, OplogResourcePattern::Any)]);
+        assert!(
+            read(oplog_reader).await.is_err(),
+            "an oplog read permission does not cover the recorded output"
+        );
+        assert!(
+            !harness
+                .worker_client
+                .effects
+                .lock()
+                .unwrap()
+                .contains(&"agent-log"),
+            "a denied recorded-output read reached the worker client"
+        );
+
+        let viewer = auth_ctx_with_permissions(vec![agent_target(
+            &agent_id,
+            AgentVerb::View,
+            AgentResourcePattern::Empty,
+        )]);
+        read(viewer).await.unwrap();
+        assert!(
+            harness
+                .worker_client
+                .effects
+                .lock()
+                .unwrap()
+                .contains(&"agent-log"),
+            "an allowed recorded-output read did not reach the worker client"
         );
     }
 

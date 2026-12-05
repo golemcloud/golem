@@ -3064,6 +3064,7 @@ async fn snapshot_start_scans_recovery_metadata_only_after_the_snapshot() {
 fn stdout_log(message: &str) -> OplogEntry {
     OplogEntry::Log {
         timestamp: Timestamp::now_utc(),
+        invocation_id: None,
         parent_start_index: None,
         level: LogLevel::Stdout,
         context: "stdout".to_string(),
@@ -10948,6 +10949,7 @@ async fn visible_scope_descendant_distinguishes_owned_work_from_siblings() {
 fn log_entry() -> OplogEntry {
     OplogEntry::Log {
         timestamp: Timestamp::now_utc(),
+        invocation_id: None,
         parent_start_index: None,
         level: LogLevel::Info,
         context: "ctx".to_string(),

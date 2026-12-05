@@ -49,6 +49,7 @@ use crate::model::agent::oplog::{AgentOplogEntryView, AgentOplogPageView};
 use crate::model::agent::oplog_html::{
     OplogViewerDocument, OplogViewerMode, render_oplog_viewer_html,
 };
+use crate::model::agent::recorded_output::{AgentLogEntryView, AgentLogPageView};
 use crate::model::agent::{
     AgentAddress, AgentCreateView, AgentGetView, AgentListCursor, AgentUpsertView,
     agent_id_display, format_agent_id_match, format_timestamp,
@@ -249,6 +250,17 @@ impl AgentCommandHandler {
                     agent_type_name,
                     stream_args,
                 } => self.cmd_repl_stream(agent_type_name, stream_args).await,
+                AgentSubcommand::Log {
+                    agent_id,
+                    page,
+                    cursor,
+                } => {
+                    if page {
+                        self.cmd_log_page(agent_id, cursor).await
+                    } else {
+                        self.cmd_log(agent_id).await
+                    }
+                }
                 AgentSubcommand::Interrupt { agent_id } => self.cmd_interrupt(agent_id).await,
                 AgentSubcommand::Update {
                     agent_id,
@@ -1190,6 +1202,85 @@ impl AgentCommandHandler {
         }
         self.ctx.log_handler().log_output(AgentOplogPageView {
             entries,
+            cursor: page.next.map(|cursor| cursor.to_string()),
+        })
+    }
+
+    /// The agent's recorded output, page by page, as one `agent.log` document per entry.
+    async fn cmd_log(&self, agent_id: AgentIdArgs) -> anyhow::Result<()> {
+        self.ctx.silence_app_context_init().await;
+        let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
+        let agent_id = self.agent_id_of(&agent_id_match).await?;
+        let environment_id = agent_id_match.environment.environment_id;
+
+        let mut cursor = Option::<OplogCursor>::None;
+        let mut end = None;
+        let mut had_entries = false;
+        loop {
+            let page = self
+                .ctx
+                .golem_clients()
+                .await?
+                .worker
+                .get_agent_log(
+                    &environment_id.0,
+                    &agent_id.0,
+                    self.ctx.http_batch_size(),
+                    cursor.as_ref(),
+                    None,
+                )
+                .await
+                .map_service_error()?;
+            let end = *end.get_or_insert(page.last_index);
+            let (entries, next) = AgentLogEntryView::page_up_to(page.entries, page.next, end);
+            for entry in entries {
+                had_entries = true;
+                self.ctx.log_handler().log_output(entry)?;
+            }
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+
+        if !self.ctx.format().is_structured() && !had_entries {
+            log_warn("The agent has no recorded output.")
+        }
+
+        Ok(())
+    }
+
+    /// One server page of the agent's recorded output, as one `agent.log-page` document.
+    async fn cmd_log_page(
+        &self,
+        agent_id: AgentIdArgs,
+        cursor: Option<OplogCursor>,
+    ) -> anyhow::Result<()> {
+        self.ctx.silence_app_context_init().await;
+        let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
+        let agent_id = self.agent_id_of(&agent_id_match).await?;
+
+        let page = self
+            .ctx
+            .golem_clients()
+            .await?
+            .worker
+            .get_agent_log(
+                &agent_id_match.environment.environment_id.0,
+                &agent_id.0,
+                self.ctx.http_batch_size(),
+                cursor.as_ref(),
+                None,
+            )
+            .await
+            .map_service_error()?;
+
+        self.ctx.log_handler().log_output(AgentLogPageView {
+            entries: page
+                .entries
+                .into_iter()
+                .filter_map(AgentLogEntryView::from_page_entry)
+                .collect(),
             cursor: page.next.map(|cursor| cursor.to_string()),
         })
     }
