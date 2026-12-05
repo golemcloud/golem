@@ -778,14 +778,7 @@ impl RunningWorker {
                 pressure_recovery,
             )
             .await
-            .map_err(|failure| CreateWorkerInstanceError::Failed {
-                error: WorkerExecutorError::recovery_required(failure.source.to_string()),
-                filesystem_cleanup_failure: failure.source.cleanup_failed().then(|| {
-                    UnloadCleanupFailure::Other(WorkerExecutorError::runtime(
-                        failure.source.to_string(),
-                    ))
-                }),
-            })?;
+            .map_err(CreateWorkerInstanceError::from)?;
         created.observe_release(&parent.release_scope());
         let retained_memory_grant = parent.linear_memory_grant();
         let admitted_startup_bytes = retained_memory_grant.lock().unwrap().bytes();
@@ -1344,6 +1337,19 @@ pub(in crate::worker) fn shared_linear_memory_error<Ctx: WorkerCtx>(
         parent.owned_agent_id.agent_id(),
         SHARED_LINEAR_MEMORY_ERROR,
     )
+}
+
+impl From<crate::services::agent_filesystem::CreateFailure> for CreateWorkerInstanceError {
+    fn from(failure: crate::services::agent_filesystem::CreateFailure) -> Self {
+        Self::Failed {
+            error: WorkerExecutorError::recovery_required(failure.source.to_string()),
+            filesystem_cleanup_failure: failure.source.cleanup_failed().then(|| {
+                UnloadCleanupFailure::Other(WorkerExecutorError::runtime(
+                    failure.source.to_string(),
+                ))
+            }),
+        }
+    }
 }
 
 impl From<WorkerExecutorError> for CreateWorkerInstanceError {

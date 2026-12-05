@@ -1030,10 +1030,13 @@ fn write_checkpoint(path: &Path, checkpoint: &InvocationSessionCheckpoint) -> an
             error.error
         )
     })?;
-    std::fs::File::open(parent)
-        .with_context(|| format!("failed to open session directory {}", parent.display()))?
-        .sync_all()
-        .with_context(|| format!("failed to sync session directory {}", parent.display()))?;
+    #[cfg(unix)]
+    {
+        std::fs::File::open(parent)
+            .with_context(|| format!("failed to open session directory {}", parent.display()))?
+            .sync_all()
+            .with_context(|| format!("failed to sync session directory {}", parent.display()))?;
+    }
     Ok(())
 }
 

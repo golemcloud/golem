@@ -107,7 +107,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use terminal_size::terminal_size;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 use tracing::debug;
 use uuid::Uuid;
 
@@ -587,7 +587,11 @@ impl AgentCommandHandler {
                     Some(idempotency_key.clone()),
                 )
                 .await?;
-                Some(tokio::spawn(async move { connection.run_forever().await }))
+                let stop = connection.stop_token();
+                Some((
+                    tokio::spawn(async move { connection.run_forever().await }),
+                    stop,
+                ))
             } else {
                 None
             };
@@ -611,12 +615,7 @@ impl AgentCommandHandler {
             )
             .await;
 
-            if let Some(mut handle) = connect_handle.take()
-                && timeout(Duration::from_secs(3), &mut handle).await.is_err()
-            {
-                handle.abort();
-            }
-            return result;
+            return AgentConnection::finish_invocation(result, connect_handle.take()).await;
         }
 
         let source_language = SourceLanguage::from(agent_type.source_language.as_str());
@@ -644,8 +643,10 @@ impl AgentCommandHandler {
                 },
             )
             .await?;
-            Some(tokio::task::spawn(
-                async move { connection.run_forever().await },
+            let stop = connection.stop_token();
+            Some((
+                tokio::task::spawn(async move { connection.run_forever().await }),
+                stop,
             ))
         } else {
             None
@@ -679,11 +680,8 @@ impl AgentCommandHandler {
             .map_service_error()
             .map_err(|error| {
                 self.with_previous_invocation_failed_hint(error.into(), &agent_id_match)
-            })?;
-
-        if let Some(handle) = connect_handle.take() {
-            let _ = timeout(Duration::from_secs(3), handle).await;
-        }
+            });
+        let result = AgentConnection::finish_invocation(result, connect_handle.take()).await?;
 
         if trigger {
             log_action("Triggered", "invocation");

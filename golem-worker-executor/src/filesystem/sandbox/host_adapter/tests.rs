@@ -172,6 +172,173 @@ async fn only_bounded_work_on_known_local_storage_can_run_in_place() {
     filesystem.delete_and_verify().await.unwrap();
 }
 
+#[test]
+#[test_r::timeout("30s")]
+async fn directory_backends_support_guest_io_capture_and_cleanup() {
+    let parent = tempfile::tempdir().unwrap();
+    for storage in [
+        FilesystemStorageMode::Temporary,
+        FilesystemStorageMode::Directory {
+            root: parent.path().join("sandboxes").into(),
+        },
+    ] {
+        let provisioning =
+            SandboxFilesystemProvisioning::new(&storage, RetryConfig::default()).unwrap();
+        let filesystem = provisioning.create_fresh(sandbox_name()).await.unwrap();
+        let root = filesystem.root().to_path_buf();
+        let file = filesystem
+            .open(
+                SandboxPath::at_root("note"),
+                file_open(
+                    SandboxAccessMode::ReadWrite,
+                    SandboxFileDisposition::CreateExclusive,
+                ),
+            )
+            .await
+            .unwrap();
+        let SandboxHandle::File(opened) = &file else {
+            panic!("note must be a file")
+        };
+        let written = filesystem
+            .write(
+                opened,
+                SandboxWritePlacement::At(0),
+                Bytes::from_static(b"contents"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(written.written, 8);
+        written.result.unwrap();
+        filesystem.close(file).await.unwrap();
+        let modified = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        fs_set_times::set_times(
+            &root,
+            None,
+            Some(fs_set_times::SystemTimeSpec::Absolute(modified)),
+        )
+        .unwrap();
+        let directory = filesystem
+            .open(
+                SandboxPath::at_root("."),
+                existing_open(SandboxObjectKind::Directory, SandboxAccessMode::Read),
+            )
+            .await
+            .unwrap();
+        for level in [SandboxFlushLevel::Data, SandboxFlushLevel::DataAndMetadata] {
+            filesystem.flush(&directory, level).await.unwrap();
+        }
+        let target = create_scratch_directory(parent.path()).await;
+        filesystem
+            .copy_contents(
+                SandboxPath::at_root("."),
+                Arc::new(TreeExclusions::new(std::iter::empty::<PathBuf>())),
+                target.path(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(target.path().as_path().join("note")).unwrap(),
+            b"contents"
+        );
+        assert_eq!(
+            target
+                .path()
+                .as_path()
+                .metadata()
+                .unwrap()
+                .modified()
+                .unwrap(),
+            modified
+        );
+        filesystem.close(directory).await.unwrap();
+        target.discard().await.unwrap();
+        filesystem.delete_and_verify().await.unwrap();
+        assert!(!root.exists());
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn capture_and_seed_preserve_readonly_nested_contents_and_times() {
+    let parent = tempfile::tempdir().unwrap();
+    let provisioning = directory_sandbox_provisioning(parent.path().join("sandboxes"));
+    let name = |name: &str| {
+        SandboxFilesystemName::new("environment".into(), "component".into(), name.into()).unwrap()
+    };
+    let source = provisioning.create_fresh(name("source")).await.unwrap();
+    let nested = source.root().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("note"), b"saved contents").unwrap();
+    std::fs::write(source.root().join("writable"), b"control").unwrap();
+    let modified = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let mut original = Vec::new();
+    for path in [nested.join("note"), nested.clone()] {
+        fs_set_times::set_times(
+            &path,
+            None,
+            Some(fs_set_times::SystemTimeSpec::Absolute(modified)),
+        )
+        .unwrap();
+        let permissions = path.metadata().unwrap().permissions();
+        original.push(permissions.clone());
+        let mut readonly = permissions;
+        readonly.set_readonly(true);
+        std::fs::set_permissions(path, readonly).unwrap();
+    }
+    let captured = create_scratch_directory(parent.path()).await;
+    source
+        .copy_contents(
+            SandboxPath::at_root("."),
+            Arc::new(TreeExclusions::new(std::iter::empty::<PathBuf>())),
+            captured.path(),
+        )
+        .await
+        .unwrap();
+    let seeded = provisioning.create_fresh(name("seeded")).await.unwrap();
+    seed_one_entry(
+        &seeded,
+        make_seed_entry(
+            captured.path().clone(),
+            "restored",
+            SeedAccess::FromSource,
+            SeedPlacement::Replace,
+        ),
+    )
+    .await
+    .unwrap();
+    let seeded_root = seeded.root().join("restored");
+    for root in [captured.path().as_path(), seeded_root.as_path()] {
+        assert_eq!(
+            std::fs::read(root.join("nested/note")).unwrap(),
+            b"saved contents"
+        );
+        assert!(
+            !root
+                .join("writable")
+                .metadata()
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        for path in [root.join("nested/note"), root.join("nested")] {
+            let metadata = path.metadata().unwrap();
+            assert!(metadata.permissions().readonly());
+            assert_eq!(metadata.modified().unwrap(), modified);
+        }
+    }
+    for root in [
+        source.root(),
+        captured.path().as_path(),
+        seeded_root.as_path(),
+    ] {
+        std::fs::set_permissions(root.join("nested"), original[1].clone()).unwrap();
+        std::fs::set_permissions(root.join("nested/note"), original[0].clone()).unwrap();
+    }
+    source.delete_and_verify().await.unwrap();
+    seeded.delete_and_verify().await.unwrap();
+    captured.discard().await.unwrap();
+}
+
 fn existing_open(expected: SandboxObjectKind, access: SandboxAccessMode) -> SandboxOpenOptions {
     SandboxOpenOptions::Existing {
         expected,
@@ -809,8 +976,6 @@ async fn positioned_write_preserves_the_shared_file_cursor() {
 
 #[test]
 async fn path_attributes_report_write_permission_and_object_identity() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let parent = tempfile::tempdir().unwrap();
     let filesystem = directory_sandbox_provisioning(parent.path().to_path_buf())
         .create_fresh(sandbox_name())
@@ -818,7 +983,10 @@ async fn path_attributes_report_write_permission_and_object_identity() {
         .unwrap();
     let root = filesystem.root().to_path_buf();
     std::fs::write(root.join("file"), b"file").unwrap();
-    std::fs::set_permissions(root.join("file"), std::fs::Permissions::from_mode(0o444)).unwrap();
+    let permissions = std::fs::metadata(root.join("file")).unwrap().permissions();
+    let mut read_only_permissions = permissions.clone();
+    read_only_permissions.set_readonly(true);
+    std::fs::set_permissions(root.join("file"), read_only_permissions).unwrap();
     std::fs::hard_link(root.join("file"), root.join("alias")).unwrap();
     std::fs::write(root.join("other"), b"other").unwrap();
     let read = |path: &'static str| {
@@ -841,6 +1009,7 @@ async fn path_attributes_report_write_permission_and_object_identity() {
     assert_eq!(file.link_count, 2);
     assert_eq!(file.object, alias.object);
     assert_ne!(file.object, other.object);
+    std::fs::set_permissions(root.join("file"), permissions).unwrap();
     SandboxFilesystem::delete_and_verify(filesystem)
         .await
         .unwrap();
