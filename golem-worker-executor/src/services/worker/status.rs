@@ -82,6 +82,7 @@ pub(super) fn split_status(status: &mut AgentStatusRecord) -> SplitStatusParts {
 
 pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
     AgentStatusRecord {
+        agent_id: status.agent_id,
         status: status.status,
         last_error_kind: status.last_error_kind,
         terminal_failure_at: status.terminal_failure_at,

@@ -104,6 +104,7 @@ fn stderr(message: &str) -> OplogEntry {
 
 fn started() -> OplogEntry {
     OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         invocation_id: uuid::Uuid::from_u128(1).into(),
         operation: Box::new(InvocationRequestOperation::SaveSnapshot),

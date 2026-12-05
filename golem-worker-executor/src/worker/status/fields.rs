@@ -1,10 +1,10 @@
 use super::*;
 use golem_common::base_model::oplog::QueuedCardEventTransfer;
-use golem_common::model::InvocationId;
 use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
     SourceCardTransferStarted, SourceCardTransferState, StoredCard,
 };
+use golem_common::model::{AgentId, InvocationId};
 
 pub(super) fn calculate_revoked_cards(
     mut revoked_cards: HashSet<golem_common::model::card::CardId>,
@@ -41,6 +41,7 @@ pub(super) fn calculate_revoked_cards(
 /// payload stays in the oplog and is hydrated on demand by the paths that execute the invocation.
 pub(super) fn calculate_pending_invocations(
     initial: Vec<PendingInvocationRef>,
+    agent_id: Option<&AgentId>,
     steps: &BTreeMap<OplogIndex, UpdateStep>,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
 ) -> Vec<PendingInvocationRef> {
@@ -56,6 +57,8 @@ pub(super) fn calculate_pending_invocations(
                     timestamp,
                     not_before,
                     invocation_id: idempotency_key,
+                    ancestors,
+                    caller_waits,
                     ..
                 } => {
                     // A manual update is the only invocation variant without a semantic
@@ -76,6 +79,10 @@ pub(super) fn calculate_pending_invocations(
                         idempotency_key,
                         manual_update_target_revision,
                         operation: request_operation(entry),
+                        ancestors_here: agent_id
+                            .map(|agent_id| ancestors.on(agent_id).cloned().collect())
+                            .unwrap_or_default(),
+                        caller_waits: *caller_waits,
                     });
                 }
                 OplogEntry::AgentInvocationStarted {
@@ -748,8 +755,8 @@ impl InvocationRequests {
 ///
 /// `AgentInvocationFinished` entries name their invocation, so they are attributed by that name
 /// and not by their position. An invocation `Error` is attributed to the invocation it names only
-/// while that invocation executes, or when it is the agent's `InvalidRequest` or
-/// `PermissionDenied` rejection of a cancelled pending invocation. A retry error of a background
+/// while that invocation executes, or when it is the agent's `InvalidRequest`, `PermissionDenied`
+/// or `ReentrantCall` rejection of a cancelled pending invocation. A retry error of a background
 /// task that outlives its invocation, or of an entity body, therefore never replaces a finished
 /// result. `Exited` names no invocation and is attributed to every executing one.
 ///
@@ -873,7 +880,10 @@ pub(crate) fn fold_invocation_result_entries(
                 kind: OplogErrorKind::Invocation,
                 invocation_id: Some(invocation_id),
                 entity_parent_start_index: None,
-                error: AgentError::InvalidRequest(_) | AgentError::PermissionDenied(_),
+                error:
+                    AgentError::InvalidRequest(_)
+                    | AgentError::PermissionDenied(_)
+                    | AgentError::ReentrantCall(_),
                 ..
             } => {
                 if requests.running.is_executing(invocation_id)

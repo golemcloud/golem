@@ -237,6 +237,8 @@ pub(super) fn pre_acceptance_rejection_reason(
         | WorkerExecutorError::ComponentNotFound { .. }
         | WorkerExecutorError::PromiseNotFound { .. } => InvocationRejectionReason::NotFound,
         WorkerExecutorError::InvalidAccount => InvocationRejectionReason::Unauthorized,
+        WorkerExecutorError::PendingBoundFull { .. } => InvocationRejectionReason::PendingBoundFull,
+        WorkerExecutorError::ReentrantCall { .. } => InvocationRejectionReason::ReentrantCall,
         _ => InvocationRejectionReason::Internal,
     }
 }

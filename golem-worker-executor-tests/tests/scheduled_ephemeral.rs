@@ -210,6 +210,7 @@ impl Rpc for HoldFirstSchedule {
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &golem_common::model::caller::Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<
@@ -217,7 +218,7 @@ impl Rpc for HoldFirstSchedule {
         golem_service_base::error::worker_executor::WorkerExecutorError,
     > {
         self.inner
-            .invocation_handle(invocation_id, caller, operation, auth)
+            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
             .await
     }
 
@@ -230,6 +231,7 @@ impl Rpc for HoldFirstSchedule {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -244,6 +246,7 @@ impl Rpc for HoldFirstSchedule {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -302,6 +305,7 @@ impl Rpc for HoldFirstSchedule {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         key: Option<IdempotencyKey>,
@@ -320,6 +324,7 @@ impl Rpc for HoldFirstSchedule {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
                 key,
@@ -341,6 +346,7 @@ impl Rpc for HoldFirstSchedule {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<golem_common::model::card::ScopeCard>,
@@ -358,6 +364,7 @@ impl Rpc for HoldFirstSchedule {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
                 card,
@@ -378,6 +385,7 @@ impl Rpc for HoldFirstSchedule {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -394,6 +402,7 @@ impl Rpc for HoldFirstSchedule {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
             )

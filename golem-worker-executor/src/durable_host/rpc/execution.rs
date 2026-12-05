@@ -37,6 +37,7 @@ use crate::worker::target::ResolvedTarget;
 use crate::workerctx::InvocationContextManagement;
 use crate::workerctx::WorkerCtx;
 use anyhow::Error;
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::AgentFingerprint;
 use golem_common::model::AgentId;
 use golem_common::model::IdempotencyKey;
@@ -75,8 +76,19 @@ pub fn classify_rpc_error(err: &InternalRpcError) -> HostFailureKind {
         | InternalRpcError::RemoteAgentError { .. }
         | InternalRpcError::Conflict { .. }
         | InternalRpcError::Cancelled { .. }
-        | InternalRpcError::CannotCancelRunning { .. } => HostFailureKind::Permanent,
-        InternalRpcError::RemoteInternalError { .. } => HostFailureKind::Transient,
+        | InternalRpcError::CannotCancelRunning { .. }
+        | InternalRpcError::ReentrantCall { .. } => HostFailureKind::Permanent,
+        InternalRpcError::RemoteInternalError { .. }
+        | InternalRpcError::PendingBoundFull { .. } => HostFailureKind::Transient,
+    }
+}
+
+/// The least delay before a call that failed with `err` is sent again: the target's
+/// `Retry-After` when its pending bound was full, which raises the retry policy's delay.
+pub fn rpc_retry_floor(err: &InternalRpcError) -> std::time::Duration {
+    match err {
+        InternalRpcError::PendingBoundFull { retry_after, .. } => *retry_after,
+        _ => std::time::Duration::ZERO,
     }
 }
 
@@ -238,6 +250,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
     created_by: AccountId,
     agent_id: AgentId,
     caller: Caller,
+    ancestors: InvocationAncestors,
     env: Vec<(String, String)>,
     config: Vec<AgentConfigEntryDto>,
     stack: InvocationContextStack,
@@ -282,6 +295,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
         let created_by = created_by;
         let agent_id = agent_id;
         let caller = caller.clone();
+        let ancestors = ancestors.clone();
         let env = env.clone();
         let stack = stack.clone();
         let auth_ctx = auth_ctx.clone();
@@ -300,6 +314,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
                         created_by,
                         &agent_id,
                         &caller,
+                        &ancestors,
                         &target_activation.env,
                         stack.clone(),
                         target_activation.config,
@@ -327,6 +342,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
                 &env,
                 stack,
                 &caller,
+                &ancestors,
                 config,
                 &auth_ctx,
                 scope_card,
@@ -375,6 +391,10 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
                     crate::durable_host::durability::in_task_retry_loop(
                         task_ctx,
                         classify_rpc_task_error,
+                        |error| match error {
+                            RpcTaskError::Rpc(error) => rpc_retry_floor(error),
+                            RpcTaskError::Host(_) => std::time::Duration::ZERO,
+                        },
                         invoke,
                         || {
                             execution_status
@@ -422,6 +442,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
     initial_freshness_disposition: InvocationFreshnessDisposition,
     scope_card: Option<ScopeCard>,
     auth_ctx: AuthCtx,
+    ancestors: InvocationAncestors,
 ) -> RpcTask {
     let retry_params = {
         ctx.state.enrich_retry_properties(&mut retry_properties);
@@ -457,6 +478,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
         ctx.created_by(),
         *ctx.agent_id(),
         ctx.outgoing_caller(),
+        ancestors,
         env,
         config,
         ctx.clone_as_inherited_stack(span_id),
@@ -539,6 +561,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
     span_id: &SpanId,
     scope_card: Option<ScopeCard>,
     auth_ctx: AuthCtx,
+    ancestors: InvocationAncestors,
 ) -> RpcTask {
     let rpc = ctx.rpc();
     let created_by = ctx.created_by();
@@ -569,6 +592,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
                             created_by,
                             &agent_id,
                             &caller,
+                            &ancestors,
                             &target_activation.env,
                             stack.clone(),
                             target_activation.config,
@@ -601,6 +625,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
                         &env,
                         stack,
                         &caller,
+                        &ancestors,
                         config,
                         &auth_ctx,
                         scope_card,
@@ -685,6 +710,7 @@ where
     }
     // The same properties the background task resolved its policy with.
     accessor.with(|mut access| access.get().state.enrich_retry_properties(&mut properties));
+    handle.raise_next_retry_delay_to(rpc_retry_floor(error));
     let decision = handle
         .try_trigger_retry_or_loop_context(
             accessor,

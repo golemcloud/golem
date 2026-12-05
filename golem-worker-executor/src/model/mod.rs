@@ -459,6 +459,12 @@ impl TrapType {
                 semantic_trap_retry_override: None,
                 provenance: FailureProvenance::Host,
             },
+            WorkerExecutorError::ReentrantCall { details } => TrapType::Error {
+                error: AgentError::ReentrantCall(details),
+                retry_from: fallback_retry_from,
+                semantic_trap_retry_override: None,
+                provenance: FailureProvenance::Host,
+            },
             error => {
                 Self::from_error::<Ctx>(&anyhow::Error::new(error), fallback_retry_from, agent_mode)
             }
@@ -629,6 +635,9 @@ impl TrapType {
                             Some(WorkerExecutorError::PermissionDenied { details }) => {
                                 make_error(AgentError::PermissionDenied(details.clone()))
                             }
+                            Some(WorkerExecutorError::ReentrantCall { details }) => {
+                                make_error(AgentError::ReentrantCall(details.clone()))
+                            }
                             // Not a failure of the invocation: the storage refused the write
                             // because the shard has a new owner. Classified as an interrupt so
                             // the loop stops the agent without appending an `Error` entry to an
@@ -714,6 +723,9 @@ impl TrapType {
                 AgentError::PermissionDenied(msg) => {
                     Some(WorkerExecutorError::permission_denied(msg.clone()))
                 }
+                AgentError::ReentrantCall(details) => Some(WorkerExecutorError::ReentrantCall {
+                    details: details.clone(),
+                }),
                 _ => Some(WorkerExecutorError::InvocationFailed {
                     error: error.clone(),
                     stderr: error_logs.to_string(),
@@ -728,7 +740,9 @@ impl TrapType {
         matches!(
             self,
             TrapType::Error {
-                error: AgentError::InvalidRequest(_) | AgentError::PermissionDenied(_),
+                error: AgentError::InvalidRequest(_)
+                    | AgentError::PermissionDenied(_)
+                    | AgentError::ReentrantCall(_),
                 ..
             }
         )
@@ -1508,6 +1522,33 @@ mod tests {
         ));
 
         // And it is never retried in place - that would reopen the oplog at the stale epoch.
+        let decision = crate::durable_host::DurableWorkerCtx::<
+            crate::workerctx::default::Context,
+        >::fixed_decision_for_trap_type(&trap);
+        assert_eq!(decision, Some(RetryDecision::None));
+    }
+
+    /// A reentrant call that the target ended before it started is a rejection of that
+    /// invocation, never retried, and its awaiters see the typed error, not a failed invocation.
+    #[test]
+    fn reentrant_call_is_a_non_retriable_invocation_rejection() {
+        let error =
+            WorkerExecutorError::reentrant_call(&golem_common::model::AgentId::from_parts(7, 3));
+        let trap = TrapType::from_worker_executor_error::<crate::workerctx::default::Context>(
+            error.clone(),
+            OplogIndex::INITIAL,
+            AgentMode::Durable,
+        );
+
+        assert!(matches!(
+            trap,
+            TrapType::Error {
+                error: AgentError::ReentrantCall(_),
+                ..
+            }
+        ));
+        assert_eq!(trap.as_golem_error(""), Some(error));
+        assert!(trap.is_invocation_rejection());
         let decision = crate::durable_host::DurableWorkerCtx::<
             crate::workerctx::default::Context,
         >::fixed_decision_for_trap_type(&trap);

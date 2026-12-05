@@ -206,6 +206,7 @@ where
 
 fn started(payload: OplogPayload<StoredAgentInvocationPayload>) -> OplogEntry {
     OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc().rounded(),
         invocation_id: Uuid::from_u128(0x1).into(),
         operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -228,6 +229,7 @@ fn started(payload: OplogPayload<StoredAgentInvocationPayload>) -> OplogEntry {
 
 fn pending(payload: OplogPayload<StoredAgentInvocationPayload>) -> OplogEntry {
     OplogEntry::PendingAgentInvocation {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc().rounded(),
         not_before: None,
         invocation_id: Uuid::from_u128(0x2).into(),
@@ -238,6 +240,7 @@ fn pending(payload: OplogPayload<StoredAgentInvocationPayload>) -> OplogEntry {
         trace_id: TraceId::generate(),
         trace_states: Vec::new(),
         invocation_context: Vec::new(),
+        caller_waits: true,
     }
 }
 

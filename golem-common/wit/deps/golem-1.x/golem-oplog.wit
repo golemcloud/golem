@@ -300,6 +300,8 @@ interface oplog {
         timestamp: datetime,
         invocation: agent-invocation,
         wallet-pin: public-invocation-wallet-pin,
+        /// The call-tree ancestry of the invocation, by agent.
+        ancestors: list<agent-ancestors>,
     }
 
     record agent-invocation-returned-parameters {
@@ -638,6 +640,8 @@ interface oplog {
         timestamp: datetime,
         invocation: agent-invocation,
         not-before: option<datetime>,
+        /// The call-tree ancestry of the invocation, by agent.
+        ancestors: list<agent-ancestors>,
     }
 
     variant update-description {
@@ -1130,6 +1134,20 @@ interface oplog {
         process-oplog-entries,
     }
 
+    /// One invocation that a call descends from, on the agent it runs on.
+    variant ancestor-invocation {
+        /// An agent or constructor invocation.
+        invocation(uuid),
+        /// A snapshot save, a snapshot load or one of their hooks.
+        agent-work,
+    }
+
+    /// The invocations on one agent that an invocation descends from.
+    record agent-ancestors {
+        agent-id: agent-id,
+        invocations: list<ancestor-invocation>,
+    }
+
     record raw-agent-invocation-started-parameters {
         timestamp: datetime,
         invocation-id: uuid,
@@ -1139,6 +1157,8 @@ interface oplog {
         trace-states: list<string>,
         invocation-context: list<span-data>,
         wallet-pin: raw-invocation-wallet-pin,
+        /// The call-tree ancestry of the invocation, by agent.
+        ancestors: list<agent-ancestors>,
     }
 
     variant finished-result {
@@ -1200,6 +1220,10 @@ interface oplog {
         trace-id: string,
         trace-states: list<string>,
         invocation-context: list<span-data>,
+        /// The call-tree ancestry of the invocation, by agent.
+        ancestors: list<agent-ancestors>,
+        /// Whether the caller waits for the result. A trigger does not.
+        caller-waits: bool,
     }
 
     /// Raw update description used in oplog entries

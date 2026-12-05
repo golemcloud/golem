@@ -1357,6 +1357,7 @@ async fn constructor_failure_refuses_admission_on_an_already_acquired_worker(
         let before = executor.stored_oplog(&worker_id.agent_id).await;
         for scheduled in [false, true] {
             let invocation = AgentInvocation::AgentMethod {
+                ancestors: Default::default(),
                 idempotency_key: InvocationId(uuid::Uuid::new_v4()),
                 method_name: "value".to_string(),
                 allow_streams: false,
@@ -2245,7 +2246,7 @@ async fn rust_static_corpus_values_survive_reconstruction(
 
 #[test]
 #[tracing::instrument]
-async fn agent_self_rpc_is_not_allowed(
+async fn a_serial_agent_self_rpc_is_a_reentrant_call(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc")] agent_rpc: &PrecompiledComponent,
@@ -2265,12 +2266,10 @@ async fn agent_self_rpc_is_not_allowed(
         .invoke_and_await_agent(&component, &agent_id, "selfRpc", data_value!())
         .await;
 
-    let err = result.expect_err("Expected an error");
-    assert_worker_error!(
-        err,
-        WorkerExecutorError::InvocationFailed { error, .. }
-            if error.message().contains("RPC calls to the same agent are not supported"),
-        "self-RPC must fail the invocation"
+    let err = result.expect_err("a serial agent's self-call would wait for its caller");
+    assert!(
+        err.to_string().contains("reentrant-call"),
+        "the self-call fails with reentrant-call instead of hanging: {err}"
     );
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;

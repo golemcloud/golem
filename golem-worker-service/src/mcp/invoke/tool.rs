@@ -144,15 +144,13 @@ pub async fn invoke_tool(
                 proto_caller,
                 None,
                 None,
+                None,
                 false,
             )
             .await
     }
     .await
-    .map_err(|e| {
-        tracing::error!("Failed to invoke worker: {:?}", e);
-        ErrorData::internal_error(format!("Failed to invoke worker: {:?}", e), None)
-    })?;
+    .map_err(|e| super::invocation_error("Failed to invoke worker", e))?;
 
     let agent_result = match agent_output.result {
         golem_common::model::AgentInvocationResult::AgentMethod { output } => Some(output),

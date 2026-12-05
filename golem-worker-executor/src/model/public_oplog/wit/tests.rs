@@ -63,6 +63,7 @@ fn test_card(card_id: CardId) -> Card {
 fn pending_invocation_deadline_survives_raw_and_public_wit_conversion() {
     for not_before in [None, Some(Timestamp::from(123_456))] {
         let raw = OplogEntry::PendingAgentInvocation {
+            ancestors: Default::default(),
             timestamp: Timestamp::from(1_000),
             not_before,
             invocation_id: uuid::Uuid::from_u128(1).into(),
@@ -79,6 +80,7 @@ fn pending_invocation_deadline_survives_raw_and_public_wit_conversion() {
             trace_id: TraceId::generate(),
             trace_states: vec![],
             invocation_context: vec![],
+            caller_waits: true,
         };
         let encoded = oplog::OplogEntry::try_from(raw.clone()).unwrap();
         assert_eq!(
@@ -87,6 +89,7 @@ fn pending_invocation_deadline_survives_raw_and_public_wit_conversion() {
         );
 
         let public = PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            ancestors: Default::default(),
             timestamp: raw.timestamp(),
             invocation: PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters {
                 caller: PublicCaller::new(&Caller::anonymous(), ClaimVisibility::Hidden),
@@ -507,6 +510,7 @@ fn wit_projection_preserves_invocation_wallet_pins() {
     let scope_card_id = CardId::new();
     let pinned_card_ids = vec![CardId::new(), CardId::new()];
     let raw_entry = OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc().rounded(),
         invocation_id: uuid::Uuid::from_u128(2).into(),
         operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -564,6 +568,7 @@ fn wit_projection_preserves_invocation_wallet_pins() {
     }
 
     let public_entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc().rounded(),
         invocation: PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
             invocation_id: uuid::Uuid::from_u128(2).into(),

@@ -1425,6 +1425,7 @@ pub(crate) async fn initialize_entity(
         .set_current_invocation_context(InvocationContextStack::fresh())
         .await?;
     let init = AgentInvocation::AgentInitialization {
+        ancestors: Default::default(),
         idempotency_key: init_key,
         input: parsed_agent_id.parameters.value().clone(),
         invocation_context: InvocationContextStack::fresh(),
@@ -1464,6 +1465,7 @@ pub(crate) async fn invoke_entity_method(
         .set_current_idempotency_key(method_key)
         .await;
     let method = AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: method_key,
         method_name: method_name.to_string(),
         allow_streams: false,
@@ -1720,6 +1722,7 @@ async fn stage_invocation_started(
         .execution()
         .oplog()
         .add(OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: InvocationId(Uuid::new_v4()),
             operation,

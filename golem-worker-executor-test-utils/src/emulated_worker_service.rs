@@ -437,6 +437,7 @@ impl Handler {
             .client
             .clone()
             .prepare_worker(executor::CreateWorkerRequest {
+                ancestors: request.ancestors,
                 constructor: request.constructor,
                 unkeyed_id: request.unkeyed_id,
                 invocation: request.invocation,

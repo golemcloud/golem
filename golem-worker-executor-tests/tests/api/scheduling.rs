@@ -614,6 +614,7 @@ async fn invocation_identity_rejects_changed_payload_and_scope_after_reconstruct
     let raced_key = InvocationId(uuid::Uuid::new_v4());
     let deadline = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
     let request = |key: &InvocationId, value, scope_card| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: *key,
         method_name: "inc_global_by".to_string(),
         allow_streams: false,
@@ -1159,6 +1160,7 @@ async fn local_schedule_rejects_recreated_cached_target(
             original,
             InvocationRequestKey::Internal(key.clone()),
             AgentInvocation::AgentMethod {
+                ancestors: Default::default(),
                 idempotency_key: accepted_id,
                 method_name: "inc_global_by".to_string(),
                 allow_streams: false,
@@ -1217,6 +1219,7 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
         worker
             .schedule_invocation(
                 AgentInvocation::AgentMethod {
+                    ancestors: Default::default(),
                     idempotency_key: key,
                     method_name: "inc_global_by".to_string(),
                     allow_streams: false,
@@ -1391,6 +1394,7 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
         )
         .await?;
     let invocation = |key: &InvocationId, value: u64| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: *key,
         method_name: "inc_global_by".to_string(),
         allow_streams: false,
@@ -1548,6 +1552,7 @@ async fn scheduled_cancellation_by_another_agent_is_refused(
     worker
         .schedule_invocation(
             AgentInvocation::AgentMethod {
+                ancestors: Default::default(),
                 idempotency_key: key,
                 method_name: "inc_global_by".to_string(),
                 input: data_value!(37u64).into_parts().1.try_into().unwrap(),
@@ -1721,6 +1726,7 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
         let successor_receipt = worker
             .schedule_invocation(
                 AgentInvocation::AgentMethod {
+                    ancestors: Default::default(),
                     idempotency_key: successor_key,
                     method_name: "inc_global_by".to_string(),
                     allow_streams: false,

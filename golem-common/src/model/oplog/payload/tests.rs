@@ -1018,7 +1018,7 @@ fn card_transfer_has_a_distinct_host_function_name() {
 }
 
 #[test]
-fn rpc_durable_request_captures_scope_card_and_logical_streaming_origin_deterministically() {
+fn rpc_durable_request_captures_scope_card_streaming_origin_and_ancestry_deterministically() {
     let scope_card = ScopeCard {
         scope_card_id: CardId(uuid::Uuid::from_u128(1)),
         root_card_ids: vec![CardId(uuid::Uuid::from_u128(2))],
@@ -1046,6 +1046,20 @@ fn rpc_durable_request_captures_scope_card_and_logical_streaming_origin_determin
         remote_agent_type: None,
         remote_agent_parameters: None,
         scope_card: Some(scope_card),
+        ancestors: [
+            (
+                AgentId::from_parts(7, 3),
+                crate::base_model::AncestorInvocation::Invocation(crate::model::InvocationId(
+                    uuid::Uuid::from_u128(4),
+                )),
+            ),
+            (
+                AgentId::from_parts(7, 3),
+                crate::base_model::AncestorInvocation::AgentWork,
+            ),
+        ]
+        .into_iter()
+        .collect(),
     };
 
     let first = desert_rust::serialize_to_byte_vec(&request).unwrap();

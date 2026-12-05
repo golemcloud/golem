@@ -838,6 +838,10 @@ describe('public bridge runtime', () => {
       raw: { tag: 'cannot-cancel-running', val: 'running' },
       mapped: { tag: 'cannot-cancel-running', details: 'running' },
     },
+    {
+      raw: { tag: 'reentrant-call', val: 'self' },
+      mapped: { tag: 'reentrant-call', details: 'self' },
+    },
   ])('maps $raw.tag agent RPC failures to the public cause model', async ({ raw, mapped }) => {
     const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
     const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value as {

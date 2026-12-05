@@ -272,6 +272,7 @@ impl ScopedEntityStop {
                     .set_current_invocation_context(InvocationContextStack::fresh())
                     .await?;
                 let init = AgentInvocation::AgentInitialization {
+                    ancestors: Default::default(),
                     idempotency_key: init_key,
                     input: parsed.parameters.value().clone(),
                     invocation_context: InvocationContextStack::fresh(),
@@ -304,6 +305,7 @@ impl ScopedEntityStop {
                     .set_current_idempotency_key(method_key)
                     .await;
                 let method = AgentInvocation::AgentMethod {
+                    ancestors: Default::default(),
                     idempotency_key: method_key,
                     method_name: "tcp_collect_p3".to_string(),
                     allow_streams: false,

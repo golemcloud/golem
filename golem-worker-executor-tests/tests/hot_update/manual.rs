@@ -115,6 +115,7 @@ async fn queued_methods_validate_against_the_selected_update_revision(
 
     // Raw invocations on the primary worker observe `Pending` and the revision each one ran on.
     let invocation = |method_name: &str| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: InvocationId(uuid::Uuid::new_v4()),
         method_name: method_name.to_string(),
         allow_streams: false,
@@ -303,6 +304,7 @@ async fn a_handle_reads_a_completed_result_after_an_update_removed_its_method(
     worker
         .clone()
         .invoke(AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key: key,
             method_name: "revision_one_only".to_string(),
             input: data_value!().into_parts().1.try_into().unwrap(),

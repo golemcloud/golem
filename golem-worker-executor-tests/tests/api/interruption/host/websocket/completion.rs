@@ -31,6 +31,7 @@ async fn websocket_handshake_completion_before_quota_exhaustion(
             owned,
             AgentMode::Durable,
             CreateIntent::Create {
+                ancestors: Default::default(),
                 owner: NewOwner::keyed(component.id, name.clone()),
                 idempotency_key: None,
                 exclusive: false,

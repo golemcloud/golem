@@ -95,6 +95,7 @@ pub(crate) fn invocation_started() -> OplogEntry {
 
     OplogEntry::AgentInvocationStarted {
         timestamp: Timestamp::from(1),
+        ancestors: Default::default(),
         invocation_id: uuid::Uuid::from_u128(1).into(),
         operation: Box::new(InvocationRequestOperation::SaveSnapshot),
         payload: golem_common::model::oplog::payload::OplogPayload::Inline(Box::new(

@@ -101,6 +101,7 @@ async fn keyed_target(
             owned,
             AgentMode::Durable,
             CreateIntent::Create {
+                ancestors: Default::default(),
                 owner: NewOwner::keyed(component.id, name.clone()),
                 idempotency_key: None,
                 exclusive: false,

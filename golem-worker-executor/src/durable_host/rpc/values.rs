@@ -70,6 +70,7 @@ impl PreparedRpcInvocation {
         idempotency_key: &IdempotencyKey,
         scope_card: Option<&ScopeCard>,
         logical_streaming_origin: Option<StreamInvocationId>,
+        ancestors: golem_common::base_model::InvocationAncestors,
     ) -> HostRequestGolemRpcInvoke {
         HostRequestGolemRpcInvoke {
             remote_agent_id: remote_agent_id.agent_id(),
@@ -80,6 +81,7 @@ impl PreparedRpcInvocation {
             remote_agent_type: None,
             remote_agent_parameters: None,
             scope_card: scope_card.cloned(),
+            ancestors,
         }
     }
 
@@ -194,27 +196,21 @@ pub fn prepare_rpc_invocation<Ctx: WorkerCtx>(
         )));
     }
 
-    if kind != RpcCallKind::Scheduled
+    // A call back to the agent itself reaches the target's admission checks like any call; an
+    // entity body's awaited call into its blocked owner would deadlock the owner's call graph.
+    if kind == RpcCallKind::Awaited
         && ephemeral.is_none()
         && logical_remote_agent_id == own_agent_id
-    {
-        match ctx.runtime() {
-            golem_common::model::entity::OwnerRuntime::Agent => {
-                return Err(anyhow::anyhow!(
-                    "RPC calls to the same agent are not supported"
-                ));
-            }
+        && matches!(
+            ctx.runtime(),
             golem_common::model::entity::OwnerRuntime::Entity(_)
-                if kind == RpcCallKind::Awaited =>
-            {
-                let caller = ctx.owner_invocation_id()?;
-                ctx.owner_execution
-                    .lane()
-                    .ensure_synchronous_owner_call(&caller)
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-            }
-            golem_common::model::entity::OwnerRuntime::Entity(_) => {}
-        }
+        )
+    {
+        let caller = ctx.owner_invocation_id()?;
+        ctx.owner_execution
+            .lane()
+            .ensure_synchronous_owner_call(&caller)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
 
     Ok(Ok(PreparedRpcInvocation {

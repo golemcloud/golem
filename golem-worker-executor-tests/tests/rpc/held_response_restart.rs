@@ -54,6 +54,7 @@ impl RpcDecorator for HoldResponseRpc {
         inner: &dyn Rpc,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &golem_common::model::caller::Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<
@@ -61,7 +62,7 @@ impl RpcDecorator for HoldResponseRpc {
         golem_service_base::error::worker_executor::WorkerExecutorError,
     > {
         let result = inner
-            .invocation_handle(invocation_id, caller, operation, auth)
+            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
             .await;
         if operation
             == golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Cancel
@@ -99,6 +100,7 @@ impl RpcDecorator for HoldResponseRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -122,6 +124,7 @@ impl RpcDecorator for HoldResponseRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -177,6 +180,7 @@ impl RpcDecorator for HoldResponseRpc {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         key: Option<IdempotencyKey>,
@@ -201,6 +205,7 @@ impl RpcDecorator for HoldResponseRpc {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
                 key,
@@ -227,6 +232,7 @@ impl RpcDecorator for HoldResponseRpc {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
@@ -255,6 +261,7 @@ impl RpcDecorator for HoldResponseRpc {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
                 card,

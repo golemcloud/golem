@@ -74,6 +74,14 @@ pub struct Limits {
     /// from its start until it returns its result; further invocations wait as pending, in
     /// arrival order. A serial agent runs one at a time whatever the bound.
     pub max_running_invocations_per_agent: NonZeroUsize,
+    /// Maximum number of due pending invocations of one agent. A new invocation that finds this
+    /// many is refused with `429`; a scheduled invocation and a manual update are never refused,
+    /// and a call that its own call tree makes on the agent does not count against it.
+    pub max_pending_invocations_per_agent: NonZeroUsize,
+    /// The delay a caller refused by `max_pending_invocations_per_agent` is told to wait before
+    /// it retries (`Retry-After`), in whole seconds.
+    #[serde(with = "humantime_serde")]
+    pub pending_bound_retry_after: Duration,
     /// Maximum time a `golem:file-lock` acquire waits for another Store of the agent to release
     /// the lock. The acquire then fails with `timeout`, which an embedded database reports as
     /// busy.
@@ -179,6 +187,16 @@ impl SafeDisplay for Limits {
             &mut result,
             "max running invocations per agent: {}",
             self.max_running_invocations_per_agent
+        );
+        let _ = writeln!(
+            &mut result,
+            "max pending invocations per agent: {}",
+            self.max_pending_invocations_per_agent
+        );
+        let _ = writeln!(
+            &mut result,
+            "pending bound retry after: {:?}",
+            self.pending_bound_retry_after
         );
         let _ = writeln!(
             &mut result,
@@ -617,6 +635,8 @@ impl Default for Limits {
             max_invocation_duration: None,
             tail_work_settle_timeout: Duration::from_secs(30),
             max_running_invocations_per_agent: NonZeroUsize::new(32).unwrap(),
+            max_pending_invocations_per_agent: NonZeroUsize::new(1024).unwrap(),
+            pending_bound_retry_after: Duration::from_secs(1),
             file_lock_wait_timeout: Duration::from_secs(5),
         }
     }

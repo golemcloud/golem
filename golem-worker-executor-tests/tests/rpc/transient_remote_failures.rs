@@ -48,6 +48,7 @@ impl Rpc for TransientFailures {
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &golem_common::model::caller::Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<
@@ -58,7 +59,7 @@ impl Rpc for TransientFailures {
             return Err(WorkerExecutorError::ShardingNotReady);
         }
         self.inner
-            .invocation_handle(invocation_id, caller, operation, auth)
+            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
             .await
     }
 
@@ -71,6 +72,7 @@ impl Rpc for TransientFailures {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -84,6 +86,7 @@ impl Rpc for TransientFailures {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -124,6 +127,7 @@ impl Rpc for TransientFailures {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         key: Option<IdempotencyKey>,
@@ -139,6 +143,7 @@ impl Rpc for TransientFailures {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
                 key,
@@ -160,6 +165,7 @@ impl Rpc for TransientFailures {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
@@ -177,6 +183,7 @@ impl Rpc for TransientFailures {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
                 card,
@@ -197,6 +204,7 @@ impl Rpc for TransientFailures {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -218,6 +226,7 @@ impl Rpc for TransientFailures {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
             )

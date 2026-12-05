@@ -25,7 +25,8 @@ mod values;
 
 use cards::{
     card_id_from_wit, card_id_to_wit, card_install_failure_from_wit, card_install_failure_to_wit,
-    invocation_wallet_pin_from_wit, invocation_wallet_pin_to_wit,
+    invocation_ancestors_from_wit, invocation_ancestors_to_wit, invocation_wallet_pin_from_wit,
+    invocation_wallet_pin_to_wit, public_agent_ancestors_to_wit,
     public_invocation_wallet_pin_to_wit, queued_card_event_to_wit, raw_queued_card_event_from_wit,
     raw_queued_card_event_to_wit,
 };
@@ -475,6 +476,7 @@ impl From<golem_common::model::oplog::AgentError> for oplog::WorkerError {
                 })
             }
             AgentError::PermissionDenied(message) => Self::PermanentError(message),
+            AgentError::ReentrantCall(message) => Self::PermanentError(message),
         }
     }
 }

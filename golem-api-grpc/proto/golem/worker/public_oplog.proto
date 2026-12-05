@@ -334,6 +334,15 @@ message AgentInvocationStartedParameters {
   google.protobuf.Timestamp timestamp = 1;
   PublicAgentInvocation invocation = 2;
   PublicInvocationWalletPin wallet_pin = 3;
+  repeated PublicAgentAncestors ancestors = 4;
+}
+
+// The invocations on one agent that an invocation descends from.
+message PublicAgentAncestors {
+  AgentId agent_id = 1;
+  repeated golem.common.UUID invocation_ids = 2;
+  // A snapshot save, a snapshot load or one of their hooks of the agent is listed.
+  bool agent_work = 3;
 }
 
 message WalletVersionToken {
@@ -740,6 +749,7 @@ message PendingAgentInvocationParameters {
   google.protobuf.Timestamp timestamp = 1;
   PublicAgentInvocation invocation = 2;
   google.protobuf.Timestamp not_before = 3;
+  repeated PublicAgentAncestors ancestors = 4;
 }
 
 message SnapshotBasedUpdateParameters {

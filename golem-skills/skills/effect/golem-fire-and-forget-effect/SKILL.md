@@ -94,8 +94,9 @@ result is intentionally not needed.
 
 ## Break an Awaited RPC Cycle
 
-Durable agents process invocations sequentially. If agent A awaits agent B and B then awaits A,
-both can wait forever. Trigger the callback so B does not wait for A to become available:
+If agent A awaits agent B and B then awaits A, B's call back would wait for the invocation that
+waits for it, so Golem refuses it with the `reentrant-call` RPC error. Trigger the callback so B does
+not wait for A to become available:
 
 ```typescript
 // Agent A may await work performed by B.
@@ -109,6 +110,8 @@ yield* caller.onWorkDone.trigger({ result });
 
 The callback can run only after the currently active invocation on A finishes. Do not read its
 result or assume its side effects are already visible when `.trigger(...)` returns.
+
+The direction matters. If A *triggers* B instead, an awaited call from B back to a serial A is refused with `reentrant-call`, even after A's invocation finished: trigger or schedule that call too.
 
 ## Background Work and Fan-Out
 

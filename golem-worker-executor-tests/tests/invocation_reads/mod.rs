@@ -164,6 +164,7 @@ pub(super) async fn handle_request(
         .client
         .clone()
         .invocation_handle(InvocationHandleRequest {
+            ancestors: Default::default(),
             agent_id: Some(target.agent_id.into()),
             environment_id: Some(target.environment_id.into()),
             invocation_id: Some(key.0.into()),
@@ -297,6 +298,7 @@ pub(super) async fn schedule_from(
         .primary()
         .schedule_invocation(
             AgentInvocation::AgentMethod {
+                ancestors: Default::default(),
                 idempotency_key: key,
                 method_name: "inc_global_by".to_string(),
                 input: data_value!(amount).into_parts().1.try_into().unwrap(),
@@ -792,6 +794,7 @@ async fn complete_with_an_external_result(
     worker
         .clone()
         .invoke(AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key: key,
             method_name: "inc_global_by".to_string(),
             input: data_value!(19u64).into_parts().1.try_into().unwrap(),
@@ -853,6 +856,7 @@ async fn invocations_are_read_by_id_and_listed_in_pages(
         .await?;
     let env = component.environment_id;
     let invocation = |key: &InvocationId| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: *key,
         method_name: "inc_global_by".to_string(),
         input: data_value!(1u64).into_parts().1.try_into().unwrap(),

@@ -370,6 +370,19 @@ pub(super) fn error_response(
     error: RequestHandlerError,
 ) -> Result<RouteExecutionResult, RequestHandlerError> {
     use crate::service::worker::CallWorkerExecutorError;
+    if let RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
+        WorkerExecutorError::PendingBoundFull {
+            retry_after_seconds,
+            ..
+        },
+    )) = &error
+    {
+        let mut result = response(StatusCode::TOO_MANY_REQUESTS);
+        result
+            .headers
+            .insert(http::header::RETRY_AFTER, (*retry_after_seconds).into());
+        return Ok(result);
+    }
     let status = match &error {
         RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
             WorkerExecutorError::InvalidRequest { details },
@@ -1064,6 +1077,22 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(running.status, StatusCode::CONFLICT);
+
+        let full = error_response(RequestHandlerError::AgentInvocationFailed(
+            WorkerServiceError::GolemError(WorkerExecutorError::PendingBoundFull {
+                agent_id: golem_common::model::AgentId::from_parts(7, 3),
+                retry_after_seconds: 4,
+            }),
+        ))
+        .unwrap();
+        assert_eq!(full.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            full.headers
+                .get(&http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("4"),
+            "the pending bound's delay, not the load-rejection constant"
+        );
     }
 
     #[test]

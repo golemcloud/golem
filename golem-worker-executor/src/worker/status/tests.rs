@@ -780,6 +780,66 @@ fn the_never_live_mark_survives_folds_and_reports_sandboxed_over_the_folded_stat
     assert_eq!(exited.underlying_status(), Some(AgentStatus::Exited));
 }
 
+/// A pending entry keeps only the part of its call-tree ancestry that names the agent holding it,
+/// and the fold takes that agent from `Create` even when `Create` was folded earlier.
+#[test]
+fn a_pending_invocation_keeps_only_the_ancestors_on_its_own_agent() {
+    use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
+    use golem_common::model::{InvocationRequestOperation, StoredAgentInvocationPayload};
+    use std::collections::BTreeSet;
+
+    let retry = RetryConfig::default();
+    let here = AgentId::from_parts(7, 1);
+    let elsewhere = AgentId::from_parts(7, 2);
+    let own_invocation = InvocationId(Uuid::from_u128(11));
+    let other_invocation = InvocationId(Uuid::from_u128(12));
+    let ancestors: InvocationAncestors = [
+        (here, AncestorInvocation::Invocation(own_invocation)),
+        (here, AncestorInvocation::AgentWork),
+        (elsewhere, AncestorInvocation::Invocation(other_invocation)),
+    ]
+    .into_iter()
+    .collect();
+    let pending = OplogEntry::pending_agent_invocation(
+        None,
+        InvocationId(Uuid::from_u128(13)),
+        Box::new(InvocationRequestOperation::SaveSnapshot),
+        OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::SaveSnapshot {
+            caller: Caller::anonymous(),
+        })),
+        TraceId::generate(),
+        Vec::new(),
+        Vec::new(),
+        Box::new(ancestors),
+        true,
+    );
+
+    let created = update_status_with_new_entries(
+        AgentMode::Durable,
+        AgentStatusRecord::default(),
+        BTreeMap::from([(OplogIndex::from_u64(1), create_with_mark(false))]),
+        &retry,
+    )
+    .unwrap();
+    assert_eq!(created.agent_id, Some(here));
+    let status = update_status_with_new_entries(
+        AgentMode::Durable,
+        created,
+        BTreeMap::from([(OplogIndex::from_u64(2), pending)]),
+        &retry,
+    )
+    .unwrap();
+
+    assert_eq!(
+        status.pending_invocations[0].ancestors_here,
+        BTreeSet::from([
+            AncestorInvocation::Invocation(own_invocation),
+            AncestorInvocation::AgentWork,
+        ]),
+        "the entry keeps the target's own ancestors and drops the other agent's"
+    );
+}
+
 fn fold_marked_method_failure(recovery_error: Option<OplogEntry>) -> AgentStatusRecord {
     let invocation_id = InvocationId(Uuid::new_v4());
     let mut entries = vec![create_with_mark(true), started_invocation(&invocation_id)];
@@ -1606,6 +1666,7 @@ async fn incomplete_invocation_replay_does_not_hide_recovery_failure() {
         )
         .add_at(
             OplogEntry::AgentInvocationStarted {
+                ancestors: Default::default(),
                 timestamp: Timestamp::now_utc(),
                 invocation_id: idempotency_key,
                 operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -2367,6 +2428,7 @@ fn recovery_errors_are_not_invocation_results() {
         (
             OplogIndex::from_u64(1),
             OplogEntry::AgentInvocationStarted {
+                ancestors: Default::default(),
                 timestamp: Timestamp::now_utc(),
                 invocation_id: key,
                 operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -2423,6 +2485,7 @@ fn recovery_errors_are_not_invocation_results() {
 
 fn started_invocation(key: &InvocationId) -> OplogEntry {
     OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         invocation_id: *key,
         operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -2511,6 +2574,8 @@ fn pending_invocation_entry(key: &InvocationId) -> OplogEntry {
         TraceId::generate(),
         Vec::new(),
         Vec::new(),
+        Default::default(),
+        true,
     )
 }
 
@@ -3059,6 +3124,7 @@ fn rejection_error_is_attributed_to_the_cancelled_invocation_while_another_runs(
     for error in [
         AgentError::PermissionDenied("permission denied".to_string()),
         AgentError::InvalidRequest("method not found".to_string()),
+        AgentError::ReentrantCall("calls its own caller".to_string()),
     ] {
         let (results, current) = fold_results(vec![
             pending_invocation_entry(&denied),
@@ -4279,6 +4345,7 @@ async fn multiple_reverts() {
         .grow_memory(10)
         .grow_memory(100)
         .pending_invocation(AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key: k2,
             method_name: "b".to_string(),
             allow_streams: false,
@@ -4327,6 +4394,7 @@ async fn cancel_pending_invocation() {
 
     let test_case = TestCase::builder(0)
         .pending_invocation(AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key: k1,
             method_name: "a".to_string(),
             allow_streams: false,
@@ -4340,6 +4408,7 @@ async fn cancel_pending_invocation() {
             scope_card: None,
         })
         .pending_invocation(AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key: k2,
             method_name: "b".to_string(),
             allow_streams: false,
@@ -4359,6 +4428,7 @@ async fn permission_denied_rejection_survives_status_reconstruction() {
     let idempotency_key = InvocationId(Uuid::new_v4());
     let test_case = TestCase::builder(0)
         .pending_invocation(AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key,
             method_name: "denied".to_string(),
             allow_streams: false,
@@ -4409,6 +4479,7 @@ async fn invalid_request_rejection_survives_status_reconstruction() {
     let idempotency_key = InvocationId(Uuid::new_v4());
     let test_case = TestCase::builder(0)
         .pending_invocation(AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key,
             method_name: "removed_method".to_string(),
             allow_streams: false,
@@ -5991,6 +6062,7 @@ impl TestCaseBuilder {
     ) -> Self {
         let instance_id = Uuid::new_v4();
         let status = AgentStatusRecord {
+            agent_id: Some(owned_agent_id.agent_id()),
             component_revision,
             component_revision_for_replay: component_revision,
             component_revision_switches: vec![(OplogIndex::INITIAL, component_revision)],
@@ -6105,6 +6177,7 @@ impl TestCaseBuilder {
         let operation = InvocationOperation::Method(function_name.to_string());
         self.add_at(
             OplogEntry::AgentInvocationStarted {
+                ancestors: Default::default(),
                 timestamp: Timestamp::now_utc(),
                 invocation_id: idempotency_key,
                 operation: Box::new(payload.request_operation()),
@@ -6371,7 +6444,7 @@ impl TestCaseBuilder {
     }
 
     pub fn pending_invocation(self, invocation: AgentInvocation) -> Self {
-        let (idempotency_key, invocation_payload, invocation_context) =
+        let (idempotency_key, invocation_payload, invocation_context, ancestors) =
             invocation.clone().into_parts();
         let (operation, stored) = invocation_payload.into_stored();
         let entry = OplogEntry::pending_agent_invocation(
@@ -6382,6 +6455,8 @@ impl TestCaseBuilder {
             invocation_context.trace_id.clone(),
             invocation_context.trace_states.clone(),
             invocation_context.to_oplog_data(),
+            Box::new(ancestors),
+            true,
         )
         .rounded();
         let oplog_idx = OplogIndex::from_u64(self.entries.len() as u64 + 1);
@@ -6393,14 +6468,21 @@ impl TestCaseBuilder {
             _ => None,
         };
         let operation = invocation.clone().into_parts().1.operation();
+        let ancestors_here = invocation
+            .ancestors()
+            .on(&self.owned_agent_id.agent_id())
+            .cloned()
+            .collect();
         self.add(entry.clone(), move |mut status| {
             status.pending_invocations.push(PendingInvocationRef {
+                ancestors_here,
                 timestamp: entry.timestamp(),
                 not_before: None,
                 oplog_index: oplog_idx,
                 idempotency_key: ref_idempotency_key,
                 manual_update_target_revision,
                 operation,
+                caller_waits: true,
             });
             status
         })
@@ -10183,6 +10265,7 @@ mod region_fold {
 
     pub(super) fn manual_invocation(target: u64) -> OplogEntry {
         OplogEntry::PendingAgentInvocation {
+            ancestors: Default::default(),
             timestamp: Timestamp::from(1_000),
             not_before: None,
             invocation_id: InvocationId(Uuid::new_v4()),
@@ -10195,6 +10278,7 @@ mod region_fold {
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         }
     }
 
@@ -10817,6 +10901,8 @@ mod invocation_payloads {
     ) -> OplogEntry {
         match entry {
             OplogEntry::PendingAgentInvocation {
+                ancestors: _,
+                caller_waits,
                 timestamp,
                 not_before,
                 invocation_id,
@@ -10826,6 +10912,8 @@ mod invocation_payloads {
                 trace_states,
                 invocation_context,
             } => OplogEntry::PendingAgentInvocation {
+                ancestors: Default::default(),
+                caller_waits,
                 timestamp,
                 not_before,
                 invocation_id,
@@ -10859,6 +10947,7 @@ mod invocation_payloads {
 
     fn method_invocation() -> OplogEntry {
         OplogEntry::PendingAgentInvocation {
+            ancestors: Default::default(),
             timestamp: Timestamp::from(1_000),
             not_before: None,
             invocation_id: InvocationId(Uuid::new_v4()),
@@ -10878,6 +10967,7 @@ mod invocation_payloads {
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         }
     }
 
@@ -11670,6 +11760,7 @@ fn an_external_payload_keeps_the_operation_of_its_entry() {
         unreachable!()
     };
     let external = OplogEntry::PendingAgentInvocation {
+        ancestors: Default::default(),
         timestamp,
         not_before,
         invocation_id,
@@ -11682,6 +11773,7 @@ fn an_external_payload_keeps_the_operation_of_its_entry() {
         trace_id,
         trace_states,
         invocation_context,
+        caller_waits: true,
     };
     let status = update_status_with_new_entries(
         AgentMode::Durable,

@@ -313,20 +313,22 @@ fn handle_target<U: Send + 'static, Ctx: WorkerCtx>(
     accessor.with(|mut access| Ok(access.get().table().get(self_)?.id.clone()))
 }
 
-/// Asks the target about the invocation as the calling agent. The wait is an RPC wait, so a
-/// long `await` lets the agent suspend; an interrupt or a suspension ends it with its kind.
+/// Asks the target about the invocation as the calling agent, with the call tree a call made
+/// here would carry. The wait is an RPC wait, so a long `await` lets the agent suspend; an
+/// interrupt or a suspension ends it with its kind.
 async fn observe<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     id: &OwnedInvocationId,
     operation: InvocationHandleOperation,
     auth: AuthCtx,
 ) -> Result<Observed, golem_common::model::InterruptKind> {
-    let (rpc, caller) = with_import_access(accessor, |mut access| {
+    let (rpc, caller, ancestors) = with_import_access(accessor, |mut access| {
         let ctx = access.get();
-        (ctx.rpc(), ctx.outgoing_caller())
+        (ctx.rpc(), ctx.outgoing_caller(), ctx.outgoing_ancestors())
     });
     suspendable(accessor, async move {
-        rpc.invocation_handle(id, &caller, operation, &auth).await
+        rpc.invocation_handle(id, &caller, &ancestors, operation, &auth)
+            .await
     })
     .await
 }

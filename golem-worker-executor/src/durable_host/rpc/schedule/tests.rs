@@ -72,6 +72,7 @@ impl WorkerProxy for ScheduleSession {
         _: InvocationContextStack,
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
+        _: &golem_common::base_model::InvocationAncestors,
         _: &AuthCtx,
         _: Option<IdempotencyKey>,
         _: InvocationFreshnessDisposition,
@@ -87,6 +88,7 @@ impl WorkerProxy for ScheduleSession {
         _: InvocationContextStack,
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
+        _: &golem_common::base_model::InvocationAncestors,
         _: &AuthCtx,
         _: Option<IdempotencyKey>,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
@@ -107,6 +109,7 @@ impl WorkerProxy for ScheduleSession {
         _: InvocationContextStack,
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
+        _: &golem_common::base_model::InvocationAncestors,
         _: EnvironmentId,
         _: &AuthCtx,
         _: Option<ScopeCard>,
@@ -254,6 +257,7 @@ async fn remote_schedule(
         fingerprint,
         request_key,
         AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key: final_id.id(),
             method_name: "increment".to_string(),
             input: SchemaValue::Tuple {

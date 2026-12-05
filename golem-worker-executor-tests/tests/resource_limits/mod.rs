@@ -160,6 +160,7 @@ impl PermitPressure {
             callers::anonymous(),
             InvocationFreshnessDisposition::MayExist,
             CreateIntent::Create {
+                ancestors: Default::default(),
                 owner: NewOwner::keyed(self.component.id, name.clone()),
                 idempotency_key: None,
                 exclusive: false,

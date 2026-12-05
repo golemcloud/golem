@@ -137,6 +137,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         invocation: invocation.try_into()?,
         wallet_pin: public_invocation_wallet_pin_to_wit(wallet_pin),
+        ancestors: public_agent_ancestors_to_wit(ancestors),
     } }
     AgentInvocationReturned { record AgentInvocationReturnedParams => AgentInvocationReturnedParameters {
         timestamp: timestamp.into(),
@@ -191,6 +192,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         not_before: not_before.map(Into::into),
         invocation: invocation.try_into()?,
+        ancestors: public_agent_ancestors_to_wit(ancestors),
     } }
     PendingUpdate { record PendingUpdateParams => PendingUpdateParameters {
         timestamp: timestamp.into(),

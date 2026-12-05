@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
 use golem_common::model::InvocationId;
 
 use crate::durable_host::durability::{
@@ -73,6 +74,7 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
         >,
         context: golem_common::model::invocation_context::InvocationContextStack,
         wallet_pin: golem_common::model::card::InvocationWalletPin,
+        ancestors: golem_common::base_model::InvocationAncestors,
         selected_preparation: Option<(super::DurableStreamingInvocationRequest, Option<String>)>,
     ) -> Result<Option<OplogIndex>, WorkerExecutorError> {
         if let Some((request, _)) = &selected_preparation {
@@ -96,6 +98,7 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
                                 payload,
                                 context,
                                 wallet_pin,
+                                ancestors,
                                 selected_preparation,
                                 Some(admission),
                             )
@@ -111,6 +114,7 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
             payload,
             context,
             wallet_pin,
+            ancestors,
             None,
             None,
         )
@@ -126,6 +130,7 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
         >,
         context: golem_common::model::invocation_context::InvocationContextStack,
         wallet_pin: golem_common::model::card::InvocationWalletPin,
+        ancestors: golem_common::base_model::InvocationAncestors,
         selected_preparation: Option<(super::DurableStreamingInvocationRequest, Option<String>)>,
         admission: Option<
             std::sync::Arc<crate::durable_host::durable_stream::StreamWriteAdmission>,
@@ -225,6 +230,7 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
                 payload,
                 context,
                 wallet_pin,
+                ancestors,
             );
             let admission = admission.expect("selected preparation holds producer admission");
             admission
@@ -287,6 +293,7 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
                 payload,
                 context,
                 wallet_pin,
+                ancestors,
             )
             .await
             .map_err(|err| match err.into_refusal() {
@@ -547,9 +554,10 @@ async fn invoke_observed<Ctx: WorkerCtx>(
         display_name,
         read_only_method,
         call,
+        ancestors,
     } = lowered;
     let (invocation_call, call, invocation_identity) =
-        InvocationCall::begin(&mut store, display_name, read_only_method, call).await?;
+        InvocationCall::begin(&mut store, display_name, read_only_method, call, ancestors).await?;
     let display_name = invocation_call.display_name.clone();
     let call_future = async {
         invocation_identity?;
@@ -582,6 +590,8 @@ struct InvocationCall {
     defers_producer_settlement: bool,
     primary_body: Option<crate::durable_host::PrimaryInvocationBody>,
     deadline: Option<crate::durable_host::InvocationDeadline>,
+    /// Held while a snapshot load or save runs, with its hooks.
+    _agent_work: Option<super::AgentWorkWindow>,
 }
 
 impl InvocationCall {
@@ -594,9 +604,18 @@ impl InvocationCall {
         display_name: String,
         read_only_method: Option<String>,
         call: LoweredCall,
+        ancestors: InvocationAncestors,
     ) -> Result<(Self, PreparedCall, Result<(), WorkerExecutorError>), WorkerExecutorError> {
         let operator_authorized = matches!(&call, LoweredCall::ProcessOplogEntries { .. });
+        let agent_work = matches!(
+            &call,
+            LoweredCall::SaveSnapshot { .. } | LoweredCall::LoadSnapshot { .. }
+        );
         let reads_only = read_only_method.is_some() && matches!(&call, LoweredCall::Invoke { .. });
+        // Set before the guest can make a call, so admission sees the window for every call the
+        // load, save or hooks make.
+        let agent_work_window =
+            agent_work.then(|| store.data().get_public_state().worker().begin_agent_work());
 
         // The invocation start records the authority that admits any secret handles
         // carried by the input. Materialize those handles only after that admission.
@@ -664,6 +683,16 @@ impl InvocationCall {
         let invocation_caller = call.caller();
         let durable_ctx = store.data_mut().durable_ctx_mut();
         durable_ctx.set_invocation_caller(Some(invocation_caller));
+        // Snapshot save and load have no invocation ID of their own: their calls list the agent's
+        // own work, so a call back to the agent from them is a cycle.
+        let ancestors = if agent_work {
+            [(*durable_ctx.agent_id(), AncestorInvocation::AgentWork)]
+                .into_iter()
+                .collect()
+        } else {
+            ancestors
+        };
+        durable_ctx.set_invocation_ancestors(ancestors);
         let invocation_identity = durable_ctx.set_invocation_id(call.has_invocation_id());
         durable_ctx
             .report_start_to_read_only_misses(reads_only)
@@ -678,6 +707,7 @@ impl InvocationCall {
                 defers_producer_settlement,
                 primary_body,
                 deadline,
+                _agent_work: agent_work_window,
             },
             call,
             invocation_identity,
@@ -697,8 +727,7 @@ impl InvocationCall {
     ) -> Result<InvokeResult, WorkerExecutorError> {
         let durable_ctx = store.data_mut().durable_ctx_mut();
         durable_ctx.focus_invocation(self.key);
-        durable_ctx.set_invocation_caller(None);
-        let cleared_identity = durable_ctx.set_invocation_id(false);
+        durable_ctx.end_call_identity(self.key);
         durable_ctx.set_invocation_in_flight(self.key, false);
 
         if self.read_only {
@@ -710,7 +739,6 @@ impl InvocationCall {
                 .durable_ctx_mut()
                 .authorize_loop_invocation_by_operator(false);
         }
-        cleared_identity?;
 
         let mut call_result = match call_outcome {
             Ok(result) => result,
@@ -1040,9 +1068,12 @@ impl InFlightInvocation {
             display_name,
             read_only_method,
             call,
+            ancestors,
         } = lowered;
         let (call, prepared, invocation_identity) =
-            match InvocationCall::begin(store, display_name, read_only_method, call).await {
+            match InvocationCall::begin(store, display_name, read_only_method, call, ancestors)
+                .await
+            {
                 Ok(begun) => begun,
                 Err(error) => return Started::Ended(Err(error)),
             };
@@ -4276,6 +4307,9 @@ pub struct LoweredInvocation {
     pub read_only_method: Option<String>,
     /// The typed export call to perform.
     call: LoweredCall,
+    /// The call-tree ancestry of the invocation. Snapshot save and load replace it with the
+    /// agent's own work when they begin.
+    ancestors: InvocationAncestors,
 }
 
 impl LoweredInvocation {
@@ -4581,6 +4615,7 @@ pub(crate) fn validate_fresh_invocation(
             .ok_or_else(|| WorkerExecutorError::invalid_request("method_name is required"))?,
         input,
         allow_streams: start.allow_streams,
+        ancestors: Default::default(),
         invocation_context: golem_common::model::invocation_context::InvocationContextStack::fresh(
         ),
         caller: golem_common::model::caller::Caller::anonymous(),
@@ -4596,6 +4631,7 @@ pub fn lower_invocation(
     execution_input: Option<TypedSchemaValue>,
 ) -> Result<LoweredInvocation, WorkerExecutorError> {
     let agent_id = owner_context.agent();
+    let ancestors = invocation.ancestors();
     match invocation {
         AgentInvocation::AgentInitialization { input, caller, .. } => {
             let agent_type = resolve_agent_type(component_metadata, agent_id)?;
@@ -4606,6 +4642,7 @@ pub fn lower_invocation(
             Ok(LoweredInvocation {
                 display_name: "initialize".to_string(),
                 read_only_method: None,
+                ancestors,
                 call: LoweredCall::Initialize {
                     agent_type: agent_type.type_name.to_string(),
                     input,
@@ -4674,6 +4711,7 @@ pub fn lower_invocation(
             Ok(LoweredInvocation {
                 display_name: method_name.clone(),
                 read_only_method,
+                ancestors,
                 call: LoweredCall::Invoke {
                     method_name,
                     input,
@@ -4696,6 +4734,7 @@ pub fn lower_invocation(
         } => Ok(LoweredInvocation {
             display_name: format!("{tool_name}:{}", command_path.join("/")),
             read_only_method: None,
+            ancestors,
             call: LoweredCall::ExternalTool {
                 activation,
                 tool_name,
@@ -4714,6 +4753,7 @@ pub fn lower_invocation(
         AgentInvocation::SaveSnapshot { caller, .. } => Ok(LoweredInvocation {
             display_name: "save-snapshot".to_string(),
             read_only_method: Some("save-snapshot".to_string()),
+            ancestors,
             call: LoweredCall::SaveSnapshot { caller },
         }),
         AgentInvocation::LoadSnapshot {
@@ -4731,6 +4771,7 @@ pub fn lower_invocation(
             Ok(LoweredInvocation {
                 display_name: "load-snapshot".to_string(),
                 read_only_method: Some("load-snapshot".to_string()),
+                ancestors,
                 call: LoweredCall::LoadSnapshot {
                     snapshot: snapshot.into(),
                     input,
@@ -4765,6 +4806,7 @@ pub fn lower_invocation(
             Ok(LoweredInvocation {
                 display_name: "process-oplog-entries".to_string(),
                 read_only_method: None,
+                ancestors,
                 call: LoweredCall::ProcessOplogEntries {
                     account_info,
                     config,
@@ -5492,6 +5534,7 @@ mod tests {
         let (input, _) =
             golem_common::model::agent::NativeMethodInput::capture(proto, Vec::new()).unwrap();
         AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key: InvocationId(Uuid::from_u128(1)),
             method_name: METHOD_NAME.to_string(),
             input: golem_common::model::agent::AgentMethodInput::Native(input),
@@ -6154,6 +6197,7 @@ mod tests {
         let lowered = LoweredInvocation {
             display_name: "clock-race:fetch".to_string(),
             read_only_method: None,
+            ancestors: Default::default(),
             call: LoweredCall::ExternalTool {
                 activation: Box::new(crate::test_tools::tool_activation(
                     tool_name.clone(),

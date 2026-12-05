@@ -177,7 +177,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 worker.schedule_stream_session_expiry(attached.acceptance.public_session_id.clone(), key,
                     attached.acceptance.expiry_deadline_millis).await?;
                 match worker.enqueue_worker_invocation_with_attachment(invocation,
-                    read_only_cache::InvocationEffect::UnknownAssumeMutating, None, Some(attached.clone())).await? {
+                    read_only_cache::InvocationEffect::UnknownAssumeMutating, None, Some(attached.clone()), true).await? {
                     EnqueueInvocationOutcome::Appended { stored: StoredAppend::Reported(index), .. } => {
                         attached.pending_invocation_oplog_index = index;
                         (attached, false)
@@ -454,7 +454,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         invocation: AgentInvocation,
     ) -> Result<OplogEntry, WorkerExecutorError> {
         self.accept_ephemeral_invocation(&invocation)?;
-        let (idempotency_key, invocation_payload, invocation_context) = invocation.into_parts();
+        let (idempotency_key, invocation_payload, invocation_context, ancestors) =
+            invocation.into_parts();
         let invocation_context = invocation_context
             .limit_depth(self.deps.config().limits.max_invocation_context_stack_depth);
         let (operation, payload) = self
@@ -475,6 +476,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             invocation_context.trace_id,
             invocation_context.trace_states,
             invocation_context_spans,
+            Box::new(ancestors),
+            true,
         ))
     }
     /// Accepts a durable streaming invocation with metering and attempt reporting.

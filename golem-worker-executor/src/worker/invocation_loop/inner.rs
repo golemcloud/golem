@@ -368,18 +368,58 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 .data()
                 .durable_ctx()
                 .is_interrupting();
-        if self.busy.admission_waits() || interrupting {
+        if interrupting {
             return Ok(SelectedWork::Idle(status));
         }
-        let occupancy = Occupancy::new(&status.running, background_work_active);
-        Ok(SelectedWork::next(
-            &mut queue,
-            status,
-            &self.admission_policy,
-            occupancy,
-            !self.busy.is_empty(),
-            Timestamp::now_utc(),
-        ))
+        let now = Timestamp::now_utc();
+        let selected = if self.busy.admission_waits() {
+            SelectedWork::Idle(status)
+        } else {
+            let occupancy = Occupancy::new(&status.running, background_work_active);
+            SelectedWork::next(
+                &mut queue,
+                status,
+                &self.admission_policy,
+                occupancy,
+                !self.busy.is_empty(),
+                now,
+            )
+        };
+        drop(queue);
+        if let SelectedWork::Idle(status) = &selected {
+            self.end_reentrant_waits(status, now).await?;
+        }
+        Ok(selected)
+    }
+
+    /// Every due pending invocation waits when the loop selects no work. One whose call tree
+    /// lists an invocation that occupies the agent, and that a caller waits for, waits for work
+    /// that waits for it, so it is ended with `reentrant-call`. The append job and the await
+    /// check refuse most of them; this catches the ones that became due or started waiting after
+    /// their caller began to wait. One that nobody waits for, such as a trigger, waits for its
+    /// turn and is not ended.
+    async fn end_reentrant_waits(
+        &self,
+        status: &AgentStatusRecord,
+        now: Timestamp,
+    ) -> Result<(), WorkerExecutorError> {
+        let agent_work_runs = self.parent.agent_work_runs();
+        let reentrant = status
+            .pending_invocations
+            .iter()
+            .filter(|pending| {
+                pending.is_due(now)
+                    && self.parent.waited_for(pending)
+                    && occupies(&pending.ancestors_here, &status.running, agent_work_runs)
+            })
+            .filter_map(|pending| pending.idempotency_key().copied())
+            .collect::<Vec<_>>();
+        if reentrant.is_empty() {
+            return Ok(());
+        }
+        self.parent
+            .end_reentrant_pending_invocations(&reentrant)
+            .await
     }
 
     /// Publishes the resident filesystem generation for external reads and listings once the agent

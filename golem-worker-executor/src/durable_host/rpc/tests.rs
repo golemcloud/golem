@@ -329,6 +329,7 @@ impl Rpc for ActivatingRpc {
         &self,
         _invocation_id: &golem_common::model::OwnedInvocationId,
         _caller: &golem_common::model::caller::Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         _auth: &AuthCtx,
     ) -> Result<
@@ -347,6 +348,7 @@ impl Rpc for ActivatingRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _idempotency_key: IdempotencyKey,
@@ -382,6 +384,7 @@ impl Rpc for ActivatingRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _idempotency_key: Option<IdempotencyKey>,
@@ -406,6 +409,7 @@ impl Rpc for ActivatingRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _scope_card: Option<ScopeCard>,
@@ -428,6 +432,7 @@ impl Rpc for ActivatingRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
     ) -> Result<(), ServiceRpcError> {
@@ -442,6 +447,7 @@ impl Rpc for RecordingScopeCardRpc {
         &self,
         _invocation_id: &golem_common::model::OwnedInvocationId,
         _caller: &golem_common::model::caller::Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         _auth: &AuthCtx,
     ) -> Result<
@@ -460,6 +466,7 @@ impl Rpc for RecordingScopeCardRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _idempotency_key: IdempotencyKey,
@@ -494,6 +501,7 @@ impl Rpc for RecordingScopeCardRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _idempotency_key: Option<IdempotencyKey>,
@@ -517,6 +525,7 @@ impl Rpc for RecordingScopeCardRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -538,6 +547,7 @@ impl Rpc for RecordingScopeCardRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
     ) -> Result<(), ServiceRpcError> {
@@ -569,6 +579,7 @@ async fn replay_pending_activation_makes_no_create_request() {
         AccountId::new(),
         agent_id(5),
         crate::test_callers::agent_caller(agent_id(5)),
+        Default::default(),
         vec![],
         vec![],
         InvocationContextStack::fresh(),
@@ -624,6 +635,7 @@ async fn await_dispatch_forwards_the_resolved_scope_card_to_the_rpc_layer() {
         AccountId::new(),
         agent_id(5),
         crate::test_callers::agent_caller(agent_id(5)),
+        Default::default(),
         vec![],
         vec![],
         InvocationContextStack::fresh(),
@@ -843,5 +855,45 @@ fn deferred_ephemeral_target_never_requests_replay_activation() {
     assert_eq!(
         target.target_creation_data().0,
         vec![("KEY".to_string(), "value".to_string())]
+    );
+}
+
+/// A reentrant call never runs however often it is sent, so it is the call's permanent result; a
+/// full pending bound drains, so the caller retries it with the same key, no sooner than the
+/// target's `Retry-After`.
+#[test]
+fn reentrant_call_is_permanent_and_a_full_pending_bound_is_transient() {
+    use super::execution::{classify_rpc_error, rpc_retry_floor};
+    use crate::durable_host::durability::HostFailureKind;
+    use crate::services::rpc::RpcError;
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
+
+    let agent_id = AgentId::from_parts(7, 3);
+    assert_eq!(
+        classify_rpc_error(&RpcError::from(WorkerExecutorError::reentrant_call(
+            &agent_id
+        ))),
+        HostFailureKind::Permanent
+    );
+    assert_eq!(
+        classify_rpc_error(&RpcError::from(WorkerExecutorError::PendingBoundFull {
+            agent_id,
+            retry_after_seconds: 1,
+        })),
+        HostFailureKind::Transient
+    );
+    assert_eq!(
+        rpc_retry_floor(&RpcError::from(WorkerExecutorError::PendingBoundFull {
+            agent_id,
+            retry_after_seconds: 3,
+        })),
+        std::time::Duration::from_secs(3)
+    );
+    assert_eq!(
+        rpc_retry_floor(&RpcError::RemoteInternalError {
+            details: "unavailable".to_string(),
+        }),
+        std::time::Duration::ZERO,
+        "other transient failures keep the policy's delay"
     );
 }

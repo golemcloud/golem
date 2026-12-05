@@ -126,6 +126,7 @@ pub struct AgentInvocationStartedEntry {
     pub invocation_payload: AgentInvocationPayload,
     pub invocation_context: InvocationContextStack,
     pub wallet_pin: InvocationWalletPin,
+    pub ancestors: golem_common::base_model::InvocationAncestors,
 }
 
 /// A claimed `Start`: the replay handle for the claimed call plus the identity (`function_name`,

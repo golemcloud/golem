@@ -182,6 +182,9 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             if let Some(scope_card_id) = params.wallet_pin.scope_card_id {
                 let _ = writeln!(result, "{pad}scope card:        {scope_card_id}");
             }
+            for ancestors in &params.ancestors {
+                let _ = writeln!(result, "{pad}ancestors:         {ancestors}");
+            }
         }
         PublicOplogEntry::AgentInvocationReturned(params) => {
             let _ = writeln!(result, "AGENT INVOCATION RETURNED");
@@ -301,6 +304,9 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             if let Some(caller) = params.invocation.caller() {
                 let _ = writeln!(result, "{pad}original caller:   {}", caller.original);
                 let _ = writeln!(result, "{pad}immediate caller:  {}", caller.immediate);
+            }
+            for ancestors in &params.ancestors {
+                let _ = writeln!(result, "{pad}ancestors:         {ancestors}");
             }
         }
         PublicOplogEntry::PendingUpdate(params) => {

@@ -97,6 +97,7 @@ pub(super) async fn agent_invocation_to_public(
             idempotency_key,
             input,
             invocation_context,
+            ancestors: _,
             caller,
         } => {
             let metadata = components
@@ -135,6 +136,7 @@ pub(super) async fn agent_invocation_to_public(
             method_name,
             input,
             invocation_context,
+            ancestors: _,
             caller,
             scope_card: _,
             allow_streams: _,
@@ -161,6 +163,7 @@ pub(super) async fn agent_invocation_to_public(
             command_path,
             input,
             invocation_context,
+            ancestors: _,
             caller,
             ..
         } => {

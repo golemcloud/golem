@@ -1296,6 +1296,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             current_component,
             read_only_cache,
             read_only_cache_epoch: Arc::new(AtomicU64::new(0)),
+            agent_work_window: Arc::default(),
+            held_invocations: Arc::default(),
+            awaited_invocations: Arc::default(),
             read_only_misses: Arc::default(),
             external_reads: Arc::default(),
             durable_stream_producer: Arc::default(),
@@ -1339,10 +1342,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     AgentInvocation::AgentInitialization {
                         idempotency_key,
                         input: agent_id.parameters.value().clone(),
+                        ancestors: create_request.ancestors.clone(),
                         invocation_context,
                         caller,
                     },
                     None,
+                    true,
                 )
                 .await?;
             let status = worker.state_actor.status().await;
@@ -1357,6 +1362,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     idempotency_key,
                     status.invocation_results.change_generation(),
                     status.invocation_results.revert_generation(),
+                    None,
                     self.instance.clone().lock_owned().await,
                 )
                 .await?

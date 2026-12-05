@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::caller::Caller;
 
 impl<Ctx: WorkerCtx> Clone for DirectWorkerInvocationRpc<Ctx> {
@@ -288,6 +289,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         self_agent_id: &AgentId,
         self_stack: &InvocationContextStack,
         caller: Caller,
+        ancestors: &InvocationAncestors,
         freshness_disposition: InvocationFreshnessDisposition,
         live_streams_details: &str,
     ) -> Result<Arc<Worker<Ctx>>, RpcError> {
@@ -368,6 +370,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
                         method_parameters,
                         false,
                     )?),
+                    ancestors,
                 ),
             )
             .await?),
@@ -382,6 +385,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
@@ -401,10 +405,10 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         );
         if self.shard_service().check_worker(&target.agent_id).is_err() {
             self.remote_rpc
-                .invocation_handle(invocation_id, caller, operation, auth)
+                .invocation_handle(invocation_id, caller, ancestors, operation, auth)
                 .await
         } else {
-            self.local_invocation_handle(&target, invocation_id, caller, operation, auth)
+            self.local_invocation_handle(&target, invocation_id, caller, ancestors, operation, auth)
                 .await
         }
     }
@@ -496,6 +500,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -516,6 +521,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                     self_env,
                     self_stack,
                     caller,
+                    ancestors,
                     config,
                     auth_ctx,
                     idempotency_key,
@@ -551,6 +557,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 owner: new_owner,
                 exclusive,
                 idempotency_key: Some(idempotency_key),
+                ancestors: ancestors.clone(),
             },
         )
         .await?;
@@ -572,6 +579,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
@@ -634,6 +642,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                         InvocationRequestKey::Internal(key.clone()).owner_key(method_name)
                     }),
                     invocation,
+                    ancestors,
                 ),
             )
             .await?;
@@ -654,6 +663,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                     self_env,
                     self_stack,
                     caller,
+                    ancestors,
                     config,
                     auth_ctx,
                     idempotency_key,
@@ -676,6 +686,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -722,6 +733,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                     self_agent_id,
                     &self_stack,
                     caller.clone(),
+                    ancestors,
                     freshness_disposition,
                     "live streams require the attached streaming RPC",
                 )
@@ -738,6 +750,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 input: method_parameters
                     .try_into()
                     .map_err(|details| RpcError::ProtocolError { details })?,
+                ancestors: ancestors.clone(),
                 invocation_context: self_stack,
                 caller,
                 scope_card,
@@ -769,6 +782,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                     self_env,
                     self_stack,
                     caller,
+                    ancestors,
                     config,
                     auth_ctx,
                     scope_card,
@@ -793,6 +807,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -820,6 +835,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                     self_env,
                     self_stack,
                     caller,
+                    ancestors,
                     config,
                     auth_ctx,
                     scope_card,
@@ -896,6 +912,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 .transpose()
                 .map_err(|details| RpcError::ProtocolError { details })?,
             external_tool: None,
+            ancestors: Some(ancestors.into()),
         };
         let idempotency_key = InvocationRequestKey::Internal(idempotency_key)
             .finalize(
@@ -909,6 +926,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
             method_name,
             allow_streams: true,
             input: crate::grpc::capture_method_input(&start)?,
+            ancestors: ancestors.clone(),
             invocation_context: self_stack,
             caller,
             scope_card,
@@ -1171,6 +1189,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -1216,6 +1235,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                     self_agent_id,
                     &self_stack,
                     caller.clone(),
+                    ancestors,
                     freshness_disposition,
                     "live streams cannot be used in fire-and-forget invocations",
                 )
@@ -1232,6 +1252,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 input: method_parameters
                     .try_into()
                     .map_err(|details| RpcError::ProtocolError { details })?,
+                ancestors: ancestors.clone(),
                 invocation_context: self_stack,
                 caller,
                 scope_card: None,
@@ -1261,6 +1282,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                     self_env,
                     self_stack,
                     caller,
+                    ancestors,
                     config,
                     auth_ctx,
                 )
