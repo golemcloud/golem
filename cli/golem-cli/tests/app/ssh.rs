@@ -391,6 +391,8 @@ async fn ssh_runs_commands_in_order_and_idles_without_holding_the_owner() {
             "invoke",
             "--agent",
             OWNER,
+            "--stdout",
+            "--stderr",
             "bash",
             "--",
             "run",
@@ -1145,9 +1147,10 @@ mod interruption_tests {
             session.expect_str(MARKER)?;
 
             enter(session, script)?;
-            // The whole running line: "Ctrl+C to stop waiting" is the line of a command that cannot
-            // be stopped.
-            session.expect_str("Ctrl+C to stop\x1b[K")?;
+            // Output appears as the command writes it, before the stop, and the running line
+            // gives way to it. Without output, the whole running line shows: "Ctrl+C to stop
+            // waiting" is the line of a command that cannot be stopped.
+            session.expect_str(printed.unwrap_or("Ctrl+C to stop\x1b[K"))?;
             // The command has started when the stop arrives: a command that is stopped before it
             // starts prints nothing.
             std::thread::sleep(Duration::from_secs(3));
@@ -1155,9 +1158,6 @@ mod interruption_tests {
             // A stopped command returns within a second. The command itself would run for minutes,
             // so this limit is far from both.
             session.set_expect_timeout(Some(Duration::from_secs(30)));
-            if let Some(printed) = printed {
-                session.expect_str(printed)?;
-            }
             session.expect_str("[130]")?;
             session.expect_str(MARKER)?;
 
@@ -1265,8 +1265,8 @@ mod interruption_tests {
             let mut busy = runtime.spawn_blocking(move || {
                 let script = format!("fixture checkpoint /ssh-stop-queued {address}");
                 cli.run(&[
-                    "--yes", "tool", "invoke", "--agent", QUEUED, "bash", "--", "run", "--",
-                    &script,
+                    "--yes", "tool", "invoke", "--agent", QUEUED, "--stdout", "--stderr", "bash",
+                    "--", "run", "--", &script,
                 ])
             });
             let checkpoint = runtime.block_on(async {
@@ -1313,6 +1313,8 @@ mod interruption_tests {
                 "invoke",
                 "--stdin",
                 "/dev/null",
+                "--stdout",
+                "--stderr",
                 "--agent",
                 INPUT_END,
                 "bash",
@@ -1325,10 +1327,6 @@ mod interruption_tests {
         .await
         .expect("the tool call did not finish");
         assert!(output.success_or_dump());
-        assert!(
-            output.stdout_text().contains("done\\n"),
-            "{}",
-            output.stdout_text()
-        );
+        assert_eq!(output.stdout_text(), "done");
     }
 }

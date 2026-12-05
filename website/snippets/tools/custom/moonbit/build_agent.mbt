@@ -22,9 +22,10 @@ pub async fn BuildAgent::build(self : Self) -> Array[String] {
   // bash calls the bound git, npm, tsc and node tools:
   let run = @bash.BashClient::new().run( //@
     "git pull && npm install && tsc && node dist/build.js", //@
-    "/workspace/site", 600,
+    "/workspace/site", 600, None,
   ).unwrap()
-  if run.exit_code != 0 { fail(run.stderr) }
+  let done = run.collect().result.unwrap()
+  if done.exit_code != 0 { fail("build failed") }
   let file = "/workspace/site/dist/report.md"
   OutlineClient::new().outline(file).unwrap()
 }

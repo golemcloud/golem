@@ -16,6 +16,10 @@
 //! stays, and the calling agent or tool is the immediate caller. The built-in shell never
 //! appears as a caller.
 
+use super::external_tool_stdio::{
+    ExternalToolSession, StdinClose, start_external_tool_command, stdin_close_request,
+    stdout_of_a_successful_run,
+};
 use super::support::{
     CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, StreamEvidence, extracted_metadata, merge_deployment,
     set_filesystem_access,
@@ -587,7 +591,8 @@ async fn a_command_of_a_shell_started_on_an_agent_is_a_call_of_the_agent(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
-    let user = callers::account(AccountId::new());
+    // The live session calls as the account of the test context.
+    let user = callers::account(harness.context.account_id);
     let a = harness
         .executor
         .start_agent(
@@ -595,7 +600,6 @@ async fn a_command_of_a_shell_started_on_an_agent_is_a_call_of_the_agent(
             agent_key!(CALLER_AGENT_TYPE, "ssh-a"),
         )
         .await?;
-    let fingerprint = harness.executor.get_worker_metadata(&a).await?.fingerprint;
     let input = TypedSchemaValue::new(
         SchemaGraph::anonymous(SchemaType::record(
             // The canonical input of `bash run`: the positional script, then the options.
@@ -620,44 +624,30 @@ async fn a_command_of_a_shell_started_on_an_agent_is_a_call_of_the_agent(
             ],
         },
     );
-    let output = harness
-        .executor
-        .invoke_external_tool(
-            &a.agent_id,
-            fingerprint,
-            IdempotencyKey::fresh(),
-            ToolName::try_from("bash").unwrap(),
-            vec!["run".to_string()],
-            input,
-            InvocationContextStack::fresh(),
-            user.clone(),
-            None,
-        )
+    // `bash run` streams its stdout and stderr, so the call attaches both, as `golem ssh` does.
+    let ExternalToolSession {
+        sender,
+        mut responses,
+        accepted,
+    } = start_external_tool_command(
+        &harness.executor,
+        &harness.context,
+        &a.agent_id,
+        "bash",
+        "run",
+        input,
+        true,
+    )
+    .await?;
+    sender
+        .send(stdin_close_request(&accepted, StdinClose::End))
         .await?;
-    let AgentInvocationResult::ExternalTool { result } = output.result else {
-        anyhow::bail!("expected an external tool result, got {output:?}");
-    };
-    let result = result
-        .map_err(|error| anyhow::anyhow!("bash failed: {error:?}"))?
-        .result
-        .expect("bash returns its output");
-    let SchemaValue::Record { fields } = result.into_parts().1 else {
-        anyhow::bail!("bash returns a record");
-    };
-    let [
-        SchemaValue::String(stdout),
-        SchemaValue::String(stderr),
-        SchemaValue::U8(0),
-        _,
-    ] = fields.as_slice()
-    else {
-        anyhow::bail!("bash failed: {fields:?}");
-    };
-    assert!(stderr.is_empty(), "{stderr}");
+    // Both output streams arrive here; a clean run writes nothing to stderr.
+    let output = stdout_of_a_successful_run(&mut responses, "the bash run").await?;
     let a_principal = harness.agent_principal(&a).await?;
     assert_eq!(
-        stdout,
-        &callers::caller_text(&with_immediate(&user, a_principal))
+        String::from_utf8(output)?,
+        callers::caller_text(&with_immediate(&user, a_principal))
     );
     Ok(())
 }

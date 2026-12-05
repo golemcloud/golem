@@ -300,9 +300,11 @@ Golem schema, as OpenAI `text.format` and Anthropic `output_format`),
 **Stubs (`src/stubs.rs`)** type-check callers and `unimplemented!()` at
 runtime:
 
-- `bash_tool_guest_client::BashClient` (`new()`, `run(script, cwd,
-  timeout) -> Result<BashResult, ToolError<Infallible>>`): the client
-  `golem build` generates for the built-in `bash@0.2.1` release.
+- `bash_tool_guest_client::BashClient` (`new()`, async `run(script, cwd,
+  timeout, stdin: Option<InputStream>) -> Result<ToolInvocation<BashResult,
+  BashRunError>, ToolError<BashRunError>>`, where `collect().await` gives
+  the result, stdout and stderr and `BashResult` is `{ exit_code, cwd }`):
+  the client `golem build` generates for the built-in `bash@0.4.0` release.
 - `research_agent_guest_client::{ResearchAgent, Facts}` and
   `slack_agent_guest_client::SlackAgent`: guest clients for agents in other
   components (`get(..) -> Result<Self, ClientError>`, awaited methods, and
@@ -369,7 +371,7 @@ description in the descriptor.
   `#[tool_definition(requires_filesystem = true)]` line. `outline` is a
   sync tool method returning `Result<Headings, AppError>` (TS returns
   `ok(...)`); `async` would push the signature past 68 columns. A non-zero
-  bash exit returns `Err(run.stderr.into())` where TS throws.
+  bash exit returns `Err("build failed".into())` where TS throws.
 - tools/requests: `revealedKey` is `revealed_key` (Rust naming); 2 marked
   lines (the request builder and `http::send`) for TS's one `fetch`.
 - tools/publish: shows the `use` line for the generated crate, as the TS

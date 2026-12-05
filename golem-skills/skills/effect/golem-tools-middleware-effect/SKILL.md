@@ -12,21 +12,28 @@ Add the tool to the Effect component's `dependencies.tools`; `golem build`
 automatically generates its Effect client. Configure its runtime binding separately,
 then wire the generated source into the consumer's TypeScript paths and includes.
 No explicit bridge selection is needed for the dependency.
-Call the built-in `bash` release `0.2.1` from an Effect agent method:
+Call the built-in `bash` release `0.4.0` from an Effect agent method:
 
 ```typescript
-import { Effect } from 'effect';
+import { Effect, Result } from 'effect';
 import { client as bash } from 'bash-tool-guest-client';
 
-const program = Effect.gen(function* () {
-  const result = yield* bash.run("printf 'hello\\n'", '', 600);
-  return result.stdout;
-});
+const program = Effect.scoped(Effect.gen(function* () {
+  const run = yield* bash.run("printf 'hello\\n'", '', 600);
+  const collected = yield* run.collect;
+  const result = collected.result.pipe(Result.getOrThrow);
+  const stdout = collected.stdout.pipe(Result.getOrThrow);
+  if (result.exitCode !== 0) return yield* Effect.die(`bash exited ${result.exitCode}`);
+  return new TextDecoder().decode(stdout);
+}));
 ```
 
-Check the result's exit code when a nonzero shell exit should fail the method.
-For streaming commands, start and collect the invocation inside `Effect.scoped`.
-The collector preserves the result and both output outcomes independently.
+Bash streams the script's stdout and stderr while it runs, so `run` starts an
+invocation; its result holds only `exitCode` and `cwd`. Check the exit code when a
+nonzero shell exit should fail the method. Start and collect the invocation inside
+`Effect.scoped`. The collector preserves the result and both output outcomes
+independently; read `run.stdout` and `run.stderr` as `Stream`s to see output as it
+arrives.
 Generated calls fail with `ToolRuntimeError<E>` and require the tool runtime;
 they do not call the MCP server directly.
 

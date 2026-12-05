@@ -160,7 +160,12 @@ fn named_process_status_drives_shell_status_and_conditionals() {
         fn takes_stdin(&self) -> bool {
             false
         }
-        fn invoke(&self, _: Option<Vec<u8>>) -> CommandFuture<'_> {
+        fn invoke<'a>(
+            &'a self,
+            _: Option<Vec<u8>>,
+            _: OutputWriter<'a>,
+            _: OutputWriter<'a>,
+        ) -> CommandFuture<'a> {
             Box::pin(async move {
                 let SchemaValue::Record { fields } = self.0.input.value() else {
                     panic!()
@@ -186,7 +191,7 @@ fn named_process_status_drives_shell_status_and_conditionals() {
                     self.0.result_is_status,
                     Some(wire),
                 );
-                output
+                Ok(output)
             })
         }
     }
@@ -414,29 +419,24 @@ fn a_bound_command_is_named_by_its_tool_and_subcommands() {
 fn a_failed_output_channel_is_a_plain_line_that_names_the_command() {
     let cases = [
         (
-            OutputFailure::Stream(ByteStreamFailure::Cancelled),
+            ByteStreamFailure::Cancelled,
             "stdout",
             "crash-out emit-then-panic: stdout: cancelled",
         ),
         (
-            OutputFailure::Stream(ByteStreamFailure::Abandoned),
+            ByteStreamFailure::Abandoned,
             "stderr",
             "crash-out emit-then-panic: stderr: abandoned",
         ),
         (
-            OutputFailure::Stream(ByteStreamFailure::ResourceExhausted),
+            ByteStreamFailure::ResourceExhausted,
             "stdout",
             "crash-out emit-then-panic: stdout: resource exhausted",
         ),
         (
-            OutputFailure::Stream(ByteStreamFailure::Failed("stream producer failed".into())),
+            ByteStreamFailure::Failed("stream producer failed".into()),
             "stdout",
             "crash-out emit-then-panic: stdout: failed: stream producer failed",
-        ),
-        (
-            OutputFailure::LimitExceeded,
-            "stdout",
-            "crash-out emit-then-panic: stdout attachment limit exceeded",
         ),
     ];
     for (failure, channel, line) in cases {
@@ -451,7 +451,7 @@ fn a_failed_output_channel_is_a_plain_line_that_names_the_command() {
 fn a_crash_text_that_the_call_error_repeats_is_written_once() {
     let trace = "error while executing at wasm backtrace:\n    0:  0x3ae41 - provider.wasm!abort: \
                  wasm trap: wasm `unreachable` instruction executed";
-    let failure = OutputFailure::Stream(ByteStreamFailure::Failed(trace.into()));
+    let failure = ByteStreamFailure::Failed(trace.into());
     // A crashed tool's streams and its call error carry the same text; the error follows.
     assert_eq!(
         output_failure_line("crash-out emit-then-panic", "stdout", &failure, Some(trace)),

@@ -163,7 +163,15 @@
               }
             }
           },
-          "stderr": null,
+          "stderr": {
+            "doc": {
+              "description": "",
+              "examples": [],
+              "summary": ""
+            },
+            "mime": [],
+            "required": true
+          },
           "stdin": {
             "doc": {
               "description": "",
@@ -173,7 +181,15 @@
             "mime": [],
             "required": false
           },
-          "stdout": null
+          "stdout": {
+            "doc": {
+              "description": "",
+              "examples": [],
+              "summary": ""
+            },
+            "mime": [],
+            "required": true
+          }
         },
         "doc": {
           "description": "",
@@ -197,20 +213,6 @@
           "kind": "record",
           "value": {
             "fields": [
-              {
-                "body": {
-                  "kind": "string",
-                  "value": {}
-                },
-                "name": "stdout"
-              },
-              {
-                "body": {
-                  "kind": "string",
-                  "value": {}
-                },
-                "name": "stderr"
-              },
               {
                 "body": {
                   "kind": "u8",
@@ -239,5 +241,5 @@
       }
     }
   },
-  "version": "0.3.0"
+  "version": "0.4.0"
 }

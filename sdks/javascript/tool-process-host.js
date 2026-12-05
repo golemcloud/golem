@@ -26,8 +26,8 @@ export function createToolProcessHost(native) {
     ];
   };
   return {
-    prepareCommand(name, args, variables) {
-      const prepared = native.prepareCommand(name, args, variables);
+    prepareCommand(name, args, variables, shell) {
+      const prepared = native.prepareCommand(name, args, variables, shell);
       if (prepared?.tag !== "invoke") return prepared;
       const spec = prepared.val;
       return {
