@@ -354,7 +354,7 @@ pub const BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL: &str = "builtin-tool-owner@golem.clo
 pub const BUILTIN_BASH_TOOL_NAME: &str = "bash";
 
 /// Version of the built-in `bash` tool release that a server provisions.
-pub const BUILTIN_BASH_TOOL_VERSION: &str = "0.3.2";
+pub const BUILTIN_BASH_TOOL_VERSION: &str = "0.4.0";
 
 /// A built-in tool release that the CLI adds to every deployment, bound to every agent type,
 /// unless the environment opts out of the default tools.

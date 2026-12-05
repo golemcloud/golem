@@ -160,6 +160,13 @@ fn parse(name: &str, args: &[String]) -> Result<Parsed, Failure> {
     if FORWARDS_TO_TOOL.contains(&name) && args.first().is_some_and(|arg| arg == "run") {
         return Ok(Parsed::Tool);
     }
+    // The bound tool's `session` command is a shell for a person to type into, not for a script.
+    if FORWARDS_TO_TOOL.contains(&name) && args.first().is_some_and(|arg| arg == "session") {
+        return Err(Failure {
+            text: format!("{name}: session: an interactive session is unsupported in bash-tool\n"),
+            code: 2,
+        });
+    }
     let mut command = false;
     let mut stdin = false;
     let mut login = false;

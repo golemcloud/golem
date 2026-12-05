@@ -2,7 +2,7 @@
 
 use bash_shell::{
     commands::{CommandDescriptor, CommandFuture, CommandInvoker, CommandOutput, PreparedCommand},
-    session::Session,
+    session::{AgentIdentity, Session, SessionInput, SessionOutput},
 };
 use std::collections::HashMap;
 use std::sync::{
@@ -899,5 +899,208 @@ fn bound_commands_run_concurrently_in_background_jobs() {
             "slow one\nslow two\n"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    });
+}
+
+/// What an interactive session wrote, each stream in order.
+#[derive(Default)]
+struct Transcript {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl SessionOutput for Transcript {
+    async fn stdout(&mut self, bytes: Vec<u8>) {
+        self.stdout.extend(bytes);
+    }
+    async fn stderr(&mut self, bytes: Vec<u8>) {
+        self.stderr.extend(bytes);
+    }
+}
+
+fn keyed(key: &str) -> AgentIdentity {
+    AgentIdentity {
+        key: Some(key.to_owned()),
+        agent_type: Some("Report".to_owned()),
+        id: Some("00000002-0000-8000-8000-00001ab1c5c7".to_owned()),
+    }
+}
+
+/// Runs an interactive session in `dir` on `input`, which then ends; returns what it wrote, as
+/// text, and its status.
+async fn interact(identity: &AgentIdentity, dir: &str, input: &str) -> (String, String, u8) {
+    let mut shell = Session::new_interactive().await.unwrap();
+    shell.set_working_dir(dir).unwrap();
+    let session_input = SessionInput::default();
+    session_input.push(input.as_bytes());
+    session_input.end();
+    let mut transcript = Transcript::default();
+    let status = shell
+        .interact(session_input, identity, &mut transcript)
+        .await;
+    (
+        String::from_utf8(transcript.stdout).unwrap(),
+        String::from_utf8(transcript.stderr).unwrap(),
+        status,
+    )
+}
+
+#[test]
+fn a_session_keeps_its_state_and_writes_its_prompt_with_the_directory() {
+    run(async {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("data")).unwrap();
+        let dir = directory.path().display().to_string();
+        let (stdout, stderr, status) = interact(
+            &keyed(r#"Report("q3")"#),
+            &dir,
+            "cd data\nexport N=5\nf() { echo \"f$N\"; }\nalias g='echo g'\nshopt -s nullglob\n\
+             f; g; pwd; shopt -q nullglob && echo on; env | grep '^N='\n",
+        )
+        .await;
+        let at = |dir: &str| format!(r#"Report("q3"):{dir}$ "#);
+        let data = format!("{dir}/data");
+        let expected = format!(
+            "{}{}f5\ng\n{data}\non\nN=5\n{}",
+            at(&dir),
+            at(&data).repeat(5),
+            at(&data),
+        );
+        assert_eq!(stdout, expected);
+        assert_eq!(
+            stderr, "exit\n",
+            "the end of the input ends the shell, as in bash -i"
+        );
+        assert_eq!(status, 0);
+    });
+}
+
+#[test]
+fn an_agent_without_a_key_is_named_by_its_type_and_the_end_of_its_id() {
+    run(async {
+        let identity = AgentIdentity {
+            key: None,
+            ..keyed("")
+        };
+        let (stdout, _, _) = interact(&identity, "/", "true\n").await;
+        assert_eq!(stdout, "Report[1ab1c5c7]:/$ ".repeat(2));
+    });
+}
+
+#[test]
+fn an_odd_key_is_shown_as_text_and_runs_nothing() {
+    run(async {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path().display().to_string();
+        let marker = directory.path().join("ran");
+        let mut key = format!("K(\"it's\\\n$(touch {m})`touch {m}`", m = marker.display());
+        while key.chars().count() < 200 {
+            key.push('x');
+        }
+        let (stdout, _, _) = interact(&keyed(&key), &dir, "").await;
+        let shown: String = key.chars().take(63).collect::<String>().replace('\n', "^J");
+        assert_eq!(stdout, format!("{shown}…:{dir}$ "));
+        assert!(!marker.exists(), "the key's substitutions must not run");
+    });
+}
+
+#[test]
+fn ps1_replaces_the_default_prompt_and_ps2_continues_a_command() {
+    run(async {
+        let (stdout, _, _) = interact(
+            &keyed("k"),
+            "/",
+            "PS1='[\\w]# '\nfor i in 1 2; do\necho $i\ndone\n",
+        )
+        .await;
+        assert_eq!(stdout, "k:/$ [/]# > > 1\n2\n[/]# ");
+    });
+}
+
+#[test]
+fn exit_ends_the_session_with_its_status_and_a_subshell_or_child_exit_does_not() {
+    run(async {
+        let (stdout, stderr, status) = interact(
+            &keyed("k"),
+            "/",
+            "trap 'echo bye' EXIT\n(exit 4); echo \"sub $?\"\nbash -c 'exit 5'; echo \"child $?\"\n\
+             exit 3\necho never\n",
+        )
+        .await;
+        assert_eq!(stdout, "k:/$ k:/$ sub 4\nk:/$ child 5\nk:/$ bye\n");
+        assert_eq!(
+            stderr, "exit\n",
+            "only the session shell itself writes `exit`"
+        );
+        assert_eq!(status, 3);
+    });
+}
+
+#[test]
+fn an_error_ends_its_command_but_set_e_ends_the_session() {
+    run(async {
+        let (stdout, stderr, status) =
+            interact(&keyed("k"), "/", "echo ${x:?unset}\necho after\n").await;
+        assert_eq!(stdout, "k:/$ k:/$ after\nk:/$ ");
+        assert_eq!(stderr, "bash: x: unset\nexit\n");
+        assert_eq!(status, 0);
+        let (stdout, stderr, status) =
+            interact(&keyed("k"), "/", "set -e\nfalse\necho never\n").await;
+        assert_eq!(stdout, "k:/$ k:/$ ");
+        assert_eq!(stderr, "", "errexit ends bash -i without `exit`");
+        assert_eq!(status, 1);
+    });
+}
+
+#[test]
+fn a_command_reads_the_input_that_follows_it() {
+    run(async {
+        let (stdout, stderr, _) =
+            interact(&keyed("k"), "/", "read name\nalice\necho \"hi $name\"\n").await;
+        assert_eq!(stdout, "k:/$ k:/$ hi alice\nk:/$ ");
+        assert_eq!(stderr, "exit\n", "`alice` is read, not run");
+    });
+}
+
+#[test]
+fn a_session_has_no_terminal() {
+    run(async {
+        let (stdout, _, _) =
+            interact(&keyed("k"), "/", "[ -t 0 ]; echo $?; [ -t 1 ]; echo $?\n").await;
+        assert_eq!(stdout, "k:/$ 1\n1\nk:/$ ");
+    });
+}
+
+#[test]
+fn history_stays_in_the_session() {
+    run(async {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().display().to_string();
+        let (stdout, _, _) = interact(
+            &keyed("k"),
+            &dir,
+            &format!("HOME={dir}\necho one\necho \"${{HISTFILE-unset}}\"; history\n"),
+        )
+        .await;
+        assert!(stdout.contains("unset\n"), "{stdout}");
+        assert!(stdout.contains("echo one\n"), "{stdout}");
+        assert_eq!(
+            std::fs::read_dir(home.path()).unwrap().count(),
+            0,
+            "no history file is written"
+        );
+    });
+}
+
+#[test]
+fn a_script_cannot_start_a_session() {
+    run(async {
+        let mut shell = Session::new().await.unwrap();
+        let result = shell.run("bash session; echo $?").await;
+        assert_eq!(result.stdout, b"2\n");
+        assert_eq!(
+            result.stderr,
+            b"bash: session: an interactive session is unsupported in bash-tool\n"
+        );
     });
 }
