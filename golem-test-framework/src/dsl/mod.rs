@@ -1369,6 +1369,12 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
         self
     }
 
+    /// Upload another WASM file (without its extension) with this fixture's configuration.
+    pub fn wasm_name(mut self, wasm_name: &str) -> Self {
+        self.wasm_name = wasm_name.to_string();
+        self
+    }
+
     /// Always create as a new component - otherwise, if the same component was already uploaded, it will be reused
     // TODO: CHECK IF WE CAN GET RID OF THIS FEATURE COMPLETELY IN THE FIRST CLASS AGENTS EPIC
     pub fn unique(mut self) -> Self {
