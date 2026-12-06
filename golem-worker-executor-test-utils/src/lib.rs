@@ -4594,6 +4594,7 @@ impl InvocationHooks for TestWorkerCtx {
             .await
     }
 
+    #[tracing::instrument(level = "debug", skip_all)]
     async fn on_agent_invocation_success(
         &mut self,
         full_function_name: &str,
@@ -6141,6 +6142,55 @@ struct TestOplog {
 }
 
 impl TestOplog {
+    /// These boundaries are not storage commit timestamps. In particular, an enqueued
+    /// delivery marker's receipt can be polled after the guest has continued.
+    fn trace_append(&self, entry: &OplogEntry, index: Option<OplogIndex>, boundary: &str) {
+        let (kind, start_index, parent_start_index, function, invocation_id) = match entry {
+            OplogEntry::Start {
+                parent_start_index,
+                function_name,
+                ..
+            } => (
+                "Start",
+                index,
+                *parent_start_index,
+                Some(function_name),
+                None,
+            ),
+            OplogEntry::End { start_index, .. } => ("End", Some(*start_index), None, None, None),
+            OplogEntry::CompletionDelivered { start_index, .. } => {
+                ("CompletionDelivered", Some(*start_index), None, None, None)
+            }
+            OplogEntry::AgentInvocationStarted { invocation_id, .. } => (
+                "AgentInvocationStarted",
+                None,
+                None,
+                None,
+                Some(invocation_id),
+            ),
+            OplogEntry::AgentInvocationFinished { invocation_id, .. } => (
+                "AgentInvocationFinished",
+                None,
+                None,
+                None,
+                Some(invocation_id),
+            ),
+            _ => return,
+        };
+        debug!(
+            target: "golem_worker_executor_test_utils::oplog_timing",
+            agent_id = %self.owned_agent_id.agent_id,
+            boundary,
+            kind,
+            ?index,
+            ?start_index,
+            ?parent_start_index,
+            ?function,
+            ?invocation_id,
+            "Oplog append boundary"
+        );
+    }
+
     fn observe_rpc_memory_end(&self, start_index: OplogIndex) {
         let mut failures = self
             .additional_test_deps
@@ -6664,6 +6714,7 @@ impl Oplog for TestOplog {
         &self,
         entry: OplogEntry,
     ) -> Result<OplogIndex, golem_worker_executor::services::oplog::OplogError> {
+        self.trace_append(&entry, None, "submission");
         self.pause_at_test_append(&entry, false).await?;
         // Tests inject write failures by entry name.
         if let Err(details) = self.check_oplog_add(&entry).await {
@@ -6694,6 +6745,7 @@ impl Oplog for TestOplog {
         // A refused write never reaches storage, so the boundaries below stay unarmed and the
         // error propagates to the fence handling instead.
         let index = self.oplog.add(entry.clone()).await?;
+        self.trace_append(&entry, Some(index), "receipt");
         if let OplogEntry::Start { function_name, .. } = &entry {
             self.observe_end_failure_target(index, function_name);
         }
@@ -6729,6 +6781,7 @@ impl Oplog for TestOplog {
     }
 
     fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+        self.trace_append(&entry, None, "submission");
         if matches!(&entry, OplogEntry::ToolAttachmentControl { attachment, transition, .. }
             if attachment.slot == golem_common::model::oplog::attachment::ToolAttachmentSlot::Stdin
                 && matches!(transition, golem_common::model::oplog::attachment::ToolAttachmentControl::TerminalSelected(_)))
@@ -6857,6 +6910,7 @@ impl Oplog for TestOplog {
                 this.observe_rpc_memory_end(start_index);
             }
             if let Some(entry) = rpc_checkpoint_entry {
+                this.trace_append(&entry, Some(index), "receipt");
                 this.pause_after_rpc_checkpoint(index, &entry).await?;
             }
             if gated {
@@ -6873,6 +6927,7 @@ impl Oplog for TestOplog {
     {
         let entries = self.oplog.add_durable_stream_batch(make_batch).await?;
         for (index, entry) in &entries {
+            self.trace_append(entry, Some(*index), "receipt");
             self.pause_at_test_append(entry, true).await?;
             self.pause_after_rpc_checkpoint(*index, entry).await?;
         }
@@ -7200,6 +7255,7 @@ impl Oplog for TestOplog {
             }
             result => result?,
         };
+        self.trace_append(&ordered.entry, Some(ordered.index), "receipt");
         self.pause_at_test_append(&ordered.entry, true).await?;
         self.track_reserved_consume_body_scope_start(&ordered).await;
         if let OplogEntry::Start { function_name, .. } = &ordered.entry {
@@ -7258,6 +7314,7 @@ impl Oplog for TestOplog {
             }
             result => result?,
         };
+        self.trace_append(&ordered.entry, Some(ordered.index), "receipt");
         self.pause_at_test_append(&ordered.entry, true).await?;
         self.track_reserved_consume_body_scope_start(&ordered).await;
         if let OplogEntry::Start { function_name, .. } = &ordered.entry {
@@ -7291,6 +7348,16 @@ impl Oplog for TestOplog {
         start: OplogEntry,
         make_second: Box<dyn FnOnce(OplogIndex) -> OplogEntry + Send>,
     ) -> golem_worker_executor::services::oplog::OplogAddPairReceipt {
+        self.trace_append(&start, None, "submission");
+        let this = self.clone();
+        let first = start.clone();
+        let make_second: Box<dyn FnOnce(OplogIndex) -> OplogEntry + Send> =
+            Box::new(move |index| {
+                this.trace_append(&first, Some(index), "index_assigned");
+                let second = make_second(index);
+                this.trace_append(&second, None, "constructed");
+                second
+            });
         let gate = self
             .additional_test_deps
             .agent_initialization_enqueue_gates
