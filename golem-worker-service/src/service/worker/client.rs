@@ -81,7 +81,10 @@ use golem_service_base::service::routing_table::{HasRoutingTableService, Routing
 use std::pin::Pin;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
@@ -1054,6 +1057,69 @@ pub struct WorkerExecutorWorkerClient {
     /// Admits oplog entry reads, each of which holds one full oplog entry in memory.
     oplog_entry_reads: Arc<Semaphore>,
     running_snapshots: Cache<RunningSnapshotKey, (), Arc<Vec<ExistingAgent>>, WorkerExecutorError>,
+    listings: Cache<ListingKey, (), Arc<tokio::sync::Mutex<Listing>>, WorkerExecutorError>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ListingKey {
+    id: uuid::Uuid,
+    environment_id: EnvironmentId,
+    type_id: TypeId,
+    filter: Option<AgentFilter>,
+    precise: bool,
+    caller: AuthCtx,
+}
+
+/// The worker service owns the walk: two successive storage pages may come from different
+/// executors. Only the most recent continuation can be retried, with its original limits.
+#[derive(Default)]
+struct Listing {
+    seen: HashSet<AgentId>,
+    storage_cursor: Option<ScanCursor>,
+    next_page: u64,
+    last_response: Option<(u64, Option<PageScanRequest>, FoundAgents<ExistingAgent>)>,
+}
+
+const MAX_LISTING_IDS: usize = 65_536;
+
+impl Listing {
+    /// Do not refill a short or empty page: the executor's grant bounds the original scan.
+    /// Commit the new IDs and the next storage cursor together, only after a successful scan.
+    fn finish_page(
+        &mut self,
+        id: uuid::Uuid,
+        count: u64,
+        page_scan: Option<PageScanRequest>,
+        mut response: FoundAgents<ExistingAgent>,
+    ) -> WorkerResult<FoundAgents<ExistingAgent>> {
+        let mut new_ids = HashSet::new();
+        response.agents.retain(|agent| {
+            let id = agent.metadata.agent_id;
+            !self.seen.contains(&id) && new_ids.insert(id)
+        });
+        let first = self.next_page == 0;
+        if first && response.cursor.is_none() {
+            return Ok(response);
+        }
+        if self.seen.len() + new_ids.len() > MAX_LISTING_IDS {
+            return Err(WorkerExecutorError::invalid_request(
+                "Agent listing reached its in-memory ID limit; restart with a narrower filter",
+            )
+            .into());
+        }
+        self.next_page += 1;
+        self.storage_cursor = response.cursor.take();
+        if self.storage_cursor.is_some() {
+            self.seen.extend(new_ids);
+            response.cursor = Some(ScanCursor::new(format!("list1_{id}:{}", self.next_page)));
+        } else {
+            self.seen = HashSet::new();
+        }
+        if !first {
+            self.last_response = Some((count, page_scan, response.clone()));
+        }
+        Ok(response)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1087,6 +1153,15 @@ impl WorkerExecutorWorkerClient {
                     period: std::time::Duration::from_secs(10),
                 },
                 "running_agent_snapshots",
+            ),
+            listings: Cache::new(
+                Some(64),
+                FullCacheEvictionMode::LeastRecentlyUsed(1),
+                BackgroundEvictionMode::OlderThan {
+                    ttl: std::time::Duration::from_secs(60),
+                    period: std::time::Duration::from_secs(10),
+                },
+                "agent_listing_sessions",
             ),
         }
     }
@@ -1738,17 +1813,75 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                 page_scan: grant,
             });
         }
-        self.find_metadata_internal(
+        let invalid = || {
+            WorkerExecutorError::invalid_request(
+                "Invalid or expired agent listing cursor; restart the listing",
+            )
+        };
+        let first = cursor.is_finished();
+        let (id, page) = if first {
+            (uuid::Uuid::new_v4(), 0u64)
+        } else {
+            let (id, page) = cursor
+                .as_str()
+                .strip_prefix("list1_")
+                .and_then(|s| s.split_once(':'))
+                .ok_or_else(invalid)?;
+            (
+                id.parse().map_err(|_| invalid())?,
+                page.parse().map_err(|_| invalid())?,
+            )
+        };
+        let key = ListingKey {
+            id,
+            environment_id,
             type_id,
             filter,
-            cursor,
-            count,
             precise,
-            page_scan,
-            environment_id,
-            auth_ctx,
-        )
-        .await
+            caller: auth_ctx,
+        };
+        let session = if first {
+            Arc::default()
+        } else {
+            self.listings.get(&key).await.ok_or_else(invalid)?
+        };
+        let mut listing = session.lock().await;
+        if !first && page.checked_add(1) == Some(listing.next_page) {
+            let (previous_count, previous_scan, response) =
+                listing.last_response.as_ref().ok_or_else(invalid)?;
+            if (*previous_count, *previous_scan) != (count, page_scan) {
+                return Err(invalid().into());
+            }
+            return Ok(response.clone());
+        }
+        if page != listing.next_page {
+            return Err(invalid().into());
+        }
+        let storage_cursor = if first {
+            ScanCursor::default()
+        } else {
+            listing.storage_cursor.clone().ok_or_else(invalid)?
+        };
+        let response = self
+            .find_metadata_internal(
+                type_id,
+                key.filter.clone(),
+                storage_cursor,
+                count,
+                precise,
+                page_scan,
+                environment_id,
+                key.caller.clone(),
+            )
+            .await?;
+        let response = listing.finish_page(id, count, page_scan, response)?;
+        drop(listing);
+        if first && response.cursor.is_some() {
+            self.listings
+                .get_or_insert_simple(&key, async move || Ok(session))
+                .await?;
+        }
+        Ok(response)
     }
 
     async fn resume(
@@ -4341,6 +4474,7 @@ mod rejection_mapping_tests {
         oplog_entry_release: Option<Arc<tokio::sync::Semaphore>>,
         listing_failure: Option<tonic::Code>,
         residents: Arc<std::sync::Mutex<Vec<golem_api_grpc::proto::golem::worker::AgentMetadata>>>,
+        listing_pages: BTreeMap<String, GetWorkersMetadataSuccessResponse>,
     }
 
     macro_rules! unimplemented_unary {
@@ -4509,22 +4643,24 @@ mod rejection_mapping_tests {
             if let Some(code) = self.listing_failure {
                 return Err(Status::new(code, "connection reset"));
             }
-            let page_scan = request
-                .into_inner()
-                .page_scan
-                .map(|page_scan| PageScanGrant {
-                    calls: 1,
-                    keys: page_scan.keys,
-                    millis: page_scan.millis,
-                });
+            let request = request.into_inner();
+            let page_scan = request.page_scan.map(|page_scan| PageScanGrant {
+                calls: 1,
+                keys: page_scan.keys,
+                millis: page_scan.millis,
+            });
+            let mut page = if self.listing_pages.is_empty() {
+                GetWorkersMetadataSuccessResponse::default()
+            } else {
+                let cursor: super::ScanCursor = request.cursor.unwrap().into();
+                self.listing_pages
+                    .get(cursor.as_str())
+                    .cloned()
+                    .ok_or_else(|| Status::invalid_argument("unexpected storage cursor"))?
+            };
+            page.page_scan = page_scan;
             Ok(Response::new(GetWorkersMetadataResponse {
-                result: Some(get_workers_metadata_response::Result::Success(
-                    GetWorkersMetadataSuccessResponse {
-                        workers: vec![],
-                        cursor: None,
-                        page_scan,
-                    },
-                )),
+                result: Some(get_workers_metadata_response::Result::Success(page)),
             }))
         }
         unimplemented_unary!(update_worker, UpdateWorkerRequest, UpdateWorkerResponse);
@@ -4847,6 +4983,78 @@ mod rejection_mapping_tests {
         let fresh = page(env, ScanCursor::default()).await.unwrap();
         assert_eq!(fresh.agents[0].metadata.agent_id, AgentId::from_parts(7, 3));
         assert_eq!(general_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    async fn general_listing_skips_archived_prefix_of_an_agent_already_returned() {
+        use golem_common::model::{PageScanRequest, ScanCursor};
+        let env = EnvironmentId::new();
+        let agent = |n| golem_api_grpc::proto::golem::worker::AgentMetadata {
+            agent_id: Some(AgentId::from_parts(7, n).into()),
+            component_id: Some(super::ComponentId::new().into()),
+            environment_id: Some(env.into()),
+            created_by: Some(AccountId::new().into()),
+            created_at: Some(Default::default()),
+            component_revision: 1,
+            ..Default::default()
+        };
+        let storage_page = |ids: &[u64], next: Option<&str>| GetWorkersMetadataSuccessResponse {
+            workers: ids.iter().map(|n| agent((*n).into())).collect(),
+            cursor: next.map(|s| ScanCursor::new(s.to_string()).into()),
+            page_scan: None,
+        };
+        let executor = RejectingExecutor {
+            listing_pages: BTreeMap::from([
+                (String::new(), storage_page(&[1, 2], Some("archive"))),
+                ("archive".into(), storage_page(&[1], Some("archive-next"))),
+                ("archive-next".into(), storage_page(&[3, 2], None)),
+            ]),
+            ..Default::default()
+        };
+        let calls = executor.calls.clone();
+        let (client, _) = client_against(executor, 32 * 1024 * 1024).await;
+        let page = |env, cursor| {
+            client.find_metadata(
+                7u32.try_into().unwrap(),
+                None,
+                cursor,
+                2,
+                false,
+                Some(PageScanRequest {
+                    keys: 2,
+                    millis: 10,
+                }),
+                env,
+                AuthCtx::System,
+            )
+        };
+        let ids = |p: &super::FoundAgents<super::ExistingAgent>| {
+            p.agents
+                .iter()
+                .map(|a| a.metadata.agent_id)
+                .collect::<Vec<_>>()
+        };
+        let first = page(env, ScanCursor::default()).await.unwrap();
+        assert_eq!(
+            ids(&first),
+            [AgentId::from_parts(7, 1), AgentId::from_parts(7, 2)]
+        );
+        let cursor = first.cursor.unwrap();
+        assert!(page(EnvironmentId::new(), cursor.clone()).await.is_err());
+        let second = page(env, cursor.clone()).await.unwrap();
+        assert!(second.agents.is_empty());
+        assert_eq!(second.page_scan.unwrap().keys, 2);
+        let retry = page(env, cursor.clone()).await.unwrap();
+        assert!(retry.agents.is_empty());
+        assert_eq!(retry.cursor, second.cursor);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let next = second.cursor.unwrap();
+        let last = page(env, next.clone()).await.unwrap();
+        assert!(last.cursor.is_none());
+        assert_eq!(ids(&last), [AgentId::from_parts(7, 3)]);
+        assert_eq!(ids(&page(env, next).await.unwrap()), ids(&last));
+        assert!(page(env, cursor).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     /// A page call that found no executor fails at once: the routing would retry it with no end,
