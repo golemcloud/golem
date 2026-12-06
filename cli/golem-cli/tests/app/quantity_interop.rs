@@ -232,19 +232,18 @@ fn write_ts(ctx: &TestContext) {
         ctx.cwd_path_join("ts/src/counter-agent.ts"),
         indoc! {r#"
             import { z } from 'zod';
-            import { defineAgent, method, Quantity } from '@golemcloud/golem-ts-sdk';
+            import { defineAgent, method, Quantity, s } from '@golemcloud/golem-ts-sdk';
             import { RustQuantityTarget } from 'rust-quantity-target-guest-client';
 
             type Length = { mantissa: bigint; scale: number; unit: string };
 
-            const lengthMarker = Quantity({ baseUnit: 'm', allowedSuffixes: ['m', 'cm', 'km'] });
-            const length = lengthMarker as unknown as z.ZodType<Length, Length>;
-            const holder = z.object({ primary: length, maybe: z.optional(length), all: z.array(length) });
+            const length = Quantity({ baseUnit: 'm', allowedSuffixes: ['m', 'cm', 'km'] });
+            const holder = s.record({ primary: length, maybe: s.option(length), all: s.list(length) });
 
             export const TsQuantityTarget = defineAgent({
               name: 'TsQuantityTarget', id: { name: z.string() },
               methods: {
-                echo: method({ input: { value: lengthMarker }, returns: lengthMarker }),
+                echo: method({ input: { value: length }, returns: length }),
                 nested: method({ input: { value: holder }, returns: holder }),
               },
             });
