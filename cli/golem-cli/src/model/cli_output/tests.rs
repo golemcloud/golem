@@ -6524,13 +6524,15 @@ fn arb_diff_entry() -> BoxedStrategy<crate::oplog_diff::DiffEntry> {
     ];
     (
         arb_small_u64(),
+        proptest::option::of(arb_small_u64()),
         arb_small_string(),
         proptest::option::of(arb_small_string()),
         proptest::option::of(typed_schema_value_strategy()),
         proptest::option::of(result),
     )
-        .prop_map(|(index, kind, function, request, result)| DiffEntry {
+        .prop_map(|(index, end, kind, function, request, result)| DiffEntry {
             oplog_index: golem_common::model::oplog::OplogIndex::from_u64(index),
+            end_index: end.map(golem_common::model::oplog::OplogIndex::from_u64),
             kind,
             function,
             request,

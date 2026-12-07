@@ -23,7 +23,7 @@ use serde::Serialize;
 pub struct DiffPageView {
     pub common: u64,
     pub pairs: Vec<DiffPair>,
-    /// The cursor of the next page, when an operand has entries after this page.
+    /// The cursor of the next page, when an operand has items after this page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
 }
@@ -41,7 +41,7 @@ impl From<DiffPage> for DiffPageView {
 impl TextOutput for DiffPageView {
     fn log(&self) {
         logln(format!(
-            "Common part: {} entries",
+            "Common part: {} items",
             format_message_highlight(&self.common)
         ));
         if !self.pairs.is_empty() {
@@ -71,19 +71,24 @@ impl TextOutput for DiffPageView {
     }
 }
 
-/// The oplog index, the kind and the host function of an entry.
+/// The oplog indexes, the kind and the host function of an item: the index of a call is the
+/// index of its `Start`, followed by the index of the entry that ends it.
 fn describe(entry: Option<&DiffEntry>) -> String {
-    match entry {
-        None => "-".to_string(),
-        Some(entry) => match &entry.function {
-            Some(function) => format!("{} {} {function}", entry.oplog_index, entry.kind),
-            None => format!("{} {}", entry.oplog_index, entry.kind),
-        },
+    let Some(entry) = entry else {
+        return "-".to_string();
+    };
+    let index = match entry.end_index {
+        Some(end) => format!("{}-{end}", entry.oplog_index),
+        None => entry.oplog_index.to_string(),
+    };
+    match &entry.function {
+        Some(function) => format!("{index} {} {function}", entry.kind),
+        None => format!("{index} {}", entry.kind),
     }
 }
 
-/// What the entries of a pair differ in: the compared parts that differ, or the operand that has
-/// no entry at the position.
+/// What the items of a pair differ in: the compared parts that differ, or the operand that has
+/// no item at the position.
 fn differences(pair: &DiffPair) -> String {
     match (&pair.a, &pair.b) {
         (Some(a), Some(b)) => {
