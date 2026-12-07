@@ -7,7 +7,7 @@ description: "Adding secrets to MoonBit Golem agents. Use when the user asks to 
 
 ## Overview
 
-Secrets are sensitive configuration values (API keys, passwords, tokens) stored per-environment and accessed at runtime via `@config.Secret[T]` from the Golem MoonBit SDK. Unlike regular config fields, the config value carries an opaque secret handle and plaintext is revealed only when agent code calls `.get()`. Manage secrets via the CLI. Use `secretDefaults` in `golem.yaml` only for development placeholders; never commit real credentials.
+Secrets are sensitive configuration values (API keys, passwords, tokens) stored per-environment and accessed at runtime via `@config.Secret[T]` from the Golem MoonBit SDK. The config record retains a secret path, not plaintext or a pinned capability. Each `.get()` loads a fresh opaque secret handle and reveals it. Regular static config remains the constructor-materialized value. Manage secrets via the CLI. Use `secretDefaults` in `golem.yaml` only for development placeholders; never commit real credentials.
 
 ## Declaring Secrets in a Config Struct
 
@@ -76,26 +76,26 @@ Secrets are environment-scoped — each deployment environment has its own set o
 
 ```shell
 # Create secrets in the current environment
-golem secret create api_key --type String --value "sk-abc123"
+golem secret create apiKey --type String --value "sk-abc123"
 golem secret create db.password --type String --value "s3cret"
 
 # Without a value option the value is prompted for (hidden input); or pipe it in
 printenv DB_PASSWORD | golem secret create db.password --type String --value-stdin
 
 # Create, or update the value if the secret already exists
-golem secret create api_key --type String --value "sk-abc123" --update-existing
+golem secret create apiKey --type String --value "sk-abc123" --update-existing
 
 # List all secrets
 golem secret list
 
 # Update a secret value
-golem secret update api_key --value "new-value"
+golem secret update apiKey --value "new-value"
 
 # Remove a secret value
-golem secret update api_key --unset
+golem secret update apiKey --unset
 
 # Delete a secret (asks for confirmation; --yes skips it)
-golem secret delete api_key
+golem secret delete apiKey
 ```
 
 > **Note:** For `update` and `delete`, you can also use `--id <uuid>` instead of the positional path.
@@ -107,7 +107,7 @@ For local development convenience, set placeholder defaults under `secretDefault
 ```yaml
 secretDefaults:
   local:
-    api_key: "dev-key-123"
+    apiKey: "dev-key-123"
     db:
       password: "dev-password"
 ```
@@ -116,7 +116,7 @@ secretDefaults:
 
 - Secrets use the same `@config.Config[T]` constructor injection mechanism as regular typed config
 - If the agent also needs non-secret typed config guidance, use `golem-add-config-moonbit` alongside this skill
-- Secret paths match the exact declared field names (for example, `api_key`).
+- Use the exact generated secret path in the CLI and manifest. The MoonBit SDK generates lowerCamelCase paths by default (`api_key` becomes `apiKey`, and `httpURL` becomes `httpUrl`). Explicit `#derive.config(name="...")` aliases remain exact path segments. The platform does not recase secret paths.
 - The `--type` argument accepts type names using the project's language syntax (e.g., `String`, `UInt`, `Bool`); if parsing as MoonBit fails, the other supported languages' type syntax is tried
 - Secrets are stored **per-environment**, not per-agent-instance
 - Deployment rejects a missing required secret unless a matching default initializes it. An existing secret without a value can still fail at agent startup.

@@ -751,6 +751,37 @@ impl TestWorkerExecutor {
         caller: Caller,
         scope_card: Option<golem_common::model::card::ScopeCard>,
     ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
+        self.invoke_external_tool_with_env_overlay(
+            environment_id,
+            agent_id,
+            expected_fingerprint,
+            idempotency_key,
+            tool_name,
+            command_path,
+            input,
+            invocation_context,
+            caller,
+            scope_card,
+            Default::default(),
+        )
+        .await
+    }
+
+    /// Starts an external tool invocation on an existing agent with an env overlay.
+    pub async fn invoke_external_tool_with_env_overlay(
+        &self,
+        environment_id: EnvironmentId,
+        agent_id: &AgentId,
+        expected_fingerprint: AgentFingerprint,
+        idempotency_key: IdempotencyKey,
+        tool_name: ToolName,
+        command_path: Vec<String>,
+        input: TypedSchemaValue,
+        invocation_context: InvocationContextStack,
+        caller: Caller,
+        scope_card: Option<golem_common::model::card::ScopeCard>,
+        env_overlay: golem_common::model::entity::EnvOverlay,
+    ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
         let services = self
             .services
             .as_ref()
@@ -777,6 +808,7 @@ impl TestWorkerExecutor {
                 invocation_context,
                 caller,
                 scope_card,
+                env_overlay,
             )
             .await
     }
@@ -1307,6 +1339,16 @@ impl TestWorkerExecutor {
     pub fn oplog_commit_writes(&self, agent_id: &AgentId) -> Vec<Vec<OplogIndex>> {
         self.additional_test_deps
             .oplog_commit_writes(&OwnedAgentId::new(
+                self.context.default_environment_id,
+                agent_id,
+            ))
+    }
+
+    /// Returns the start index and the count of each `OplogService::read_exact` call for the
+    /// agent, in call order.
+    pub fn oplog_service_reads(&self, agent_id: &AgentId) -> Vec<(OplogIndex, u64)> {
+        self.additional_test_deps
+            .oplog_service_reads(&OwnedAgentId::new(
                 self.context.default_environment_id,
                 agent_id,
             ))
@@ -2004,6 +2046,22 @@ impl TestWorkerExecutor {
         (entered_rx, release_tx)
     }
 
+    /// Activates the cached worker for the automatic update that the `PendingUpdate` at
+    /// `admission_index` admitted, as an update request does after its admission.
+    pub async fn activate_admitted_update(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        admission_index: OplogIndex,
+    ) -> anyhow::Result<()> {
+        let worker = self
+            .additional_test_deps
+            .try_get_worker(owned_agent_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("{owned_agent_id} is not cached"))?;
+        Worker::activate_admitted_update(worker, admission_index).await?;
+        Ok(())
+    }
+
     /// Appends a buffered lifecycle hint after the next source commit has flushed.
     pub fn append_after_next_oplog_commit(&self, agent_id: &AgentId) {
         self.additional_test_deps
@@ -2448,6 +2506,52 @@ impl TestWorkerExecutor {
             .gate_next_append(*agent_id, |entry| matches!(entry, OplogEntry::End { .. }))
             .await;
         handle.gate.after_append.store(after_end, Ordering::SeqCst);
+        handle.gate.commit_prefix.store(true, Ordering::SeqCst);
+        handle
+    }
+
+    /// Pauses at the next update outcome append, committing the retained prefix first. In
+    /// after-append mode the outcome is committed too, so a crash at the pause keeps it; in
+    /// before-append mode it never reaches the oplog.
+    pub async fn gate_next_update_outcome_append(
+        &self,
+        agent_id: &AgentId,
+        after_append: bool,
+    ) -> AgentInitializationEnqueueGateHandle {
+        let handle = self
+            .additional_test_deps
+            .gate_next_append(*agent_id, |entry| {
+                matches!(
+                    entry,
+                    OplogEntry::SuccessfulUpdate { .. } | OplogEntry::FailedUpdate { .. }
+                )
+            })
+            .await;
+        handle
+            .gate
+            .after_append
+            .store(after_append, Ordering::SeqCst);
+        handle.gate.commit_prefix.store(true, Ordering::SeqCst);
+        handle
+    }
+
+    /// Pauses before the next remote transaction terminal append (`CommittedRemoteTransaction`
+    /// or `RolledBackRemoteTransaction`), committing the retained prefix first, so the oplog ends
+    /// with the transaction's pre-commit or pre-rollback marker and no terminal.
+    pub async fn gate_next_remote_transaction_terminal_append(
+        &self,
+        agent_id: &AgentId,
+    ) -> AgentInitializationEnqueueGateHandle {
+        let handle = self
+            .additional_test_deps
+            .gate_next_append(*agent_id, |entry| {
+                matches!(
+                    entry,
+                    OplogEntry::CommittedRemoteTransaction { .. }
+                        | OplogEntry::RolledBackRemoteTransaction { .. }
+                )
+            })
+            .await;
         handle.gate.commit_prefix.store(true, Ordering::SeqCst);
         handle
     }
@@ -4490,6 +4594,7 @@ impl InvocationHooks for TestWorkerCtx {
             .await
     }
 
+    #[tracing::instrument(level = "debug", skip_all)]
     async fn on_agent_invocation_success(
         &mut self,
         full_function_name: &str,
@@ -6037,6 +6142,55 @@ struct TestOplog {
 }
 
 impl TestOplog {
+    /// These boundaries are not storage commit timestamps. In particular, an enqueued
+    /// delivery marker's receipt can be polled after the guest has continued.
+    fn trace_append(&self, entry: &OplogEntry, index: Option<OplogIndex>, boundary: &str) {
+        let (kind, start_index, parent_start_index, function, invocation_id) = match entry {
+            OplogEntry::Start {
+                parent_start_index,
+                function_name,
+                ..
+            } => (
+                "Start",
+                index,
+                *parent_start_index,
+                Some(function_name),
+                None,
+            ),
+            OplogEntry::End { start_index, .. } => ("End", Some(*start_index), None, None, None),
+            OplogEntry::CompletionDelivered { start_index, .. } => {
+                ("CompletionDelivered", Some(*start_index), None, None, None)
+            }
+            OplogEntry::AgentInvocationStarted { invocation_id, .. } => (
+                "AgentInvocationStarted",
+                None,
+                None,
+                None,
+                Some(invocation_id),
+            ),
+            OplogEntry::AgentInvocationFinished { invocation_id, .. } => (
+                "AgentInvocationFinished",
+                None,
+                None,
+                None,
+                Some(invocation_id),
+            ),
+            _ => return,
+        };
+        debug!(
+            target: "golem_worker_executor_test_utils::oplog_timing",
+            agent_id = %self.owned_agent_id.agent_id,
+            boundary,
+            kind,
+            ?index,
+            ?start_index,
+            ?parent_start_index,
+            ?function,
+            ?invocation_id,
+            "Oplog append boundary"
+        );
+    }
+
     fn observe_rpc_memory_end(&self, start_index: OplogIndex) {
         let mut failures = self
             .additional_test_deps
@@ -6560,6 +6714,7 @@ impl Oplog for TestOplog {
         &self,
         entry: OplogEntry,
     ) -> Result<OplogIndex, golem_worker_executor::services::oplog::OplogError> {
+        self.trace_append(&entry, None, "submission");
         self.pause_at_test_append(&entry, false).await?;
         // Tests inject write failures by entry name.
         if let Err(details) = self.check_oplog_add(&entry).await {
@@ -6590,6 +6745,7 @@ impl Oplog for TestOplog {
         // A refused write never reaches storage, so the boundaries below stay unarmed and the
         // error propagates to the fence handling instead.
         let index = self.oplog.add(entry.clone()).await?;
+        self.trace_append(&entry, Some(index), "receipt");
         if let OplogEntry::Start { function_name, .. } = &entry {
             self.observe_end_failure_target(index, function_name);
         }
@@ -6625,6 +6781,7 @@ impl Oplog for TestOplog {
     }
 
     fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
+        self.trace_append(&entry, None, "submission");
         if matches!(&entry, OplogEntry::ToolAttachmentControl { attachment, transition, .. }
             if attachment.slot == golem_common::model::oplog::attachment::ToolAttachmentSlot::Stdin
                 && matches!(transition, golem_common::model::oplog::attachment::ToolAttachmentControl::TerminalSelected(_)))
@@ -6753,6 +6910,7 @@ impl Oplog for TestOplog {
                 this.observe_rpc_memory_end(start_index);
             }
             if let Some(entry) = rpc_checkpoint_entry {
+                this.trace_append(&entry, Some(index), "receipt");
                 this.pause_after_rpc_checkpoint(index, &entry).await?;
             }
             if gated {
@@ -6769,6 +6927,7 @@ impl Oplog for TestOplog {
     {
         let entries = self.oplog.add_durable_stream_batch(make_batch).await?;
         for (index, entry) in &entries {
+            self.trace_append(entry, Some(*index), "receipt");
             self.pause_at_test_append(entry, true).await?;
             self.pause_after_rpc_checkpoint(*index, entry).await?;
         }
@@ -7096,6 +7255,7 @@ impl Oplog for TestOplog {
             }
             result => result?,
         };
+        self.trace_append(&ordered.entry, Some(ordered.index), "receipt");
         self.pause_at_test_append(&ordered.entry, true).await?;
         self.track_reserved_consume_body_scope_start(&ordered).await;
         if let OplogEntry::Start { function_name, .. } = &ordered.entry {
@@ -7154,6 +7314,7 @@ impl Oplog for TestOplog {
             }
             result => result?,
         };
+        self.trace_append(&ordered.entry, Some(ordered.index), "receipt");
         self.pause_at_test_append(&ordered.entry, true).await?;
         self.track_reserved_consume_body_scope_start(&ordered).await;
         if let OplogEntry::Start { function_name, .. } = &ordered.entry {
@@ -7187,6 +7348,16 @@ impl Oplog for TestOplog {
         start: OplogEntry,
         make_second: Box<dyn FnOnce(OplogIndex) -> OplogEntry + Send>,
     ) -> golem_worker_executor::services::oplog::OplogAddPairReceipt {
+        self.trace_append(&start, None, "submission");
+        let this = self.clone();
+        let first = start.clone();
+        let make_second: Box<dyn FnOnce(OplogIndex) -> OplogEntry + Send> =
+            Box::new(move |index| {
+                this.trace_append(&first, Some(index), "index_assigned");
+                let second = make_second(index);
+                this.trace_append(&second, None, "constructed");
+                second
+            });
         let gate = self
             .additional_test_deps
             .agent_initialization_enqueue_gates
@@ -7502,6 +7673,8 @@ struct RuntimeCardAuditGate {
 }
 
 type OplogEndGates = HashMap<AgentId, (HostFunctionName, Option<OplogIndex>, bool, OplogReadGate)>;
+/// The start index and the count of each `OplogService::read_exact` call, per agent.
+type OplogServiceReads = HashMap<OwnedAgentId, Vec<(OplogIndex, u64)>>;
 type EntitySettlementAccess =
     HashMap<(AgentId, Option<OplogIndex>), (bool, tokio::sync::oneshot::Sender<()>)>;
 type InvocationFailureReturnGates = HashMap<
@@ -7528,6 +7701,7 @@ pub struct AdditionalTestDeps {
     oplog_call_counts: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, &'static str), usize>>>,
     oplog_entries_read: Arc<std::sync::Mutex<HashMap<OwnedAgentId, u64>>>,
     oplog_commit_writes: Arc<std::sync::Mutex<HashMap<OwnedAgentId, Vec<Vec<OplogIndex>>>>>,
+    oplog_service_reads: Arc<std::sync::Mutex<OplogServiceReads>>,
     oplog_download_failures: Arc<std::sync::Mutex<HashSet<AgentId>>>,
     oplog_download_outages: Arc<std::sync::Mutex<HashSet<AgentId>>>,
     oplog_download_outage_targets: Arc<std::sync::Mutex<HashMap<AgentId, PayloadId>>>,
@@ -7624,6 +7798,7 @@ impl AdditionalTestDeps {
             oplog_call_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_entries_read: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_commit_writes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            oplog_service_reads: Arc::default(),
             oplog_download_failures: Arc::new(std::sync::Mutex::new(HashSet::new())),
             oplog_download_outages: Arc::new(std::sync::Mutex::new(HashSet::new())),
             oplog_download_outage_targets: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -8180,6 +8355,29 @@ impl AdditionalTestDeps {
 
     fn oplog_commit_writes(&self, owned_agent_id: &OwnedAgentId) -> Vec<Vec<OplogIndex>> {
         self.oplog_commit_writes
+            .lock()
+            .unwrap()
+            .get(owned_agent_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn record_oplog_service_read(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        index: OplogIndex,
+        count: u64,
+    ) {
+        self.oplog_service_reads
+            .lock()
+            .unwrap()
+            .entry(owned_agent_id.clone())
+            .or_default()
+            .push((index, count));
+    }
+
+    fn oplog_service_reads(&self, owned_agent_id: &OwnedAgentId) -> Vec<(OplogIndex, u64)> {
+        self.oplog_service_reads
             .lock()
             .unwrap()
             .get(owned_agent_id)

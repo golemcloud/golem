@@ -43,6 +43,10 @@ pub enum InterruptKind {
     /// worker service to resume on the shard's owner. Never a restart in place - that would
     /// reopen the oplog with the same stale epoch.
     ShardLost,
+    /// A never-live agent reached the end of its replay, or a live continuation that it may
+    /// not make. Terminal for the generation: like `ShardLost`, the stop writes nothing to the
+    /// oplog.
+    NeverLive,
 }
 
 impl Display for InterruptKind {
@@ -55,6 +59,9 @@ impl Display for InterruptKind {
             InterruptKind::EntityCancellation => write!(f, "Entity invocation cancelled"),
             InterruptKind::ShardLost => {
                 write!(f, "This executor no longer owns the agent's shard")
+            }
+            InterruptKind::NeverLive => {
+                write!(f, "A never-live agent stopped at the end of its replay")
             }
         }
     }

@@ -33,7 +33,7 @@ pub(all) struct ChatConfig {
 ```
 
 Set `agents.ChatAgent.config.model` in `golem.yaml`, and create the secret at
-the exact `api_key` path with `golem secret create api_key --type String`.
+the exact generated `apiKey` path with `golem secret create apiKey --type String`.
 Enter the key at the hidden prompt. Load `golem-add-secret-moonbit` for secret provisioning.
 Never return or log the credential.
 

@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest"
 import { Effect, Schema } from "effect"
 import { defineAgent, Http, method } from "../src/index.js"
 import { toWitCodec } from "../src/WitCodec.js"
+import { withVariantCaseName } from "../src/WitTypes.js"
 
 enum UserConnectionType {
   Friend = "Friend",
@@ -157,7 +158,10 @@ describe("toWitCodec with Schema.Enum", () => {
 
   it.effect("round-trips Schema.Union containing Schema.Enum and primitive", () =>
     Effect.gen(function* () {
-      const UnionSchema = Schema.Union([Schema.Enum(UserConnectionType), Schema.Number])
+      const UnionSchema = Schema.Union([
+        Schema.Enum(UserConnectionType).pipe(withVariantCaseName("connection")),
+        Schema.Number.pipe(withVariantCaseName("count")),
+      ])
       const wc = yield* toWitCodec(UnionSchema)
 
       expect(wc.graph.root.body.tag).toBe("variant")

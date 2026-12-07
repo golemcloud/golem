@@ -309,6 +309,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         invocation_context: InvocationContextStack,
         caller: Caller,
         scope_card: Option<golem_common::model::card::ScopeCard>,
+        env_overlay: golem_common::model::entity::EnvOverlay,
     ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
         if self.initial_worker_metadata.owner_kind == OwnerKind::OplogProcessor {
             return Err(WorkerExecutorError::invalid_request(
@@ -334,6 +335,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 invocation_context,
                 caller,
                 scope_card,
+                env_overlay,
             )
             .await?;
         self.invoke_and_await(invocation).await
@@ -351,6 +353,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         invocation_context: InvocationContextStack,
         caller: Caller,
         scope_card: Option<golem_common::model::card::ScopeCard>,
+        env_overlay: golem_common::model::entity::EnvOverlay,
     ) -> Result<AgentInvocation, WorkerExecutorError> {
         let accepted_index = self
             .durable_stream_session_status(&idempotency_key)
@@ -497,6 +500,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             invocation_context,
             caller,
             scope_card,
+            env_overlay,
         };
         if already_accepted {
             self.ensure_matching_invocation_payload(
@@ -1461,6 +1465,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     self.ensure_matching_stream_attachment(attachment).await?;
                 }
                 return Ok(EnqueueInvocationOutcome::Existing);
+            }
+
+            // A never-live agent accepts no new work. A known invocation ID still answers
+            // above, from the recorded result. The mark never changes, so this check holds for
+            // the keyed append below.
+            if self.never_live() {
+                return Err(WorkerExecutorError::AgentNeverLive {
+                    agent_id: self.owned_agent_id.agent_id,
+                });
             }
 
             let caller_payload = invocation.clone().into_parts().1;

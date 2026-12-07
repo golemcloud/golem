@@ -510,6 +510,38 @@ async fn agent_list_pages_cross_the_components_of_an_application() {
             componentWasm: external-durable-streams.wasm
           golem-it:agent-sdk-rust:
             componentWasm: agent-sdk-rust.wasm
+        agents:
+          ConfigAgent:
+            config:
+              foo: 1
+              bar: streams-fixture
+              nested:
+                a: true
+                b: []
+              aliasedNested:
+                c: null
+          LocalConfigAgent:
+            config:
+              foo: 1
+              bar: streams-fixture
+              nested:
+                a: true
+                b: []
+              aliasedNested:
+                c: null
+          RpcLocalConfigAgent:
+            config:
+              foo: 1
+          SnapshotLoadProbe:
+            config:
+              marker: streams-fixture
+          StaticRequiredAgent:
+            config:
+              required: streams-fixture
+          StaticProjectedAgent:
+            config:
+              connectionGroup:
+                http2Port: 23
     "#, version = versions::sdk::MANIFEST},
     )
     .unwrap();
@@ -680,6 +712,38 @@ async fn external_durable_streams_golem_gateway_e2e() {
             componentWasm: external-durable-streams.wasm
           golem-it:agent-sdk-rust:
             componentWasm: agent-sdk-rust.wasm
+        agents:
+          ConfigAgent:
+            config:
+              foo: 1
+              bar: streams-fixture
+              nested:
+                a: true
+                b: []
+              aliasedNested:
+                c: null
+          LocalConfigAgent:
+            config:
+              foo: 1
+              bar: streams-fixture
+              nested:
+                a: true
+                b: []
+              aliasedNested:
+                c: null
+          RpcLocalConfigAgent:
+            config:
+              foo: 1
+          SnapshotLoadProbe:
+            config:
+              marker: streams-fixture
+          StaticRequiredAgent:
+            config:
+              required: streams-fixture
+          StaticProjectedAgent:
+            config:
+              connectionGroup:
+                http2Port: 23
         httpApi:
           deployments:
             local:

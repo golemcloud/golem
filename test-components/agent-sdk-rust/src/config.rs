@@ -2,12 +2,271 @@ use golem_rust::agentic::{Config, Secret};
 use golem_rust::bindings::golem::secrets::{disguise, reveal, types};
 use golem_rust::secrets::GuestSecretHandle;
 use golem_rust::{
-    ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, WireSchema, agent_definition,
+    ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, Schema, WireSchema, agent_definition,
     agent_implementation, decode_schema_value, encode_schema_graph, read_only,
 };
 use golem_rust::{PromiseId, blocking_await_promise, create_promise};
 use serde::Serialize;
 use serde_json::json;
+
+#[derive(Clone, Schema, Serialize)]
+pub struct StaticDefaultSettings {
+    pub label: String,
+    pub count: u32,
+}
+
+#[derive(Clone, Schema, Serialize)]
+#[schema(union)]
+pub enum StaticDefaultChoice {
+    #[schema(prefix = "selected:")]
+    Text(String),
+    #[schema(prefix = "other:")]
+    Other(String),
+}
+
+#[derive(ConfigSchema, Serialize)]
+pub struct StaticDefaultFields {
+    #[config_schema(default = r#"{"label":"code-default","count":31}"#)]
+    pub settings: StaticDefaultSettings,
+    #[config_schema(default = r#""selected:value""#)]
+    pub choice: StaticDefaultChoice,
+    #[config_schema(default = r#"[null,7,"retained"]"#)]
+    pub slots: (Option<i32>, Option<i32>, String),
+    pub omitted: Option<String>,
+}
+
+#[agent_definition]
+pub trait StaticDefaultsAgent {
+    fn new(name: String, #[agent_config] config: Config<StaticDefaultFields>) -> Self;
+
+    fn read(&self) -> String;
+}
+
+struct StaticDefaultsAgentImpl {
+    config: Config<StaticDefaultFields>,
+}
+
+#[agent_implementation]
+impl StaticDefaultsAgent for StaticDefaultsAgentImpl {
+    fn new(_name: String, #[agent_config] config: Config<StaticDefaultFields>) -> Self {
+        Self { config }
+    }
+
+    fn read(&self) -> String {
+        serde_json::to_string(&self.config.get().expect("static config is stored")).unwrap()
+    }
+}
+
+#[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema, Serialize)]
+pub struct StaticMail {
+    pub kind: String,
+    pub address: String,
+    pub attempts: u32,
+}
+
+#[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema, Serialize)]
+#[schema(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
+pub struct StaticQueue {
+    pub kind: String,
+    pub queue_name: String,
+}
+
+#[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema, Serialize)]
+#[schema(union)]
+#[serde(untagged)]
+pub enum StaticDelivery {
+    #[schema(rename = "mail", field_equals(field = "kind", literal = "mail"))]
+    Mail(StaticMail),
+    #[schema(rename = "queue", field_equals(field = "kind", literal = "queue"))]
+    Queue(StaticQueue),
+}
+
+#[derive(ConfigSchema, Serialize)]
+pub struct StaticDeliveryFields {
+    #[config_schema(default = r#"{"kind":"mail","address":"ops@example.test","attempts":3}"#)]
+    pub delivery: StaticDelivery,
+}
+
+#[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema, Serialize)]
+#[schema(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
+pub struct StaticNode {
+    pub display_name: String,
+    pub next: Option<Box<StaticNode>>,
+}
+
+#[derive(ConfigSchema, Serialize)]
+pub struct StaticRecursiveFields {
+    #[config_schema(
+        default = r#"{"displayName":"outer","next":{"displayName":"inner","next":null}}"#
+    )]
+    pub tree: StaticNode,
+}
+
+#[derive(ConfigSchema, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaticNamedFields {
+    #[config_schema(default = "19")]
+    pub max_chars: u32,
+}
+
+#[derive(ConfigSchema, Serialize)]
+pub struct StaticRequiredFields {
+    pub required: String,
+}
+
+#[derive(ConfigSchema, Serialize)]
+pub struct StaticOptionalFields {
+    #[config_schema(default = r#""from-code""#)]
+    pub optional: Option<String>,
+}
+
+#[derive(ConfigSchema, Serialize)]
+pub struct StaticEmptyFields {
+    #[config_schema(default = "true")]
+    pub enabled: bool,
+    #[config_schema(default = r#"["from-code"]"#)]
+    pub names: Vec<String>,
+    #[config_schema(default = r#""from-code""#)]
+    pub label: String,
+}
+
+#[derive(Schema, Serialize)]
+#[schema(
+    example = r#"{"display_name":"Keep_THIS","next":{"display_name":"Inner_VALUE","next":null}}"#
+)]
+pub struct StaticProjectedDetail {
+    pub display_name: String,
+    pub next: Option<Box<StaticProjectedDetail>>,
+}
+
+#[derive(Schema, Serialize)]
+#[schema(kind = "enum", example = r#""HTTP_READY""#)]
+pub enum StaticProjectedState {
+    #[schema(rename = "HTTP_READY")]
+    Ready,
+    Stopped,
+}
+
+#[derive(Schema, Serialize)]
+#[schema(example = r#"{"Queued_UP":{"display_name":"Keep_THIS","next":null}}"#)]
+pub enum StaticProjectedChoice {
+    #[schema(
+        rename = "Queued_UP",
+        example = r#"{"display_name":"Keep_THIS","next":null}"#
+    )]
+    Queued(StaticProjectedDetail),
+    Done,
+}
+
+#[derive(Schema, Serialize)]
+#[schema(
+    example = r#"{"http_detail":{"display_name":"Keep_THIS","next":null},"state":"HTTP_READY","choice":{"Queued_UP":{"display_name":"Keep_THIS","next":null}},"labels":[["Exact.Key/\"\\","Keep_THIS"]]}"#
+)]
+pub struct StaticProjectedSettings {
+    #[schema(example = r#"{"display_name":"Keep_THIS","next":null}"#)]
+    pub http_detail: StaticProjectedDetail,
+    pub state: StaticProjectedState,
+    pub choice: StaticProjectedChoice,
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(ConfigSchema)]
+pub struct StaticProjectedGroup {
+    #[config_schema(default = "23")]
+    pub http2_port: u32,
+}
+
+#[derive(ConfigSchema)]
+pub struct StaticProjectedFields {
+    #[config_schema(
+        default = r#"{"httpDetail":{"displayName":"Keep_THIS","next":null},"state":"httpReady","choice":{"queuedUp":{"displayName":"Keep_THIS","next":null}},"labels":[["Exact.Key/\"\\","Keep_THIS"]]}"#
+    )]
+    pub whole_record: StaticProjectedSettings,
+    #[config_schema(nested)]
+    pub connection_group: StaticProjectedGroup,
+}
+
+#[agent_definition]
+pub trait StaticProjectedAgent {
+    fn new(name: String, #[agent_config] config: Config<StaticProjectedFields>) -> Self;
+    fn echo(&self, settings: StaticProjectedSettings) -> StaticProjectedSettings;
+    fn read(&self) -> String;
+}
+
+struct StaticProjectedAgentImpl {
+    config: Config<StaticProjectedFields>,
+}
+
+#[agent_implementation]
+impl StaticProjectedAgent for StaticProjectedAgentImpl {
+    fn new(_name: String, #[agent_config] config: Config<StaticProjectedFields>) -> Self {
+        Self { config }
+    }
+
+    fn echo(&self, settings: StaticProjectedSettings) -> StaticProjectedSettings {
+        settings
+    }
+
+    fn read(&self) -> String {
+        let config = self.config.get().expect("static config is captured");
+        json!({
+            "wholeRecord": config.whole_record,
+            "connectionGroup": { "http2Port": config.connection_group.http2_port }
+        })
+        .to_string()
+    }
+}
+
+macro_rules! static_config_agent {
+    ($agent:ident, $implementation:ident, $config:ty) => {
+        #[agent_definition]
+        pub trait $agent {
+            fn new(name: String, #[agent_config] config: Config<$config>) -> Self;
+            fn read(&self) -> String;
+        }
+
+        struct $implementation {
+            config: Config<$config>,
+        }
+
+        #[agent_implementation]
+        impl $agent for $implementation {
+            fn new(_name: String, #[agent_config] config: Config<$config>) -> Self {
+                Self { config }
+            }
+
+            fn read(&self) -> String {
+                serde_json::to_string(&self.config.get().expect("static config is captured"))
+                    .unwrap()
+            }
+        }
+    };
+}
+
+static_config_agent!(
+    StaticDeliveryAgent,
+    StaticDeliveryAgentImpl,
+    StaticDeliveryFields
+);
+static_config_agent!(
+    StaticRecursiveAgent,
+    StaticRecursiveAgentImpl,
+    StaticRecursiveFields
+);
+static_config_agent!(StaticNamedAgent, StaticNamedAgentImpl, StaticNamedFields);
+static_config_agent!(
+    StaticRequiredAgent,
+    StaticRequiredAgentImpl,
+    StaticRequiredFields
+);
+static_config_agent!(
+    StaticOptionalAgent,
+    StaticOptionalAgentImpl,
+    StaticOptionalFields
+);
+static_config_agent!(StaticEmptyAgent, StaticEmptyAgentImpl, StaticEmptyFields);
 
 #[derive(ConfigSchema)]
 pub struct NestedConfig {
@@ -531,7 +790,7 @@ impl RpcLocalConfigAgent for RpcLocalConfigAgentImpl {
             golem_rust::CreateOptions {
                 keyed: true,
                 config: LocalConfigAgentConfigRpc {
-                    foo: Some(config.foo.clone()),
+                    foo: Some(config.foo),
                     nested: NestedLocalAgentConfigRpc {
                         a: config.nested_a,
                         ..Default::default()

@@ -29,7 +29,7 @@ use golem_common::model::quota::{EnforcementAction, ResourceLimit, ResourceName}
 use golem_common::model::security_scheme::SecuritySchemeName;
 use golem_common::model::tool::{ToolFilesystemAccess, ToolName};
 use golem_common::model::tool_middleware::{ToolMiddlewareMergeMode, ToolMiddlewareName};
-use golem_common::schema::ComponentConfigSchema;
+use golem_common::schema::config::ConfigCatalog;
 pub use golem_package::{ManifestInitialCard, ManifestInitialCardBound, PluginInstallation};
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -142,6 +142,8 @@ pub struct Application {
     pub version: Option<AppVersionSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge: Option<BridgeSdks>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub config: IndexMap<EnvironmentName, ConfigCatalog>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub secret_defaults: IndexMap<EnvironmentName, JsonObject>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
@@ -586,12 +588,7 @@ where
                         "'*' must be used as the whole {kind} scope, not as a list entry"
                     )));
                 }
-                let parsed = if kind == "secret" {
-                    crate::args::parse_secret_path(path).map(|path| path.0)
-                } else {
-                    crate::args::parse_agent_config_path(path)
-                };
-                parsed.map_err(|error| {
+                golem_common::model::split_config_path(path).map_err(|error| {
                     serde::de::Error::custom(format!("invalid {kind} path '{path}': {error}"))
                 })?;
             }
@@ -737,8 +734,8 @@ impl ToolMiddlewareInstallation {
                 ManifestSecretKeyScope::Keys(paths) => paths
                     .into_iter()
                     .map(|path| {
-                        crate::args::parse_secret_path(&path)
-                            .map(|path| CanonicalAgentSecretPath::from_segments(&path.0))
+                        golem_common::model::split_config_path(&path)
+                            .map(|segments| CanonicalAgentSecretPath::from_segments(&segments))
                             .map_err(|error| format!("invalid secret path '{path}': {error}"))
                     })
                     .collect::<Result<BTreeSet<_>, _>>()
@@ -974,8 +971,6 @@ pub struct ComponentTemplate {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clean: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_schema: Option<ComponentConfigSchema>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_card: Option<ManifestInitialCard>,
@@ -1010,7 +1005,6 @@ impl ComponentTemplate {
             build: self.build.clone(),
             custom_commands: self.custom_commands.clone(),
             clean: self.clean.clone(),
-            config_schema: self.config_schema.clone(),
             agent_properties: AgentLayerProperties {
                 config: self.config.clone(),
                 initial_card: self.initial_card.clone(),
@@ -1053,8 +1047,6 @@ pub struct Component {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clean: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_schema: Option<ComponentConfigSchema>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_card: Option<ManifestInitialCard>,
@@ -1089,7 +1081,6 @@ impl Component {
             build: self.build.clone(),
             custom_commands: self.custom_commands.clone(),
             clean: self.clean.clone(),
-            config_schema: self.config_schema.clone(),
             agent_properties: AgentLayerProperties {
                 config: self.config.clone(),
                 initial_card: self.initial_card.clone(),
@@ -1130,8 +1121,6 @@ pub struct ComponentPreset {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clean: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_schema: Option<ComponentConfigSchema>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_card: Option<ManifestInitialCard>,
@@ -1164,7 +1153,6 @@ impl ComponentPreset {
             build: self.build,
             custom_commands: self.custom_commands,
             clean: self.clean,
-            config_schema: self.config_schema,
             agent_properties: AgentLayerProperties {
                 config: self.config,
                 initial_card: self.initial_card,
@@ -1811,7 +1799,6 @@ pub struct ComponentLayerProperties {
     pub build: Vec<BuildCommand>,
     pub custom_commands: IndexMap<String, Vec<ExternalCommand>>,
     pub clean: Vec<String>,
-    pub config_schema: Option<ComponentConfigSchema>,
     pub agent_properties: AgentLayerProperties,
 }
 

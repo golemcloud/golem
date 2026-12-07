@@ -960,6 +960,12 @@ pub struct AgentStatusRecord {
     pub pending_updates: VecDeque<PendingUpdateRef>,
     pub failed_updates: Vec<FailedUpdateRecord>,
     pub successful_updates: Vec<SuccessfulUpdateRecord>,
+    /// The index and the revision of each entry at which a read of the oplog switches the
+    /// component revision that it decodes the next entries with
+    /// (`OplogEntry::specifies_component_revision`), in oplog order. Unlike `successful_updates`,
+    /// it keeps the entries in deleted regions, because a read returns these entries too. A read
+    /// that starts after index 1 takes the revision at its start from it.
+    pub component_revision_switches: Vec<(OplogIndex, ComponentRevision)>,
     pub invocation_results: InvocationResultMembership,
     pub received_card_transfers: ReceivedCardTransferIndex,
     pub source_card_transfers: SourceCardTransferIndex,
@@ -1054,6 +1060,7 @@ impl Default for AgentStatusRecord {
             pending_updates: VecDeque::new(),
             failed_updates: Vec::new(),
             successful_updates: Vec::new(),
+            component_revision_switches: Vec::new(),
             invocation_results: InvocationResultMembership::default(),
             received_card_transfers: ReceivedCardTransferIndex::default(),
             source_card_transfers: SourceCardTransferIndex::default(),
@@ -1730,6 +1737,12 @@ impl AgentStatusRecord {
     /// Whether the invocation `key` started and has no result yet.
     pub fn is_executing(&self, key: &InvocationId) -> bool {
         self.running.is_executing(key)
+    }
+
+    /// Whether a start of the agent may run. A never-live agent runs only to replay its history
+    /// for a pending update; every other agent may run.
+    pub fn may_start(&self) -> bool {
+        !self.never_live || !self.pending_updates.is_empty()
     }
 
     pub fn has_pending_work(&self, now: Timestamp) -> bool {

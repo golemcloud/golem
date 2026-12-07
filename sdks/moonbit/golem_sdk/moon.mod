@@ -2,6 +2,10 @@ name = "golemcloud/golem_sdk"
 
 version = "0.5.1"
 
+import {
+  "moonbit-community/unicode-data@0.8.1",
+}
+
 readme = "README.mbt.md"
 
 repository = "https://github.com/golemcloud/moonbit-sdk"

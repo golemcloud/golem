@@ -807,6 +807,7 @@ function assembleAgentType(
       source: d.source,
       path: d.path,
       valueType: encoder.encodeType(d.graph.root),
+      defaultValue: d.defaultValue === undefined ? undefined : schemaValueToWit(d.defaultValue),
     })),
     a2a,
   };
@@ -1193,10 +1194,14 @@ export function registerAgentInitiator(
           if (databases === undefined) {
             throw new SnapshotError("typed snapshot missing 'fileDatabases' field");
           }
-          if (impl.snapshot?.load) {
-            const snapshot = impl.snapshot as NonNullable<
-              AgentImplementation<IdRecord, MethodsRecord, ConfigSpec, object, boolean>['snapshot']
-            >;
+          const snapshot = impl.snapshot as AgentImplementation<
+            IdRecord,
+            MethodsRecord,
+            ConfigSpec,
+            object,
+            boolean
+          >['snapshot'];
+          if (snapshot?.load) {
             const load = snapshot.load;
             state = await load(
               bytes,
@@ -1215,7 +1220,11 @@ export function registerAgentInitiator(
             throw new Error('snapshot restoration is not configured');
           }
 
-          restoreDatabases(state as Record<string, unknown>, databases);
+          restoreDatabases(
+            state as Record<string, unknown>,
+            databases,
+            snapshot?.warmDatabases === true,
+          );
         }
         return { tag: 'ok', val: complete(state, resolved.val) as never };
       } catch (e) {

@@ -93,16 +93,17 @@ proptest! {
         });
         let ref_ty = SchemaType::ref_to(forced_id);
 
-        let canonical = to_json_schema(&graph, &ref_ty);
+        let canonical = to_json_schema(&graph, &ref_ty).unwrap();
 
         let input = InputSchema::Parameters(vec![NamedField::user_supplied(
             "arg",
             ref_ty.clone(),
         )]);
-        let input_doc = input_schema_to_json_schema(&graph, &input, JsonSchemaConfig::WITHOUT_DRAFT_MARKER);
+        let input_doc = input_schema_to_json_schema(&graph, &input, JsonSchemaConfig::WITHOUT_DRAFT_MARKER).unwrap();
 
         let output = OutputSchema::Single(Box::new(ref_ty));
         let output_doc = output_schema_to_json_schema(&graph, &output, JsonSchemaConfig::WITHOUT_DRAFT_MARKER)
+            .expect("valid schema")
             .expect("single output renders");
 
         for (label, doc) in [

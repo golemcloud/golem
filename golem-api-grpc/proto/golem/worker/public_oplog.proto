@@ -841,6 +841,7 @@ message RevertParameters {
   google.protobuf.Timestamp timestamp = 1;
   uint64 start = 2;
   uint64 end = 3;
+  uint64 restored_revision = 4;
 }
 
 message CancelInvocationParameters {
@@ -994,6 +995,7 @@ message PublicEntityInvocation {
   optional uint64 start_index = 2;
   PublicEntityCallMode call_mode = 3;
   PublicEntityInvocationOperation operation = 4;
+  map<string, string> env_overlay = 5;
 }
 
 message PublicEntityInvocationContext {

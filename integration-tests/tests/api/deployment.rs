@@ -1166,7 +1166,6 @@ impl Publisher {
                     package_metadata: None,
                     component_name: ComponentName::try_from("publisher-tools:search")
                         .map_err(anyhow::Error::msg)?,
-                    config_schema: Default::default(),
                     component_provision_config: Default::default(),
                     agent_types: Vec::new(),
                     agent_type_provision_configs: BTreeMap::new(),
@@ -1702,10 +1701,10 @@ async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
         request.provision.plugins = vec![InstalledPlugin {
             installation_id: request_id,
             installation_name: "audit".into(),
-            environment_plugin_grant_id: grant.id,
+            environment_plugin_grant_id: Some(grant.id),
             priority: PluginPriority(0),
             parameters: parameters.clone(),
-            plugin_registration_id: grant.plugin.id,
+            plugin_registration_id: Some(grant.plugin.id),
             plugin_name: grant.plugin.name.clone(),
             plugin_version: grant.plugin.version.clone(),
             oplog_processor_component_id: Some(processor.component_id),
