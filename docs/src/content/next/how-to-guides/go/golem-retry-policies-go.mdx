@@ -169,8 +169,9 @@ Exported `retry.PropName` constants (use `retry.Prop("name")` for any other):
 |---|---|
 | `retry.Verb` | every context (HTTP method, RDBMS/RPC verb, or `"trap"`) |
 | `retry.NounURI`, `retry.URIScheme`, `retry.URIHost`, `retry.URIPort`, `retry.URIPath` | every context (decomposed resource URI) |
-| `retry.StatusCode` | outgoing HTTP **response** only |
+| `retry.StatusCode` | outgoing HTTP **response**; RPC call refused by a full pending bound (`429`) |
 | `retry.ErrorType` | outgoing HTTP **response** only (`"transient"`, `"http-status"`) |
+| `retry.Prop("error-kind")` | RPC call refused by a full pending bound (`"pending-bound-full"`) |
 | `retry.Function` | worker-to-worker RPC call |
 | `retry.TargetComponentID`, `retry.TargetAgentType` | worker-to-worker RPC call |
 | `retry.DBType` | RDBMS operations (`postgres`, `mysql`, …) |
@@ -181,6 +182,13 @@ skipped** for that decision. So a `StatusCode`-keyed policy fires only for HTTP
 responses, a `TrapType`-keyed policy only from the trap path — design one policy
 per context (or use `.Or`/`.And` to match several) rather than expecting one policy
 to cover everything.
+
+**Back pressure of an RPC target.** When the target agent of an RPC call has too many pending
+invocations, it refuses the call, and the caller retries it with the same idempotency key under its
+retry policy. Such a refusal sets `status-code` to `429` and `error-kind` to `pending-bound-full`.
+The default policy stops after a few attempts; a policy that matches `error-kind` =
+`pending-bound-full` with no `countBox` or `timeBox` (for example a `periodic` policy) keeps
+retrying until the target has room, so the call is never lost to a full queue.
 
 ### Apply: `Set` (code-owned) and `With` (per-call)
 

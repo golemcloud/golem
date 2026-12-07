@@ -897,3 +897,80 @@ fn reentrant_call_is_permanent_and_a_full_pending_bound_is_transient() {
         "other transient failures keep the policy's delay"
     );
 }
+
+/// A full pending bound is the only RPC failure with `status-code` 429 and `error-kind`
+/// `pending-bound-full`, so a user policy that selects either one, such as an unbounded retry,
+/// applies to the back pressure of the target and not to other transient failures.
+#[test]
+fn a_retry_policy_can_select_a_full_pending_bound() {
+    use super::execution::add_rpc_error_retry_properties;
+    use crate::services::rpc::RpcError;
+    use golem_common::model::RetryConfig;
+    use golem_common::model::{NamedRetryPolicy, Predicate, PredicateValue, RetryContext};
+    use golem_common::model::{RetryPolicy, RetryProperties};
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
+
+    let base = RetryContext::rpc(
+        "invoke-and-await",
+        &OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 3)),
+        ComponentId(Uuid::from_u128(1)),
+        &golem_common::model::agent::AgentTypeName("target".to_string()),
+        "route",
+    );
+    let properties_of = |error: &RpcError| {
+        let mut properties: RetryProperties = base.clone();
+        properties.set("error-type", PredicateValue::Text("transient".to_string()));
+        add_rpc_error_retry_properties(error, &mut properties);
+        properties
+    };
+    let full = properties_of(&RpcError::from(WorkerExecutorError::PendingBoundFull {
+        agent_id: AgentId::from_parts(7, 3),
+        retry_after_seconds: 1,
+    }));
+    let unavailable = properties_of(&RpcError::RemoteInternalError {
+        details: "unavailable".to_string(),
+    });
+
+    let unbounded = |name: &str, predicate: Predicate| NamedRetryPolicy {
+        name: name.to_string(),
+        priority: 10,
+        predicate,
+        policy: RetryPolicy::Periodic(std::time::Duration::from_secs(1)),
+    };
+    for user_policy in [
+        unbounded(
+            "by-error-kind",
+            Predicate::PropEq {
+                property: "error-kind".to_string(),
+                value: PredicateValue::Text("pending-bound-full".to_string()),
+            },
+        ),
+        unbounded(
+            "by-status-code",
+            Predicate::PropIn {
+                property: "status-code".to_string(),
+                values: vec![PredicateValue::Integer(429), PredicateValue::Integer(503)],
+            },
+        ),
+    ] {
+        let policies = vec![
+            NamedRetryPolicy::default_from_config(&RetryConfig::max_attempts_3()),
+            user_policy.clone(),
+        ];
+        let selected = |properties: &RetryProperties| {
+            NamedRetryPolicy::resolve_applicable_treating_missing_properties_as_no_match(
+                &policies, properties,
+            )
+            .unwrap()
+            .map(|policy| policy.name.clone())
+        };
+        assert_eq!(selected(&full), Some(user_policy.name.clone()));
+        assert!(!user_policy.policy.is_bounded());
+        assert_eq!(
+            selected(&unavailable),
+            Some("default".to_string()),
+            "{}: other transient failures keep the default policy",
+            user_policy.name
+        );
+    }
+}

@@ -14,7 +14,7 @@
 
 //! Creation of the one-shot instance that runs one invocation of an ephemeral agent type.
 
-use super::execution::classify_rpc_error;
+use super::execution::{add_rpc_error_retry_properties, classify_rpc_error};
 use super::{
     PreparedRpcInvocation, RemoteCall, interruptible, known_fresh_dispatch_allowed,
     permanent_refusal,
@@ -134,13 +134,17 @@ pub async fn prepare_ephemeral_identity<
                     .await?
                     .map(|demand| demand.fingerprint());
                 freshness = InvocationFreshnessDisposition::MayExist;
+                let mut properties = prepared.retry_properties(verb, remote_agent_id);
+                if let Err(error) = &result {
+                    add_rpc_error_retry_properties(error, &mut properties);
+                }
                 match handle
                     .try_trigger_retry_or_loop_context(
                         accessor,
                         accessor.getter(),
                         &result,
                         classify_rpc_error,
-                        prepared.retry_properties(verb, remote_agent_id),
+                        properties,
                     )
                     .await?
                 {
