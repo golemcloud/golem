@@ -30,7 +30,8 @@ use golem_common::base_model::api::error_code;
 use golem_common::model::caller::PublicCaller;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{
-    OplogCursor, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogPageEntry,
+    DurableInvocationId, OplogCursor, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
+    PublicOplogPageEntry,
 };
 use golem_common::model::{AgentId, InvocationId, OwnedInvocationId, Timestamp};
 use serde::Serialize;
@@ -182,37 +183,67 @@ pub enum InvocationPhase {
     Cancelled,
 }
 
-/// The invocation of an entry before the anchors are followed.
-enum Owner {
+/// The invocation of an oplog entry before the anchors are followed.
+pub(crate) enum Owner {
     Agent,
     Invocation(InvocationId),
-    /// The `Start` at this index, or the `AgentInvocationStarted`, numbers the entry's call.
+    /// The calls under the record at this index belong to the entry's invocation: the `Start`
+    /// at the index, or the `AgentInvocationStarted`, numbers the entry's call.
     Anchor(OplogIndex),
 }
 
-/// The timeline event of `entry`, with what names its invocation. `None` for an entry that a
-/// timeline does not show.
-fn classify(entry: &PublicOplogEntry) -> Option<(TimelineEvent, Owner)> {
+/// What names the invocation of `entry`. An invocation entry names its invocation; a `Start`
+/// names the record that numbers its call; an entry that completes or continues a call, such as
+/// an `End`, belongs to the invocation of the call's `Start`. Every other entry is the agent's.
+pub(crate) fn owner(entry: &PublicOplogEntry) -> Owner {
     use PublicOplogEntry as E;
-    let invocation = |phase, id: InvocationId| {
-        (
-            TimelineEvent::Invocation {
-                phase,
-                operation: None,
-                caller: None,
-                error: None,
-            },
-            Owner::Invocation(id),
-        )
+    let anchor =
+        |id: Option<DurableInvocationId>| id.map_or(Owner::Agent, |id| Owner::Anchor(id.anchor));
+    if let Some(start) = call_start(entry) {
+        return Owner::Anchor(start);
+    }
+    match entry {
+        E::PendingAgentInvocation(params) => invocation_owner(&params.invocation),
+        E::AgentInvocationStarted(params) => invocation_owner(&params.invocation),
+        E::AgentInvocationReturned(params) => Owner::Invocation(params.invocation_id),
+        E::AgentInvocationFinished(params) => Owner::Invocation(params.invocation_id),
+        E::AgentInvocationFailed(params) => Owner::Invocation(params.invocation_id),
+        E::AgentInvocationSettled(params) => Owner::Invocation(params.invocation_id),
+        E::CancelPendingInvocation(params) => Owner::Invocation(params.invocation_id),
+        E::Error(params) => params.invocation_id.map_or(Owner::Agent, Owner::Invocation),
+        E::Start(params) => anchor(params.invocation_id),
+        E::SetRetryPolicy(params) => anchor(params.invocation_id),
+        E::RemoveRetryPolicy(params) => anchor(params.invocation_id),
+        _ => Owner::Agent,
+    }
+}
+
+/// The `Start` of the call that `entry` completes or continues: the call of an `End`, a
+/// `Cancelled`, a frame of a host stream, or the delivery or discard of a completion.
+pub(crate) fn call_start(entry: &PublicOplogEntry) -> Option<OplogIndex> {
+    use PublicOplogEntry as E;
+    match entry {
+        E::End(params) => Some(params.start_index),
+        E::Cancelled(params) => Some(params.start_index),
+        E::HostStreamFrame(params) => Some(params.parent_start_index),
+        E::CompletionDelivered(params) => Some(params.start_index),
+        E::CompletionDiscarded(params) => Some(params.start_index),
+        _ => None,
+    }
+}
+
+/// The timeline event of `entry`. `None` for an entry that a timeline does not show.
+fn classify(entry: &PublicOplogEntry) -> Option<TimelineEvent> {
+    use PublicOplogEntry as E;
+    let invocation = |phase| TimelineEvent::Invocation {
+        phase,
+        operation: None,
+        caller: None,
+        error: None,
     };
-    let control = |action: &str, actor: &PublicCaller, owner| {
-        (
-            TimelineEvent::Control {
-                action: action.to_string(),
-                actor: actor.clone(),
-            },
-            owner,
-        )
+    let control = |action: &str, actor: &PublicCaller| TimelineEvent::Control {
+        action: action.to_string(),
+        actor: actor.clone(),
     };
     Some(match entry {
         E::PendingAgentInvocation(params) => {
@@ -224,43 +255,27 @@ fn classify(entry: &PublicOplogEntry) -> Option<(TimelineEvent, Owner)> {
             accepted(phase, &params.invocation)
         }
         E::AgentInvocationStarted(params) => accepted(InvocationPhase::Started, &params.invocation),
-        E::AgentInvocationReturned(params) => {
-            invocation(InvocationPhase::Returned, params.invocation_id)
-        }
-        E::AgentInvocationFinished(params) => {
-            invocation(InvocationPhase::Finished, params.invocation_id)
-        }
-        E::AgentInvocationFailed(params) => (
-            TimelineEvent::Invocation {
-                phase: InvocationPhase::Failed,
-                operation: None,
-                caller: None,
-                error: Some(params.error.clone()),
-            },
-            Owner::Invocation(params.invocation_id),
-        ),
-        E::AgentInvocationSettled(params) => {
-            invocation(InvocationPhase::Settled, params.invocation_id)
-        }
+        E::AgentInvocationReturned(_) => invocation(InvocationPhase::Returned),
+        E::AgentInvocationFinished(_) => invocation(InvocationPhase::Finished),
+        E::AgentInvocationFailed(params) => TimelineEvent::Invocation {
+            phase: InvocationPhase::Failed,
+            operation: None,
+            caller: None,
+            error: Some(params.error.clone()),
+        },
+        E::AgentInvocationSettled(_) => invocation(InvocationPhase::Settled),
         // The cancel of a pending invocation with a requester is a control of that invocation.
         E::CancelPendingInvocation(params) => match &params.requester {
-            Some(requester) => control(
-                "cancel-invocation",
-                requester,
-                Owner::Invocation(params.invocation_id),
-            ),
-            None => invocation(InvocationPhase::Cancelled, params.invocation_id),
+            Some(requester) => control("cancel-invocation", requester),
+            None => invocation(InvocationPhase::Cancelled),
         },
-        E::Error(params) => (
-            TimelineEvent::Error {
-                error: params.error.clone(),
-            },
-            params.invocation_id.map_or(Owner::Agent, Owner::Invocation),
-        ),
+        E::Error(params) => TimelineEvent::Error {
+            error: params.error.clone(),
+        },
         E::Start(params) => {
             let function = params.function_name.clone();
             let denial = params.denial.clone();
-            let event = if WAITS.contains(&function.as_str()) {
+            if WAITS.contains(&function.as_str()) {
                 TimelineEvent::Wait { function, denial }
             } else if CALLS.contains(&function.as_str()) {
                 TimelineEvent::Call { function, denial }
@@ -268,31 +283,38 @@ fn classify(entry: &PublicOplogEntry) -> Option<(TimelineEvent, Owner)> {
                 TimelineEvent::RejectedCall { function, denial }
             } else {
                 return None;
-            };
-            let owner = params
-                .invocation_id
-                .map_or(Owner::Agent, |id| Owner::Anchor(id.anchor));
-            (event, owner)
+            }
         }
-        E::Interrupted(params) => control("interrupt", params.requester.as_ref()?, Owner::Agent),
-        E::Resumed(params) => control("resume", params.requester.as_ref()?, Owner::Agent),
-        E::ResumeRequested(params) => control("resume", &params.requester, Owner::Agent),
-        E::SimulatedCrash(params) => control("simulate-crash", &params.requester, Owner::Agent),
-        E::PendingUpdate(params) => control("update", &params.requester, Owner::Agent),
-        E::Revert(params) => control("revert", &params.requester, Owner::Agent),
-        E::ActivatePlugin(params) => control("activate-processor", &params.requester, Owner::Agent),
-        E::DeactivatePlugin(params) => {
-            control("deactivate-processor", &params.requester, Owner::Agent)
-        }
+        E::Interrupted(params) => control("interrupt", params.requester.as_ref()?),
+        E::Resumed(params) => control("resume", params.requester.as_ref()?),
+        E::ResumeRequested(params) => control("resume", &params.requester),
+        E::SimulatedCrash(params) => control("simulate-crash", &params.requester),
+        E::PendingUpdate(params) => control("update", &params.requester),
+        E::Revert(params) => control("revert", &params.requester),
+        E::ActivatePlugin(params) => control("activate-processor", &params.requester),
+        E::DeactivatePlugin(params) => control("deactivate-processor", &params.requester),
         _ => return None,
     })
 }
 
-/// The event of an invocation's acceptance or start, with its operation and caller. Snapshot
-/// runs and manual updates have no public invocation ID, so their entries are the agent's.
-fn accepted(phase: InvocationPhase, invocation: &PublicAgentInvocation) -> (TimelineEvent, Owner) {
+/// The event of an invocation's acceptance or start, with its operation and caller.
+fn accepted(phase: InvocationPhase, invocation: &PublicAgentInvocation) -> TimelineEvent {
+    let (_, operation, caller) = operation(invocation);
+    TimelineEvent::Invocation {
+        phase,
+        operation: Some(operation),
+        caller: caller.cloned(),
+        error: None,
+    }
+}
+
+/// The ID, the operation and the caller of an invocation. Snapshot runs and manual updates have
+/// no public invocation ID, so their entries are the agent's.
+pub(crate) fn operation(
+    invocation: &PublicAgentInvocation,
+) -> (Option<InvocationId>, String, Option<&PublicCaller>) {
     use PublicAgentInvocation as I;
-    let (id, operation, caller) = match invocation {
+    match invocation {
         I::AgentInitialization(params) => (
             Some(params.invocation_id),
             "constructor".to_string(),
@@ -320,21 +342,18 @@ fn accepted(phase: InvocationPhase, invocation: &PublicAgentInvocation) -> (Time
         I::SaveSnapshot(params) => (None, "save-snapshot".to_string(), Some(&params.caller)),
         I::LoadSnapshot(params) => (None, "load-snapshot".to_string(), Some(&params.caller)),
         I::ManualUpdate(params) => (None, "manual-update".to_string(), Some(&params.requester)),
-    };
-    (
-        TimelineEvent::Invocation {
-            phase,
-            operation: Some(operation),
-            caller: caller.cloned(),
-            error: None,
-        },
-        id.map_or(Owner::Agent, Owner::Invocation),
-    )
+    }
+}
+
+fn invocation_owner(invocation: &PublicAgentInvocation) -> Owner {
+    operation(invocation)
+        .0
+        .map_or(Owner::Agent, Owner::Invocation)
 }
 
 /// The invocation that numbers the calls under each anchor, found by following the anchors.
 #[derive(Default)]
-struct Anchors {
+pub(crate) struct Anchors {
     /// The invocation of each anchor that is resolved: `None` when the chain ends without one.
     resolved: HashMap<OplogIndex, Option<InvocationId>>,
     /// The anchor of each `Start` on the page.
@@ -342,11 +361,10 @@ struct Anchors {
 }
 
 impl Anchors {
-    fn learn(&mut self, index: OplogIndex, entry: &PublicOplogEntry) {
+    pub(crate) fn learn(&mut self, index: OplogIndex, entry: &PublicOplogEntry) {
         match entry {
             PublicOplogEntry::AgentInvocationStarted(params) => {
-                self.resolved
-                    .insert(index, invocation_id_of(&params.invocation));
+                self.resolved.insert(index, operation(&params.invocation).0);
             }
             PublicOplogEntry::Start(params) => {
                 self.starts
@@ -358,7 +376,7 @@ impl Anchors {
 
     /// The invocation of the calls under `anchor`. `read` reads the entry at an index, and
     /// returns `None` for an entry below the retained start of the oplog.
-    async fn invocation_of(
+    pub(crate) async fn invocation_of(
         &mut self,
         anchor: OplogIndex,
         mut read: impl AsyncFnMut(OplogIndex) -> anyhow::Result<Option<PublicOplogEntry>>,
@@ -374,7 +392,7 @@ impl Anchors {
                 Some(parent) => *parent,
                 None => match read(at).await? {
                     Some(PublicOplogEntry::AgentInvocationStarted(params)) => {
-                        break invocation_id_of(&params.invocation);
+                        break operation(&params.invocation).0;
                     }
                     Some(PublicOplogEntry::Start(params)) => {
                         params.invocation_id.map(|id| id.anchor)
@@ -395,13 +413,6 @@ impl Anchors {
     }
 }
 
-fn invocation_id_of(invocation: &PublicAgentInvocation) -> Option<InvocationId> {
-    match accepted(InvocationPhase::Started, invocation).1 {
-        Owner::Invocation(id) => Some(id),
-        _ => None,
-    }
-}
-
 /// The entries of one page that a timeline shows, before their invocations are resolved. It
 /// keeps only what the timeline needs of each oplog entry, so that a large entry is dropped as
 /// soon as it is added.
@@ -415,8 +426,9 @@ impl PageEntries {
     /// Adds the next entry of the page, in oplog order.
     fn add(&mut self, index: OplogIndex, entry: &PublicOplogEntry) {
         self.anchors.learn(index, entry);
-        if let Some((event, owner)) = classify(entry) {
-            self.shown.push((index, entry.timestamp(), event, owner));
+        if let Some(event) = classify(entry) {
+            self.shown
+                .push((index, entry.timestamp(), event, owner(entry)));
         }
     }
 
@@ -461,17 +473,56 @@ fn retained(
     }
 }
 
-/// Reads one page of the timeline of `agent_id`, or of its invocation `invocation`: one page of
-/// at most `count` entries of the timeline query, after `cursor`. It reads each entry that the
-/// page omits for its size in full, and each anchor that is not on the page by its index.
-pub async fn read_timeline_page(
+/// Reads the entry of the oplog of `agent_id` at `index` in full: `None` when the entry is below
+/// the retained start of the oplog.
+pub(crate) async fn read_entry(
     client: &impl WorkerClient,
     environment_id: &EnvironmentId,
     agent_id: &AgentId,
-    invocation: Option<InvocationId>,
-    cursor: Option<&OplogCursor>,
+    index: OplogIndex,
+) -> anyhow::Result<Option<PublicOplogEntry>> {
+    retained(
+        client
+            .get_oplog_entry(
+                &environment_id.0,
+                &agent_id.0,
+                index.as_u64(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .map_service_error()
+            .map(|entry| entry.entry),
+    )
+}
+
+/// Where a paged read of an oplog starts.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PageStart {
+    /// The cursor of the previous page.
+    Cursor(OplogCursor),
+    /// The retained start of the oplog.
+    RetainedStart,
+}
+
+/// Reads one page of at most `count` entries of the oplog of `agent_id`, of the oplog query
+/// `query` when it is given, and adds each entry of the page to `add` in oplog order. It reads
+/// each entry that the page omits for its size in full. Returns the cursor of the next page,
+/// when the oplog has entries after this page.
+pub(crate) async fn read_page(
+    client: &impl WorkerClient,
+    environment_id: &EnvironmentId,
+    agent_id: &AgentId,
+    start: &PageStart,
+    query: Option<&str>,
     count: u64,
-) -> anyhow::Result<TimelinePage> {
+    mut add: impl FnMut(OplogIndex, &PublicOplogEntry),
+) -> anyhow::Result<Option<OplogCursor>> {
+    let cursor = match start {
+        PageStart::Cursor(cursor) => Some(cursor),
+        PageStart::RetainedStart => None,
+    };
     let page = client
         .get_oplog(
             &environment_id.0,
@@ -479,7 +530,7 @@ pub async fn read_timeline_page(
             None,
             count,
             cursor,
-            Some(&timeline_query()),
+            query,
             None,
             None,
             None,
@@ -488,10 +539,9 @@ pub async fn read_timeline_page(
         )
         .await
         .map_service_error()?;
-    let mut entries = PageEntries::default();
     for entry in page.entries {
         match entry {
-            PublicOplogPageEntry::Included(entry) => entries.add(entry.oplog_index, &entry.entry),
+            PublicOplogPageEntry::Included(entry) => add(entry.oplog_index, &entry.entry),
             PublicOplogPageEntry::Omitted(omitted) => {
                 let entry = client
                     .get_oplog_entry(
@@ -504,31 +554,46 @@ pub async fn read_timeline_page(
                     )
                     .await
                     .map_service_error()?;
-                entries.add(entry.oplog_index, &entry.entry);
+                add(entry.oplog_index, &entry.entry);
             }
         }
     }
+    Ok(page.next)
+}
+
+/// Reads one page of the timeline of `agent_id`, or of its invocation `invocation`: one page of
+/// at most `count` entries of the timeline query, after `cursor`. It reads each entry that the
+/// page omits for its size in full, and each anchor that is not on the page by its index.
+pub async fn read_timeline_page(
+    client: &impl WorkerClient,
+    environment_id: &EnvironmentId,
+    agent_id: &AgentId,
+    invocation: Option<InvocationId>,
+    cursor: Option<&OplogCursor>,
+    count: u64,
+) -> anyhow::Result<TimelinePage> {
+    let start = cursor.map_or(PageStart::RetainedStart, |cursor| {
+        PageStart::Cursor(cursor.clone())
+    });
+    let mut entries = PageEntries::default();
+    let next = read_page(
+        client,
+        environment_id,
+        agent_id,
+        &start,
+        Some(&timeline_query()),
+        count,
+        |index, entry| entries.add(index, entry),
+    )
+    .await?;
     let entries = entries
         .into_timeline(*agent_id, invocation, async |index| {
-            retained(
-                client
-                    .get_oplog_entry(
-                        &environment_id.0,
-                        &agent_id.0,
-                        index.as_u64(),
-                        None,
-                        None,
-                        None,
-                    )
-                    .await
-                    .map_service_error()
-                    .map(|entry| entry.entry),
-            )
+            read_entry(client, environment_id, agent_id, index).await
         })
         .await?;
     Ok(TimelinePage {
         entries,
-        cursor: page.next,
+        cursor: next,
     })
 }
 
@@ -967,7 +1032,7 @@ mod tests {
             if let PublicOplogEntry::Start(params) = &mut entry {
                 params.denial = denial.map(str::to_string);
             }
-            classify(&entry).map(|(event, _)| event)
+            classify(&entry)
         };
         let wait = |function: &str| TimelineEvent::Wait {
             function: function.to_string(),
