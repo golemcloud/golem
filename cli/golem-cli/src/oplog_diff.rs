@@ -30,9 +30,13 @@
 //! one method, or an agent and its fork, compare equal where they did the same.
 //!
 //! One page of a diff reads one oplog page of each operand, and aligns the items of both operands
-//! that start on the two pages. When a call on a page ends after the page, the page reads the
-//! next oplog pages until the call ends. Each page reads both operands, so a page needs `oplog :
-//! read` on both.
+//! that start on the two pages. When a call on a page is open at the end of the page, the diff
+//! page reads one more oplog page of the operand to find its end. While the end is not found, the
+//! alignment stops at the open call, and the next page goes on looking where this one stopped,
+//! so each page reads a bounded part of each oplog. The cursor holds the index of the next item
+//! of each operand, and the last index of an operand whose oplog ended, so that the size of the
+//! next page does not matter and an operand that ended stays ended. Each page reads both
+//! operands, so a page needs `oplog : read` on both.
 
 use crate::timeline::{
     Anchors, Owner, PageStart, call_start, operation, owner, read_entry, read_page,
@@ -250,17 +254,26 @@ impl OperandEntries {
     }
 }
 
-/// Where the next page of a diff goes on in the oplog of one operand: the start of the oplog page
-/// that the previous diff page read, and how many items of the operand on that oplog page the
-/// diff aligned already.
+/// Where a diff goes on in the oplog of one operand.
 #[derive(Debug, Clone, PartialEq)]
-struct OperandPosition {
-    start: PageStart,
-    skip: u64,
+enum OperandPosition {
+    /// The search for the first entry of an invocation goes on at this cursor of its query.
+    Seeking(OplogCursor),
+    /// The next item of the operand starts on the oplog page at `start`. A diff goes on from the
+    /// index of the next item, so the size of the next page does not matter.
+    At {
+        start: PageStart,
+        /// Where the look-ahead for the end of the open call at `start` goes on: the oplog
+        /// before it does not end the call.
+        scanned: Option<OplogCursor>,
+        /// The last index of the oplog when the diff reached its end. The entries after it do
+        /// not count, so that an operand that ended stays ended.
+        end: Option<OplogIndex>,
+    },
 }
 
-/// The cursor of a diff page. It reads `<position>.<common>.<start of a>.<skip of a>.<start of
-/// b>.<skip of b>`.
+/// The cursor of a diff page. It reads `<position>.<common>.<a>.<b>`, where each operand is
+/// `<start>.<scanned>.<end>`, with `n` for an absent part.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffCursor {
     /// The positions that the diff aligned so far.
@@ -272,20 +285,32 @@ pub struct DiffCursor {
 
 impl Display for DiffCursor {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let start = |start: &PageStart| match start {
-            PageStart::Cursor(cursor) => format!("c{cursor}"),
-            PageStart::From(index) => format!("f{index}"),
-            PageStart::RetainedStart => "r".to_string(),
+        let operand = |position: &OperandPosition| match position {
+            OperandPosition::Seeking(cursor) => format!("s{cursor}.n.n"),
+            OperandPosition::At {
+                start,
+                scanned,
+                end,
+            } => {
+                let start = match start {
+                    PageStart::Cursor(cursor) => format!("c{cursor}"),
+                    PageStart::From(index) => format!("f{index}"),
+                    PageStart::RetainedStart => "r".to_string(),
+                };
+                let scanned = scanned
+                    .as_ref()
+                    .map_or("n".to_string(), |cursor| format!("c{cursor}"));
+                let end = end.map_or("n".to_string(), |end| end.to_string());
+                format!("{start}.{scanned}.{end}")
+            }
         };
         write!(
             f,
-            "{}.{}.{}.{}.{}.{}",
+            "{}.{}.{}.{}",
             self.position,
             self.common,
-            start(&self.a.start),
-            self.a.skip,
-            start(&self.b.start),
-            self.b.skip
+            operand(&self.a),
+            operand(&self.b)
         )
     }
 }
@@ -296,32 +321,52 @@ impl FromStr for DiffCursor {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let invalid = || format!("Invalid diff cursor: {value}");
         let number = |part: &str| part.parse::<u64>().map_err(|_| invalid());
-        let start = |part: &str| match part.split_at_checked(1) {
-            Some(("c", cursor)) => OplogCursor::from_str(cursor)
-                .map(PageStart::Cursor)
-                .map_err(|_| invalid()),
-            Some(("f", index)) => {
-                number(index).map(|index| PageStart::From(OplogIndex::from_u64(index)))
+        let cursor = |part: &str| OplogCursor::from_str(part).map_err(|_| invalid());
+        let operand = |start: &str, scanned: &str, end: &str| {
+            if let Some(search) = start.strip_prefix('s') {
+                return match (scanned, end) {
+                    ("n", "n") => Ok(OperandPosition::Seeking(cursor(search)?)),
+                    _ => Err(invalid()),
+                };
             }
-            Some(("r", "")) => Ok(PageStart::RetainedStart),
-            _ => Err(invalid()),
+            let start = match start.split_at_checked(1) {
+                Some(("c", next)) => PageStart::Cursor(cursor(next)?),
+                Some(("f", index)) => PageStart::From(OplogIndex::from_u64(number(index)?)),
+                Some(("r", "")) => PageStart::RetainedStart,
+                _ => return Err(invalid()),
+            };
+            let scanned = match scanned {
+                "n" => None,
+                scanned => Some(cursor(scanned.strip_prefix('c').ok_or_else(invalid)?)?),
+            };
+            let end = match end {
+                "n" => None,
+                end => Some(OplogIndex::from_u64(number(end)?)),
+            };
+            Ok(OperandPosition::At {
+                start,
+                scanned,
+                end,
+            })
         };
-        let [position, common, a_start, a_skip, b_start, b_skip] =
-            value.split('.').collect::<Vec<_>>()[..]
+        let [
+            position,
+            common,
+            a_start,
+            a_scanned,
+            a_end,
+            b_start,
+            b_scanned,
+            b_end,
+        ] = value.split('.').collect::<Vec<_>>()[..]
         else {
             return Err(invalid());
         };
         let cursor = DiffCursor {
             position: number(position)?,
             common: number(common)?,
-            a: OperandPosition {
-                start: start(a_start)?,
-                skip: number(a_skip)?,
-            },
-            b: OperandPosition {
-                start: start(b_start)?,
-                skip: number(b_skip)?,
-            },
+            a: operand(a_start, a_scanned, a_end)?,
+            b: operand(b_start, b_scanned, b_end)?,
         };
         if cursor.common > cursor.position {
             return Err(invalid());
@@ -330,27 +375,51 @@ impl FromStr for DiffCursor {
     }
 }
 
-/// What a diff page read of one operand: its items that start on one oplog page, and the cursor
-/// of the next oplog page, `None` when the page reached the end of the oplog.
+/// What a diff page read of one operand.
 struct OperandPage {
-    entries: Vec<DiffEntry>,
-    next: Option<OplogCursor>,
+    /// The items that start on the oplog page.
+    items: Vec<DiffEntry>,
+    /// How many of the first items the diff can align: all of them when the oplog ends on the
+    /// page, and otherwise the items before the first call whose end the page did not read.
+    ready: usize,
+    /// Whether the oplog of the operand ends on the page.
+    ended: bool,
+    /// Where the operand goes on when the diff aligns all of its items.
+    after: OperandPosition,
+    end: Option<OplogIndex>,
+    /// Where the look-ahead for the end of the first open call goes on.
+    scanned: Option<OplogCursor>,
 }
 
-/// Aligns the items of both operands that start on two oplog pages, after the positions of
+impl OperandPage {
+    /// Where the operand goes on after the diff aligned `consumed` of its items.
+    fn advance(self, consumed: usize) -> OperandPosition {
+        match self.items.get(consumed) {
+            Some(next) => OperandPosition::At {
+                start: PageStart::From(next.oplog_index),
+                scanned: self.scanned.filter(|_| consumed == self.ready),
+                end: self.end,
+            },
+            None => self.after,
+        }
+    }
+
+    /// Whether the diff aligned every item of the operand after it aligned `consumed` items.
+    fn done(&self, consumed: usize) -> bool {
+        self.ended && consumed == self.items.len()
+    }
+}
+
+/// Aligns the items of both operands that two oplog pages hold, after the positions of
 /// `cursor`. An operand whose oplog ends on its page has no item at the positions after its
 /// last one; while an operand's oplog goes on after its page, the diff aligns no more positions
-/// than its page holds.
+/// than it has ready items.
 fn align(cursor: DiffCursor, a: OperandPage, b: OperandPage) -> DiffPage {
-    let rest = |page: &OperandPage, position: &OperandPosition| {
-        page.entries.len().saturating_sub(position.skip as usize)
-    };
-    let (rest_a, rest_b) = (rest(&a, &cursor.a), rest(&b, &cursor.b));
-    let aligned = match (a.next.is_none(), b.next.is_none()) {
-        (true, true) => rest_a.max(rest_b),
-        (true, false) => rest_b,
-        (false, true) => rest_a,
-        (false, false) => rest_a.min(rest_b),
+    let aligned = match (a.ended, b.ended) {
+        (true, true) => a.items.len().max(b.items.len()),
+        (true, false) => b.ready,
+        (false, true) => a.ready,
+        (false, false) => a.ready.min(b.ready),
     };
     let DiffCursor {
         mut position,
@@ -358,46 +427,29 @@ fn align(cursor: DiffCursor, a: OperandPage, b: OperandPage) -> DiffPage {
         ..
     } = cursor;
     let mut pairs = Vec::new();
-    let mut a_entries = a.entries.iter().skip(cursor.a.skip as usize);
-    let mut b_entries = b.entries.iter().skip(cursor.b.skip as usize);
-    for _ in 0..aligned {
-        let (a_entry, b_entry) = (a_entries.next(), b_entries.next());
+    for at in 0..aligned {
+        let (a_item, b_item) = (a.items.get(at), b.items.get(at));
         let parted = common < position;
         position += 1;
-        match (a_entry, b_entry) {
-            (Some(a_entry), Some(b_entry)) if !parted && a_entry.same(b_entry) => common += 1,
+        match (a_item, b_item) {
+            (Some(a_item), Some(b_item)) if !parted && a_item.same(b_item) => common += 1,
             _ => pairs.push(DiffPair {
                 position,
-                a: a_entry.cloned(),
-                b: b_entry.cloned(),
+                a: a_item.cloned(),
+                b: b_item.cloned(),
             }),
         }
     }
-    let advance = |page: OperandPage, at: OperandPosition, rest: usize| {
-        let consumed = rest.min(aligned);
-        let ended = page.next.is_none();
-        let position = match page.next {
-            Some(next) if consumed == rest => OperandPosition {
-                start: PageStart::Cursor(next),
-                skip: 0,
-            },
-            _ => OperandPosition {
-                start: at.start,
-                skip: at.skip + consumed as u64,
-            },
-        };
-        (position, ended && consumed == rest)
-    };
-    let (a_at, a_done) = advance(a, cursor.a, rest_a);
-    let (b_at, b_done) = advance(b, cursor.b, rest_b);
+    let (a_consumed, b_consumed) = (aligned.min(a.items.len()), aligned.min(b.items.len()));
+    let done = a.done(a_consumed) && b.done(b_consumed);
     DiffPage {
         common,
         pairs,
-        cursor: (!(a_done && b_done)).then_some(DiffCursor {
+        cursor: (!done).then(|| DiffCursor {
             position,
             common,
-            a: a_at,
-            b: b_at,
+            a: a.advance(a_consumed),
+            b: b.advance(b_consumed),
         }),
     }
 }
@@ -458,29 +510,34 @@ impl<C: WorkerClient> OplogReads for ClientReads<'_, C> {
     }
 }
 
-/// Where the items of `operand` start: the retained start of an agent's oplog, or the first
-/// entry that names the invocation. An item of an invocation never comes before the first entry
-/// that names it, which the oplog query finds.
-async fn first_start(
+/// Where the items of `operand` start, from the search for the first entry of its invocation
+/// at `search`: the retained start of an agent's oplog, or the first entry that names the
+/// invocation. An item of an invocation never comes before the first entry that names it, which
+/// the oplog query finds. When the search ends at its scan budget before a match, it goes on at
+/// the next page.
+async fn seek(
     reads: &mut impl OplogReads,
     operand: &DiffOperand,
-) -> anyhow::Result<PageStart> {
+    search: Option<OplogCursor>,
+) -> anyhow::Result<OperandPosition> {
     let Some(invocation) = operand.invocation else {
-        return Ok(PageStart::RetainedStart);
+        return Ok(OperandPosition::At {
+            start: PageStart::RetainedStart,
+            scanned: None,
+            end: None,
+        });
     };
+    let start = search.map_or(PageStart::RetainedStart, PageStart::Cursor);
     let (entries, next) = reads
-        .page(
-            operand,
-            &PageStart::RetainedStart,
-            Some(&invocation_query(invocation)),
-            1,
-        )
+        .page(operand, &start, Some(&invocation_query(invocation)), 1)
         .await?;
     match (entries.first(), next) {
-        (Some((index, _)), _) => Ok(PageStart::From(*index)),
-        // The search ended at its scan budget before a match: no entry before the cursor names
-        // the invocation.
-        (None, Some(next)) => Ok(PageStart::From(OplogIndex::from_u64(next.next_oplog_index))),
+        (Some((index, _)), _) => Ok(OperandPosition::At {
+            start: PageStart::From(*index),
+            scanned: None,
+            end: None,
+        }),
+        (None, Some(next)) => Ok(OperandPosition::Seeking(next)),
         (None, None) => bail!(
             "the oplog of agent {} has no entry of invocation {}",
             operand.agent_id,
@@ -494,63 +551,135 @@ fn invocation_query(invocation: InvocationId) -> String {
     format!("\"{}\"", invocation.0)
 }
 
-/// Reads the oplog pages from `next` with `read`, and folds the entries that end the open calls
-/// of `items` into them, until no call of `items` is open or the oplog ends.
-async fn look_ahead(
-    items: &mut [DiffEntry],
-    mut next: Option<OplogCursor>,
-    mut read: impl AsyncFnMut(
-        OplogCursor,
-    ) -> anyhow::Result<(
-        Vec<(OplogIndex, PublicOplogEntry)>,
-        Option<OplogCursor>,
-    )>,
-) -> anyhow::Result<()> {
-    let open = |items: &[DiffEntry]| items.iter().any(|item| item.kind == "Start");
-    while open(items)
-        && let Some(cursor) = next
-    {
-        let (entries, after) = read(cursor).await?;
-        for (index, entry) in &entries {
-            if let Some(start) = call_start(entry) {
-                fold(items, start, *index, entry);
-            }
-        }
-        next = after;
-    }
-    Ok(())
+/// Whether `item` is a call whose end the diff did not read.
+fn open(item: &DiffEntry) -> bool {
+    item.kind == "Start"
 }
 
-/// Reads the items of `operand` that start on the oplog page at `at`, and the entries that end
-/// the calls among them after the item `at.skip`.
+/// Reads the items of `operand` that start on the oplog page at `position`. While a call among
+/// them is open, it reads one more oplog page after the page, or after where the look-ahead for
+/// the first item stopped, and folds the entries that end calls into the items.
 async fn read_operand(
     reads: &mut impl OplogReads,
     operand: &DiffOperand,
-    at: &OperandPosition,
+    position: OperandPosition,
     count: u64,
 ) -> anyhow::Result<OperandPage> {
+    let seeking = |position: OperandPosition| OperandPage {
+        items: Vec::new(),
+        ready: 0,
+        ended: false,
+        after: position,
+        end: None,
+        scanned: None,
+    };
+    let (start, scanned, end) = match position {
+        OperandPosition::Seeking(search) => match seek(reads, operand, Some(search)).await? {
+            OperandPosition::At {
+                start,
+                scanned,
+                end,
+            } => (start, scanned, end),
+            seeking_on => return Ok(seeking(seeking_on)),
+        },
+        OperandPosition::At {
+            start,
+            scanned,
+            end,
+        } => (start, scanned, end),
+    };
+    if let (PageStart::From(from), Some(end)) = (&start, end)
+        && *from > end
+    {
+        // The diff aligned every item of the operand. It still reads the oplog, so that every
+        // page needs `oplog : read` on both operands.
+        let last = PageStart::From(end.max(OplogIndex::INITIAL));
+        reads.page(operand, &last, None, 1).await?;
+        return Ok(OperandPage {
+            items: Vec::new(),
+            ready: 0,
+            ended: true,
+            after: OperandPosition::At {
+                start,
+                scanned: None,
+                end: Some(end),
+            },
+            end: Some(end),
+            scanned: None,
+        });
+    }
+    let before_start = match &start {
+        PageStart::Cursor(cursor) => cursor.next_oplog_index.saturating_sub(1),
+        PageStart::From(index) => index.as_u64().saturating_sub(1),
+        PageStart::RetainedStart => 0,
+    };
+    let counts = |index: &OplogIndex| end.is_none_or(|end| *index <= end);
+    // While the look-ahead for the open call at `start` goes on from `scanned`, the page holds
+    // that call only: the look-ahead did not read the ends of the calls after it.
+    let page_size = if scanned.is_some() { 1 } else { count };
+    let (page, next) = reads.page(operand, &start, None, page_size).await?;
+    let page = page
+        .into_iter()
+        .filter(|(index, _)| counts(index))
+        .collect::<Vec<_>>();
+    let last = page
+        .last()
+        .map_or(OplogIndex::from_u64(before_start), |(index, _)| *index);
+    let ended = next.is_none() || end.is_some_and(|end| last >= end);
+    let end = end.or(next.is_none().then_some(last));
     let mut entries = OperandEntries::default();
-    let (page, next) = reads.page(operand, &at.start, None, count).await?;
     for (index, entry) in &page {
         entries.add(*index, entry);
     }
-    let mut entries = entries
+    let mut items = entries
         .of(operand.invocation, async |index| {
             reads.entry(operand, index).await
         })
         .await?;
-    let skip = (at.skip as usize).min(entries.len());
-    look_ahead(&mut entries[skip..], next.clone(), async |cursor| {
-        reads
-            .page(operand, &PageStart::Cursor(cursor), None, count)
-            .await
+    let mut ready = items.iter().position(open).unwrap_or(items.len());
+    let mut scanned_to = None;
+    if !ended
+        && ready < items.len()
+        && let Some(from) = scanned.or(next.clone())
+    {
+        let (later, after) = reads
+            .page(operand, &PageStart::Cursor(from), None, count)
+            .await?;
+        for (index, entry) in later.iter().filter(|(index, _)| counts(index)) {
+            if let Some(start) = call_start(entry) {
+                fold(&mut items, start, *index, entry);
+            }
+        }
+        let reached_end = after.is_none()
+            || end.is_some_and(|end| later.last().is_some_and(|(index, _)| *index >= end));
+        if reached_end {
+            ready = items.len();
+        } else {
+            ready = items.iter().position(open).unwrap_or(items.len());
+            scanned_to = after;
+        }
+    }
+    let after = OperandPosition::At {
+        start: match &next {
+            Some(next) if !ended => PageStart::Cursor(next.clone()),
+            _ => PageStart::From(last.next()),
+        },
+        scanned: None,
+        end,
+    };
+    Ok(OperandPage {
+        items,
+        ready: if ended { usize::MAX } else { ready },
+        ended,
+        after,
+        end,
+        scanned: scanned_to,
     })
-    .await?;
-    Ok(OperandPage { entries, next })
 }
 
 /// Reads one page of the diff of `a` and `b`, after `cursor`: the items that start on one oplog
-/// page of at most `count` entries of each operand. It reads both operands on every page.
+/// page of at most `count` entries of each operand, with at most one more oplog page of each to
+/// read the ends of their calls. It reads both operands on every page.
 pub async fn read_diff_page(
     client: &impl WorkerClient,
     a: &DiffOperand,
@@ -573,18 +702,12 @@ async fn diff_page(
         None => DiffCursor {
             position: 0,
             common: 0,
-            a: OperandPosition {
-                start: first_start(reads, a).await?,
-                skip: 0,
-            },
-            b: OperandPosition {
-                start: first_start(reads, b).await?,
-                skip: 0,
-            },
+            a: seek(reads, a, None).await?,
+            b: seek(reads, b, None).await?,
         },
     };
-    let a_page = read_operand(reads, a, &cursor.a, count).await?;
-    let b_page = read_operand(reads, b, &cursor.b, count).await?;
+    let a_page = read_operand(reads, a, cursor.a.clone(), count).await?;
+    let b_page = read_operand(reads, b, cursor.b.clone(), count).await?;
     Ok(align(cursor, a_page, b_page))
 }
 
@@ -606,7 +729,7 @@ mod tests {
     use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
     use golem_schema::Empty;
     use pretty_assertions::assert_eq;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use test_r::test;
     use uuid::Uuid;
 
@@ -887,21 +1010,24 @@ mod tests {
         a: Vec<(OplogIndex, PublicOplogEntry)>,
         b: Vec<(OplogIndex, PublicOplogEntry)>,
     ) -> (u64, Vec<DiffPair>) {
+        let start = || OperandPosition::At {
+            start: PageStart::RetainedStart,
+            scanned: None,
+            end: None,
+        };
         let page = async |oplog| OperandPage {
-            entries: entries_of(None, oplog, vec![]).await.0,
-            next: None,
+            items: entries_of(None, oplog, vec![]).await.0,
+            ready: usize::MAX,
+            ended: true,
+            after: start(),
+            end: None,
+            scanned: None,
         };
         let cursor = DiffCursor {
             position: 0,
             common: 0,
-            a: OperandPosition {
-                start: PageStart::RetainedStart,
-                skip: 0,
-            },
-            b: OperandPosition {
-                start: PageStart::RetainedStart,
-                skip: 0,
-            },
+            a: start(),
+            b: start(),
         };
         let page = align(cursor, page(a).await, page(b).await);
         assert_eq!(page.cursor, None);
@@ -968,66 +1094,55 @@ mod tests {
         );
     }
 
-    fn cursor_at(index: u64) -> OplogCursor {
-        OplogCursor {
-            next_oplog_index: index,
-            current_component_revision: 0,
-            query_hash: String::new(),
-        }
-    }
-
-    /// Looks ahead for the ends of the open calls of `items` in the pages of `oplog`, which
-    /// start at the indexes of its keys. Returns the pages that it read.
-    async fn looked_ahead(
-        items: &mut [DiffEntry],
-        next: Option<u64>,
-        oplog: Vec<(u64, Vec<(OplogIndex, PublicOplogEntry)>, Option<u64>)>,
-    ) -> Vec<u64> {
-        let oplog = oplog
-            .into_iter()
-            .map(|(start, entries, next)| (start, (entries, next.map(cursor_at))))
-            .collect::<BTreeMap<_, _>>();
-        let mut reads = Vec::new();
-        look_ahead(items, next.map(cursor_at), async |cursor| {
-            reads.push(cursor.next_oplog_index);
-            Ok(oplog[&cursor.next_oplog_index].clone())
-        })
-        .await
-        .unwrap();
-        reads
-    }
-
-    /// A call whose end is on a later page has its result: the page reads on until the open
-    /// calls end, and no further. A call that is still open where the oplog ends stays a
-    /// `Start`.
+    /// A call whose end is on a later oplog page has its result, and a call that does not end
+    /// stays a `Start` without a result.
     #[test]
     async fn a_call_whose_end_is_on_a_later_page_has_its_result() {
         let send = "http::client::send";
-        let open = |index| call(index, None, "Start", send, "r", None);
-        let oplog = vec![
-            (4, vec![end(4, 3, "b"), suspend(5)], Some(6)),
-            (6, vec![delivered(6, 2), end(7, 2, "a")], Some(8)),
-            (8, vec![end(8, 1, "c")], None),
-        ];
-
-        let mut items = vec![open(1), open(2), open(3)];
-        let reads = looked_ahead(&mut items[1..], Some(4), oplog.clone()).await;
-        assert_eq!(reads, vec![4, 6]);
+        let run = |result: Option<&str>| {
+            let mut oplog = vec![start(1, send, "r", None).1];
+            oplog.extend(items(&["x", "y"]));
+            oplog.extend(result.map(|result| end(4, 1, result).1));
+            oplog
+        };
+        let mut oplogs = FakeOplogs::new(vec![(1, run(Some("a"))), (2, run(Some("b")))]);
+        let pages = follow(
+            &mut oplogs,
+            &agent_operand(1),
+            &agent_operand(2),
+            |_| 2,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            items,
-            vec![
-                open(1),
-                call(2, Some(7), "End", send, "r", Some("a")),
-                call(3, Some(4), "End", send, "r", Some("b")),
-            ]
+            result(&pages).1[0],
+            DiffPair {
+                position: 1,
+                a: Some(call(1, Some(4), "End", send, "r", Some("a"))),
+                b: Some(call(1, Some(4), "End", send, "r", Some("b"))),
+            }
         );
 
-        let mut items = vec![open(1), open(9)];
-        let reads = looked_ahead(&mut items, Some(4), oplog).await;
-        assert_eq!(reads, vec![4, 6, 8]);
+        let mut oplogs = FakeOplogs::new(vec![(1, run(None)), (2, run(Some("b")))]);
+        let pages = follow(
+            &mut oplogs,
+            &agent_operand(1),
+            &agent_operand(2),
+            |_| 2,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        let (common, pairs) = result(&pages);
+        assert_eq!(common, 0);
         assert_eq!(
-            items,
-            vec![call(1, Some(8), "End", send, "r", Some("c")), open(9)]
+            pairs[0],
+            DiffPair {
+                position: 1,
+                a: Some(call(1, None, "Start", send, "r", None)),
+                b: Some(call(1, Some(4), "End", send, "r", Some("b"))),
+            }
         );
     }
 
@@ -1054,8 +1169,8 @@ mod tests {
 
     // ── Alignment over pages ────────────────────────────────────────────
 
-    /// A made-up oplog entry: `kind` and `result` are what the diff compares, and `mine` says
-    /// whether it is an entry of the operand.
+    /// A made-up oplog entry: `result` is what the diff compares, and `mine` says whether it is
+    /// an entry of the invocation of the operand.
     #[derive(Clone)]
     struct Fake {
         result: &'static str,
@@ -1073,89 +1188,48 @@ mod tests {
         }
     }
 
-    fn diff_entry(index: usize, fake: &Fake) -> DiffEntry {
-        DiffEntry {
-            oplog_index: at(index as u64 + 1),
-            end_index: None,
-            kind: "End".to_string(),
-            function: None,
-            request: None,
-            result: Some(DiffResult::Text(fake.result.to_string())),
-        }
+    /// The oplog of `fakes`: the start of an invocation for each, of invocation `0xa` for the
+    /// entries of the operand and of `0xb` for the others.
+    fn oplog_of(fakes: &[Fake]) -> Vec<PublicOplogEntry> {
+        fakes
+            .iter()
+            .map(|fake| item(if fake.mine { 0xa } else { 0xb }, fake.result))
+            .collect()
     }
 
-    /// The oplog page of `oplog` at `start`, as `read_operand` gives it: its entries of the
-    /// operand, and the cursor of the next page.
-    fn fake_page(oplog: &[Fake], start: &PageStart, count: usize) -> OperandPage {
-        let first = match start {
-            PageStart::Cursor(cursor) => cursor.next_oplog_index as usize - 1,
-            PageStart::From(index) => index.as_u64() as usize - 1,
-            PageStart::RetainedStart => 0,
-        };
-        let end = (first + count).min(oplog.len());
-        OperandPage {
-            entries: (first..end)
-                .filter(|index| oplog[*index].mine)
-                .map(|index| diff_entry(index, &oplog[index]))
-                .collect(),
-            next: (end < oplog.len()).then(|| OplogCursor {
-                next_oplog_index: end as u64 + 1,
-                current_component_revision: 0,
-                query_hash: String::new(),
-            }),
-        }
+    /// Follows the cursors of the diff of the invocations `0xa` in `a` and `b` with oplog pages
+    /// of `count` entries, and returns the common part, every pair and the number of diff pages.
+    async fn paged(a: &[Fake], b: &[Fake], count: u64) -> (u64, Vec<DiffPair>, usize) {
+        let mut oplogs = FakeOplogs::new(vec![(1, oplog_of(a)), (2, oplog_of(b))]);
+        let pages = follow(
+            &mut oplogs,
+            &invocation_operand(1, 0xa),
+            &invocation_operand(2, 0xa),
+            |_| count,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        let (common, pairs) = result(&pages);
+        (common, pairs, pages.len())
     }
 
-    /// Follows the cursors of the diff of `a` and `b` with oplog pages of `count` entries, and
-    /// returns the common part, every pair and the number of diff pages.
-    fn paged(a: &[Fake], b: &[Fake], count: usize) -> (u64, Vec<DiffPair>, usize) {
-        let mut cursor = DiffCursor {
-            position: 0,
-            common: 0,
-            a: OperandPosition {
-                start: PageStart::RetainedStart,
-                skip: 0,
-            },
-            b: OperandPosition {
-                start: PageStart::RetainedStart,
-                skip: 0,
-            },
-        };
-        let mut pairs = Vec::new();
-        for pages in 1.. {
-            assert!(pages < 1000, "the diff does not end");
-            let restarted = DiffCursor::from_str(&cursor.to_string()).unwrap();
-            assert_eq!(restarted, cursor);
-            let page = align(
-                cursor.clone(),
-                fake_page(a, &cursor.a.start, count),
-                fake_page(b, &cursor.b.start, count),
-            );
-            pairs.extend(page.pairs);
-            match page.cursor {
-                Some(next) => cursor = next,
-                None => return (page.common, pairs, pages),
-            }
-        }
-        unreachable!()
-    }
-
-    /// The diff of `a` and `b` read whole: the entries of each operand in order, the length of
-    /// their equal start, and every position from there as a pair.
+    /// The diff of `a` and `b` read whole: the entries of the operand in each, in order, the
+    /// length of their equal start, and every position from there as a pair.
     fn whole(a: &[Fake], b: &[Fake]) -> (u64, Vec<DiffPair>) {
-        let mine = |oplog: &[Fake]| {
-            oplog
+        let mine = |fakes: &[Fake]| {
+            oplog_of(fakes)
                 .iter()
                 .enumerate()
-                .filter(|(_, fake)| fake.mine)
-                .map(|(index, fake)| diff_entry(index, fake))
+                .filter(|(index, _)| fakes[*index].mine)
+                .map(|(index, entry)| project(at(index as u64 + 1), entry))
                 .collect::<Vec<_>>()
         };
         let (a, b) = (mine(a), mine(b));
         let common = a
             .iter()
             .zip(&b)
-            .take_while(|(a, b)| a.result == b.result)
+            .take_while(|(a, b)| a.request == b.request)
             .count();
         let pairs = (common..a.len().max(b.len()))
             .map(|position| DiffPair {
@@ -1174,11 +1248,11 @@ mod tests {
     /// Two operands that part report the length of their common part and every position from
     /// the first that differs as a pair, also the positions after it that are equal again.
     #[test]
-    fn a_diff_reports_the_common_part_and_the_pairs_from_where_the_operands_part() {
+    async fn a_diff_reports_the_common_part_and_the_pairs_from_where_the_operands_part() {
         let a = run(&["x", "x", "x", "y", "x"]);
         let b = run(&["x", "x", "x", "z", "x"]);
 
-        let (common, pairs, pages) = paged(&a, &b, 10);
+        let (common, pairs, pages) = paged(&a, &b, 10).await;
 
         assert_eq!(common, 3);
         assert_eq!(
@@ -1191,17 +1265,17 @@ mod tests {
 
     /// Two equal operands have no pairs, and their common part is their length.
     #[test]
-    fn equal_operands_have_no_pairs() {
+    async fn equal_operands_have_no_pairs() {
         let a = run(&["x", "y", "z"]);
 
-        assert_eq!(paged(&a, &a, 2), (3, vec![], 2));
+        assert_eq!(paged(&a, &a, 2).await, (3, vec![], 2));
     }
 
     /// Pages of any size give the diff that the whole oplogs give: when the operands' pages hold
     /// different numbers of their entries, when one operand ends first, and when the entries of
     /// an invocation lie between other entries of its agent.
     #[test]
-    fn pages_of_any_size_give_the_diff_of_the_whole_oplogs() {
+    async fn pages_of_any_size_give_the_diff_of_the_whole_oplogs() {
         let mut a = run(&["s", "c", "c", "c", "c", "c", "c", "p", "c", "c"]);
         a.insert(2, other());
         a.insert(3, other());
@@ -1217,12 +1291,11 @@ mod tests {
             ("parted, b is longer", b.clone(), a.clone()),
             ("a ends first", sparse.clone(), b.clone()),
             ("b ends first", b.clone(), sparse.clone()),
-            ("a is empty", vec![other(); 4], b.clone()),
         ];
         for (name, a, b) in cases {
             let expected = whole(&a, &b);
             for count in 1..=8 {
-                let (common, pairs, _) = paged(&a, &b, count);
+                let (common, pairs, _) = paged(&a, &b, count).await;
                 assert_eq!((common, pairs), expected, "{name}, pages of {count}");
             }
         }
@@ -1234,24 +1307,385 @@ mod tests {
         let cursor = DiffCursor {
             position: 41,
             common: 40,
-            a: OperandPosition {
+            a: OperandPosition::At {
                 start: PageStart::Cursor(OplogCursor {
                     next_oplog_index: 101,
                     current_component_revision: 2,
                     query_hash: String::new(),
                 }),
-                skip: 3,
+                scanned: Some(cursor_at(205)),
+                end: None,
             },
-            b: OperandPosition {
+            b: OperandPosition::At {
                 start: PageStart::From(at(7)),
-                skip: 0,
+                scanned: None,
+                end: Some(at(9)),
+            },
+        };
+        let seeking = DiffCursor {
+            position: 0,
+            common: 0,
+            a: OperandPosition::Seeking(OplogCursor {
+                next_oplog_index: 5,
+                current_component_revision: 0,
+                query_hash: "0123456789abcdef".to_string(),
+            }),
+            b: OperandPosition::At {
+                start: PageStart::RetainedStart,
+                scanned: None,
+                end: None,
             },
         };
 
-        assert_eq!(cursor.to_string(), "41.40.c101-2-.3.f7.0");
-        assert_eq!(DiffCursor::from_str(&cursor.to_string()), Ok(cursor));
-        for invalid in ["", "1.2.r.0.r", "1.2.x.0.r.0", "1.2.r.0.r.0", "4.3.r.a.r.0"] {
+        assert_eq!(cursor.to_string(), "41.40.c101-2-.c205-0-.n.f7.n.9");
+        assert_eq!(seeking.to_string(), "0.0.s5-0-0123456789abcdef.n.n.r.n.n");
+        for cursor in [cursor, seeking] {
+            assert_eq!(DiffCursor::from_str(&cursor.to_string()), Ok(cursor));
+        }
+        for invalid in [
+            "",
+            "1.1.r.n.n.r.n",
+            "1.2.r.n.n.r.n.n",
+            "1.1.x.n.n.r.n.n",
+            "1.1.r.x.n.r.n.n",
+            "1.1.r.n.a.r.n.n",
+            "1.1.s5-0-.c3-0-.n.r.n.n",
+        ] {
             assert!(DiffCursor::from_str(invalid).is_err(), "{invalid}");
         }
+    }
+
+    fn cursor_at(index: u64) -> OplogCursor {
+        OplogCursor {
+            next_oplog_index: index,
+            current_component_revision: 0,
+            query_hash: String::new(),
+        }
+    }
+
+    // ── Pages over oplogs in memory ─────────────────────────────────────
+
+    /// Oplogs in memory, one for each agent, with entries from index 1. A read with a query
+    /// returns the entries that match it, and scans at most `scan` entries. `read` counts the
+    /// entries that the reads returned.
+    struct FakeOplogs {
+        oplogs: HashMap<AgentId, Vec<PublicOplogEntry>>,
+        scan: usize,
+        read: usize,
+    }
+
+    impl FakeOplogs {
+        fn new(oplogs: Vec<(u128, Vec<PublicOplogEntry>)>) -> Self {
+            Self {
+                oplogs: oplogs
+                    .into_iter()
+                    .map(|(agent, oplog)| (AgentId(Uuid::from_u128(agent)), oplog))
+                    .collect(),
+                scan: usize::MAX,
+                read: 0,
+            }
+        }
+    }
+
+    impl OplogReads for FakeOplogs {
+        async fn page(
+            &mut self,
+            operand: &DiffOperand,
+            start: &PageStart,
+            query: Option<&str>,
+            count: u64,
+        ) -> anyhow::Result<(Vec<(OplogIndex, PublicOplogEntry)>, Option<OplogCursor>)> {
+            let oplog = &self.oplogs[&operand.agent_id];
+            let mut at = match start {
+                PageStart::Cursor(cursor) => cursor.next_oplog_index as usize,
+                PageStart::From(index) => index.as_u64() as usize,
+                PageStart::RetainedStart => 1,
+            };
+            let query = query
+                .map(|query| golem_common::model::lucene::CompiledQuery::parse(query).unwrap());
+            let (mut entries, mut scanned) = (Vec::new(), 0);
+            while at <= oplog.len() && entries.len() < count as usize && scanned < self.scan {
+                let entry = &oplog[at - 1];
+                if query.as_ref().is_none_or(|query| entry.matches(query)) {
+                    entries.push((OplogIndex::from_u64(at as u64), entry.clone()));
+                }
+                at += 1;
+                scanned += 1;
+            }
+            self.read += entries.len();
+            let next = (at <= oplog.len()).then(|| OplogCursor {
+                next_oplog_index: at as u64,
+                current_component_revision: 0,
+                query_hash: String::new(),
+            });
+            Ok((entries, next))
+        }
+
+        async fn entry(
+            &mut self,
+            operand: &DiffOperand,
+            index: OplogIndex,
+        ) -> anyhow::Result<Option<PublicOplogEntry>> {
+            Ok(self.oplogs[&operand.agent_id]
+                .get(index.as_u64() as usize - 1)
+                .cloned())
+        }
+    }
+
+    fn agent_operand(agent: u128) -> DiffOperand {
+        DiffOperand {
+            environment_id: EnvironmentId(Uuid::from_u128(1)),
+            agent_id: AgentId(Uuid::from_u128(agent)),
+            invocation: None,
+        }
+    }
+
+    fn invocation_operand(agent: u128, invocation: u128) -> DiffOperand {
+        DiffOperand {
+            invocation: Some(InvocationId(Uuid::from_u128(invocation))),
+            ..agent_operand(agent)
+        }
+    }
+
+    /// The start of invocation `invocation` with the input `text`.
+    fn item(invocation: u128, text: &str) -> PublicOplogEntry {
+        started(0, invocation, text).1
+    }
+
+    fn items(texts: &[&str]) -> Vec<PublicOplogEntry> {
+        texts.iter().map(|text| item(0xa, text)).collect()
+    }
+
+    /// A diff page as `diff_page` reads it, and the entries that the page read.
+    struct ReadPage {
+        page: DiffPage,
+        read: usize,
+    }
+
+    /// Follows the cursors of the diff of `a` and `b`, reading the next page with the next of
+    /// `counts`, and calls `between` with the oplogs after each page. Returns every page.
+    async fn follow(
+        oplogs: &mut FakeOplogs,
+        a: &DiffOperand,
+        b: &DiffOperand,
+        mut counts: impl FnMut(usize) -> u64,
+        mut between: impl FnMut(usize, &mut FakeOplogs),
+    ) -> anyhow::Result<Vec<ReadPage>> {
+        let mut pages = Vec::new();
+        let mut cursor = None;
+        loop {
+            assert!(pages.len() < 1000, "the diff does not end");
+            oplogs.read = 0;
+            let page = diff_page(oplogs, a, b, cursor.as_ref(), counts(pages.len())).await?;
+            let next = page.cursor.clone();
+            pages.push(ReadPage {
+                page,
+                read: oplogs.read,
+            });
+            between(pages.len(), oplogs);
+            match next {
+                Some(next) => {
+                    assert_eq!(DiffCursor::from_str(&next.to_string()), Ok(next.clone()));
+                    cursor = Some(next);
+                }
+                None => return Ok(pages),
+            }
+        }
+    }
+
+    /// The common part and every pair of a diff.
+    fn result(pages: &[ReadPage]) -> (u64, Vec<DiffPair>) {
+        let common = pages.last().unwrap().page.common;
+        let pairs = pages
+            .iter()
+            .flat_map(|page| page.page.pairs.clone())
+            .collect();
+        (common, pairs)
+    }
+
+    /// A page of a diff reads a bounded part of each oplog, also behind a call that does not end
+    /// for a long time, and the call has its result once the diff reads its end.
+    #[test]
+    async fn a_page_reads_a_bounded_part_of_each_oplog() {
+        let send = "http::client::send";
+        let mut oplog = vec![start(1, send, "r", None).1];
+        oplog.extend(items(&["x"; 60]));
+        oplog.push(end(62, 1, "done").1);
+        let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog)]);
+        let count = 4;
+
+        let pages = follow(
+            &mut oplogs,
+            &agent_operand(1),
+            &agent_operand(2),
+            |_| count,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result(&pages), (61, vec![]));
+        for page in &pages {
+            assert!(
+                page.read <= 2 * 2 * count as usize,
+                "a page reads at most two oplog pages of each operand, but read {}",
+                page.read
+            );
+        }
+    }
+
+    /// While the look-ahead for a call that stays open goes on, a call after it whose end the
+    /// look-ahead passed over still has its end.
+    #[test]
+    async fn a_call_after_a_long_open_call_has_its_end() {
+        let send = "http::client::send";
+        let mut a = vec![
+            start(1, send, "r", None).1,
+            start(2, send, "s", None).1,
+            end(3, 2, "s done").1,
+        ];
+        a.extend(items(&["x"; 4]));
+        a.push(end(8, 1, "r done").1);
+        let mut oplogs = FakeOplogs::new(vec![(1, a), (2, items(&["z"]))]);
+
+        let pages = follow(
+            &mut oplogs,
+            &agent_operand(1),
+            &agent_operand(2),
+            |_| 2,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+
+        let (common, pairs) = result(&pages);
+        assert_eq!(common, 0);
+        assert_eq!(
+            pairs[..2]
+                .iter()
+                .map(|pair| pair.a.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Some(call(1, Some(8), "End", send, "r", Some("r done"))),
+                Some(call(2, Some(3), "End", send, "s", Some("s done"))),
+            ]
+        );
+    }
+
+    /// A cursor goes on where the previous page ended, also when the next page has another size.
+    #[test]
+    async fn a_cursor_goes_on_with_another_page_size() {
+        let send = "http::client::send";
+        let a = items(&["1", "2", "3", "4", "5", "6"]);
+        let mut b = vec![start(1, send, "r", None).1, end(2, 1, "done").1];
+        b.extend(items(&["2", "3", "4", "5", "6"]));
+        let whole = {
+            let mut oplogs = FakeOplogs::new(vec![(1, a.clone()), (2, b.clone())]);
+            result(
+                &follow(
+                    &mut oplogs,
+                    &agent_operand(1),
+                    &agent_operand(2),
+                    |_| 100,
+                    |_, _| {},
+                )
+                .await
+                .unwrap(),
+            )
+        };
+        assert_eq!(whole.0, 0);
+        assert_eq!(whole.1.len(), 6);
+
+        for first in 1..=5 {
+            for then in 1..=5 {
+                let mut oplogs = FakeOplogs::new(vec![(1, a.clone()), (2, b.clone())]);
+                let pages = follow(
+                    &mut oplogs,
+                    &agent_operand(1),
+                    &agent_operand(2),
+                    |page| if page == 0 { first } else { then },
+                    |_, _| {},
+                )
+                .await
+                .unwrap();
+                assert_eq!(result(&pages), whole, "pages of {first}, then of {then}");
+            }
+        }
+    }
+
+    /// An operand whose oplog ended has no items after its last one, also when its agent adds
+    /// entries before the next page.
+    #[test]
+    async fn an_operand_that_ended_stays_ended() {
+        let mut oplogs = FakeOplogs::new(vec![(1, items(&["1"])), (2, items(&["1", "2", "3"]))]);
+
+        let pages = follow(
+            &mut oplogs,
+            &agent_operand(1),
+            &agent_operand(2),
+            |_| 2,
+            |page, oplogs| {
+                if page == 1 {
+                    oplogs
+                        .oplogs
+                        .get_mut(&AgentId(Uuid::from_u128(1)))
+                        .unwrap()
+                        .push(item(0xa, "2"));
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        let (common, pairs) = result(&pages);
+        assert_eq!(common, 1);
+        assert_eq!(
+            pairs
+                .iter()
+                .map(|pair| (pair.position, pair.a.is_some()))
+                .collect::<Vec<_>>(),
+            vec![(2, false), (3, false)]
+        );
+    }
+
+    /// A diff of an invocation that the oplog does not have fails, also when the search for its
+    /// first entry ends at its scan budget; an invocation behind the scan budget is found.
+    #[test]
+    async fn a_missing_invocation_fails_also_behind_the_scan_budget() {
+        let long = items(&["x"; 10]);
+        let mut found = long.clone();
+        found.push(item(0xc, "mine"));
+        for (name, oplog) in [("short", items(&["x"; 3])), ("long", long)] {
+            let mut oplogs = FakeOplogs::new(vec![(1, oplog), (2, found.clone())]);
+            oplogs.scan = 4;
+            let diff = follow(
+                &mut oplogs,
+                &invocation_operand(1, 0xc),
+                &invocation_operand(2, 0xc),
+                |_| 3,
+                |_, _| {},
+            )
+            .await;
+            let error = diff
+                .err()
+                .unwrap_or_else(|| panic!("the {name} oplog has no entry of the invocation"));
+            assert!(
+                error.to_string().contains("has no entry of invocation"),
+                "{name}: {error}"
+            );
+        }
+
+        let mut oplogs = FakeOplogs::new(vec![(1, found.clone()), (2, found)]);
+        oplogs.scan = 4;
+        let pages = follow(
+            &mut oplogs,
+            &invocation_operand(1, 0xc),
+            &invocation_operand(2, 0xc),
+            |_| 3,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(result(&pages), (1, vec![]));
     }
 }

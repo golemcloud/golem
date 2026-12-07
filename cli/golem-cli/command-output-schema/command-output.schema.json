@@ -2078,7 +2078,7 @@
     },
     "agent.diff": {
       "type": "object",
-      "description": "One page of the diff of two agents, emitted by `golem agent diff`: the length of the common part of their oplogs, aligned item by item from the start, and the items from the first position at which they part, as pairs. An item is a host call, from its `Start` to the `End` or `Cancelled` that ends it, or one other oplog entry. Positions count items, not oplog entries: the worker records the delivery of a completion and the ends of concurrent calls in an order that the guest does not decide, so the diff does not align entry by entry. A page reads one oplog page of each agent, and the oplog pages after it where a call ends, so a page can have no pairs and still have a cursor while the common part goes on.",
+      "description": "One page of the diff of two agents, emitted by `golem agent diff`: the length of the common part of their oplogs, aligned item by item from the start, and the items from the first position at which they part, as pairs. An item is a host call, from its `Start` to the `End` or `Cancelled` that ends it, or one other oplog entry. Positions count items, not oplog entries: the worker records the delivery of a completion and the ends of concurrent calls in an order that the guest does not decide, so the diff does not align entry by entry. A page reads one oplog page of each agent, and at most one more oplog page of each to find the end of an open call, so a page can have no pairs and still have a cursor while the common part goes on, or while a call stays open.",
       "x-golem-output-mode": "single",
       "x-golem-command": "agent diff",
       "required": ["$type", "common", "pairs"],
@@ -2099,7 +2099,7 @@
     },
     "invocation.diff": {
       "type": "object",
-      "description": "One page of the diff of two invocations, emitted by `golem invocation diff`: the length of the common part of their items, aligned item by item from the first, and the items from the first position at which they part, as pairs. An item is a host call, from its `Start` to the `End` or `Cancelled` that ends it, or one other oplog entry. Positions count items, not oplog entries: the worker records the delivery of a completion and the ends of concurrent calls in an order that the guest does not decide, so the diff does not align entry by entry. A page reads one oplog page of each invocation's agent, and the oplog pages after it where a call ends, so a page can have no pairs and still have a cursor while the common part goes on.",
+      "description": "One page of the diff of two invocations, emitted by `golem invocation diff`: the length of the common part of their items, aligned item by item from the first, and the items from the first position at which they part, as pairs. An item is a host call, from its `Start` to the `End` or `Cancelled` that ends it, or one other oplog entry. Positions count items, not oplog entries: the worker records the delivery of a completion and the ends of concurrent calls in an order that the guest does not decide, so the diff does not align entry by entry. A page reads one oplog page of each invocation's agent, and at most one more oplog page of each to find the end of an open call, so a page can have no pairs and still have a cursor while the common part goes on, or while a call stays open.",
       "x-golem-output-mode": "single",
       "x-golem-command": "invocation diff",
       "required": ["$type", "common", "pairs"],

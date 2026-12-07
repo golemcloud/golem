@@ -2025,8 +2025,9 @@ pub mod worker {
         /// which they part, as pairs. An item is a host call, from its `Start` to its `End`, or
         /// one other oplog entry; positions count items. Two items are the same when their kind,
         /// host function, request and result are the same; their indexes, timestamps and IDs do
-        /// not count. A page reads one oplog page of each agent, so a page with a cursor can have
-        /// no pairs while the common part goes on.
+        /// not count. A page reads one oplog page of each agent, and at most one more to find the
+        /// end of an open call, so a page with a cursor can have no pairs while the common part
+        /// goes on or a call stays open.
         #[command(after_help = crate::command_examples::AGENT_DIFF)]
         Diff {
             #[arg(help = crate::command_glossary::AGENT_ID_SHORT)]
@@ -2882,8 +2883,8 @@ pub mod invocation {
         /// part, as pairs. An item is a host call, from its `Start` to its `End`, or one other
         /// oplog entry; positions count items. Two items are the same when their kind, host
         /// function, request and result are the same. A page reads one oplog page of each
-        /// invocation's agent, so a page with a cursor can have no pairs while the common part
-        /// goes on.
+        /// invocation's agent, and at most one more to find the end of an open call, so a page
+        /// with a cursor can have no pairs while the common part goes on or a call stays open.
         #[command(after_help = crate::command_examples::INVOCATION_DIFF)]
         Diff {
             /// The first invocation ID, `<agent ID>.<UUID>`. Both are resolved in the current
