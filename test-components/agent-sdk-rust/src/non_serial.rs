@@ -44,6 +44,11 @@ pub trait SharedTally {
     /// total.
     async fn add_after_http(&self, url: String, amount: u64) -> u64;
 
+    /// Sends `n` `POST`s to `url` one after another, reads each response, and returns their
+    /// status codes in order. Each request carries the same `idempotency-key` header, so two
+    /// runs send the same requests.
+    async fn post_each(&self, url: String, n: u64) -> Vec<u16>;
+
     /// Reads `input` to its end, then adds the sum of its items and returns the new total.
     async fn add_stream(&self, input: AgentStream<u64>) -> u64;
 
@@ -250,6 +255,24 @@ impl SharedTally for SharedTallyImpl {
             .await
             .expect("the response body is read");
         Self::add(&self.total, &self.additions, amount)
+    }
+
+    async fn post_each(&self, url: String, n: u64) -> Vec<u16> {
+        let mut statuses = Vec::new();
+        for _ in 0..n {
+            let request = golem_rust::http::Request::post(url.clone())
+                .header("idempotency-key", "post-each")
+                .body(Vec::new())
+                .expect("the request is valid");
+            let response = golem_rust::http::send(request)
+                .await
+                .expect("the request succeeds");
+            statuses.push(response.status().as_u16());
+            golem_rust::http::response_bytes(response)
+                .await
+                .expect("the response body is read");
+        }
+        statuses
     }
 
     async fn add_stream(&self, mut input: AgentStream<u64>) -> u64 {
