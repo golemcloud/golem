@@ -12,19 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The diff of two agents, or of two invocations (7.5, D17): the two oplogs aligned entry by
-//! entry from the start, the length of their common part, and the entries from where they part
-//! as pairs.
+//! The diff of two agents, or of two invocations (7.5, D17): the two oplogs aligned item by item
+//! from the start, the length of their common part, and the items from where they part as pairs.
 //!
-//! A diff is a view over oplog pages (D21). The entries of an agent are the entries of its
-//! retained oplog. The entries of an invocation are the entries that the timeline attributes to
-//! it ([`crate::timeline`]), and the entries that complete or continue one of its calls, such as
-//! an `End`. Two entries are the same when their kind, host function, request and result are the
-//! same; their oplog indexes, timestamps and IDs do not count, so that two runs of one method, or
-//! an agent and its fork, compare equal where they did the same.
+//! An item is a host call, or one other oplog entry, such as an invocation step. A call is one
+//! item: its `Start` with the request, and the `End` or `Cancelled` that ends it with the result.
+//! The completion hints and host stream frames of a call fold into it and do not count. Items are
+//! in the order of their first entry, the `Start` of a call. D17 aligns entry by entry; the diff
+//! aligns item by item instead, because the worker records the delivery of a completion and the
+//! ends of concurrent calls in an order that the guest does not decide, so two runs that did the
+//! same can have their entries in another order. Positions count items, not oplog entries.
 //!
-//! One page of a diff reads one oplog page of each operand, and aligns the entries of both
-//! operands that the two pages hold. Each page reads both operands, so a page needs `oplog :
+//! A diff is a view over oplog pages (D21). The items of an agent are the items of its retained
+//! oplog. The items of an invocation are the items that the timeline attributes to it
+//! ([`crate::timeline`]). Two items are the same when their kind, host function, request and
+//! result are the same; their oplog indexes, timestamps and IDs do not count, so that two runs of
+//! one method, or an agent and its fork, compare equal where they did the same.
+//!
+//! One page of a diff reads one oplog page of each operand, and aligns the items of both operands
+//! that start on the two pages. When a call on a page ends after the page, the page reads the
+//! next oplog pages until the call ends. Each page reads both operands, so a page needs `oplog :
 //! read` on both.
 
 use crate::error::service::MapServiceError;
@@ -40,7 +47,6 @@ use golem_common::model::oplog::{
 use golem_common::model::{AgentId, InvocationId};
 use golem_common::schema::TypedSchemaValue;
 use serde::Serialize;
-use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
@@ -56,36 +62,40 @@ pub struct DiffOperand {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffPage {
     /// The length of the common part: the number of positions, from the start, at which both
-    /// operands have the same entry. While the page has no pairs and has a cursor, the common
+    /// operands have the same item. While the page has no pairs and has a cursor, the common
     /// part can go on after the page.
     pub common: u64,
     /// The pairs of the page, from the first position at which the operands part.
     pub pairs: Vec<DiffPair>,
-    /// The cursor of the next page, when an operand has entries after this page.
+    /// The cursor of the next page, when an operand has items after this page.
     pub cursor: Option<DiffCursor>,
 }
 
-/// The entries of both operands at one position.
+/// The items of both operands at one position.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffPair {
-    /// The position, counted from 1 at the first entry of each operand.
+    /// The position, counted in items from 1 at the first item of each operand.
     pub position: u64,
-    /// The entry of the first operand, or `None` when it has no entry at the position.
+    /// The item of the first operand, or `None` when it has no item at the position.
     pub a: Option<DiffEntry>,
-    /// The entry of the second operand, or `None` when it has no entry at the position.
+    /// The item of the second operand, or `None` when it has no item at the position.
     pub b: Option<DiffEntry>,
 }
 
-/// What a diff compares of an oplog entry.
+/// What a diff compares of an item: of a host call, or of one other oplog entry.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffEntry {
+    /// The index of the entry, or of the `Start` of a call.
     pub oplog_index: OplogIndex,
-    /// The type of the oplog entry, as the `type` field of the oplog entry spells it.
+    /// The index of the `End` or `Cancelled` that ends a call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_index: Option<OplogIndex>,
+    /// The type of the oplog entry, as the `type` field of the oplog entry spells it. The kind of
+    /// a call is the kind of the entry that ends it, or `Start` while it is open.
     pub kind: String,
-    /// The host function of a call, also on the entries that complete or continue it, or the
-    /// operation of an invocation step.
+    /// The host function of a call, or the operation of an invocation step.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
     /// The request of a host call, or the input of an invocation.
@@ -98,7 +108,7 @@ pub struct DiffEntry {
 }
 
 impl DiffEntry {
-    /// Whether the two entries have the same kind, host function, request and result.
+    /// Whether the two items have the same kind, host function, request and result.
     pub fn same(&self, other: &DiffEntry) -> bool {
         (&self.kind, &self.function, &self.request, &self.result)
             == (&other.kind, &other.function, &other.request, &other.result)
@@ -113,8 +123,7 @@ pub enum DiffResult {
     Text(String),
 }
 
-/// What a diff compares of `entry`. The host function of an entry that completes or continues a
-/// call is the function of the call's `Start`, which `entry` does not hold.
+/// The item of `entry`, which does not end or continue a call.
 fn project(index: OplogIndex, entry: &PublicOplogEntry) -> DiffEntry {
     use PublicOplogEntry as E;
     let value = |value: &TypedSchemaValue| Some(DiffResult::Value(value.clone()));
@@ -125,9 +134,6 @@ fn project(index: OplogIndex, entry: &PublicOplogEntry) -> DiffEntry {
             params.request.clone(),
             None,
         ),
-        E::End(params) => (None, None, params.response.as_ref().and_then(value)),
-        E::Cancelled(params) => (None, None, params.partial.as_ref().and_then(value)),
-        E::HostStreamFrame(params) => (None, None, value(&params.payload)),
         E::PendingAgentInvocation(params) => invocation_input(&params.invocation),
         E::AgentInvocationStarted(params) => invocation_input(&params.invocation),
         E::AgentInvocationReturned(params) => {
@@ -151,6 +157,7 @@ fn project(index: OplogIndex, entry: &PublicOplogEntry) -> DiffEntry {
     };
     DiffEntry {
         oplog_index: index,
+        end_index: None,
         kind: entry.entry_type().to_string(),
         function,
         request,
@@ -172,30 +179,50 @@ fn invocation_input(
     (Some(operation(invocation).1), input, None)
 }
 
-/// The entries of one oplog page of an operand, before the invocations of their calls are
+/// Folds `entry`, which ends or continues the call that started at `start`, into the item of the
+/// call in `items`, when the call is an open item of `items`. Only the entry that ends the call
+/// changes the item.
+fn fold(items: &mut [DiffEntry], start: OplogIndex, index: OplogIndex, entry: &PublicOplogEntry) {
+    let result = match entry {
+        PublicOplogEntry::End(params) => &params.response,
+        PublicOplogEntry::Cancelled(params) => &params.partial,
+        _ => return,
+    };
+    if let Ok(position) = items.binary_search_by_key(&start, |item| item.oplog_index)
+        && let item = &mut items[position]
+        && item.kind == "Start"
+    {
+        item.kind = entry.entry_type().to_string();
+        item.end_index = Some(index);
+        item.result = result.clone().map(DiffResult::Value);
+    }
+}
+
+/// The items of one oplog page of an operand, before the invocations of their calls are
 /// resolved.
 #[derive(Default)]
 struct OperandEntries {
     anchors: Anchors,
-    /// The host function of each `Start` that is known.
-    functions: HashMap<OplogIndex, String>,
-    entries: Vec<(DiffEntry, Owner, Option<OplogIndex>)>,
+    items: Vec<DiffEntry>,
+    owners: Vec<Owner>,
 }
 
 impl OperandEntries {
     /// Adds the next entry of the page, in oplog order.
     fn add(&mut self, index: OplogIndex, entry: &PublicOplogEntry) {
         self.anchors.learn(index, entry);
-        if let PublicOplogEntry::Start(params) = entry {
-            self.functions.insert(index, params.function_name.clone());
+        match call_start(entry) {
+            Some(start) => fold(&mut self.items, start, index, entry),
+            None => {
+                self.items.push(project(index, entry));
+                self.owners.push(owner(entry));
+            }
         }
-        self.entries
-            .push((project(index, entry), owner(entry), call_start(entry)));
     }
 
-    /// The entries of the operand: with `invocation`, only the entries of that invocation. It
-    /// reads the `Start` of a call that is not on the page, and each anchor that is not on the
-    /// page, by its index; `read` returns `None` for an entry below the retained start.
+    /// The items of the operand: with `invocation`, only the items of that invocation. It reads
+    /// each anchor that is not on the page by its index; `read` returns `None` for an entry below
+    /// the retained start.
     async fn of(
         self,
         invocation: Option<InvocationId>,
@@ -203,40 +230,29 @@ impl OperandEntries {
     ) -> anyhow::Result<Vec<DiffEntry>> {
         let Self {
             mut anchors,
-            mut functions,
-            entries,
+            items,
+            owners,
         } = self;
+        let Some(invocation) = invocation else {
+            return Ok(items);
+        };
         let mut matched = Vec::new();
-        for (mut entry, owner, start) in entries {
-            if let Some(start) = start {
-                if !functions.contains_key(&start)
-                    && let Some(read) = read(start).await?
-                {
-                    anchors.learn(start, &read);
-                    if let PublicOplogEntry::Start(params) = &read {
-                        functions.insert(start, params.function_name.clone());
-                    }
-                }
-                entry.function = functions.get(&start).cloned();
+        for (item, owner) in items.into_iter().zip(owners) {
+            let owner = match owner {
+                Owner::Agent => None,
+                Owner::Invocation(id) => Some(id),
+                Owner::Anchor(anchor) => anchors.invocation_of(anchor, &mut read).await?,
+            };
+            if owner == Some(invocation) {
+                matched.push(item);
             }
-            if let Some(invocation) = invocation {
-                let owner = match owner {
-                    Owner::Agent => None,
-                    Owner::Invocation(id) => Some(id),
-                    Owner::Anchor(anchor) => anchors.invocation_of(anchor, &mut read).await?,
-                };
-                if owner != Some(invocation) {
-                    continue;
-                }
-            }
-            matched.push(entry);
         }
         Ok(matched)
     }
 }
 
 /// Where the next page of a diff goes on in the oplog of one operand: the start of the oplog page
-/// that the previous diff page read, and how many entries of the operand on that oplog page the
+/// that the previous diff page read, and how many items of the operand on that oplog page the
 /// diff aligned already.
 #[derive(Debug, Clone, PartialEq)]
 struct OperandPosition {
@@ -315,15 +331,15 @@ impl FromStr for DiffCursor {
     }
 }
 
-/// What a diff page read of one operand: its entries on one oplog page, and the cursor of the
-/// next oplog page, `None` when the page reached the end of the oplog.
+/// What a diff page read of one operand: its items that start on one oplog page, and the cursor
+/// of the next oplog page, `None` when the page reached the end of the oplog.
 struct OperandPage {
     entries: Vec<DiffEntry>,
     next: Option<OplogCursor>,
 }
 
-/// Aligns the entries of both operands that two oplog pages hold, after the positions of
-/// `cursor`. An operand whose oplog ends on its page has no entry at the positions after its
+/// Aligns the items of both operands that start on two oplog pages, after the positions of
+/// `cursor`. An operand whose oplog ends on its page has no item at the positions after its
 /// last one; while an operand's oplog goes on after its page, the diff aligns no more positions
 /// than its page holds.
 fn align(cursor: DiffCursor, a: OperandPage, b: OperandPage) -> DiffPage {
@@ -387,8 +403,8 @@ fn align(cursor: DiffCursor, a: OperandPage, b: OperandPage) -> DiffPage {
     }
 }
 
-/// Where the entries of `operand` start: the retained start of an agent's oplog, or the first
-/// entry that names the invocation. An entry of an invocation never comes before the first entry
+/// Where the items of `operand` start: the retained start of an agent's oplog, or the first
+/// entry that names the invocation. An item of an invocation never comes before the first entry
 /// that names it, which the oplog query finds.
 async fn first_start(
     client: &impl WorkerClient,
@@ -435,34 +451,79 @@ fn invocation_query(invocation: InvocationId) -> String {
     format!("\"{}\"", invocation.0)
 }
 
-/// Reads the entries of `operand` on the oplog page at `start`.
+/// Reads the oplog pages from `next` with `read`, and folds the entries that end the open calls
+/// of `items` into them, until no call of `items` is open or the oplog ends.
+async fn look_ahead(
+    items: &mut [DiffEntry],
+    mut next: Option<OplogCursor>,
+    mut read: impl AsyncFnMut(
+        OplogCursor,
+    ) -> anyhow::Result<(
+        Vec<(OplogIndex, PublicOplogEntry)>,
+        Option<OplogCursor>,
+    )>,
+) -> anyhow::Result<()> {
+    let open = |items: &[DiffEntry]| items.iter().any(|item| item.kind == "Start");
+    while open(items)
+        && let Some(cursor) = next
+    {
+        let (entries, after) = read(cursor).await?;
+        for (index, entry) in &entries {
+            if let Some(start) = call_start(entry) {
+                fold(items, start, *index, entry);
+            }
+        }
+        next = after;
+    }
+    Ok(())
+}
+
+/// Reads the items of `operand` that start on the oplog page at `at`, and the entries that end
+/// the calls among them after the item `at.skip`.
 async fn read_operand(
     client: &impl WorkerClient,
     operand: &DiffOperand,
-    start: &PageStart,
+    at: &OperandPosition,
     count: u64,
 ) -> anyhow::Result<OperandPage> {
+    let (environment_id, agent_id) = (&operand.environment_id, &operand.agent_id);
     let mut entries = OperandEntries::default();
     let next = read_page(
         client,
-        &operand.environment_id,
-        &operand.agent_id,
-        start,
+        environment_id,
+        agent_id,
+        &at.start,
         None,
         count,
         |index, entry| entries.add(index, entry),
     )
     .await?;
-    let entries = entries
+    let mut entries = entries
         .of(operand.invocation, async |index| {
-            read_entry(client, &operand.environment_id, &operand.agent_id, index).await
+            read_entry(client, environment_id, agent_id, index).await
         })
         .await?;
+    let skip = (at.skip as usize).min(entries.len());
+    look_ahead(&mut entries[skip..], next.clone(), async |cursor| {
+        let mut page = Vec::new();
+        let next = read_page(
+            client,
+            environment_id,
+            agent_id,
+            &PageStart::Cursor(cursor),
+            None,
+            count,
+            |index, entry| page.push((index, entry.clone())),
+        )
+        .await?;
+        Ok((page, next))
+    })
+    .await?;
     Ok(OperandPage { entries, next })
 }
 
-/// Reads one page of the diff of `a` and `b`, after `cursor`: one oplog page of at most `count`
-/// entries of each operand. It reads both operands on every page.
+/// Reads one page of the diff of `a` and `b`, after `cursor`: the items that start on one oplog
+/// page of at most `count` entries of each operand. It reads both operands on every page.
 pub async fn read_diff_page(
     client: &impl WorkerClient,
     a: &DiffOperand,
@@ -485,8 +546,8 @@ pub async fn read_diff_page(
             },
         },
     };
-    let a_page = read_operand(client, a, &cursor.a.start, count).await?;
-    let b_page = read_operand(client, b, &cursor.b.start, count).await?;
+    let a_page = read_operand(client, a, &cursor.a, count).await?;
+    let b_page = read_operand(client, b, &cursor.b, count).await?;
     Ok(align(cursor, a_page, b_page))
 }
 
@@ -603,6 +664,39 @@ mod tests {
         (at(index), entry)
     }
 
+    fn delivered(index: u64, start: u64) -> (OplogIndex, PublicOplogEntry) {
+        let entry = PublicOplogEntry::CompletionDelivered(CompletionDeliveredParams {
+            timestamp: Timestamp::from(index * 1000),
+            start_index: at(start),
+        });
+        (at(index), entry)
+    }
+
+    fn cancelled(index: u64, start: u64, partial: &str) -> (OplogIndex, PublicOplogEntry) {
+        let entry = PublicOplogEntry::Cancelled(CancelledParams {
+            timestamp: Timestamp::from(index * 1000),
+            start_index: at(start),
+            partial: Some(text_value(partial)),
+            span_finished: None,
+        });
+        (at(index), entry)
+    }
+
+    /// The item of a call: its `Start` at `index`, and the entry that ends it at `end`.
+    fn call(
+        index: u64,
+        end: Option<u64>,
+        kind: &str,
+        function: &str,
+        request: &str,
+        result: Option<&str>,
+    ) -> DiffEntry {
+        DiffEntry {
+            end_index: end.map(at),
+            ..entry(index, kind, function, Some(request), result)
+        }
+    }
+
     fn entry(
         index: u64,
         kind: &str,
@@ -612,6 +706,7 @@ mod tests {
     ) -> DiffEntry {
         DiffEntry {
             oplog_index: at(index),
+            end_index: None,
             kind: kind.to_string(),
             function: Some(function.to_string()),
             request: request.map(text_value),
@@ -619,8 +714,8 @@ mod tests {
         }
     }
 
-    /// The diff entries of `page` for `invocation`, reading the entries outside the page from
-    /// `oplog`. Returns the entries and the indexes that it read.
+    /// The items of `page` for `invocation`, reading the entries outside the page from `oplog`.
+    /// Returns the items and the indexes that it read.
     async fn entries_of(
         invocation: Option<u128>,
         page: Vec<(OplogIndex, PublicOplogEntry)>,
@@ -646,18 +741,24 @@ mod tests {
         (entries, reads)
     }
 
-    /// An `End` has the host function of its call, from the `Start` on the page or read by its
-    /// index, and two entries are the same when their kind, host function, request and result
-    /// are, whatever their indexes, timestamps and invocations.
+    /// A call is one item: its `Start` with the request, and the `End` or `Cancelled` that ends
+    /// it with the result and its index. The completion hints of the call fold into it, and an
+    /// entry that ends a call whose `Start` is before the page belongs to an item of an earlier
+    /// page. Two items are the same when their kind, host function, request and result are,
+    /// whatever their indexes, timestamps and invocations.
     #[test]
-    async fn entries_compare_by_kind_function_request_and_result() {
+    async fn a_call_is_one_item_that_compares_by_function_request_and_result() {
         let (first, reads) = entries_of(
             None,
             vec![
                 started(4, 0xa, "input"),
                 start(5, "http::client::send", "GET /a", Some(4)),
-                end(6, 5, "200"),
-                end(7, 2, "late"),
+                delivered(6, 5),
+                end(7, 5, "200"),
+                end(8, 2, "late"),
+                start(9, "golem::api::get_promise_result", "promise", Some(4)),
+                cancelled(10, 9, "half"),
+                delivered(11, 9),
             ],
             vec![start(2, "golem::api::get_promise_result", "promise", None)],
         )
@@ -673,18 +774,25 @@ mod tests {
         )
         .await;
 
-        assert_eq!(reads, vec![at(2)]);
+        assert_eq!(reads, vec![]);
         assert_eq!(
             first[1..],
             [
-                entry(5, "Start", "http::client::send", Some("GET /a"), None),
-                entry(6, "End", "http::client::send", None, Some("200")),
-                entry(
-                    7,
+                call(
+                    5,
+                    Some(7),
                     "End",
+                    "http::client::send",
+                    "GET /a",
+                    Some("200")
+                ),
+                call(
+                    9,
+                    Some(10),
+                    "Cancelled",
                     "golem::api::get_promise_result",
-                    None,
-                    Some("late")
+                    "promise",
+                    Some("half")
                 ),
             ]
         );
@@ -693,15 +801,20 @@ mod tests {
             first[0].same(&second[0]),
             "two starts of one method with one input"
         );
-        assert!(first[1].same(&second[1]), "two calls with one request");
-        assert!(!first[2].same(&second[2]), "two results of one call");
+        assert!(!first[1].same(&second[1]), "two results of one call");
+        assert!(
+            first[1].same(&DiffEntry {
+                result: Some(DiffResult::Value(text_value("200"))),
+                ..second[1].clone()
+            }),
+            "two calls with one request and one result"
+        );
     }
 
-    /// The entries of an invocation are its own steps, its calls and the entries that complete
-    /// them, also when their `Start` is outside the page; the entries of an overlapping
-    /// invocation and of the agent are not.
+    /// The items of an invocation are its own steps and its calls; the calls of an overlapping
+    /// invocation and the entries of the agent are not.
     #[test]
-    async fn the_entries_of_an_invocation_are_its_steps_calls_and_their_ends() {
+    async fn the_items_of_an_invocation_are_its_steps_and_its_calls() {
         let page = vec![
             end(10, 3, "first"),
             started(11, 0xb, "other"),
@@ -719,17 +832,166 @@ mod tests {
         let (entries, reads) = entries_of(Some(0xa), page, oplog).await;
 
         assert_eq!(
-            entries
-                .iter()
-                .map(|entry| entry.oplog_index)
-                .collect::<Vec<_>>(),
-            vec![at(10), at(12), at(16)]
-        );
-        assert_eq!(
-            entries[0].function.as_deref(),
-            Some("golem::rpc::wasm-rpc::invoke_and_await")
+            entries,
+            vec![call(
+                12,
+                Some(16),
+                "End",
+                "http::client::send",
+                "mine",
+                Some("mine")
+            )]
         );
         assert_eq!(reads, vec![at(3), at(2)]);
+    }
+
+    /// The diff of two oplogs read whole, each on one page.
+    async fn diff_of(
+        a: Vec<(OplogIndex, PublicOplogEntry)>,
+        b: Vec<(OplogIndex, PublicOplogEntry)>,
+    ) -> (u64, Vec<DiffPair>) {
+        let page = async |oplog| OperandPage {
+            entries: entries_of(None, oplog, vec![]).await.0,
+            next: None,
+        };
+        let cursor = DiffCursor {
+            position: 0,
+            common: 0,
+            a: OperandPosition {
+                start: PageStart::RetainedStart,
+                skip: 0,
+            },
+            b: OperandPosition {
+                start: PageStart::RetainedStart,
+                skip: 0,
+            },
+        };
+        let page = align(cursor, page(a).await, page(b).await);
+        assert_eq!(page.cursor, None);
+        (page.common, page.pairs)
+    }
+
+    /// Two runs that did the same have no pairs, also when the worker recorded the end of a
+    /// call and the delivery of its completion, or the ends of two concurrent calls, in another
+    /// order.
+    #[test]
+    async fn two_runs_whose_ends_and_completions_reorder_have_no_pairs() {
+        let send = "http::client::send";
+        let a = vec![
+            started(1, 0xa, "input"),
+            start(2, send, "1", Some(1)),
+            end(3, 2, "200"),
+            delivered(4, 2),
+            start(5, send, "2", Some(1)),
+            start(6, send, "3", Some(1)),
+            end(7, 5, "201"),
+            end(8, 6, "202"),
+        ];
+        let b = vec![
+            started(11, 0xb, "input"),
+            start(12, send, "1", Some(11)),
+            delivered(13, 12),
+            end(14, 12, "200"),
+            start(15, send, "2", Some(11)),
+            start(16, send, "3", Some(11)),
+            end(17, 16, "202"),
+            end(18, 15, "201"),
+        ];
+
+        assert_eq!(diff_of(a, b).await, (4, vec![]));
+    }
+
+    /// Where two runs part, the pair holds the item of each run, with the indexes of its
+    /// `Start` and its `End`.
+    #[test]
+    async fn the_pair_where_two_runs_part_holds_both_calls() {
+        let send = "http::client::send";
+        let a = vec![
+            started(1, 0xa, "input"),
+            start(2, send, "1", Some(1)),
+            delivered(3, 2),
+            end(4, 2, "200"),
+        ];
+        let b = vec![
+            started(11, 0xb, "input"),
+            start(12, send, "1", Some(11)),
+            end(13, 12, "500"),
+        ];
+
+        assert_eq!(
+            diff_of(a, b).await,
+            (
+                1,
+                vec![DiffPair {
+                    position: 2,
+                    a: Some(call(2, Some(4), "End", send, "1", Some("200"))),
+                    b: Some(call(12, Some(13), "End", send, "1", Some("500"))),
+                }]
+            )
+        );
+    }
+
+    fn cursor_at(index: u64) -> OplogCursor {
+        OplogCursor {
+            next_oplog_index: index,
+            current_component_revision: 0,
+            query_hash: String::new(),
+        }
+    }
+
+    /// Looks ahead for the ends of the open calls of `items` in the pages of `oplog`, which
+    /// start at the indexes of its keys. Returns the pages that it read.
+    async fn looked_ahead(
+        items: &mut [DiffEntry],
+        next: Option<u64>,
+        oplog: Vec<(u64, Vec<(OplogIndex, PublicOplogEntry)>, Option<u64>)>,
+    ) -> Vec<u64> {
+        let oplog = oplog
+            .into_iter()
+            .map(|(start, entries, next)| (start, (entries, next.map(cursor_at))))
+            .collect::<BTreeMap<_, _>>();
+        let mut reads = Vec::new();
+        look_ahead(items, next.map(cursor_at), async |cursor| {
+            reads.push(cursor.next_oplog_index);
+            Ok(oplog[&cursor.next_oplog_index].clone())
+        })
+        .await
+        .unwrap();
+        reads
+    }
+
+    /// A call whose end is on a later page has its result: the page reads on until the open
+    /// calls end, and no further. A call that is still open where the oplog ends stays a
+    /// `Start`.
+    #[test]
+    async fn a_call_whose_end_is_on_a_later_page_has_its_result() {
+        let send = "http::client::send";
+        let open = |index| call(index, None, "Start", send, "r", None);
+        let oplog = vec![
+            (4, vec![end(4, 3, "b"), suspend(5)], Some(6)),
+            (6, vec![delivered(6, 2), end(7, 2, "a")], Some(8)),
+            (8, vec![end(8, 1, "c")], None),
+        ];
+
+        let mut items = vec![open(1), open(2), open(3)];
+        let reads = looked_ahead(&mut items[1..], Some(4), oplog.clone()).await;
+        assert_eq!(reads, vec![4, 6]);
+        assert_eq!(
+            items,
+            vec![
+                open(1),
+                call(2, Some(7), "End", send, "r", Some("a")),
+                call(3, Some(4), "End", send, "r", Some("b")),
+            ]
+        );
+
+        let mut items = vec![open(1), open(9)];
+        let reads = looked_ahead(&mut items, Some(4), oplog).await;
+        assert_eq!(reads, vec![4, 6, 8]);
+        assert_eq!(
+            items,
+            vec![call(1, Some(8), "End", send, "r", Some("c")), open(9)]
+        );
     }
 
     /// The query of the first entry of an invocation matches the acceptance, the start and the
@@ -777,6 +1039,7 @@ mod tests {
     fn diff_entry(index: usize, fake: &Fake) -> DiffEntry {
         DiffEntry {
             oplog_index: at(index as u64 + 1),
+            end_index: None,
             kind: "End".to_string(),
             function: None,
             request: None,
