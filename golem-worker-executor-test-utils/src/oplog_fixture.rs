@@ -211,7 +211,10 @@ impl OplogService for OplogFixtureService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> Result<OplogRetention, UnreadableOplog> {
-        self.inner.retention(owned_agent_id, agent_mode).await
+        match self.deps.take_oplog_retention_answer(owned_agent_id) {
+            Some(retention) => Ok(retention),
+            None => self.inner.retention(owned_agent_id, agent_mode).await,
+        }
     }
 
     async fn delete(

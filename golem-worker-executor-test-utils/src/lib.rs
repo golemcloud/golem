@@ -1322,6 +1322,25 @@ impl TestWorkerExecutor {
             ))
     }
 
+    /// Makes the next `OplogService::retention` lookup of the agent answer `retention` instead of
+    /// the stored retention. Later lookups read the stored retention again. A test uses it to
+    /// move the retained start between two lookups of one call, as deleting and creating the
+    /// agent again does.
+    pub fn answer_next_oplog_retention(
+        &self,
+        agent_id: &AgentId,
+        retention: golem_worker_executor::services::oplog::retention::OplogRetention,
+    ) {
+        self.additional_test_deps
+            .oplog_retention_answers
+            .lock()
+            .unwrap()
+            .insert(
+                OwnedAgentId::new(self.context.default_environment_id, agent_id),
+                retention,
+            );
+    }
+
     pub fn oplog_service_call_count(&self, agent_id: &AgentId, api: &'static str) -> usize {
         self.additional_test_deps.oplog_call_count(
             &OwnedAgentId::new(self.context.default_environment_id, agent_id),
@@ -7541,6 +7560,14 @@ pub struct AdditionalTestDeps {
     oplog_entries_read: Arc<std::sync::Mutex<HashMap<OwnedAgentId, u64>>>,
     oplog_commit_writes: Arc<std::sync::Mutex<HashMap<OwnedAgentId, Vec<Vec<OplogIndex>>>>>,
     oplog_service_reads: Arc<std::sync::Mutex<OplogServiceReads>>,
+    oplog_retention_answers: Arc<
+        std::sync::Mutex<
+            HashMap<
+                OwnedAgentId,
+                golem_worker_executor::services::oplog::retention::OplogRetention,
+            >,
+        >,
+    >,
     oplog_download_failures: Arc<std::sync::Mutex<HashSet<AgentId>>>,
     oplog_download_outages: Arc<std::sync::Mutex<HashSet<AgentId>>>,
     oplog_download_outage_targets: Arc<std::sync::Mutex<HashMap<AgentId, PayloadId>>>,
@@ -7638,6 +7665,7 @@ impl AdditionalTestDeps {
             oplog_entries_read: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_commit_writes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_service_reads: Arc::default(),
+            oplog_retention_answers: Arc::default(),
             oplog_download_failures: Arc::new(std::sync::Mutex::new(HashSet::new())),
             oplog_download_outages: Arc::new(std::sync::Mutex::new(HashSet::new())),
             oplog_download_outage_targets: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -8213,6 +8241,16 @@ impl AdditionalTestDeps {
             .entry(owned_agent_id.clone())
             .or_default()
             .push((index, count));
+    }
+
+    pub(crate) fn take_oplog_retention_answer(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+    ) -> Option<golem_worker_executor::services::oplog::retention::OplogRetention> {
+        self.oplog_retention_answers
+            .lock()
+            .unwrap()
+            .remove(owned_agent_id)
     }
 
     fn oplog_service_reads(&self, owned_agent_id: &OwnedAgentId) -> Vec<(OplogIndex, u64)> {

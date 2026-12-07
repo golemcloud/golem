@@ -44,7 +44,9 @@ use golem_common::model::card::{
     PolymorphicPermissionPattern, StoredCard, parse_permission_fields,
     parse_polymorphic_permission,
 };
-use golem_common::model::component::{AgentTypeProvisionConfigCreation, ComponentDto, ComponentId};
+use golem_common::model::component::{
+    AgentTypeProvisionConfigCreation, ComponentDto, ComponentId, ComponentRevision,
+};
 use golem_common::model::entity::{
     AgentEntity, ExecutableTarget, FilesystemCapability, ToolMiddlewareName,
 };
@@ -89,6 +91,7 @@ use golem_worker_executor::services::card::{
 };
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::services::oplog::OplogOps;
+use golem_worker_executor::services::oplog::retention::OplogRetention;
 use golem_worker_executor::workerctx::WorkerCtx;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
@@ -7295,6 +7298,7 @@ struct TargetOplogReader {
     granted: u64,
     reader: ComponentDto,
     reader_agent: ParsedAgentKey,
+    reader_id: OwnedAgentId,
 }
 
 impl TargetOplogReader {
@@ -7355,13 +7359,15 @@ impl TargetOplogReader {
             .store()
             .await?;
         let reader_agent = agent_key!("GolemHostApi", format!("{name}-reader"));
-        start_card_agent(&executor, &authority, &reader, &reader_agent).await?;
+        let (_, reader_id) =
+            start_card_agent(&executor, &authority, &reader, &reader_agent).await?;
         Ok(Self {
             executor,
             target,
             granted,
             reader,
             reader_agent,
+            reader_id,
         })
     }
 
@@ -7471,6 +7477,103 @@ async fn oplog_enrichment_reads_no_referred_result_below_the_retained_start(
             "returned index {returned_index}: the call reads no expired entry: {reads:?}"
         );
     }
+    Ok(())
+}
+
+/// A retention whose retained start is at `granted`.
+fn retention_at(granted: u64) -> OplogRetention {
+    OplogRetention::at_boundary(OplogIndex::from_u64(granted), ComponentRevision::INITIAL)
+}
+
+/// `enrich-oplog-entries` reads the expected request of a divergence only when the retention that
+/// its grant check read keeps the index. The grant check reads a retained start at the index of a
+/// forged failed update, so it does not name the divergence before it, and the grant covers only
+/// the failed update. The retention lookups after the grant check give the whole oplog, which
+/// holds the divergence. The call enriches the entry and does not read the divergence.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn oplog_enrichment_reads_no_divergence_that_its_grant_check_omitted(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let reader = TargetOplogReader::start(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "omitted-divergence",
+        false,
+    )
+    .await?;
+    let divergence = reader.granted - 1;
+
+    reader
+        .executor
+        .answer_next_oplog_retention(&reader.target.agent_id, retention_at(reader.granted));
+    let (enriched, reads) = reader
+        .invoke(
+            "enrich_forged_failed_update_of",
+            data_value!(reader.target.agent_id(), reader.granted, divergence),
+        )
+        .await?;
+    assert_eq!(enriched, Ok(()), "the grant check omits the divergence");
+    assert!(
+        !reads_index(&reads, OplogIndex::from_u64(divergence)),
+        "the call reads no divergence that its grant check omitted: {reads:?}"
+    );
+    Ok(())
+}
+
+/// The repair of an incomplete `enrich-oplog-entries` call checks the grant again, and reads the
+/// expected request of a divergence only when the retention that this check read keeps the index,
+/// as the live call does. Both grant checks read a retained start at the index of the forged
+/// failed update, and every later retention lookup gives the whole oplog.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn an_oplog_enrichment_repair_reads_no_divergence_that_its_grant_check_omitted(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let reader = TargetOplogReader::start(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        "omitted-divergence-repair",
+        false,
+    )
+    .await?;
+    let executor = &reader.executor;
+    let target = &reader.target.agent_id;
+    let divergence = reader.granted - 1;
+
+    let reads = executor.oplog_service_reads(target).len();
+    executor.answer_next_oplog_retention(target, retention_at(reader.granted));
+    // Lose the End of the live call, so that the retry repairs it from its Start alone.
+    let enriched = invoke_losing_end(
+        executor,
+        &reader.reader_id.agent_id,
+        HostFunctionName::GolemApiEnrichOplogEntries,
+        executor.invoke_and_await_typed::<Result<(), String>>(
+            &reader.reader,
+            &reader.reader_agent,
+            "enrich_forged_failed_update_of",
+            data_value!(reader.target.agent_id(), reader.granted, divergence),
+        ),
+        || executor.answer_next_oplog_retention(target, retention_at(reader.granted)),
+    )
+    .await?;
+    let reads = executor.oplog_service_reads(target)[reads..].to_vec();
+    assert_eq!(enriched, Ok(()), "the repair of a granted read must enrich");
+    assert!(
+        !reads_index(&reads, OplogIndex::from_u64(divergence)),
+        "neither the call nor its repair reads a divergence that its grant check omitted: \
+         {reads:?}"
+    );
     Ok(())
 }
 
