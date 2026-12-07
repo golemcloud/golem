@@ -1,0 +1,15 @@
+manifestVersion: 2.0.0
+app: benchmark-recovery-go
+
+components:
+  benchmark:recovery-go:
+    dir: module
+    templates: go
+    customCommands:
+      copy:
+      - command: cp "{{ golemTempDir }}/agents/benchmark_recovery_go.wasm" "{{ appRootDir }}/../../benchmark_recovery_go.wasm"
+
+environments:
+  local:
+    server: local
+    componentPresets: release
