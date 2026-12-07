@@ -47,28 +47,31 @@ impl InvocationWallet {
         unpersisted: Vec<Card>,
         issued: Vec<Card>,
     ) -> Result<Self, InvocationWalletError> {
-        if let Some(child) = &child {
-            let lent = matches!(
-                &child.id,
-                CardId::Lent { invocation: of, .. } if *of == invocation
-            );
-            if !lent || child.confinement.as_ref() != Some(&invocation) {
-                return Err(InvocationWalletError::Child);
-            }
+        match &child {
+            Some(Card {
+                id: CardId::Lent { invocation: of, .. },
+                confinement: Some(confined),
+                ..
+            }) if *of == invocation && *confined == invocation => {}
+            Some(_) => return Err(InvocationWalletError::Child),
+            None => {}
         }
-        if let InvocationRef::Agent { .. } = invocation {
-            if !unpersisted.is_empty() {
-                return Err(InvocationWalletError::AgentInstall);
+        match invocation {
+            InvocationRef::Agent { .. } => {
+                if !unpersisted.is_empty() {
+                    return Err(InvocationWalletError::AgentInstall);
+                }
+                if issued.iter().any(|card| card.confinement.is_none()) {
+                    return Err(InvocationWalletError::AgentIssue);
+                }
             }
-            if issued.iter().any(|card| card.confinement.is_none()) {
-                return Err(InvocationWalletError::AgentIssue);
-            }
+            InvocationRef::Tool { .. } => {}
         }
-        if unpersisted.iter().chain(&issued).any(|card| {
-            card.confinement
-                .as_ref()
-                .is_some_and(|of| *of != invocation)
-        }) {
+        if unpersisted
+            .iter()
+            .chain(&issued)
+            .any(|card| matches!(&card.confinement, Some(of) if *of != invocation))
+        {
             return Err(InvocationWalletError::ConfinedElsewhere);
         }
         Ok(Self {
