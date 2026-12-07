@@ -18,20 +18,14 @@
 //! starts a never-live agent.
 
 use super::*;
-use golem_api_grpc::proto::golem::worker::{
-    AgentTarget as ProtoAgentTarget, FileReadMode as ProtoFileReadMode, agent_target,
-};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    GetAgentWalletRequest, GetFileContentsRequest, get_agent_wallet_response,
-    get_file_contents_response,
+    GetAgentWalletRequest, get_agent_wallet_response,
 };
 use golem_common::model::AgentStatus;
 use golem_common::model::RetryConfig;
 use golem_common::model::agent::{AgentFileSystemNode, AgentFileSystemNodeKind};
 use golem_common::model::caller::Caller;
-use golem_common::model::filesystem::{
-    FileByteSelection, FileReadError, FileReadHead, FileReadMode, FileReadSource,
-};
+use golem_common::model::filesystem::{FileReadError, FileReadHead, FileReadMode, FileReadSource};
 use golem_schema::model::CardId as SchemaCardId;
 use golem_test_framework::dsl::{CALL_TIMEOUT, within};
 use golem_worker_executor_test_utils::Teardown;
@@ -551,40 +545,6 @@ async fn read_wallet(
     }
 }
 
-/// Reads the file at `path` of `agent` in `Live` mode, as a file route of an HTTP API reads it,
-/// and gives the head of the response. A failed read gives the worker error as a typed error.
-async fn read_live_file(
-    executor: &TestWorkerExecutor,
-    agent: &OwnedAgentId,
-    path: &str,
-) -> anyhow::Result<get_file_contents_response::Result> {
-    let mut stream = executor
-        .client
-        .clone()
-        .get_file_contents(GetFileContentsRequest {
-            target: Some(ProtoAgentTarget {
-                target: Some(agent_target::Target::Id(agent.agent_id.into())),
-            }),
-            component_id: None,
-            file_path: path.to_string(),
-            environment_id: Some(agent.environment_id.into()),
-            component_owner_account_id: Some(executor.context.account_id.into()),
-            auth_ctx: Some(executor.auth_ctx().into()),
-            caller: Some(Caller::anonymous().into()),
-            selection: Some(FileByteSelection::Full.into()),
-            mode: ProtoFileReadMode::Live as i32,
-        })
-        .await?
-        .into_inner();
-    match stream.message().await?.and_then(|message| message.result) {
-        Some(get_file_contents_response::Result::Failure(error)) => Err(anyhow::Error::new(
-            WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
-        )),
-        Some(head) => Ok(head),
-        None => Err(anyhow!("the live read gave no result")),
-    }
-}
-
 /// Asserts that a listing, a `Live` mode file read and a wallet read of `fork` are refused with
 /// `AgentNeverLive`.
 async fn assert_inspections_refused(
@@ -596,7 +556,8 @@ async fn assert_inspections_refused(
         .await
         .expect_err("a never-live fork gives no listing");
     assert!(is_never_live_refusal(&listing, fork), "{listing:#}");
-    let live = read_live_file(executor, fork, "/a.txt")
+    let live = executor
+        .read_file_in_mode(fork, "/a.txt", FileReadMode::Live)
         .await
         .expect_err("a never-live fork has no live files");
     assert!(is_never_live_refusal(&live, fork), "{live:#}");
