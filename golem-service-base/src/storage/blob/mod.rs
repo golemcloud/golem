@@ -759,9 +759,9 @@ pub trait BlobStorageBackend: Debug + Send + Sync {
         path: &NormalizedBlobPath<'_>,
     ) -> Result<Box<[ListedBlob]>, Error>;
 
-    /// Backend implementation of [`BlobStorage::list_page`]. The default, used by filesystem
-    /// and memory storage, reads and materializes all blobs below the prefix before selecting
-    /// the page. Only the returned page is bounded. Remote and indexed stores can seek instead.
+    /// Backend implementation of [`BlobStorage::list_page`]. The default, used by the in-memory
+    /// storage, reads and materializes all blobs below the prefix before selecting the page. Only
+    /// the returned page is bounded. The filesystem, SQLite and S3 storages seek instead.
     async fn list_page_at(
         &self,
         target_label: &'static str,

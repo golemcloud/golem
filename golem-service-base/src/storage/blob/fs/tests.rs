@@ -19,8 +19,8 @@ use super::{
     write_if_absent, write_staged,
 };
 use crate::storage::blob::{
-    BlobRangeError, BlobStorage, BlobStorageNamespace, NormalizedBlobPath, PutIfAbsent,
-    normalized_blob_path,
+    BlobListCursor, BlobRangeError, BlobStorage, BlobStorageNamespace, NormalizedBlobPath,
+    PutIfAbsent, normalized_blob_path,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{AgentFingerprint, AgentId};
@@ -1522,5 +1522,123 @@ mod unix_read_permissions {
                 [None; 4]
             )
         );
+    }
+}
+
+/// Writes blobs whose keys sort differently from their names on disk: a long name that
+/// `encoded_name` splits into parts, a blob and a directory with one name, names next to `/` in
+/// byte order, and nested directories.
+async fn storage_for_pages() -> (tempfile::TempDir, FileSystemBlobStorage, Vec<String>) {
+    let root = tempfile::tempdir().unwrap();
+    let storage = FileSystemBlobStorage::new(root.path()).await.unwrap();
+    let long = "l".repeat(300);
+    let keys = vec![
+        "a".to_string(),
+        "a-".to_string(),
+        "a/b".to_string(),
+        "a/b/c".to_string(),
+        "a0".to_string(),
+        format!("{long}/x"),
+        format!("{long}y"),
+        "m/n/o/p".to_string(),
+        "z".to_string(),
+    ];
+    for key in &keys {
+        storage
+            .put_raw(
+                "test",
+                "put-raw",
+                namespace(),
+                Path::new(key),
+                key.as_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+    storage
+        .create_dir("test", "dir", namespace(), Path::new("m/empty"))
+        .await
+        .unwrap();
+    let mut sorted = keys;
+    sorted.sort();
+    (root, storage, sorted)
+}
+
+/// Pages of every size give every blob once, in key order, with its size, and the last page has
+/// no next cursor.
+#[test]
+async fn list_page_gives_every_blob_in_key_order_for_each_page_size() {
+    let (_root, storage, sorted) = storage_for_pages().await;
+    for page_size in 1..=sorted.len() as u32 + 1 {
+        let mut cursor = None;
+        let mut listed = Vec::new();
+        loop {
+            let page = storage
+                .list_page(
+                    "test",
+                    "page",
+                    namespace(),
+                    Path::new(""),
+                    cursor.as_ref(),
+                    page_size,
+                )
+                .await
+                .unwrap();
+            assert!(page.blobs.len() <= page_size as usize);
+            listed.extend(page.blobs.into_iter().map(|blob| {
+                let key = blob.path.to_str().unwrap().to_string();
+                assert_eq!(blob.size, key.len() as u64);
+                key
+            }));
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(listed, sorted, "page size {page_size}");
+    }
+}
+
+#[cfg(unix)]
+mod unix_list_page {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use std::os::unix::fs::PermissionsExt;
+    use test_r::test;
+
+    /// A page after a cursor does not read the directories whose keys all come before the
+    /// cursor: a listing of the whole namespace would fail on the directory that it cannot read.
+    #[test]
+    async fn list_page_does_not_read_a_directory_before_its_cursor() {
+        let (_root, storage, _) = storage_for_pages().await;
+        let directory = storage
+            .directory_of(&namespace(), &normalized_blob_path(Path::new("a")).unwrap())
+            .unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A process that reads any directory reads this one anyway, and the case does not arise
+        // for it.
+        let privileged = std::fs::read_dir(&directory).is_ok();
+
+        let after = BlobListCursor::from_blob_path(Path::new("a0")).unwrap();
+        let page = storage
+            .list_page(
+                "test",
+                "page",
+                namespace(),
+                Path::new(""),
+                Some(&after),
+                100,
+            )
+            .await
+            .map(|page| page.blobs.len())
+            .map_err(|error| error.to_string());
+        let whole = storage
+            .list_page("test", "page", namespace(), Path::new(""), None, 100)
+            .await
+            .is_ok();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(page, Ok(4));
+        assert_eq!(whole, privileged);
     }
 }
