@@ -177,7 +177,8 @@ pub enum Target {
     /// environment, type, ID and fingerprint from its metadata (D25, D26).
     /// `agent upsert` names a keyed agent that may not exist yet; the server
     /// then decides on the keyed agent. A part with an invocation verb on the
-    /// agent covers the agent's invocations.
+    /// agent covers the agent's invocations. A command that names two agents,
+    /// such as `agent diff`, makes the operation once on each of them.
     Agent,
     /// The agent that the command creates, in its type and environment, with
     /// no fingerprint yet. The admission of a creation and its denial are
@@ -603,6 +604,21 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // Each page reads one page of the oplog of each agent, and the entries
+    // that complete the calls on it by their index: the operation once on each
+    // of the two agents, each with its own decision. A page needs both, so a
+    // caller who may read only one of the agents gets no page.
+    CommandRow {
+        path: &["agent", "diff"],
+        modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
     // The server resolves a count of invocations to its cutoff before the
     // decision, and reveals neither on a denial.
     CommandRow {
@@ -760,6 +776,19 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // The diff of the two agents that the invocation IDs name, narrowed to the
+    // two invocations: the operation once on each agent, as `agent diff`.
+    CommandRow {
+        path: &["invocation", "diff"],
+        modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
     // ── exec ─────────────────────────────────────────────────────────────
     // Without `-c`, a session; with `-c`, the script's raw stdout and stderr,
     // and no JSON output type. Each command of a session, and a script, is a
@@ -845,6 +874,7 @@ mod test {
         &["invocation", "list"],
         &["invocation", "cancel"],
         &["invocation", "timeline"],
+        &["invocation", "diff"],
         &["ssh"],
         &["tool", "invoke"],
     ];

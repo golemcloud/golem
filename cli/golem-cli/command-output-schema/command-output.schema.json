@@ -70,6 +70,9 @@
       "$ref": "#/definitions/invocation.timeline"
     },
     {
+      "$ref": "#/definitions/invocation.diff"
+    },
+    {
       "$ref": "#/definitions/agent.create"
     },
     {
@@ -119,6 +122,9 @@
     },
     {
       "$ref": "#/definitions/agent.timeline"
+    },
+    {
+      "$ref": "#/definitions/agent.diff"
     },
     {
       "$ref": "#/definitions/agent.processor-toggle"
@@ -2067,6 +2073,98 @@
         },
         "kind": { "const": "error" },
         "error": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "agent.diff": {
+      "type": "object",
+      "description": "One page of the diff of two agents, emitted by `golem agent diff`: the length of the common part of their oplogs, aligned entry by entry from the start, and the entries from the first position at which they part, as pairs. A page reads one oplog page of each agent, so a page can have no pairs and still have a cursor while the common part goes on.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "agent diff",
+      "required": ["$type", "common", "pairs"],
+      "properties": {
+        "$type": { "const": "agent.diff" },
+        "common": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The length of the common part: the number of positions, from the start, at which both agents have the same entry."
+        },
+        "pairs": { "type": "array", "items": { "$ref": "#/definitions/DiffPair" } },
+        "cursor": {
+          "type": "string",
+          "description": "The cursor of the next page, present when an agent has entries after this page. Pass it back unchanged as `--cursor`, with the same agents."
+        }
+      },
+      "additionalProperties": false
+    },
+    "invocation.diff": {
+      "type": "object",
+      "description": "One page of the diff of two invocations, emitted by `golem invocation diff`: the length of the common part of their entries, aligned entry by entry from the first, and the entries from the first position at which they part, as pairs. A page reads one oplog page of each invocation's agent, so a page can have no pairs and still have a cursor while the common part goes on.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "invocation diff",
+      "required": ["$type", "common", "pairs"],
+      "properties": {
+        "$type": { "const": "invocation.diff" },
+        "common": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The length of the common part: the number of positions, from the first entry, at which both invocations have the same entry."
+        },
+        "pairs": { "type": "array", "items": { "$ref": "#/definitions/DiffPair" } },
+        "cursor": {
+          "type": "string",
+          "description": "The cursor of the next page, present when an invocation's agent has entries after this page. Pass it back unchanged as `--cursor`, with the same invocations."
+        }
+      },
+      "additionalProperties": false
+    },
+    "DiffPair": {
+      "type": "object",
+      "description": "The entries of both operands at one position of a diff.",
+      "required": ["position", "a", "b"],
+      "properties": {
+        "position": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The position, counted from 1 at the first entry of each operand."
+        },
+        "a": {
+          "oneOf": [{ "$ref": "#/definitions/DiffEntry" }, { "type": "null" }],
+          "description": "The entry of the first operand; null when it has no entry at the position."
+        },
+        "b": {
+          "oneOf": [{ "$ref": "#/definitions/DiffEntry" }, { "type": "null" }],
+          "description": "The entry of the second operand; null when it has no entry at the position."
+        }
+      },
+      "additionalProperties": false
+    },
+    "DiffEntry": {
+      "type": "object",
+      "description": "What a diff compares of an oplog entry: its kind, host function, request and result. Two entries are the same when these are the same.",
+      "required": ["oplogIndex", "kind"],
+      "properties": {
+        "oplogIndex": { "type": "integer", "minimum": 0 },
+        "kind": {
+          "type": "string",
+          "description": "The type of the oplog entry, as the `type` field of `agent.oplog` spells it."
+        },
+        "function": {
+          "type": "string",
+          "description": "The host function of a call, also on the entries that complete or continue it, or the operation of an invocation step."
+        },
+        "request": {
+          "$ref": "#/definitions/TypedSchemaValue",
+          "description": "The request of a host call, or the input of an invocation."
+        },
+        "result": {
+          "oneOf": [
+            { "$ref": "#/definitions/TypedSchemaValue" },
+            { "$ref": "#/definitions/PublicAgentInvocationResult" },
+            { "type": "string" }
+          ],
+          "description": "The result of a host call or of an invocation, the error of a failure, or what a recorded read or log line holds."
+        }
       },
       "additionalProperties": false
     },
@@ -12574,6 +12672,10 @@
       "rustType": "InvocationTimelineView"
     },
     {
+      "type": "invocation.diff",
+      "rustType": "InvocationDiffView"
+    },
+    {
       "type": "agent.create",
       "rustType": "AgentCreateView"
     },
@@ -12640,6 +12742,10 @@
     {
       "type": "agent.timeline",
       "rustType": "AgentTimelineView"
+    },
+    {
+      "type": "agent.diff",
+      "rustType": "AgentDiffView"
     },
     {
       "type": "agent.processor-toggle",

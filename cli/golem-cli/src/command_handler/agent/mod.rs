@@ -60,8 +60,10 @@ use crate::model::help::{
     ParameterErrorTableView,
 };
 use crate::model::invoke_result_view::InvokeResultView;
+use crate::model::oplog_diff::AgentDiffView;
 use crate::model::text_format::{log_fuzzy_match, log_text_view};
 use crate::model::timeline::AgentTimelineView;
+use crate::oplog_diff::{DiffCursor, DiffOperand};
 use anyhow::{anyhow, bail};
 use colored::Colorize;
 use golem_common::model::invocation_session_public::PublicErrorCode;
@@ -308,6 +310,7 @@ impl AgentCommandHandler {
                 AgentSubcommand::Timeline { agent_id, cursor } => {
                     self.cmd_timeline(agent_id, cursor).await
                 }
+                AgentSubcommand::Diff { a, b, cursor } => self.cmd_diff(a, b, cursor).await,
                 AgentSubcommand::Revert {
                     agent_id,
                     last_oplog_index,
@@ -1218,6 +1221,35 @@ impl AgentCommandHandler {
         self.ctx
             .log_handler()
             .log_output(AgentTimelineView(page.into()))
+    }
+
+    async fn cmd_diff(
+        &self,
+        a: RawAgentId,
+        b: RawAgentId,
+        cursor: Option<DiffCursor>,
+    ) -> anyhow::Result<()> {
+        self.ctx.silence_app_context_init().await;
+        let mut operands = Vec::new();
+        for agent_id in [a, b] {
+            let agent_id_match = self.match_agent_id(agent_id).await?;
+            operands.push(DiffOperand {
+                environment_id: agent_id_match.environment.environment_id,
+                agent_id: self.agent_id_of(&agent_id_match).await?,
+                invocation: None,
+            });
+        }
+        let page = crate::oplog_diff::read_diff_page(
+            &self.ctx.golem_clients().await?.worker,
+            &operands[0],
+            &operands[1],
+            cursor.as_ref(),
+            self.ctx.http_batch_size(),
+        )
+        .await?;
+        self.ctx
+            .log_handler()
+            .log_output(AgentDiffView(page.into()))
     }
 
     async fn cmd_revert(

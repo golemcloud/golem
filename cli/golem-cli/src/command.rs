@@ -1681,7 +1681,8 @@ pub mod worker {
         AgentFunctionArgument, AgentFunctionName, AgentIdArgs, OplogExportArgs, OplogViewerArgs,
         PostDeployArgs, StreamArgs,
     };
-    use crate::model::agent::{AgentListCursor, AgentListMode, AgentUpdateMode};
+    use crate::model::agent::{AgentListCursor, AgentListMode, AgentUpdateMode, RawAgentId};
+    use crate::oplog_diff::DiffCursor;
     use clap::{Subcommand, ValueEnum};
     use golem_common::model::IdempotencyKey;
     use golem_common::model::agent::AgentConfigEntryDto;
@@ -2018,6 +2019,23 @@ pub mod worker {
             /// (`OPLOG_EXPIRED`).
             #[arg(long)]
             cursor: Option<OplogCursor>,
+        },
+        /// Shows one page of the diff of two agents: their oplogs aligned entry by entry from the
+        /// start, the length of their common part, and the entries from the first position at
+        /// which they part, as pairs. Two entries are the same when their kind, host function,
+        /// request and result are the same; their indexes, timestamps and IDs do not count. A
+        /// page reads one oplog page of each agent, so a page with a cursor can have no pairs
+        /// while the common part goes on.
+        #[command(after_help = crate::command_examples::AGENT_DIFF)]
+        Diff {
+            #[arg(help = crate::command_glossary::AGENT_ID_SHORT)]
+            a: RawAgentId,
+            #[arg(help = crate::command_glossary::AGENT_ID_SHORT)]
+            b: RawAgentId,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged, with the same agents.
+            #[arg(long)]
+            cursor: Option<DiffCursor>,
         },
         /// DESTRUCTIVE: Rewrites the agent's oplog by undoing recent operations. Reverted entries are lost. This action is irreversible. Use `-Y/--yes` to skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_REVERT)]
@@ -2781,6 +2799,7 @@ pub mod config {
 
 pub mod invocation {
     use crate::model::agent::RawAgentId;
+    use crate::oplog_diff::DiffCursor;
     use clap::{Args, Subcommand, ValueEnum};
     use golem_common::model::oplog::OplogCursor;
     use jiff::Timestamp;
@@ -2855,6 +2874,26 @@ pub mod invocation {
             /// unchanged.
             #[arg(long)]
             cursor: Option<OplogCursor>,
+        },
+        /// Shows one page of the diff of two invocations: the entries of each invocation, as
+        /// `invocation timeline` attributes them, and the entries that complete their calls,
+        /// aligned entry by entry from the first, with the length of their common part and the
+        /// entries from the first position at which they part, as pairs. Two entries are the
+        /// same when their kind, host function, request and result are the same. A page reads
+        /// one oplog page of each invocation's agent, so a page with a cursor can have no pairs
+        /// while the common part goes on.
+        #[command(after_help = crate::command_examples::INVOCATION_DIFF)]
+        Diff {
+            /// The first invocation ID, `<agent ID>.<UUID>`. Both are resolved in the current
+            /// environment; select another one with `--environment`. The diff of a standalone
+            /// tool invocation is not available yet.
+            a: String,
+            /// The second invocation ID, `<agent ID>.<UUID>`.
+            b: String,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged, with the same invocations.
+            #[arg(long)]
+            cursor: Option<DiffCursor>,
         },
     }
 

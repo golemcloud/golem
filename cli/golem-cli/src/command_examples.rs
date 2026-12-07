@@ -393,6 +393,16 @@ pub const AGENT_TIMELINE: &str = "Examples:
   # Read one page as one `agent.timeline` document
   golem-cli --format json agent timeline 'CounterAgent(\"my-counter\")'";
 
+pub const AGENT_DIFF: &str = "Examples:
+  # Compare two agents from the start, and show where they part
+  golem-cli agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")'
+
+  # Show the next page, with the cursor of the previous one
+  golem-cli agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")' --cursor '<cursor-of-previous-page>'
+
+  # Read one page as one `agent.diff` document
+  golem-cli --format json agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")'";
+
 pub const AGENT_REVERT: &str = "Examples:
   # Undo the agent's last N invocations
   golem-cli agent revert 'CounterAgent(\"c1\")' --number-of-invocations 1
@@ -431,6 +441,13 @@ pub const INVOCATION_TIMELINE: &str = "Examples:
 
   # Show the next page, with the cursor of the previous one
   golem-cli invocation timeline '<AGENT ID>.<UUID>' --cursor '<cursor-of-previous-page>'";
+
+pub const INVOCATION_DIFF: &str = "Examples:
+  # Compare two runs of one method, by their IDs as `invocation list` prints them
+  golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>'
+
+  # Show the next page, with the cursor of the previous one
+  golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>' --cursor '<cursor-of-previous-page>'";
 
 pub const INVOCATION_CANCEL: &str = "Examples:
   # Cancel a still-pending invocation by its idempotency key

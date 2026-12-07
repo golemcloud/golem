@@ -467,6 +467,15 @@ const CASES: &[Case] = &[
         "read-agent-oplog @agent",
         &[OPLOG_READ],
     ),
+    // The operation once on each of the two agents; a caller who may read
+    // only one of them gets no page.
+    case(
+        &["agent", "diff"],
+        "read",
+        ManagementRead,
+        "read-agent-oplog @agent",
+        &[OPLOG_READ],
+    ),
     recorded(
         Record::Requester("Revert"),
         case(
@@ -598,6 +607,14 @@ const CASES: &[Case] = &[
     // names.
     case(
         &["invocation", "timeline"],
+        "read",
+        ManagementRead,
+        "read-agent-oplog @agent",
+        &[OPLOG_READ],
+    ),
+    // The diff of the agents that the two invocation IDs name, once on each.
+    case(
+        &["invocation", "diff"],
         "read",
         ManagementRead,
         "read-agent-oplog @agent",
