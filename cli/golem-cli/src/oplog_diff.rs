@@ -694,6 +694,9 @@ async fn read_operand(
     // that call only: the look-ahead did not read the ends of the calls after it.
     let page_size = if scanned.is_some() { 1 } else { count };
     let (page, next) = reads.page(operand, &start, None, page_size).await?;
+    // The resume points come from the whole page, so that the revision that `next` holds and the
+    // entries that set revisions describe the same entries, also those after the end.
+    let resume = resume_starts(&start, &page, next.as_ref());
     let page = page
         .into_iter()
         .filter(|(index, _)| counts(index, end))
@@ -712,7 +715,6 @@ async fn read_operand(
             reads.entry(operand, index).await
         })
         .await?;
-    let resume = resume_starts(&start, &page, next.as_ref());
     let starts = items
         .iter()
         .map(|item| resume[&item.oplog_index].clone())
@@ -811,6 +813,7 @@ mod tests {
         AccountAuthentication, Pair, PublicAccountPrincipal, PublicCaller, PublicPrincipal,
     };
     use golem_common::model::card::{PublicInvocationWalletPin, WalletVersionToken};
+    use golem_common::model::component::ComponentRevision;
     use golem_common::model::invocation_context::TraceId;
     use golem_common::model::oplog::public_oplog_entry::*;
     use golem_common::model::oplog::{
@@ -1501,6 +1504,22 @@ mod tests {
             if matches!(start, PageStart::From(_)) {
                 self.from_reads += 1;
             }
+            // The component revision before the entry at `index`: the last that an entry before
+            // it set.
+            let revision_at = |index: usize| {
+                oplog[..index - 1]
+                    .iter()
+                    .rev()
+                    .find_map(sets_revision)
+                    .unwrap_or(0)
+            };
+            if let PageStart::Cursor(cursor) = start
+                && (cursor.next_oplog_index as usize) <= oplog.len()
+                && cursor.current_component_revision
+                    != revision_at(cursor.next_oplog_index as usize)
+            {
+                bail!("the cursor {cursor} has the wrong component revision");
+            }
             let mut at = match start {
                 PageStart::Cursor(cursor) => cursor.next_oplog_index as usize,
                 PageStart::From(index) => index.as_u64() as usize,
@@ -1520,7 +1539,7 @@ mod tests {
             self.read += entries.len();
             let next = (at <= oplog.len()).then(|| OplogCursor {
                 next_oplog_index: at as u64,
-                current_component_revision: 0,
+                current_component_revision: revision_at(at),
                 query_hash: String::new(),
             });
             Ok((entries, next))
@@ -1814,6 +1833,105 @@ mod tests {
             diff.err().map(|error| error.to_string()).as_deref(),
             Some("denied")
         );
+    }
+
+    fn update(index: u64, revision: u64) -> PublicOplogEntry {
+        PublicOplogEntry::SuccessfulUpdate(SuccessfulUpdateParams {
+            timestamp: Timestamp::from(index * 1000),
+            target_revision: ComponentRevision::new(revision).unwrap(),
+            new_component_size: 0,
+            new_active_plugins: Default::default(),
+            snapshot_assisted_details: None,
+            bootstrap: None,
+        })
+    }
+
+    fn revert(index: u64, revision: u64) -> PublicOplogEntry {
+        PublicOplogEntry::Revert(RevertParams {
+            timestamp: Timestamp::from(index * 1000),
+            dropped_region: golem_common::model::regions::OplogRegion {
+                start: at(1),
+                end: at(1),
+            },
+            restored_revision: ComponentRevision::new(revision).unwrap(),
+            requester: caller(1),
+        })
+    }
+
+    /// A page that resumes at an item reads it with the component revision at the item: the
+    /// revision of the entries before it, not of an update or a revert after the last entry
+    /// that counts, which the agent added after the operand ended.
+    #[test]
+    async fn an_item_resumes_with_its_own_component_revision() {
+        let send = "http::client::send";
+        let mut held = vec![item(0xa, "1"), start(2, send, "r", None).1];
+        held.extend(items(&["x"; 12]));
+        held.push(end(15, 2, "done").1);
+        for (name, changes) in [("update", update(3, 2)), ("revert", revert(3, 3))] {
+            let mut oplogs = FakeOplogs::new(vec![(1, items(&["1", "2"])), (2, held.clone())]);
+
+            let diff = follow(
+                &mut oplogs,
+                &agent_operand(1),
+                &agent_operand(2),
+                |_| 3,
+                |page, oplogs| {
+                    if page == 1 {
+                        let a = oplogs.oplogs.get_mut(&AgentId(Uuid::from_u128(1))).unwrap();
+                        a.extend([changes.clone(), item(0xa, "4"), item(0xa, "5")]);
+                    }
+                },
+            )
+            .await;
+
+            let (common, pairs) = result(&diff.unwrap_or_else(|error| panic!("{name}: {error}")));
+            assert_eq!(common, 1, "{name}");
+            let a = pairs
+                .iter()
+                .map(|pair| pair.a.as_ref().map(|a| a.oplog_index))
+                .collect::<Vec<_>>();
+            let mut expected = vec![None; 13];
+            expected[0] = Some(at(2));
+            assert_eq!(a, expected, "{name}: the operand ended at its second item");
+        }
+    }
+
+    /// The resume points of a page from a cursor follow the revisions that its entries set.
+    #[test]
+    fn resume_points_follow_the_revisions_of_the_page() {
+        let page = vec![
+            (at(5), item(0xa, "x")),
+            (at(6), update(6, 2)),
+            (at(7), item(0xa, "y")),
+        ];
+        let resume = |revision| {
+            resume_starts(
+                &PageStart::Cursor(cursor_at(5)),
+                &page,
+                Some(&OplogCursor {
+                    next_oplog_index: 8,
+                    current_component_revision: revision,
+                    query_hash: String::new(),
+                }),
+            )
+        };
+        let starts = resume(2);
+        let revision = |index: u64| match &starts[&at(index)] {
+            PageStart::Cursor(cursor) => cursor.current_component_revision,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((revision(5), revision(6), revision(7)), (0, 0, 2));
+
+        let from = resume_starts(&PageStart::From(at(5)), &page, None);
+        assert_eq!(
+            from[&at(7)],
+            PageStart::Cursor(OplogCursor {
+                next_oplog_index: 7,
+                current_component_revision: 2,
+                query_hash: String::new(),
+            })
+        );
+        assert_eq!(from[&at(5)], PageStart::From(at(5)));
     }
 
     /// A cursor goes on where the previous page ended, also when the next page has another size.
