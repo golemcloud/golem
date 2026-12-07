@@ -30,6 +30,7 @@ use golem_common::schema::SchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand, RpcError};
+use golem_worker_executor::services::rpc_waiters::RpcWaiter;
 use golem_worker_executor::worker::target::ResolvedTarget;
 use std::sync::Arc;
 
@@ -50,6 +51,14 @@ pub trait RpcDecorator: Send + Sync + 'static {
         Self: Sized,
     {
         Arc::new(move |inner| Arc::new(DecoratedRpc::new(self.clone(), inner)))
+    }
+
+    async fn wake_waiter(
+        &self,
+        inner: &dyn Rpc,
+        waiter: &RpcWaiter,
+    ) -> Result<(), WorkerExecutorError> {
+        inner.wake_waiter(waiter).await
     }
 
     async fn invocation_handle(
@@ -251,6 +260,10 @@ impl<D> std::ops::Deref for DecoratedRpc<D> {
 
 #[async_trait]
 impl<D: RpcDecorator> Rpc for DecoratedRpc<D> {
+    async fn wake_waiter(&self, waiter: &RpcWaiter) -> Result<(), WorkerExecutorError> {
+        self.decorator.wake_waiter(&*self.inner, waiter).await
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &OwnedInvocationId,

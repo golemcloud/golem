@@ -110,6 +110,7 @@ export type SnapshotParameters = OplogTypes.SnapshotParameters;
 export type SnapshotConfirmedParameters = OplogTypes.SnapshotConfirmedParameters;
 export type SpanClosedParameters = OplogTypes.SpanClosedParameters;
 export type FilesystemOrderingPointParameters = OplogTypes.FilesystemOrderingPointParameters;
+export type RpcWaitersWokenParameters = OplogTypes.RpcWaitersWokenParameters;
 export type Timestamp = OplogTypes.Timestamp;
 export type PublicAgentEntityKind = OplogTypes.PublicAgentEntityKind;
 export type PublicAgentEntity = OplogTypes.PublicAgentEntity;
@@ -187,6 +188,14 @@ export type OplogProcessorCheckpointParameters = {
   lastBatchStart: OplogIndex;
 };
 
+export type RpcWaiterRegisteredParameters = {
+  timestamp: Datetime;
+  invocationId: Uuid;
+  waiterAgentId: AgentId;
+  waiterEnvironmentId: EnvironmentId;
+  waiterFingerprint: Uuid;
+};
+
 export type PublicOplogEntry =
   | { tag: 'create'; val: CreateParameters }
   | { tag: 'start'; val: StartParameters }
@@ -225,6 +234,8 @@ export type PublicOplogEntry =
   | { tag: 'span-closed'; val: SpanClosedParameters }
   | { tag: 'filesystem-ordering-point'; val: FilesystemOrderingPointParameters }
   | { tag: 'secret-stand-in-created'; val: SecretStandInCreatedParameters }
+  | { tag: 'rpc-waiter-registered'; val: RpcWaiterRegisteredParameters }
+  | { tag: 'rpc-waiters-woken'; val: RpcWaitersWokenParameters }
   | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters };
 
 /** A public oplog entry with what executed it: the agent itself, or an entity inside it. */
@@ -258,6 +269,15 @@ function wrapPublicOplogEntry(raw: RawPublicOplogEntry): PublicOplogEntry {
         val: {
           ...raw.val,
           targetAgentId: wrapAgentId(raw.val.targetAgentId),
+        },
+      };
+    case 'rpc-waiter-registered':
+      return {
+        tag: 'rpc-waiter-registered',
+        val: {
+          ...raw.val,
+          waiterAgentId: wrapAgentId(raw.val.waiterAgentId),
+          waiterEnvironmentId: EnvironmentId.from(raw.val.waiterEnvironmentId),
         },
       };
     default:

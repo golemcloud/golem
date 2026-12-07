@@ -47,6 +47,7 @@ use fields::calculate_pending_invocations;
 use fields::calculate_plugin_status;
 use fields::calculate_received_card_transfers;
 use fields::calculate_revoked_cards;
+use fields::calculate_rpc_waiters;
 use fields::calculate_source_card_transfers;
 use fields::calculate_total_linear_memory_size;
 use fields::calculate_update_fields;
@@ -442,6 +443,9 @@ fn update_status_with_precomputed_regions(
 
     let revoked_cards = calculate_revoked_cards(last_known.revoked_cards, &new_entries);
 
+    let rpc_waiters =
+        calculate_rpc_waiters(last_known.rpc_waiters, &invocation_results, &new_entries);
+
     let (active_plugins, oplog_processor_checkpoints) = calculate_plugin_status(
         last_known.active_plugins,
         last_known.oplog_processor_checkpoints,
@@ -465,7 +469,14 @@ fn update_status_with_precomputed_regions(
         state_oplog_idx: new_entries
             .iter()
             .rev()
-            .find(|(_, entry)| !matches!(entry, OplogEntry::AgentInvocationSettled { .. }))
+            .find(|(_, entry)| {
+                !matches!(
+                    entry,
+                    OplogEntry::AgentInvocationSettled { .. }
+                        | OplogEntry::RpcWaiterRegistered { .. }
+                        | OplogEntry::RpcWaitersWoken { .. }
+                )
+            })
             .map(|(index, _)| *index)
             .unwrap_or(last_known.state_oplog_idx),
         status,
@@ -493,6 +504,7 @@ fn update_status_with_precomputed_regions(
         never_live,
         pending_durable_stream_cancellations,
         running: requests.running,
+        rpc_waiters,
         withdrawn_again: requests.withdrawn_again,
         component_revision,
         component_size,

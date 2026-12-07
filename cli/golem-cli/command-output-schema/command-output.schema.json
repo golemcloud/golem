@@ -7953,6 +7953,8 @@
         { "$ref": "#/definitions/PublicOplogEntrySnapshot" },
         { "$ref": "#/definitions/PublicOplogEntrySnapshotConfirmed" },
         { "$ref": "#/definitions/PublicOplogEntrySpanClosed" },
+        { "$ref": "#/definitions/PublicOplogEntryRpcWaiterRegistered" },
+        { "$ref": "#/definitions/PublicOplogEntryRpcWaitersWoken" },
         { "$ref": "#/definitions/PublicOplogEntryOplogProcessorCheckpoint" },
         { "$ref": "#/definitions/PublicOplogEntrySecretStandInCreated" },
         { "$ref": "#/definitions/PublicOplogEntrySetRetryPolicy" },
@@ -8379,6 +8381,18 @@
       "type": "object",
       "required": ["type", "timestamp", "resourceStartIndex", "spanFinished"],
       "properties": { "type": { "const": "SpanClosed" }, "timestamp": { "type": "string" }, "resourceStartIndex": { "type": ["integer", "null"], "minimum": 0 }, "spanFinished": { "$ref": "#/definitions/PublicSpanFinished" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryRpcWaiterRegistered": {
+      "type": "object",
+      "required": ["type", "timestamp", "invocationId", "waiterAgentId", "waiterEnvironmentId", "waiterFingerprint"],
+      "properties": { "type": { "const": "RpcWaiterRegistered" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" }, "waiterAgentId": { "$ref": "#/definitions/AgentId" }, "waiterEnvironmentId": { "type": "string" }, "waiterFingerprint": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryRpcWaitersWoken": {
+      "type": "object",
+      "required": ["type", "timestamp", "invocationId"],
+      "properties": { "type": { "const": "RpcWaitersWoken" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" } },
       "additionalProperties": false
     },
     "PublicOplogEntryOplogProcessorCheckpoint": {

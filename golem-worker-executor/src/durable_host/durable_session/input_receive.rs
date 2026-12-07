@@ -231,9 +231,14 @@ impl DurableReadWait {
                 && let Some(activity) = self.activity.get()
                 && let Some(wait) = match wake {
                     SourceWaitWake::OnInput => self.runtime.promise(*activity),
-                    SourceWaitWake::Recheck => {
-                        self.runtime.rpc_wait(*activity, self.grace, self.recheck)
-                    }
+                    SourceWaitWake::Recheck => self.runtime.rpc_wait(
+                        *activity,
+                        self.grace,
+                        crate::worker::suspension::RpcWaitResume::After {
+                            resume_after: self.recheck,
+                            target: None,
+                        },
+                    ),
                 }
             {
                 let source = source.take().unwrap();

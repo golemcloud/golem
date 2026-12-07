@@ -1,6 +1,7 @@
 use super::*;
 use golem_common::base_model::oplog::QueuedCardEventTransfer;
 use golem_common::model::InvocationId;
+use golem_common::model::agent::RpcWaiter;
 use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
     SourceCardTransferStarted, SourceCardTransferState, StoredCard,
@@ -604,6 +605,52 @@ pub(super) fn calculate_update_fields(
                 steps.get(oplog_idx).unwrap_or(&UpdateStep::Unchanged),
             )
         })
+}
+
+/// The waiters after `entries`. A registration is added unless the waiter is already there, or
+/// `invocation_results`, the results after `entries`, still hold a result position of the
+/// invocation before it; `RpcWaitersWoken` removes the invocation's waiters. Results that the
+/// membership no longer holds are not checked, so a registration after an old result can stay
+/// until the start of the agent wakes the waiters of the invocations that have a result.
+///
+/// Deleted regions do not apply: a registration is not agent state but another agent's wait, and a
+/// revert that drops the result lets a new result come, whose waiters must still be woken.
+pub(super) fn calculate_rpc_waiters(
+    mut rpc_waiters: HashMap<InvocationId, Vec<RpcWaiter>>,
+    invocation_results: &InvocationResultMembership,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+) -> HashMap<InvocationId, Vec<RpcWaiter>> {
+    for (index, entry) in entries {
+        match entry {
+            OplogEntry::RpcWaiterRegistered {
+                invocation_id,
+                waiter_agent_id,
+                waiter_environment_id,
+                waiter_fingerprint,
+                ..
+            } => {
+                if invocation_results
+                    .get(invocation_id)
+                    .is_some_and(|terminal| terminal < index)
+                {
+                    continue;
+                }
+                let waiter = RpcWaiter {
+                    owned_agent_id: OwnedAgentId::new(*waiter_environment_id, waiter_agent_id),
+                    fingerprint: *waiter_fingerprint,
+                };
+                let waiters = rpc_waiters.entry(*invocation_id).or_default();
+                if !waiters.contains(&waiter) {
+                    waiters.push(waiter);
+                }
+            }
+            OplogEntry::RpcWaitersWoken { invocation_id, .. } => {
+                rpc_waiters.remove(invocation_id);
+            }
+            _ => {}
+        }
+    }
+    rpc_waiters
 }
 
 pub(super) fn calculate_invocation_results(

@@ -1216,7 +1216,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                             %agent_id,
                             "Invocation queue loop notifying parent about being stopped"
                         );
-                        self.stop_closed(None, None, resident_work_disposition(post_unload_reason))
+                        self.stop_suspended(ts, resident_work_disposition(post_unload_reason))
                             .await;
                         break;
                     }
@@ -1319,7 +1319,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                                 Self::defer_wakeup(&mut deferred_wakeups, command);
                                                 continue 'outer;
                                             }
-                                            self.stop_closed(None, None, resident_work_disposition(interrupt.unload_request.reason)).await;
+                                            self.stop_suspended(timestamp, resident_work_disposition(interrupt.unload_request.reason)).await;
                                             break 'outer;
                                         }
                                         RetryDecision::Delayed(_) | RetryDecision::ReacquirePermits => {
