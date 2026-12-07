@@ -316,8 +316,10 @@ pub async fn get_public_oplog_page(
 }
 
 /// Reads one oplog entry in full. `component_revision` is the revision to decode the entry with,
-/// as an oplog page reports it for an omitted entry. The read serves the `Create` entry at index 1
-/// also when it is below the retained start; any other entry below the start is expired.
+/// as an oplog page reports it for an omitted entry; without it, the reader scans the retained
+/// oplog up to the entry to find the revision, after it checked the index. The read serves the
+/// `Create` entry at index 1 also when it is below the retained start; any other entry below the
+/// start is expired.
 pub async fn get_public_oplog_entry(
     components: Arc<dyn ComponentService>,
     oplog_service: Arc<dyn OplogService>,
@@ -327,7 +329,7 @@ pub async fn get_public_oplog_entry(
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     oplog_index: OplogIndex,
-    component_revision: ComponentRevision,
+    component_revision: Option<ComponentRevision>,
     claims: ClaimVisibility,
 ) -> Result<PublicOplogEntryWithIndex, WorkerExecutorError> {
     let last_index = oplog_service
@@ -340,6 +342,19 @@ pub async fn get_public_oplog_entry(
     }
     let retention = oplog_service.retention(owned_agent_id, agent_mode).await?;
     retention.check_agent_read(&owned_agent_id.agent_id, oplog_index, 1)?;
+    let component_revision = match component_revision {
+        Some(component_revision) => component_revision,
+        None => {
+            find_component_revision_at(
+                oplog_service.clone(),
+                owned_agent_id,
+                agent_mode,
+                retention,
+                oplog_index,
+            )
+            .await?
+        }
+    };
     let (chunk, _) = read_public_oplog_range(
         components,
         oplog_service,
@@ -1454,7 +1469,7 @@ mod read_error_tests {
             OwnerKind::ComponentAgent,
             None,
             OplogIndex::from_u64(6),
-            ComponentRevision::INITIAL,
+            Some(ComponentRevision::INITIAL),
             ClaimVisibility::Hidden,
         )
         .await

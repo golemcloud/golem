@@ -3965,7 +3965,7 @@ async fn oplog_pages_omit_entries_larger_than_the_entry_limit() {
             OwnerKind::ComponentAgent,
             None,
             omitted.oplog_index,
-            omitted.component_revision,
+            Some(omitted.component_revision),
             ClaimVisibility::Hidden,
         )
         .await
@@ -3992,7 +3992,7 @@ async fn oplog_pages_omit_entries_larger_than_the_entry_limit() {
         OwnerKind::ComponentAgent,
         None,
         snapshot_index,
-        page_revision,
+        None,
         ClaimVisibility::Hidden,
     )
     .await
@@ -4028,7 +4028,7 @@ async fn oplog_pages_omit_entries_larger_than_the_entry_limit() {
             OwnerKind::ComponentAgent,
             None,
             large_log_index.next(),
-            page_revision,
+            None,
             ClaimVisibility::Hidden,
         )
         .await
@@ -4791,7 +4791,7 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
                 OwnerKind::StandaloneTool,
                 None,
                 checkpoint_index,
-                ComponentRevision::new(9).unwrap(),
+                Some(ComponentRevision::new(9).unwrap()),
                 claims,
             )
             .await
@@ -5140,7 +5140,7 @@ async fn hidden_claims_do_not_make_an_oplog_entry_omitted() {
         OwnerKind::ComponentAgent,
         None,
         started_index,
-        omitted.component_revision,
+        Some(omitted.component_revision),
         ClaimVisibility::Shown,
     )
     .await
@@ -6284,7 +6284,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
             OwnerKind::ComponentAgent,
             None,
             OplogIndex::from_u64(index),
-            ComponentRevision::INITIAL,
+            None,
             ClaimVisibility::Hidden,
         )
     };
@@ -7134,7 +7134,7 @@ async fn a_read_from_index_0_of_a_full_oplog_starts_at_index_1() {
         OwnerKind::ComponentAgent,
         None,
         OplogIndex::NONE,
-        ComponentRevision::INITIAL,
+        None,
         ClaimVisibility::Hidden,
     )
     .await;

@@ -3895,6 +3895,68 @@ pub async fn copy_agent_oplog_to(
     Ok(())
 }
 
+/// Replaces the stored bytes of the entry at `index` in the primary oplog of the durable agent with
+/// bytes that do not decode as an oplog entry. Every other entry keeps its bytes. Call it while no
+/// executor runs.
+pub async fn corrupt_primary_oplog_entry(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+    index: OplogIndex,
+) -> anyhow::Result<()> {
+    let storage = sqlite_indexed_storage(deps, context).await?;
+    let namespace = IndexedStorageNamespace::OpLog {
+        owned_agent_id: owned_agent_id.clone(),
+        agent_mode: AgentMode::Durable,
+    };
+    let key = owned_agent_id.storage_key();
+    let prefix = storage
+        .read(
+            "oplog",
+            "test_read",
+            "entry",
+            namespace.clone(),
+            &key,
+            OplogIndex::INITIAL.as_u64(),
+            index.as_u64(),
+        )
+        .await?;
+    anyhow::ensure!(
+        prefix.last().map(|(id, _)| *id) == Some(index.as_u64()),
+        "the primary oplog of {owned_agent_id} has no entry at {index}"
+    );
+    storage
+        .drop_prefix(
+            "oplog",
+            "test_corrupt",
+            namespace.clone(),
+            &key,
+            index.as_u64(),
+            None,
+        )
+        .await?;
+    for (id, value) in prefix {
+        let value = if id == index.as_u64() {
+            vec![0xff; 8]
+        } else {
+            value
+        };
+        storage
+            .append(
+                "oplog",
+                "test_corrupt",
+                "entry",
+                namespace.clone(),
+                &key,
+                id,
+                value,
+                None,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 /// The entries from `first` to `last`, both included, that the primary oplog of the durable agent
 /// holds in storage. The read goes through no executor and no retention layer, so it also reads
 /// the entries below the retained start.
