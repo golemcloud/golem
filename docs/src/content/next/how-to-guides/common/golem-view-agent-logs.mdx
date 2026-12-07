@@ -92,7 +92,7 @@ golem agent stream <AGENT_ID> --stream-no-timestamp --stream-no-log-level --logs
 
 ## `agent log` — Read an Agent's Recorded Output
 
-The oplog records the agent's stdout, stderr, and log channels. `agent log` reads this recorded output from the start of the oplog that the server still keeps, in the order the agent wrote it, and exits. The read does not load the agent, so it also works for an agent that is unloaded or failed, and it shows the output from before an unload, which `agent stream` no longer has.
+The oplog records the agent's stdout, stderr, and log channels. `agent log` reads this recorded output from the start of the oplog that the server still keeps, and exits. The read does not load the agent, so it also works for an agent that is unloaded or failed, and it shows the output from before an unload, which `agent stream` no longer has.
 
 ```shell
 golem agent log <AGENT_ID>
