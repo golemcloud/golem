@@ -1505,13 +1505,18 @@ mod tests {
                 self.from_reads += 1;
             }
             // The component revision before the entry at `index`: the last that an entry before
-            // it set.
+            // it set. It does not use `sets_revision`, so that the tests check that function.
             let revision_at = |index: usize| {
                 oplog[..index - 1]
                     .iter()
                     .rev()
-                    .find_map(sets_revision)
-                    .unwrap_or(0)
+                    .find_map(|entry| match entry {
+                        PublicOplogEntry::Create(params) => Some(params.component_revision),
+                        PublicOplogEntry::SuccessfulUpdate(params) => Some(params.target_revision),
+                        PublicOplogEntry::Revert(params) => Some(params.restored_revision),
+                        _ => None,
+                    })
+                    .map_or(0, u64::from)
             };
             if let PageStart::Cursor(cursor) = start
                 && (cursor.next_oplog_index as usize) <= oplog.len()
