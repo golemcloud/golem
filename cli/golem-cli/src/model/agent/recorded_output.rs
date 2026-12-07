@@ -203,20 +203,26 @@ impl AgentLogText {
                 entry.message.clone(),
                 invocation_id,
             ))],
-            AgentLogEntryKind::Omitted => vec![(
-                golem_common::model::LogLevel::Warn,
-                AgentStreamEvent::log(
-                    timestamp,
-                    "OMITTED",
-                    String::new(),
-                    format!(
-                        "The entry at oplog index {index} has {size} bytes, more than an oplog page holds; read it with `golem agent oplog --from {index}`",
-                        index = entry.oplog_index,
-                        size = entry.size.unwrap_or_default(),
+            AgentLogEntryKind::Omitted => {
+                // The omitted entry can hold the rest of a pending line, so the pending lines end
+                // before it and no line joins the text on both sides of it.
+                let mut lines = self.finish_lines();
+                lines.push((
+                    golem_common::model::LogLevel::Warn,
+                    AgentStreamEvent::log(
+                        timestamp,
+                        "OMITTED",
+                        String::new(),
+                        format!(
+                            "The entry at oplog index {index} has {size} bytes, more than an oplog page holds; read it with `golem agent oplog --from {index}`",
+                            index = entry.oplog_index,
+                            size = entry.size.unwrap_or_default(),
+                        ),
+                        None,
                     ),
-                    None,
-                ),
-            )],
+                ));
+                lines
+            }
         }
     }
 
@@ -430,6 +436,53 @@ mod tests {
             shown(text.finish_lines()),
             vec![("oops".to_string(), label(&b))],
             "the end of the read shows the line that no write completed"
+        );
+    }
+
+    #[test]
+    fn an_omitted_entry_ends_the_pending_lines() {
+        let a = InvocationId(uuid::Uuid::new_v4());
+        let entry = |kind, message: &str| AgentLogEntryView {
+            oplog_index: 1,
+            timestamp: Timestamp::now_utc(),
+            kind,
+            invocation_id: (kind != AgentLogEntryKind::Omitted).then_some(a),
+            level: String::new(),
+            context: String::new(),
+            message: message.to_string(),
+            size: (kind == AgentLogEntryKind::Omitted).then_some(1_000_000),
+        };
+        let mut text = AgentLogText::new(None);
+        let mut shown = Vec::new();
+        for (kind, message) in [
+            (AgentLogEntryKind::Stdout, "hel"),
+            (AgentLogEntryKind::Stderr, "err"),
+            (AgentLogEntryKind::Omitted, ""),
+            (AgentLogEntryKind::Stdout, "lo\n"),
+        ] {
+            shown.extend(
+                text.lines(&entry(kind, message))
+                    .into_iter()
+                    .map(|(_, event)| {
+                        let message = if event.level == "OMITTED" {
+                            String::new()
+                        } else {
+                            event.message
+                        };
+                        (event.level, message)
+                    }),
+            );
+        }
+        assert_eq!(
+            shown,
+            [
+                ("STDOUT", "hel"),
+                ("STDERR", "err"),
+                ("OMITTED", ""),
+                ("STDOUT", "lo")
+            ]
+            .map(|(level, message)| (level.to_string(), message.to_string())),
+            "the text before the omitted entry does not join the text after it"
         );
     }
 }
