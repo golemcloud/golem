@@ -569,7 +569,7 @@ func TestAnAwaitedCallResolvesItsScopeCardBeforeItsInput(t *testing.T) {
 		"the call's own card":       {plain, perCall, perCall.sst.h},
 		"the call's card over both": {scoped, m.WithScopeCard(perCall).card, perCall.sst.h},
 	} {
-		_, got, err := m.awaitedCallArgs(tc.c, Unit{}, tc.scope)
+		_, got, err := m.awaitedCallArgs(&engine.ValBuilder{}, tc.c, Unit{}, tc.scope)
 		if err != nil || got.IsSome() != (tc.want != nil) || got.IsSome() && got.Some() != tc.want {
 			t.Errorf("%s: the call carried %v, %v", name, got, err)
 		}
@@ -579,7 +579,7 @@ func TestAnAwaitedCallResolvesItsScopeCardBeforeItsInput(t *testing.T) {
 	byDefault.Release()
 	inMethod := MethodDef[scopeTestID, scopeCallIn, Unit]{name: "m"}
 	mustPanicMoved(t, "a call with a released scope card", func() {
-		_, _, _ = inMethod.awaitedCallArgs(scoped, scopeCallIn{First: arg, Second: f.card(6, 6)}, ScopeCard{})
+		_, _, _ = inMethod.awaitedCallArgs(&engine.ValBuilder{}, scoped, scopeCallIn{First: arg, Second: f.card(6, 6)}, ScopeCard{})
 	})
 	if arg.st.h == nil {
 		t.Error("a call refused for its scope card moved an input card")
@@ -607,7 +607,7 @@ func TestAFailedEncodeGivesTheMovedCardsBack(t *testing.T) {
 	first, second := f.card(1, 1), f.card(2, 2)
 	second.Release()
 	m := MethodDef[scopeTestID, scopeCallIn, Unit]{name: "m"}
-	if _, err := m.encodeInput("target", scopeCallIn{First: first, Second: second}); err == nil || !strings.Contains(err.Error(), ErrPermissionCardMoved.Error()) {
+	if _, err := m.encodeInput(&engine.ValBuilder{}, "target", scopeCallIn{First: first, Second: second}); err == nil || !strings.Contains(err.Error(), ErrPermissionCardMoved.Error()) {
 		t.Fatalf("encoding a moved card gave %v", err)
 	}
 	if first.st.h == nil {

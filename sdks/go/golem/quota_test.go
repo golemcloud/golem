@@ -37,6 +37,18 @@ func TestAQuotaTokenMovesWhenSent(t *testing.T) {
 	in := BudgetIn{Name: "llm", Token: QuotaToken{st: &quotaTokenState{h: h}}}
 	sender := in.Token
 
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the same quota token was sent twice")
+			}
+		}()
+		EncodeTypedValue(struct{ First, Second QuotaToken }{sender, sender})
+	}()
+	if sender.handle() != h {
+		t.Fatal("a failed encode consumed the quota token")
+	}
+
 	got := roundTrip(t, in)
 	if got.Name != "llm" || got.Token.st == nil || got.Token.st.h != h {
 		t.Fatalf("the receiver got %+v", got)

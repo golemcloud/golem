@@ -122,6 +122,7 @@ func compileQuotaToken(c *engine.Codec) {
 		}
 		h := t.st.h
 		t.st.h = nil
+		b.Moved(func() { t.st.h = h })
 		return b.Push(types.MakeSchemaValueNodeQuotaTokenHandle(h))
 	}
 	c.Decode = func(d *engine.Decoder, dst reflect.Value, idx int32) error {

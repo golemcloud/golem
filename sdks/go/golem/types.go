@@ -125,7 +125,7 @@ type Secret[T any] struct {
 	// on. Config materialization (secretBindPath) or decoding installs them; a
 	// zero-value Secret has neither.
 	read   func() (T, error)
-	take   func() (*types.Secret, error)
+	take   func() (*types.Secret, func(), error)
 	borrow func() (*types.Secret, func(), error)
 }
 
@@ -176,16 +176,16 @@ type secretBinder interface{ secretBindPath(path []string) }
 // secretTaker and secretAdopter move a secret handle across the codec, which
 // does not know the inner type.
 type secretTaker interface {
-	secretTake() (*types.Secret, error)
+	secretTake() (*types.Secret, func(), error)
 }
 
 type secretAdopter interface{ secretAdopt(h *types.Secret) }
 
 func (s Secret[T]) secretElem() reflect.Type { return reflect.TypeFor[T]() }
 
-func (s Secret[T]) secretTake() (*types.Secret, error) {
+func (s Secret[T]) secretTake() (*types.Secret, func(), error) {
 	if s.take == nil {
-		return nil, fmt.Errorf("golem: Secret has no source; obtain it from the agent's config")
+		return nil, nil, fmt.Errorf("golem: Secret has no source; obtain it from the agent's config")
 	}
 	return s.take()
 }

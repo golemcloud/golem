@@ -63,6 +63,9 @@ fn generate(wit: &Path, output: &Path) -> Result<()> {
         export_pkg_name: Some("github.com/golemcloud/golem/sdks/go/golem/internal/exports".into()),
         format: wit_bindgen_go::Format::False,
         outline_memory: true,
+        cancellable_imports: vec![
+            "golem:agent/host@2.0.0#[method]wasm-rpc.invoke-and-await".into(),
+        ],
         ..Default::default()
     }
     .build()
@@ -158,6 +161,15 @@ mod tests {
                 .eq(runtime.split_whitespace())),
             "the guest module must require the generator runtime: {runtime}"
         );
+        let fork = go_mod
+            .lines()
+            .find_map(|line| line.strip_prefix("replace go.bytecodealliance.org/pkg => "))
+            .unwrap();
+        let versions = include_str!("../../../cli/golem-cli/src/versions.rs")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(versions.contains(&format!("pub const GO_PKG_FORK: &str = \"{fork}\";")));
     }
 
     // golem-cli's stale-binding check expects the same record for the same tree.
@@ -215,14 +227,17 @@ mod tests {
         fs::write(exports.join("exports.go"), "hand-written exports").unwrap();
         fs::write(
             wit.join("test.wit"),
-            "package test:bindings; interface api { record item { label: string, value: u32 } echo: func(values: list<item>) -> list<item>; } world test { import api; export api; }",
+            "package golem:agent@2.0.0; interface host { record item { label: string, value: u32 } resource wasm-rpc { invoke-and-await: async func(values: list<item>) -> list<item>; other: async func(); } } interface api { use host.{item}; echo: func(values: list<item>) -> list<item>; } world test { import host; export api; }",
         )
         .unwrap();
         generate(&wit, &output).unwrap();
-        let binding = output.join("test_bindings_api/wit_bindings.go");
+        let binding = output.join("golem_agent_host/wit_bindings.go");
         let before = fs::read(&binding).unwrap();
         let text = String::from_utf8_lossy(&before);
         assert!(text.contains("//go:noinline"));
+        assert!(text.contains("InvokeAndAwaitWithContext("));
+        assert!(text.contains("witAsync.SubtaskWaitContext("));
+        assert!(!text.contains("OtherWithContext("));
         let glue = fs::read_to_string(output.join("wit_exports/wit_exports.go")).unwrap();
         assert!(glue.contains("github.com/golemcloud/golem/sdks/go/golem/internal/wit"));
         assert!(glue.contains("github.com/golemcloud/golem/sdks/go/golem/internal/exports"));
@@ -230,7 +245,7 @@ mod tests {
         generate(&wit, &output).unwrap();
         assert_eq!(fs::read(&binding).unwrap(), before);
         assert!(!output.join("stale.go").exists());
-        assert!(!output.join("export_test_bindings_api").exists());
+        assert!(!output.join("export_golem_agent_api").exists());
         assert_eq!(
             fs::read_to_string(exports.join("exports.go")).unwrap(),
             "hand-written exports"

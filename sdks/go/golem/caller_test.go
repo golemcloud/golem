@@ -218,7 +218,7 @@ func TestAContextReadsItsCallerLazily(t *testing.T) {
 	}
 	t.Cleanup(func() { currentCaller = prev })
 	read, _ := lazyCaller()
-	ctx := &Context[liveState]{caller: read}
+	ctx := &Context[liveState]{InvocationContext: &InvocationContext{caller: read}}
 	if reads != 0 {
 		t.Fatal("the host was read before the caller was used")
 	}

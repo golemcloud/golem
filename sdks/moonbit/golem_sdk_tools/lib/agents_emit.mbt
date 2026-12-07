@@ -459,6 +459,7 @@ fn emit_raw_agent(buf : StringBuilder, agent : AgentInfo) -> Unit {
   buf.write_string(
     "    @common.AgentError::Cancelled => Err(@common.AgentError::Cancelled)\n",
   )
+  buf.write_string("    e => raise e\n")
   buf.write_string("  }\n")
   buf.write_string("}\n\n")
 }

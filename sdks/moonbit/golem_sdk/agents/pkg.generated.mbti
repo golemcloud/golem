@@ -209,6 +209,10 @@ pub using @caller {type AgentPrincipal}
 
 pub using @caller {type Caller}
 
+pub using @caller {type CancelSignal}
+
+pub using @caller {type Cancelled}
+
 pub using @caller {type InvocationContext}
 
 pub using @caller {type Principal}

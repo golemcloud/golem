@@ -113,6 +113,23 @@ pub fn MyAgent::who_am_i(
 
 `ctx.caller().original` is the principal that started the call chain (for example the signed-in user), and `ctx.caller().immediate` is the principal that made this call. A `Principal` or `Caller` is a live value: it cannot appear in a method, constructor or tool signature or inside a value type, and the build fails with a message that points to `ctx.caller()`. To keep an identity as data, store `ctx.caller().original.principal_ref()`, a `PrincipalRef`: an issuer and a subject that grant nothing by themselves. Compare it with `equals_ref`. `PrincipalRef::parse` reads the text form `("<issuer>","<subject>")`.
 
+## Cooperative cancellation
+
+`ctx.signal()` gives the invocation's cancellation signal. A request does not interrupt a task. Call `signal.check()` to raise `@agents.Cancelled` when a request is recorded, or race `signal.cancelled()` with the work to stop. The latter waits for delivery at a guest quiescence boundary and returns `Cancelled`, which the method can raise. Returning normally after a request still completes normally. Raising `Cancelled` without a recorded request fails the invocation.
+
+```moonbit nocheck
+pub async fn MyAgent::wait_for_cancel(
+  self : Self,
+  ctx : @agents.InvocationContext,
+) -> Unit {
+  raise ctx.signal().cancelled()
+}
+```
+
+`signal.is_requested()` makes a recorded host read until it first returns true, then keeps that answer for every task sharing the signal. Keep the context and signal within their invocation, including producers of returned streams.
+
+Cancelling a task awaiting an agent RPC drops that call and requests cancellation of the target invocation. Cancelling a task awaiting a trigger or schedule handle's result only detaches that observer. Dropping such a handle never cancels its target. Put task-cancellation cleanup in `defer` or `errdefer`, because task cancellation bypasses ordinary `catch` clauses.
+
 ## Quick Start
 
 Golem CLI 1.6.0 includes built-in MoonBit templates for ordinary agent components, pure tool

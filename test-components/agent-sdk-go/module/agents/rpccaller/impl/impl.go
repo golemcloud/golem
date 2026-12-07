@@ -65,26 +65,26 @@ func (h *heldHandle) isCollected() bool {
 }
 
 func init() {
-	agent.Handle(rpccaller.Call, func(_ *golem.Context[state], in rpccaller.CallIn) int64 {
+	agent.Handle(rpccaller.Call, func(ctx *golem.Context[state], in rpccaller.CallIn) int64 {
 		c := ledger.Agent.Upsert(ledger.Id{Region: in.Region})
-		return ledger.Record.MustCall(c, ledger.RecordIn{Amount: in.Amount}).MustOk()
+		return ledger.Record.MustCall(ctx, c, ledger.RecordIn{Amount: in.Amount}).MustOk()
 	})
-	agent.Handle(rpccaller.AwaitRemote, func(_ *golem.Context[state], in rpccaller.AwaitRemoteIn) string {
+	agent.Handle(rpccaller.AwaitRemote, func(ctx *golem.Context[state], in rpccaller.AwaitRemoteIn) string {
 		c := promises.Agent.Upsert(promises.Id{Name: in.Name})
-		return promises.Await.MustCall(c, promises.OplogIdxIn{OplogIdx: in.OplogIdx})
+		return promises.Await.MustCall(ctx, c, promises.OplogIdxIn{OplogIdx: in.OplogIdx})
 	})
 	agent.Handle(rpccaller.AwaitRemoteTrigger, func(_ *golem.Context[state], in rpccaller.AwaitRemoteIn) string {
 		c := promises.Agent.Upsert(promises.Id{Name: in.Name})
 		inv := promises.Await.MustTrigger(c, promises.OplogIdxIn{OplogIdx: in.OplogIdx})
 		return golem.Must(inv.AwaitResult())
 	})
-	agent.Handle(rpccaller.CallParallel, func(_ *golem.Context[state], in rpccaller.CallParallelIn) []int64 {
+	agent.Handle(rpccaller.CallParallel, func(ctx *golem.Context[state], in rpccaller.CallParallelIn) []int64 {
 		totals := make([]int64, len(in.Regions))
 		var wg sync.WaitGroup
 		for i, region := range in.Regions {
 			wg.Go(func() {
 				c := ledger.Agent.Upsert(ledger.Id{Region: region})
-				totals[i] = ledger.Record.MustCall(c, ledger.RecordIn{Amount: in.Amount}).MustOk()
+				totals[i] = ledger.Record.MustCall(ctx, c, ledger.RecordIn{Amount: in.Amount}).MustOk()
 			})
 		}
 		wg.Wait()
@@ -95,7 +95,7 @@ func init() {
 		inv := ledger.Record.MustTrigger(c, ledger.RecordIn{Amount: in.Amount})
 		return golem.Must(inv.AwaitResult()).MustOk()
 	})
-	agent.Handle(rpccaller.InvocationHandles, func(_ *golem.Context[state], in rpccaller.HandlesIn) rpccaller.HandlesReport {
+	agent.Handle(rpccaller.InvocationHandles, func(ctx *golem.Context[state], in rpccaller.HandlesIn) rpccaller.HandlesReport {
 		c := counter.Agent.Upsert(counter.CounterID{Name: in.Counter})
 		var report rpccaller.HandlesReport
 
@@ -117,7 +117,7 @@ func init() {
 			report.AwaitCancelled = "unexpected:completed"
 		}
 
-		report.Value = counter.Value.MustCall(c, golem.Unit{})
+		report.Value = counter.Value.MustCall(ctx, c, golem.Unit{})
 		return report
 	})
 	agent.Handle(rpccaller.CancelRunning, func(_ *golem.Context[state], in rpccaller.AwaitRemoteIn) rpccaller.CancelRunningReport {

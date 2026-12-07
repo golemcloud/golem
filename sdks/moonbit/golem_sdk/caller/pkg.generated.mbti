@@ -14,6 +14,9 @@ pub fn holds_stream(@types.SchemaValueTree) -> Bool
 
 // Errors
 #derive(@debug.Debug)
+pub(all) suberror Cancelled
+
+#derive(@debug.Debug)
 pub suberror PrincipalRefParseError {
   PrincipalRefParseError(String)
 }
@@ -47,6 +50,13 @@ pub(all) struct Caller {
 pub fn Caller::anonymous() -> Self
 pub fn Caller::from_wit(@common.Caller) -> Self
 
+pub struct CancelSignal {
+  // private fields
+}
+pub async fn CancelSignal::cancelled(Self) -> Cancelled
+pub fn CancelSignal::check(Self) -> Unit raise Cancelled
+pub fn CancelSignal::is_requested(Self) -> Bool
+
 pub struct InvocationContext {
   // private fields
 }
@@ -56,6 +66,7 @@ pub fn InvocationContext::caller_or_ended(Self) -> Result[Caller, String]
 pub fn InvocationContext::current() -> Self
 pub fn InvocationContext::end(Self, returned_stream? : Bool) -> Unit
 pub fn InvocationContext::from_caller(Caller) -> Self
+pub fn InvocationContext::signal(Self) -> CancelSignal
 
 pub(all) enum Principal {
   User(UserPrincipal)

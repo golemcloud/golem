@@ -1122,7 +1122,7 @@ func (l *commandLayout) encode(d *definitions, args reflect.Value) (input types.
 // handler, and package the result as a self-contained typed value.
 func (d *definitions) invokeCommand(
 	e *toolEntry, commandPath []string, input types.TypedSchemaValue,
-	stdin *byteReader, outs hostOutputs, caller func() golem.Caller,
+	stdin *byteReader, outs hostOutputs, caller invocationContext,
 ) witTypes.Result[toolCommon.InvocationResult, types.ToolError] {
 	fail := witTypes.Err[toolCommon.InvocationResult, types.ToolError]
 	defer stdin.closeAfterHandler()
@@ -1147,7 +1147,7 @@ func (d *definitions) invokeCommand(
 		return fail(*terr)
 	}
 	ctx := &OutputContext{
-		Context: Context{tool: e.name, path: slices.Clone(commandPath), caller: caller}, stdout: stdout, stderr: stderr,
+		Context: Context{tool: e.name, path: slices.Clone(commandPath), invocationContext: caller}, stdout: stdout, stderr: stderr,
 	}
 	out, err := runWithOutputs(ce.label(), []*Output{stdout, stderr},
 		func() (reflect.Value, error) {

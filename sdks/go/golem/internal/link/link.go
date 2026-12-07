@@ -61,11 +61,10 @@ var (
 	TypedValue func(types.TypedSchemaValue) any
 	// TypedValueWit unwraps a golem.TypedValue.
 	TypedValueWit func(any) types.TypedSchemaValue
-	// Caller returns a function that reads the caller of the running invocation
-	// as a golem.Caller on its first call (a func() golem.Caller, as any), and a
-	// function that ends the call, after which a first read panics. A call that
-	// returned a stream ends with true: the end reads the caller for its producer.
-	Caller func() (read any, end func(returnedStream bool))
+	// InvocationContext creates the running invocation's cancellation and lazy
+	// caller scope, a *golem.InvocationContext as any. The end function closes
+	// caller bookkeeping, reading it for a returned stream's producer when true.
+	InvocationContext func() (scope any, end func(returnedStream bool))
 	// AgentError converts a host agent-error into a *golem.AgentError.
 	AgentError func(common.AgentError) error
 	// RemoteCallError converts a host rpc-error into a *golem.RemoteCallError.
@@ -105,7 +104,7 @@ type InvocationOps struct {
 	Status func() witTypes.Result[host.InvocationStatus, host.RpcError]
 	// Await waits for the invocation's result.
 	Await func() witTypes.Result[witTypes.Option[types.SchemaValueTree], host.RpcError]
-	// Cancel withdraws the invocation if it has not started.
+	// Cancel withdraws pending work or requests cancellation of running work.
 	Cancel func() witTypes.Result[bool, host.RpcError]
 }
 

@@ -23,6 +23,8 @@ const (
 	Create = oplogwit.PublicOplogEntryCreate
 	// Marks the start of a durable host call (or scope such as a batched-write).
 	Start = oplogwit.PublicOplogEntryStart
+	// Binds an awaited RPC to its exact target before dispatch.
+	AwaitedRpc = oplogwit.PublicOplogEntryAwaitedRpc
 	// Marks the successful completion of a durable host call (or scope) started by a matching `Start`.
 	End = oplogwit.PublicOplogEntryEnd
 	// Marks that a durable host call started by a matching `Start` was cancelled

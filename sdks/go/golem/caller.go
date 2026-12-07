@@ -15,6 +15,7 @@
 package golem
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -549,4 +550,45 @@ func callerOf(read func() Caller) Caller {
 		return AnonymousCaller()
 	}
 	return read()
+}
+
+// InvocationContext is the cancellation and caller scope of one invocation.
+// It implements context.Context. Done closes when the host delivers a cancel
+// request; ordinary handler return does not cancel background producers.
+// A zero or nil InvocationContext has no deadline or cancellation.
+type InvocationContext struct {
+	context.Context
+	caller func() Caller
+}
+
+func (c *InvocationContext) baseContext() context.Context {
+	if c == nil || c.Context == nil {
+		return context.Background()
+	}
+	return c.Context
+}
+
+// Deadline returns the deadline inherited from the invocation context.
+func (c *InvocationContext) Deadline() (time.Time, bool) { return c.baseContext().Deadline() }
+
+// Done closes when cancellation is delivered.
+func (c *InvocationContext) Done() <-chan struct{} { return c.baseContext().Done() }
+
+// Err returns context.Canceled after cancellation is delivered.
+func (c *InvocationContext) Err() error { return c.baseContext().Err() }
+
+// Value returns a value inherited from the invocation context.
+func (c *InvocationContext) Value(key any) any { return c.baseContext().Value(key) }
+
+// Caller says who caused the invocation. The host is asked on the first read.
+func (c *InvocationContext) Caller() Caller {
+	if c == nil {
+		return AnonymousCaller()
+	}
+	return callerOf(c.caller)
+}
+
+func newInvocationContext() (*InvocationContext, func(bool)) {
+	read, end := lazyCaller()
+	return &InvocationContext{Context: cancellationContext(), caller: read}, end
 }

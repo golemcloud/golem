@@ -15,6 +15,7 @@
 package reflection
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -270,7 +271,7 @@ func (f *fakeRPC) result() witTypes.Option[types.SchemaValueTree] {
 	return witTypes.Some(f.tree)
 }
 
-func (f *fakeRPC) call(method string, _ types.SchemaValueTree, scope witTypes.Option[*types.PermissionCard]) (witTypes.Option[types.SchemaValueTree], golem.InvocationMetadata, error) {
+func (f *fakeRPC) call(_ context.Context, method string, _ types.SchemaValueTree, scope witTypes.Option[*types.PermissionCard]) (witTypes.Option[types.SchemaValueTree], golem.InvocationMetadata, error) {
 	f.gotMethod, f.gotForm, f.scope = method, "call", scope
 	if f.err != nil {
 		return witTypes.None[types.SchemaValueTree](), golem.InvocationMetadata{}, f.err
@@ -327,7 +328,7 @@ func TestReflectedClientCallsAndDecodes(t *testing.T) {
 	rpc := &fakeRPC{tree: greetResult(t, r, "hi hi"), has: true}
 	client := &AgentClient{agentType: r, id: knownAgentID(greeterID), rpc: rpc}
 
-	got, id, err := client.Call("greet", map[string]any{"greeting": "hi", "times": 2})
+	got, id, err := client.Call(context.Background(), "greet", map[string]any{"greeting": "hi", "times": 2})
 	if err != nil {
 		t.Fatalf("Call: %v", err)
 	}
@@ -353,7 +354,7 @@ func TestReflectedClientsSendNoScopeCardUnlessOneIsAttached(t *testing.T) {
 	rpc := &fakeRPC{tree: greetResult(t, r, "hi"), has: true}
 	client := &AgentClient{agentType: r, id: knownAgentID(greeterID), rpc: rpc}
 	rpc.scope = witTypes.Some(&types.PermissionCard{})
-	if _, _, err := client.Call("greet", map[string]any{"greeting": "hi", "times": 1}); err != nil || rpc.scope.IsSome() {
+	if _, _, err := client.Call(context.Background(), "greet", map[string]any{"greeting": "hi", "times": 1}); err != nil || rpc.scope.IsSome() {
 		t.Errorf("the call sent a scope card: %v", err)
 	}
 	m, _ := r.Method("greet")
@@ -363,7 +364,7 @@ func TestReflectedClientsSendNoScopeCardUnlessOneIsAttached(t *testing.T) {
 	}
 	dynamic := &DynamicAgentClient{agentID: greeterID, rpc: rpc}
 	rpc.scope = witTypes.Some(&types.PermissionCard{})
-	if _, _, err := dynamic.Call("greet", input); err != nil || rpc.scope.IsSome() {
+	if _, _, err := dynamic.Call(context.Background(), "greet", input); err != nil || rpc.scope.IsSome() {
 		t.Errorf("the dynamic call sent a scope card: %v", err)
 	}
 
@@ -386,7 +387,7 @@ func TestReflectedClientsSendNoScopeCardUnlessOneIsAttached(t *testing.T) {
 func TestReflectedClientRejectsAnUnknownMethod(t *testing.T) {
 	r := snapshotOf(t)
 	client := &AgentClient{agentType: r, rpc: &fakeRPC{}}
-	if _, _, err := client.Call("absent", nil); err == nil || !strings.Contains(err.Error(), "has no method") {
+	if _, _, err := client.Call(context.Background(), "absent", nil); err == nil || !strings.Contains(err.Error(), "has no method") {
 		t.Errorf("error is %v", err)
 	}
 }
@@ -397,7 +398,7 @@ func TestReflectedClientRejectsAnUnknownMethod(t *testing.T) {
 func TestReflectedClientChecksOutputCardinality(t *testing.T) {
 	r := snapshotOf(t)
 	client := &AgentClient{agentType: r, rpc: &fakeRPC{has: false}}
-	_, _, err := client.Call("greet", map[string]any{"greeting": "hi", "times": 1})
+	_, _, err := client.Call(context.Background(), "greet", map[string]any{"greeting": "hi", "times": 1})
 	if err == nil || !strings.Contains(err.Error(), "declares a result") {
 		t.Errorf("error is %v", err)
 	}
@@ -413,7 +414,7 @@ func TestReflectedClientValidatesBeforeSending(t *testing.T) {
 	rpc := &fakeRPC{}
 	client := &AgentClient{agentType: r, rpc: rpc}
 	// times is an s32; a string is not one.
-	if _, _, err := client.Call("greet", map[string]any{"greeting": "hi", "times": "two"}); err == nil {
+	if _, _, err := client.Call(context.Background(), "greet", map[string]any{"greeting": "hi", "times": "two"}); err == nil {
 		t.Fatal("an invalid argument reached the target")
 	}
 	if _, err := client.Trigger("greet", map[string]any{"greeting": 1}); err == nil {
@@ -518,7 +519,7 @@ func TestDynamicAgentClientCallsWithPackedValues(t *testing.T) {
 	rpc := &fakeRPC{tree: greetResult(t, r, "hi"), has: true}
 	client := &DynamicAgentClient{agentID: greeterID, rpc: rpc}
 
-	got, id, err := client.Call("greet", input)
+	got, id, err := client.Call(context.Background(), "greet", input)
 	if err != nil {
 		t.Fatalf("Call: %v", err)
 	}
@@ -634,7 +635,7 @@ func TestARejectedCallReturnsTheRejection(t *testing.T) {
 	denied := errors.New("denied")
 	rpc := &fakeRPC{err: denied}
 	client := &AgentClient{agentType: r, id: knownAgentID(greeterID), rpc: rpc}
-	if _, id, err := client.Call("greet", map[string]any{"greeting": "hi", "times": 1}); id != (golem.InvocationMetadata{}) || !errors.Is(err, denied) {
+	if _, id, err := client.Call(context.Background(), "greet", map[string]any{"greeting": "hi", "times": 1}); id != (golem.InvocationMetadata{}) || !errors.Is(err, denied) {
 		t.Errorf("Call gave id %v, %v; want no id and the rejection", id, err)
 	}
 	if inv, err := client.Trigger("greet", map[string]any{"greeting": "hi", "times": 1}); inv != nil || !errors.Is(err, denied) {

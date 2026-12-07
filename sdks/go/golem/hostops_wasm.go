@@ -17,6 +17,8 @@
 package golem
 
 import (
+	"context"
+
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	invocationContext "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_invocation_context"
 	apiHost "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_host"
@@ -43,6 +45,12 @@ var selfEnv = func(name string) string {
 
 // currentCaller reads the caller of the running invocation from the host.
 var currentCaller = func() common.Caller { return invocationContext.Caller() }
+
+func cancellationContext() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	invocationContext.CancelRequested().ObserveWeak(func(witTypes.Unit) { cancel() })
+	return ctx
+}
 
 type witHost struct{}
 

@@ -111,6 +111,7 @@ test "a context read during its call keeps that caller after the call ends" {
   let context : InvocationContext = {
     cached: None,
     ended: false,
+    cancel_signal: { requested: false, },
     read: () => {
       reads.val += 1
       Caller::anonymous()
@@ -135,6 +136,7 @@ test "a context first read after its call ended refuses" {
   let context : InvocationContext = {
     cached: None,
     ended: false,
+    cancel_signal: { requested: false, },
     read: () => {
       reads.val += 1
       Caller::anonymous()
@@ -154,6 +156,7 @@ test "a call that returned a stream reads the caller at its end, for the produce
   let context : InvocationContext = {
     cached: None,
     ended: false,
+    cancel_signal: { requested: false, },
     read: () => {
       reads.val += 1
       Caller::anonymous()
