@@ -96,7 +96,7 @@ Same-component calls use the method descriptors as usual:
 
 ```go
 target := pipe.Agent.Upsert(pipe.ID{Name: "main"})
-out := pipe.Doubled.MustCall(target, pipe.ValuesIn{Values: golem.StreamOf[int32](1, 2, 3)})
+out := pipe.Doubled.MustCall(ctx, target, pipe.ValuesIn{Values: golem.StreamOf[int32](1, 2, 3)})
 for v, err := range out.All() {
 	golem.Must0(err)
 	fmt.Println(v)

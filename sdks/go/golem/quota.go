@@ -154,6 +154,11 @@ func compileQuotaToken(c *engine.Codec) {
 		if err != nil {
 			panic(&engine.EncodeError{Msg: err.Error()})
 		}
+		b.Moved(func() {
+			t.st.mu.Lock()
+			defer t.st.mu.Unlock()
+			t.st.h = h
+		})
 		return b.Push(types.MakeSchemaValueNodeQuotaTokenHandle(h))
 	}
 	c.Decode = func(d *engine.Decoder, dst reflect.Value, idx int32) error {

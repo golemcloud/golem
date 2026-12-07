@@ -54,7 +54,7 @@ func init() {
 		return humanize.Bytes(uint64(len(payload[in.Start : in.Start+in.Length])))
 	})
 	impl.Handle(RPCAdd, func(ctx *golem.Context[state], in AddIn) int64 {
-		return HelperAdd.MustCall(Helper.Upsert(HelperID{Name: ctx.State.name}), in)
+		return HelperAdd.MustCall(ctx, Helper.Upsert(HelperID{Name: ctx.State.name}), in)
 	})
 	impl.Handle(Tool, func(_ *golem.Context[state], _ golem.Unit) string {
 		if _, err := stdinprobe.Ignore.Call(nil); err != nil {

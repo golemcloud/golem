@@ -216,7 +216,7 @@ fmt.Println(len(available), golem.Must(add.Input().ToJSONSchema(true)))
 constructor := map[string]any{"name": "main"}
 args := map[string]any{"by": 5}
 client := golem.Must(counterType.Upsert(constructor))
-total, invocation, err := client.Call("add", args)
+total, invocation, err := client.Call(ctx, "add", args)
 if err != nil {
     panic(err)
 }
@@ -381,10 +381,10 @@ var (
 
 // Inside an actor handler:
 full := golem.Must(Counter.Upsert(CounterID{Name: "main"}))
-total := golem.Must(Add.Call(full, AddInput{By: 5}))
+total := golem.Must(Add.Call(ctx, full, AddInput{By: 5}))
 id := golem.Must(full.AgentID())
 methodOnly := golem.Must(Methods.GetByID(id))
-other := golem.Must(MethodAdd.Call(methodOnly, AddInput{By: 5}))
+other := golem.Must(MethodAdd.Call(ctx, methodOnly, AddInput{By: 5}))
 ```
 
 Use the SDK's patched Go toolchain, which supports generic methods.
@@ -805,7 +805,7 @@ scheduled := golem.Must(client.Schedule(at, "add", args))
 withdrawn, err := scheduled.Cancel()
 ```
 
-`at` is a `time.Time`. Both return a `*golem.Invocation[any]`, whose `AwaitResult` reads canonical JSON as `Call` does. An awaited `Call` cannot be withdrawn by abandoning it; run several calls at once in separate goroutines. Use `errors.As` to inspect `*golem.RemoteCallError` and its structured cause, such as kind `golem.RemoteCancelled`.
+`at` is a `time.Time`. Both return a `*golem.Invocation[any]`, whose `AwaitResult` reads canonical JSON as `Call` does. An awaited `Call` cannot be withdrawn by abandoning its goroutine: cancelling the `ctx` passed to `Call` drops the call and sends a cancel request to its target. Run several calls at once in separate goroutines. Use `errors.As` to inspect `*golem.RemoteCallError` and its structured cause, such as kind `golem.RemoteCancelled`.
   </Tabs.Tab>
 </Tabs>
 
@@ -855,7 +855,7 @@ let result = client.invoke_json("add", args, scope_card=scope_card)
 
 ```go
 result, invocation, err := client.Call(
-    "add", args, reflection.CallScopeCard(scopeCard),
+    ctx, "add", args, reflection.CallScopeCard(scopeCard),
 )
 ```
 
@@ -988,7 +988,7 @@ let total = output.unpack_json(value)
 id := golem.Must(golem.Must(counterType.Upsert(constructor)).AgentID())
 input := golem.Must(add.Input().PackJSON(args))
 dynamic := golem.Must(reflection.GetByID(id))
-result, _, err := dynamic.Call("add", input)
+result, _, err := dynamic.Call(ctx, "add", input)
 if err != nil {
     panic(err)
 }

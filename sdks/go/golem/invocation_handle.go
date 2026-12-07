@@ -107,8 +107,8 @@ func (i *Invocation[Out]) Status() (InvocationStatus, error) {
 // A tool handle decodes the shared RPC error as the tool package's CallError,
 // including its declared error payload.
 //
-// A goroutine that stops waiting only detaches: Go cannot withdraw one awaited
-// call, and the invocation keeps running in either case.
+// AwaitResult has no cancellation context. Use Cancel to request cancellation
+// of the invocation, or MethodDef.Call for a context-bound awaited call.
 func (i *Invocation[Out]) AwaitResult() (Out, error) {
 	res := i.ops.Await()
 	if res.IsErr() {

@@ -11,5 +11,5 @@ description = "Generates the Go SDK host bindings with outlined memory conversio
 [dependencies]
 anyhow = "1.0"
 sha2 = "0.10"
-wit-bindgen-core = { git = "https://github.com/golemcloud/wit-bindgen", rev = "eb0b3cea51363cc2c6ae6bd4ece73ed57ac64b10" }
-wit-bindgen-go = { git = "https://github.com/golemcloud/wit-bindgen", rev = "eb0b3cea51363cc2c6ae6bd4ece73ed57ac64b10" }
+wit-bindgen-core = { git = "https://github.com/golemcloud/wit-bindgen", rev = "ab88126516e31fa6cd6ddc8e1c0f589aabf3db3d" }
+wit-bindgen-go = { git = "https://github.com/golemcloud/wit-bindgen", rev = "ab88126516e31fa6cd6ddc8e1c0f589aabf3db3d" }

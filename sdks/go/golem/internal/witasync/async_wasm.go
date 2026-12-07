@@ -3,10 +3,12 @@
 // Package witasync owns the component's async scheduler. Derived from
 // github.com/golemcloud/go-pkg v0.2.3-golem.2 (aae837286f6a90a81404b621f4bd4795dc697a94),
 // wit/async/async.go, licensed under Apache-2.0. Local changes add native import
-// cancellation without exposing the scheduler's waitable handles.
+// cancellation and weak future observation without exposing the scheduler's
+// waitable handles.
 package witasync
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"slices"
@@ -44,6 +46,7 @@ const (
 	RETURN_CODE_BLOCKED   uint32 = 0xFFFFFFFF
 	RETURN_CODE_COMPLETED uint32 = 0
 	RETURN_CODE_DROPPED   uint32 = 1
+	RETURN_CODE_CANCELLED uint32 = 2
 )
 
 type unit struct{}
@@ -71,6 +74,9 @@ type taskState struct {
 	// done records that the task's closure has returned, after which a pending
 	// Go timer no longer keeps the task alive.
 	done bool
+	// closed records that the task exited, after which a weak observation
+	// cannot start.
+	closed bool
 }
 
 var state *taskState = nil
@@ -160,7 +166,12 @@ func callback(event0, event1, event2 uint32) uint32 {
 
 		case EVENT_STREAM_READ, EVENT_STREAM_WRITE, EVENT_FUTURE_READ, EVENT_FUTURE_WRITE:
 			waitableJoin(event1, 0)
-			state.take(event1).channel <- event2
+			w := state.take(event1)
+			if w.weak != nil {
+				w.weak.finish(event2, true)
+			} else {
+				w.channel <- event2
+			}
 
 		default:
 			panic("todo")
@@ -201,7 +212,9 @@ func callback(event0, event1, event2 uint32) uint32 {
 				contextSet(unsafe.Pointer(state))
 				return CALLBACK_CODE_YIELD
 			}
-			if state.pending == 0 && timer == timerNone {
+			if state.pending == 0 && timer == timerNone && (state.done || !state.hasWeak()) {
+				state.closed = true
+				state.closeWeak()
 				cancelTimers()
 				state.pinner.Unpin()
 				if state.waitableSet != 0 {
@@ -230,6 +243,79 @@ type waiter struct {
 	channel chan uint32
 	wait    *clockWait
 	cancel  *Cancellation
+	weak    *weakWait
+}
+
+// A weakWait observes a payload-free future without keeping its task alive.
+type weakWait struct {
+	cancel   func() uint32
+	complete func(uint32, bool)
+}
+
+func (w *weakWait) finish(code uint32, delivered bool) {
+	own := wasiGetContext()
+	wasiInstallContext(nil)
+	defer wasiInstallContext(own)
+	w.complete(code, delivered)
+}
+
+func (w *weakWait) close() {
+	own := wasiGetContext()
+	wasiInstallContext(nil)
+	defer wasiInstallContext(own)
+	w.complete(w.cancel(), false)
+}
+
+func (s *taskState) hasWeak() bool {
+	for _, w := range s.waiters {
+		if w.weak != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *taskState) closeWeak() {
+	for handle, w := range s.waiters {
+		if w.weak != nil {
+			waitableJoin(uint32(handle), 0)
+			s.take(uint32(handle))
+			w.weak.close()
+		}
+	}
+}
+
+// WeakOwner identifies an export that created a weak future at its root.
+type WeakOwner struct {
+	task *taskState
+}
+
+func CurrentWeakOwner() WeakOwner {
+	if wasiGetContext() != nil {
+		return WeakOwner{}
+	}
+	return WeakOwner{state}
+}
+
+// ObserveWeak starts an observation only at its creating export's root.
+// cancel synchronously ends native buffer access; complete releases storage.
+// A terminal consumed by cancellation is not delivered to the observer.
+func ObserveWeak(owner WeakOwner, start func() (uint32, int32), cancel func() uint32, complete func(uint32, bool)) {
+	if owner.task == nil || owner.task != state || owner.task.closed || wasiGetContext() != nil {
+		panic("weak future observation requires its creating export root")
+	}
+	s := owner.task
+	w := &weakWait{cancel, complete}
+	code, handle := start()
+	if code != RETURN_CODE_BLOCKED {
+		w.finish(code, true)
+		return
+	}
+	if s.waitableSet == 0 {
+		s.waitableSet = waitableSetNew()
+	}
+	waitableJoin(uint32(handle), s.waitableSet)
+	s.await(uint32(handle), waiter{weak: w})
 }
 
 func (s *taskState) await(handle uint32, w waiter) {
@@ -251,7 +337,7 @@ func (s *taskState) take(handle uint32) waiter {
 	switch {
 	case w.channel != nil:
 		s.pending--
-	case w.wait == nil:
+	case w.wait == nil && w.weak == nil:
 		panic(fmt.Sprintf("nothing waits on waitable %v", handle))
 	}
 	return w
@@ -466,6 +552,51 @@ func SubtaskWaitCancelable(status uint32, c *Cancellation) SubtaskStatus {
 
 	default:
 		panic(fmt.Sprintf("unexpected subtask status: %v", status))
+	}
+}
+
+// SubtaskWaitContext joins a native subtask even when ctx is cancelled. The
+// terminal status distinguishes cleanup of started calls from unconsumed inputs.
+// Only a terminal consumed by ordinary delivery reports success.
+// Cancellation returns CallCancelled, recording whether the host took inputs.
+func SubtaskWaitContext(ctx context.Context, status uint32) (uint32, error) {
+	if status&0xF == STATUS_RETURNED {
+		return STATUS_RETURNED, nil
+	}
+	if status&0xF != STATUS_STARTING && status&0xF != STATUS_STARTED {
+		panic(fmt.Sprintf("unexpected subtask status: %v", status))
+	}
+	s := state
+	if s == nil {
+		panic("subtask wait requires an asynchronous export")
+	}
+	subtask := status >> 4
+	if s.waitableSet == 0 {
+		s.waitableSet = waitableSetNew()
+	}
+	waitableJoin(subtask, s.waitableSet)
+	channel := make(chan uint32, 1)
+	s.await(subtask, waiter{channel: channel})
+	select {
+	case <-channel:
+		return STATUS_RETURNED, nil
+	case <-ctx.Done():
+		// The callback may already have removed this waiter and queued the
+		// response. Do not cancel a completed or subsequently reused handle.
+		if int(subtask) >= len(s.waiters) || s.waiters[subtask].channel != channel {
+			<-channel
+			return STATUS_RETURNED, nil
+		}
+		waitableJoin(subtask, 0)
+		s.take(subtask)
+		terminal := subtaskCancel(subtask)
+		subtaskDrop(subtask)
+		switch terminal {
+		case STATUS_RETURNED, STATUS_START_CANCELLED, STATUS_RETURN_CANCELLED:
+			return terminal, &CallCancelled{Cause: ctx.Err(), InputsConsumed: terminal != STATUS_START_CANCELLED}
+		default:
+			panic(fmt.Sprintf("unexpected cancelled subtask status: %v", terminal))
+		}
 	}
 }
 

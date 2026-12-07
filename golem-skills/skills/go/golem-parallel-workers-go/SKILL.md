@@ -64,7 +64,7 @@ type state struct{}
 var agent = coordinator.Agent.Implement(func(coordinator.ID) *state { return &state{} })
 
 func init() {
-    agent.Handle(coordinator.FanOut, func(_ *golem.Context[state], in coordinator.FanOutIn) []string {
+    agent.Handle(coordinator.FanOut, func(ctx *golem.Context[state], in coordinator.FanOutIn) []string {
         results := make([]string, len(in.Items))
         errs := make([]error, len(in.Items))
         var wg sync.WaitGroup
@@ -72,7 +72,7 @@ func init() {
             wg.Go(func() {
                 // A distinct worker instance per item → they run concurrently.
                 c := worker.Agent.Upsert(worker.ID{Index: int64(i)})
-                results[i], errs[i] = worker.Process.Call(c, worker.ProcessIn{Item: item})
+                results[i], errs[i] = worker.Process.Call(ctx, c, worker.ProcessIn{Item: item})
             })
         }
         wg.Wait() // every call was in flight while this waits
@@ -88,7 +88,7 @@ func init() {
 
 ```go
 // worker.Process returns golem.Result[string, string]; in each goroutine:
-res, err := worker.Process.Call(c, worker.ProcessIn{Item: item})
+res, err := worker.Process.Call(ctx, c, worker.ProcessIn{Item: item})
 switch {
 case err != nil:
     failures = append(failures, err.Error())

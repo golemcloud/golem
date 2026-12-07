@@ -1,6 +1,7 @@
 // Derived from github.com/golemcloud/go-pkg v0.2.3-golem.2
 // (aae837286f6a90a81404b621f4bd4795dc697a94), wit/types/future.go,
-// licensed under Apache-2.0. Uses the SDK's single async scheduler.
+// licensed under Apache-2.0. Uses the SDK's single async scheduler, and adds weak
+// observation of payload-free futures from the v0.2.4 cancellation fork.
 package wittypes
 
 import (
@@ -27,6 +28,7 @@ type FutureVtable[T any] struct {
 type FutureReader[T any] struct {
 	vtable *FutureVtable[T]
 	handle *witRuntime.Handle
+	owner  witAsync.WeakOwner
 }
 
 // Blocks until the future completes and returns its value.
@@ -61,6 +63,41 @@ func (self *FutureReader[T]) Read() T {
 	}
 }
 
+// ObserveWeak delivers a payload-free future while its creating export is live.
+// Quiescent cleanup synchronously cancels the read without notifying the guest.
+// Futures with payloads require result disposal and cannot be observed weakly.
+func (self *FutureReader[T]) ObserveWeak(notify func(T)) {
+	if self.vtable.CancelRead == nil {
+		panic("future binding has no cancel-read intrinsic")
+	}
+	if self.vtable.Size != 0 {
+		panic("weak observation requires a payload-free future")
+	}
+	var handle int32
+	var pinner runtime.Pinner
+	witAsync.ObserveWeak(self.owner,
+		func() (uint32, int32) {
+			handle = self.handle.Take()
+			buffer := witRuntime.Allocate(&pinner, 0, uintptr(self.vtable.Align))
+			return self.vtable.Read(handle, buffer), handle
+		},
+		func() uint32 { return self.vtable.CancelRead(handle) },
+		func(code uint32, delivered bool) {
+			defer pinner.Unpin()
+			defer self.vtable.DropReadable(handle)
+			switch code & 0xF {
+			case witAsync.RETURN_CODE_COMPLETED:
+				if delivered {
+					var unit T
+					notify(unit)
+				}
+			case witAsync.RETURN_CODE_CANCELLED:
+			default:
+				panic("unexpected weak future result")
+			}
+		})
+}
+
 // Notify the host that the FutureReader is no longer being used.
 func (self *FutureReader[T]) Drop() {
 	handle := self.handle.TakeOrNil()
@@ -79,7 +116,7 @@ func (self *FutureReader[T]) SetHandle(handle int32) {
 
 func MakeFutureReader[T any](vtable *FutureVtable[T], handleValue int32) *FutureReader[T] {
 	handle := witRuntime.MakeHandle(handleValue)
-	value := &FutureReader[T]{vtable, handle}
+	value := &FutureReader[T]{vtable, handle, witAsync.CurrentWeakOwner()}
 	runtime.AddCleanup(value, func(_ int) {
 		handleValue := handle.TakeOrNil()
 		if handleValue != 0 {
