@@ -443,7 +443,7 @@ impl AccessPermissionCheck {
 
     /// Words the denial of an authorization the check made. A denial given as the targets'
     /// error is already worded and is recorded as it is.
-    pub(crate) fn describing_denial(
+    pub fn map_denial(
         mut self,
         describe: impl FnOnce(String) -> String + Send + Sync + 'static,
     ) -> Self {

@@ -61,7 +61,7 @@ pub mod types;
 /// Close resident transaction protocols before discarding a trapped Store's resource table.
 /// This uses the guest Drop terminal, including its recorded outcome during replay; it
 /// does not promise that the database rolled the transaction back.
-pub(crate) async fn cleanup_trapped_transactions<Ctx: WorkerCtx>(
+pub async fn cleanup_trapped_transactions<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
 ) -> anyhow::Result<()> {
     use crate::services::rdbms::{ignite::IgniteType, mysql::MysqlType, postgres::PostgresType};

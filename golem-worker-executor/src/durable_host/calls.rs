@@ -41,7 +41,7 @@ async fn transaction_terminal_end(
     })
 }
 
-pub(super) async fn persist_transaction_terminal<Ctx: WorkerCtx>(
+pub async fn persist_transaction_terminal<Ctx: WorkerCtx>(
     oplog: &dyn Oplog,
     worker: &Worker<Ctx>,
     begin_index: OplogIndex,
@@ -179,7 +179,7 @@ async fn claim_transaction_start<Ctx: WorkerCtx>(
 /// Historical statements remain replayable even when the resident transaction was lost.
 /// `owner` holds the owner fields of the guest import that begins the transaction, taken before
 /// its first await.
-pub(crate) async fn begin_transaction_function<Ctx: WorkerCtx, Tx>(
+pub async fn begin_transaction_function<Ctx: WorkerCtx, Tx>(
     access: &mut impl concurrent::DurableContext<Ctx>,
     owner: TransactionScopeOwner,
     handler: impl RemoteTransactionHandler<Tx, crate::services::rdbms::RdbmsError>,
@@ -361,13 +361,13 @@ pub(crate) async fn begin_transaction_function<Ctx: WorkerCtx, Tx>(
 
 /// The recorded terminal of a transaction, and how its result reached the guest.
 #[derive(Clone)]
-pub(crate) struct ReplayedTerminal {
+pub struct ReplayedTerminal {
     pub outcome: golem_common::model::oplog::payload::types::SerializableRdbmsTransactionTerminal,
     /// `None` when the guest discarded the result of the terminal.
     pub delivery: Option<concurrent::ReplayDeliveryDisposition>,
 }
 
-pub(crate) async fn replay_transaction_terminal<Ctx: WorkerCtx>(
+pub async fn replay_transaction_terminal<Ctx: WorkerCtx>(
     access: &mut impl concurrent::DurableContext<Ctx>,
     begin_index: OplogIndex,
 ) -> anyhow::Result<Option<ReplayedTerminal>> {
@@ -375,7 +375,7 @@ pub(crate) async fn replay_transaction_terminal<Ctx: WorkerCtx>(
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct SharedTransactionError(Arc<anyhow::Error>);
+pub struct SharedTransactionError(Arc<anyhow::Error>);
 
 impl std::fmt::Display for SharedTransactionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -389,10 +389,10 @@ impl std::error::Error for SharedTransactionError {
     }
 }
 
-pub(super) type TransactionFuture<T> =
+pub type TransactionFuture<T> =
     futures::future::Shared<futures::future::BoxFuture<'static, Result<T, SharedTransactionError>>>;
 
-pub(super) fn retain_transaction_future<T: Clone + Send + 'static>(
+pub fn retain_transaction_future<T: Clone + Send + 'static>(
     begin: OplogIndex,
     future: impl Future<Output = anyhow::Result<T>> + Send + 'static,
 ) -> TransactionFuture<T> {
@@ -412,13 +412,13 @@ pub(super) fn retain_transaction_future<T: Clone + Send + 'static>(
 
 /// Owned waits survive disposal of the accessor task in the retained resource table.
 #[derive(Default)]
-pub(super) struct TransactionTerminalProgress {
+pub struct TransactionTerminalProgress {
     resolution: std::sync::Mutex<Option<TransactionFuture<Option<ReplayedTerminal>>>>,
     recording: std::sync::Mutex<Option<TransactionFuture<()>>>,
     delivery: Arc<std::sync::Mutex<Option<concurrent::CompletionDelivery>>>,
 }
 
-pub(super) async fn replay_transaction_terminal_retained<Ctx: WorkerCtx>(
+pub async fn replay_transaction_terminal_retained<Ctx: WorkerCtx>(
     access: &mut impl concurrent::DurableContext<Ctx>,
     begin_index: OplogIndex,
     progress: &TransactionTerminalProgress,
@@ -488,7 +488,7 @@ pub(super) async fn replay_transaction_terminal_retained<Ctx: WorkerCtx>(
 
 /// Records the terminal of the transaction begun at `begin_index`. With `deliver`, the guest
 /// receives its result through the returned token, at the recorded delivery point on replay.
-pub(crate) async fn finish_transaction_terminal<Ctx: WorkerCtx>(
+pub async fn finish_transaction_terminal<Ctx: WorkerCtx>(
     access: &mut impl concurrent::DurableContext<Ctx>,
     begin_index: OplogIndex,
     outcome: golem_common::model::oplog::payload::types::SerializableRdbmsTransactionTerminal,
@@ -506,7 +506,7 @@ pub(crate) async fn finish_transaction_terminal<Ctx: WorkerCtx>(
     .await
 }
 
-pub(super) async fn finish_transaction_terminal_retained<Ctx: WorkerCtx>(
+pub async fn finish_transaction_terminal_retained<Ctx: WorkerCtx>(
     access: &mut impl concurrent::DurableContext<Ctx>,
     begin_index: OplogIndex,
     outcome: golem_common::model::oplog::payload::types::SerializableRdbmsTransactionTerminal,
@@ -607,7 +607,7 @@ pub(super) async fn finish_transaction_terminal_retained<Ctx: WorkerCtx>(
 
 /// Records, or checks in replay, the protocol marker that precedes a commit (`commit`) or a
 /// rollback of the transaction begun at `begin_index`.
-pub(crate) fn prepare_transaction_terminal<Ctx: WorkerCtx>(
+pub fn prepare_transaction_terminal<Ctx: WorkerCtx>(
     access: &mut impl concurrent::DurableContext<Ctx>,
     begin_index: OplogIndex,
     commit: bool,
@@ -663,7 +663,7 @@ pub(crate) fn prepare_transaction_terminal<Ctx: WorkerCtx>(
 
 /// The owner fields a `<scope:transaction>` `Start` records and its replay claim requires.
 #[derive(Clone, Copy)]
-pub(crate) struct TransactionScopeOwner {
+pub struct TransactionScopeOwner {
     invocation_id: Option<DurableInvocationId>,
     observational_owner: Option<OplogIndex>,
 }
@@ -672,7 +672,7 @@ impl TransactionScopeOwner {
     /// The owner fields taken as a direct call takes them: `invocation_id` of the guest import,
     /// unless `observational_owner`, the custom durable invocation that observes the guest task,
     /// records the call.
-    pub(crate) fn new(
+    pub fn new(
         invocation_id: Option<DurableInvocationId>,
         observational_owner: Option<OplogIndex>,
     ) -> Self {

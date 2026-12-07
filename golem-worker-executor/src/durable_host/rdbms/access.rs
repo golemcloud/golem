@@ -36,17 +36,17 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use tokio::sync::oneshot;
 use wasmtime::component::{Accessor, HasSelf};
 
-pub(super) type RdbmsAccessor<U, Ctx> = Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>;
+pub type RdbmsAccessor<U, Ctx> = Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>;
 
 /// The permission check of a new operation: its targets, or the worded denial when they cannot
 /// be determined, and the wording of a denial that the check makes.
-pub(super) struct Admission {
+pub struct Admission {
     pub targets: Result<Vec<PermissionTarget>, String>,
     pub describe_denial: Box<dyn FnOnce(String) -> String + Send + Sync>,
 }
 
 /// How replay completes an operation that its recorded run started but did not finish.
-pub(super) enum Repair<Resp> {
+pub enum Repair<Resp> {
     /// Runs the operation again.
     RunAgain,
     /// Completes it with this typed loss: the resource it ran on is gone after reconstruction.
@@ -54,7 +54,7 @@ pub(super) enum Repair<Resp> {
 }
 
 /// One durable database operation.
-pub(super) struct RdbmsCall<Pair: HostPayloadPair> {
+pub struct RdbmsCall<Pair: HostPayloadPair> {
     pub request: Pair::Req,
     pub function_type: DurableFunctionType,
     pub options: AccessClaimOptions,
@@ -65,14 +65,13 @@ pub(super) struct RdbmsCall<Pair: HostPayloadPair> {
 
 /// The database call of a live operation; it may run several times when the retry policy retries
 /// it in the function.
-pub(super) type Runner<Resp> =
-    Box<dyn Fn() -> BoxFuture<'static, Result<Resp, RdbmsError>> + Send + Sync>;
+pub type Runner<Resp> = Box<dyn Fn() -> BoxFuture<'static, Result<Resp, RdbmsError>> + Send + Sync>;
 
 /// The database side of a live operation. `connect` runs once; its failure is the operation's
 /// result, without in-function retry. `prepare` runs on the Store and returns the database
 /// call; its failure is the result too. `retry` is `None` for an operation that must not run
 /// twice.
-pub(super) struct LiveOperation<Ctx: WorkerCtx, Resp> {
+pub struct LiveOperation<Ctx: WorkerCtx, Resp> {
     pub connect: Option<BoxFuture<'static, Result<(), RdbmsError>>>,
     pub prepare: Prepare<Ctx, Resp>,
     pub fail: fn(RdbmsError) -> Resp,
@@ -83,13 +82,13 @@ pub(super) struct LiveOperation<Ctx: WorkerCtx, Resp> {
 }
 
 /// Builds the database call of a live operation on the Store; see [`LiveOperation::prepare`].
-pub(super) type Prepare<Ctx, Resp> =
+pub type Prepare<Ctx, Resp> =
     Box<dyn FnOnce(&mut DurableWorkerCtx<Ctx>) -> Result<Runner<Resp>, RdbmsError> + Send>;
 
 /// The response of an operation, with the token that delivers it to the guest. The caller runs
 /// the deterministic continuation of the response (new resources, value conversions) and then
 /// delivers it with [`CompletionDelivery::deliver_at_accessor_terminal`].
-pub(super) struct Completed<Resp> {
+pub struct Completed<Resp> {
     pub response: Resp,
     pub delivery: CompletionDelivery,
     pub start_index: OplogIndex,
@@ -103,7 +102,7 @@ where
     Pair::Req: Clone + Send + 'static,
     Pair::Resp: Send + Sync + 'static,
 {
-    pub(super) async fn run<U, Ctx>(
+    pub async fn run<U, Ctx>(
         self,
         accessor: &RdbmsAccessor<U, Ctx>,
         operation: LiveOperation<Ctx, Pair::Resp>,
@@ -122,7 +121,7 @@ where
         } = self;
         let decision = admission.map(|admission| {
             let (check, decision) = AccessPermissionCheck::new(admission.targets);
-            options.permission_check = Some(check.describing_denial(admission.describe_denial));
+            options.permission_check = Some(check.map_denial(admission.describe_denial));
             decision
         });
         let mut call = DurableCallSession::<Pair, Cancellable>::start_access_with_options(

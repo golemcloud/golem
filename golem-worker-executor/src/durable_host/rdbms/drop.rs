@@ -92,7 +92,7 @@ struct PendingTransactionDrop<T: RdbmsType + 'static> {
     resource_rep: u32,
 }
 
-pub(super) async fn cleanup_pending<Ctx, T>(ctx: &mut DurableWorkerCtx<Ctx>) -> anyhow::Result<()>
+pub async fn cleanup_pending<Ctx, T>(ctx: &mut DurableWorkerCtx<Ctx>) -> anyhow::Result<()>
 where
     Ctx: WorkerCtx,
     T: RdbmsType + 'static,
@@ -189,7 +189,7 @@ where
     Ok(())
 }
 
-pub(super) async fn detach_recorded_drop<Ctx: WorkerCtx, T: RdbmsType + 'static>(
+pub async fn detach_recorded_drop<Ctx: WorkerCtx, T: RdbmsType + 'static>(
     access: &mut impl crate::durable_host::concurrent::DurableContext<Ctx>,
     tx: &mut RdbmsTransactionEntry<T>,
 ) -> anyhow::Result<()> {
@@ -231,7 +231,7 @@ pub(super) async fn detach_recorded_drop<Ctx: WorkerCtx, T: RdbmsType + 'static>
     Ok(())
 }
 
-pub(super) async fn drop_transaction<U, D, Ctx, T>(
+pub async fn drop_transaction<U, D, Ctx, T>(
     store: &Accessor<U, D>,
     get_ctx: fn(&mut U) -> &mut DurableWorkerCtx<Ctx>,
     resource: Resource<RdbmsTransactionEntry<T>>,

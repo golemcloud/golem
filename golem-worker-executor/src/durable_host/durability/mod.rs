@@ -27,7 +27,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 mod custom;
-pub(in crate::durable_host) use custom::custom_completion_delivery;
+pub use custom::custom_completion_delivery;
 mod errors;
 mod interrupt;
 mod invocation_id;

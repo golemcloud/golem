@@ -232,7 +232,7 @@ where
     }
 }
 
-pub(super) async fn db_connection_execute<U, Ctx, T, P>(
+pub async fn db_connection_execute<U, Ctx, T, P>(
     accessor: &RdbmsAccessor<U, Ctx>,
     entry: Resource<RdbmsConnection<T>>,
     statement: String,
@@ -268,7 +268,7 @@ where
     Ok(completed.response.result.map_err(RdbmsError::from))
 }
 
-pub(super) async fn db_connection_query<U, Ctx, T, P, R>(
+pub async fn db_connection_query<U, Ctx, T, P, R>(
     accessor: &RdbmsAccessor<U, Ctx>,
     entry: Resource<RdbmsConnection<T>>,
     statement: String,
@@ -325,7 +325,7 @@ where
     }
 }
 
-pub(super) async fn db_connection_query_stream<U, Ctx, T, P>(
+pub async fn db_connection_query_stream<U, Ctx, T, P>(
     accessor: &RdbmsAccessor<U, Ctx>,
     entry: Resource<RdbmsConnection<T>>,
     statement: String,
@@ -596,7 +596,7 @@ where
     })
 }
 
-pub(super) async fn db_result_stream_get_columns<U, Ctx, T, R>(
+pub async fn db_result_stream_get_columns<U, Ctx, T, R>(
     accessor: &RdbmsAccessor<U, Ctx>,
     entry: Resource<RdbmsResultStreamEntry<T>>,
 ) -> anyhow::Result<Result<Vec<R>, RdbmsError>>
@@ -650,7 +650,7 @@ where
     deliver_or_suppress(accessor, completed.delivery, result).await
 }
 
-pub(super) async fn db_result_stream_get_next<U, Ctx, T, R>(
+pub async fn db_result_stream_get_next<U, Ctx, T, R>(
     accessor: &RdbmsAccessor<U, Ctx>,
     entry: Resource<RdbmsResultStreamEntry<T>>,
 ) -> anyhow::Result<Result<Option<Vec<R>>, RdbmsError>>
@@ -846,7 +846,7 @@ where
     }
 }
 
-pub(super) async fn db_transaction_execute<U, Ctx, T, P>(
+pub async fn db_transaction_execute<U, Ctx, T, P>(
     accessor: &RdbmsAccessor<U, Ctx>,
     entry: Resource<RdbmsTransactionEntry<T>>,
     statement: String,
@@ -883,7 +883,7 @@ where
     Ok(completed.response.result.map_err(RdbmsError::from))
 }
 
-pub(super) async fn db_transaction_query<U, Ctx, T, P, R>(
+pub async fn db_transaction_query<U, Ctx, T, P, R>(
     accessor: &RdbmsAccessor<U, Ctx>,
     entry: Resource<RdbmsTransactionEntry<T>>,
     statement: String,
@@ -919,7 +919,7 @@ where
     deliver_or_suppress(accessor, completed.delivery, result).await
 }
 
-pub(super) async fn db_transaction_query_stream<U, Ctx, T, P>(
+pub async fn db_transaction_query_stream<U, Ctx, T, P>(
     accessor: &RdbmsAccessor<U, Ctx>,
     entry: Resource<RdbmsTransactionEntry<T>>,
     statement: String,
@@ -1022,7 +1022,7 @@ impl Drop for HandleReceipt {
     }
 }
 
-pub(super) async fn db_connection_begin_transaction<U, Ctx, T>(
+pub async fn db_connection_begin_transaction<U, Ctx, T>(
     accessor: &RdbmsAccessor<U, Ctx>,
     entry: Resource<RdbmsConnection<T>>,
 ) -> anyhow::Result<Result<Resource<RdbmsTransactionEntry<T>>, RdbmsError>>
@@ -1225,7 +1225,7 @@ where
     Ok(Ok(resource))
 }
 
-pub(super) async fn db_transaction_commit<U, Ctx, T>(
+pub async fn db_transaction_commit<U, Ctx, T>(
     accessor: &RdbmsAccessor<U, Ctx>,
     entry: Resource<RdbmsTransactionEntry<T>>,
 ) -> anyhow::Result<Result<(), RdbmsError>>
@@ -1238,7 +1238,7 @@ where
     db_transaction_end(accessor, entry, TransactionTerminal::Commit).await
 }
 
-pub(super) async fn db_transaction_rollback<U, Ctx, T>(
+pub async fn db_transaction_rollback<U, Ctx, T>(
     accessor: &RdbmsAccessor<U, Ctx>,
     entry: Resource<RdbmsTransactionEntry<T>>,
 ) -> anyhow::Result<Result<(), RdbmsError>>
