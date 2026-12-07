@@ -49,7 +49,7 @@ pub fn parse_agent_config(s: &str) -> anyhow::Result<AgentConfigEntryDto> {
 }
 
 pub fn parse_secret_path(input: &str) -> anyhow::Result<AgentSecretPath> {
-    Ok(AgentSecretPath(parse_agent_config_path(input)?))
+    Ok(AgentSecretPath(parse_path(input, false)?))
 }
 
 pub fn parse_secret_destination(input: &str) -> Result<String, SecretDestinationParseError> {
@@ -85,6 +85,10 @@ fn split_agent_config_path_and_value(input: &str) -> anyhow::Result<(&str, &str)
 }
 
 pub(crate) fn parse_agent_config_path(input: &str) -> anyhow::Result<Vec<String>> {
+    parse_path(input, true)
+}
+
+fn parse_path(input: &str, trim_segments: bool) -> anyhow::Result<Vec<String>> {
     let mut normalized = String::new();
     let mut chars = input.chars();
     let mut in_quotes = false;
@@ -110,11 +114,13 @@ pub(crate) fn parse_agent_config_path(input: &str) -> anyhow::Result<Vec<String>
     if literal_dot {
         anyhow::bail!("path segments must not contain '.'; use separate segments instead");
     }
-    let normalized = normalized
-        .split('.')
-        .map(str::trim)
-        .collect::<Vec<_>>()
-        .join(".");
+    if trim_segments {
+        normalized = normalized
+            .split('.')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(".");
+    }
     split_config_path(&normalized)
 }
 

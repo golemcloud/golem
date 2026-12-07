@@ -735,9 +735,7 @@ impl ToolMiddlewareInstallation {
                     .into_iter()
                     .map(|path| {
                         golem_common::model::split_config_path(&path)
-                            .map(|segments| {
-                                CanonicalAgentSecretPath::from_path_in_unknown_casing(&segments)
-                            })
+                            .map(|segments| CanonicalAgentSecretPath::from_segments(&segments))
                             .map_err(|error| format!("invalid secret path '{path}': {error}"))
                     })
                     .collect::<Result<BTreeSet<_>, _>>()

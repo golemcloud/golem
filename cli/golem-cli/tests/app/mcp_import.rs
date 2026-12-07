@@ -56,6 +56,10 @@ async fn standalone_tool_invoke_calls_an_mcp_imported_tool() {
             server: local
             tools:
               defaults: []
+        secretDefaults:
+          local:
+            secret: fixture
+            toolSecret: fixture
         components:
           standalone-mcp:owner:
             componentWasm: {wasm}
@@ -203,6 +207,10 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
             server: local
             tools:
               defaults: []
+        secretDefaults:
+          local:
+            secret: fixture
+            toolSecret: fixture
         components:
           standalone-results:owner:
             componentWasm: {wasm}

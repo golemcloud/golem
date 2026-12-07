@@ -20,7 +20,6 @@ use golem_client::api::{AgentError, RegistryServiceClient, RegistryServiceClient
 use golem_client::model::{AgentSecretCreation, AgentSecretDto, AgentSecretUpdate};
 use golem_common::model::agent_secret::AgentSecretPath;
 use golem_common::model::api::error_code;
-use golem_common::model::deployment::DeploymentAgentSecretDefault;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::{AgentStatus, OplogIndex, PromiseId};
@@ -423,7 +422,7 @@ async fn agent_reads_recreated_environment_secret(
 #[test]
 #[tracing::instrument]
 #[timeout("8m")]
-async fn agent_reads_secret_after_canonicalized_update(
+async fn agent_reads_secret_after_exact_path_update(
     deps: &EnvBasedTestDependencies,
     #[dimension(lang)] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
@@ -438,10 +437,8 @@ async fn agent_reads_secret_after_canonicalized_update(
         .await?;
 
     user.deploy_environment_with(env.id, |d| {
-        d.agent_secret_defaults = vec![DeploymentAgentSecretDefault {
-            path: AgentSecretPath(vec!["secret_path".to_string()]),
-            secret_value: json!("foo"),
-        }];
+        d.agent_secret_defaults = default_secrets(ctx, json!("other"));
+        d.agent_secret_defaults.last_mut().unwrap().secret_value = json!("foo");
     })
     .await?;
 
@@ -449,7 +446,12 @@ async fn agent_reads_secret_after_canonicalized_update(
 
     user.start_agent(&component.id, agent_id.clone()).await?;
 
-    let secret = find_secret(&client, &env.id, &["secretPath"]).await?;
+    let secret = find_secret(
+        &client,
+        &env.id,
+        &[&ctx.case_config_path_segment("secret-path")],
+    )
+    .await?;
 
     set_secret_string(&client, &secret, "bar").await?;
 

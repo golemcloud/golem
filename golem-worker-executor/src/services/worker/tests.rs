@@ -958,6 +958,7 @@ async fn cold_status_publication_removes_orphan_transfers_without_a_core() {
     let (service, storage, owned_agent_id, _, _) = assignment_tracking_test_service();
     let fingerprint = invocation_index_fingerprint();
     let mut source = sample_status();
+    source.invocations_since_snapshot = 7;
     let (transfer_id, transfer) = source.received_card_transfers.iter().next().unwrap();
     let orphan_field = status_received_card_transfer_field(transfer_id);
     let orphan_value = serialize(transfer).unwrap();
@@ -1253,6 +1254,7 @@ fn apply_and_reassemble(
 #[test]
 fn split_status_round_trips_through_fields() {
     let mut full = sample_status();
+    full.invocations_since_snapshot = 7;
     full.status = AgentStatus::Failed;
     full.terminal_failure_at = Some(Timestamp::from(1_700_000_000_000u64));
     full.terminal_failure_index = Some(OplogIndex::from_u64(41));
@@ -1282,13 +1284,12 @@ fn borrowed_status_core_matches_split_status_encoding() {
 }
 
 #[test]
-fn missing_core_field_is_a_cache_miss() {
+fn missing_required_field_is_a_cache_miss() {
     let full = sample_status();
     let mut core = full.clone();
     let parts = split_status(&mut core);
     let (sets, _) = compute_status_field_writes(None, &[], &core, &parts).unwrap();
 
-    // Drop the core field; what remains must not reassemble.
     let without_core = sets
         .into_iter()
         .filter(|(name, _)| name != STATUS_CORE_FIELD)

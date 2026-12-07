@@ -86,11 +86,6 @@ impl TryFrom<golem_api_grpc::proto::golem::registry::AgentSecret> for AgentSecre
     fn try_from(
         value: golem_api_grpc::proto::golem::registry::AgentSecret,
     ) -> Result<Self, Self::Error> {
-        debug_assert!(
-            CanonicalAgentSecretPath::from_path_in_unknown_casing(&value.path).0 == value.path,
-            "agent secret path must be in canonical form"
-        );
-
         let secret_type: SchemaGraph = value
             .secret_type
             .ok_or("Missing secret_type field")?

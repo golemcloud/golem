@@ -51,6 +51,10 @@ pub enum DeployValidationError {
         security_scheme: SecuritySchemeName,
     },
     #[error(
+        "Required agent secret at path {path} is not defined in the environment and has no deployment default"
+    )]
+    AgentSecretReferenceNotFound { path: CanonicalAgentSecretPath },
+    #[error(
         "MCP import {index} supplies a tool named '{tool_name}', which is the name of a default tool and of a tool of this deployment; give the import a prefix, or exclude the tool from the import"
     )]
     McpImportToolHasDefaultToolName { index: u32, tool_name: String },

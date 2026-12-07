@@ -302,6 +302,66 @@ async fn without_filesystem_snapshots_a_skipped_periodic_snapshot_waits_a_period
 
 #[test]
 #[timeout("4m")]
+async fn without_filesystem_snapshots_a_skipped_invocation_snapshot_retries_after_the_next_call(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_without_filesystem_snapshots(
+        deps,
+        &context,
+        SnapshotPolicy::EveryNInvocation { count: 2 },
+    )
+    .await?;
+    let agent = Agent::start(
+        &executor,
+        &context,
+        initial_file_system,
+        "retry-skipped-invocation-snapshot",
+        &[],
+    )
+    .await?;
+    agent
+        .apply_all(
+            &executor,
+            &[Operation::Write {
+                path: "data.txt",
+                content: "kept",
+            }],
+        )
+        .await?;
+    // Construction and the write reach N, but the changed tree cannot be saved.
+    captures_reach(&executor, "changed", 1).await?;
+    assert!(agent.records(&executor).await?.snapshots.is_empty());
+
+    let updated = agent.new_revision(&executor).await?;
+    executor
+        .manual_update_worker(&agent.worker_id, updated.revision, false)
+        .await?;
+    let failed = agent.failed_updates(&executor).await?;
+    assert_eq!(failed.len(), 1, "{failed:?}");
+
+    agent
+        .apply_all(&executor, &[Operation::Remove { path: "data.txt" }])
+        .await?;
+    // The third completion restores the initial tree and retries, before another full N.
+    poll_some(SNAPSHOT_TIMEOUT, "the retried snapshot", || async {
+        let records = agent.records(&executor).await?;
+        Ok((!records.snapshots.is_empty()).then_some(records))
+    })
+    .await?;
+    assert_eq!(&*agent.records(&executor).await?.snapshots, &[None]);
+    // The failed update checks the changed tree once, but is not a completion that retries
+    // the automatic save. The removal runs after any wrongly queued save and makes its
+    // extra check observable without a timing-based assertion that no save happened.
+    assert_eq!(executor.filesystem_captures("changed"), 2);
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
 async fn without_filesystem_snapshots_an_agent_with_only_initial_files_gets_an_assisted_update_from_a_record_without_a_name(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,

@@ -3292,9 +3292,8 @@ fn resolve_secret_scope(
                     }
                     match golem_common::model::split_config_path(raw_path) {
                         Ok(segments) => {
-                            canonical_paths.insert(
-                                CanonicalAgentSecretPath::from_path_in_unknown_casing(&segments),
-                            );
+                            canonical_paths
+                                .insert(CanonicalAgentSecretPath::from_segments(&segments));
                         }
                         Err(error) => issues.push(ToolValidationIssue::error(
                             ToolValidationPhase::BindingSemantics,
@@ -4150,7 +4149,7 @@ mod tool_binding_tests {
     }
 
     #[test]
-    fn secret_scope_layers_are_canonicalized_deduplicated_and_intersected() {
+    fn secret_scope_layers_intersect_exact_paths() {
         let mut issues = Vec::new();
         let scope = resolve_secret_scope(
             &mut issues,
@@ -4161,7 +4160,10 @@ mod tool_binding_tests {
                     "credentials.github".to_string(),
                     "credentials.gitlab".to_string(),
                 ]),
-                ManifestSecretKeyScope::Keys(vec!["credentials.github".to_string()]),
+                ManifestSecretKeyScope::Keys(vec![
+                    "Credentials.GitHub".to_string(),
+                    "credentials.GitLab".to_string(),
+                ]),
             ],
             ToolEntityPath::tool("grep", "tools.grep.secretKeysReadable"),
             Some(Path::new("golem.yaml")),
@@ -4171,8 +4173,8 @@ mod tool_binding_tests {
         assert_eq!(
             scope,
             SecretKeyScope::Keys(BTreeSet::from([CanonicalAgentSecretPath(vec![
-                "credentials".to_string(),
-                "github".to_string(),
+                "Credentials".to_string(),
+                "GitHub".to_string(),
             ])]))
         );
     }

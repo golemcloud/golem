@@ -356,8 +356,11 @@ pub fn build_environment_setup_plan(
     current_agent_secrets: Vec<AgentSecretDto>,
     current_retry_policies: Vec<RetryPolicyDto>,
     current_resources: Vec<ResourceDefinition>,
-    secret_types_by_path: &BTreeMap<String, golem_common::schema::schema_type::SchemaType>,
-    secret_value_schemas_by_path: &BTreeMap<String, SchemaGraph>,
+    secret_types_by_path: &BTreeMap<
+        CanonicalAgentSecretPath,
+        golem_common::schema::schema_type::SchemaType,
+    >,
+    secret_value_schemas_by_path: &BTreeMap<CanonicalAgentSecretPath, SchemaGraph>,
     source_language: &SourceLanguage,
 ) -> anyhow::Result<EnvironmentSetupPlan> {
     let mut display = EnvironmentSetupDisplay::default();
@@ -366,12 +369,11 @@ pub fn build_environment_setup_plan(
         .iter()
         .map(|default| {
             let canonical_path = CanonicalAgentSecretPath::from(default.path.clone());
-            let canonical_path_str = canonical_path.to_string();
             Ok((
-                canonical_path_str.clone(),
+                canonical_path.clone(),
                 EnvironmentSetupSecretValueDisplay {
                     secret_type: secret_types_by_path
-                        .get(&canonical_path_str)
+                        .get(&canonical_path)
                         .map(|typ| render_schema_type_for_language(source_language, typ))
                         .unwrap_or_else(|| "unknown".to_string()),
                     value: mask_json_secret_for_deploy_diff(masking, &default.secret_value)?,
@@ -382,14 +384,14 @@ pub fn build_environment_setup_plan(
 
     let current_secrets_by_path = current_agent_secrets
         .iter()
-        .map(|secret| (secret.path.to_string(), secret))
+        .map(|secret| (&secret.path, secret))
         .collect::<BTreeMap<_, _>>();
 
     let secret_defaults_by_path = agent_secret_defaults
         .iter()
         .map(|default| {
             (
-                CanonicalAgentSecretPath::from(default.path.clone()).to_string(),
+                CanonicalAgentSecretPath::from(default.path.clone()),
                 default,
             )
         })
@@ -410,7 +412,7 @@ pub fn build_environment_setup_plan(
                 display
                     .skipped_already_exists
                     .secret_values
-                    .insert(key.clone());
+                    .insert(key.to_string());
                 let incompatible = secret_value_schemas_by_path
                     .get(&key)
                     .is_some_and(|declared| {
@@ -426,7 +428,10 @@ pub fn build_environment_setup_plan(
                 }
             }
             _ => {
-                display.to_be_applied.secret_values.insert(key, value);
+                display
+                    .to_be_applied
+                    .secret_values
+                    .insert(key.to_string(), value);
                 to_be_applied_agent_secret_defaults.push((*default).clone());
             }
         }
