@@ -98,11 +98,15 @@ pub(super) struct WorkerStateActor<Ctx: WorkerCtx> {
     owned_agent_id: OwnedAgentId,
 }
 
+/// Resolves with the result of both actor tasks once they have exited. It holds neither the
+/// actors nor their oplog.
+pub(crate) type WorkerStateActorCompletion = Shared<BoxFuture<'static, Result<(), String>>>;
+
 /// Cold shutdown control retained until both actors have actually exited. Oplog generations
 /// may register a Weak handle without owning the actors or their oplog through pending jobs.
 pub(crate) struct WorkerStateActorStop {
     request: Box<dyn Fn() + Send + Sync>,
-    completion: Shared<BoxFuture<'static, Result<(), String>>>,
+    completion: WorkerStateActorCompletion,
 }
 
 impl WorkerStateActorStop {
@@ -156,6 +160,11 @@ impl WorkerStateActorStop {
     /// Observes actual completion without initiating shutdown. Errors still mean both tasks exited.
     pub async fn wait(&self) -> Result<(), String> {
         self.completion.clone().await
+    }
+
+    /// The completion, which stays observable after this handle is dropped.
+    pub(crate) fn completion(&self) -> WorkerStateActorCompletion {
+        self.completion.clone()
     }
 
     /// The caller must not hold the WorkerInstance mutex while joining. A cold oplog lifecycle
@@ -2232,6 +2241,42 @@ mod tests {
         status_task.await.unwrap();
 
         assert_eq!(reply, ConfirmOutcome::Superseded);
+    }
+
+    #[test]
+    #[timeout("10s")]
+    async fn a_stop_reports_a_failed_actor_once_after_its_handle_was_dropped() {
+        let tasks = crate::worker::tasks::WorkerTasks::default();
+        let (status_jobs, _status_rx) = mpsc::unbounded_channel();
+        let stop = WorkerStateActorStop::new(
+            || {},
+            tokio::spawn(async {}),
+            status_jobs,
+            tokio::spawn(async { panic!("injected status actor failure") }),
+            async {},
+        );
+        tasks.register_actor(&stop);
+        assert!(stop.wait().await.is_err());
+        let handle = Arc::downgrade(&stop);
+        drop(stop);
+        // The completion driver drops its handle just after it publishes the result.
+        while handle.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let failure = tasks
+            .stop_and_wait()
+            .await
+            .expect_err("the actor failed after its worker dropped the handle");
+        assert!(
+            failure.contains("injected status actor failure"),
+            "{failure}"
+        );
+        assert_eq!(
+            tasks.stop_and_wait().await,
+            Ok(()),
+            "a retried stop does not report the same failure again"
+        );
     }
 
     #[test]
