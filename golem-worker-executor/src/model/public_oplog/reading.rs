@@ -321,7 +321,8 @@ pub async fn search_public_oplog(
     initial_component_revision: ComponentRevision,
     initial_oplog_index: OplogIndex,
     count: usize,
-    query: &str,
+    scan_limit: usize,
+    query: PublicOplogSearchQuery<'_>,
 ) -> Result<PublicOplogSearchResult, String> {
     search_public_oplog_with(
         component_service,
@@ -332,6 +333,7 @@ pub async fn search_public_oplog(
         initial_component_revision,
         initial_oplog_index,
         count,
+        scan_limit,
         query,
         InProcessChunk,
     )
@@ -349,7 +351,8 @@ pub async fn search_public_oplog_page(
     initial_component_revision: ComponentRevision,
     initial_oplog_index: OplogIndex,
     limits: PublicOplogPageLimits,
-    query: &str,
+    scan_limit: usize,
+    query: PublicOplogSearchQuery<'_>,
 ) -> Result<PublicOplogSearchResult<golem_api_grpc::proto::golem::worker::OplogPageEntry>, String> {
     search_public_oplog_with(
         component_service,
@@ -360,6 +363,7 @@ pub async fn search_public_oplog_page(
         initial_component_revision,
         initial_oplog_index,
         limits.count,
+        scan_limit,
         query,
         RemotePage::new(limits),
     )
@@ -376,47 +380,106 @@ async fn search_public_oplog_with<B: ChunkBuilder>(
     initial_component_revision: ComponentRevision,
     initial_oplog_index: OplogIndex,
     count: usize,
-    query: &str,
+    scan_limit: usize,
+    query: PublicOplogSearchQuery<'_>,
     mut builder: B,
 ) -> Result<PublicOplogSearchResult<B::Entry>, String> {
     let mut results = Vec::new();
-    let mut last_index;
-    let mut current_index = initial_oplog_index;
+    let mut current_index = initial_oplog_index.max(OplogIndex::INITIAL);
     let mut current_component_revision = initial_component_revision;
+    let last_index = oplog_service
+        .get_last_index(owned_agent_id, agent_mode)
+        .await
+        .map_err(|error| error.to_string())?;
+    let parsed_query = query
+        .text
+        .filter(|text| !text.trim().is_empty())
+        .map(Query::parse)
+        .transpose()?;
+    let mut scanned = 0usize;
+    let mut scanned_through_index = None;
+    let mut attribution_resolver =
+        PublicOplogAttributionResolver::new(oplog_service.clone(), owned_agent_id, agent_mode);
 
-    let query = Query::parse(query)?;
-
-    loop {
-        let (chunk, page_full) = read_public_oplog_chunk(
-            component_service.clone(),
-            oplog_service.clone(),
-            owned_agent_id,
-            agent_mode,
-            agent_type_name,
-            current_component_revision,
-            current_index,
-            count,
-            Some(&query),
-            &mut builder,
-        )
-        .await?;
-
-        results.extend(chunk.entries);
-
-        last_index = chunk.last_index;
-        current_index = chunk.next_oplog_index;
-        current_component_revision = chunk.current_component_revision;
-
-        if page_full || current_index > last_index || results.len() >= count {
+    let mut page_full = false;
+    'scan: while current_index <= last_index && results.len() < count && scanned < scan_limit {
+        let available = last_index.as_u64() - current_index.as_u64() + 1;
+        let chunk_size = 100
+            .min(scan_limit.saturating_sub(scanned))
+            .min(usize::try_from(available).unwrap_or(usize::MAX));
+        let raw_entries = oplog_service
+            .read_exact(owned_agent_id, agent_mode, current_index, chunk_size as u64)
+            .await
+            .map_err(|error| error.to_string())?;
+        if raw_entries.is_empty() {
             break;
         }
+        for (index, raw_entry) in &raw_entries {
+            attribution_resolver.cache_entry(*index, raw_entry);
+        }
+        for (index, raw_entry) in raw_entries {
+            let entry_component_revision = raw_entry
+                .specifies_component_revision()
+                .unwrap_or(current_component_revision);
+            let timestamp = raw_entry.timestamp();
+            if query.from.is_some_and(|from| timestamp < from)
+                || query.to.is_some_and(|to| timestamp > to)
+            {
+                scanned = scanned.saturating_add(1);
+                scanned_through_index = Some(index);
+                current_index = index.next();
+                current_component_revision = entry_component_revision;
+                continue;
+            }
+            let attribution = attribution_resolver
+                .attribution_for_entry(index, &raw_entry)
+                .await?;
+            let entry = PublicOplogEntry::from_oplog_entry(
+                index,
+                raw_entry,
+                oplog_service.clone(),
+                component_service.clone(),
+                owned_agent_id,
+                agent_mode,
+                agent_type_name,
+                entry_component_revision,
+            )
+            .await?;
+            if parsed_query
+                .as_ref()
+                .is_none_or(|query| entry.matches(query))
+            {
+                let entry = PublicOplogEntryWithIndex {
+                    oplog_index: index,
+                    attribution,
+                    entry,
+                };
+                match builder.admit(entry, entry_component_revision)? {
+                    Some(entry) => results.push(entry),
+                    None => {
+                        page_full = true;
+                        break 'scan;
+                    }
+                }
+            }
+            scanned = scanned.saturating_add(1);
+            scanned_through_index = Some(index);
+            current_index = index.next();
+            current_component_revision = entry_component_revision;
+            if results.len() >= count {
+                break 'scan;
+            }
+        }
     }
+    let scan_limit_reached = !page_full && scanned >= scan_limit && current_index <= last_index;
 
     Ok(PublicOplogSearchResult {
         entries: results,
         next_oplog_index: current_index,
         current_component_revision,
         last_index,
+        scanned_through_index,
+        scan_limit_reached,
     })
 }
 

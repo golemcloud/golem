@@ -870,8 +870,10 @@ impl TestDsl for TestWorkerExecutor {
                     environment_id: Some(latest_version.environment_id.into()),
                     cursor,
                     count: 100,
-                    query: query.to_string(),
+                    text: Some(query.to_string()),
                     auth_ctx: Some(self.auth_ctx().into()),
+                    from_timestamp_millis: None,
+                    to_timestamp_millis: None,
                 })
                 .await?
                 .into_inner();
@@ -879,18 +881,17 @@ impl TestDsl for TestWorkerExecutor {
             if let Some(chunk) = chunk.result {
                 match chunk {
                     search_oplog_response::Result::Success(chunk) => {
-                        if chunk.entries.is_empty() {
-                            break;
-                        } else {
-                            result.extend(
-                                self.full_oplog_entries(
-                                    agent_id,
-                                    latest_version.environment_id,
-                                    chunk.entries,
-                                )
-                                .await?,
-                            );
-                            cursor = chunk.next;
+                        result.extend(
+                            self.full_oplog_entries(
+                                agent_id,
+                                latest_version.environment_id,
+                                chunk.entries,
+                            )
+                            .await?,
+                        );
+                        match chunk.next {
+                            None => break,
+                            Some(next_cursor) => cursor = Some(next_cursor),
                         }
                     }
                     search_oplog_response::Result::Failure(error) => {

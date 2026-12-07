@@ -22,6 +22,7 @@ use crate::context::Context;
 use crate::error::service::MapServiceError;
 use crate::log::{LogColorize, log_action, log_warn};
 use crate::model::agent::oplog::AgentOplogEntryView;
+use chrono::{DateTime, Utc};
 use golem_client::api::WorkerClient;
 use golem_common::model::oplog::{OplogCursor, PublicOplogPageEntry};
 use poem::http::StatusCode;
@@ -93,6 +94,8 @@ struct OplogPageQuery {
     cursor_revision: Option<u64>,
     count: Option<u64>,
     query: Option<String>,
+    from_time: Option<DateTime<Utc>>,
+    to_time: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -100,6 +103,9 @@ struct OplogPageQuery {
 struct OplogPageResponse {
     entries: Vec<AgentOplogEntryView>,
     next: Option<OplogCursor>,
+    scanned_through_index: Option<u64>,
+    last_index: u64,
+    scan_limit_reached: bool,
 }
 
 #[handler]
@@ -126,22 +132,49 @@ async fn oplog_page(
     let query = params.query.filter(|query| !query.trim().is_empty());
 
     let clients = server.ctx.golem_clients().await.map_err(upstream_error)?;
-    let result = clients
-        .worker
-        .get_oplog(
-            &server.component_id,
-            &server.agent_id,
-            params.from,
-            count,
-            cursor.as_ref(),
-            query.as_deref(),
-        )
-        .await
-        .map_service_error()
-        .map_err(upstream_error)?;
+    let (page_entries, next, scanned_through_index, last_index, scan_limit_reached) =
+        if query.is_some() || params.from_time.is_some() || params.to_time.is_some() {
+            let result = clients
+                .worker
+                .search_oplog(
+                    &server.component_id,
+                    &server.agent_id,
+                    &golem_client::model::SearchOplogRequest {
+                        text: query,
+                        from: params.from_time,
+                        to: params.to_time,
+                        count,
+                        cursor,
+                    },
+                )
+                .await
+                .map_service_error()
+                .map_err(upstream_error)?;
+            (
+                result.entries,
+                result.next,
+                result.scanned_through_index,
+                result.last_index,
+                result.scan_limit_reached,
+            )
+        } else {
+            let result = clients
+                .worker
+                .get_oplog(
+                    &server.component_id,
+                    &server.agent_id,
+                    params.from,
+                    count,
+                    cursor.as_ref(),
+                )
+                .await
+                .map_service_error()
+                .map_err(upstream_error)?;
+            (result.entries, result.next, None, result.last_index, false)
+        };
 
-    let mut entries = Vec::with_capacity(result.entries.len());
-    for page_entry in result.entries {
+    let mut entries = Vec::with_capacity(page_entries.len());
+    for page_entry in page_entries {
         entries.push(
             oplog_page_entry_view(
                 &server.ctx,
@@ -157,7 +190,10 @@ async fn oplog_page(
 
     Ok(Json(OplogPageResponse {
         entries,
-        next: result.next,
+        next,
+        scanned_through_index,
+        last_index,
+        scan_limit_reached,
     }))
 }
 

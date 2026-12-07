@@ -93,6 +93,7 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::{
     AgentId, AgentInvocation, AgentInvocationPayload, AgentInvocationResult, Empty, OwnedAgentId,
+    Timestamp,
 };
 use golem_common::schema::agent::FieldSource;
 use golem_common::schema::graph::reachable_defs;
@@ -129,6 +130,15 @@ pub struct PublicOplogSearchResult<E = PublicOplogEntryWithIndex> {
     pub next_oplog_index: OplogIndex,
     pub current_component_revision: ComponentRevision,
     pub last_index: OplogIndex,
+    pub scanned_through_index: Option<OplogIndex>,
+    pub scan_limit_reached: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PublicOplogSearchQuery<'a> {
+    pub text: Option<&'a str>,
+    pub from: Option<Timestamp>,
+    pub to: Option<Timestamp>,
 }
 
 #[async_trait]

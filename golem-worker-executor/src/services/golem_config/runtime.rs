@@ -37,6 +37,7 @@ pub struct Limits {
     pub epoch_interval: Duration,
     pub epoch_ticks: u64,
     pub max_oplog_query_pages_size: usize,
+    pub max_oplog_search_scan_size: usize,
     /// Maximum encoded size of one oplog query page. A page always holds at least one entry.
     pub max_oplog_query_page_bytes: usize,
     /// Oplog query pages omit entries whose encoded size is larger than this. The oplog entry
@@ -104,6 +105,11 @@ impl SafeDisplay for Limits {
             &mut result,
             "max oplog query pages: {}",
             self.max_oplog_query_pages_size
+        );
+        let _ = writeln!(
+            &mut result,
+            "max oplog search scan size: {}",
+            self.max_oplog_search_scan_size
         );
         let _ = writeln!(
             &mut result,
@@ -521,6 +527,7 @@ impl Default for Limits {
             epoch_interval: Duration::from_millis(10),
             epoch_ticks: 1,
             max_oplog_query_pages_size: 100,
+            max_oplog_search_scan_size: 10_000,
             max_oplog_query_page_bytes: 8 * 1024 * 1024,
             max_inline_oplog_entry_size: 1024 * 1024,
             max_concurrent_oplog_entry_reads: 4,

@@ -14,7 +14,7 @@
 
 pub(crate) mod invocation_session;
 pub mod oplog_serve;
-mod stream;
+pub(crate) mod stream;
 mod stream_output;
 
 pub(crate) use stream::insecure_connector;
@@ -44,7 +44,7 @@ use crate::model::agent::action_result::{
     AgentPluginToggleResult, AgentResumeResult, AgentRevertResult, AgentSimulateCrashResult,
 };
 use crate::model::agent::files::{AgentFilesView, FileNodeView};
-use crate::model::agent::oplog::AgentOplogEntryView;
+use crate::model::agent::oplog::{AgentOplogEntryView, AgentOplogSearchPage};
 use crate::model::agent::oplog_html::{
     OplogViewerDocument, OplogViewerMode, render_oplog_viewer_html,
 };
@@ -57,16 +57,16 @@ use crate::model::help::{
 };
 use crate::model::invoke_result_view::InvokeResultView;
 use crate::model::text_format::{log_fuzzy_match, log_text_view};
-use anyhow::{Context as AnyhowContext, anyhow, bail};
+use anyhow::{Context as AnyhowContext, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
 use colored::Colorize;
 
 use crate::agent_id_display::SourceLanguage;
 use crate::context::GlobalEnvironmentSelector;
 use crate::model::agent::{
-    AgentActionError, AgentIdMatch, AgentListMode, AgentMetadata, AgentMetadataView,
-    AgentUpdateMode, AgentsMetadataResponseView, BulkAgentActionResult, RawAgentId,
-    RedeployAgentError,
+    AgentActionError, AgentIdMatch, AgentListMode, AgentListPage, AgentListPageCursor,
+    AgentListRequest, AgentMetadata, AgentMetadataView, AgentUpdateMode,
+    AgentsMetadataResponseView, BulkAgentActionResult, RawAgentId, RedeployAgentError,
 };
 use crate::model::environment::{
     EnvironmentReference, EnvironmentResolveMode, ResolvedEnvironmentIdentity,
@@ -99,7 +99,7 @@ use crossterm::queue;
 use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 use inquire::Confirm;
 use itertools::{EitherOrBoth, Itertools};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Stdout, Write};
 use std::path::Path;
@@ -140,6 +140,31 @@ fn pending_update_progress(
 
 pub struct AgentCommandHandler {
     ctx: Arc<Context>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AgentPageBudget {
+    remaining: u64,
+}
+
+impl AgentPageBudget {
+    fn new(limit: u64) -> Self {
+        Self { remaining: limit }
+    }
+
+    fn request_count(self) -> Option<u64> {
+        (self.remaining > 0).then_some(self.remaining)
+    }
+
+    fn consume(&mut self, count: usize) -> anyhow::Result<()> {
+        let count = u64::try_from(count).unwrap_or(u64::MAX);
+        ensure!(
+            count <= self.remaining,
+            "Agent list response exceeded the requested page size"
+        );
+        self.remaining -= count;
+        Ok(())
+    }
 }
 
 /// Above this many embedded entries the static viewer page becomes slow to open, so the command
@@ -265,11 +290,21 @@ impl AgentCommandHandler {
                     agent_id,
                     from,
                     query,
+                    from_time,
+                    to_time,
                     omit_payloads,
                     viewer,
                 } => {
-                    self.cmd_oplog(agent_id, from, query, omit_payloads, viewer)
-                        .await
+                    self.cmd_oplog(
+                        agent_id,
+                        from,
+                        query,
+                        from_time,
+                        to_time,
+                        omit_payloads,
+                        viewer,
+                    )
+                    .await
                 }
                 AgentSubcommand::Revert {
                     agent_id,
@@ -832,14 +867,22 @@ impl AgentCommandHandler {
         agent_id: AgentIdArgs,
         from: Option<u64>,
         query: Option<String>,
+        from_time: Option<DateTime<Utc>>,
+        to_time: Option<DateTime<Utc>>,
         omit_payloads: bool,
         viewer: OplogViewerArgs,
     ) -> anyhow::Result<()> {
+        ensure!(
+            from_time.zip(to_time).is_none_or(|(from, to)| from <= to),
+            "--from-time must not be later than --to-time"
+        );
         self.ctx.silence_app_context_init().await;
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
         let (component, agent_id) = self.component_by_agent_id_match(&agent_id_match).await?;
 
         let batch_size = self.ctx.http_batch_size();
+        let query = query.filter(|query| !query.trim().is_empty());
+        let is_search = query.is_some() || from_time.is_some() || to_time.is_some();
         let viewer_document =
             |mode: OplogViewerMode, entries: Vec<AgentOplogEntryView>| OplogViewerDocument {
                 mode,
@@ -850,6 +893,8 @@ impl AgentCommandHandler {
                 cli_version: crate::version().to_string(),
                 from,
                 query: query.clone(),
+                from_time,
+                to_time,
                 page_size: batch_size,
                 entries,
             };
@@ -880,22 +925,46 @@ impl AgentCommandHandler {
             let mut entries = Vec::<PublicOplogPageEntry>::new();
             cursor = {
                 let clients = self.ctx.golem_clients().await?;
-
-                let result = clients
-                    .worker
-                    .get_oplog(
-                        &component.id.0,
-                        &agent_id.0,
-                        from,
-                        batch_size,
-                        cursor.as_ref(),
-                        query.as_deref(),
-                    )
-                    .await
-                    .map_service_error()?;
-
-                entries.extend(result.entries);
-                result.next
+                if is_search {
+                    let result = clients
+                        .worker
+                        .search_oplog(
+                            &component.id.0,
+                            &agent_id.0,
+                            &golem_client::model::SearchOplogRequest {
+                                text: query.clone(),
+                                from: from_time,
+                                to: to_time,
+                                count: batch_size,
+                                cursor: cursor.clone(),
+                            },
+                        )
+                        .await
+                        .map_service_error()?;
+                    if result.scan_limit_reached {
+                        let progress = result
+                            .scanned_through_index
+                            .map(|index| format!(" at oplog index {index}"))
+                            .unwrap_or_default();
+                        log_warn(format!("Search scan limit reached{progress}; continuing."));
+                    }
+                    entries.extend(result.entries);
+                    result.next
+                } else {
+                    let result = clients
+                        .worker
+                        .get_oplog(
+                            &component.id.0,
+                            &agent_id.0,
+                            from,
+                            batch_size,
+                            cursor.as_ref(),
+                        )
+                        .await
+                        .map_service_error()?;
+                    entries.extend(result.entries);
+                    result.next
+                }
             };
 
             if !entries.is_empty() {
@@ -964,6 +1033,226 @@ impl AgentCommandHandler {
         }
 
         Ok(())
+    }
+
+    pub async fn oplog_snapshot(
+        &self,
+        component_name: &ComponentName,
+        agent_id: &RawAgentId,
+        max_entries: u64,
+        query: Option<&str>,
+    ) -> anyhow::Result<Vec<AgentOplogEntryView>> {
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let component = self
+            .ctx
+            .component_handler()
+            .resolve_component(&environment, component_name, Some(agent_id.into()))
+            .await?
+            .with_context(|| format!("Component {component_name} not found"))?;
+        let clients = self.ctx.golem_clients().await?;
+        let from = if query.is_none() {
+            let metadata = clients
+                .worker
+                .get_worker_metadata(&component.id.0, &agent_id.0)
+                .await
+                .map_service_error()?;
+            Some(
+                metadata
+                    .last_oplog_index
+                    .as_u64()
+                    .saturating_sub(max_entries.saturating_sub(1)),
+            )
+        } else {
+            None
+        };
+        let mut cursor = None;
+        let mut entries = Vec::new();
+        while entries.len() < max_entries as usize {
+            let remaining = max_entries.saturating_sub(entries.len() as u64);
+            let count = remaining.min(self.ctx.http_batch_size());
+            let (page_entries, next) = if let Some(query) = query {
+                let result = clients
+                    .worker
+                    .search_oplog(
+                        &component.id.0,
+                        &agent_id.0,
+                        &golem_client::model::SearchOplogRequest {
+                            text: Some(query.to_owned()),
+                            from: None,
+                            to: None,
+                            count,
+                            cursor: cursor.clone(),
+                        },
+                    )
+                    .await
+                    .map_service_error()?;
+                (result.entries, result.next)
+            } else {
+                let result = clients
+                    .worker
+                    .get_oplog(&component.id.0, &agent_id.0, from, count, cursor.as_ref())
+                    .await
+                    .map_service_error()?;
+                (result.entries, result.next)
+            };
+            for page_entry in page_entries {
+                entries.push(
+                    oplog_page_entry_view(
+                        &self.ctx,
+                        &component.id.0,
+                        &agent_id.0,
+                        page_entry,
+                        false,
+                    )
+                    .await?,
+                );
+            }
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        entries.truncate(max_entries as usize);
+        Ok(entries)
+    }
+
+    pub async fn oplog_page(
+        &self,
+        component_name: &ComponentName,
+        agent_id: &RawAgentId,
+        from: u64,
+        count: u64,
+    ) -> anyhow::Result<Vec<AgentOplogEntryView>> {
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let component = self
+            .ctx
+            .component_handler()
+            .resolve_component(&environment, component_name, Some(agent_id.into()))
+            .await?
+            .with_context(|| format!("Component {component_name} not found"))?;
+        let clients = self.ctx.golem_clients().await?;
+        let mut cursor = None;
+        let mut entries = Vec::new();
+        while entries.len() < count as usize {
+            let remaining = count.saturating_sub(entries.len() as u64);
+            let result = clients
+                .worker
+                .get_oplog(
+                    &component.id.0,
+                    &agent_id.0,
+                    Some(from),
+                    remaining.min(self.ctx.http_batch_size()),
+                    cursor.as_ref(),
+                )
+                .await
+                .map_service_error()?;
+            for page_entry in result.entries {
+                entries.push(
+                    oplog_page_entry_view(
+                        &self.ctx,
+                        &component.id.0,
+                        &agent_id.0,
+                        page_entry,
+                        false,
+                    )
+                    .await?,
+                );
+            }
+            cursor = result.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        entries.truncate(count as usize);
+        Ok(entries)
+    }
+
+    pub async fn oplog_search_batch(
+        &self,
+        component_name: &ComponentName,
+        agent_id: &RawAgentId,
+        text: Option<&str>,
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+        count: u64,
+        mut cursor: Option<OplogCursor>,
+    ) -> anyhow::Result<AgentOplogSearchPage> {
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let component = self
+            .ctx
+            .component_handler()
+            .resolve_component(&environment, component_name, Some(agent_id.into()))
+            .await?
+            .with_context(|| format!("Component {component_name} not found"))?;
+        let clients = self.ctx.golem_clients().await?;
+        let mut result = clients
+            .worker
+            .search_oplog(
+                &component.id.0,
+                &agent_id.0,
+                &golem_client::model::SearchOplogRequest {
+                    text: text
+                        .filter(|text| !text.trim().is_empty())
+                        .map(ToOwned::to_owned),
+                    from,
+                    to,
+                    count,
+                    cursor,
+                },
+            )
+            .await
+            .map_service_error()?;
+        let mut entries = result.entries;
+        cursor = result.next.take();
+        while entries.len() < count as usize && cursor.is_some() {
+            let remaining = count.saturating_sub(entries.len() as u64);
+            result = clients
+                .worker
+                .search_oplog(
+                    &component.id.0,
+                    &agent_id.0,
+                    &golem_client::model::SearchOplogRequest {
+                        text: text
+                            .filter(|text| !text.trim().is_empty())
+                            .map(ToOwned::to_owned),
+                        from,
+                        to,
+                        count: remaining,
+                        cursor,
+                    },
+                )
+                .await
+                .map_service_error()?;
+            entries.append(&mut result.entries);
+            cursor = result.next.take();
+        }
+        entries.truncate(count as usize);
+        let mut entry_views = Vec::with_capacity(entries.len());
+        for page_entry in entries {
+            entry_views.push(
+                oplog_page_entry_view(&self.ctx, &component.id.0, &agent_id.0, page_entry, false)
+                    .await?,
+            );
+        }
+        Ok(AgentOplogSearchPage {
+            entries: entry_views,
+            next: cursor,
+            scanned_through_index: result.scanned_through_index,
+            last_index: result.last_index,
+            scan_limit_reached: result.scan_limit_reached,
+        })
     }
 
     async fn cmd_revert(
@@ -1104,7 +1393,7 @@ impl AgentCommandHandler {
         };
         let filters = apply_list_mode_filter(filters, mode);
         let (components, filters) = self
-            .resolve_list_components(agent_type_name, component_name, filters)
+            .resolve_list_components(None, agent_type_name, component_name, filters)
             .await?;
 
         if let Some(interval_ms) = refresh {
@@ -1125,6 +1414,7 @@ impl AgentCommandHandler {
                     &filters,
                     mode_overlay.as_ref(),
                     scan_cursor.as_ref(),
+                    None,
                     max_count,
                     precise,
                     false,
@@ -1133,6 +1423,105 @@ impl AgentCommandHandler {
             self.ctx.log_handler().log_output(view)?;
             Ok(())
         }
+    }
+
+    pub async fn list_agent_metadata(
+        &self,
+        request: AgentListRequest,
+    ) -> anyhow::Result<AgentListPage> {
+        let mode_overlay =
+            if request.mode == AgentListMode::All && !user_set_mode_filter(&request.filters) {
+                Some(all_modes_filter())
+            } else {
+                None
+            };
+        let filters = apply_list_mode_filter(request.filters, request.mode);
+        let (mut components, filters) = self
+            .resolve_list_components(
+                request.environment_reference.as_ref(),
+                request.agent_type_name,
+                request.component_name,
+                filters,
+            )
+            .await?;
+
+        if request.max_count.is_none() {
+            let response = self
+                .list_agents(
+                    &components,
+                    &filters,
+                    mode_overlay.as_ref(),
+                    request.scan_cursor.as_ref(),
+                    None,
+                    None,
+                    request.precise,
+                    request.stable_sort,
+                )
+                .await?;
+            return Ok(AgentListPage {
+                response,
+                cursor: AgentListPageCursor::default(),
+            });
+        }
+
+        components.sort_by(|left, right| left.component_name.cmp(&right.component_name));
+        let available_components = components
+            .iter()
+            .map(|component| component.component_name.to_string())
+            .collect::<HashSet<_>>();
+        let mut cursor = request.page_cursor.unwrap_or_else(|| AgentListPageCursor {
+            components: components
+                .iter()
+                .map(|component| (component.component_name.to_string(), None))
+                .collect(),
+        });
+        cursor
+            .components
+            .retain(|component, _| available_components.contains(component));
+
+        let mut budget = AgentPageBudget::new(request.max_count.unwrap_or_default());
+        let mut response = AgentsMetadataResponseView::default();
+        for component in components {
+            let component_name = component.component_name.to_string();
+            let Some(component_cursor) = cursor.components.get(&component_name).cloned() else {
+                continue;
+            };
+            let Some(request_count) = budget.request_count() else {
+                break;
+            };
+            let (agents, next_cursor) = self
+                .list_component_agents(
+                    &component.component_name,
+                    &component.id,
+                    Some(&filters),
+                    mode_overlay.as_ref(),
+                    component_cursor.as_ref(),
+                    Some(request_count),
+                    request.precise,
+                )
+                .await?;
+            budget.consume(agents.len())?;
+            self.append_agent_metadata_views(&mut response, agents)
+                .await?;
+            match next_cursor {
+                Some(next_cursor) => {
+                    cursor.components.insert(component_name, Some(next_cursor));
+                }
+                None => {
+                    cursor.components.remove(&component_name);
+                }
+            }
+        }
+
+        if request.stable_sort {
+            response.agents.sort_by(|left, right| {
+                left.component_name
+                    .cmp(&right.component_name)
+                    .then_with(|| left.agent_id.0.cmp(&right.agent_id.0))
+            });
+        }
+
+        Ok(AgentListPage { response, cursor })
     }
 
     async fn list_with_refresh(
@@ -1171,6 +1560,7 @@ impl AgentCommandHandler {
                         filters,
                         mode_overlay,
                         scan_cursor,
+                        None,
                         max_count,
                         precise,
                         true,
@@ -1220,6 +1610,7 @@ impl AgentCommandHandler {
 
     async fn resolve_list_components(
         &self,
+        environment_reference: Option<&EnvironmentReference>,
         agent_type_name: Option<AgentTypeName>,
         component_name: Option<ComponentName>,
         filters: Vec<String>,
@@ -1232,7 +1623,10 @@ impl AgentCommandHandler {
                 let environment = self
                     .ctx
                     .environment_handler()
-                    .resolve_environment(EnvironmentResolveMode::Any)
+                    .resolve_opt_environment_reference(
+                        EnvironmentResolveMode::Any,
+                        environment_reference,
+                    )
                     .await?;
                 debug!("Finding agent type {}", agent_type_name.0);
                 let Some(agent_type) = self
@@ -1273,7 +1667,10 @@ impl AgentCommandHandler {
                 let selected_components = self
                     .ctx
                     .component_handler()
-                    .must_select_components_by_app_dir_or_name(component_name.as_ref())
+                    .must_select_components_by_app_dir_or_name_for_environment(
+                        component_name.as_ref(),
+                        environment_reference,
+                    )
                     .await?;
 
                 let environment = &selected_components.environment;
@@ -1321,6 +1718,7 @@ impl AgentCommandHandler {
         filters: &[String],
         mode_overlay: Option<&AgentFilter>,
         scan_cursor: Option<&ScanCursor>,
+        component_scan_cursors: Option<&BTreeMap<String, ScanCursor>>,
         max_count: Option<u64>,
         precise: bool,
         stable_sort: bool,
@@ -1345,78 +1743,28 @@ impl AgentCommandHandler {
         let mut view = AgentsMetadataResponseView::default();
 
         for component in components {
+            let component_cursor = if let Some(component_scan_cursors) = component_scan_cursors {
+                let Some(cursor) = component_scan_cursors.get(component.component_name.as_str())
+                else {
+                    continue;
+                };
+                Some(cursor)
+            } else {
+                scan_cursor
+            };
             let (agents, component_scan_cursor) = self
                 .list_component_agents(
                     &component.component_name,
                     &component.id,
                     Some(filters),
                     mode_overlay,
-                    scan_cursor,
+                    component_cursor,
                     max_count,
                     precise,
                 )
                 .await?;
 
-            for agent in agents {
-                let raw_agent_id = agent.agent_id.agent_id.clone();
-
-                let agent_component = self
-                    .ctx
-                    .component_handler()
-                    .get_component_revision_by_id(
-                        &agent.agent_id.component_id,
-                        agent.component_revision,
-                    )
-                    .await?;
-
-                let parsed_agent_type_name =
-                    ParsedAgentId::parse_agent_type_name(&raw_agent_id).ok();
-
-                let defaults = parsed_agent_type_name.as_ref().and_then(|agent_type_name| {
-                    agent_component
-                        .metadata
-                        .agent_type_provision_configs()
-                        .get(agent_type_name)
-                        .cloned()
-                });
-
-                let source_language = parsed_agent_type_name
-                    .as_ref()
-                    .and_then(|type_name| {
-                        agent_component
-                            .metadata
-                            .agent_types()
-                            .iter()
-                            .find(|at| &at.type_name == type_name)
-                            .map(|at| SourceLanguage::from(at.source_language.as_str()))
-                    })
-                    .unwrap_or_default();
-
-                let secret_config_paths = parsed_agent_type_name
-                    .as_ref()
-                    .map(|agent_type_name| {
-                        secret_config_paths_for_agent_type(
-                            agent_component.metadata.agent_types(),
-                            agent_type_name,
-                        )
-                    })
-                    .unwrap_or_default();
-
-                let mut agent_view = AgentMetadataView::from(agent)
-                    .with_defaults(defaults)
-                    .with_secret_config_paths(secret_config_paths);
-
-                let parsed = ParsedAgentId::parse(&raw_agent_id, &agent_component.metadata).ok();
-                agent_view.agent_id = crate::agent_id_display::render_agent_id_or_raw(
-                    parsed.as_ref(),
-                    &source_language,
-                    &raw_agent_id,
-                )
-                .into();
-
-                view.agents
-                    .push(agent_view.with_source_language(source_language));
-            }
+            self.append_agent_metadata_views(&mut view, agents).await?;
             component_scan_cursor
                 .into_iter()
                 .for_each(|component_scan_cursor| {
@@ -1436,6 +1784,64 @@ impl AgentCommandHandler {
         }
 
         Ok(view)
+    }
+
+    async fn append_agent_metadata_views(
+        &self,
+        view: &mut AgentsMetadataResponseView,
+        agents: Vec<AgentMetadata>,
+    ) -> anyhow::Result<()> {
+        for agent in agents {
+            let raw_agent_id = agent.agent_id.agent_id.clone();
+            let agent_component = self
+                .ctx
+                .component_handler()
+                .get_component_revision_by_id(
+                    &agent.agent_id.component_id,
+                    agent.component_revision,
+                )
+                .await?;
+            let parsed_agent_type_name = ParsedAgentId::parse_agent_type_name(&raw_agent_id).ok();
+            let component_metadata = agent_component.metadata;
+            let defaults = parsed_agent_type_name.as_ref().and_then(|agent_type_name| {
+                component_metadata
+                    .agent_type_provision_configs()
+                    .get(agent_type_name)
+                    .cloned()
+            });
+            let source_language = parsed_agent_type_name
+                .as_ref()
+                .and_then(|type_name| {
+                    component_metadata
+                        .agent_types()
+                        .iter()
+                        .find(|agent_type| &agent_type.type_name == type_name)
+                        .map(|agent_type| SourceLanguage::from(agent_type.source_language.as_str()))
+                })
+                .unwrap_or_default();
+            let secret_config_paths = parsed_agent_type_name
+                .as_ref()
+                .map(|agent_type_name| {
+                    secret_config_paths_for_agent_type(
+                        component_metadata.agent_types(),
+                        agent_type_name,
+                    )
+                })
+                .unwrap_or_default();
+            let parsed = ParsedAgentId::parse(&raw_agent_id, &component_metadata).ok();
+            let mut agent_view = AgentMetadataView::from(agent)
+                .with_defaults(defaults)
+                .with_secret_config_paths(secret_config_paths);
+            agent_view.agent_id = crate::agent_id_display::render_agent_id_or_raw(
+                parsed.as_ref(),
+                &source_language,
+                &raw_agent_id,
+            )
+            .into();
+            view.agents
+                .push(agent_view.with_source_language(source_language));
+        }
+        Ok(())
     }
 
     async fn cmd_interrupt(&self, agent_id: AgentIdArgs) -> anyhow::Result<()> {
@@ -2442,6 +2848,35 @@ impl AgentCommandHandler {
         }
 
         Ok(result)
+    }
+
+    pub(crate) async fn stream_connection(
+        &self,
+        component_name: &ComponentName,
+        agent_id: &RawAgentId,
+        consumer: Arc<dyn stream::AgentStreamConsumer>,
+    ) -> anyhow::Result<AgentConnection> {
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let component = self
+            .ctx
+            .component_handler()
+            .resolve_component(&environment, component_name, Some(agent_id.into()))
+            .await?
+            .with_context(|| format!("Component {component_name} not found"))?;
+
+        AgentConnection::with_consumer(
+            self.ctx.worker_service_url().clone(),
+            self.ctx.auth_token().await?,
+            &component.id,
+            agent_id.0.clone(),
+            self.ctx.allow_insecure(),
+            self.ctx.agent_stream_ping_interval(),
+            consumer,
+        )
     }
 
     /// Deletes all agents of a component. Best-effort: a failure on one agent does not stop the
@@ -3580,10 +4015,11 @@ fn validate_public_invocation_agent_id(
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentListMode, AgentUpdateMode, apply_list_mode_filter, build_repl_agent_id,
-        is_selected_update_attempt, normalize_public_agent_id, parse_method_argument_schema_value,
-        parse_method_parameters_with_error_table, pending_update_progress, render_revert_command,
-        split_agent_id, validate_ordinary_agent_type, validate_public_invocation_agent_id,
+        AgentListMode, AgentPageBudget, AgentUpdateMode, apply_list_mode_filter,
+        build_repl_agent_id, is_selected_update_attempt, normalize_public_agent_id,
+        parse_method_argument_schema_value, parse_method_parameters_with_error_table,
+        pending_update_progress, render_revert_command, split_agent_id,
+        validate_ordinary_agent_type, validate_public_invocation_agent_id,
     };
     use crate::agent_id_display::SourceLanguage;
     use crate::context::GlobalEnvironmentSelector;
@@ -3604,6 +4040,18 @@ mod tests {
     use pretty_assertions::assert_eq;
     use test_r::test;
     use uuid::Uuid;
+
+    #[test]
+    fn agent_page_budget_caps_a_page_across_components() {
+        let mut budget = AgentPageBudget::new(200);
+
+        assert_eq!(budget.request_count(), Some(200));
+        budget.consume(125).unwrap();
+        assert_eq!(budget.request_count(), Some(75));
+        budget.consume(75).unwrap();
+        assert_eq!(budget.request_count(), None);
+        assert!(budget.consume(1).is_err());
+    }
 
     #[test]
     fn await_update_attempt_filter_ignores_earlier_same_target_outcomes() {

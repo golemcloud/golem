@@ -21,6 +21,7 @@ use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::NotCancellable;
 use crate::durable_host::concurrent::ResolvedCall;
 use crate::model::public_oplog::PublicOplogEntryOps;
+use crate::model::public_oplog::PublicOplogSearchQuery;
 use crate::model::public_oplog::find_component_revision_at;
 use crate::model::public_oplog::get_public_oplog_chunk;
 use crate::model::public_oplog::search_public_oplog;
@@ -229,7 +230,11 @@ async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
         current_component_revision,
         entry.next_oplog_index,
         entry.page_size,
-        &entry.query,
+        usize::MAX,
+        PublicOplogSearchQuery {
+            text: Some(&entry.query),
+            ..Default::default()
+        },
     )
     .await
 }

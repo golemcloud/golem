@@ -45,7 +45,6 @@ pub struct StartingRouter {
     management_host: Option<String>,
     ready: Arc<OnceLock<ReadyRouter>>,
 }
-
 struct ReadyRouter {
     app: BoxEndpoint<'static, Response>,
     // Keeps the worker executor alive for as long as the router is serving requests. Dropping its
@@ -148,6 +147,8 @@ impl StartingRouter {
             worker_executor,
             worker_service,
             prometheus_registry,
+            #[cfg(feature = "local-observability")]
+            observability,
             ..
         } = started_components;
 
@@ -229,6 +230,10 @@ impl StartingRouter {
                 worker_service_api.clone(),
             )
             .at(
+                "/v1/components/:component_id/workers/:agent_name/oplog/search",
+                worker_service_api.clone(),
+            )
+            .at(
                 "/v1/components/:component_id/workers/:agent_name/resume",
                 worker_service_api.clone(),
             )
@@ -248,6 +253,15 @@ impl StartingRouter {
             .at("/metrics", metrics)
             // Everything else is routed to registry service
             .at("*", registry_service_api.clone());
+        #[cfg(feature = "local-observability")]
+        let management = match observability {
+            Some(observability) => crate::observability::add_routes(
+                management,
+                observability,
+                golem_client::LOCAL_WELL_KNOWN_TOKEN,
+            ),
+            None => management,
+        };
         let management = with_management_middleware(management, cors_origin_regex);
 
         let app = match self.management_host {
