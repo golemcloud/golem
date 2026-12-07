@@ -79,13 +79,11 @@ impl Occupancy {
     }
 }
 
-/// Whether an invocation of `operation` runs alone: an agent-hosted tool or work of the executor
-/// itself starts only while no other invocation runs, and nothing starts while it runs.
+/// Whether an invocation of `operation` runs alone: work of the executor itself starts only while
+/// no other invocation runs, and nothing starts while it runs. An external-tool invocation runs in
+/// the busy period, as an agent method does.
 fn runs_alone(operation: Option<&InvocationOperation>) -> bool {
-    matches!(
-        operation,
-        Some(InvocationOperation::Tool(_) | InvocationOperation::Internal)
-    )
+    matches!(operation, Some(InvocationOperation::Internal))
 }
 
 /// Why the first due pending invocation does not start now.
@@ -556,6 +554,37 @@ mod tests {
     }
 
     #[test]
+    fn an_external_tool_starts_beside_a_running_method_and_executor_work_runs_alone() {
+        let policy = AdmissionPolicy::new(
+            NonZeroUsize::new(2).unwrap(),
+            InvocationOverlap::Overlapping,
+        );
+        let now = Timestamp::from(NOW);
+        let with_operation = |operation: InvocationOperation| PendingInvocationRef {
+            operation: Some(operation),
+            ..pending(5, None)
+        };
+        let tool = [
+            with_operation(InvocationOperation::Tool("tool:t/run".to_string())),
+            pending(6, None),
+        ];
+        assert_eq!(started(policy.next(&tool, running(1), now)), Some(5));
+        assert_eq!(
+            policy.next(&tool, running(2), now),
+            Admission::Wait(AdmissionWait::RunningBoundFull)
+        );
+        let internal = [with_operation(InvocationOperation::Internal)];
+        assert_eq!(
+            policy.next(&internal, running(1), now),
+            Admission::Wait(AdmissionWait::RunsAlone)
+        );
+        assert_eq!(
+            started(policy.next(&internal, Occupancy::Idle, now)),
+            Some(5)
+        );
+    }
+
+    #[test]
     fn a_serial_agent_starts_an_invocation_only_while_idle() {
         let policy =
             AdmissionPolicy::new(NonZeroUsize::new(32).unwrap(), InvocationOverlap::Serial);
@@ -696,6 +725,13 @@ mod tests {
                 running: started_invocations(&[method()]),
                 pending_invocations: pending,
                 ..Default::default()
+            }
+        }
+
+        fn internal(index: u64) -> PendingInvocationRef {
+            PendingInvocationRef {
+                operation: Some(InvocationOperation::Internal),
+                ..pending(index, None)
             }
         }
 
@@ -923,11 +959,21 @@ mod tests {
             assert_eq!(
                 check(
                     overlapping(4),
-                    &status(vec![tool(6)]),
+                    &status(vec![internal(6)]),
                     &[invocation(1)],
                     false
                 ),
                 AppendCheck::ReentrantCall
+            );
+            assert_eq!(
+                check(
+                    overlapping(4),
+                    &status(vec![tool(6)]),
+                    &[invocation(1)],
+                    false
+                ),
+                AppendCheck::Append,
+                "an external tool ahead starts beside the running method"
             );
             assert_eq!(
                 check(
