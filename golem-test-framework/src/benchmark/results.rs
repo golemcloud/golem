@@ -1771,6 +1771,10 @@ impl BenchmarkRunResult {
     pub fn keep_primary_only(&mut self) {
         self.duration_results.retain(|key, _| key.primary);
         self.count_results.retain(|key, _| key.primary);
+        for iteration in &mut self.iteration_results {
+            iteration.duration_samples.retain(|key, _| key.primary);
+            iteration.count_samples.retain(|key, _| key.primary);
+        }
     }
 
     pub fn failure_count(&self) -> u64 {
@@ -1780,6 +1784,11 @@ impl BenchmarkRunResult {
     pub fn drop_zero_counts(&mut self, retain_selected: bool) {
         self.count_results
             .retain(|key, result| result.max > 0 || (retain_selected && key.primary));
+        for iteration in &mut self.iteration_results {
+            iteration
+                .count_samples
+                .retain(|key, _| self.count_results.contains_key(key));
+        }
     }
 
     pub fn drop_details(&mut self) {
@@ -1983,8 +1992,10 @@ mod tests {
         recorder.count(&ResultKey::primary("seeded-sessions"), 0);
         recorder.count(&ResultKey::primary("items"), 7);
         recorder.count(&ResultKey::secondary("diagnostic-zero"), 0);
+        recorder.count(&ResultKey::secondary("worker-1-retries"), 2);
         recorder.duration(&ResultKey::primary("first-item"), Duration::from_millis(3));
         recorder.duration(&ResultKey::primary("first-item"), Duration::from_millis(17));
+        recorder.duration(&ResultKey::secondary("worker-1"), Duration::from_millis(3));
         result.add_iteration(0, recorder);
         let mut compact = result.clone();
         compact.drop_zero_counts(false);
@@ -1993,11 +2004,28 @@ mod tests {
                 .count_results
                 .contains_key(&ResultKey::primary("seeded-sessions"))
         );
+        let compact_samples = &compact.iteration_results[0].count_samples;
+        assert!(!compact_samples.contains_key(&ResultKey::primary("seeded-sessions")));
+        assert!(!compact_samples.contains_key(&ResultKey::secondary("diagnostic-zero")));
+        assert_eq!(
+            compact_samples[&ResultKey::secondary("worker-1-retries")],
+            vec![2]
+        );
         result.drop_zero_counts(true);
         result.keep_primary_only();
         let json = serde_json::to_string(&result).unwrap();
         let parsed: BenchmarkRunResult = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.count_results.len(), 2);
+        let iteration = &parsed.iteration_results[0];
+        assert!(iteration.duration_samples.keys().all(|key| key.primary));
+        assert_eq!(iteration.duration_samples.len(), 1);
+        assert_eq!(
+            iteration
+                .count_samples
+                .keys()
+                .collect::<std::collections::BTreeSet<_>>(),
+            parsed.count_results.keys().collect()
+        );
         assert_eq!(
             parsed.iteration_results[0].count_samples[&ResultKey::primary("seeded-sessions")],
             vec![0]

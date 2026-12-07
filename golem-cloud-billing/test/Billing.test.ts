@@ -2366,6 +2366,25 @@ describe("Polar billing", () => {
       expect(upstreams.deletionHolds.get(accountId)).toBe(unpaidHold)
     })
 
+    it("counts the payment of a settlement after its discount", async () => {
+      const accountId = randomUUID()
+      await unpaidAfterEnd(accountId)
+
+      // A discount of $0.01 leaves $3.44 of the $3.45 that the account owes.
+      await deliver("order.paid", settlementOrder(accountId, { subtotal_amount: 345, discount_amount: 1, net_amount: 344 }))
+      expect(await settledOrders()).toEqual([])
+      expect(upstreams.planOf(accountId).planId).toBe(suspendedPlanId)
+
+      await deliver(
+        "order.paid",
+        settlementOrder(accountId, { id: "order_settlement_2", subtotal_amount: 346, discount_amount: 1, net_amount: 345 })
+      )
+      expect(await settledOrders()).toEqual([
+        { order_id: "order_1", settlement_order_id: "order_settlement_2", currency: "usd", amount: 345 }
+      ])
+      expect(upstreams.planOf(accountId).planId).toBe(freePlanId)
+    })
+
     it("keeps the account free when Polar charges the original order after its settlement", async () => {
       const accountId = randomUUID()
       await unpaidAfterEnd(accountId)

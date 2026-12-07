@@ -72,7 +72,7 @@ use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::component::Component;
 use golem_service_base::model::retry_policy::StoredRetryPolicy;
 use heck::ToKebabCase;
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 
 #[derive(Debug)]
 pub struct InProgressDeployedRegisteredAgentType {
@@ -1379,7 +1379,7 @@ impl DeploymentContext {
         let mut creations = Vec::new();
         let mut updates = Vec::new();
         let mut replacements = Vec::new();
-        let mut seen_secrets = HashMap::new();
+        let mut declared_secrets = BTreeMap::<_, (SchemaGraph, bool)>::new();
 
         let agent_declarations = self.registered_agent_types.values().flat_map(|agent_type| {
             agent_type
@@ -1394,8 +1394,7 @@ impl DeploymentContext {
                 continue;
             }
 
-            let canonical_agent_secret_path =
-                CanonicalAgentSecretPath::from_path_in_unknown_casing(&config.path);
+            let canonical_agent_secret_path = CanonicalAgentSecretPath::from_segments(&config.path);
 
             // The agent-type-declared secret value type is already a
             // schema-native `SchemaType`; pair it with the agent's shared
@@ -1409,12 +1408,17 @@ impl DeploymentContext {
                 errors
             );
 
-            match seen_secrets.entry(canonical_agent_secret_path.clone()) {
-                hash_map::Entry::Vacant(e) => {
-                    e.insert(config_secret_schema.clone());
+            let required = !matches!(
+                declaration_graph.resolve_ref(&config.value_type),
+                Ok(SchemaType::Option { .. })
+            );
+            match declared_secrets.entry(canonical_agent_secret_path.clone()) {
+                btree_map::Entry::Vacant(e) => {
+                    e.insert((config_secret_schema, required));
                 }
-                hash_map::Entry::Occupied(e) => {
-                    let seen_secret_schema = e.get();
+                btree_map::Entry::Occupied(mut e) => {
+                    let (seen_secret_schema, seen_required) = e.get_mut();
+                    *seen_required |= required;
                     // Compare the two agent-declared secret types
                     // structurally across their own graphs: each agent type
                     // carries its own `defs`, so a raw `SchemaGraph` equality
@@ -1433,11 +1437,11 @@ impl DeploymentContext {
                             errors
                         );
                     }
-                    // we already processed this secret previously, nothing to do here
-                    continue;
                 }
             }
+        }
 
+        for (canonical_agent_secret_path, (config_secret_schema, required)) in declared_secrets {
             if let Some(environment_agent_secret_declaration) =
                 env_secrets.get(&canonical_agent_secret_path)
             {
@@ -1505,8 +1509,15 @@ impl DeploymentContext {
                     }
                 }
             } else {
-                // secret does not yet exist in environment, create it with optional default.
                 let agent_secret_default = defaults.get(&canonical_agent_secret_path);
+                if agent_secret_default.is_none() {
+                    if required {
+                        errors.push(DeployValidationError::AgentSecretReferenceNotFound {
+                            path: canonical_agent_secret_path,
+                        });
+                    }
+                    continue;
+                }
 
                 let agent_secret_value = ok_or_continue!(
                     parse_default_secret_value(

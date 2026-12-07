@@ -16,8 +16,8 @@ use crate::components::redis::Redis;
 use crate::config::TestDependencies;
 use crate::dsl::invocation_session::{InvocationSession, InvocationStartBuilder};
 use crate::dsl::{
-    AgentResult, EnvironmentOptions, TestDsl, TestDslExtended, WorkerLogEventStream,
-    build_ifs_archive, default_agent_initial_permissions_without_card_grants,
+    AgentResult, EnvironmentOptions, StoreComponentBuilder, TestDsl, TestDslExtended,
+    WorkerLogEventStream, build_ifs_archive, default_agent_initial_permissions_without_card_grants,
     default_agent_type_provision_config_creation_for_account, deployment_from_plan,
 };
 use crate::model::IFSEntry;
@@ -46,6 +46,7 @@ use golem_common::model::agent::{
     AgentConfigEntryDto, AgentFileSystemNode, AgentMetadataDto, AgentUpdateMode, RevertWorkerTarget,
 };
 use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
+use golem_common::model::agent_secret::AgentSecretPath;
 use golem_common::model::application::{
     Application, ApplicationCreation, ApplicationId, ApplicationName,
 };
@@ -57,8 +58,8 @@ use golem_common::model::component::{
     ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate, ToolProvisionConfigCreation,
     ToolProvisionConfigUpdate,
 };
-use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::deployment::{CurrentDeployment, DeploymentCreation};
+use golem_common::model::deployment::{DeploymentAgentSecretDefault, DeploymentRevision};
 use golem_common::model::environment::{
     Environment, EnvironmentCreation, EnvironmentId, EnvironmentName,
 };
@@ -84,6 +85,41 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use tracing::trace;
 use uuid::Uuid;
+
+/// Deployment values for shared WASM fixtures used by tests that do not exercise secret setup.
+pub fn fixture_agent_secret_defaults(wasm_name: &str) -> Vec<DeploymentAgentSecretDefault> {
+    use serde_json::json;
+
+    let defaults = match wasm_name {
+        "golem_it_agent_sdk_rust_release" => vec![
+            ("secret", json!("fixture")),
+            ("complex_secret", json!({"foo": "fixture", "bar": 1})),
+            ("nested.nested_secret", json!(42)),
+            ("secret_path", json!("fixture")),
+        ],
+        "golem_it_agent_sdk_ts" => vec![
+            ("secret", json!("fixture")),
+            ("complexSecret", json!({"foo": "fixture", "bar": 1})),
+            ("nested.nestedSecret", json!(42)),
+            ("secretPath", json!("fixture")),
+        ],
+        "golem_it_tool_streaming_rust_caller_release" => {
+            vec![
+                ("secret", json!("fixture")),
+                ("tool_secret", json!("fixture")),
+            ]
+        }
+        "golem_it_external_durable_streams_release" => vec![("bearer", json!("fixture"))],
+        _ => Vec::new(),
+    };
+    defaults
+        .into_iter()
+        .map(|(path, secret_value)| DeploymentAgentSecretDefault {
+            path: AgentSecretPath(path.split('.').map(str::to_string).collect()),
+            secret_value,
+        })
+        .collect()
+}
 
 fn default_tool_deployment_configs(
     tools: &[golem_common::schema::tool::Tool],
@@ -340,6 +376,15 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         self.account_email.clone()
     }
 
+    fn component(
+        &self,
+        environment_id: &EnvironmentId,
+        name: &str,
+    ) -> StoreComponentBuilder<'_, Self> {
+        StoreComponentBuilder::new(self, *environment_id, name.to_string())
+            .with_required_static_config(&[])
+    }
+
     async fn store_component_with(
         &self,
         wasm_name: &str,
@@ -418,7 +463,10 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
             .await?;
 
         if self.auto_deploy_enabled {
-            self.deploy_environment(component.environment_id).await?;
+            self.deploy_environment_with(component.environment_id, |deployment| {
+                deployment.agent_secret_defaults = fixture_agent_secret_defaults(wasm_name);
+            })
+            .await?;
         }
 
         Ok(component)

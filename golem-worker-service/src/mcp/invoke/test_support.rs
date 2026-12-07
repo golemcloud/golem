@@ -689,6 +689,7 @@ impl WorkerClient for RecordingWorkerClient {
         &self,
         _: &AgentId,
         _: bool,
+        _: bool,
         _: EnvironmentId,
         _: AgentFingerprint,
         _: AuthCtx,

@@ -14,7 +14,7 @@
 
 use super::environment::{EnvironmentError, EnvironmentService};
 use super::registry_change_notifier::{RegistryChangeNotifier, RequiresNotificationSignalExt};
-use crate::repo::agent_secret::AgentSecretRepo;
+use crate::repo::agent_secret::{AgentSecretRepo, normalize_destinations};
 use crate::repo::model::agent_secrets::{
     AgentSecretAuthExtRevisionRecord, AgentSecretCreationRecord, AgentSecretDestinations,
     AgentSecretRepoError, AgentSecretRevisionRecord,
@@ -545,6 +545,15 @@ impl AgentSecretService {
         if update.current_revision != agent_secret.revision {
             return Err(AgentSecretError::ConcurrentModification);
         };
+
+        let destinations = destinations.map(normalize_destinations).transpose()?;
+        if matches!(update.secret_value, OptionalFieldUpdate::NoChange)
+            && destinations
+                .as_ref()
+                .is_none_or(|destinations| destinations == &agent_secret.destinations)
+        {
+            return Ok(agent_secret);
+        }
 
         agent_secret.revision = agent_secret.revision.next()?;
 

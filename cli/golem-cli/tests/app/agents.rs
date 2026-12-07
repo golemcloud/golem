@@ -53,6 +53,12 @@ pub(super) async fn streaming_invocation_context() -> TestContext {
                 presets:
                   release: {{}}
 
+            agents:
+              ConfiguredRpcTarget:
+                config:
+                  count: 0
+                  label: streaming-fixture
+
             environments:
               local:
                 server: local

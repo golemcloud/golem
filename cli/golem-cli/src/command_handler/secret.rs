@@ -105,7 +105,7 @@ impl SecretCommandHandler {
                 .resolve_environment(EnvironmentResolveMode::Any)
                 .await?;
 
-            let canonical = CanonicalAgentSecretPath::from_path_in_unknown_casing(&path.0);
+            let canonical = CanonicalAgentSecretPath::from_segments(&path.0);
 
             let secret = clients
                 .agent_secrets
@@ -173,7 +173,7 @@ impl SecretCommandHandler {
             }
         };
 
-        let canonical_path = CanonicalAgentSecretPath::from_path_in_unknown_casing(&path.0);
+        let canonical_path = CanonicalAgentSecretPath::from_segments(&path.0);
 
         let existing = if update_existing {
             clients
@@ -299,7 +299,7 @@ impl SecretCommandHandler {
         update_existing: bool,
     ) -> anyhow::Result<AgentSecretDto> {
         let clients = self.ctx.golem_clients().await?;
-        let canonical_path = CanonicalAgentSecretPath::from_path_in_unknown_casing(&path.0);
+        let canonical_path = CanonicalAgentSecretPath::from_segments(&path.0);
 
         match clients
             .agent_secrets

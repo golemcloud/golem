@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod debug_render;
+mod fixture_config;
 pub mod invocation_error;
 pub mod invocation_session;
 pub mod output_ledger;
@@ -486,7 +487,7 @@ pub trait TestDsl: Sync {
         environment_id: &EnvironmentId,
         precompiled: &PrecompiledComponent,
     ) -> StoreComponentBuilder<'_, Self> {
-        StoreComponentBuilder::new(self, *environment_id, precompiled.wasm_name.clone())
+        self.component(environment_id, &precompiled.wasm_name)
             .name(&precompiled.package_name)
     }
 
@@ -1382,6 +1383,12 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
     /// Set the name of the component.
     pub fn name(mut self, name: &str) -> Self {
         self.name = name.to_string();
+        self
+    }
+
+    /// Upload another WASM file (without its extension) with this fixture's configuration.
+    pub fn wasm_name(mut self, wasm_name: &str) -> Self {
+        self.wasm_name = wasm_name.to_string();
         self
     }
 

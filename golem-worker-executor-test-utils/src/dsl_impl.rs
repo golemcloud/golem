@@ -434,6 +434,7 @@ impl TestWorkerExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(level = "debug", skip_all)]
     async fn invoke_and_await_target(
         &self,
         component: &ComponentDto,
@@ -1053,6 +1054,7 @@ impl TestDsl for TestWorkerExecutor {
                 auth_ctx: Some(self.auth_ctx().into()),
                 caller: Some(Caller::anonymous().into()),
                 expected_fingerprint: None,
+                wake: false,
             })
             .await?
             .into_inner();

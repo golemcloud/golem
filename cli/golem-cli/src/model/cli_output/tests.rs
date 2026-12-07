@@ -3789,6 +3789,17 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                 outcome: PublicSpanOutcome::Completed,
             },
         }),
+        PublicOplogEntry::RpcWaiterRegistered(RpcWaiterRegisteredParams {
+            timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(9)),
+            waiter_agent_id: agent_id(5),
+            waiter_environment_id: EnvironmentId(Uuid::from_u128(10)),
+            waiter_fingerprint: golem_common::model::AgentFingerprint(Uuid::from_u128(11)),
+        }),
+        PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+            timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(9)),
+        }),
         PublicOplogEntry::OplogProcessorCheckpoint(OplogProcessorCheckpointParams {
             timestamp: timestamp(),
             plugin: plugin(4),

@@ -271,8 +271,8 @@ fn write_ts(ctx: &TestContext) {
             import { defineAgent, method, s, Uuid } from '@golemcloud/golem-ts-sdk';
             import { RustUuidTarget } from 'rust-uuid-target-guest-client';
 
-            const uuid = s.uuid() as unknown as z.ZodType<Uuid, Uuid>;
-            const holder = z.object({ primary: uuid, maybe: z.optional(uuid), all: z.array(uuid) });
+            const uuid = s.uuid();
+            const holder = s.record({ primary: uuid, maybe: s.option(uuid), all: s.list(uuid) });
 
             export const TsUuidTarget = defineAgent({
               name: 'TsUuidTarget', id: { key: s.uuid() },

@@ -86,6 +86,8 @@ message OplogEntry {
     MemorySizeReconciledParameters MemorySizeReconciled = 72;
     FilesystemOrderingPointParameters FilesystemOrderingPoint = 75;
     SecretStandInCreatedParameters SecretStandInCreated = 76;
+    RpcWaiterRegisteredParameters RpcWaiterRegistered = 77;
+    RpcWaitersWokenParameters RpcWaitersWoken = 78;
   }
 }
 
@@ -887,6 +889,22 @@ message SnapshotDataParameters {
 message SnapshotConfirmedParameters {
   google.protobuf.Timestamp timestamp = 1;
   string filesystem_snapshot = 2;
+}
+
+// An agent waiting on the result of `invocation_id` asked to be woken when it is committed.
+message RpcWaiterRegisteredParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
+  AgentId waiter_agent_id = 3;
+  golem.common.EnvironmentId waiter_environment_id = 4;
+  golem.common.UUID waiter_fingerprint = 5;
+}
+
+// The waiters registered on `invocation_id` before this entry are no longer registered: they were
+// woken after its result was committed, or the entry replaces a registration that a fork copied.
+message RpcWaitersWokenParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
 }
 
 // The agent released a host resource whose only durable content is its span, and the span closed.

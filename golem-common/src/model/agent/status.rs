@@ -418,6 +418,14 @@ pub enum RunningPhase {
     Settling { result: InvocationResultPosition },
 }
 
+/// An agent incarnation that waits, suspended, on the result of one of this agent's invocations.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub struct RpcWaiter {
+    pub owned_agent_id: OwnedAgentId,
+    pub fingerprint: AgentFingerprint,
+}
+
 /// The invocations that started and have not settled, by their `AgentInvocationStarted` entry.
 /// The agent runs while it holds one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, BinaryCodec)]
@@ -991,6 +999,10 @@ pub struct AgentStatusRecord {
     >,
     /// The invocations that started and have not settled.
     pub running: RunningInvocations,
+    /// The waiters that registered on each invocation, until the agent records that it woke them.
+    /// A registration recorded after a result position that the invocation results still hold is
+    /// not added: the waiter learns the result from its registration.
+    pub rpc_waiters: HashMap<InvocationId, Vec<RpcWaiter>>,
     /// The last invocation cancelled again while it was neither pending nor running. A rejection
     /// `Error` that follows it in a later fold does not replace its earlier cancellation.
     pub withdrawn_again: Option<InvocationId>,
@@ -999,9 +1011,10 @@ pub struct AgentStatusRecord {
     pub total_linear_memory_size: u64,
     pub owned_resources: HashMap<AgentResourceId, AgentResourceDescription>,
     pub oplog_idx: OplogIndex,
-    /// The index of the latest entry other than `AgentInvocationSettled`. A settlement only marks
-    /// the end of the background work that follows a recorded result, so the agent state that the
-    /// result describes stays at this index. Read-only HTTP validators name it.
+    /// The index of the latest entry other than `AgentInvocationSettled`, `RpcWaiterRegistered` and
+    /// `RpcWaitersWoken`. A settlement only marks the end of the background work that follows a
+    /// recorded result, and the waiter entries record other agents' waits, so the agent state stays
+    /// at this index. Read-only HTTP validators name it.
     pub state_oplog_idx: OplogIndex,
     pub active_plugins: HashSet<PluginInstallationId>,
     pub oplog_processor_checkpoints: HashMap<PluginInstallationId, OplogProcessorCheckpointState>,
@@ -1038,6 +1051,10 @@ pub struct AgentStatusRecord {
     /// when the last entry does not load or restore. A successful update clears it together with
     /// the last automatic snapshot entry.
     pub previous_usable_automatic_snapshot: Option<UsableAutomaticSnapshot>,
+    /// Completed external invocations since the last written `Snapshot` entry, including
+    /// constructors, returned method errors and pre-execution rejections. Traps, entity-body
+    /// failures and rejections after a user cancellation do not count.
+    pub invocations_since_snapshot: u64,
     /// The agent mode the worker was created with. Decided at create time and persisted in the
     /// `Create` oplog entry; immutable for the life of the worker. `#[transient]`: it is not part
     /// of the serialized record (it is persisted separately) and defaults to `Durable` on
@@ -1074,6 +1091,7 @@ impl Default for AgentStatusRecord {
             never_live: false,
             pending_durable_stream_cancellations: HashMap::new(),
             running: RunningInvocations::default(),
+            rpc_waiters: HashMap::new(),
             withdrawn_again: None,
             component_revision: ComponentRevision::INITIAL,
             component_size: 0,
@@ -1092,6 +1110,7 @@ impl Default for AgentStatusRecord {
             authoritative_snapshot: None,
             last_automatic_snapshot: None,
             previous_usable_automatic_snapshot: None,
+            invocations_since_snapshot: 0,
             agent_mode: AgentMode::Durable,
         }
     }

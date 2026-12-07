@@ -196,7 +196,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 || (is_secret_config
                     && !policy
                         .secret_keys_readable()
-                        .contains(&CanonicalAgentSecretPath::from_path_in_unknown_casing(path)))
+                        .contains(&CanonicalAgentSecretPath::from_segments(path)))
         });
         if binding_denied {
             return Err(());
@@ -278,7 +278,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let declared_graph = declared_graph.clone();
         let declared_type = declared_type.clone();
         async move {
-            let canonical_path = CanonicalAgentSecretPath::from_path_in_unknown_casing(&path);
+            let canonical_path = CanonicalAgentSecretPath::from_segments(&path);
 
             // Future automatic-update transforms belong here, where both
             // the component-declared type and the guest-expected type are

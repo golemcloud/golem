@@ -459,6 +459,17 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         secret: secret,
     } }
+    RpcWaiterRegistered { record RpcWaiterRegisteredParams => RpcWaiterRegisteredParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        waiter_agent_id: waiter_agent_id.into(),
+        waiter_environment_id: waiter_environment_id.into(),
+        waiter_fingerprint: waiter_fingerprint.0.into(),
+    } }
+    RpcWaitersWoken { record RpcWaitersWokenParams => RpcWaitersWokenParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+    } }
 });
 
 /// The WIT form of a public caller. The WIT user record has no claims, so a guest never gets them,

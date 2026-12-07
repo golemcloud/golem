@@ -625,8 +625,9 @@ multiplier = 2.0
 
 [advanced.worker_executor.suspend]
 ephemeral_max_sleep = "1m"
-rpc_resume_after = "5s"
+rpc_poll_after = "5s"
 rpc_suspend_after = "30s"
+rpc_wake_fallback_after = "10m"
 suspend_after = "10s"
 wait_suspend_check_interval = "10s"
 wait_suspend_grace = "1s"
@@ -1511,8 +1512,9 @@ username = "golem"
 #
 # [advanced.worker_executor.suspend]
 # ephemeral_max_sleep = "1m"
-# rpc_resume_after = "5s"
+# rpc_poll_after = "5s"
 # rpc_suspend_after = "30s"
+# rpc_wake_fallback_after = "10m"
 # suspend_after = "10s"
 # wait_suspend_check_interval = "10s"
 # wait_suspend_grace = "1s"

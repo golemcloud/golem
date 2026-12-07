@@ -218,6 +218,8 @@ impl OplogEntry {
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. }
+            | OplogEntry::RpcWaiterRegistered { .. }
+            | OplogEntry::RpcWaitersWoken { .. }
             | OplogEntry::HostStreamFrame { .. } => EntityAttribution::Unattributed,
         }
     }
@@ -325,7 +327,9 @@ impl OplogEntry {
             | OplogEntry::StreamSession { .. }
             | OplogEntry::ToolAttachmentControl { .. }
             | OplogEntry::ToolAttachmentRead { .. }
-            | OplogEntry::SpanClosed { .. } => None,
+            | OplogEntry::SpanClosed { .. }
+            | OplogEntry::RpcWaiterRegistered { .. }
+            | OplogEntry::RpcWaitersWoken { .. } => None,
         }
     }
 }
@@ -440,7 +444,9 @@ impl OplogScopeProjection {
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
-            | OplogEntry::OplogProcessorCheckpoint { .. } => false,
+            | OplogEntry::OplogProcessorCheckpoint { .. }
+            | OplogEntry::RpcWaiterRegistered { .. }
+            | OplogEntry::RpcWaitersWoken { .. } => false,
         }
     }
 }

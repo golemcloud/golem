@@ -108,6 +108,32 @@ async fn secret_create_update_and_delete(_tracing: &Tracing) {
     let mut ctx = TestContext::new();
     new_rust_app(&mut ctx).await;
 
+    for path in ["api key", "api key "] {
+        let argument = format!("\"{path}\"");
+        let output = ctx
+            .cli([
+                cmd::SECRET,
+                "create",
+                &argument,
+                "--type",
+                "String",
+                "--no-value",
+                flag::FORMAT,
+                "json",
+            ])
+            .await;
+        assert!(output.success_or_dump());
+    }
+    for path in ["api key", "api key "] {
+        let argument = format!("\"{path}\"");
+        let output = ctx
+            .cli([cmd::SECRET, cmd::GET, &argument, flag::FORMAT, "json"])
+            .await;
+        assert_eq!(single_json(&output)["path"], serde_json::json!([path]));
+        let output = ctx.cli([flag::YES, cmd::SECRET, "delete", &argument]).await;
+        assert!(output.success_or_dump());
+    }
+
     for show_secrets in [false, true] {
         let mut visibility = Vec::new();
         if show_secrets {
@@ -307,6 +333,23 @@ async fn secret_create_update_and_delete(_tracing: &Tracing) {
             Some(SchemaValue::String("cli-secret-second".into())),
         )
         .await;
+
+        let output = ctx
+            .cli([
+                cmd::SECRET,
+                "update",
+                "api.key",
+                "--destination",
+                destinations[1],
+                "--destination",
+                destinations[0],
+                flag::FORMAT,
+                "json",
+            ])
+            .await;
+        let unchanged = single_json(&output);
+        assert_metadata(&unchanged, true, &destinations);
+        assert_eq!(unchanged["revision"], destination_only["revision"]);
 
         let output = ctx
             .cli_with_input(

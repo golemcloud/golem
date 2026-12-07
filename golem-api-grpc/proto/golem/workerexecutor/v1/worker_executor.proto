@@ -312,6 +312,8 @@ message ResumeWorkerRequest {
   reserved "principal";
   golem.component.Caller caller = 7;
   golem.common.UUID expected_fingerprint = 6;
+  // A wake of an RPC waiter; see the worker service's ResumeWorkerRequest.
+  bool wake = 8;
 }
 
 message ResumeWorkerResponse {
@@ -721,6 +723,9 @@ enum InvocationHandleOperation {
   INVOCATION_HANDLE_OPERATION_STATUS = 1;
   INVOCATION_HANDLE_OPERATION_AWAIT = 2;
   INVOCATION_HANDLE_OPERATION_CANCEL = 3;
+  // Registers the calling agent to be woken when the invocation's completion is published. The
+  // wake is a hint: it carries no result.
+  INVOCATION_HANDLE_OPERATION_REGISTER_WAITER = 4;
 }
 
 message InvocationHandleRequest {
@@ -743,6 +748,9 @@ message InvocationHandleSuccess {
     golem.common.Empty not_found = 4;
     // An outcome read from the invocation's committed terminal, not an observation failure.
     golem.worker.v1.WorkerExecutionError invocation_failure = 5;
+    // The answer to REGISTER_WAITER: true when the caller is registered, false when the
+    // invocation has finished and the caller is not registered.
+    bool waiter_registered = 6;
   }
 }
 

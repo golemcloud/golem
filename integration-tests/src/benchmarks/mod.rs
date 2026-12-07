@@ -43,6 +43,7 @@ pub mod density;
 pub mod durability_overhead;
 pub mod idempotency_key;
 pub mod latency;
+pub mod lifecycle;
 pub mod mcp_latency;
 pub mod overlap;
 mod public_invocation;

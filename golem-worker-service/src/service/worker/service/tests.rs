@@ -1018,6 +1018,7 @@ impl WorkerClient for RecordingWorkerClient {
         &self,
         _: &AgentId,
         _: bool,
+        _: bool,
         _: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
         _: AuthCtx,
@@ -2794,7 +2795,7 @@ async fn service_operations_use_exact_agent_oplog_and_filesystem_resources() {
         .unwrap();
     harness
         .worker_service
-        .resume(&owned, false, None, auth_ctx.clone(), Surface::Rest)
+        .resume(&owned, false, false, None, auth_ctx.clone(), Surface::Rest)
         .await
         .unwrap();
     harness

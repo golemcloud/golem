@@ -21,9 +21,6 @@ mod ts_optional_group_agent_config;
 use crate::Tracing;
 use context::{RustTestContext, TestContext, TsTestContext};
 use golem_test_framework::config::EnvBasedTestDependencies;
-use golem_test_framework::dsl::{StoreComponentBuilder, TestDsl};
-use integration_tests::registry::config_entry;
-use serde_json::json;
 use std::sync::Arc;
 use test_r::{inherit_test_dep, test_dep};
 
@@ -38,62 +35,4 @@ fn test_context_ts() -> Arc<dyn TestContext> {
 #[test_dep(scope = PerWorker, tagged_as = "rust")]
 fn test_context_rust() -> Arc<dyn TestContext> {
     Arc::new(RustTestContext)
-}
-
-/// Completes unrelated agents' deployment config without supplying values for the agents under test.
-fn with_required_static_config<'a, Dsl: TestDsl + ?Sized>(
-    mut component: StoreComponentBuilder<'a, Dsl>,
-    ctx: &Arc<dyn TestContext>,
-    excluded: &[&str],
-) -> StoreComponentBuilder<'a, Dsl> {
-    let mut config_agent = vec![
-        config_entry(&["foo"], json!(1)),
-        config_entry(&["bar"], json!("fixture")),
-        config_entry(&["nested", "a"], json!(true)),
-        config_entry(&["nested", "b"], json!([])),
-    ];
-    let mut configs = vec![
-        (
-            "LocalConfigAgent",
-            ctx.local_config(json!({
-                "foo": 1,
-                "bar": "fixture",
-                "nested": { "a": true, "b": [] },
-                "aliasedNested": {}
-            })),
-        ),
-        (
-            "RpcLocalConfigAgent",
-            vec![config_entry(&["foo"], json!(1))],
-        ),
-    ];
-    if ctx.test_component_file() == "golem_it_agent_sdk_ts" {
-        config_agent.push(config_entry(&["aliasedNested"], json!({})));
-        configs.extend([
-            (
-                "NativeConfigAgent",
-                vec![
-                    config_entry(&["maxChars"], json!(32)),
-                    config_entry(&["displayRecord"], json!({ "displayName": "fixture" })),
-                ],
-            ),
-            (
-                "OptionalGroupConfigAgent",
-                vec![config_entry(&["required"], json!("deployment"))],
-            ),
-        ]);
-    } else {
-        config_agent.push(config_entry(&["aliasedNested", "c"], json!(null)));
-        configs.push((
-            "SnapshotLoadProbe",
-            vec![config_entry(&["marker"], json!("fixture"))],
-        ));
-    }
-    configs.push(("ConfigAgent", config_agent));
-    for (agent_type, config) in configs {
-        if !excluded.contains(&agent_type) {
-            component = component.with_agent_config(agent_type, config);
-        }
-    }
-    component
 }

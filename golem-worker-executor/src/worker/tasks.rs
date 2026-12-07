@@ -66,6 +66,7 @@ struct Inner {
     closed: Mutex<bool>,
     tasks: TaskTracker,
     stop: CancellationToken,
+    stream_writes: RuntimeAppendTasks,
     metadata_closed: Mutex<bool>,
     metadata: TaskTracker,
     actors: Mutex<ActorOwners>,
@@ -78,6 +79,10 @@ struct ActorOwners {
 }
 
 impl WorkerTasks {
+    pub(crate) fn register_stream_write(&self) -> Option<TaskTrackerToken> {
+        self.0.stream_writes.register()
+    }
+
     pub fn actors_stopping(&self) -> bool {
         self.0.actors.lock().unwrap().closed
     }
@@ -131,6 +136,9 @@ impl WorkerTasks {
     /// stop. Final retirement closes this admission too, before the oplog actor is stopped.
     pub(crate) async fn stop_and_wait(&self) -> Result<(), String> {
         self.stop_roots_and_wait().await;
+        // A cold resume has no invocation loop to drain its transport's submitted writes.
+        // Those writes can still read metadata and commit through the status actor.
+        self.0.stream_writes.seal_and_wait().await;
         {
             let mut closed = self.0.metadata_closed.lock().unwrap();
             *closed = true;

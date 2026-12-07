@@ -204,7 +204,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
             self.busy.alone_waits = false;
             self.deferred_wakeups.extend(self.busy.held.drain(..));
         }
-        self.after_external_invocation(outcome).await
+        self.after_external_invocation(outcome, true).await
     }
 
     fn invocation<'s>(&'s self, store: &'s mut PrimaryStore<Ctx>) -> Invocation<'s, Ctx> {

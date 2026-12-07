@@ -2341,10 +2341,8 @@ pub mod api {
             Create {
                 /// Path of the secret (dot-separated, e.g. "apiKey" or "db.password").
                 ///
-                /// Each segment is normalized to lowerCamelCase on creation, so
-                /// `db.password`, `Db.Password` and `db.PASSWORD` all resolve to the
-                /// same canonical path `db.password`. The canonical form is what is
-                /// used for lookups and shown in `secret get` / `secret list`.
+                /// Each segment is case-sensitive, so `db.password` and `Db.Password`
+                /// identify different secrets.
                 #[arg(value_parser = parse_secret_path)]
                 path: AgentSecretPath,
                 /// Type of the secret, in the source language of the current
@@ -2786,6 +2784,7 @@ pub mod config {
         },
         /// Inspect an exact AgentType.field path
         Get {
+            /// Exact AgentType.field path to inspect
             field: String,
             /// Limit inspection to one component
             #[arg(long)]

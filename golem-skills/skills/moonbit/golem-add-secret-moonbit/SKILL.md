@@ -116,10 +116,10 @@ secretDefaults:
 
 - Secrets use the same `@config.Config[T]` constructor injection mechanism as regular typed config
 - If the agent also needs non-secret typed config guidance, use `golem-add-config-moonbit` alongside this skill
-- Generated declaration paths use **lowerCamelCase** — MoonBit field names like `api_key` become `apiKey`, and `httpURL` becomes `httpUrl` in the CLI and manifest. Explicit `#derive.config(name="...")` aliases remain exact path segments. Catalog selectors and secret data are not recased
+- Use the exact generated secret path in the CLI and manifest. The MoonBit SDK generates lowerCamelCase paths by default (`api_key` becomes `apiKey`, and `httpURL` becomes `httpUrl`). Explicit `#derive.config(name="...")` aliases remain exact path segments. The platform does not recase secret paths.
 - The `--type` argument accepts type names using the project's language syntax (e.g., `String`, `UInt`, `Bool`); if parsing as MoonBit fails, the other supported languages' type syntax is tried
 - Secrets are stored **per-environment**, not per-agent-instance
-- Missing required secrets cause agent creation to fail, not deployment
+- Deployment rejects a missing required secret unless a matching default initializes it. An existing secret without a value can still fail at agent startup.
 - Secrets are revealed on `.get()`, and each reveal pins the resolved secret revision for deterministic retries and replay
 - Fresh `.get()` calls can observe runtime updates without restarting the agent
 - `.get()` raises `@common.AgentError` — declare `raise @common.AgentError` or catch the error without logging the credential

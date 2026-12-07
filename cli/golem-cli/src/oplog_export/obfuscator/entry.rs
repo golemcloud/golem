@@ -1791,6 +1791,24 @@ impl Walker<'_, '_> {
                 timestamp: _,
                 secret,
             }) => Fields::new().add("secret", self.tok(secret)).build(),
+            PublicOplogEntry::RpcWaiterRegistered(RpcWaiterRegisteredParams {
+                timestamp: _,
+                invocation_id,
+                waiter_agent_id,
+                waiter_environment_id,
+                waiter_fingerprint,
+            }) => Fields::new()
+                .add("invocationId", self.tok(invocation_id))
+                .add("waiterAgentId", self.agent(waiter_agent_id))
+                .add("waiterEnvironmentId", self.tok(waiter_environment_id))
+                .add("waiterFingerprint", self.tok(waiter_fingerprint))
+                .build(),
+            PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+                timestamp: _,
+                invocation_id,
+            }) => Fields::new()
+                .add("invocationId", self.tok(invocation_id))
+                .build(),
         };
         (body, provenance_unknown)
     }

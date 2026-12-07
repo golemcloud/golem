@@ -143,6 +143,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         let phase = agent_phase_span!(self, "create_instance");
         async {
             debug!("Creating the worker instance");
+            self.parent.wake_rpc_waiters_of_results();
             {
                 let mut lifecycle = self.parent.instance.lock().await;
                 if lifecycle.begin_store_attempt() {

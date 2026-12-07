@@ -2197,6 +2197,7 @@ impl WorkerService {
         &self,
         agent_id: &OwnedAgentId,
         force: bool,
+        wake: bool,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
         surface: Surface,
@@ -2219,6 +2220,7 @@ impl WorkerService {
             .resume(
                 &agent_id.agent_id,
                 force,
+                wake,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
                 auth_ctx,
