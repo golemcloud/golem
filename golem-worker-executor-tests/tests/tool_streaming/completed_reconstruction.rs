@@ -999,6 +999,7 @@ async fn gol838_accepted_scope_interest_survives_observer_detachment_before_stor
     let input = b"retained-before-store".to_vec();
     let (_, value) = data_value!(input.clone()).into_parts();
     let request = InvocationStart {
+        ancestors: Default::default(),
         requires_own_record: false,
         target: Some(id_target(&worker)),
         constructor: None,

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::caller::{Caller, Principal};
 
 impl PrimaryInvocationBody {
@@ -137,13 +138,28 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     /// Installs the caller of the export call the invocation loop runs. Removing it also removes
-    /// the tool that a running middleware layer wraps.
+    /// the tool that a running middleware layer wraps and the call-tree ancestry.
     pub(crate) fn set_invocation_caller(&mut self, caller: Option<Caller>) {
-        let state = self.state.loop_invocation_state_mut();
-        if caller.is_none() {
-            state.middleware_wrapped_tool = None;
+        self.state.loop_invocation_state_mut().set_caller(caller);
+    }
+
+    /// Installs the call-tree ancestry of the running export call. It goes with the caller:
+    /// clearing the caller clears it, so agent-level work never inherits an invocation's map.
+    pub(crate) fn set_invocation_ancestors(&mut self, ancestors: InvocationAncestors) {
+        self.state.loop_invocation_state_mut().ancestors = ancestors;
+    }
+
+    /// The ancestry that an outgoing call of the invocation this host call is attributed to
+    /// carries to its target. A tool body's call carries what its owner invocation's calls
+    /// carry: the owner invocation's ancestry with the owner and that invocation added.
+    pub(crate) fn outgoing_ancestors(&self) -> InvocationAncestors {
+        match &self.entity_invocation_scope {
+            Some(scope) => scope.outgoing_ancestors().clone(),
+            None => self
+                .state
+                .invocation_state()
+                .outgoing_ancestors(*self.agent_id()),
         }
-        state.caller = caller;
     }
 
     /// Installs the tool that the running middleware layer wraps, whose identity the layer's own
@@ -155,6 +171,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state
             .loop_invocation_state_mut()
             .middleware_wrapped_tool = binding.map(Box::new);
+    }
+
+    /// Removes the caller, the call-tree ancestry and the invocation ID of the export call of
+    /// `key` at its end, from the entry that holds them. The entry of an invocation that began
+    /// after the call's own entry closed keeps its own.
+    pub(crate) fn end_call_identity(&mut self, key: attribution::InvocationKey) {
+        if let Some(entry) = self.state.invocations.call_entry_mut(key) {
+            entry.set_caller(None);
+            entry.invocation_id = None;
+        }
     }
 
     /// Installs the ID of the invocation the loop runs, or removes it when `running` is false.

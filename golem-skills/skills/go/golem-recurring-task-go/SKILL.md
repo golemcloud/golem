@@ -87,7 +87,7 @@ that was not withdrawn exits without doing work or scheduling another tick.
 
 - `Schedule(client, at, in) (*Invocation[Out], error)` — run at a future `time.Time`. Keep `inv.ID()` in state to cancel it in a later invocation: `poller.Tick.Invocation(id).Cancel()` returns `true` when it withdrew the tick, `false` when it already finished. `MustSchedule` panics instead of returning the error.
 - `Trigger(client, in)` / `MustTrigger(client, in)` — enqueue immediately, no delay (use it to advance a state machine to the next step now).
-- **Never self-`Call`** — a synchronous call into the same instance deadlocks (one instance processes one invocation at a time). Self-messaging must use `Trigger` or `Schedule`.
+- **Never self-`Call`** — a synchronous call into the same instance fails with a `reentrant-call` RPC error (one instance processes one invocation at a time). Self-messaging must use `Trigger` or `Schedule`; prefer `Schedule` for a loop, because every step of a trigger chain carries the full list of its predecessors.
 
 ## Key Constraints
 

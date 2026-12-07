@@ -81,6 +81,7 @@ async fn unrepresentable_schedule_is_rejected_before_committing_pending_work(
         )
         .await?;
     let invocation = |key: InvocationId| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: key,
         method_name: "inc_global_by".to_string(),
         input: data_value!(1u64).into_parts().1.try_into().unwrap(),
@@ -203,6 +204,7 @@ async fn late_rejection_after_cancel(
         )
         .await?;
     let invocation = |key: &InvocationId, value: u64| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: *key,
         method_name: "inc_global_by".to_string(),
         input: data_value!(value).into_parts().1.try_into().unwrap(),
@@ -379,6 +381,7 @@ async fn invocations_are_listed_the_same_after_eviction_and_restart(
         )
         .await?;
     let invocation = |key: &InvocationId| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: *key,
         method_name: "inc_global_by".to_string(),
         input: data_value!(1u64).into_parts().1.try_into().unwrap(),
@@ -512,6 +515,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
         AgentTypeName("ScheduledInvocationClient".to_string()),
     );
     let invocation = |key: &InvocationId| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: *key,
         method_name: "inc_global_by".to_string(),
         input: data_value!(1u64).into_parts().1.try_into().unwrap(),
@@ -586,6 +590,8 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ))
         .await?;
     worker
@@ -724,6 +730,7 @@ async fn cancel_decides_before_reading_recent_results(
         )
         .await?;
     let invocation = |key: &InvocationId| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: *key,
         method_name: "inc_global_by".to_string(),
         input: data_value!(1u64).into_parts().1.try_into().unwrap(),

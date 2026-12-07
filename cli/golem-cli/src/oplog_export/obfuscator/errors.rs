@@ -55,6 +55,7 @@ pub fn agent_error_text(error: &AgentError) -> ErrorText {
         AgentError::EphemeralCannotSuspend(_) => ErrorText::Fixed,
         AgentError::ReadOnlyViolation(_) => ErrorText::Fixed,
         AgentError::PermissionDenied(_) => ErrorText::Free,
+        AgentError::ReentrantCall(_) => ErrorText::Free,
     }
 }
 
@@ -79,6 +80,7 @@ pub fn agent_error_ordinal(error: &AgentError) -> usize {
         AgentError::EphemeralCannotSuspend(_) => 15,
         AgentError::ReadOnlyViolation(_) => 16,
         AgentError::PermissionDenied(_) => 17,
+        AgentError::ReentrantCall(_) => 18,
     }
 }
 
@@ -113,6 +115,7 @@ pub fn agent_error_samples() -> Vec<AgentError> {
             host_function: text(),
         }),
         AgentError::PermissionDenied(text()),
+        AgentError::ReentrantCall(text()),
     ]
 }
 

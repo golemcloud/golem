@@ -22,7 +22,7 @@
 //! retry policy or a resume of the agent allows, sends the invocation again with the same
 //! idempotency key.
 
-use super::execution::classify_rpc_error;
+use super::execution::{classify_rpc_error, rpc_retry_floor};
 use super::{
     CallResolution, InvocationEntry, RemoteCall, RpcCall, RpcCallKind, RpcCallOpening,
     WasmRpcEntry, activate_known_target, interruptible, open_rpc_call, permanent_refusal,
@@ -163,6 +163,9 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
         let remote = RemoteCall::capture(accessor, call.span_id());
         let invocation = remote.invoke(call, expected_callee_fingerprint, &auth_ctx);
         let result = interruptible(accessor, handle, invocation).await?;
+        if let Err(error) = &result {
+            handle.raise_next_retry_delay_to(rpc_retry_floor(error));
+        }
         match handle
             .try_trigger_retry_or_loop_context(
                 accessor,

@@ -122,12 +122,14 @@ pub(super) fn invocation_create_intent(
 ) -> CreateIntent {
     if durable {
         CreateIntent::Create {
+            ancestors: Default::default(),
             owner: NewOwner::keyed(component_id, name.clone()),
             idempotency_key: None,
             exclusive: false,
         }
     } else {
         CreateIntent::Create {
+            ancestors: Default::default(),
             owner: NewOwner::unkeyed(component_id, name.clone()),
             exclusive: false,
             idempotency_key: Some(

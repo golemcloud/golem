@@ -557,17 +557,24 @@ impl EntityInvocationDurability {
         let parent_start_index = parent.start_index();
         // The entity inherits the scope card of the call that started it, also when the
         // invocation's export returned since.
-        let (owner, invocation_scope_card, enclosing_invocation_id, interest, calling_principal) =
-            attribution::with_import_access(store, |mut access| {
-                let ctx = get_ctx(access.data_mut());
-                (
-                    ctx.state.owned_agent_id.clone(),
-                    ctx.current_invocation_scope_card(),
-                    ctx.current_invocation_id(),
-                    ctx.state.owner_wallet.interest.clone(),
-                    ctx.self_principal(),
-                )
-            });
+        let (
+            owner,
+            invocation_scope_card,
+            enclosing_invocation_id,
+            outgoing_ancestors,
+            interest,
+            calling_principal,
+        ) = attribution::with_import_access(store, |mut access| {
+            let ctx = get_ctx(access.data_mut());
+            (
+                ctx.state.owned_agent_id.clone(),
+                ctx.current_invocation_scope_card(),
+                ctx.current_invocation_id(),
+                ctx.outgoing_ancestors(),
+                ctx.state.owner_wallet.interest.clone(),
+                ctx.self_principal(),
+            )
+        });
         let invocation_id = EntityInvocationId::new(
             OwnedAgentEntityId {
                 owner: owner.clone(),
@@ -648,6 +655,7 @@ impl EntityInvocationDurability {
         .with_env_overlay(metadata.env_overlay)
         .with_invocation_scope_card(invocation_scope_card)
         .with_enclosing_invocation_id(enclosing_invocation_id)
+        .with_outgoing_ancestors(outgoing_ancestors)
         .with_span_started(span_started);
         Ok(Self {
             handle,
@@ -769,6 +777,7 @@ impl EntityInvocationDurability {
         .with_env_overlay(scope.env_overlay().clone())
         .with_invocation_scope_card(scope.invocation_scope_card().cloned())
         .with_enclosing_invocation_id(scope.enclosing_invocation_id().cloned())
+        .with_outgoing_ancestors(scope.outgoing_ancestors().clone())
         .with_span_started(
             scope
                 .span_started()

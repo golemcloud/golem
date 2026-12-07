@@ -434,6 +434,8 @@ pub struct InvocationExecutionState {
     /// The tool that the running middleware layer wraps: the last layer of its call's plan.
     /// The layer's own calls carry its identity. It goes with the caller.
     pub middleware_wrapped_tool: Option<Box<golem_common::model::tool::CompiledToolBinding>>,
+    /// The call-tree ancestry of the running export call. It goes with the caller.
+    pub ancestors: golem_common::base_model::InvocationAncestors,
     /// The ID of the running export call, when it is an invocation with an invocation ID.
     pub invocation_id: Option<OwnedInvocationId>,
     /// The spans of the invocation's invocation context.
@@ -515,6 +517,35 @@ impl InvocationExecutionState {
     }
 }
 
+impl InvocationExecutionState {
+    /// Installs the caller of the export call. Removing it also removes the tool that a running
+    /// middleware layer wraps and the call-tree ancestry, so the agent-level entry that this
+    /// entry becomes at its close never lists the invocation's ancestors.
+    pub fn set_caller(&mut self, caller: Option<Caller>) {
+        if caller.is_none() {
+            self.middleware_wrapped_tool = None;
+            self.ancestors = golem_common::base_model::InvocationAncestors::default();
+        }
+        self.caller = caller;
+    }
+
+    /// The ancestry that a call made by the running export call carries to its target: the
+    /// export call's own ancestry, with `agent` and the export call's invocation added. Work
+    /// without an invocation ID, a snapshot save or load, adds the agent's own work.
+    pub fn outgoing_ancestors(
+        &self,
+        agent: golem_common::model::AgentId,
+    ) -> golem_common::base_model::InvocationAncestors {
+        let own = match &self.invocation_id {
+            Some(invocation_id) => {
+                golem_common::base_model::AncestorInvocation::Invocation(invocation_id.id())
+            }
+            None => golem_common::base_model::AncestorInvocation::AgentWork,
+        };
+        self.ancestors.extended_with(agent, own)
+    }
+}
+
 impl Default for InvocationExecutionState {
     fn default() -> Self {
         let invocation_context = InvocationContext::new(None);
@@ -523,6 +554,7 @@ impl Default for InvocationExecutionState {
             start_index: None,
             caller: None,
             middleware_wrapped_tool: None,
+            ancestors: golem_common::base_model::InvocationAncestors::default(),
             invocation_id: None,
             invocation_context,
             current_span_id,
@@ -654,6 +686,29 @@ impl Invocations {
         if self.is_open(key) {
             self.loop_key = key;
         }
+    }
+
+    /// The entry that holds the state of the export call of `key`: its open entry, or, after it
+    /// closed, the agent-level entry while the loop still acts on `key` or that entry still
+    /// holds the state of `key`'s call. `None` once the loop began another invocation and that
+    /// invocation's state replaced it. The end of the call clears its identity here, so it
+    /// never clears the identity of an invocation that began after it.
+    pub fn call_entry_mut(&mut self, key: InvocationKey) -> Option<&mut InvocationExecutionState> {
+        if self.is_open(key) {
+            return self.entries.get_mut(&key);
+        }
+        if key == self.loop_key {
+            return self.entries.get_mut(&InvocationKey::AgentLevel);
+        }
+        let agent_level = self
+            .entries
+            .get_mut(&InvocationKey::AgentLevel)
+            .expect("the agent-level entry always exists");
+        let holds_key = agent_level
+            .invocation_id
+            .as_ref()
+            .is_some_and(|id| InvocationKey::Invocation(id.id()) == key);
+        holds_key.then_some(agent_level)
     }
 
     /// Makes the agent-level entry the one the loop acts on. Replay focuses it before it
@@ -856,6 +911,91 @@ mod tests {
     }
 
     #[test]
+    fn a_call_carries_the_callers_ancestry_with_the_running_work_added() {
+        use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
+        use golem_common::model::{AgentFingerprint, IdempotencyKey, OwnedInvocationId};
+
+        let agent = golem_common::model::AgentId::from_parts(1, 1);
+        let upstream = golem_common::model::AgentId::from_parts(1, 2);
+        let upstream_call = AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(7)));
+        // The agent is already listed once: an earlier invocation of it is up the tree.
+        let earlier = AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(8)));
+        let running = OwnedInvocationId::internal(
+            agent,
+            AgentFingerprint(uuid::Uuid::from_u128(9)),
+            "run",
+            &IdempotencyKey::from("running"),
+        );
+        let mut state = InvocationExecutionState {
+            ancestors: [(upstream, upstream_call), (agent, earlier)]
+                .into_iter()
+                .collect(),
+            invocation_id: Some(running.clone()),
+            ..Default::default()
+        };
+
+        let expected: InvocationAncestors = [
+            (upstream, upstream_call),
+            (agent, earlier),
+            (agent, AncestorInvocation::Invocation(running.id())),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(state.outgoing_ancestors(agent), expected);
+
+        // Work without an invocation ID, a snapshot save or load, adds the agent's own work.
+        state.invocation_id = None;
+        let expected: InvocationAncestors = [
+            (upstream, upstream_call),
+            (agent, earlier),
+            (agent, AncestorInvocation::AgentWork),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(state.outgoing_ancestors(agent), expected);
+    }
+
+    #[test]
+    fn the_ancestry_stays_until_the_caller_is_removed_and_later_work_never_inherits_it() {
+        use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
+
+        let mut invocations = Invocations::default();
+        let first = invocation();
+        let second = invocation();
+        let ancestors: InvocationAncestors = [(
+            golem_common::model::AgentId::from_parts(1, 2),
+            AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(3))),
+        )]
+        .into_iter()
+        .collect();
+
+        invocations.begin(first);
+        let entry = invocations.loop_entry_mut();
+        entry.set_caller(Some(Caller::anonymous()));
+        entry.ancestors = ancestors.clone();
+
+        // Background work of the invocation, attributed to it while it drains, reads the map.
+        assert_eq!(invocations.get(Some(first)).ancestors, ancestors);
+
+        invocations.loop_entry_mut().set_caller(None);
+        assert!(invocations.get(Some(first)).ancestors.is_empty());
+        invocations.close(first);
+
+        assert!(
+            invocations
+                .get(Some(InvocationKey::AgentLevel))
+                .ancestors
+                .is_empty(),
+            "agent-level work must not list the closed invocation's ancestors"
+        );
+        invocations.begin(second);
+        assert!(
+            invocations.get(Some(second)).ancestors.is_empty(),
+            "a new invocation starts without the previous invocation's ancestors"
+        );
+    }
+
+    #[test]
     fn work_of_the_closed_loop_invocation_reads_its_folded_state_until_the_next_begins() {
         let mut invocations = Invocations::default();
         let first = invocation();
@@ -929,6 +1069,58 @@ mod tests {
         invocations.begin(third);
         assert!(!invocations.is_open(second));
         assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(7));
+    }
+
+    #[test]
+    fn the_end_of_a_closed_invocation_leaves_the_running_one_alone() {
+        use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
+
+        let mut invocations = Invocations::default();
+        let (first_id, second_id) = (
+            InvocationId(uuid::Uuid::new_v4()),
+            InvocationId(uuid::Uuid::new_v4()),
+        );
+        let (first, second) = (
+            InvocationKey::Invocation(first_id),
+            InvocationKey::Invocation(second_id),
+        );
+        let agent = golem_common::model::AgentId::from_parts(1, 2);
+        let ancestors: InvocationAncestors = [(
+            agent,
+            AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(3))),
+        )]
+        .into_iter()
+        .collect();
+        let start = |invocations: &mut Invocations, key, id| {
+            invocations.begin(key);
+            let entry = invocations.loop_entry_mut();
+            entry.set_caller(Some(Caller::anonymous()));
+            entry.ancestors = ancestors.clone();
+            entry.invocation_id = Some(golem_common::model::OwnedInvocationId::new(agent, id));
+            invocations.set_in_flight(key, true);
+        };
+
+        start(&mut invocations, first, first_id);
+        invocations.close(first);
+        // The agent-level entry holds the closed call's state until the next one begins.
+        assert!(invocations.call_entry_mut(first).is_some());
+        start(&mut invocations, second, second_id);
+
+        // The call of the first invocation ends after its entry closed and the second began.
+        invocations.focus(first);
+        if let Some(entry) = invocations.call_entry_mut(first) {
+            entry.set_caller(None);
+            entry.invocation_id = None;
+        }
+
+        let entry = invocations.call_entry_mut(second).unwrap();
+        assert_eq!(
+            entry.invocation_id.as_ref().map(|id| id.id()),
+            Some(second_id)
+        );
+        assert_eq!(entry.ancestors, ancestors);
+        assert!(entry.caller.is_some());
+        assert_eq!(invocations.get(None).ancestors, ancestors);
     }
 
     fn scope_card(root_card_ids: Vec<CardId>) -> ScopeCard {

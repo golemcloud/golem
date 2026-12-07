@@ -31,6 +31,7 @@ impl Rpc for RemoteInvocationRpc {
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
@@ -45,6 +46,7 @@ impl Rpc for RemoteInvocationRpc {
                     caller: Some(caller.clone().into()),
                     auth_ctx: Some(auth.clone().into()),
                     operation: operation as i32,
+                    ancestors: Some(ancestors.into()),
                 },
             )
             .await
@@ -131,6 +133,7 @@ impl Rpc for RemoteInvocationRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -146,6 +149,7 @@ impl Rpc for RemoteInvocationRpc {
                 self_stack,
                 config,
                 caller.clone(),
+                ancestors,
                 auth_ctx,
                 Some(idempotency_key),
             )
@@ -172,6 +176,7 @@ impl Rpc for RemoteInvocationRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
@@ -193,6 +198,7 @@ impl Rpc for RemoteInvocationRpc {
                 self_stack,
                 config,
                 caller,
+                ancestors,
                 auth_ctx,
                 // The receiving executor checks a fresh ephemeral instance against the same owner
                 // key the caller derived it from.
@@ -221,6 +227,7 @@ impl Rpc for RemoteInvocationRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -243,6 +250,7 @@ impl Rpc for RemoteInvocationRpc {
                 self_stack,
                 config,
                 caller,
+                ancestors,
                 owned_agent_id.environment_id,
                 auth_ctx,
                 scope_card,
@@ -276,6 +284,7 @@ impl Rpc for RemoteInvocationRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -319,6 +328,7 @@ impl Rpc for RemoteInvocationRpc {
                     .transpose()
                     .map_err(|details| RpcError::ProtocolError { details })?,
                 external_tool: None,
+                ancestors: Some(ancestors.into()),
             })),
         };
         let mut accepted_inputs = Some(accepted_inputs);
@@ -541,6 +551,7 @@ impl Rpc for RemoteInvocationRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -561,6 +572,7 @@ impl Rpc for RemoteInvocationRpc {
                 self_stack,
                 config,
                 caller,
+                ancestors,
                 owned_agent_id.environment_id,
                 auth_ctx,
                 None,
@@ -596,10 +608,14 @@ fn session_transport_failure(status: tonic::Status) -> RpcError {
 
 pub(super) fn rpc_error_from_rejection(rejected: InvocationRejected) -> RpcError {
     // A reused key of a cancelled invocation is rejected before acceptance; it keeps the
-    // permanent `cancelled` error of a finished one.
+    // permanent `cancelled` error of a finished one. A reentrant call is permanent too, and a
+    // full pending bound is transient, so the caller repairs it with the same key.
     if let Some(worker_error) = &rejected.worker_error
-        && let Ok(error @ WorkerExecutorError::InvocationCancelled) =
-            WorkerExecutorError::try_from(worker_error.clone())
+        && let Ok(
+            error @ (WorkerExecutorError::InvocationCancelled
+            | WorkerExecutorError::ReentrantCall { .. }
+            | WorkerExecutorError::PendingBoundFull { .. }),
+        ) = WorkerExecutorError::try_from(worker_error.clone())
     {
         return error.into();
     }
@@ -719,6 +735,8 @@ pub(super) fn scheduled_invocation_start(
             .transpose()
             .map_err(|details| RpcError::ProtocolError { details })?,
         external_tool: None,
+        // A scheduled invocation runs on its own: it descends from no running call.
+        ancestors: None,
     };
     Ok((start, idempotency_key))
 }

@@ -946,6 +946,8 @@ pub struct UsableAutomaticSnapshot {
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 #[desert(evolution())]
 pub struct AgentStatusRecord {
+    /// The agent's own ID, from its `Create` entry. `None` before the `Create` entry is folded.
+    pub agent_id: Option<crate::model::AgentId>,
     pub status: AgentStatus,
     pub last_error_kind: Option<crate::base_model::oplog::OplogErrorKind>,
     /// The time of the entry that established the current failed or exited state, including
@@ -1049,6 +1051,7 @@ pub struct AgentStatusRecord {
 impl Default for AgentStatusRecord {
     fn default() -> Self {
         AgentStatusRecord {
+            agent_id: None,
             status: AgentStatus::Idle,
             last_error_kind: None,
             terminal_failure_at: None,

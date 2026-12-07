@@ -231,6 +231,7 @@ async function scheduleNext(delaySecs: bigint): Promise<void> {
 ## Key Points
 
 - The agent is durable — if it crashes, the pending scheduled invocation still fires and the agent recovers
+- Use schedule, not `.trigger()`, for a self-loop, even to run the next step at once: every step of a trigger chain carries the full list of its predecessors in its call tree, so the list grows with every step, while a scheduled invocation starts a new call tree
 - Invocations are sequential — no concurrent executions of `poll` on the same agent
 - Each `.schedule()` call resolves once the target accepted the invocation; it does not wait for the tick to run. Await it, so a failed enqueue fails the current invocation instead of silently ending the chain
 - Use a state flag or generation counter to stop the loop gracefully

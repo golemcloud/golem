@@ -643,6 +643,7 @@ pub trait WorkerClient: Send + Sync {
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
         invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
@@ -659,6 +660,7 @@ pub trait WorkerClient: Send + Sync {
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         idempotency_key: Option<IdempotencyKey>,
         invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
     ) -> WorkerResult<(AgentId, AgentFingerprint)>;
@@ -914,6 +916,7 @@ pub trait WorkerClient: Send + Sync {
         account_id: AccountId,
         auth_ctx: AuthCtx,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
         expected_fingerprint: Option<AgentFingerprint>,
         requires_own_record: bool,
@@ -1365,6 +1368,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
         invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
@@ -1393,6 +1397,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         invocation_context: invocation_context.clone(),
                         idempotency_key: idempotency_key.clone().map(Into::into),
                         invocation: invocation.clone(),
+                        ancestors: ancestors.clone(),
                         freshness_disposition: match freshness_disposition {
                             InvocationFreshnessDisposition::KnownFresh => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::KnownFresh as i32,
                             InvocationFreshnessDisposition::MayExist => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist as i32,
@@ -1426,6 +1431,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         idempotency_key: Option<IdempotencyKey>,
         invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
     ) -> WorkerResult<(AgentId, AgentFingerprint)> {
@@ -1460,6 +1466,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                             idempotency_key: Some(idempotency_key.clone().into()),
                             freshness_disposition: 0,
                             invocation: invocation.clone(),
+                            ancestors: ancestors.clone(),
                         }),
                     )
                 },
@@ -2903,6 +2910,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         account_id: AccountId,
         auth_ctx: AuthCtx,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
         expected_fingerprint: Option<AgentFingerprint>,
         requires_own_record: bool,
@@ -2968,6 +2976,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         scope_card: scope_card.clone(),
                         origin_invocation: None,
                         external_tool: None,
+                        ancestors: ancestors.clone(),
                     };
                     target.apply(&mut start);
                     let accepted = attempt_acceptance.clone();
@@ -5405,6 +5414,7 @@ mod rejection_mapping_tests {
                 Caller::anonymous().into(),
                 None,
                 None,
+                None,
                 false,
             )
             .await
@@ -5621,6 +5631,7 @@ mod rejection_mapping_tests {
                 caller: None,
                 auth_ctx: Some(AuthCtx::System.into()),
                 operation: operation as i32,
+                ancestors: None,
             };
             let error = client.invocation_handle(request.clone()).await.unwrap_err();
             if routing_error {
@@ -5768,6 +5779,7 @@ mod rejection_mapping_tests {
                     AuthCtx::System,
                     None,
                     Caller::anonymous().into(),
+                    None,
                     None,
                     None,
                 )

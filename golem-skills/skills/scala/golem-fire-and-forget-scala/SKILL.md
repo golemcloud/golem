@@ -51,12 +51,12 @@ for {
 
 ## When to Use
 
-- **Breaking RPC cycles**: If agent A calls agent B and B needs to call back to A, use `.trigger` for the callback to avoid deadlocks
+- **Breaking RPC cycles**: If agent A calls agent B and B needs to call back to A, use `.trigger` for the callback; an awaited callback fails with `reentrant-call`
 - **Background work**: Enqueue work on another agent without blocking the current agent
 - **Fan-out**: Trigger work on many agents in parallel without waiting for all results
 - **Event-driven patterns**: Notify other agents about events without coupling to their processing time
 
-## Example: Breaking a Deadlock
+## Example: Calling Back the Caller
 
 ```scala
 // In AgentAImpl: return B's Future, keeping A's invocation open until B returns.
@@ -72,6 +72,8 @@ override def doWork(data: String): Future[String] = {
 
 The traits must declare `run`, `doWork`, and `onWorkDone`; use an execution
 context for `map`. B waits for callback enqueue acceptance, not callback execution.
+
+The direction matters. If A *triggers* B instead, an awaited call from B back to a serial A is refused with `reentrant-call`, even after A's invocation finished: trigger or schedule that call too.
 
 ## CLI Equivalent
 

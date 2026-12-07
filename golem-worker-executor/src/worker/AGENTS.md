@@ -21,6 +21,30 @@ rewinding a cursor.
   returns the existing invocation). Same invocation ID = same invocation, never new work. The
   same raw idempotency key from another caller scope or for another operation is a different
   invocation.
+- The append job (`state_actor`, `AppendAdmission`) decides admission after the dedupe, against
+  the folded status, for a new method or tool invocation of a durable agent without `not_before`
+  (`AdmissionPolicy::check_append` in `invocation_loop/admission.rs`). A request whose call tree
+  (`InvocationAncestors`, persisted as `ancestors_here` in the fold) lists this agent and whose
+  caller does not wait (`caller_waits` false: a trigger, `requires_own_record`) is appended on
+  every agent and waits for its turn; it counts against the pending bound only when no listed
+  invocation occupies the agent or is held. Any other such request is a `reentrant-call` on a
+  serial agent. A request that lists an invocation held in a synchronous import
+  (`HeldInvocations`, held by the creating `upsert` while the target's constructor runs) is also
+  a `reentrant-call`.
+  On an agent that is not serial it is a `reentrant-call` only when a listed invocation runs or
+  settles here, or listed agent work runs (`agent_work_window`), and `would_wait` holds it behind
+  the due entries ahead; otherwise it is appended and never counts against the pending bound.
+  Every other request gets `PendingBoundFull` when the due pending invocations reach
+  `limits.max_pending_invocations_per_agent`; a schedule is never refused and accepted work is
+  never removed. `Worker::await_reenters` applies the same rule to `await()` on a pending handle.
+  The decision is made once, live, and stored as a refusal or an entry; replay never makes it
+  again. The selection-time guard (`end_reentrant_pending_invocations`) ends a due entry that the
+  loop finds still occupied when it selects `Idle`, with the `CancelPendingInvocation` and
+  rejection `Error` pair, only when a caller waits for it (`Worker::waited_for`: the persisted
+  `caller_waits` of the entry, or the resident mark that an `await()` on its handle takes before
+  its own check). The call tree, `caller_waits`, `AgentWorkWindow`, `HeldInvocations` and the
+  marks of awaited handles are the only inputs; do not add another resident input or decide
+  admission elsewhere.
 - Successful completion appends `AgentInvocationFinished`, then waits for the state actor's commit
   receipt before notifying waiters (`on_agent_invocation_success`; failures go through
   `on_invocation_failure`). Durable agents use `CommitLevel::Always`, so the receipt follows

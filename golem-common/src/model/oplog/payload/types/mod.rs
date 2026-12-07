@@ -1097,6 +1097,10 @@ pub enum SerializableRpcError {
     CannotCancelRunning {
         details: String,
     },
+    /// The call would wait for an invocation of its target that it descends from.
+    ReentrantCall {
+        details: String,
+    },
 }
 
 /// The lifecycle state of an accepted invocation, as `invocation.status` observed it.

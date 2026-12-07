@@ -114,6 +114,59 @@ fn cancelled_callee_is_the_same_permanent_error_before_and_after_acceptance() {
     assert_eq!(rejected, expected);
 }
 
+/// A reentrant call is the `reentrant-call` error, whether the target refused it before acceptance
+/// or ended it before it started; a full pending bound keeps the target's `Retry-After`, and
+/// guests see it as a remote internal error. The rejection's reason alone would read as a transient internal error, so the carried
+/// worker error decides.
+#[test]
+fn reentrant_call_and_a_full_pending_bound_keep_their_meaning_across_the_wire() {
+    use golem_api_grpc::proto::golem::worker::{InvocationRejected, InvocationRejectionReason};
+
+    let agent_id = golem_common::model::AgentId::from_parts(7, 3);
+    let reentrant = WorkerExecutorError::reentrant_call(&agent_id);
+    let reject = |error: &WorkerExecutorError| {
+        super::remote::rpc_error_from_rejection(InvocationRejected {
+            reason: InvocationRejectionReason::Internal as i32,
+            error: error.to_string(),
+            worker_error: Some(error.clone().into()),
+            ..Default::default()
+        })
+    };
+    let expected = RpcError::ReentrantCall {
+        details: format!(
+            "the call to agent {agent_id} would wait for an invocation it descends from"
+        ),
+    };
+
+    let rejected = reject(&reentrant);
+    let ended = rpc_error_from_failure(InvocationFailure {
+        kind: InvocationFailureKind::Execution as i32,
+        code: "worker-execution".to_string(),
+        message: reentrant.to_string(),
+        worker_error: Some(reentrant.clone().into()),
+    });
+    assert_eq!(rejected, expected);
+    assert_eq!(ended, expected);
+
+    let full = reject(&WorkerExecutorError::PendingBoundFull {
+        agent_id,
+        retry_after_seconds: 3,
+    });
+    assert!(
+        matches!(&full, RpcError::PendingBoundFull { details, retry_after }
+            if details.contains("too many pending invocations")
+                && *retry_after == std::time::Duration::from_secs(3)),
+        "{full:?}"
+    );
+    assert!(
+        matches!(
+            SerializableRpcError::from(full),
+            SerializableRpcError::RemoteInternalError { .. }
+        ),
+        "a guest and a recorded result see a full pending bound as a remote internal error"
+    );
+}
+
 #[test]
 fn invalid_remote_request_is_an_agent_input_error() {
     let error = RpcError::from(WorkerExecutorError::invalid_request("wrong argument shape"));
@@ -193,6 +246,7 @@ fn a_remote_schedule_names_the_scheduling_agent_as_parent_also_for_a_tool() {
             AgentFingerprint(uuid::Uuid::from_u128(0xf1)),
             InvocationRequestKey::Unkeyed(uuid::Uuid::from_u128(0x5e)),
             AgentInvocation::AgentMethod {
+                ancestors: Default::default(),
                 idempotency_key: golem_common::model::InvocationId::from(uuid::Uuid::from_u128(1)),
                 method_name: "increment".to_string(),
                 input: golem_common::schema::SchemaValue::Tuple {

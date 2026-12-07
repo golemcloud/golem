@@ -890,11 +890,6 @@ declare module 'golem:api/oplog@1.5.0' {
     tag: 'manual-update'
     val: ManualUpdateParameters
   };
-  export type AgentInvocationStartedParameters = {
-    timestamp: Datetime;
-    invocation: AgentInvocation;
-    walletPin: PublicInvocationWalletPin;
-  };
   export type SaveSnapshotResultParameters = {
     snapshot: SnapshotData;
   };
@@ -933,11 +928,6 @@ declare module 'golem:api/oplog@1.5.0' {
     methodName?: string;
     consumedFuel: bigint;
     componentRevision: bigint;
-  };
-  export type PendingAgentInvocationParameters = {
-    timestamp: Datetime;
-    invocation: AgentInvocation;
-    notBefore?: Datetime;
   };
   export type SnapshotParameters = {
     timestamp: Datetime;
@@ -1256,6 +1246,40 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'process-oplog-entries'
   };
+  /**
+   * One invocation that a call descends from, on the agent it runs on.
+   */
+  export type AncestorInvocation =
+  /** An agent or constructor invocation. */
+  {
+    tag: 'invocation'
+    val: Uuid
+  } |
+  /** A snapshot save, a snapshot load or one of their hooks. */
+  {
+    tag: 'agent-work'
+  };
+  /**
+   * The invocations on one agent that an invocation descends from.
+   */
+  export type AgentAncestors = {
+    agentId: AgentId;
+    invocations: AncestorInvocation[];
+  };
+  export type AgentInvocationStartedParameters = {
+    timestamp: Datetime;
+    invocation: AgentInvocation;
+    walletPin: PublicInvocationWalletPin;
+    /** The call-tree ancestry of the invocation, by agent. */
+    ancestors: AgentAncestors[];
+  };
+  export type PendingAgentInvocationParameters = {
+    timestamp: Datetime;
+    invocation: AgentInvocation;
+    notBefore?: Datetime;
+    /** The call-tree ancestry of the invocation, by agent. */
+    ancestors: AgentAncestors[];
+  };
   export type RawAgentInvocationStartedParameters = {
     timestamp: Datetime;
     invocationId: Uuid;
@@ -1265,6 +1289,8 @@ declare module 'golem:api/oplog@1.5.0' {
     traceStates: string[];
     invocationContext: SpanData[];
     walletPin: RawInvocationWalletPin;
+    /** The call-tree ancestry of the invocation, by agent. */
+    ancestors: AgentAncestors[];
   };
   export type FinishedResult =
   {
@@ -1324,6 +1350,10 @@ declare module 'golem:api/oplog@1.5.0' {
     traceId: string;
     traceStates: string[];
     invocationContext: SpanData[];
+    /** The call-tree ancestry of the invocation, by agent. */
+    ancestors: AgentAncestors[];
+    /** Whether the caller waits for the result. A trigger does not. */
+    callerWaits: boolean;
   };
   export type RawSnapshotAssistedAutomaticUpdate = {
     targetRevision: ComponentRevision;

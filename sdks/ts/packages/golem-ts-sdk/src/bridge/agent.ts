@@ -50,7 +50,12 @@ export type RemoteCallErrorCause<Value = TypedSchemaValue> =
   /** The awaited invocation was cancelled before it started. */
   | { readonly tag: 'cancelled'; readonly details: string }
   /** A cancellation found the invocation already running. */
-  | { readonly tag: 'cannot-cancel-running'; readonly details: string };
+  | { readonly tag: 'cannot-cancel-running'; readonly details: string }
+  /**
+   * The call would wait for an invocation of its target that the call itself descends from, so
+   * it would never run.
+   */
+  | { readonly tag: 'reentrant-call'; readonly details: string };
 
 export class RemoteCallError<Value = TypedSchemaValue> extends Error {
   readonly _tag = 'RemoteCallError';
@@ -399,6 +404,7 @@ function isRpcError(error: unknown): error is RpcError {
     case 'conflict':
     case 'cancelled':
     case 'cannot-cancel-running':
+    case 'reentrant-call':
       return true;
     default:
       return false;
@@ -421,6 +427,7 @@ function mapRemoteCallErrorCause<Value>(
     case 'conflict':
     case 'cancelled':
     case 'cannot-cancel-running':
+    case 'reentrant-call':
       return { tag: error.tag, details: error.val };
     case 'remote-agent-error':
       return { tag: error.tag, error: mapRemoteAgentError(error.val, decode) };
@@ -438,6 +445,7 @@ function isRemoteCallErrorCause(cause: unknown): cause is RemoteCallErrorCause {
     case 'conflict':
     case 'cancelled':
     case 'cannot-cancel-running':
+    case 'reentrant-call':
       return typeof tagged.details === 'string';
     case 'remote-agent-error':
       return isRemoteAgentError(tagged.error);

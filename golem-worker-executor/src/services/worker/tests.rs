@@ -339,6 +339,7 @@ fn invocation_pair(
     entries.insert(
         OplogIndex::from_u64(started_at),
         OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: *key,
             operation: Box::new(InvocationRequestOperation::ManualUpdate {
@@ -2368,6 +2369,7 @@ fn tracks_workers_with_pending_invocations_for_assignment_recovery() {
         ..AgentStatusRecord::default()
     };
     status.pending_invocations.push(PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::now_utc(),
         not_before: None,
         oplog_index: OplogIndex::INITIAL,
@@ -2376,6 +2378,7 @@ fn tracks_workers_with_pending_invocations_for_assignment_recovery() {
             golem_common::model::component::ComponentRevision::INITIAL,
         ),
         operation: None,
+        caller_waits: true,
     });
 
     assert!(DefaultWorkerService::should_track_for_assignment_recovery(
@@ -3839,6 +3842,8 @@ async fn invocation_result_index_keeps_a_result_when_a_later_chunk_withdraws_its
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ),
     );
     entries.insert(
@@ -3946,6 +3951,8 @@ async fn a_user_cancellation_of_a_bloom_positive_key_is_not_a_definitive_index_m
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ),
     );
     entries.insert(
@@ -3964,12 +3971,14 @@ async fn a_user_cancellation_of_a_bloom_positive_key_is_not_a_definitive_index_m
         oplog_idx: OplogIndex::from_u64(8),
         invocation_results,
         pending_invocations: vec![PendingInvocationRef {
+            ancestors_here: Default::default(),
             timestamp: Timestamp::now_utc(),
             not_before: None,
             oplog_index: OplogIndex::from_u64(8),
             idempotency_key: Some(cancelled),
             manual_update_target_revision: None,
             operation: None,
+            caller_waits: true,
         }],
         ..AgentStatusRecord::default()
     };
@@ -4215,6 +4224,8 @@ async fn a_background_failure_after_newer_results_is_not_answered_from_an_older_
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         )
     };
 

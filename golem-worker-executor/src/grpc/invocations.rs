@@ -310,10 +310,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let operation =
             golem::workerexecutor::v1::InvocationHandleOperation::try_from(request.operation)
                 .map_err(|_| WorkerExecutorError::invalid_request("invalid handle operation"))?;
+        let ancestors = super::extract_ancestors(&request.ancestors)?;
         self.rpc()
             .invocation_handle(
                 &OwnedInvocationId::new(target.agent_id, key),
                 &caller,
+                &ancestors,
                 operation,
                 &auth,
             )

@@ -51,6 +51,7 @@ pub enum RpcCallOutcome {
     Conflict { details: String },
     Cancelled { details: String },
     CannotCancelRunning { details: String },
+    ReentrantCall { details: String },
 }
 
 #[derive(Debug, Clone, PartialEq, FromSchema)]

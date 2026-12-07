@@ -1303,6 +1303,7 @@ impl ReplayState {
                         trace_states,
                         invocation_context: spans,
                         wallet_pin,
+                        ancestors,
                         ..
                     } => {
                         let invocation_payload = self
@@ -1327,6 +1328,7 @@ impl ReplayState {
                             invocation_payload,
                             invocation_context,
                             wallet_pin: *wallet_pin,
+                            ancestors: *ancestors,
                         }));
                     }
                     entry if entry.is_hint() => {}

@@ -70,12 +70,12 @@ const again = Invocation.get(InvocationId.parse(stored), CounterAgent.methods.in
 
 ## When to Use
 
-- **Breaking RPC cycles**: If agent A calls agent B and B needs to call back to A, use `.trigger()` for the callback to avoid deadlocks
+- **Breaking RPC cycles**: If agent A calls agent B and B needs to call back to A, use `.trigger()` for the callback; an awaited callback fails with `reentrant-call`
 - **Background work**: Enqueue work on another agent without blocking the current agent
 - **Fan-out**: Trigger work on many agents in parallel without waiting for all results
 - **Event-driven patterns**: Notify other agents about events without coupling to their processing time
 
-## Example: Breaking a Deadlock
+## Example: Calling Back the Caller
 
 ```typescript
 import { AgentA } from './agent-a.js';
@@ -85,10 +85,12 @@ import { AgentB } from './agent-b.js';
 const b = AgentB.client.upsert({ name: 'b1' });
 const result = await b.doWork({ data }); // OK: awaited call
 
-// In AgentB — notifies AgentA without waiting for its result (would deadlock if awaited)
+// In AgentB — notifies AgentA without waiting for its result (an awaited call here fails with reentrant-call)
 const a = AgentA.client.upsert({ name: 'a1' });
 await a.onWorkDone.trigger({ result }); // OK: waits only for acceptance
 ```
+
+The direction matters. If A *triggers* B instead, an awaited call from B back to a serial A is refused with `reentrant-call`, even after A's invocation finished: trigger or schedule that call too.
 
 ## CLI Equivalent
 

@@ -124,6 +124,7 @@ async fn worker_created_by_reflects_component_owner_not_caller(
         .client
         .clone()
         .create_worker(CreateWorkerRequest {
+            ancestors: Default::default(),
             constructor: Some(crate::agent::proto_agent_key(&agent_key)?),
             unkeyed_id: None,
             component_id: Some(component.id.into()),
@@ -204,6 +205,7 @@ async fn create_rejects_an_environment_that_does_not_own_the_component(
         .client
         .clone()
         .create_worker(CreateWorkerRequest {
+            ancestors: Default::default(),
             constructor: Some(crate::agent::proto_agent_key(&agent_key)?),
             unkeyed_id: None,
             component_id: Some(component.id.into()),
@@ -285,6 +287,7 @@ async fn resource_limits_initialized_for_component_owner_not_caller(
         .client
         .clone()
         .create_worker(CreateWorkerRequest {
+            ancestors: Default::default(),
             constructor: Some(crate::agent::proto_agent_key(&agent_key)?),
             unkeyed_id: None,
             component_id: Some(component.id.into()),

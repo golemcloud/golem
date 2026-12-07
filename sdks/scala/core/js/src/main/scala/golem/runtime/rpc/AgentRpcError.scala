@@ -50,6 +50,12 @@ object AgentRpcError {
   final case class CannotCancelRunning(detail: String) extends AgentRpcError {
     val message = s"cannot-cancel-running: $detail"
   }
+
+  /**
+   * The call would wait for an invocation of its target that the call itself
+   * descends from, so it would never run.
+   */
+  final case class ReentrantCall(detail: String)                 extends AgentRpcError { val message = s"reentrant-call: $detail"   }
   final case class InvalidInput(detail: String)                  extends AgentRpcError { val message = s"invalid-input: $detail"    }
   final case class InvalidMethod(detail: String)                 extends AgentRpcError { val message = s"invalid-method: $detail"   }
   final case class InvalidType(detail: String)                   extends AgentRpcError { val message = s"invalid-type: $detail"     }
@@ -84,6 +90,7 @@ object AgentRpcError {
           case "conflict"              => Conflict(detail)
           case "cancelled"             => Cancelled(detail)
           case "cannot-cancel-running" => CannotCancelRunning(detail)
+          case "reentrant-call"        => ReentrantCall(detail)
           case other                   => Unknown(other, error.message)
         }
     }

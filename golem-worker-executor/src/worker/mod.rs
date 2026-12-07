@@ -352,12 +352,17 @@ pub enum CreateIntent {
         owner: NewOwner,
         idempotency_key: Option<IdempotencyKey>,
         invocation: Option<Box<golem_api_grpc::proto::golem::worker::InvocationStart>>,
+        /// The ancestry of the invocation, which the Create entry records for the
+        /// initialization it starts.
+        ancestors: golem_common::base_model::InvocationAncestors,
     },
     /// An explicit create request.
     Create {
         owner: NewOwner,
         exclusive: bool,
         idempotency_key: Option<IdempotencyKey>,
+        /// The ancestry of the creating call, which the Create entry records.
+        ancestors: golem_common::base_model::InvocationAncestors,
     },
 }
 
@@ -398,7 +403,13 @@ impl CreateIntent {
                 ..
             } => (CreateRequestKind::GetOrCreate, idempotency_key.clone()),
         };
-        CreateRequest::new(kind, idempotency_key, caller, invocation_context)
+        let request = CreateRequest::new(kind, idempotency_key, caller, invocation_context);
+        match self {
+            Self::Existing => request,
+            Self::Invocation { ancestors, .. } | Self::Create { ancestors, .. } => {
+                request.with_ancestors(ancestors.clone())
+            }
+        }
     }
 }
 
@@ -743,6 +754,16 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// invocation's pending oplog entry becomes visible, so stale entries
     /// are invalidated lazily on the next lookup.
     read_only_cache_epoch: Arc<AtomicU64>,
+    /// Set while a snapshot load or save of the agent, with its hooks, runs. A call that its
+    /// call tree makes on the agent then waits for that work, which waits for the call.
+    agent_work_window: Arc<AtomicBool>,
+    /// The invocations of the running Store that wait in a synchronous import that waits for
+    /// another agent, such as `upsert` waiting for the constructor of the agent it creates.
+    held_invocations: Arc<invocation_loop::HeldInvocations>,
+    /// The pending invocations of the agent that an `await()` on an invocation handle waits for.
+    /// The awaiters are resident too: an awaiter whose wait broke awaits again and is checked
+    /// again (`Worker::await_reenters`).
+    awaited_invocations: Arc<invocation_loop::HeldInvocations>,
     /// The read-only cache misses that callers watch, and whether each one ran alone.
     read_only_misses: Arc<read_only_cache::ReadOnlyMisses>,
     /// The filesystem generation that external file reads and listings use while the agent is
@@ -860,6 +881,15 @@ pub struct HydratedInvocation {
     pub(crate) payload: OplogPayload<StoredAgentInvocationPayload>,
 }
 
+/// The agent's own work while it runs; see [`Worker::begin_agent_work`].
+pub(crate) struct AgentWorkWindow(Arc<AtomicBool>);
+
+impl Drop for AgentWorkWindow {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) fn is_resolved(&self) -> bool {
         self.resolved.get().is_some()
@@ -972,6 +1002,50 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             &self.owned_agent_id,
             &self.initial_worker_metadata,
         )
+    }
+
+    /// Marks the agent's own work as running until the returned guard drops: a snapshot load or
+    /// save with its hooks. Admission reads it with [`Self::agent_work_runs`].
+    pub(crate) fn begin_agent_work(&self) -> AgentWorkWindow {
+        self.agent_work_window.store(true, Ordering::Release);
+        AgentWorkWindow(self.agent_work_window.clone())
+    }
+
+    /// Whether a snapshot load or save of the agent, with its hooks, runs now.
+    pub(crate) fn agent_work_runs(&self) -> bool {
+        self.agent_work_window.load(Ordering::Acquire)
+    }
+
+    /// Marks `invocation` as waiting in a synchronous import until the returned guard drops.
+    /// Admission refuses a call that descends from it with `reentrant-call`: the invocation's
+    /// Store runs nothing else until the import returns, so such a call would never start.
+    pub(crate) fn hold_invocation(
+        &self,
+        invocation: InvocationId,
+    ) -> invocation_loop::HeldInvocation {
+        self.held_invocations.hold(invocation)
+    }
+
+    /// Marks the pending invocation `invocation` as awaited through a handle until the returned
+    /// guard drops.
+    pub(crate) fn await_invocation(
+        &self,
+        invocation: InvocationId,
+    ) -> invocation_loop::HeldInvocation {
+        self.awaited_invocations.hold(invocation)
+    }
+
+    /// Whether a caller waits for the result of the pending invocation: the caller that appended
+    /// it, or an `await()` on its handle. A pending invocation that nobody waits for may wait
+    /// behind the call tree it descends from, because nothing waits for it in turn.
+    pub(in crate::worker) fn waited_for(
+        &self,
+        pending: &golem_common::model::agent::PendingInvocationRef,
+    ) -> bool {
+        pending.caller_waits
+            || pending
+                .idempotency_key()
+                .is_some_and(|key| self.awaited_invocations.holds(key))
     }
 
     pub(crate) fn owned_agent_id(&self) -> &OwnedAgentId {

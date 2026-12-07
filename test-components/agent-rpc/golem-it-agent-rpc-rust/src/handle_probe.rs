@@ -153,6 +153,7 @@ fn failure(error: GolemReflectError) -> HandleAnswer {
         GolemReflectError::CannotCancelRunning(details) => {
             RpcCallOutcome::CannotCancelRunning { details }
         }
+        GolemReflectError::ReentrantCall(details) => RpcCallOutcome::ReentrantCall { details },
         other => RpcCallOutcome::RemoteInternalError {
             details: format!("{other:?}"),
         },

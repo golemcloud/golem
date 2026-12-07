@@ -476,6 +476,9 @@ impl TextOutput for PublicOplogEntry {
                 if let Some(scope_card_id) = params.wallet_pin.scope_card_id {
                     logln(format!("{pad}scope card:        {scope_card_id}"));
                 }
+                for ancestors in &params.ancestors {
+                    logln(format!("{pad}ancestors:         {ancestors}"));
+                }
             }
             PublicOplogEntry::AgentInvocationReturned(params) => {
                 logln(format_message_highlight("INVOKE RETURNED"));
@@ -639,6 +642,9 @@ impl TextOutput for PublicOplogEntry {
                 );
                 if let Some(not_before) = &params.not_before {
                     logln(format!("{pad}not before:        {}", format_id(not_before)));
+                }
+                for ancestors in &params.ancestors {
+                    logln(format!("{pad}ancestors:         {ancestors}"));
                 }
             }
             PublicOplogEntry::PendingUpdate(params) => {
@@ -1670,6 +1676,7 @@ pub(crate) mod test_support {
             claims: claims.map(|claims| PublicClaims::from_json(claims.to_string()).unwrap()),
         });
         let entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            ancestors: Default::default(),
             timestamp: Timestamp::from(0),
             invocation: PublicAgentInvocation::AgentMethodInvocation(
                 AgentMethodInvocationParameters {

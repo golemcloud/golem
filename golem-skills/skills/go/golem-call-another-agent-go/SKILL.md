@@ -44,7 +44,7 @@ func init() {
 }
 ```
 
-`Call` and `MustCall` block until the callee returns. Because a single agent processes invocations sequentially, a **synchronous self-call** (calling back into the same instance) would deadlock — use `Trigger`/`Schedule` for self-messaging (see `golem-recurring-task-go`).
+`Call` and `MustCall` block until the callee returns. Because a single agent processes invocations sequentially, a **synchronous self-call** (calling back into the same instance) fails with a `reentrant-call` RPC error — use `Trigger`/`Schedule` for self-messaging (see `golem-recurring-task-go`).
 
 ### Plain vs Result returns
 

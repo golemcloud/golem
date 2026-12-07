@@ -71,6 +71,10 @@ pub enum ApiEndpointError {
     /// A limit was exceeded, or the idempotency key was already used for a different request.
     #[oai(status = 422)]
     UnprocessableEntity(Json<ErrorBody>),
+    /// The target agent has too many pending invocations. The request was not accepted; retry
+    /// it after the number of seconds in `Retry-After`.
+    #[oai(status = 429)]
+    TooManyRequests(Json<ErrorBody>, #[oai(header = "Retry-After")] u64),
     #[oai(status = 500)]
     InternalError(Json<ErrorBodyWithOptionalWorkerError>),
     /// The audit record of the operation cannot be written; the operation did not run.
@@ -99,6 +103,7 @@ impl ApiErrorDetails for ApiEndpointError {
                 "CreateIdempotencyKeyConflict"
             }
             Self::UnprocessableEntity(_) => "LimitExceeded",
+            Self::TooManyRequests(..) => "TooManyRequests",
             Self::InternalError(_) => "InternalError",
             Self::ServiceUnavailable(..) => "ServiceUnavailable",
         }
@@ -113,6 +118,7 @@ impl ApiErrorDetails for ApiEndpointError {
             Self::UnsupportedMediaType(_) => true,
             Self::UnprocessableEntity(_) => true,
             Self::ServiceUnavailable(..) => false,
+            Self::TooManyRequests(..) => true,
             Self::Forbidden(_) => true,
             Self::Unauthorized(_) => true,
             Self::InternalError(_) => false,
@@ -130,6 +136,7 @@ impl ApiErrorDetails for ApiEndpointError {
             Self::PayloadTooLarge(inner) => inner.cause.take(),
             Self::UnsupportedMediaType(inner) => inner.cause.take(),
             Self::UnprocessableEntity(inner) => inner.cause.take(),
+            Self::TooManyRequests(inner, _) => inner.cause.take(),
             Self::Conflict(inner) => inner.cause.take(),
         }
     }
@@ -400,6 +407,17 @@ impl From<WorkerExecutorError> for ApiEndpointError {
             WorkerExecutorError::CannotCancelRunningInvocation => {
                 Self::conflict(api::error_code::CANNOT_CANCEL_RUNNING_INVOCATION, error)
             }
+            WorkerExecutorError::PendingBoundFull {
+                retry_after_seconds,
+                ..
+            } => Self::TooManyRequests(
+                Json(ErrorBody {
+                    error: error.to_safe_string(),
+                    code: api::error_code::TOO_MANY_PENDING_INVOCATIONS.to_string(),
+                    cause: None,
+                }),
+                retry_after_seconds,
+            ),
             WorkerExecutorError::InvocationFailed { error, stderr } => Self::internal_worker(
                 api::error_code::INTERNAL_AGENT_EXECUTION_FAILED,
                 "Invocation Failed".to_string(),
@@ -907,6 +925,42 @@ mod tests {
                 other => panic!("expected Conflict, got: {other:?}"),
             }
         }
+    }
+
+    /// A refusal by the target's pending bound is a `429` whose `Retry-After` is the delay the
+    /// executor named, not a fixed value, and the other agent errors keep their statuses.
+    #[test]
+    fn pending_bound_full_is_too_many_requests_with_the_executor_delay() {
+        use poem::IntoResponse;
+
+        let error = WorkerServiceError::GolemError(WorkerExecutorError::PendingBoundFull {
+            agent_id: golem_common::model::AgentId::from_parts(7, 3),
+            retry_after_seconds: 7,
+        });
+        let response = ApiEndpointError::from(error).into_response();
+
+        assert_eq!(response.status(), poem::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response.headers().get(poem::http::header::RETRY_AFTER),
+            Some(&poem::http::HeaderValue::from_static("7"))
+        );
+        match ApiEndpointError::from(WorkerExecutorError::PendingBoundFull {
+            agent_id: golem_common::model::AgentId::from_parts(7, 3),
+            retry_after_seconds: 7,
+        }) {
+            ApiEndpointError::TooManyRequests(Json(body), 7) => {
+                assert_eq!(body.code, api::error_code::TOO_MANY_PENDING_INVOCATIONS)
+            }
+            other => panic!("expected TooManyRequests, got: {other:?}"),
+        }
+
+        let reentrant = ApiEndpointError::from(WorkerExecutorError::reentrant_call(
+            &golem_common::model::AgentId::from_parts(7, 3),
+        ));
+        assert!(
+            matches!(reentrant, ApiEndpointError::InternalError(_)),
+            "an outside caller has no ancestors, so a reentrant call is an internal error"
+        );
     }
 
     #[test]

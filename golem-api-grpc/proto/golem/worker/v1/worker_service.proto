@@ -77,6 +77,9 @@ message LaunchNewWorkerRequest {
   optional golem.worker.AgentId unkeyed_id = 12;
   // The invocation demanding creation, required by PrepareWorker for a missing owner.
   optional golem.worker.InvocationStart invocation = 14;
+  // The call-tree ancestry of the creating call, which the constructor runs with. Accepted only
+  // from trusted internal callers; the worker service clears it for any other caller.
+  golem.worker.InvocationAncestors ancestors = 15;
 }
 
 message LaunchNewWorkerResponse {
@@ -206,6 +209,9 @@ message InvokeAgentRequest {
   // Set by a call that returns an invocation handle: a new key is admitted with its own durable
   // record even when the read-only cache holds a matching result, so its ID can be looked up.
   bool requires_own_record = 19;
+  // The call-tree ancestry of the invocation. Accepted only from trusted internal callers; the
+  // worker service clears it for any other caller.
+  golem.worker.InvocationAncestors ancestors = 20;
 }
 
 enum InvocationFreshnessDisposition {

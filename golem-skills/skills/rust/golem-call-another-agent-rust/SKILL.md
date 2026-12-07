@@ -49,6 +49,6 @@ To create multiple distinct agents with the same constructor parameters, use the
 
 When calling agents defined in a **different component**, the generated client type is available after running `golem build` — the build step generates bridge SDK code for inter-component dependencies declared in `golem.yaml`.
 
-## Avoiding Deadlocks
+## Avoiding Call Cycles
 
-**Never create RPC cycles** where A awaits B and B awaits A — this deadlocks both agents. Use `trigger_` (fire-and-forget), which waits only until the target accepts the invocation, to break cycles. See the `golem-fire-and-forget-rust` skill.
+**Never create RPC cycles** where A awaits B and B awaits A — Golem refuses the call back with the `reentrant-call` RPC error. Use `trigger_` (fire-and-forget), which waits only until the target accepts the invocation, for the call back. See the `golem-fire-and-forget-rust` skill.

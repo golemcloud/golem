@@ -139,6 +139,8 @@ private[golem] object WasmRpcApi {
           RpcError("cancelled", Some(value.asInstanceOf[JsRpcErrorString].value))
         case "cannot-cancel-running" =>
           RpcError("cannot-cancel-running", Some(value.asInstanceOf[JsRpcErrorString].value))
+        case "reentrant-call" =>
+          RpcError("reentrant-call", Some(value.asInstanceOf[JsRpcErrorString].value))
         case other =>
           RpcError(other, None)
       }

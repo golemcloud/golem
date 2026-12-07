@@ -49,7 +49,21 @@ message WorkerExecutionError {
     OplogExpired oplog_expired = 37;
     AgentNeverLive agent_never_live = 38;
     NeverLiveEffectRefused never_live_effect_refused = 39;
+    PendingBoundFull pending_bound_full = 40;
+    ReentrantCall reentrant_call = 41;
   }
+}
+
+// The target agent has as many due pending invocations as its pending bound allows. The caller
+// may retry after `retry_after_seconds`.
+message PendingBoundFull {
+  AgentId agent_id = 1;
+  uint64 retry_after_seconds = 2;
+}
+
+// The call would wait for an invocation of its target that the call itself descends from.
+message ReentrantCall {
+  string details = 1;
 }
 
 message NotAnAgent {

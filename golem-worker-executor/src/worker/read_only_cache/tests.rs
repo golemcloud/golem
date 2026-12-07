@@ -600,6 +600,7 @@ fn classify_unknown_metadata_is_unknown_assume_mutating() {
     use uuid::Uuid;
 
     let m = AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: InvocationId(Uuid::from_u128(2)),
         method_name: "m".into(),
         allow_streams: false,

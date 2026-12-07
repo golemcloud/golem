@@ -17,7 +17,7 @@ use super::caller::Caller;
 use super::environment::EnvironmentId;
 use super::tool::ToolName;
 use super::{AgentFingerprint, AgentId, IdempotencyKey, InvocationId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 use uuid::Uuid;
@@ -1234,6 +1234,134 @@ mod tests {
             for other in &ids[index + 1..] {
                 assert_ne!(id.uuid(), other.uuid());
             }
+        }
+    }
+}
+
+/// One invocation that a call descends from, on the agent it runs on.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+pub enum AncestorInvocation {
+    /// An agent or constructor invocation.
+    Invocation(InvocationId),
+    /// Work of the agent that is no invocation with a durable ID of its own: a snapshot save, a
+    /// snapshot load and their hooks.
+    AgentWork,
+}
+
+/// The call-tree ancestry of an invocation: for each agent, the invocations on that agent that
+/// the invocation descends from through awaited calls, `trigger` and creation.
+///
+/// The host asserts it; the guest never writes it. A `schedule`, an outside request and a
+/// webhook delivery start with an empty map. A finished ancestor stays listed, so `trigger`
+/// chains grow; the map has no cap.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+pub struct InvocationAncestors {
+    by_agent: BTreeMap<AgentId, BTreeSet<AncestorInvocation>>,
+}
+
+impl InvocationAncestors {
+    /// The map of a call that `invocation` on `agent` makes, when this is its own map.
+    pub fn extended_with(&self, agent: AgentId, invocation: AncestorInvocation) -> Self {
+        let mut extended = self.clone();
+        extended
+            .by_agent
+            .entry(agent)
+            .or_default()
+            .insert(invocation);
+        extended
+    }
+
+    /// The listed invocations on `agent`, empty when the map does not list it.
+    pub fn on(&self, agent: &AgentId) -> impl Iterator<Item = &AncestorInvocation> {
+        self.by_agent.get(agent).into_iter().flatten()
+    }
+
+    pub fn lists(&self, agent: &AgentId) -> bool {
+        self.by_agent.contains_key(agent)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_agent.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&AgentId, &BTreeSet<AncestorInvocation>)> {
+        self.by_agent.iter()
+    }
+}
+
+impl FromIterator<(AgentId, AncestorInvocation)> for InvocationAncestors {
+    fn from_iter<T: IntoIterator<Item = (AgentId, AncestorInvocation)>>(iter: T) -> Self {
+        let mut map: BTreeMap<AgentId, BTreeSet<AncestorInvocation>> = BTreeMap::new();
+        for (agent, invocation) in iter {
+            map.entry(agent).or_default().insert(invocation);
+        }
+        Self { by_agent: map }
+    }
+}
+
+#[cfg(feature = "full")]
+mod ancestors_proto {
+    use super::{AgentId, AncestorInvocation, InvocationAncestors};
+    use golem_api_grpc::proto::golem::worker as proto;
+
+    impl From<&InvocationAncestors> for proto::InvocationAncestors {
+        fn from(value: &InvocationAncestors) -> Self {
+            Self {
+                agents: value
+                    .iter()
+                    .map(|(agent_id, invocations)| proto::AgentAncestors {
+                        agent_id: Some((*agent_id).into()),
+                        invocations: invocations
+                            .iter()
+                            .map(|invocation| proto::AncestorInvocation {
+                                ancestor: Some(match invocation {
+                                    AncestorInvocation::Invocation(id) => {
+                                        proto::ancestor_invocation::Ancestor::InvocationId(
+                                            id.0.into(),
+                                        )
+                                    }
+                                    AncestorInvocation::AgentWork => {
+                                        proto::ancestor_invocation::Ancestor::AgentWork(())
+                                    }
+                                }),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            }
+        }
+    }
+
+    impl TryFrom<proto::InvocationAncestors> for InvocationAncestors {
+        type Error = String;
+
+        fn try_from(value: proto::InvocationAncestors) -> Result<Self, Self::Error> {
+            let mut pairs = Vec::new();
+            for agent in value.agents {
+                let agent_id: AgentId = agent
+                    .agent_id
+                    .ok_or("Missing agent_id in invocation ancestors")?
+                    .try_into()?;
+                for invocation in agent.invocations {
+                    let ancestor = match invocation
+                        .ancestor
+                        .ok_or("Missing ancestor in invocation ancestors")?
+                    {
+                        proto::ancestor_invocation::Ancestor::InvocationId(id) => {
+                            AncestorInvocation::Invocation(super::InvocationId(id.into()))
+                        }
+                        proto::ancestor_invocation::Ancestor::AgentWork(()) => {
+                            AncestorInvocation::AgentWork
+                        }
+                    };
+                    pairs.push((agent_id, ancestor));
+                }
+            }
+            Ok(pairs.into_iter().collect())
         }
     }
 }

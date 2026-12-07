@@ -274,7 +274,7 @@ mod retained_admission {
             pending_invocation_oplog_index: OplogIndex::INITIAL.next(),
             acceptance,
         };
-        let (_, payload, context) = invocation.clone().into_parts();
+        let (_, payload, context, ancestors) = invocation.clone().into_parts();
         let (operation, payload) = oplog.upload_request(payload).await.unwrap();
         assert_eq!(
             oplog
@@ -286,6 +286,8 @@ mod retained_admission {
                     context.trace_id.clone(),
                     context.trace_states.clone(),
                     context.to_oplog_data(),
+                    Box::new(ancestors),
+                    true,
                 ))
                 .await
                 .unwrap(),
@@ -708,6 +710,7 @@ fn builder_fixture_for(
         ..Default::default()
     };
     let invocation = AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key,
         method_name: "run".to_string(),
         input: capture_method_input(&request).unwrap(),
@@ -1630,6 +1633,18 @@ fn durable_start_failures_use_their_explicit_protocol_reasons() {
             expected
         );
     }
+    let agent_id = golem_common::model::AgentId::from_parts(7, 3);
+    assert_eq!(
+        pre_acceptance_rejection_reason(&WorkerExecutorError::PendingBoundFull {
+            agent_id,
+            retry_after_seconds: 1,
+        }),
+        InvocationRejectionReason::PendingBoundFull
+    );
+    assert_eq!(
+        pre_acceptance_rejection_reason(&WorkerExecutorError::reentrant_call(&agent_id)),
+        InvocationRejectionReason::ReentrantCall
+    );
 }
 
 #[test]
