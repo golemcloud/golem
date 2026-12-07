@@ -61,6 +61,10 @@ async fn standalone_tool_invoke_calls_an_mcp_imported_tool() {
             componentWasm: {wasm}
             dependencies:
               tools: [legacy-ping]
+        agents:
+          EnvironmentProbeCaller:
+            config:
+              marker: tag-zero-fixture
         mcp:
           imports:
             local:
@@ -204,6 +208,10 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
             componentWasm: {wasm}
             tools:
               native-conformance: {{}}
+        agents:
+          EnvironmentProbeCaller:
+            config:
+              marker: tag-zero-fixture
         mcp:
           deployments:
             local:

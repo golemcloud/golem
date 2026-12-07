@@ -17,7 +17,7 @@ use super::{
     AcceptedToolCall, Accessor, AccountEmail, AgentEntity, ApplicationName, Arc, AtomicBool,
     ClassifiedHostError, ComponentName, DurableWorkerCtx, EntityCallMode,
     EntityInvocationDescriptor, EntityInvocationDurability, EntityInvocationKeyContext,
-    EntityInvocationPlanReference, EnvironmentName, GolemSpecificWasmTrap,
+    EntityInvocationPlanReference, EnvOverlay, EnvironmentName, GolemSpecificWasmTrap,
     GuestCallSettlementError, HasSelf, HostFailureKind, HostRequestGolemToolInvocationRejected,
     ModelTypedSchemaValue, NamedToolErrorSchema, NativeToolTask, Ordering, PreparedToolCall,
     ResolvedOwnerContext, Resource, SchemaType, SerializableToolError, SerializableToolRpcError,
@@ -709,6 +709,7 @@ pub(super) async fn dispatch_tool_attempt<Ctx: WorkerCtx>(
     call_mode: EntityCallMode,
     pinned_activation: Option<Arc<ToolActivationSnapshot>>,
     caller: Caller,
+    env_overlay: Option<EnvOverlay>,
 ) -> anyhow::Result<ToolCallDispatch> {
     let invocation_id = attempt.invocation_id;
     if accessor.with_tool(|mut access| !access.get().state.durable_call_is_live()) {
@@ -794,6 +795,18 @@ pub(super) async fn dispatch_tool_attempt<Ctx: WorkerCtx>(
             })
         }
         ToolCallPreparation::Ready(prepared) => {
+            // A call from an entity Store passes that Store's overlay on, so every level of a
+            // nested call sees the overlay of the invocation that started the chain. The
+            // primary Store has no entity scope and passes none.
+            let env_overlay = env_overlay.unwrap_or_else(|| {
+                accessor.with_tool(|mut access| {
+                    access
+                        .get()
+                        .entity_invocation_scope()
+                        .map(|scope| scope.env_overlay().clone())
+                        .unwrap_or_default()
+                })
+            });
             let context = prepared.operation.context();
             let durability = EntityInvocationDurability::start_live_access(
                 accessor,
@@ -807,6 +820,7 @@ pub(super) async fn dispatch_tool_attempt<Ctx: WorkerCtx>(
                 context.descriptor.clone(),
                 prepared.plan.clone(),
                 context.input.clone(),
+                env_overlay,
                 invocation_id,
             )
             .await?;
@@ -862,6 +876,7 @@ where
         call_mode,
         None,
         caller,
+        None,
     )
     .await
 }
@@ -895,6 +910,7 @@ pub(crate) async fn invoke_external_tool<Ctx: WorkerCtx>(
     stdout: bool,
     stderr: bool,
     caller: Caller,
+    env_overlay: EnvOverlay,
 ) -> Result<anyhow::Result<ToolInvokeResponse>, GuestCallSettlementError> {
     let call = ExternalToolCall {
         activation,
@@ -905,6 +921,7 @@ pub(crate) async fn invoke_external_tool<Ctx: WorkerCtx>(
         stdout,
         stderr,
         caller,
+        env_overlay,
     };
     run_guest_call_settled(store, async move |accessor| call.run(accessor).await).await
 }
@@ -920,6 +937,7 @@ pub(crate) struct ExternalToolCall {
     pub stdout: bool,
     pub stderr: bool,
     pub caller: Caller,
+    pub env_overlay: EnvOverlay,
 }
 
 impl ExternalToolCall {
@@ -967,6 +985,7 @@ impl ExternalToolCall {
             stdout: self.stdout,
             stderr: self.stderr,
             caller: self.caller,
+            env_overlay: self.env_overlay,
             result,
         };
         (task, receiver)

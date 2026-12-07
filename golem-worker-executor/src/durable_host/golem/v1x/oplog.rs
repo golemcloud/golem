@@ -20,8 +20,12 @@ use crate::durable_host::concurrent::CallReplayOutcome;
 use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::NotCancellable;
 use crate::durable_host::concurrent::ResolvedCall;
+use crate::model::public_oplog::OwnerStartAccess;
 use crate::model::public_oplog::PublicOplogEntryOps;
-use crate::model::public_oplog::{get_guest_oplog_chunk, search_guest_oplog};
+use crate::model::public_oplog::{
+    enrichment_attributions, get_guest_oplog_chunk, guest_oplog_read_error, read_expected_requests,
+    search_guest_oplog, unread_expected_requests,
+};
 use crate::preview2::golem_api_1_x;
 use crate::preview2::golem_api_1_x::oplog::Host as OplogHost;
 use crate::preview2::golem_api_1_x::oplog::HostGetOplog;
@@ -29,6 +33,9 @@ use crate::preview2::golem_api_1_x::oplog::HostSearchOplog;
 use crate::preview2::golem_api_1_x::oplog::OplogReadError;
 use crate::preview2::golem_api_1_x::oplog::SearchOplog;
 use crate::services::HasOplogService;
+use crate::services::worker::ResolvedAgentIdentity;
+use crate::worker::status::calculate_last_known_status_with_checkpoint;
+use crate::worker::status::decoding_revision_at;
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
 use golem_common::base_model::caller::ClaimVisibility;
@@ -46,6 +53,7 @@ use golem_common::model::oplog::HostResponseGolemApiOplogEntries;
 use golem_common::model::oplog::OplogEnrichmentEntry;
 use golem_common::model::oplog::PluginInstallationDescription;
 use golem_common::model::oplog::PublicOplogEntry;
+use golem_common::model::oplog::PublicOplogEntryWithIndex;
 use golem_common::model::oplog::host_functions::GolemApiEnrichOplogEntries;
 use golem_common::model::oplog::host_functions::GolemApiGetOplogNext;
 use golem_common::model::oplog::host_functions::GolemApiSearchOplogNext;
@@ -100,6 +108,99 @@ async fn oplog_entries_denied<Ctx: WorkerCtx>(
         return Ok(true);
     };
     Ok(ctx.authorize_live_permissions(&targets).await?.is_err())
+}
+
+/// The access of a guest oplog read to the owning `Start` entries outside its batch: it checks
+/// the grant of the caller for each of them before the read reads it. An error of the check fails
+/// the read, and is kept in `failure` for the caller to raise.
+struct GuestOwnerStarts<'a, Ctx: WorkerCtx> {
+    ctx: &'a mut DurableWorkerCtx<Ctx>,
+    owned_agent_id: &'a OwnedAgentId,
+    failure: Option<WorkerExecutorError>,
+}
+
+impl<'a, Ctx: WorkerCtx> GuestOwnerStarts<'a, Ctx> {
+    fn new(ctx: &'a mut DurableWorkerCtx<Ctx>, owned_agent_id: &'a OwnedAgentId) -> Self {
+        Self {
+            ctx,
+            owned_agent_id,
+            failure: None,
+        }
+    }
+
+    /// `result`, or the error of a grant check that failed it.
+    fn finish<T>(
+        self,
+        result: Result<T, String>,
+    ) -> Result<Result<T, String>, WorkerExecutorError> {
+        match self.failure {
+            Some(failure) => Err(failure),
+            None => Ok(result),
+        }
+    }
+}
+
+impl<Ctx: WorkerCtx> OwnerStartAccess for GuestOwnerStarts<'_, Ctx> {
+    async fn check(&mut self, index: OplogIndex) -> Result<(), String> {
+        match oplog_entries_denied(self.ctx, self.owned_agent_id, &[index]).await {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(AGENT_OPERATION_PERMISSION_DENIED.to_string()),
+            Err(failure) => {
+                let error = failure.to_string();
+                self.failure = Some(failure);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Reads the expected requests of the replay divergences in a guest batch of `count` indexes
+/// from `start` that lie outside the batch, which the grant check of the batch does not cover.
+/// Like `enrich-oplog-entries`, it checks the grant for each of these indexes first, and returns
+/// `true` without reading them when the grant denies one. A divergence below the retained start
+/// keeps an unknown expected request, without a grant check and without a read, as an owning
+/// `Start` below the retained start does.
+async fn guest_divergences_denied<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    owned_agent_id: &OwnedAgentId,
+    entries: &mut [PublicOplogEntryWithIndex],
+    start: OplogIndex,
+    count: usize,
+) -> Result<bool, WorkerExecutorError> {
+    let has_divergence = entries.iter().any(|entry| match &entry.entry {
+        PublicOplogEntry::FailedUpdate(params) => params.divergence.is_some(),
+        _ => false,
+    });
+    if !has_divergence {
+        return Ok(false);
+    }
+    let agent_mode = ctx
+        .state
+        .worker_service
+        .resolve_agent_identity(owned_agent_id)
+        .await?
+        .ok_or_else(|| {
+            WorkerExecutorError::unknown(format!("agent {owned_agent_id} does not exist"))
+        })?
+        .agent_mode;
+    let oplog_service = ctx.state.oplog_service();
+    let retention = oplog_service.retention(owned_agent_id, agent_mode).await?;
+    let indexes = unread_expected_requests(entries, start, count, retention);
+    if indexes.is_empty() {
+        return Ok(false);
+    }
+    if oplog_entries_denied(ctx, owned_agent_id, &indexes).await? {
+        return Ok(true);
+    }
+    read_expected_requests(
+        entries,
+        &indexes,
+        &oplog_service,
+        owned_agent_id,
+        agent_mode,
+    )
+    .await;
+    Ok(false)
 }
 
 /// The indexes enrichment reads, including a failed update's divergence and the standalone
@@ -174,15 +275,6 @@ async fn oplog_enrichment_denial<Ctx: WorkerCtx>(
         component_revision,
     };
     Ok(Some((request, denial)))
-}
-
-/// A denied oplog read does not advance the resource: its response carries the position of the
-/// recorded request, which does not hold the resource's component revision before the first read.
-fn is_denied_oplog_read(response: &HostResponseGolemApiOplogChunk) -> bool {
-    response
-        .result
-        .as_ref()
-        .is_err_and(|error| error == AGENT_OPERATION_PERMISSION_DENIED)
 }
 
 type SerializedOplogEntries = Vec<(u64, Vec<u8>)>;
@@ -324,27 +416,100 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
     entry
 }
 
-async fn get_oplog_chunk<Ctx: WorkerCtx>(
+/// The lookup of the component revision at the start of a guest read without a previous batch:
+/// the revision of the last revision switch before the start in the latest status of the agent,
+/// also a switch in a region that a revert deleted, or else the revision of its `Create` entry. A
+/// guest batch does not scan the entries before its start for the revision, because the grant
+/// check of the batch covers only the indexes that the batch reads. The lookup reads the status
+/// only for a read without a previous batch (`continued` is `None`).
+async fn status_revision_lookup<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    identity: &ResolvedAgentIdentity,
+    owned_agent_id: &OwnedAgentId,
+    continued: Option<ComponentRevision>,
+) -> Result<
+    impl FnOnce(OplogIndex) -> std::future::Ready<Result<ComponentRevision, String>> + use<Ctx>,
+    String,
+> {
+    let create_revision = identity.create_parameters().component_revision;
+    let status = match continued {
+        Some(_) => None,
+        None => {
+            let missing = || format!("agent {owned_agent_id} does not exist");
+            let cached = ctx
+                .state
+                .worker_service
+                .get(owned_agent_id)
+                .await
+                .map_err(|err| err.to_string())?
+                .ok_or_else(missing)?;
+            Some(
+                calculate_last_known_status_with_checkpoint(
+                    &ctx.state,
+                    owned_agent_id,
+                    identity.fingerprint,
+                    identity.agent_mode,
+                    cached.last_known_status,
+                )
+                .await
+                .map_err(|error| WorkerExecutorError::from(error).to_string())?
+                .ok_or_else(missing)?,
+            )
+        }
+    };
+    Ok(move |start: OplogIndex| {
+        std::future::ready(Ok(status
+            .and_then(|status| decoding_revision_at(&status, start))
+            .unwrap_or(create_revision)))
+    })
+}
+
+/// The agent identity of a guest oplog read, and the lookup of the component revision at its
+/// start for a read without a previous batch (`continued` is `None`).
+async fn guest_read_start<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &GetOplogEntry,
-) -> Result<crate::model::public_oplog::PublicOplogChunk, String> {
+    owned_agent_id: &OwnedAgentId,
+    continued: Option<ComponentRevision>,
+) -> Result<
+    (
+        ResolvedAgentIdentity,
+        impl FnOnce(OplogIndex) -> std::future::Ready<Result<ComponentRevision, String>> + use<Ctx>,
+    ),
+    String,
+> {
     let identity = ctx
         .state
         .worker_service
-        .resolve_agent_identity(&entry.owned_agent_id)
+        .resolve_agent_identity(owned_agent_id)
         .await
         .map_err(|err| err.to_string())?
-        .ok_or_else(|| format!("agent {} does not exist", entry.owned_agent_id))?;
+        .ok_or_else(|| format!("agent {owned_agent_id} does not exist"))?;
     if identity.create_parameters().owner_kind == OwnerKind::StandaloneTool
-        && oplog_entries_denied(ctx, &entry.owned_agent_id, &[OplogIndex::INITIAL])
+        && oplog_entries_denied(ctx, owned_agent_id, &[OplogIndex::INITIAL])
             .await
             .map_err(|error| error.to_string())?
     {
         return Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
     }
-    get_guest_oplog_chunk(
-        ctx.state.component_service.clone(),
-        ctx.state.oplog_service(),
+    let revision_at = status_revision_lookup(ctx, &identity, owned_agent_id, continued).await?;
+    Ok((identity, revision_at))
+}
+
+async fn get_oplog_chunk<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    entry: &GetOplogEntry,
+) -> Result<Result<crate::model::public_oplog::PublicOplogChunk, String>, WorkerExecutorError> {
+    let (identity, revision_at) =
+        match guest_read_start(ctx, &entry.owned_agent_id, entry.continued()).await {
+            Ok(start) => start,
+            Err(error) => return Ok(Err(error)),
+        };
+    let component_service = ctx.state.component_service.clone();
+    let oplog_service = ctx.state.oplog_service();
+    let mut access = GuestOwnerStarts::new(ctx, &entry.owned_agent_id);
+    let result = get_guest_oplog_chunk(
+        component_service,
+        oplog_service,
         &entry.owned_agent_id,
         identity.agent_mode,
         identity.create_parameters().component_id,
@@ -352,34 +517,32 @@ async fn get_oplog_chunk<Ctx: WorkerCtx>(
         identity.create_parameters().agent_type_name.as_ref(),
         entry.next_oplog_index,
         entry.continued(),
+        revision_at,
         entry.page_size,
         GUEST_CLAIM_VISIBILITY,
+        &mut access,
     )
-    .await
-    .map_err(|error| error.to_string())
+    .await;
+    access.finish(result)
 }
 
 async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     entry: &SearchOplogEntry,
-) -> Result<crate::model::public_oplog::PublicOplogSearchResult, String> {
-    let identity = ctx
-        .state
-        .worker_service
-        .resolve_agent_identity(&entry.owned_agent_id)
-        .await
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| format!("agent {} does not exist", entry.owned_agent_id))?;
-    if identity.create_parameters().owner_kind == OwnerKind::StandaloneTool
-        && oplog_entries_denied(ctx, &entry.owned_agent_id, &[OplogIndex::INITIAL])
-            .await
-            .map_err(|error| error.to_string())?
-    {
-        return Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
-    }
-    search_guest_oplog(
-        ctx.state.component_service.clone(),
-        ctx.state.oplog_service(),
+) -> Result<Result<crate::model::public_oplog::PublicOplogSearchResult, String>, WorkerExecutorError>
+{
+    let (identity, revision_at) =
+        match guest_read_start(ctx, &entry.owned_agent_id, entry.continued()).await {
+            Ok(start) => start,
+            Err(error) => return Ok(Err(error)),
+        };
+    let component_service = ctx.state.component_service.clone();
+    let oplog_service = ctx.state.oplog_service();
+    let scan_budget = ctx.state.config.limits.scan_budget;
+    let mut access = GuestOwnerStarts::new(ctx, &entry.owned_agent_id);
+    let result = search_guest_oplog(
+        component_service,
+        oplog_service,
         &entry.owned_agent_id,
         identity.agent_mode,
         identity.create_parameters().component_id,
@@ -389,12 +552,14 @@ async fn get_search_oplog_chunk<Ctx: WorkerCtx>(
         entry.last_oplog_index,
         entry.page_size,
         entry.continued(),
+        revision_at,
         &entry.query,
-        ctx.state.config.limits.scan_budget,
+        scan_budget,
         GUEST_CLAIM_VISIBILITY,
+        &mut access,
     )
-    .await
-    .map_err(|error| error.to_string())
+    .await;
+    access.finish(result)
 }
 
 impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
@@ -408,7 +573,9 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
         let agent_id: AgentId = agent_id.into();
         let owned_agent_id = OwnedAgentId::new(self.owned_agent_id.environment_id(), &agent_id);
 
-        let start = OplogIndex::from_u64(start);
+        // The oplog starts at index 1, and a read from 0 reads from 1. The resource starts at the
+        // first index that it reads, so the grant check of a batch covers the indexes it reads.
+        let start = OplogIndex::from_u64(start).max(OplogIndex::INITIAL);
         let entry = GetOplogEntry::new(
             owned_agent_id,
             start,
@@ -422,8 +589,9 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
     async fn get_next(
         &mut self,
         self_: Resource<GetOplogEntry>,
-    ) -> anyhow::Result<Result<Option<Vec<golem_api_1_x::oplog::PublicOplogEntry>>, OplogReadError>>
-    {
+    ) -> anyhow::Result<
+        Result<Option<Vec<golem_api_1_x::oplog::AttributedPublicOplogEntry>>, OplogReadError>,
+    > {
         self.observe_function_call("golem::api::get-oplog", "get-next");
 
         let begun = DurableCallSession::<GolemApiGetOplogNext, NotCancellable>::begin(
@@ -468,13 +636,28 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
                 }
             };
 
-            let result = get_oplog_chunk(self, &entry).await;
+            let mut result = get_oplog_chunk(self, &entry).await?;
+            if let Ok(chunk) = &mut result
+                && guest_divergences_denied(
+                    self,
+                    &entry.owned_agent_id,
+                    &mut chunk.entries,
+                    entry.next_oplog_index,
+                    entry.page_size,
+                )
+                .await?
+            {
+                result = Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
+            }
             let response = match result {
                 Ok(chunk) if chunk.next_oplog_index != entry.next_oplog_index => {
                     let entries = chunk
                         .entries
                         .into_iter()
-                        .map(|entry| without_installation_parameters(entry.entry))
+                        .map(|entry| PublicOplogEntryWithIndex {
+                            entry: without_installation_parameters(entry.entry),
+                            ..entry
+                        })
                         .collect::<Vec<_>>();
                     HostResponseGolemApiOplogChunk {
                         result: serde_json::to_vec(&entries)
@@ -501,20 +684,13 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
             handle.complete(self, response).await?
         };
 
-        let denied = is_denied_oplog_read(&response);
-        self.as_wasi_view().table().get_mut(&self_).map(|entry| {
-            if denied {
-                entry.update(entry.next_oplog_index, entry.current_component_revision);
-            } else {
-                entry.update(
-                    response.next_oplog_index,
-                    response.current_component_revision,
-                );
-            }
-        })?;
+        self.as_wasi_view()
+            .table()
+            .get_mut(&self_)
+            .map(|entry| entry.apply(&response))?;
         match response.result {
             Ok(Some(entries)) => {
-                let entries: Vec<PublicOplogEntry> = serde_json::from_slice(&entries)
+                let entries: Vec<PublicOplogEntryWithIndex> = serde_json::from_slice(&entries)
                     .map_err(|error| anyhow!("invalid persisted public oplog chunk: {error}"))?;
                 let entries = entries
                     .into_iter()
@@ -565,13 +741,16 @@ impl GetOplogEntry {
         }
     }
 
-    pub fn update(
-        &mut self,
-        next_oplog_index: OplogIndex,
-        current_component_revision: ComponentRevision,
-    ) {
-        self.next_oplog_index = next_oplog_index;
-        self.current_component_revision = current_component_revision;
+    /// Moves the reader past the batch of `response`. A failed batch, such as a denied one, leaves
+    /// the reader as it was, also when the response holds other position fields, so a later call
+    /// reads the same batch again. Before the first successful batch, that call again finds the
+    /// component revision at its start.
+    pub fn apply(&mut self, response: &HostResponseGolemApiOplogChunk) {
+        if response.result.is_err() {
+            return;
+        }
+        self.next_oplog_index = response.next_oplog_index;
+        self.current_component_revision = response.current_component_revision;
         self.initialized = true;
     }
 
@@ -613,7 +792,7 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
             Option<
                 Vec<(
                     golem_api_1_x::oplog::OplogIndex,
-                    golem_api_1_x::oplog::PublicOplogEntry,
+                    golem_api_1_x::oplog::AttributedPublicOplogEntry,
                 )>,
             >,
             OplogReadError,
@@ -663,17 +842,27 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
                 }
             };
 
-            let result = get_search_oplog_chunk(self, &entry).await;
+            let mut result = get_search_oplog_chunk(self, &entry).await?;
+            if let Ok(chunk) = &mut result
+                && guest_divergences_denied(
+                    self,
+                    &entry.owned_agent_id,
+                    &mut chunk.entries,
+                    entry.next_oplog_index,
+                    entry.page_size,
+                )
+                .await?
+            {
+                result = Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
+            }
             let response = match result {
                 Ok(chunk) if chunk.next_oplog_index != entry.next_oplog_index => {
                     let entries = chunk
                         .entries
                         .into_iter()
-                        .map(|entry| {
-                            (
-                                entry.oplog_index,
-                                without_installation_parameters(entry.entry),
-                            )
+                        .map(|entry| PublicOplogEntryWithIndex {
+                            entry: without_installation_parameters(entry.entry),
+                            ..entry
                         })
                         .collect::<Vec<_>>();
                     HostResponseGolemApiOplogChunk {
@@ -707,15 +896,16 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
             .map(|entry| entry.apply(&response))?;
         match response.result {
             Ok(Some(entries)) => {
-                let entries: Vec<(OplogIndex, PublicOplogEntry)> = serde_json::from_slice(&entries)
+                let entries: Vec<PublicOplogEntryWithIndex> = serde_json::from_slice(&entries)
                     .map_err(|error| {
                         anyhow!("invalid persisted public oplog search chunk: {error}")
                     })?;
                 let entries = entries
                     .into_iter()
-                    .map(|(idx, entry)| {
-                        let idx: golem_api_1_x::oplog::OplogIndex = idx.into();
-                        let entry: golem_api_1_x::oplog::PublicOplogEntry = entry.try_into()?;
+                    .map(|entry| {
+                        let idx: golem_api_1_x::oplog::OplogIndex = entry.oplog_index.into();
+                        let entry: golem_api_1_x::oplog::AttributedPublicOplogEntry =
+                            entry.try_into()?;
                         Ok((idx, entry))
                     })
                     .collect::<Result<Vec<_>, String>>()
@@ -772,29 +962,19 @@ impl SearchOplogEntry {
         }
     }
 
-    pub fn update(
-        &mut self,
-        next_oplog_index: OplogIndex,
-        current_component_revision: ComponentRevision,
-        last_oplog_index: Option<OplogIndex>,
-    ) {
-        self.next_oplog_index = next_oplog_index;
-        self.current_component_revision = current_component_revision;
-        self.last_oplog_index = last_oplog_index;
-        self.initialized = true;
-    }
-
     /// Moves the search to the position that the response of a batch gives. A batch that failed,
-    /// or that the grant denied, leaves the search as it was. A new search then stays new, so the
-    /// next batch still starts it at the retained start.
+    /// or that the grant denied, leaves the search as it was, also when the response holds other
+    /// position fields, so a later call reads the same batch again. Before the first successful
+    /// batch, that call again finds the component revision at its start, and a new search stays
+    /// new, so the next batch still starts it at the retained start.
     pub fn apply(&mut self, response: &HostResponseGolemApiOplogChunk) {
-        if response.result.is_ok() {
-            self.update(
-                response.next_oplog_index,
-                response.current_component_revision,
-                response.last_oplog_index,
-            );
+        if response.result.is_err() {
+            return;
         }
+        self.next_oplog_index = response.next_oplog_index;
+        self.current_component_revision = response.current_component_revision;
+        self.last_oplog_index = response.last_oplog_index;
+        self.initialized = true;
     }
 
     /// The component revision that the next batch continues from. `None` for a new search, which
@@ -811,7 +991,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
         agent_id: golem_api_1_x::oplog::AgentId,
         entries: Vec<(u64, golem_api_1_x::oplog::OplogEntry)>,
         component_revision: u64,
-    ) -> anyhow::Result<Result<Vec<golem_api_1_x::oplog::PublicOplogEntry>, String>> {
+    ) -> anyhow::Result<Result<Vec<golem_api_1_x::oplog::AttributedPublicOplogEntry>, String>> {
         self.observe_function_call("golem::api::oplog", "enrich-oplog-entries");
 
         let begun = DurableCallSession::<GolemApiEnrichOplogEntries, NotCancellable>::begin(
@@ -918,17 +1098,38 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                 }
             };
 
+            let identity = self
+                .state
+                .worker_service
+                .resolve_agent_identity(&owned_agent_id)
+                .await
+                .map_err(|err| err.to_string())
+                .and_then(|identity| {
+                    identity.ok_or_else(|| format!("agent {owned_agent_id} does not exist"))
+                });
+            let attributions = match &identity {
+                Ok(identity) => {
+                    let oplog_service = self.state.oplog_service();
+                    let mut access = GuestOwnerStarts::new(self, &owned_agent_id);
+                    let attributions = enrichment_attributions(
+                        oplog_service,
+                        &owned_agent_id,
+                        identity.agent_mode,
+                        &entries,
+                        &mut access,
+                    )
+                    .await
+                    .map_err(guest_oplog_read_error);
+                    access.finish(attributions)?
+                }
+                Err(error) => Err(error.clone()),
+            };
             let result = async {
+                let identity = identity?;
+                let attributions = attributions?;
                 let component_service = self.state.component_service.clone();
                 let oplog_service = self.state.oplog_service();
                 let mut current_revision = ComponentRevision::try_from(component_revision)?;
-                let identity = self
-                    .state
-                    .worker_service
-                    .resolve_agent_identity(&owned_agent_id)
-                    .await
-                    .map_err(|err| err.to_string())?
-                    .ok_or_else(|| format!("agent {owned_agent_id} does not exist"))?;
                 let agent_mode = identity.agent_mode;
                 let agent_type = &identity.create_parameters().agent_type_name;
                 let pinned_plugins =
@@ -944,7 +1145,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                         });
 
                 let mut result = Vec::with_capacity(entries.len());
-                for (index, entry) in entries {
+                for ((index, entry), attribution) in entries.into_iter().zip(attributions) {
                     if let Some(revision) = match &entry {
                         OplogEnrichmentEntry::CreateProjection { parameters, .. } => {
                             Some(parameters.component_revision)
@@ -953,8 +1154,9 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                     } {
                         current_revision = revision;
                     }
+                    let oplog_index = OplogIndex::from_u64(index);
                     let entry = PublicOplogEntry::from_enrichment_entry(
-                        OplogIndex::from_u64(index),
+                        oplog_index,
                         entry,
                         oplog_service.clone(),
                         component_service.clone(),
@@ -966,10 +1168,15 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                         current_revision,
                         GUEST_CLAIM_VISIBILITY,
                         pinned_plugins.as_deref(),
+                        None,
                     )
                     .await
                     .map_err(|error| error.to_string())?;
-                    result.push(without_installation_parameters(entry));
+                    result.push(PublicOplogEntryWithIndex {
+                        oplog_index,
+                        attribution,
+                        entry: without_installation_parameters(entry),
+                    });
                 }
                 serde_json::to_vec(&result).map_err(|error| error.to_string())
             }
@@ -982,8 +1189,8 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
 
         match response.result {
             Ok(entries) => {
-                let entries: Vec<PublicOplogEntry> =
-                    serde_json::from_slice(&entries).map_err(|error| {
+                let entries: Vec<PublicOplogEntryWithIndex> = serde_json::from_slice(&entries)
+                    .map_err(|error| {
                         anyhow!("invalid persisted enriched public oplog entries: {error}")
                     })?;
                 entries
@@ -1209,5 +1416,84 @@ mod tests {
                 "entries that do not render pins need no Create authority"
             );
         }
+    }
+
+    /// A reader finds the component revision at its start before its first batch, and uses the
+    /// revision of the previous batch after it. A failed batch, such as one without the grant, is
+    /// not a previous batch: it changes no field of the reader, also when the response holds other
+    /// position fields. So a later call that the grant allows after a failed first batch finds the
+    /// revision at the start again, not the revision of the reading agent.
+    #[test]
+    fn a_failed_batch_leaves_the_oplog_readers_as_they_were() {
+        let owned_agent_id = OwnedAgentId::new(
+            golem_common::model::environment::EnvironmentId(uuid::Uuid::from_u128(1)),
+            &AgentId::from_parts(7, 1),
+        );
+        let start = OplogIndex::from_u64(201);
+        let mut get = GetOplogEntry::new(
+            owned_agent_id.clone(),
+            start,
+            ComponentRevision::new(5).unwrap(),
+            100,
+        );
+        let mut search = SearchOplogEntry::new(
+            owned_agent_id,
+            start,
+            ComponentRevision::new(5).unwrap(),
+            100,
+            "failed-update".to_string(),
+        );
+        let state = |get: &GetOplogEntry, search: &SearchOplogEntry| {
+            (
+                (
+                    get.next_oplog_index,
+                    get.current_component_revision,
+                    get.initialized,
+                ),
+                (
+                    search.next_oplog_index,
+                    search.current_component_revision,
+                    search.last_oplog_index,
+                    search.initialized,
+                ),
+            )
+        };
+        let fail = |get: &mut GetOplogEntry, search: &mut SearchOplogEntry| {
+            for error in [AGENT_OPERATION_PERMISSION_DENIED, "agent does not exist"] {
+                let failed = HostResponseGolemApiOplogChunk {
+                    result: Err(error.to_string()),
+                    next_oplog_index: OplogIndex::from_u64(401),
+                    current_component_revision: ComponentRevision::new(9).unwrap(),
+                    last_oplog_index: Some(OplogIndex::from_u64(400)),
+                };
+                get.apply(&failed);
+                search.apply(&failed);
+            }
+        };
+
+        let before = state(&get, &search);
+        fail(&mut get, &mut search);
+        assert_eq!(state(&get, &search), before);
+
+        let read = HostResponseGolemApiOplogChunk {
+            result: Ok(None),
+            next_oplog_index: OplogIndex::from_u64(301),
+            current_component_revision: ComponentRevision::new(2).unwrap(),
+            last_oplog_index: Some(OplogIndex::from_u64(300)),
+        };
+        get.apply(&read);
+        search.apply(&read);
+        let after_read = (
+            (read.next_oplog_index, read.current_component_revision, true),
+            (
+                read.next_oplog_index,
+                read.current_component_revision,
+                read.last_oplog_index,
+                true,
+            ),
+        );
+        assert_eq!(state(&get, &search), after_read);
+        fail(&mut get, &mut search);
+        assert_eq!(state(&get, &search), after_read);
     }
 }

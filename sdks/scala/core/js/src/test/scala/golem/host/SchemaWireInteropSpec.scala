@@ -49,7 +49,13 @@ object SchemaWireInteropSpec extends ZIOSpecDefault {
   // --- metadata variations -------------------------------------------------
 
   private val mdFull =
-    MetadataEnvelope(Some("doc text"), List("a1", "a2"), List("ex1", "ex2"), Some("use X"), Some(Role.Multimodal))
+    MetadataEnvelope(
+      Some("doc text"),
+      List("a1", "a2"),
+      List("\"ex1\"", "\"ex2\""),
+      Some("use X"),
+      Some(Role.Multimodal)
+    )
   private val mdOther                 = MetadataEnvelope(Some("d2"), List("b"), Nil, None, Some(Role.Other("custom-role")))
   private val mdUnstructuredText      = MetadataEnvelope(role = Some(Role.UnstructuredText))
   private val mdUnstructuredBinary    = MetadataEnvelope(role = Some(Role.UnstructuredBinary))

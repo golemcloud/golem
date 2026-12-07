@@ -170,7 +170,8 @@ fn deployment_validation_subcode(error: &DeployValidationError) -> &'static str 
         DeployValidationError::McpDeploymentUnknownSecurityScheme { .. } => {
             api::error_code::deployment_validation::MCP_UNKNOWN_SECURITY_SCHEME
         }
-        DeployValidationError::InvalidMcpImport { .. }
+        DeployValidationError::InvalidStaticConfig { .. }
+        | DeployValidationError::InvalidMcpImport { .. }
         | DeployValidationError::McpImportToolHasDefaultToolName { .. }
         | DeployValidationError::McpImportNotReadWithDefaultToolName { .. } => {
             api::error_code::deployment_validation::FAILED
@@ -468,6 +469,12 @@ impl From<AccountError> for ApiError {
             }
             AccountError::ConcurrentUpdate => {
                 Self::conflict(api::error_code::CONCURRENT_UPDATE, error)
+            }
+            AccountError::DeletionHeld(_) => {
+                Self::conflict(api::error_code::ACCOUNT_DELETION_HELD, error)
+            }
+            AccountError::InvalidDeletionHold(_) => {
+                Self::bad_request(api::error_code::INVALID_ACCOUNT_DELETION_HOLD, error)
             }
             AccountError::InternalError(_) => Self::InternalError(Json(ErrorBody {
                 error,

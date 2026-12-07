@@ -377,7 +377,10 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             TrapType::Interrupt(InterruptKind::Interrupt(_)) => Some(OplogEntry::interrupted()),
             TrapType::Interrupt(InterruptKind::Suspend(_)) => Some(OplogEntry::suspend()),
             TrapType::Interrupt(
-                InterruptKind::Jump | InterruptKind::Restart | InterruptKind::ShardLost,
+                InterruptKind::Jump
+                | InterruptKind::Restart
+                | InterruptKind::ShardLost
+                | InterruptKind::NeverLive,
             ) => None,
             TrapType::Exit => Some(OplogEntry::exited()),
             TrapType::Error { .. } if rejection_persisted => None,
@@ -946,6 +949,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             // Never retried here: a retry in place would reopen the oplog with the same stale
             // epoch. The worker service resumes the agent on the shard's owner.
             TrapType::Interrupt(InterruptKind::ShardLost) => Some(RetryDecision::None),
+            TrapType::Interrupt(InterruptKind::NeverLive) => Some(RetryDecision::None),
             TrapType::Exit => Some(RetryDecision::None),
             TrapType::Error {
                 error: AgentError::OutOfMemory,
@@ -1576,6 +1580,12 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .unwrap_or(self.state.effective_retry_point()),
         );
         let trap_type = terminal_trap.as_ref().unwrap_or(trap_type);
+
+        // A never-live agent writes nothing for the end of its replay: no drain, no entry, no
+        // status change. The invocation loop stops it or runs its next update.
+        if matches!(trap_type, TrapType::Interrupt(InterruptKind::NeverLive)) {
+            return InvocationFailureDecision::Retry(RetryDecision::None);
+        }
 
         // The abandoned runtime is torn down structurally by the owner loop. Do not perform the
         // ordinary semantic dropped-call close, which could await replay scopes or append

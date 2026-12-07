@@ -15,8 +15,10 @@
 use super::context::{TestContext, echoed_config};
 use crate::Tracing;
 use golem_common::agent_key;
+use golem_common::model::api::error_code;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::config_entry;
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -44,6 +46,7 @@ async fn optional_group_present_with_all_fields(
     let component = user
         .component(&env.id, ctx.test_component_file())
         .name(ctx.test_component_name())
+        .with_required_static_config(&[])
         .store()
         .await?;
 
@@ -55,12 +58,8 @@ async fn optional_group_present_with_all_fields(
         vec![
             config_entry(&["required"], json!("hello")),
             config_entry(
-                &[&ctx.case_config_path_segment("optional-group"), "a"],
-                json!(42),
-            ),
-            config_entry(
-                &[&ctx.case_config_path_segment("optional-group"), "b"],
-                json!("world"),
+                &[&ctx.case_config_path_segment("optional-group")],
+                json!({ "a": 42, "b": "world" }),
             ),
         ],
     )
@@ -95,6 +94,7 @@ async fn optional_group_present_with_required_field_only(
     let component = user
         .component(&env.id, ctx.test_component_file())
         .name(ctx.test_component_name())
+        .with_required_static_config(&[])
         .store()
         .await?;
 
@@ -106,8 +106,8 @@ async fn optional_group_present_with_required_field_only(
         vec![
             config_entry(&["required"], json!("hello")),
             config_entry(
-                &[&ctx.case_config_path_segment("optional-group"), "a"],
-                json!(42),
+                &[&ctx.case_config_path_segment("optional-group")],
+                json!({ "a": 42 }),
             ),
         ],
     )
@@ -128,11 +128,10 @@ async fn optional_group_present_with_required_field_only(
     Ok(())
 }
 
-// An optional group with only optional children returns {} when no children are provided
 #[test]
 #[tracing::instrument]
 #[timeout("8m")]
-async fn all_optional_group_is_empty_object_when_no_children_provided(
+async fn all_optional_group_is_absent_when_not_provided(
     deps: &EnvBasedTestDependencies,
     #[tagged_as("ts")] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
@@ -142,6 +141,7 @@ async fn all_optional_group_is_empty_object_when_no_children_provided(
     let component = user
         .component(&env.id, ctx.test_component_file())
         .name(ctx.test_component_name())
+        .with_required_static_config(&[])
         .store()
         .await?;
 
@@ -151,7 +151,7 @@ async fn all_optional_group_is_empty_object_when_no_children_provided(
 
     let parsed = echoed_config(&user, &component, &agent_id, ctx).await?;
 
-    assert_eq!(parsed, json!({ "allOptionalGroup": {} }));
+    assert_eq!(parsed, json!({ "allOptionalGroup": null }));
 
     Ok(())
 }
@@ -170,6 +170,7 @@ async fn all_optional_group_present_when_child_provided(
     let component = user
         .component(&env.id, ctx.test_component_file())
         .name(ctx.test_component_name())
+        .with_required_static_config(&[])
         .store()
         .await?;
 
@@ -179,8 +180,8 @@ async fn all_optional_group_present_when_child_provided(
         agent_id.clone(),
         HashMap::new(),
         vec![config_entry(
-            &[&ctx.case_config_path_segment("all-optional-group"), "x"],
-            json!(7),
+            &[&ctx.case_config_path_segment("all-optional-group")],
+            json!({ "x": 7 }),
         )],
     )
     .await?;
@@ -192,12 +193,10 @@ async fn all_optional_group_present_when_child_provided(
     Ok(())
 }
 
-// An optional group with a required nested object: if the required nested object's
-// required child is missing, the whole optional group is pruned.
 #[test]
 #[tracing::instrument]
 #[timeout("8m")]
-async fn optional_group_absent_when_required_nested_child_missing(
+async fn optional_group_rejects_a_record_missing_a_required_nested_field(
     deps: &EnvBasedTestDependencies,
     #[tagged_as("ts")] ctx: &Arc<dyn TestContext>,
 ) -> anyhow::Result<()> {
@@ -207,26 +206,24 @@ async fn optional_group_absent_when_required_nested_child_missing(
     let component = user
         .component(&env.id, ctx.test_component_file())
         .name(ctx.test_component_name())
+        .with_required_static_config(&[])
         .store()
         .await?;
 
-    // Provide outer.required but not outer.inner.a — inner is pruned, which
-    // makes outer.inner undefined, which prunes outer itself.
     let agent_id = agent_key!("NestedRequiredGroupConfigAgent", "test-agent");
-    user.start_agent_with(
-        &component.id,
-        agent_id.clone(),
-        HashMap::new(),
-        vec![config_entry(
-            &[&ctx.case_config_path_segment("outer"), "required"],
-            json!("hello"),
-        )],
-    )
-    .await?;
+    let result = user
+        .try_start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            HashMap::new(),
+            vec![config_entry(
+                &[&ctx.case_config_path_segment("outer")],
+                json!({ "required": "hello" }),
+            )],
+        )
+        .await?;
 
-    let parsed = echoed_config(&user, &component, &agent_id, ctx).await?;
-
-    assert_eq!(parsed, json!({}));
+    assert_api_error(&result, 400, error_code::VALIDATION_ERROR);
 
     Ok(())
 }
@@ -245,6 +242,7 @@ async fn optional_group_present_when_required_nested_child_provided(
     let component = user
         .component(&env.id, ctx.test_component_file())
         .name(ctx.test_component_name())
+        .with_required_static_config(&[])
         .store()
         .await?;
 
@@ -253,16 +251,10 @@ async fn optional_group_present_when_required_nested_child_provided(
         &component.id,
         agent_id.clone(),
         HashMap::new(),
-        vec![
-            config_entry(
-                &[&ctx.case_config_path_segment("outer"), "required"],
-                json!("hello"),
-            ),
-            config_entry(
-                &[&ctx.case_config_path_segment("outer"), "inner", "a"],
-                json!(99),
-            ),
-        ],
+        vec![config_entry(
+            &[&ctx.case_config_path_segment("outer")],
+            json!({ "required": "hello", "inner": { "a": 99 } }),
+        )],
     )
     .await?;
 

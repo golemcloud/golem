@@ -302,7 +302,7 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
         | RetryAgentInvocation | RetryToolInvocation | ReadInvocation | CancelInvocation
         | SendInvocationInput | SendToolInput | SendHostedExecInput | ListInvocations
         | ReadTask | CancelTask | SendTaskInput | ReadStream | AppendStream | SendToPromise
-        | SendToWebhook | ReadArtifact | ReadToolFiles => false,
+        | SendToWebhook | ReadArtifact | ReadToolFiles | ReadAgentOutput => false,
         // Host calls.
         FilesystemRead
         | FilesystemWrite
@@ -361,7 +361,9 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
         | ReadFile
         | ReadLiveFile
         | UnpublishArtifact
-        | ListArtifacts => true,
+        | ListArtifacts
+        | ViewTool
+        | ViewHostedTool => true,
         ViewSecret | CreateSecret | UpdateSecret | DeleteSecret | UpdatePrincipalSecret => true,
         CreateAccount
         | UpdateAccount

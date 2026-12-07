@@ -67,6 +67,23 @@ func TestStructFieldsAndSchemaName(t *testing.T) {
 	}
 }
 
+func TestConfigName(t *testing.T) {
+	for in, want := range map[string]string{
+		"": "", "___": "", "APIKey": "apiKey", "XMLHttpRequest": "xmlHttpRequest",
+		"XML2HTTP": "xml2http", "XML2Http": "xml2Http", "HTTP2Server": "http2Server",
+		"UserIDs": "userIDs", "UserIds": "userIds", "IDs": "iDs", "IDsList": "iDsList",
+		"Base64URL": "base64Url", "ABC123DEF": "abc123def", "foo123BAR": "foo123Bar",
+		"ready_now": "readyNow", "ready.now": "readyNow", "ready\"now": "readyNow",
+		"ready\\now": "readyNow", "ÉcoleDéjà": "écoleDéjà", "ΟΣ": "ος",
+		"İD": "i\u0307d", "foo_ß": "fooSS", "foo_ǰ": "fooJ\u030c",
+		"ªX": "ªX", "AⅣa": "aⅣa", "a\u0345B": "a\u0345B",
+	} {
+		if got := engine.ConfigName(in); got != want {
+			t.Errorf("ConfigName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestImplementRegistersMethods(t *testing.T) {
 	type Id struct{ Name string }
 	type St struct{ n int64 }

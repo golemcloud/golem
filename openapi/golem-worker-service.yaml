@@ -7220,6 +7220,14 @@ components:
         scheduleAt:
           type: string
           format: date-time
+        envOverlay:
+          type: object
+          description: |-
+            Environment variables for the invocation and every tool call it makes. They apply over
+            the owner's `env` and never replace Golem's own variables.
+          default: {}
+          additionalProperties:
+            type: string
     NativeToolInvocationResponse:
       type: object
       title: NativeToolInvocationResponse
@@ -8229,6 +8237,11 @@ components:
           $ref: '#/components/schemas/PublicEntityCallMode'
         operation:
           $ref: '#/components/schemas/PublicEntityInvocationOperation'
+        envOverlay:
+          type: object
+          description: The env overlay its starter supplied; absent when the overlay is empty.
+          additionalProperties:
+            type: string
     PublicEntityInvocationContext:
       type: object
       title: PublicEntityInvocationContext
@@ -13505,12 +13518,16 @@ components:
       required:
       - timestamp
       - droppedRegion
+      - restoredRevision
       properties:
         timestamp:
           type: string
           format: date-time
         droppedRegion:
           $ref: '#/components/schemas/OplogRegion'
+        restoredRevision:
+          type: integer
+          format: uint64
     r#RolledBackRemoteTransactionParams:
       type: object
       title: r#RolledBackRemoteTransactionParams

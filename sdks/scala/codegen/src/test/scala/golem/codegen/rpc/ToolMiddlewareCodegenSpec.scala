@@ -249,6 +249,32 @@ class ToolMiddlewareCodegenSpec extends munit.FunSuite {
     assert(!client.contains("_root_.ExternalValue"), client)
   }
 
+  test("dependency imports named like config defaults keep their tool identity") {
+    List("Range", "Product", "Tuple2").foreach { name =>
+      val imported = s"import external.schema.{ExternalValue => $name}"
+      val ir       = projection(
+        s"""|package example
+            |$imported
+            |import golem.runtime.annotations._
+            |@toolDefinition(name = "external")
+            |trait External {
+            |  def transform(value: $name): $name
+            |}
+            |""".stripMargin
+      )
+      assertEquals(ir.errors, Nil)
+      val transform = ir.tools.head.flattenedLeaves.head
+      assertEquals(transform.params.head.param.projectedTypeExpr, name)
+      assertEquals(transform.codec.projectedOkType, Some(name))
+      val generated = ToolMiddlewareCodegen.generate(ir.tools, Nil).files.head.content
+      val client    = ToolRpcCodegen.generateFromIR(ir.tools, Nil).files.head.content
+      assert(generated.contains(imported), generated)
+      assert(client.contains(imported), client)
+      assert(!generated.contains(s"_root_.scala.$name"), generated)
+      assert(!client.contains(s"_root_.scala.$name"), client)
+    }
+  }
+
   test("parent projections inherit unresolved wildcard imports from flattened children") {
     val ir = projection(
       Seq(

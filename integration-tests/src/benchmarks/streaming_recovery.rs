@@ -90,8 +90,8 @@ pub struct RecoveryIteration {
     baseline: Option<StorageSnapshot>,
 }
 
-fn error(phase: &str, error: impl std::fmt::Display) -> BenchmarkError {
-    BenchmarkError::new(phase, error)
+fn error(phase: &str, error: impl Into<anyhow::Error>) -> BenchmarkError {
+    BenchmarkError::from_error(phase, error.into())
 }
 
 async fn phase<T>(
@@ -101,7 +101,7 @@ async fn phase<T>(
     tokio::time::timeout(PHASE, future)
         .await
         .map_err(|e| error(name, e))?
-        .map_err(|e| error(name, format!("{e:#}")))
+        .map_err(|e| error(name, e))
 }
 
 fn session_key(report: &SessionCheckpoint) -> anyhow::Result<InvocationId> {
@@ -442,7 +442,7 @@ impl<const CASE: u8, const SDK: usize> Benchmark for StreamingRecovery<CASE, SDK
         otlp: bool,
     ) -> BenchmarkResultValue<RecoveryContext> {
         if !matches!(mode, TestMode::Spawned { .. }) || cluster_size != 1 {
-            return Err(error(
+            return Err(BenchmarkError::new(
                 "setup-context",
                 "streaming recovery benchmarks require spawned mode and one executor",
             ));
@@ -464,7 +464,7 @@ impl<const CASE: u8, const SDK: usize> Benchmark for StreamingRecovery<CASE, SDK
     async fn create(_mode: &TestMode, config: RunConfig) -> BenchmarkResultValue<Self> {
         if CASE > 3 || config.length < 4 || config.length > ((u32::MAX - 100_000) / 3 - 8) as usize
         {
-            return Err(error(
+            return Err(BenchmarkError::new(
                 "create",
                 "invalid recovery case or length (requires >=4 and overflow-safe u32 values)",
             ));
@@ -787,7 +787,7 @@ impl<const CASE: u8, const SDK: usize> StreamingRecovery<CASE, SDK> {
             Ok(())
         }
         .await;
-        result.map_err(|e| error("setup-seeding", format!("{e:#}")))
+        result.map_err(|e| error("setup-seeding", e))
     }
 
     async fn measure(
@@ -806,7 +806,10 @@ impl<const CASE: u8, const SDK: usize> StreamingRecovery<CASE, SDK> {
             )
             .await?;
             if !cluster.all_reaped() {
-                return Err(error("executor-stop", "executor exit not confirmed"));
+                return Err(BenchmarkError::new(
+                    "executor-stop",
+                    "executor exit not confirmed",
+                ));
             }
             recorder.duration(&ResultKey::primary("executor-stop"), started.elapsed());
             let sessions = std::mem::take(&mut *iteration.sessions.lock().await);

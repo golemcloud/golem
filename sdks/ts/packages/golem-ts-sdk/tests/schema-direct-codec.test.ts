@@ -126,13 +126,16 @@ describe('direct flat-wire schema codecs', () => {
   });
 
   it('encodes tuples, enums, records and Maps with ordinary invocation semantics', () => {
+    expect(() => compileSchema(z.map(z.tuple([s.u8(), z.string()]), s.duration()))).toThrow(
+      /map-key-not-primitive/,
+    );
     const cases = [
       [z.tuple([z.literal('fixed'), s.f32()]), ['ignored', 1.1]],
       [z.tuple([z.string(), z.number()]), ['short']],
       [z.enum(['first', 'second']), 'second'],
       [z.literal(['left', 'right']), 'right'],
       [z.record(z.string(), z.literal('fixed')), { z: 'ignored', a: 'fixed' }],
-      [z.map(z.tuple([s.u8(), z.string()]), s.duration()), new Map([[[7, 'key'], 31]])],
+      [z.map(s.u8(), s.duration()), new Map([[7, 31]])],
     ] as const;
     cases.forEach(([schema, input]) => {
       const codec = compileSchema(schema);

@@ -387,6 +387,8 @@ Rules that follow from it:
 
 ## Worker lifecycle and reconstruction
 
+Static config defaults are native `SchemaValue` values in each owner declaration's optional `default_value`. Missing metadata differs from a present `SchemaValue::Option { inner: None }`. Validation checks defaults against the owner's shared schema graph and rejects managed defaults. Staging captures defaults below supplied values in ordinary revisioned provisioning config, including direct API staging. `worker/agent_config.rs::effective_agent_config` overlays creation overrides on these stored captures; it never supplies a missing capture from code metadata. Construction and reconstruction use the selected owner component revision; entity Stores use the owner's captured values, not their executable's defaults. Revision updates use the new owner revision's provisioned captures and ignore captures for removed declarations. Retained creation overrides must have equivalent schemas, including absent optional payloads; a value that happens to fit the new type does not make a retype compatible. SDK metadata/reflection must retain defaults, but config reads still use the existing recorded host call and authorization boundary, not an SDK-local fallback.
+
 `WorkerLifecycle` (`worker/lifecycle/state.rs`) owns the private `WorkerInstance` phase under the existing lifecycle mutex. Callers inspect `state()` and use named transitions for initialization, permit admission, Store attempts, stop and deletion; they cannot replace the phase directly. `transition()` lends a phase-specific handle that borrows the lifecycle exclusively. Initialization and permit-admission transitions consume these handles, so callers cannot use a transition from the wrong phase or reuse a completed handle. After releasing and reacquiring the lock, asynchronous permit callbacks still check their attempt identity. Initialization publishes `resolved` only after installing the unloaded outcome and clearing creation provenance. The cell is the lock-free completion boundary; `initialization_request` remains available across construction failures. `Running` owns an invocation loop, not a particular Store: one loop can make several Store attempts. Waiting and running phases each own a required task handle. A failed start leaves a durable agent `Unloaded` with its `startup_failure`: admission returns that error until the next start runs the agent again. An ephemeral agent goes to the separate `Inactive` phase instead (`StartupFailure::new` chooses by agent mode). A reconstructed observation-only agent and every failed ephemeral start enter it; every start and admission returns its error, and only deletion or a cleanup failure replaces it. `EphemeralInvocationState` stays separate: it records which invocation was accepted, so a same-key retry or a result lookup is not permission to execute again.
 
 Stopping retains the existing lock/effect split. `begin_stop` returns an active `StopPhase` containing a consuming phase-specific capability that owns its extracted payload and exclusively borrows its runtime slot. Running and stopping capabilities distinguish invocation-loop and external origins; their methods expose only the corresponding completion or external-stop operation. The private `StopTransition` is not available to callers. Waiting and loop-running completion return `StopCompletion`, which retains task resources through resident waiter resolution. The fallback is installed before awaited effects; cancellation or unwind leaves cleanup failure retained when known, and an `Inactive` agent stays inactive. Phases without a runtime are left unchanged. An invocation-loop stop completes without joining itself. An external stop consumes the running handle, installs `Stopping` and returns `StopResult`; its caller releases the lifecycle lock before joining. Overlapping stops merge cleanup failure before deletion before inactivity before unload, and failing pending live invocations wins over preserving them. Finalization reacquires the lock, resolves resident waiters and then notifies stop waiters. `Deleting` retains its runtime phase and deletion progress. `UnloadCleanup` stays separate because a bounded unload result does not prove final physical cleanup.
@@ -1630,7 +1632,7 @@ carries no caller or context. Tests:
 `tests/rpc/held_response_restart.rs`.
 
 `CreateParameters.never_live` is the never-live mark of a sandbox agent. Agent creation writes
-`false`, and nothing sets it yet. The status fold copies it into `AgentStatusRecord.never_live`
+`false`; only a fork sets it, from `ForkWorkerRequest.never_live` or from a marked source. The status fold copies it into `AgentStatusRecord.never_live`
 and never changes it. `AgentStatusRecord::reported_status()` gives `Sandboxed` for a marked agent
 and the folded `status` otherwise; the folded `status` never holds `Sandboxed`, and control code
 decides by it, never by the reported status. Every outward view reads the reported status: the
@@ -1639,6 +1641,28 @@ guest's metadata and enumeration (`AgentMetadataForGuests`), the running-agent f
 status metrics. Tests: `the_never_live_mark_survives_folds_and_reports_sandboxed_over_the_folded_status`
 in `worker/status/tests.rs` and `ordinary_agent_is_not_never_live_after_restart` in
 `tests/observability.rs`.
+
+A marked agent never runs guest code live and never reaches a peer. It starts only for a pending
+update: `start_if_needed`, the recovery rules and generation admission at the top of the outer
+loop refuse it otherwise, and `Worker::stop_marked_unless_update_pending` is the one locked
+recheck-and-stop for it. An activated automatic update, also to its current revision, replays
+the history and writes one `SuccessfulUpdate` or `FailedUpdate`; an exited agent refuses it, and
+`disable_wakeup` only queues it. Ingress refuses new work and update dispatch refuses a manual
+update with `AgentNeverLive`, because a manual update runs the save hook as a live invocation.
+Its replay cursor never publishes Live: settling
+ends in `ReplayTransitionPhase::Ended`, which releases the replay events, and every consumer of
+`FinishReplayToLive::Ended` stops with `InterruptKind::NeverLive`, which writes nothing. Ordinary
+replay executes no new call: a call without a recorded result executes only in the snapshot load
+hook of the update's baseline, and there it is admitted only if it is `ReadLocal` and not `Custom`
+(`durable_host/never_live/mod.rs::admits`), at the five bootstrap-refusal sites, before
+read-only strictness; a refused call traps with `NeverLiveEffectRefused`, which every classifier
+keeps typed up to the outcome table, where it is `NotReplayable` / `UPDATE_NOT_REPLAYABLE`.
+Native peer boundaries (P2 TCP connect, a native DNS lookup, a P3 HTTP send, an incomplete
+transaction terminal, a quota throttle, whose `Resume` and suspension a recorded throttle
+reaches on replay) are refused before the native call. Stream maintenance, the oplog processors and the constructor
+re-enqueue do not run for a marked agent. Tests: `durable_host/never_live/mod.rs` and
+`tests/never_live.rs`, and the `*_load_hook*_replay*_on_a_never_live_fork` cases in
+`tests/filesystem_snapshots.rs`.
 
 Lifecycle operations acquire the cached or persisted `Worker` through an existing-only path, so
 interrupt, delete, resume, update, revert, plugin changes, file reads and listings, wallet
@@ -3424,6 +3448,15 @@ supported"); an entity body's synchronous call into its owner must pass
 Snapshot save/load runs guest code in a third mode: it neither appends nor consumes durable-call
 oplog entries (`DurableCallSession` executes with `CallRecording::Unrecorded`; `durability_is_suppressed`
 is exactly `snapshotting_mode`).
+For now, both hooks also run read-only: `lower_invocation` gives `save-snapshot` and
+`load-snapshot` a `read_only_method`, so every `WriteLocal`/`WriteRemote` call (outgoing HTTP,
+RPC, promise and wallet writes) is refused with `AgentError::ReadOnlyViolation` before it opens a
+call. The tool-attachment constructors (`create-stdin`, `create-stdin-from-stream`,
+`create-output`) open no durable call in snapshotting mode, so they check `check_read_only_allows`
+themselves before they create anything. A refused save gives no snapshot: a periodic save emits a
+`save-snapshot` log event with the error and restarts the agent, and a manual update fails. This
+is an interim restriction, not the permanent contract of the hooks: tool calls from snapshot
+functions are still open work, and the load hook is planned to gain scheduling.
 
 Which history the new instance replays is decided in `Worker` construction (`worker/mod.rs`,
 `create_instance`, through `Worker::decide_start`, which loads the persisted rejections and calls
@@ -3589,6 +3622,11 @@ update. The codes are `pub(crate) const` items of `start_outcome`:
   (`SnapshotFault::Incompatible`; `S` is not rejected, and the next request for the same target
   from the same source is a full replay).
 - `UPDATE_REPLAY_FAILED`: a plain automatic update (full replay) failed in the load or the replay.
+- `UPDATE_NOT_REPLAYABLE`: the update of a never-live agent cannot finish its replay, because it
+  needs an effect that the mark refuses (`NeverLiveEffectRefused`) or would continue live before
+  its replay ends, for example in a load hook or the core initializer
+  (`Interrupted { kind: NeverLive }`); see `is_never_live_refusal`. The failure class is
+  `NotReplayable`.
 - `UPDATE_RESTORE_NEEDS_FILESYSTEM_SNAPSHOTS`, `UPDATE_SNAPSHOT_RESTORE_FAILED` (also for a full
   local disk, `RestoreClass::DiskFull`): the filesystem snapshot of a pending manual or assisted
   update cannot come back on this executor.
@@ -4792,8 +4830,9 @@ Processor batches use the ordinary committed invocation queue, durable results, 
 index and outer-loop reconstruction. Scheduler activation reconstructs only an existing
 incarnation; it cannot recreate a deleted processor through agent admission. Processor owners
 accept `ProcessOplogEntries`, not agent initialization, methods or external-tool invocations.
-They retain component-level config, environment defaults, files and permissions, and have no
-attached forwarding plugins. With both snapshot exports they use `oplog_processor_snapshotting`;
+They retain component-level environment defaults, files and permissions, and have no
+typed config declarations or bindings and no attached forwarding plugins. Plugin installation
+parameters remain inputs to the processor invocation. With both snapshot exports they use `oplog_processor_snapshotting`;
 otherwise they use `default_snapshotting`. Snapshot lowering branches on the resolved owner:
 a processor passes an empty constructor record to load-snapshot, while an agent passes its
 recorded constructor parameters. A component agent missing those parameters fails owner
@@ -4879,7 +4918,30 @@ Guest `search-oplog.get-next` authorizes a 100-index window from the search curs
 the candidate budget to the window size, also at full retention. Revision lookup and the pinned
 oplog end are separate metadata reads. A batch can advance the cursor without finding a match,
 and each new live
-batch checks the grant for its own window. Completed calls replay their recorded results.
+batch checks the grant for its own window. Completed calls replay their recorded results. Guest
+`get-oplog` and `search-oplog` batches and `enrich-oplog-entries` attribute each entry. The
+attribution reads the owning `Start` entries of an entry; for each owner outside the window (or
+outside the entries passed to `enrich-oplog-entries`) it checks the grant first, and a denied owner
+refuses the call with `permission-denied` without reading the owner. When a `FailedUpdate` in a guest batch has
+its divergence index outside the window, the batch also checks the grant for that index, as
+`enrich-oplog-entries` does, and is refused with `permission-denied` when the grant does not cover
+it. A failed batch, such as a refused one, leaves the resource as it was, also its component
+revision. A `get-oplog` resource that starts at index 0 starts at index 1, so its grant check covers the
+indexes it reads.
+A guest batch that starts after index 1 takes the component revision at its start from the latest
+status of the agent, not from a scan of the entries before its start. A `Revert` entry records the
+revision that the agent runs the entries after it with (`restored_revision`, the revision of the
+retained history in the status fold), and `OplogEntry::specifies_component_revision` returns it, as
+it returns the revision of `Create` and `SuccessfulUpdate`. Every public oplog read, guest or
+remote, walks the entries in order and switches the decoding revision at these entries: an entry in
+a dropped region decodes with the update before it, and the entries after the revert with the
+restored revision, also in a batch or page that continues after a later revert. Every read decodes
+the output of an `AgentInvocationFinished` with the revision that the entry recorded. A guest
+batch takes the revision at its start from the status: `component_revision_switches` holds the index
+and the revision of every entry that switches the revision, also inside dropped regions, and
+`worker::status::decoding_revision_at` gives the revision of the last switch before the start. So a
+guest batch that starts inside a dropped region after an update decodes with the revision of that
+update, as a read from index 1 does.
 
 Card events are hints. When replay commits a recorded entry, `skip_forward` publishes every card
 event up to the next recorded entry, and the next authority boundary applies them. A decision that

@@ -2497,7 +2497,6 @@ async fn registry_rpc_allocates_only_selected_permitted_invocations() {
             ComponentCreation {
                 component_name: ComponentName("baseline".into()),
                 package_metadata: None,
-                config_schema: Default::default(),
                 component_provision_config: Default::default(),
                 agent_types: vec![],
                 agent_type_provision_configs: Default::default(),

@@ -22,7 +22,7 @@ use proc_macro2::TokenStream;
 use syn::{Data, DeriveInput};
 
 pub fn expand_into_schema(input: DeriveInput) -> syn::Result<TokenStream> {
-    let type_attrs = parse_type_attrs(&input.attrs)?;
+    let type_attrs = parse_type_attrs(&input)?;
     match &input.data {
         Data::Struct(data) => expand_struct_into_schema(&input, &type_attrs, data),
         Data::Enum(data) => {
@@ -40,7 +40,7 @@ pub fn expand_into_schema(input: DeriveInput) -> syn::Result<TokenStream> {
 }
 
 pub fn expand_from_schema(input: DeriveInput) -> syn::Result<TokenStream> {
-    let type_attrs = parse_type_attrs(&input.attrs)?;
+    let type_attrs = parse_type_attrs(&input)?;
     match &input.data {
         Data::Struct(data) => expand_struct_from_schema(&input, &type_attrs, data),
         Data::Enum(data) => {

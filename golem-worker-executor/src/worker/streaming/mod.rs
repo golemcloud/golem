@@ -632,6 +632,22 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 "IdempotencyConflict: the durable stream session belongs to a different route",
             ));
         }
+        // Preparation can finish before another start commits the session. The descriptor
+        // does not carry the overlay, so compare it against the accepted request under the lock.
+        if existing_prepared.is_some()
+            && let AgentInvocation::ExternalTool { env_overlay, .. } = &request.invocation
+            && let Some(AgentInvocationPayload::ExternalTool {
+                env_overlay: accepted,
+                ..
+            }) = self
+                .accepted_invocation_payload(&session_key.idempotency_key)
+                .await?
+            && accepted != *env_overlay
+        {
+            return Err(WorkerExecutorError::invalid_request(
+                "IdempotencyConflict: the invocation key is already bound to a different environment overlay",
+            ));
+        }
         if existing_prepared.is_none()
             && let Some(error) = instance_guard.startup_failure()
         {

@@ -462,6 +462,82 @@ fn conformance_reject_kind(
 }
 
 ///|
+test "metadata examples reject malformed JSON and preserve valid values" {
+  let corpus = corpus_object(@json.parse(reflection_conformance_corpus_json))
+  let examples = corpus_object(corpus.get("metadataExamples").unwrap())
+  for value in corpus_array(examples.get("paired").unwrap()) {
+    let pair = corpus_object(value)
+    let child = @model.schema_type(String, metadata={
+      ..@model.empty_metadata(),
+      examples: corpus_array(pair.get("child").unwrap()).map(corpus_string),
+    })
+    let root = @model.schema_type(
+      Record([
+        @model.field("name", child, metadata={
+          ..@model.empty_metadata(),
+          examples: corpus_array(pair.get("field").unwrap()).map(corpus_string),
+        }),
+      ]),
+    )
+    let graph : @model.SchemaGraph = { defs: [], root, }
+    let accepted = pair.get("accepted") == Some(Json::boolean(true))
+    assert_eq(@model.validate_graph(graph).is_empty(), accepted)
+    try SchemaRef::new(graph).to_json_schema() catch {
+      Schema(message) => {
+        assert_false(accepted)
+        assert_true(message.contains("invalid schema example"))
+      }
+      error => fail("unexpected render error: \{repr(error)}")
+    } noraise {
+      schema => {
+        assert_true(accepted)
+        let properties = corpus_object(
+          corpus_object(schema).get("properties").unwrap(),
+        )
+        let field = corpus_object(properties.get("name").unwrap())
+        assert_eq(field.get("examples"), pair.get("fieldFirst"))
+      }
+    }
+  }
+  for kind in ["valid", "invalid"] {
+    for example in corpus_array(examples.get(kind).unwrap()) {
+      let text = corpus_string(example)
+      let metadata = { ..@model.empty_metadata(), examples: [text], }
+      for
+        root in [
+          @model.schema_type(String, metadata~),
+          @model.schema_type(
+            Record([@model.field("name", @model.schema_type(String), metadata~)]),
+          ),
+        ] {
+        let graph : @model.SchemaGraph = { defs: [], root, }
+        assert_eq(@model.validate_graph(graph).is_empty(), kind == "valid")
+        if kind == "valid" {
+          let rendered = corpus_object(SchemaRef::new(graph).to_json_schema())
+          let target = match rendered.get("properties") {
+            Some(properties) =>
+              corpus_object(corpus_object(properties).get("name").unwrap())
+            None => rendered
+          }
+          assert_eq(
+            target.get("examples"),
+            Some(Json::array([@json.parse(text)])),
+          )
+        } else {
+          try SchemaRef::new(graph).to_json_schema() catch {
+            Schema(message) =>
+              assert_true(message.contains("invalid schema example"))
+            error => fail("unexpected render error: \{repr(error)}")
+          } noraise {
+            _ => fail("expected malformed schema example rejection")
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
 fn run_conformance_operation(operation : String) -> Unit raise {
   let corpus = @json.parse(reflection_conformance_corpus_json)
   let root = corpus_object(corpus)

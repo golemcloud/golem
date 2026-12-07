@@ -24,6 +24,11 @@ from the invocation descriptor. A same-origin retry with a reissued caller-owned
 first acceptance; it does not replace the accepted input binding, even when the attempt ID survived
 the cut. Foreign handles unrelated to the caller still require exact identity.
 
+For an external tool start, admission compares the environment overlay against the retained
+invocation request while holding the worker lifecycle lock. A start prepared before another start
+committed the session still gets an idempotency conflict if its overlay differs. Map order does not
+affect equality.
+
 Method Pending and Started payloads retain the original `AgentMethodInput`, not a replacement
 execution value. Request equality uses that input. HTTP routes decode with their deployed compiled
 schema and dispatch Native values; public JSON is decoded with the loaded Store's schema. Native
@@ -627,6 +632,8 @@ the original intent remains available for authorization and replay. Remote retry
 writing share one lifecycle admission, with the remote call outside the local writer and without
 holding the session lock. A peer result observed after local retirement is discarded; recovery
 retries from the committed intent.
+
+When changing stream shutdown, keep the write body and its commit callbacks under the oplog generation's `WorkerTasks` until the status folds finish. A transport may disconnect after `Finished`, and a cold resume has no invocation loop to drain the detach. Seal stream-write admission and drain it before closing metadata or stopping the actors. Do not wait for network delivery under this admission.
 
 ### Consuming and appending to external Durable Streams
 
