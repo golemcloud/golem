@@ -118,7 +118,7 @@ r := reviewer.Agent.Upsert(reviewer.ID{Team: "finance"})
 in := reviewer.ReviewIn{Draft: ctx.State.draftText}
 
 // Await the result
-review := reviewer.Review.MustCall(r, in)
+review := reviewer.Review.MustCall(ctx, r, in)
 
 // Trigger without waiting for the result
 triggered := reviewer.Review.MustTrigger(r, in)

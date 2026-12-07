@@ -315,7 +315,7 @@ var agent = example.Agent.Implement(func(example.ID) *state { return &state{} })
 func init() {
 	agent.Handle(example.Run, func(ctx *golem.Context[state], _ golem.Unit) string {
 		weatherInLondon := weather.Agent.Upsert(weather.ID{Location: "London"})
-		return weather.CurrentWeather.MustCall(weatherInLondon, golem.Unit{})
+		return weather.CurrentWeather.MustCall(ctx, weatherInLondon, golem.Unit{})
 	})
 }
 ```
@@ -789,13 +789,13 @@ Once we have a _client_ for a remote agent, it is possible to call its methods j
 
      <Tabs.Tab>
      ```go
-      currentWeather, err := weather.CurrentWeather.Call(weatherInLondon, golem.Unit{})
+      currentWeather, err := weather.CurrentWeather.Call(ctx, weatherInLondon, golem.Unit{})
       ```
 
      `Call` returns a remote failure as a `*golem.RemoteCallError`, whose `Kind` classifies it. `MustCall` returns only the value and panics on a failure instead; the panic traps the component, as in Rust:
 
      ```go
-      currentWeather := weather.CurrentWeather.MustCall(weatherInLondon, golem.Unit{})
+      currentWeather := weather.CurrentWeather.MustCall(ctx, weatherInLondon, golem.Unit{})
       ```
      </Tabs.Tab>
 </Tabs>

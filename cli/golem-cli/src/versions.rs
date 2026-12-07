@@ -104,7 +104,8 @@ pub mod go_dep {
     // component replaces the upstream module with it, since a `replace` in the
     // SDK's own go.mod does not reach the components that depend on it.
     pub const GO_PKG_MODULE: &str = "go.bytecodealliance.org/pkg";
-    pub const GO_PKG_FORK: &str = "github.com/golemcloud/go-pkg v0.2.3-golem.2";
+    pub const GO_PKG_FORK: &str =
+        "github.com/golemcloud/go-pkg v0.2.4-0.20261204082418-26c914430a72";
 }
 
 pub mod effect_dep {

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
@@ -54,7 +55,7 @@ func TestCallerEncodingMatchesCalleeDecoding(t *testing.T) {
 	note := "tip"
 	in := tChargeIn{AmountCents: 1250, Note: &note}
 
-	tree, err := tCharge.encodeInput("target", in)
+	tree, err := tCharge.encodeInput(&engine.ValBuilder{}, "target", in)
 	if err != nil {
 		t.Fatalf("encodeInput: %v", err)
 	}
@@ -72,7 +73,7 @@ func TestCallerEncodingMatchesCalleeDecoding(t *testing.T) {
 
 // TestCallArgumentsAgreeWithThePublishedSchema — The encoded argument list must agree with the schema the callee publishes.
 func TestCallArgumentsAgreeWithThePublishedSchema(t *testing.T) {
-	tree, err := tCharge.encodeInput("target", tChargeIn{AmountCents: 7})
+	tree, err := tCharge.encodeInput(&engine.ValBuilder{}, "target", tChargeIn{AmountCents: 7})
 	if err != nil {
 		t.Fatalf("encodeInput: %v", err)
 	}
@@ -119,7 +120,7 @@ func init() {
 // An input the callee's schema does not accept is a protocol error of the call,
 // returned before anything is sent, not a panic that traps the caller.
 func TestAnInputThatDoesNotEncodeIsARemoteProtocolError(t *testing.T) {
-	_, err := tWeigh.encodeInput("scale-1", tWeighIn{Load: Quantity[Weight]{Mantissa: 1, Unit: "lb"}})
+	_, err := tWeigh.encodeInput(&engine.ValBuilder{}, "scale-1", tWeighIn{Load: Quantity[Weight]{Mantissa: 1, Unit: "lb"}})
 	var rce *RemoteCallError
 	if !errors.As(err, &rce) {
 		t.Fatalf("got %v, want a *RemoteCallError", err)
@@ -127,7 +128,7 @@ func TestAnInputThatDoesNotEncodeIsARemoteProtocolError(t *testing.T) {
 	if rce.Kind != RemoteProtocolError || rce.Target != "scale-1" || rce.Method != "weigh" || !strings.Contains(rce.Message, `unit "lb"`) {
 		t.Fatalf("got %+v", rce)
 	}
-	if _, err := tWeigh.encodeInput("scale-1", tWeighIn{Load: Quantity[Weight]{Mantissa: 1, Unit: "g"}}); err != nil {
+	if _, err := tWeigh.encodeInput(&engine.ValBuilder{}, "scale-1", tWeighIn{Load: Quantity[Weight]{Mantissa: 1, Unit: "g"}}); err != nil {
 		t.Fatalf("an allowed unit was refused: %v", err)
 	}
 }
@@ -137,7 +138,7 @@ func TestAnIdThatDoesNotEncodeIsAnError(t *testing.T) {
 	type scaleID struct{ Load Quantity[Weight] }
 	fields := defs.StructFields(reflect.TypeFor[scaleID]())
 	id := scaleID{Load: Quantity[Weight]{Mantissa: 1, Unit: "lb"}}
-	if _, err := tryEncodeParams(fields, reflect.ValueOf(&id).Elem()); err == nil || !strings.Contains(err.Error(), `unit "lb"`) {
+	if _, err := tryEncodeParams(&engine.ValBuilder{}, fields, reflect.ValueOf(&id).Elem()); err == nil || !strings.Contains(err.Error(), `unit "lb"`) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -155,7 +156,7 @@ func checkAgreement2(t *testing.T, g types.SchemaGraph, s int32, tree types.Sche
 func TestClientConstructorTreeMatchesTheTargetConstructor(t *testing.T) {
 	e := defs.agents["TestPayment"]
 	id := tPayId{Merchant: "acme"}
-	ctor := encodeParams(e.idFields, reflect.ValueOf(&id).Elem())
+	ctor := encodeParams(&engine.ValBuilder{}, e.idFields, reflect.ValueOf(&id).Elem())
 
 	dst := reflect.New(reflect.TypeFor[tPayId]()).Elem()
 	if err := decodeParams(ctor, e.idFields, dst); err != nil {

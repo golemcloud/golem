@@ -34,7 +34,7 @@ var Touch = Agent.Method[golem.Unit, int64]("touch", golem.Description("Record a
 ```go
 // Keyed instance for this (user, device) — the same id always maps to the same agent.
 c := session.Agent.Upsert(session.ID{User: "alice", Device: "laptop"})
-hits := session.Touch.MustCall(c, golem.Unit{})
+hits := session.Touch.MustCall(ctx, c, golem.Unit{})
 ```
 
 Iterate ids to address many instances:
@@ -55,7 +55,7 @@ c, err := session.Agent.Create(session.ID{User: "alice", Device: "kiosk"})
 if err != nil {
 	return err
 }
-session.Touch.MustCall(c, golem.Unit{})
+session.Touch.MustCall(ctx, c, golem.Unit{})
 
 // To reach the SAME agent again later, save and reuse its agent ID:
 agentID := c.MustAgentID()

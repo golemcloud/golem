@@ -16,8 +16,8 @@ type ForwardIn struct{ Card golem.PermissionCard }
 
 var Forward = Agent.Method[ForwardIn, golem.PermissionCard]("forward")
 
-var _ = agent.Handle(Forward, func(_ *golem.Context[state], in ForwardIn) golem.PermissionCard {
-	return receiver.Accept.MustCall(receiver.Agent.Upsert(receiver.ID{Name: "target"}), receiver.AcceptIn{Card: in.Card})
+var _ = agent.Handle(Forward, func(ctx *golem.Context[state], in ForwardIn) golem.PermissionCard {
+	return receiver.Accept.MustCall(ctx, receiver.Agent.Upsert(receiver.ID{Name: "target"}), receiver.AcceptIn{Card: in.Card})
 })
 ```
 
@@ -86,11 +86,11 @@ scope := golem.MustDeriveScope(golem.Bounds{LowerPositive: []golem.PatternGrant{
 defer scope.Release()
 
 // One call:
-out, err := Lookup.WithScopeCard(scope).Call(client, LookupIn{Key: "k"})
+out, err := Lookup.WithScopeCard(scope).Call(ctx, client, LookupIn{Key: "k"})
 
 // Every awaited call through a copy of the client:
 scoped := client.WithScopeCard(scope)
-out, err = Lookup.Call(scoped, LookupIn{Key: "k"})
+out, err = Lookup.Call(ctx, scoped, LookupIn{Key: "k"})
 ```
 
 - A scope card is valid only during the invocation that derived it. Do not keep it, or a client that carries it, in the agent's state for a later invocation: when the invocation ends the host retires it, denies the awaited calls that carry it with a `*golem.RemoteCallError` of kind `golem.RemoteDenied`, and refuses it as a `DeriveScope` parent with `golem.PermissionNotPermitted`. `Release()` on a retired scope card is safe.

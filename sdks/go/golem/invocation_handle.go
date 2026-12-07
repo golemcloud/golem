@@ -90,8 +90,8 @@ func (i *Invocation[Out]) Status() (InvocationStatus, error) {
 // a cancel request reached it, fails with one of kind [RemoteCancelled]. Every call asks the host again, so several goroutines may
 // await the same handle.
 //
-// A goroutine that stops waiting only detaches: Go cannot withdraw one awaited
-// call, and the invocation keeps running in either case.
+// AwaitResult has no cancellation context. Use Cancel to request cancellation
+// of the invocation, or MethodDef.Call for a context-bound awaited call.
 func (i *Invocation[Out]) AwaitResult() (Out, error) {
 	res := i.ops.Await()
 	if res.IsErr() {

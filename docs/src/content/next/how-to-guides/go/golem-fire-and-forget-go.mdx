@@ -42,7 +42,7 @@ Fanning out is just a loop of `Trigger` calls — each runs independently on its
 
 ## Trigger vs Call
 
-- `Call(c, in) (Out, error)` / `MustCall(c, in) Out` — blocks, returns the result. Use when you need the value. A self-`Call` fails with `reentrant-call`.
+- `Call(ctx, c, in) (Out, error)` / `MustCall(ctx, c, in) Out` — blocks, returns the result; cancelling `ctx` drops the call and sends a cancel request to the target. Use when you need the value. A self-`Call` fails with `reentrant-call`.
 - `Trigger(c, in) (*Invocation[Out], error)` / `MustTrigger(c, in) *Invocation[Out]` — returns once the target accepted the invocation, without its result. Use for notifications, fan-out, and self-messaging.
 - To have several awaited calls in flight at once, make each `Call` in its own goroutine (see [`golem-parallel-workers-go`](/next/how-to-guides/go/golem-parallel-workers-go)).
 

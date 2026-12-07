@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"reflect"
 
+	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/identity"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
@@ -148,7 +149,7 @@ func encodeID[Id any](d *definitions, op, name string, id Id) (*agentEntry, type
 	if e == nil {
 		panic(fmt.Errorf("golem: %s: unknown agent %s", op, name))
 	}
-	ctor, err := tryEncodeParams(e.idFields, reflect.ValueOf(&id).Elem())
+	ctor, err := tryEncodeParams(&engine.ValBuilder{}, e.idFields, reflect.ValueOf(&id).Elem())
 	if err != nil {
 		return e, ctor, fmt.Errorf("golem: %s %s: the id does not encode: %w", op, name, err)
 	}

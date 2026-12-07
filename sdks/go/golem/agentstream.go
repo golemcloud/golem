@@ -147,10 +147,8 @@ type treeSource struct {
 	read          func(dst []types.SchemaValueTree) uint32
 	writerDropped func() bool
 	outcome       func() error
-	//nolint:unused // released by the wasip1 build when forwarding an unread stream
-	dropOutcome func()
-	drop        func()
-	// reader is the host endpoint this source wraps, kept so an unread stream
+	drop          func()
+	// reader is the host endpoint or opaque stream node, kept so an unread stream
 	// can be handed straight back. It is nil for a source that did not come
 	// from the host, which therefore cannot be transferred.
 	//nolint:unused // read by the wasip1 build, to hand an unread stream back

@@ -28,6 +28,7 @@ use golem_common::model::oplog::{
 use golem_common::model::{IdempotencyKey, InvocationId, OwnedAgentId, PromiseId};
 use golem_common::schema::{FromSchema, IntoSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor_test_utils::{
@@ -39,7 +40,7 @@ use pretty_assertions::assert_eq;
 use prost::Message;
 use std::sync::Arc;
 use std::time::Duration;
-use test_r::{inherit_test_dep, test, timeout};
+use test_r::{define_matrix_dimension, inherit_test_dep, test, timeout};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -64,6 +65,20 @@ inherit_test_dep!(
     #[tagged_as("tool_streaming_scala")]
     PrecompiledComponent
 );
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_go")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_moonbit")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_moonbit_gc")]
+    PrecompiledComponent
+);
+
+define_matrix_dimension!(moonbit_backend: PrecompiledComponent -> "agent_sdk_moonbit", "agent_sdk_moonbit_gc");
 
 const OUTCOME_TIMEOUT: Duration = Duration::from_secs(60);
 /// The cause the host records when a method ends `cancelled` without a recorded request.
@@ -313,6 +328,611 @@ async fn ts_signal_classifies_cancellation_without_pinning_settlement(
             expected
         );
     }
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn go_context_classifies_cancellation_and_replays_the_outcome(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_go")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    sdk_context_classifies_cancellation_and_replays_the_outcome(
+        last_unique_id,
+        deps,
+        fixture,
+        "GoCancellation",
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn moonbit_context_classifies_cancellation_and_replays_the_outcome(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[dimension(moonbit_backend)] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    sdk_context_classifies_cancellation_and_replays_the_outcome(
+        last_unique_id,
+        deps,
+        fixture,
+        "MoonbitCancellation",
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn moonbit_constructor_translates_only_the_cancellation_marker(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[dimension(moonbit_backend)] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let mut executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    for (name, expected) in [
+        ("constructor-cancelled", UNREQUESTED_CANCEL),
+        ("constructor-failed", "constructor failure"),
+    ] {
+        let agent_id = agent_key!("MoonbitCancellation", name);
+        let worker = crate::agent::keyed_agent_id(component.environment_id, &agent_id);
+        for cold in [false, true] {
+            if cold {
+                executor.release().await?;
+                executor = start(deps, &context).await?;
+            }
+            let failure = executor
+                .try_start_agent(&component.id, agent_id.clone())
+                .await?
+                .expect_err("the constructor must fail");
+            match failure {
+                WorkerExecutorError::AgentCreationFailed { agent_id, details } => {
+                    assert_eq!(agent_id, worker.agent_id);
+                    assert!(details.contains(expected), "{details}");
+                }
+                other => anyhow::bail!("unexpected constructor failure: {other:?}"),
+            }
+        }
+        let history = executor.stored_oplog(&worker.agent_id).await;
+        assert_eq!(
+            history
+                .iter()
+                .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            !history
+                .iter()
+                .any(|entry| matches!(entry, OplogEntry::InvocationCancelRequested { .. }))
+        );
+    }
+    Ok(())
+}
+
+async fn sdk_context_classifies_cancellation_and_replays_the_outcome(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    fixture: &PrecompiledComponent,
+    agent_type: &str,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let mut invocations = Vec::new();
+    for (outcome, expected) in [
+        ("cancelled", InvocationLifecycleState::Cancelled),
+        ("completed", InvocationLifecycleState::Completed),
+        ("failed", InvocationLifecycleState::Failed),
+        ("unrequested", InvocationLifecycleState::Failed),
+    ] {
+        let agent_id = agent_key!(agent_type, outcome);
+        let worker = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+        let key = IdempotencyKey::fresh();
+        let method = if outcome == "unrequested" {
+            "unrequested"
+        } else {
+            "wait"
+        };
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent_id,
+                &key,
+                method,
+                if outcome == "unrequested" {
+                    data_value!()
+                } else {
+                    data_value!(outcome)
+                },
+            )
+            .await?;
+        let id = executor
+            .external_invocation_key(&worker.agent_id, &key, method)
+            .await?;
+        if outcome != "unrequested" {
+            wait_until_started(&executor, &worker, &id).await?;
+            assert!(executor.cancel_invocation(&worker, &id).await?);
+        }
+        assert_eq!(wait_for_outcome(&executor, &worker, id).await?, expected);
+        assert_eq!(
+            cancel_requests(&executor, &worker, &id).await,
+            usize::from(outcome != "unrequested")
+        );
+        if outcome == "unrequested" {
+            assert_eq!(
+                failures(&executor, &worker, &id).await,
+                vec![AgentError::InternalError(UNREQUESTED_CANCEL.to_string())]
+            );
+        }
+        wait_for_terminal_work(&executor, &worker, &id).await?;
+        OplogShape::of(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?).assert_settled();
+        invocations.push((worker, agent_id, id, expected));
+    }
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    for (worker, agent_id, id, expected) in invocations {
+        assert_eq!(wait_for_outcome(&executor, &worker, id).await?, expected);
+        if expected != InvocationLifecycleState::Failed {
+            assert_eq!(
+                executor
+                    .invoke_and_await_agent(&component, &agent_id, "normal", data_value!())
+                    .await?
+                    .into_typed::<String>()?,
+                "normal"
+            );
+            wait_for_terminal_work(&executor, &worker, &id).await?;
+            assert_eq!(cancel_requests(&executor, &worker, &id).await, 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn moonbit_polling_is_sticky_and_a_dropped_waiter_does_not_pin_settlement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[dimension(moonbit_backend)] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent_id = agent_key!("MoonbitCancellation", "polling");
+    let worker = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let gate_index = executor
+        .invoke_and_await_agent(&component, &agent_id, "create_gate", data_value!())
+        .await?
+        .into_typed::<u64>()?;
+    let gate = executor
+        .promise_id(&worker, OplogIndex::from_u64(gate_index))
+        .await?;
+    let key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(&component, &agent_id, &key, "poll", data_value!())
+        .await?;
+    let id = executor
+        .external_invocation_key(&worker.agent_id, &key, "poll")
+        .await?;
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        while is_cancel_requested_calls(&executor, &worker).await? != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    assert!(executor.cancel_invocation(&worker, &id).await?);
+    executor
+        .complete_promise(&worker.environment_id, &gate, vec![1])
+        .await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent_with_key(&component, &agent_id, &key, "poll", data_value!())
+            .await?
+            .into_typed::<String>()?,
+        "polled"
+    );
+    wait_for_terminal_work(&executor, &worker, &id).await?;
+    assert_eq!(is_cancel_requested_calls(&executor, &worker).await?, 2);
+    assert_eq!(cancel_requests(&executor, &worker, &id).await, 1);
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let key = IdempotencyKey::fresh();
+    assert_eq!(
+        executor
+            .invoke_and_await_agent_with_key(&component, &agent_id, &key, "normal", data_value!())
+            .await?
+            .into_typed::<String>()?,
+        "normal"
+    );
+    let normal = executor
+        .external_invocation_key(&worker.agent_id, &key, "normal")
+        .await?;
+    wait_for_terminal_work(&executor, &worker, &normal).await?;
+    assert!(
+        executor
+            .attached_agent_status(&worker.agent_id)
+            .await?
+            .running
+            .get(&normal)
+            .is_none()
+    );
+    assert_eq!(cancel_requests(&executor, &worker, &normal).await, 0);
+    assert_eq!(is_cancel_requested_calls(&executor, &worker).await?, 4);
+    OplogShape::of(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?).assert_settled();
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn moonbit_task_cancellation_drops_rpc_but_only_detaches_handle_observation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[dimension(moonbit_backend)] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    for observation in [false, true] {
+        let context = TestContext::new(last_unique_id);
+        let executor = start(deps, &context).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, fixture)
+            .store()
+            .await?;
+        let caller_key = agent_key!("MoonbitCancellation", "drop-caller");
+        let caller = executor
+            .start_agent(&component.id, caller_key.clone())
+            .await?;
+        let target_key = agent_key!("MoonbitCancellation", "drop-target");
+        let target = executor
+            .start_agent(&component.id, target_key.clone())
+            .await?;
+        let gate_index = executor
+            .invoke_and_await_agent(&component, &caller_key, "create_gate", data_value!())
+            .await?
+            .into_typed::<u64>()?;
+        let gate = executor
+            .promise_id(&caller, OplogIndex::from_u64(gate_index))
+            .await?;
+        let key = IdempotencyKey::fresh();
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &caller_key,
+                &key,
+                "drop_await",
+                data_value!("drop-target", observation),
+            )
+            .await?;
+        let child = tokio::time::timeout(OUTCOME_TIMEOUT, async {
+            loop {
+                if let Some(id) = started_invocation(&executor, &target, "wait").await? {
+                    return anyhow::Ok(id);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        executor
+            .complete_promise(&caller.environment_id, &gate, vec![1])
+            .await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_agent_with_key(
+                    &component,
+                    &caller_key,
+                    &key,
+                    "drop_await",
+                    data_value!("drop-target", observation),
+                )
+                .await?
+                .into_typed::<String>()?,
+            "dropped"
+        );
+        let parent = executor
+            .external_invocation_key(&caller.agent_id, &key, "drop_await")
+            .await?;
+        wait_for_terminal_work(&executor, &caller, &parent).await?;
+        assert_eq!(
+            executor
+                .stored_oplog(&caller.agent_id)
+                .await
+                .iter()
+                .filter(|entry| matches!(
+                    entry,
+                    OplogEntry::Cancelled {
+                        awaited_rpc_binding: Some(_),
+                        ..
+                    }
+                ))
+                .count(),
+            usize::from(!observation),
+            "dropping a handle observation must not arm outbound cancellation"
+        );
+        if observation {
+            assert_eq!(cancel_requests(&executor, &target, &child).await, 0);
+            assert!(executor.cancel_invocation(&target, &child).await?);
+        }
+        assert_eq!(
+            wait_for_outcome(&executor, &target, child).await?,
+            InvocationLifecycleState::Completed
+        );
+        assert_eq!(cancel_requests(&executor, &target, &child).await, 1);
+        wait_for_terminal_work(&executor, &target, &child).await?;
+        for worker in [&caller, &target] {
+            OplogShape::of(&executor.get_oplog(worker, OplogIndex::INITIAL).await?)
+                .assert_settled();
+        }
+        drop(executor);
+        let executor = start(deps, &context).await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_agent(&component, &caller_key, "normal", data_value!())
+                .await?
+                .into_typed::<String>()?,
+            "normal"
+        );
+        assert_eq!(
+            executor
+                .invoke_and_await_agent(&component, &target_key, "normal", data_value!())
+                .await?
+                .into_typed::<String>()?,
+            "normal"
+        );
+        assert_eq!(cancel_requests(&executor, &target, &child).await, 1);
+        assert_eq!(
+            executor.stored_oplog(&target.agent_id).await.iter().filter(|entry| matches!(entry,
+                OplogEntry::AgentInvocationStarted { invocation_id, .. } if invocation_id == &child
+            )).count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn go_context_drops_awaits_without_restoring_consumed_inputs(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_go")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent_id = agent_key!("GoCancellation", "ownership-caller");
+    let worker = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    for (method, expected) in [("normal", "normal"), ("ownership", "ownership-preserved")] {
+        let key = IdempotencyKey::fresh();
+        assert_eq!(
+            executor
+                .invoke_and_await_agent_with_key(&component, &agent_id, &key, method, data_value!())
+                .await?
+                .into_typed::<String>()?,
+            expected
+        );
+        let id = executor
+            .external_invocation_key(&worker.agent_id, &key, method)
+            .await?;
+        wait_for_settled(&executor, &worker, &id).await?;
+    }
+    for kind in ["typed", "reflected", "dynamic"] {
+        let name = format!("callee-{kind}");
+        let target = executor
+            .start_agent(&component.id, agent_key!("GoCancellation", name.clone()))
+            .await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_agent(&component, &agent_id, "call", data_value!(name, kind))
+                .await?
+                .into_typed::<String>()?,
+            "dropped-await"
+        );
+        let child = started_invocation(&executor, &target, "wait")
+            .await?
+            .expect("the call reached the callee");
+        assert_eq!(
+            wait_for_outcome(&executor, &target, child).await?,
+            InvocationLifecycleState::Completed
+        );
+        assert_eq!(cancel_requests(&executor, &target, &child).await, 1);
+    }
+    for local in [true, false] {
+        let name = format!("input-target-{local}");
+        let target = executor
+            .start_agent(&component.id, agent_key!("GoCancellation", name.clone()))
+            .await?;
+        let key = IdempotencyKey::fresh();
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent_id,
+                &key,
+                "input-cancellation",
+                data_value!(name.clone(), local),
+            )
+            .await?;
+        let child = tokio::time::timeout(OUTCOME_TIMEOUT, async {
+            loop {
+                if let Some(id) = started_invocation(&executor, &target, "resources").await? {
+                    return anyhow::Ok(id);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        if !local {
+            assert!(executor.cancel_invocation(&target, &child).await?);
+        }
+        assert_eq!(
+            executor
+                .invoke_and_await_agent_with_key(
+                    &component,
+                    &agent_id,
+                    &key,
+                    "input-cancellation",
+                    data_value!(name, local)
+                )
+                .await?
+                .into_typed::<String>()?,
+            "consumed-input-stayed-moved"
+        );
+        assert_eq!(
+            wait_for_outcome(&executor, &target, child).await?,
+            InvocationLifecycleState::Cancelled
+        );
+        assert_eq!(cancel_requests(&executor, &target, &child).await, 1);
+        let id = executor
+            .external_invocation_key(&worker.agent_id, &key, "input-cancellation")
+            .await?;
+        wait_for_settled(&executor, &worker, &id).await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn go_producer_keeps_its_context_after_returning_the_stream(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_go")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    sdk_producer_keeps_its_context_after_returning_the_stream(
+        last_unique_id,
+        deps,
+        fixture,
+        "GoCancellation",
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn moonbit_producer_keeps_its_context_after_returning_the_stream(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[dimension(moonbit_backend)] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    sdk_producer_keeps_its_context_after_returning_the_stream(
+        last_unique_id,
+        deps,
+        fixture,
+        "MoonbitCancellation",
+    )
+    .await
+}
+
+async fn sdk_producer_keeps_its_context_after_returning_the_stream(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    fixture: &PrecompiledComponent,
+    agent_type: &str,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let caller = agent_key!(agent_type, "stream-reader");
+    executor.start_agent(&component.id, caller.clone()).await?;
+    let producer_key = agent_key!(agent_type, "producer");
+    let producer = executor
+        .start_agent(&component.id, producer_key.clone())
+        .await?;
+    let call = {
+        let executor = executor.clone();
+        let component = component.clone();
+        tokio::spawn(async move {
+            executor
+                .invoke_and_await_agent(&component, &caller, "read", data_value!("producer"))
+                .await
+        })
+    };
+    let id = tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        loop {
+            if let Some(id) = started_invocation(&executor, &producer, "produce").await? {
+                let history = executor.stored_oplog(&producer.agent_id).await;
+                let returned = history.iter().any(|entry| matches!(entry, OplogEntry::AgentInvocationReturned { invocation_id, .. } if *invocation_id == id));
+                let yielded = history.iter().any(|entry| matches!(entry, OplogEntry::StreamItems { .. }));
+                if returned && yielded {
+                    assert!(!history.iter().any(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { invocation_id, .. } if *invocation_id == id)));
+                    return anyhow::Ok(id);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await??;
+    assert!(executor.cancel_invocation(&producer, &id).await?);
+    assert_eq!(
+        tokio::time::timeout(OUTCOME_TIMEOUT, call)
+            .await???
+            .into_typed::<String>()?,
+        "31|failed"
+    );
+    wait_for_finished(&executor, &producer, &id).await?;
+    let history = executor.stored_oplog(&producer.agent_id).await;
+    assert!(history.iter().any(|entry| matches!(entry,
+        OplogEntry::AgentInvocationFinished { invocation_id, awaits_settlement: false, .. }
+            if *invocation_id == id)));
+    assert!(
+        executor
+            .attached_agent_status(&producer.agent_id)
+            .await?
+            .running
+            .get(&id)
+            .is_none()
+    );
+    assert_eq!(cancel_requests(&executor, &producer, &id).await, 1);
+    assert_eq!(
+        wait_for_outcome(&executor, &producer, id).await?,
+        InvocationLifecycleState::Completed
+    );
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &producer_key, "normal", data_value!())
+            .await?
+            .into_typed::<String>()?,
+        "normal"
+    );
+    assert_eq!(cancel_requests(&executor, &producer, &id).await, 1);
     Ok(())
 }
 
@@ -2369,6 +2989,21 @@ async fn wait_for_finished(
 ) -> anyhow::Result<()> {
     wait_for_entry(executor, agent, |entry| {
         matches!(entry, OplogEntry::AgentInvocationFinished { invocation_id: finished, .. } if finished == invocation_id)
+    })
+    .await
+}
+
+async fn wait_for_terminal_work(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    invocation_id: &InvocationId,
+) -> anyhow::Result<()> {
+    wait_for_entry(executor, agent, |entry| {
+        is_settlement_of(entry, invocation_id)
+            || matches!(entry,
+                OplogEntry::AgentInvocationFinished { invocation_id: id, awaits_settlement: false, .. }
+                | OplogEntry::AgentInvocationFailed { invocation_id: id, awaits_settlement: false, .. }
+                    if id == invocation_id)
     })
     .await
 }
