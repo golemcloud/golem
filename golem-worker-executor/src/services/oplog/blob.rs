@@ -771,8 +771,12 @@ impl OplogArchive for BlobOplogArchive {
         Ok(total_bytes)
     }
 
-    /// A chunk lands only by replacing its own reservation, which the agent's delete removes
-    /// with the directory and a new owner retires, so the claim adds nothing here.
+    /// A chunk needs no claim. The delete of the agent aborts its transfer and awaits it before it
+    /// touches storage, and an open of the agent created again waits for the old handle's close,
+    /// so no publication of the deleted incarnation starts after the delete. A request already on
+    /// its way can land late: a reservation is a zero-byte object that listings ignore and the
+    /// next writable open retires, and a replacement finds its reservation removed with the
+    /// directory.
     async fn append_claimed(
         &self,
         chunk: &[(OplogIndex, OplogEntry)],
@@ -845,7 +849,7 @@ impl OplogArchive for BlobOplogArchive {
     }
 
     /// A trim deletes chunks by their keys, which hold a fresh UUID per publication, so a late
-    /// trim never deletes a chunk of the agent created again; the claim adds nothing here.
+    /// trim of the deleted incarnation never deletes a chunk of the agent created again.
     async fn drop_prefix_claimed(
         &self,
         last_dropped_id: OplogIndex,

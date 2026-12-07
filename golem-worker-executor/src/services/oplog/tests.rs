@@ -1566,6 +1566,10 @@ pub(crate) struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
     /// it later, as a request that outlives the call that issued it.
     hold_put: AtomicBool,
     held_puts: std::sync::Mutex<Vec<HeldPut>>,
+    /// Keeps the next reservation back and reports a lost connection; `land_held_reserves`
+    /// sends it later, as a request that outlives the call that issued it.
+    hold_reserve: AtomicBool,
+    held_reserves: std::sync::Mutex<Vec<(BlobStorageNamespace, PathBuf, Vec<u8>)>>,
     pause_put: std::sync::Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
@@ -1623,6 +1627,8 @@ impl<B> ReadCountingBlobStorage<B> {
             fail_delete_dir_once: AtomicBool::new(false),
             hold_put: AtomicBool::new(false),
             held_puts: std::sync::Mutex::new(Vec::new()),
+            hold_reserve: AtomicBool::new(false),
+            held_reserves: std::sync::Mutex::new(Vec::new()),
             pause_put: std::sync::Mutex::new(None),
             pause_read: std::sync::Mutex::new(None),
             pause_chunk_get: std::sync::Mutex::new(None),
@@ -1647,6 +1653,24 @@ impl<B> ReadCountingBlobStorage<B> {
 
     fn hold_next_put(&self) {
         self.hold_put.store(true, Ordering::Relaxed);
+    }
+
+    fn hold_next_reserve(&self) {
+        self.hold_reserve.store(true, Ordering::Relaxed);
+    }
+
+    /// Sends the reservations `hold_next_reserve` kept back, in the order they were issued.
+    async fn land_held_reserves(&self)
+    where
+        B: BlobStorageBackend,
+    {
+        let held = std::mem::take(&mut *self.held_reserves.lock().unwrap());
+        for (namespace, path, reservation) in held {
+            self.inner
+                .reserve_archive_chunk_once(&namespace, &path, &reservation)
+                .await
+                .unwrap();
+        }
     }
 
     /// Sends the replacements `hold_next_put` kept back, in the order they were issued, and
@@ -1844,6 +1868,14 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         path: &NormalizedBlobPath<'_>,
         reservation: &[u8],
     ) -> Result<String, anyhow::Error> {
+        if self.hold_reserve.swap(false, Ordering::Relaxed) {
+            self.held_reserves.lock().unwrap().push((
+                namespace.clone(),
+                path.to_path_buf(),
+                reservation.to_vec(),
+            ));
+            return Err(anyhow::anyhow!("injected connection loss of a reservation"));
+        }
         self.inner
             .reserve_archive_chunk_once_at(namespace, path, reservation)
             .await
@@ -9312,6 +9344,85 @@ async fn a_blob_upload_paused_across_a_delete_and_a_same_epoch_recreate_cannot_l
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+/// A reservation that the deleted incarnation sent before the delete, and that lands after the
+/// agent was created again with the same ID at the same epoch, is invisible to the new
+/// incarnation, and the new incarnation's next writable open retires it.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_late_reservation_of_a_deleted_incarnation_is_invisible_and_retired(_tracing: &Tracing) {
+    let entries = transfer_test_entries().into_iter().collect::<Vec<_>>();
+    let storage = Arc::new(ReadCountingBlobStorage::new());
+    let blobs: Arc<dyn BlobStorage + Send + Sync> = storage.clone();
+    let service = blob_archive(Arc::new(InMemoryIndexedStorage::new()), blobs.clone(), 1);
+    let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 204));
+    let incarnation_a = service
+        .open_fresh(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(1)))
+        .await
+        .unwrap();
+    storage.hold_next_reserve();
+    // The upload of A stops at its lost reservation, as an aborted transfer does; the request
+    // itself is still on its way.
+    let _ = incarnation_a.append(&entries[..1]).await;
+    drop(incarnation_a);
+
+    service
+        .delete(&owned_agent_id, AgentMode::Durable, None)
+        .await
+        .unwrap();
+    let incarnation_b = service
+        .open_fresh(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(1)))
+        .await
+        .unwrap();
+    incarnation_b.append(&entries).await.unwrap();
+    storage.land_held_reserves().await;
+
+    let sizes = || async {
+        storage
+            .list_blobs_below(
+                "test",
+                "sizes",
+                blob_level_namespace(&owned_agent_id, 1),
+                Path::new(&agent_path_segment(&owned_agent_id.agent_id)),
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|blob| blob.size)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        sizes().await.contains(&0),
+        "the late reservation landed in the directory of the new incarnation"
+    );
+    let expected = entries.iter().cloned().collect::<BTreeMap<_, _>>();
+    let length = entries.len() as u64;
+    assert_eq!(
+        incarnation_b
+            .read_source(OplogIndex::INITIAL, length)
+            .await
+            .unwrap(),
+        expected,
+        "the new incarnation reads only its own entries"
+    );
+    drop(incarnation_b);
+
+    let reopened = service
+        .open(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(1)))
+        .await
+        .unwrap();
+    assert!(
+        !sizes().await.contains(&0),
+        "the writable open retired the late reservation"
+    );
+    assert_eq!(
+        reopened
+            .read_source(OplogIndex::INITIAL, length)
+            .await
+            .unwrap(),
+        expected
     );
 }
 
