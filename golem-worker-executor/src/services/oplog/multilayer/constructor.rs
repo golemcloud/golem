@@ -159,6 +159,20 @@ impl OplogConstructor for CreateOplogConstructor {
                 .map_err(WorkerExecutorError::from)
             }
             AgentMode::Ephemeral => {
+                if self.initial_entry.is_some()
+                    && !self.fresh
+                    && let Err(error) = self
+                        .service
+                        .remove_debris(
+                            lifecycle,
+                            &self.owned_agent_id,
+                            agent_mode,
+                            self.shard_epoch,
+                        )
+                        .await
+                {
+                    return failed(close, error.into());
+                }
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
                 let lower = EphemeralOplog::build_lower_layers(

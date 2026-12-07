@@ -1890,9 +1890,15 @@ owner leaves by:
   nothing. When the delete's retirement lands between the open's read of the chunk and its pin,
   the pin finds the chunk retired and fails the open, and the delete stops at the newer record
   with the rest of the level in place. A delete that retired the anchor first, and stopped, leaves debris of a deleted
-  incarnation: an open finds no agent, and a create of a durable agent that finds entries or
-  chunks but no anchor removes them first (`MultiLayerOplogService::remove_debris`), under its
-  epoch recorded on every layer, so the new incarnation shares no index with them. First
+  incarnation: an open finds no agent, and a create that is not known fresh, durable or
+  ephemeral, and that finds entries or chunks but no anchor removes them first
+  (`MultiLayerOplogService::remove_debris`), under its epoch recorded on every layer, so the new
+  incarnation shares no index with them. Until such a create, the debris stays: the oplog
+  entries, the epoch and retention records, the promises and the filesystem snapshots of the
+  deleted incarnation. The worker service's delete reads the agent's metadata first and answers
+  `NotFound` for an agent without an anchor, so a second delete does not remove them, and the
+  promises stay orphaned even after a create, because they are keyed by the deleted
+  incarnation's fingerprint. First
   admission after a delete is open to any epoch, as before: a constructor of an older owner
   creates a new incarnation, and the newer owner's next open reads it and fences the older one
   from then on.

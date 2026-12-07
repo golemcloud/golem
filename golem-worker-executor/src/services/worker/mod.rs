@@ -200,8 +200,11 @@ pub trait WorkerService: Send + Sync {
     ///
     /// Returns `Err` when the storage could not be reached. Safe to run again, and it is: by
     /// `Worker::delete`'s staged deletion and by the worker service's re-dispatch. The oplog goes
-    /// after everything it can rebuild, so a run that stops part-way leaves the oplog the next one
-    /// re-derives the rest from. The promises of the incarnation, which nothing rebuilds, and the
+    /// after everything it can rebuild, so a run that stops before the oplog delete leaves the
+    /// oplog the next one re-derives the rest from. A run that stops inside the oplog delete,
+    /// after it retired the `Create` entry, leaves no agent: the rest of the oplog and the promises
+    /// stay as debris until a create of the same agent removes the oplog part. The promises of the
+    /// incarnation, which nothing rebuilds, and the
     /// recovery-index entry follow it; a recovery-index entry a crash leaves behind names no
     /// oplog, and the next recovery scan drops it.
     ///

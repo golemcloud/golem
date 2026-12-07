@@ -331,10 +331,13 @@ impl WorkerService for DefaultWorkerService {
             None => true,
         };
 
-        // The oplog goes after everything it can rebuild, so a crash part-way leaves an oplog
-        // behind: the next attempt (or load) re-derives whatever of the state below is missing and
-        // finishes from there. Removed first, a crash would leave orphaned keys that a retry reads
-        // as an agent already gone. The promises and the recovery-index entry come after it: the
+        // The oplog goes after everything it can rebuild, so a crash before the oplog delete leaves
+        // the agent behind: the next attempt (or load) re-derives whatever of the state below is
+        // missing and finishes from there. The oplog delete retires the `Create` entry first, so a
+        // crash inside it leaves no agent: the worker service's delete then answers `NotFound`,
+        // and the rest of the oplog and the promises stay as debris. A create of the
+        // same agent removes the oplog debris; the promises stay orphaned under the deleted
+        // fingerprint. The promises and the recovery-index entry come after the oplog: the
         // promises cannot be rebuilt from the oplog, and a recovery-index entry a crash leaves
         // behind names no oplog, so the next recovery scan drops it.
         //

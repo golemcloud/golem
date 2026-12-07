@@ -2127,7 +2127,9 @@ async fn ephemeral_create_baseline_uses_lower_storage_and_checked_reads_find_it(
             .await
             .unwrap()
     );
-    assert_eq!(calls.exists.load(Ordering::Relaxed), 0);
+    // A create that is not known fresh probes each lower level once for the debris of a stopped
+    // delete; it reads no entries.
+    assert_eq!(calls.exists.load(Ordering::Relaxed), 2);
     assert_eq!(calls.get_last_index.load(Ordering::Relaxed), 0);
     assert_eq!(calls.read.load(Ordering::Relaxed), 0);
     assert_eq!(calls.archive_read.load(Ordering::Relaxed), 0);
@@ -2142,7 +2144,7 @@ async fn ephemeral_create_baseline_uses_lower_storage_and_checked_reads_find_it(
             .unwrap()
     );
     // Existence is a read of the `Create` entry, which the lower level holds.
-    assert_eq!(calls.exists.load(Ordering::Relaxed), 0);
+    assert_eq!(calls.exists.load(Ordering::Relaxed), 2);
     assert_eq!(calls.read.load(Ordering::Relaxed), 1);
     let entries = service
         .read_exact(
@@ -2160,6 +2162,120 @@ async fn ephemeral_create_baseline_uses_lower_storage_and_checked_reads_find_it(
     assert_unreadable(oplog.read_exact(OplogIndex::INITIAL, 2)).await;
     assert_eq!(calls.archive_read.load(Ordering::Relaxed), archive_reads);
 
+    drop(oplog);
+}
+
+/// A delete stopped after its anchor step leaves an ephemeral agent's entries without its
+/// `Create` entry. A create of the same agent removes them first, so the new incarnation reads
+/// only its own entries and appends after its own `Create`.
+#[test]
+async fn an_ephemeral_create_over_the_debris_of_a_stopped_delete_removes_it_first(
+    _tracing: &Tracing,
+) {
+    let indexed_storage = Arc::new(InMemoryIndexedStorage::new());
+    let primary = Arc::new(
+        PrimaryOplogService::new(
+            indexed_storage.clone(),
+            Arc::new(InMemoryBlobStorage::new()),
+            1,
+            1,
+            100,
+            32,
+            RetryConfig::default(),
+        )
+        .await,
+    );
+    let lower1: Arc<dyn OplogArchiveService> = Arc::new(CompressedOplogArchiveService::new(
+        indexed_storage.clone(),
+        1,
+        RetryConfig::default(),
+    ));
+    let lower2: Arc<dyn OplogArchiveService> = Arc::new(CompressedOplogArchiveService::new(
+        indexed_storage,
+        2,
+        RetryConfig::default(),
+    ));
+    let service = MultiLayerOplogService::new(primary, nev![lower1.clone(), lower2], 10, 10);
+    let account_id = AccountId::new();
+    let environment_id = EnvironmentId::new();
+    let agent_id = AgentId::from_parts(7, 1);
+    let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
+    let debris_entry = |message: &str| {
+        OplogEntry::log(
+            None,
+            LogLevel::Debug,
+            "debris".to_string(),
+            message.to_string(),
+            None,
+        )
+        .rounded()
+    };
+    lower1
+        .open(&owned_agent_id, AgentMode::Ephemeral, None)
+        .await
+        .unwrap()
+        .append(&[
+            (OplogIndex::from_u64(2), debris_entry("2")),
+            (OplogIndex::from_u64(3), debris_entry("3")),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        !service
+            .exists(&owned_agent_id, AgentMode::Ephemeral)
+            .await
+            .unwrap()
+    );
+
+    let create_entry = create_test_entry(
+        agent_id,
+        AgentMode::Ephemeral,
+        ComponentRevision::new(1).unwrap(),
+        environment_id,
+        account_id,
+        Uuid::new_v4(),
+    )
+    .rounded();
+    let mut metadata = make_agent_metadata(agent_id, account_id, environment_id);
+    metadata.agent_mode = AgentMode::Ephemeral;
+    let oplog = service
+        .create(
+            &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+            &owned_agent_id,
+            AgentMode::Ephemeral,
+            create_entry.clone(),
+            metadata,
+            default_last_known_status(),
+            default_execution_status(AgentMode::Ephemeral),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(oplog.current_oplog_index().await, OplogIndex::INITIAL);
+    let own_entry = debris_entry("own");
+    oplog.add_and_commit(own_entry.clone()).await.unwrap();
+    assert_eq!(
+        service
+            .read_exact(
+                &owned_agent_id,
+                AgentMode::Ephemeral,
+                OplogIndex::INITIAL,
+                2
+            )
+            .await
+            .unwrap(),
+        BTreeMap::from([
+            (OplogIndex::INITIAL, create_entry),
+            (OplogIndex::from_u64(2), own_entry),
+        ])
+    );
+    assert_eq!(
+        service
+            .get_last_index(&owned_agent_id, AgentMode::Ephemeral)
+            .await
+            .unwrap(),
+        OplogIndex::from_u64(2)
+    );
     drop(oplog);
 }
 
