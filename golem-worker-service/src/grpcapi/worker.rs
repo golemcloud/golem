@@ -971,11 +971,15 @@ impl WorkerGrpcApi {
             .map_err(|e| bad_request_error(format!("failed converting auth_ctx: {e}")))?;
         let agent_id = validate_protobuf_owned_agent_id(request.agent_id, request.environment_id)?;
 
+        let expected_fingerprint = request
+            .expected_fingerprint
+            .map(|fingerprint| AgentFingerprint(fingerprint.into()));
         self.worker_service
             .resume(
                 &agent_id,
                 request.force.unwrap_or(false),
-                None,
+                request.wake,
+                expected_fingerprint,
                 auth,
                 Surface::Internal,
             )

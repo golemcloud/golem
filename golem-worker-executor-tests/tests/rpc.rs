@@ -111,6 +111,7 @@ mod kept_handle_deleting_child;
 mod replay_barrier_probe;
 mod task_updates;
 mod transient_remote_failures;
+mod wake_rpc_waiters;
 mod websocket_crash_probe;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -169,7 +170,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Suspends an RPC caller after 1 s and resumes it after 3 s, checking every 100 ms.
 fn fast_rpc_suspension(config: &mut GolemConfig) {
     config.suspend.rpc_suspend_after = Duration::from_secs(1);
-    config.suspend.rpc_resume_after = Duration::from_secs(3);
+    config.suspend.rpc_poll_after = Duration::from_secs(3);
     config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
 }
 
@@ -791,7 +792,7 @@ async fn raw_rpc_suspension_case(
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(|config| {
             config.suspend.rpc_suspend_after = Duration::from_secs(2);
-            config.suspend.rpc_resume_after = Duration::from_secs(1);
+            config.suspend.rpc_poll_after = Duration::from_secs(1);
         })),
         wrap_rpc: Some(
             Arc::new(RecordingRpc::new(
@@ -9853,7 +9854,7 @@ async fn durable_read_case(
         TestExecutorOverrides::configured(|config| {
             config.suspend.wait_suspend_grace = Duration::from_millis(100);
             config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
-            config.suspend.rpc_resume_after = Duration::from_secs(2);
+            config.suspend.rpc_poll_after = Duration::from_secs(2);
         }),
     )
     .await?;

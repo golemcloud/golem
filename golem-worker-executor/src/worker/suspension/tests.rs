@@ -1286,7 +1286,7 @@ fn registered_unpolled_rpc_vetoes_an_otherwise_eligible_owner() {
     let owner = OwnerSuspension::new();
     let now = Instant::now();
     let (store, _, _timer) = blocked_timer(&owner, now + Duration::from_secs(30));
-    let _rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5));
+    let _rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5), None);
     assert!(owner.prepare(now, Duration::from_secs(10)).is_none());
 }
 
@@ -1295,7 +1295,7 @@ fn rpc_remote_phase_freezes_grace_and_durable_recheck_deadline() {
     let owner = OwnerSuspension::new();
     let now = Instant::now();
     let (store, _, _timer) = blocked_timer(&owner, now + Duration::from_secs(30));
-    let rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5));
+    let rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5), None);
     let remote = rpc.revoker();
     let mut task = Box::pin(
         rpc.coordinate(async move { remote.remote_wait(pending::<anyhow::Result<()>>()).await }),
@@ -1312,7 +1312,7 @@ fn rpc_remote_phase_freezes_grace_and_durable_recheck_deadline() {
 fn concurrent_rpc_publication_cannot_overwrite_wake_or_revocation() {
     let owner = OwnerSuspension::new();
     for iteration in 0..1000 {
-        let rpc = owner.register_rpc(Duration::ZERO, Duration::from_secs(5));
+        let rpc = owner.register_rpc(Duration::ZERO, Duration::from_secs(5), None);
         rpc.shared.poll.lock().unwrap().remote_candidate = true;
         let barrier = std::sync::Barrier::new(3);
         std::thread::scope(|scope| {
@@ -1351,7 +1351,7 @@ fn retained_completed_remote_wait_cannot_lend_grace_to_a_new_phase() {
     let owner = OwnerSuspension::new();
     let now = Instant::now();
     let (store, _, _timer) = blocked_timer(&owner, now + Duration::from_secs(30));
-    let rpc = store.rpc_activity(Duration::from_secs(5), Duration::from_secs(3));
+    let rpc = store.rpc_activity(Duration::from_secs(5), Duration::from_secs(3), None);
     let remote = rpc.revoker();
     rpc.shared.poll.lock().unwrap().passive_since = Some(now - Duration::from_secs(10));
     let mut completed = Box::pin(remote.remote_wait(std::future::ready(())));
@@ -1379,7 +1379,7 @@ fn wake_during_rpc_poll_prevents_stale_passive_publication() {
     let owner = OwnerSuspension::new();
     let now = Instant::now();
     let (store, _, _timer) = blocked_timer(&owner, now + Duration::from_secs(30));
-    let rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5));
+    let rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5), None);
     let remote = rpc.revoker();
     let mut task = Box::pin(rpc.coordinate(async move {
         remote
@@ -1402,7 +1402,7 @@ fn remote_repoll_does_not_restart_rpc_suspension_grace() {
     let owner = OwnerSuspension::new();
     let now = Instant::now();
     let (store, _, _timer) = blocked_timer(&owner, now + Duration::from_secs(30));
-    let rpc = store.rpc_activity(Duration::from_secs(10), Duration::from_secs(5));
+    let rpc = store.rpc_activity(Duration::from_secs(10), Duration::from_secs(5), None);
     let shared = rpc.shared.clone();
     let remote = rpc.revoker();
     let captured = Arc::new(Mutex::new(None));
@@ -1428,7 +1428,7 @@ fn revocation_is_unknown_until_the_rpc_task_is_actually_dropped() {
     let owner = OwnerSuspension::new();
     let now = Instant::now();
     let (store, _, _timer) = blocked_timer(&owner, now + Duration::from_secs(30));
-    let rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5));
+    let rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5), None);
     let revoker = rpc.revoker();
     let remote = revoker.clone();
     let mut task = Box::pin(
@@ -1476,7 +1476,7 @@ fn rpc_commit_rejects_expired_persisted_deadline_and_returns_typed_stop() {
     let owner = OwnerSuspension::new();
     let now = Instant::now();
     let (store, _, _timer) = blocked_timer(&owner, now + Duration::from_secs(30));
-    let rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5));
+    let rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5), None);
     let remote = rpc.revoker();
     let mut task = Box::pin(rpc.coordinate(async move {
         let _guard = guard;
@@ -1522,7 +1522,7 @@ fn cancelled_remote_phase_cannot_certify_local_pending_work() {
     let owner = OwnerSuspension::new();
     let now = Instant::now();
     let (store, _, _timer) = blocked_timer(&owner, now + Duration::from_secs(30));
-    let rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5));
+    let rpc = store.rpc_activity(Duration::ZERO, Duration::from_secs(5), None);
     let remote = rpc.revoker();
     let mut task = Box::pin(rpc.coordinate(async move {
         {
@@ -1804,7 +1804,14 @@ fn ready_receive_outlives_its_runtime_activity_but_not_owner_suspension() {
             kind: RuntimeActivityKind::Import,
         });
         let wait = store
-            .rpc_wait(activity, Duration::ZERO, Duration::from_secs(10))
+            .rpc_wait(
+                activity,
+                Duration::ZERO,
+                RpcWaitResume::After {
+                    resume_after: Duration::from_secs(10),
+                    target: None,
+                },
+            )
             .unwrap();
         let _replacement = if replaced {
             Some(store.promise(activity).unwrap())
@@ -1942,4 +1949,289 @@ fn an_entity_delegated_to_another_store_keeps_a_root_only_run_from_a_deadlock() 
         poll.map(|result| result.map_err(|error| error.to_string()))
     );
     drop(delegation);
+}
+
+const RPC_POLL: Duration = Duration::from_secs(5);
+const WAKE_FALLBACK: Duration = Duration::from_secs(600);
+const REGISTRATION_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// A target whose registration answers `outcome` and counts its runs in `runs`.
+fn wait_target(
+    outcome: fn() -> WaiterRegistration,
+    runs: &Arc<std::sync::atomic::AtomicUsize>,
+) -> RpcWaitTarget {
+    let runs = runs.clone();
+    RpcWaitTarget {
+        register: Arc::new(move || {
+            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::ready(outcome()))
+        }),
+        wake_fallback_after: WAKE_FALLBACK,
+    }
+}
+
+/// How long from now an owner that suspends now would sleep, when it would resume by itself.
+fn resumes_in(owner: &OwnerSuspension) -> Option<Duration> {
+    resume_deadline_now(owner).map(|deadline| deadline.saturating_duration_since(Instant::now()))
+}
+
+fn polls(owner: &OwnerSuspension) -> bool {
+    resumes_in(owner).is_some_and(|after| after <= RPC_POLL)
+}
+
+fn waits_for_the_fallback(owner: &OwnerSuspension) -> bool {
+    resumes_in(owner).is_some_and(|after| after > RPC_POLL * 10 && after <= WAKE_FALLBACK)
+}
+
+/// An RPC task that waits for a remote answer that never comes, after its first poll.
+fn passive_rpc_task(rpc: RpcActivity) -> Pin<Box<impl Future<Output = anyhow::Result<()>>>> {
+    let remote = rpc.revoker();
+    let mut task = Box::pin(
+        rpc.coordinate(async move { remote.remote_wait(pending::<anyhow::Result<()>>()).await }),
+    );
+    assert!(poll_once(task.as_mut()).is_pending());
+    task
+}
+
+#[test]
+async fn a_registered_rpc_task_resumes_at_the_wake_fallback_and_registers_at_every_attempt() {
+    let owner = OwnerSuspension::new();
+    let (store, _, _timer) = blocked_timer(&owner, Instant::now() + Duration::from_secs(3600));
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rpc = store.rpc_activity(
+        Duration::ZERO,
+        RPC_POLL,
+        Some(wait_target(|| WaiterRegistration::Registered, &runs)),
+    );
+    let mut task = passive_rpc_task(rpc);
+    assert!(polls(&owner));
+
+    assert_eq!(
+        owner
+            .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+            .await,
+        Registrations::Ran
+    );
+    assert!(waits_for_the_fallback(&owner));
+
+    // A later poll of the task classifies its wait again; the registration stays.
+    assert!(poll_once(task.as_mut()).is_pending());
+    assert!(waits_for_the_fallback(&owner));
+
+    // The attempt did not commit: the next attempt registers again, because the target may have
+    // dropped the registration meanwhile.
+    assert_eq!(
+        owner
+            .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+            .await,
+        Registrations::Ran
+    );
+    assert!(waits_for_the_fallback(&owner));
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+async fn a_registration_that_the_target_no_longer_accepts_returns_the_wait_to_polling() {
+    let owner = OwnerSuspension::new();
+    let (store, _, _timer) = blocked_timer(&owner, Instant::now() + Duration::from_secs(3600));
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = runs.clone();
+    let rpc = store.rpc_activity(
+        Duration::ZERO,
+        RPC_POLL,
+        Some(RpcWaitTarget {
+            register: Arc::new(move || {
+                let first = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                Box::pin(std::future::ready(if first {
+                    WaiterRegistration::Registered
+                } else {
+                    WaiterRegistration::Failed
+                }))
+            }),
+            wake_fallback_after: WAKE_FALLBACK,
+        }),
+    );
+    let _task = passive_rpc_task(rpc);
+    owner
+        .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+        .await;
+    assert!(waits_for_the_fallback(&owner));
+    owner
+        .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+        .await;
+    assert!(polls(&owner));
+}
+
+#[test]
+async fn an_earlier_timer_still_resumes_an_owner_with_a_registered_rpc_task() {
+    let owner = OwnerSuspension::new();
+    let (store, _, _timer) = blocked_timer(&owner, Instant::now() + Duration::from_secs(60));
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rpc = store.rpc_activity(
+        Duration::ZERO,
+        RPC_POLL,
+        Some(wait_target(|| WaiterRegistration::Registered, &runs)),
+    );
+    let _task = passive_rpc_task(rpc);
+    owner
+        .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+        .await;
+    let after = resumes_in(&owner).unwrap();
+    assert!(after > Duration::from_secs(50) && after <= Duration::from_secs(60));
+}
+
+#[test]
+async fn a_refused_registration_keeps_polling() {
+    let owner = OwnerSuspension::new();
+    let (store, _, _timer) = blocked_timer(&owner, Instant::now() + Duration::from_secs(3600));
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rpc = store.rpc_activity(
+        Duration::ZERO,
+        RPC_POLL,
+        Some(wait_target(|| WaiterRegistration::Failed, &runs)),
+    );
+    let _task = passive_rpc_task(rpc);
+    assert_eq!(
+        owner
+            .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+            .await,
+        Registrations::Ran
+    );
+    assert!(polls(&owner));
+    assert_eq!(
+        owner
+            .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+            .await,
+        Registrations::Ran
+    );
+    assert!(polls(&owner));
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+async fn a_registration_that_does_not_answer_lets_the_owner_suspend_with_polling() {
+    let owner = OwnerSuspension::new();
+    let (store, _, _timer) = blocked_timer(&owner, Instant::now() + Duration::from_secs(3600));
+    let rpc = store.rpc_activity(
+        Duration::ZERO,
+        RPC_POLL,
+        Some(RpcWaitTarget {
+            register: Arc::new(|| Box::pin(pending::<WaiterRegistration>())),
+            wake_fallback_after: WAKE_FALLBACK,
+        }),
+    );
+    let _task = passive_rpc_task(rpc);
+
+    let registered = tokio::time::timeout(
+        REGISTRATION_TIMEOUT * 20,
+        owner.register_waits(Instant::now(), REGISTRATION_TIMEOUT),
+    )
+    .await;
+
+    assert_eq!(
+        registered,
+        Ok(Registrations::Ran),
+        "the registration ends at its timeout"
+    );
+    assert!(polls(&owner), "a wait whose registration timed out polls");
+    let attempt = owner.prepare(Instant::now(), Duration::ZERO).unwrap();
+    assert!(owner.commit(&attempt, Instant::now(), Duration::ZERO));
+}
+
+#[test]
+async fn a_finished_invocation_holds_off_the_suspension_check() {
+    let owner = OwnerSuspension::new();
+    let (store, _, _timer) = blocked_timer(&owner, Instant::now() + Duration::from_secs(3600));
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rpc = store.rpc_activity(
+        Duration::ZERO,
+        RPC_POLL,
+        Some(wait_target(|| WaiterRegistration::Finished, &runs)),
+    );
+    let _task = passive_rpc_task(rpc);
+    let attempt = owner.prepare(Instant::now(), Duration::ZERO).unwrap();
+    assert_eq!(
+        owner
+            .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+            .await,
+        Registrations::Finished
+    );
+    assert!(!owner.commit(&attempt, Instant::now(), Duration::ZERO));
+    assert!(polls(&owner));
+}
+
+#[test]
+async fn a_wait_on_an_rpc_task_adds_no_deadline_and_ends_with_the_task() {
+    let owner = OwnerSuspension::new();
+    let (store, import, _timer) = blocked_timer(&owner, Instant::now() + Duration::from_secs(3600));
+    store.observe(RuntimeObservation::ActivityStarted {
+        activity: import,
+        kind: RuntimeActivityKind::Import,
+    });
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rpc = store.rpc_activity(
+        Duration::ZERO,
+        RPC_POLL,
+        Some(wait_target(|| WaiterRegistration::Registered, &runs)),
+    );
+    let _wait = store
+        .rpc_wait(import, Duration::ZERO, RpcWaitResume::With(rpc.revoker()))
+        .unwrap();
+    let task = passive_rpc_task(rpc);
+    owner
+        .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+        .await;
+    assert!(waits_for_the_fallback(&owner));
+
+    // The task finished, but the guest has not taken its result yet: the import's wait alone
+    // must not suspend the owner without a wake-up.
+    drop(task);
+    assert!(!eligible_now(&owner));
+}
+
+#[test]
+async fn a_later_wait_on_the_same_import_does_not_inherit_a_registration() {
+    let owner = OwnerSuspension::new();
+    let (store, import, _timer) = blocked_timer(&owner, Instant::now() + Duration::from_secs(3600));
+    store.observe(RuntimeObservation::ActivityStarted {
+        activity: import,
+        kind: RuntimeActivityKind::Import,
+    });
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let targeted = |runs: &Arc<std::sync::atomic::AtomicUsize>| RpcWaitResume::After {
+        resume_after: RPC_POLL,
+        target: Some(wait_target(|| WaiterRegistration::Registered, runs)),
+    };
+
+    let first = store
+        .rpc_wait(import, Duration::ZERO, targeted(&runs))
+        .unwrap();
+    owner
+        .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+        .await;
+    assert!(waits_for_the_fallback(&owner));
+    first.wait(std::future::ready(()), pending()).await.unwrap();
+
+    let untargeted = store
+        .rpc_wait(
+            import,
+            Duration::ZERO,
+            RpcWaitResume::After {
+                resume_after: RPC_POLL,
+                target: None,
+            },
+        )
+        .unwrap();
+    assert!(polls(&owner));
+    drop(untargeted);
+
+    let _second = store
+        .rpc_wait(import, Duration::ZERO, targeted(&runs))
+        .unwrap();
+    assert!(polls(&owner));
+    owner
+        .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+        .await;
+    assert!(waits_for_the_fallback(&owner));
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

@@ -2198,6 +2198,7 @@ impl WorkerService {
         &self,
         agent_id: &OwnedAgentId,
         force: bool,
+        wake: bool,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
         surface: Surface,
@@ -2220,6 +2221,7 @@ impl WorkerService {
             .resume(
                 &agent_id.agent_id,
                 force,
+                wake,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
                 auth_ctx,
@@ -6715,6 +6717,7 @@ mod tests {
             &self,
             _: &AgentId,
             _: bool,
+            _: bool,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
             _: AuthCtx,
@@ -8500,7 +8503,7 @@ mod tests {
             .unwrap();
         harness
             .worker_service
-            .resume(&owned, false, None, auth_ctx.clone(), Surface::Rest)
+            .resume(&owned, false, false, None, auth_ctx.clone(), Surface::Rest)
             .await
             .unwrap();
         harness
