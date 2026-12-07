@@ -621,6 +621,8 @@ writing share one lifecycle admission, with the remote call outside the local wr
 holding the session lock. A peer result observed after local retirement is discarded; recovery
 retries from the committed intent.
 
+When changing stream shutdown, keep the write body and its commit callbacks under the oplog generation's `WorkerTasks` until the status folds finish. A transport may disconnect after `Finished`, and a cold resume has no invocation loop to drain the detach. Seal stream-write admission and drain it before closing metadata or stopping the actors. Do not wait for network delivery under this admission.
+
 ### Consuming and appending to external Durable Streams
 
 `durable_host/external_durable_stream/mod.rs` implements `durable-stream-reader` and

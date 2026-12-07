@@ -609,6 +609,10 @@ impl DurableStreamStore {
             .durable_activity
             .try_enter()
             .ok_or(StreamStoreError::RecoveryRequired)?;
+        let generation_write = self
+            .tasks()
+            .register_stream_write()
+            .ok_or(StreamStoreError::RecoveryRequired)?;
         let producer = admission.producer.clone();
         let (reply, result) = oneshot::channel();
         let (status_reply, status_receipt) = oneshot::channel();
@@ -672,6 +676,7 @@ impl DurableStreamStore {
                         drop(scope.publication_guard.lock().await.take());
                         drop(activity);
                         drop(scope);
+                        drop(generation_write);
                         let _ = status_reply.send(status);
                     }
                     .boxed(),
@@ -821,6 +826,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
+                let generation = producer.tasks();
                 let mut waiter = Box::pin(StreamWriteAdmission::account_output_mutations(
                     Some(runtime.source()),
                     producer.run_admitted(None, 0, lifecycle, move |_, admission| async move {
@@ -843,12 +849,21 @@ mod tests {
                 assert!(futures::poll!(waiter.as_mut()).is_pending());
                 body_entered.await.unwrap();
                 drop(waiter);
+                let retirement = generation.stop_and_wait();
+                tokio::pin!(retirement);
+                assert!(futures::poll!(&mut retirement).is_pending());
                 assert!(!eligible_now(&owner));
                 release.send(()).unwrap();
                 tail_started.await.unwrap();
                 body_finished.await.unwrap();
                 assert!(!eligible_now(&owner));
+                assert!(futures::poll!(&mut retirement).is_pending());
                 tail_release.send(()).unwrap();
+                retirement.await.unwrap();
+                let late = producer
+                    .run_owned(None, 0, |_, _| async { Ok::<_, StreamStoreError>(()) })
+                    .await;
+                assert!(matches!(late, Err(StreamStoreError::RecoveryRequired)));
                 while !eligible_now(&owner) {
                     tokio::task::yield_now().await;
                 }
