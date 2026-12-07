@@ -738,6 +738,8 @@ pub(crate) async fn read_entry(
 pub(crate) enum PageStart {
     /// The cursor of the previous page.
     Cursor(OplogCursor),
+    /// The entry at this index.
+    From(OplogIndex),
     /// The retained start of the oplog.
     RetainedStart,
 }
@@ -757,15 +759,16 @@ pub(crate) async fn read_page(
     fingerprint: Option<&Uuid>,
     mut add: impl FnMut(OplogIndex, &PublicOplogEntryAttribution, &PublicOplogEntry),
 ) -> anyhow::Result<Option<OplogCursor>> {
-    let cursor = match start {
-        PageStart::Cursor(cursor) => Some(cursor),
-        PageStart::RetainedStart => None,
+    let (from, cursor) = match start {
+        PageStart::Cursor(cursor) => (None, Some(cursor)),
+        PageStart::From(index) => (Some(index.as_u64()), None),
+        PageStart::RetainedStart => (None, None),
     };
     let page = client
         .get_oplog(
             &environment_id.0,
             &agent_id.0,
-            None,
+            from,
             count,
             cursor,
             query,
