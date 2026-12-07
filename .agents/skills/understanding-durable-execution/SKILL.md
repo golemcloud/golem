@@ -4893,7 +4893,10 @@ entries) before they read it, and refuse the call with `permission-denied` witho
 RPC `Start` that the public form of an RPC `End` also reads is an owner of the `End`, so the
 attribution checks it first. A referred entry or an RPC `Start` below the retained start is
 neither checked nor read: the call fails as expired. `enrich-oplog-entries` neither checks nor reads the divergence
-index of a `FailedUpdate` below the retained start; the expected request stays unknown. When a
+index of a `FailedUpdate` below the retained start; the expected request stays unknown. It names the
+divergence indexes with the retention that its grant check reads, and reads no divergence that this
+retention omits, also when the retained start moves back before the read, as after the agent is
+deleted and created again. When a
 `FailedUpdate` in a guest batch has
 its divergence index outside the window, the batch also checks the grant for that index, as
 `enrich-oplog-entries` does, and is refused with `permission-denied` when the grant does not cover
