@@ -69,11 +69,10 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
 
     /// Counts a completed external invocation and gives whether a snapshot is the next action.
     pub(super) async fn on_external_invocation_completed(&mut self) -> bool {
-        self.invocations_since_snapshot += 1;
         match self.parent.snapshot_policy() {
             SnapshotPolicy::EveryNInvocation { count } => {
-                if self.invocations_since_snapshot >= *count as u64 {
-                    self.invocations_since_snapshot = 0;
+                let status = self.parent.get_last_known_status().await;
+                if status.invocations_since_snapshot >= u64::from(*count) {
                     self.inject_snapshot_as_next_action().await;
                     true
                 } else {

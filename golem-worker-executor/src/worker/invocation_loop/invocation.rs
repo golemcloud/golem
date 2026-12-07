@@ -63,17 +63,18 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         &mut self,
         inner: HydratedInvocation,
         update_attempt_index: OplogIndex,
-    ) -> CommandOutcome {
+    ) -> (CommandOutcome, bool) {
         // Rechecked here as well as where the invocation was taken: hydrating it and waiting for
         // the store both leave room for the owner to start retiring in between.
         if self.parent.owner_retirement_requested.is_cancelled() {
-            return CommandOutcome::BreakInnerLoop(RetryDecision::None);
+            return (CommandOutcome::BreakInnerLoop(RetryDecision::None), false);
         }
         match inner.invocation {
-            AgentInvocation::ManualUpdate { target_revision } => {
+            AgentInvocation::ManualUpdate { target_revision } => (
                 self.manual_update(target_revision, update_attempt_index)
-                    .await
-            }
+                    .await,
+                false,
+            ),
             _ => {
                 if let Some(idempotency_key) = inner.invocation.idempotency_key() {
                     let has_result = matches!(
@@ -81,14 +82,14 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                         LookupResult::Complete(_) | LookupResult::Interrupted
                     );
                     if !has_result {
-                        self.invoke_agent(inner).await
+                        (self.invoke_agent(inner).await, true)
                     } else {
                         debug!(
                             "Skipping enqueued invocation with idempotency key {idempotency_key} as it already has a result"
                         );
                         // Retirement waits for this loop; stop awaiting an operation that may
                         // itself be waiting for retirement's stop to finish.
-                        match self
+                        let outcome = match self
                             .parent
                             .owner_retirement_requested
                             .run_until_cancelled(
@@ -109,10 +110,11 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                                 );
                                 CommandOutcome::BreakInnerLoop(RetryDecision::Immediate)
                             }
-                        }
+                        };
+                        (outcome, false)
                     }
                 } else {
-                    self.invoke_agent(inner).await
+                    (self.invoke_agent(inner).await, true)
                 }
             }
         }

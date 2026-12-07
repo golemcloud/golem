@@ -3,6 +3,46 @@ use serde::{Deserialize, Serialize};
 
 use crate::busy_loop;
 
+#[agent_definition(snapshotting = "enabled")]
+trait SnapshotRetryCounter {
+    fn new() -> Self;
+    fn increment(&mut self) -> u32;
+}
+
+struct SnapshotRetryCounterImpl {
+    count: u32,
+}
+
+#[agent_implementation]
+impl SnapshotRetryCounter for SnapshotRetryCounterImpl {
+    fn new() -> Self {
+        Self { count: 0 }
+    }
+
+    fn increment(&mut self) -> u32 {
+        self.count += 1;
+        self.count
+    }
+
+    async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        if self.count < 2 {
+            println!("snapshot deliberately skipped");
+            Err("counter is not ready to save".into())
+        } else {
+            Ok(count_bytes(self.count))
+        }
+    }
+
+    async fn load_snapshot(
+        bytes: Vec<u8>,
+        _context: golem_rust::agentic::SnapshotRestoreContext,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            count: count_of(bytes)?,
+        })
+    }
+}
+
 #[unsafe(export_name = "_initialize")]
 pub extern "C" fn initialize_snapshot_clock() {
     // The reactor initializer runs during core instantiation, before snapshot loading.
@@ -13,6 +53,8 @@ pub extern "C" fn initialize_snapshot_clock() {
 trait SnapshotCounter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;
+    fn create_promise(&self) -> golem_rust::PromiseId;
+    async fn increment_after_promise(&mut self, promise: golem_rust::PromiseId) -> u32;
     fn get(&self) -> u32;
     /// Differs between agent-counters and agent-counters-v2, so a replay across
     /// a build change is detectable.
@@ -33,6 +75,16 @@ impl SnapshotCounter for SnapshotCounterImpl {
     fn increment(&mut self) -> u32 {
         self.count += 1;
         self.count
+    }
+
+    fn create_promise(&self) -> golem_rust::PromiseId {
+        golem_rust::create_promise()
+    }
+
+    async fn increment_after_promise(&mut self, promise: golem_rust::PromiseId) -> u32 {
+        println!("snapshot counter waiting for promise");
+        golem_rust::get_promise(&promise).get().await;
+        self.increment()
     }
 
     fn get(&self) -> u32 {

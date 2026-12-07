@@ -41,6 +41,7 @@ use fields::calculate_active_plugins;
 use fields::calculate_durable_stream_sessions;
 use fields::calculate_export_fork_admissions;
 use fields::calculate_invocation_results;
+use fields::calculate_invocations_since_snapshot;
 use fields::calculate_oplog_processor_checkpoints;
 pub(crate) use fields::calculate_pending_card_events;
 use fields::calculate_pending_invocations;
@@ -330,6 +331,11 @@ fn update_status_with_precomputed_regions(
                     | OplogEntry::StreamSession { .. }
             )
         });
+    let invocations_since_snapshot = calculate_invocations_since_snapshot(
+        last_known.invocations_since_snapshot,
+        deleted_regions,
+        &new_entries,
+    );
     let UpdateFields {
         failed_updates,
         successful_updates,
@@ -427,6 +433,7 @@ fn update_status_with_precomputed_regions(
         last_automatic_snapshot,
         previous_usable_automatic_snapshot,
         agent_mode,
+        invocations_since_snapshot,
     })
 }
 
