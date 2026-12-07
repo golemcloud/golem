@@ -734,6 +734,7 @@ async fn recover_accepted_batch(
             auth_ctx: Some(executor.auth_ctx().into()),
             caller: Some(callers::anonymous().into()),
             expected_fingerprint: None,
+            never_live: false,
         })
         .await?
         .into_inner();

@@ -85,6 +85,7 @@ protox = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+jsonschema = { workspace = true }
 proptest = { workspace = true }
 test-r = { workspace = true }
 

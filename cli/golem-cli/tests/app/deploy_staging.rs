@@ -886,6 +886,120 @@ async fn deploy_app_with_api_deployments(ctx: &mut TestContext, version_check: b
 
 #[test]
 #[timeout("10 minutes")]
+async fn deploy_upload_sizes_follow_staging_without_reconciling_noops() {
+    use serde_json::{Value, json};
+
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+    deploy_app_with_api_deployments(&mut ctx, false).await;
+    fs::write_str(ctx.cwd_path_join("payload.txt"), "nineteen-byte-file\n").unwrap();
+    let manifest = ctx.cwd_path_join("golem.yaml");
+    let original = std::fs::read_to_string(&manifest).unwrap();
+    let with_payload = format!(
+        "{original}\nagents:\n  CounterAgent:\n    files:\n      - sourcePath: payload.txt\n        targetPath: /payload.txt\n"
+    );
+    fs::write_str(&manifest, &with_payload).unwrap();
+
+    let plan = ctx.cli([cmd::DEPLOY, "--plan", flag::FORMAT, "json"]).await;
+    assert!(plan.success_or_dump());
+    let documents = plan.stdout_json::<Value>();
+    let sizes = &documents
+        .iter()
+        .find(|document| document["$type"] == "deploy.plan")
+        .unwrap()["uploadSizes"];
+    assert_eq!(
+        sizes,
+        &json!({"components": {"staging-probe:main": {
+        "wasmBytes": 0, "fileBytes": 19
+    }}, "totalBytes": 19})
+    );
+
+    assert!(
+        ctx.cli([cmd::DEPLOY, "--stage", flag::YES])
+            .await
+            .success_or_dump()
+    );
+    let plan = ctx.cli([cmd::DEPLOY, "--plan", flag::FORMAT, "json"]).await;
+    assert!(plan.success_or_dump());
+    let documents = plan.stdout_json::<Value>();
+    let sizes = &documents
+        .iter()
+        .find(|document| document["$type"] == "deploy.plan")
+        .unwrap()["uploadSizes"];
+    assert_eq!(sizes, &json!({"components": {}, "totalBytes": 0}));
+
+    fs::write_str(ctx.cwd_path_join("payload.txt"), "twenty-three-byte-file\n").unwrap();
+    let plan = ctx.cli([cmd::DEPLOY, "--plan", flag::FORMAT, "json"]).await;
+    assert!(plan.success_or_dump());
+    let documents = plan.stdout_json::<Value>();
+    let sizes = &documents
+        .iter()
+        .find(|document| document["$type"] == "deploy.plan")
+        .unwrap()["uploadSizes"];
+    assert_eq!(
+        sizes,
+        &json!({"components": {"staging-probe:main": {
+        "wasmBytes": 0, "fileBytes": 23
+    }}, "totalBytes": 23})
+    );
+
+    fs::write_str(&manifest, original).unwrap();
+    let plan = ctx.cli([cmd::DEPLOY, "--plan", flag::FORMAT, "json"]).await;
+    assert!(plan.success_or_dump());
+    assert!(
+        plan.stdout_json::<Value>()
+            .iter()
+            .all(|document| document["$type"] != "deploy.plan")
+    );
+
+    fs::write_str(
+        &manifest,
+        formatdoc! {"
+            {with_payload}
+            retryPolicyDefaults:
+              local:
+                default-retry:
+                  priority: 10
+                  predicate: true
+                  policy: never
+        "},
+    )
+    .unwrap();
+    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+    fs::write_str(ctx.cwd_path_join("payload.txt"), "nineteen-byte-file\n").unwrap();
+    assert!(
+        ctx.cli([cmd::DEPLOY, "--stage", flag::YES])
+            .await
+            .success_or_dump()
+    );
+    fs::write_str(ctx.cwd_path_join("payload.txt"), "twenty-three-byte-file\n").unwrap();
+
+    let plan = ctx.cli([cmd::DEPLOY, "--plan", flag::FORMAT, "json"]).await;
+    assert!(plan.success_or_dump());
+    assert!(output_contains(&plan, STAGE_IS_DIFFERENT));
+    let documents = plan.stdout_json::<Value>();
+    let plan = documents
+        .iter()
+        .find(|document| document["$type"] == "deploy.plan")
+        .unwrap();
+    assert_eq!(
+        plan["environmentSetup"]["skippedAlreadyExists"]["retryPolicies"],
+        json!(["default-retry"])
+    );
+    assert_eq!(
+        plan["uploadSizes"],
+        json!({"components": {}, "totalBytes": 0})
+    );
+    let deploy = ctx.cli([cmd::DEPLOY, flag::YES]).await;
+    assert!(deploy.success_or_dump());
+    assert!(!output_contains(
+        &deploy,
+        "Applying changes to the staging area"
+    ));
+}
+
+#[test]
+#[timeout("10 minutes")]
 async fn deploy_rejects_an_existing_version_before_it_changes_the_staging_area() {
     let mut ctx = TestContext::new();
     ctx.start_server().await;

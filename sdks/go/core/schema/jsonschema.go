@@ -269,7 +269,7 @@ func (r Ref) renderSchema(t SchemaType) (obj, error) {
 	if err != nil {
 		return nil, err
 	}
-	return attachMetadata(rendered, t.Metadata), nil
+	return attachMetadata(rendered, t.Metadata)
 }
 
 func (r Ref) renderBody(body SchemaTypeBody) (obj, error) {
@@ -309,7 +309,10 @@ func (r Ref) renderBody(body SchemaTypeBody) (obj, error) {
 			if err != nil {
 				return nil, err
 			}
-			props[f.Name] = attachMetadata(fs, f.Metadata)
+			props[f.Name], err = attachMetadata(fs, f.Metadata)
+			if err != nil {
+				return nil, err
+			}
 			// An option field may be omitted entirely, so it is not required;
 			// an explicit null still satisfies the option's own schema.
 			optional, err := r.resolvesToOption(f.Body)
@@ -680,31 +683,32 @@ func applyDiscriminator(schema obj, rule DiscriminatorRule) obj {
 
 // attachMetadata folds a node's documentation into the rendered schema without
 // overwriting anything the body already said.
-func attachMetadata(schema obj, md MetadataEnvelope) obj {
+func attachMetadata(schema obj, md MetadataEnvelope) (obj, error) {
 	if md.Doc != nil {
 		if _, has := schema["description"]; !has {
 			schema["description"] = *md.Doc
 		}
 	}
 	if len(md.Examples) > 0 {
-		if _, has := schema["examples"]; !has {
-			examples := make([]any, 0, len(md.Examples))
-			for _, e := range md.Examples {
-				var decoded any
-				if err := json.Unmarshal([]byte(e), &decoded); err != nil {
-					// An example that is not canonical JSON is carried verbatim
-					// rather than dropped.
-					decoded = e
-				}
-				examples = append(examples, decoded)
+		examples := make([]any, 0, len(md.Examples))
+		for _, e := range md.Examples {
+			var decoded any
+			if err := checkJSON(e, "schema example"); err != nil {
+				return nil, err
 			}
+			if err := json.Unmarshal([]byte(e), &decoded); err != nil {
+				return nil, fmt.Errorf("invalid JSON schema example: %w", err)
+			}
+			examples = append(examples, decoded)
+		}
+		if _, has := schema["examples"]; !has {
 			schema["examples"] = examples
 		}
 	}
 	if md.Deprecated != nil {
 		schema["deprecated"] = true
 	}
-	return schema
+	return schema, nil
 }
 
 // requiredList keeps required an array even when empty, which is what the host

@@ -3756,6 +3756,9 @@ paths:
       - RegistryService
       - Account
       summary: Delete an account.
+      description: |-
+        The delete fails with 409 while the account has a deletion hold. The error lists the
+        reasons of the holds.
       operationId: delete_account
       parameters:
       - in: path
@@ -4303,6 +4306,283 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/TokenWithSecret'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+      security:
+      - Cookie: []
+      - Token: []
+  /v1/accounts/{account_id}/deletion-holds:
+    get:
+      tags:
+      - RegistryService
+      - Account
+      summary: List the deletion holds of an account.
+      description: While an account has a deletion hold, the account cannot be deleted.
+      operationId: list_account_deletion_holds
+      parameters:
+      - in: path
+        name: account_id
+        required: true
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: simple
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/Page_AccountDeletionHold'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+      security:
+      - Cookie: []
+      - Token: []
+  /v1/accounts/{account_id}/deletion-holds/{holder_account_id}:
+    put:
+      tags:
+      - RegistryService
+      - Account
+      summary: Place a deletion hold on an account.
+      description: |-
+        The holder is the account of the caller. An administrator with the
+        `override-deletion-hold` permission can also place a hold for another holder. When the
+        holder has a hold on the account already, the reason replaces the reason of that hold.
+      operationId: place_account_deletion_hold
+      parameters:
+      - in: path
+        name: account_id
+        required: true
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: simple
+      - in: path
+        name: holder_account_id
+        required: true
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: simple
+      requestBody:
+        content:
+          application/json; charset=utf-8:
+            schema:
+              $ref: '#/components/schemas/AccountDeletionHoldCreation'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/AccountDeletionHold'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+      security:
+      - Cookie: []
+      - Token: []
+    delete:
+      tags:
+      - RegistryService
+      - Account
+      summary: Remove a deletion hold from an account.
+      description: |-
+        The holder removes its own hold. An administrator with the `override-deletion-hold`
+        permission can remove the hold of any holder. Removing a hold that does not exist succeeds.
+      operationId: remove_account_deletion_hold
+      parameters:
+      - in: path
+        name: account_id
+        required: true
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: simple
+      - in: path
+        name: holder_account_id
+        required: true
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: simple
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/Empty'
         '400':
           description: Invalid request, returning with a list of issues detected in the request
           content:
@@ -16574,6 +16854,460 @@ paths:
       security:
       - Cookie: []
       - Token: []
+  /v1/envs/{environment_id}/volumes:
+    get:
+      tags:
+      - RegistryService
+      - Environment
+      summary: List active volumes in an environment.
+      operationId: list_volumes
+      parameters:
+      - in: path
+        name: environment_id
+        required: true
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: simple
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Volume'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+      security:
+      - Cookie: []
+      - Token: []
+    post:
+      tags:
+      - RegistryService
+      - Environment
+      summary: Register a volume in an environment.
+      operationId: create_volume
+      parameters:
+      - in: path
+        name: environment_id
+        required: true
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: simple
+      requestBody:
+        content:
+          application/json; charset=utf-8:
+            schema:
+              $ref: '#/components/schemas/VolumeCreation'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/Volume'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+      security:
+      - Cookie: []
+      - Token: []
+  /v1/envs/{environment_id}/volumes/{name}:
+    get:
+      tags:
+      - RegistryService
+      - Environment
+      summary: Get the current revision of a named volume.
+      operationId: get_volume
+      parameters:
+      - in: path
+        name: environment_id
+        required: true
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: simple
+      - in: path
+        name: name
+        required: true
+        deprecated: false
+        schema:
+          type: string
+        explode: true
+        style: simple
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/Volume'
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+      security:
+      - Cookie: []
+      - Token: []
+  /v1/volumes/{volume_id}:
+    put:
+      tags:
+      - RegistryService
+      - Environment
+      summary: |-
+        Replace a volume's configuration by ID. Append a revision only if the configuration changes.
+        Requires View and Update on the volume. An ID that is not visible returns 404.
+      operationId: update_volume
+      parameters:
+      - in: path
+        name: volume_id
+        required: true
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: simple
+      requestBody:
+        content:
+          application/json; charset=utf-8:
+            schema:
+              $ref: '#/components/schemas/VolumeUpdate'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/Volume'
+              example:
+                config:
+                  auth:
+                  - aws
+                  - corpus-reader
+                  bucket: archive-bucket
+                  endpoint: null
+                  kind: s3
+                  prefix: corpus/
+                  region: us-east-1
+                environmentId: 00000000-0000-0000-0000-000000000002
+                id: 00000000-0000-0000-0000-000000000001
+                name: corpus
+                revision: 1
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+      security:
+      - Cookie: []
+      - Token: []
+    delete:
+      tags:
+      - RegistryService
+      - Environment
+      summary: |-
+        Delete a volume by ID. This frees the name, keeps the stored revisions, and does not delete files.
+        Requires View and Delete on the volume. An ID that is not visible returns 404.
+      operationId: delete_volume
+      parameters:
+      - in: path
+        name: volume_id
+        required: true
+        deprecated: false
+        schema:
+          type: string
+          format: uuid
+        explode: true
+        style: simple
+      - in: query
+        name: current_revision
+        description: The current revision, in the inclusive range 0..=9223372036854775807.
+        required: true
+        deprecated: false
+        schema:
+          type: integer
+          format: uint64
+        explode: true
+        style: form
+      responses:
+        '204':
+          description: ''
+        '400':
+          description: Invalid request, returning with a list of issues detected in the request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: Unauthorized request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: Forbidden Request
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: Entity not found
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Limits of the plan exceeded
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal server error
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: string
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+      security:
+      - Cookie: []
+      - Token: []
   /v1/envs/{environment_id}/security-schemes:
     get:
       tags:
@@ -21596,6 +22330,14 @@ components:
         scheduleAt:
           type: string
           format: date-time
+        envOverlay:
+          description: |-
+            Environment variables for the invocation and every tool call it makes. They apply over
+            the owner's `env` and never replace Golem's own variables.
+          default: {}
+          type: object
+          additionalProperties:
+            type: string
       required:
       - toolName
       - commandPath
@@ -22606,6 +23348,11 @@ components:
           $ref: '#/components/schemas/PublicEntityCallMode'
         operation:
           $ref: '#/components/schemas/PublicEntityInvocationOperation'
+        envOverlay:
+          description: The env overlay its starter supplied; absent when the overlay is empty.
+          type: object
+          additionalProperties:
+            type: string
       required:
       - entity
       - startIndex
@@ -28238,6 +28985,34 @@ components:
       - name
       - email
       - roles
+    AccountDeletionHold:
+      title: AccountDeletionHold
+      type: object
+      properties:
+        accountId:
+          type: string
+          format: uuid
+        holderAccountId:
+          type: string
+          format: uuid
+        reason:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+      required:
+      - accountId
+      - holderAccountId
+      - reason
+      - createdAt
+    AccountDeletionHoldCreation:
+      title: AccountDeletionHoldCreation
+      type: object
+      properties:
+        reason:
+          type: string
+      required:
+      - reason
     AccountResourcePolicy:
       example:
         accountId: 00000000-0000-0000-0000-000000000001
@@ -28627,6 +29402,11 @@ components:
             type: string
         value_type:
           $ref: '#/components/schemas/SchemaType'
+        default_value:
+          nullable: true
+          allOf:
+          - $ref: '#/components/schemas/SchemaValue'
+          - nullable: true
       required:
       - source
       - path
@@ -28926,7 +29706,7 @@ components:
         config:
           type: array
           items:
-            $ref: '#/components/schemas/TypedAgentConfigEntry'
+            $ref: '#/components/schemas/ConfigBinding'
         plugins:
           type: array
           items:
@@ -28956,7 +29736,7 @@ components:
           default: []
           type: array
           items:
-            $ref: '#/components/schemas/AgentConfigEntryDto'
+            $ref: '#/components/schemas/ConfigBindingDto'
         pluginInstallations:
           default: []
           type: array
@@ -28985,7 +29765,7 @@ components:
         config:
           type: array
           items:
-            $ref: '#/components/schemas/AgentConfigEntryDto'
+            $ref: '#/components/schemas/ConfigBindingDto'
         pluginUpdates:
           default: []
           type: array
@@ -29247,15 +30027,6 @@ components:
           format: uint32
       required:
       - declaration
-    ComponentConfigSchema:
-      type: object
-      properties:
-        schema:
-          $ref: '#/components/schemas/SchemaGraph'
-        declarations:
-          type: array
-          items:
-            $ref: '#/components/schemas/AgentConfigDeclarationSchema'
     ComponentCreation:
       title: ComponentCreation
       type: object
@@ -29264,24 +30035,8 @@ components:
           type: string
         packageMetadata:
           $ref: '#/components/schemas/ComponentPackageMetadata'
-        configSchema:
-          default:
-            schema:
-              root:
-                kind: record
-                value:
-                  fields: []
-          allOf:
-          - $ref: '#/components/schemas/ComponentConfigSchema'
-          - default:
-              schema:
-                root:
-                  kind: record
-                  value:
-                    fields: []
         componentProvisionConfig:
           default:
-            config: []
             env: {}
             files: {}
             initialPermissions:
@@ -29295,7 +30050,6 @@ components:
           allOf:
           - $ref: '#/components/schemas/ComponentProvisionConfigCreation'
           - default:
-              config: []
               env: {}
               files: {}
               initialPermissions:
@@ -29402,21 +30156,6 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/LinearMemory'
-        configSchema:
-          default:
-            schema:
-              root:
-                kind: record
-                value:
-                  fields: []
-          allOf:
-          - $ref: '#/components/schemas/ComponentConfigSchema'
-          - default:
-              schema:
-                root:
-                  kind: record
-                  value:
-                    fields: []
         componentProvisionConfig:
           $ref: '#/components/schemas/ComponentProvisionConfig'
         agentTypes:
@@ -29481,10 +30220,6 @@ components:
           type: object
           additionalProperties:
             type: string
-        config:
-          type: array
-          items:
-            $ref: '#/components/schemas/TypedAgentConfigEntry'
         plugins:
           type: array
           items:
@@ -29496,7 +30231,6 @@ components:
       required:
       - initialPermissions
       - env
-      - config
       - plugins
       - files
     ComponentProvisionConfigCreation:
@@ -29510,11 +30244,6 @@ components:
           type: object
           additionalProperties:
             type: string
-        config:
-          default: []
-          type: array
-          items:
-            $ref: '#/components/schemas/AgentConfigEntryDto'
         pluginInstallations:
           default: []
           type: array
@@ -29554,8 +30283,6 @@ components:
           allOf:
           - $ref: '#/components/schemas/ComponentPackageMetadata'
           - description: Only valid with a Wasm upload. A new Wasm upload without this field clears the origin.
-        configSchema:
-          $ref: '#/components/schemas/ComponentConfigSchema'
         componentProvisionConfig:
           $ref: '#/components/schemas/ComponentProvisionConfigCreation'
         agentTypes:
@@ -29587,6 +30314,81 @@ components:
           type: boolean
       required:
       - currentRevision
+    ConfigBinding:
+      title: ConfigBinding
+      type: object
+      properties:
+        path:
+          type: array
+          items:
+            type: string
+        valueSource:
+          $ref: '#/components/schemas/ConfigBindingSource'
+        origins:
+          description: Audit information, not an input to value resolution, authorization or deployment hashing.
+          default: []
+          type: array
+          items:
+            $ref: '#/components/schemas/ConfigBindingOrigin'
+      required:
+      - path
+      - valueSource
+    ConfigBindingDto:
+      title: ConfigBindingDto
+      description: Provisioning input; the owner schema determines the stored value's type.
+      type: object
+      properties:
+        path:
+          type: array
+          items:
+            type: string
+        value:
+          $ref: '#/components/schemas/NormalizedJsonValue'
+        origins:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConfigBindingOrigin'
+      required:
+      - path
+      - value
+    ConfigBindingOrigin:
+      title: ConfigBindingOrigin
+      type: object
+      properties:
+        valuePath:
+          description: Relative to the binding's value; an empty path addresses the whole value.
+          type: array
+          items:
+            type: string
+        location:
+          $ref: '#/components/schemas/ConfigOriginLocation'
+        sourcePath:
+          description: Position in the supplying document or component metadata.
+          type: array
+          items:
+            type: string
+        layer:
+          description: Display label only; consumers must not parse it to recover layer semantics.
+          type: string
+      required:
+      - valuePath
+      - location
+      - sourcePath
+      - layer
+    ConfigBindingSource:
+      type: object
+      oneOf:
+      - type: object
+        properties:
+          kind:
+            type: string
+            enum:
+            - static
+          value:
+            $ref: '#/components/schemas/TypedSchemaValue'
+        required:
+        - kind
+        - value
     ConfigKeyScope:
       type: object
       oneOf:
@@ -29614,6 +30416,49 @@ components:
         required:
         - kind
         - keys
+    ConfigOriginLocation:
+      type: object
+      oneOf:
+      - type: object
+        properties:
+          kind:
+            type: string
+            enum:
+            - manifest
+          file:
+            type: string
+        required:
+        - kind
+        - file
+      - type: object
+        properties:
+          kind:
+            type: string
+            enum:
+            - componentMetadata
+        required:
+        - kind
+      - type: object
+        allOf:
+        - type: object
+          properties:
+            kind:
+              type: string
+              enum:
+              - package
+          required:
+          - kind
+        - $ref: '#/components/schemas/ConfigPackageOrigin'
+    ConfigPackageOrigin:
+      type: object
+      properties:
+        source:
+          type: string
+        packageDigest:
+          type: string
+      required:
+      - source
+      - packageDigest
     CorsOptions:
       title: CorsOptions
       type: object
@@ -32044,6 +32889,16 @@ components:
         required:
         - tag
         - value
+    Page_AccountDeletionHold:
+      title: Page_AccountDeletionHold
+      type: object
+      properties:
+        values:
+          type: array
+          items:
+            $ref: '#/components/schemas/AccountDeletionHold'
+      required:
+      - values
     Page_AccountSummaryReport:
       title: Page_AccountSummaryReport
       type: object
@@ -34456,6 +35311,172 @@ components:
       required:
       - name
       - version
+    Volume:
+      example:
+        config:
+          auth:
+          - aws
+          - corpus-reader
+          bucket: example-bucket
+          endpoint: null
+          kind: s3
+          prefix: corpus/
+          region: us-east-1
+        environmentId: 00000000-0000-0000-0000-000000000002
+        id: 00000000-0000-0000-0000-000000000001
+        name: corpus
+        revision: 0
+      title: Volume
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        environmentId:
+          type: string
+          format: uuid
+        name:
+          type: string
+        revision:
+          type: integer
+          format: uint64
+        config:
+          $ref: '#/components/schemas/VolumeConfig'
+      required:
+      - id
+      - environmentId
+      - name
+      - revision
+      - config
+    VolumeConfig:
+      example:
+        auth:
+        - aws
+        - corpus-reader
+        bucket: example-bucket
+        endpoint: null
+        kind: s3
+        prefix: corpus/
+        region: us-east-1
+      title: VolumeConfig
+      description: The storage target and exact credential reference for one volume revision.
+      type: object
+      properties:
+        kind:
+          $ref: '#/components/schemas/VolumeKind'
+        endpoint:
+          nullable: true
+          type: string
+        bucket:
+          type: string
+        prefix:
+          description: An empty root prefix or a relative directory path ending in '/', at most 1024 bytes.
+          type: string
+        region:
+          type: string
+        auth:
+          title: Exact environment secret path.
+          description: The exact path of the environment secret, as an array of segments. This is not the secret value.
+          type: array
+          items:
+            type: string
+      required:
+      - kind
+      - bucket
+      - prefix
+      - region
+      - auth
+    VolumeConfigInput:
+      example:
+        auth:
+        - aws
+        - corpus-reader
+        bucket: example-bucket
+        endpoint: null
+        kind: s3
+        prefix: corpus/
+        region: us-east-1
+      title: VolumeConfigInput
+      description: |-
+        A storage target and credential reference to save. The path needs at least one segment.
+        Each segment starts with an ASCII letter and contains only ASCII letters, digits, hyphens, and underscores.
+        The catalog stores and returns the submitted segments without normalization.
+      type: object
+      properties:
+        kind:
+          $ref: '#/components/schemas/VolumeKind'
+        endpoint:
+          nullable: true
+          type: string
+        bucket:
+          type: string
+        prefix:
+          description: An empty root prefix or a relative directory path ending in '/', at most 1024 bytes.
+          type: string
+        region:
+          type: string
+        auth:
+          title: Exact environment secret path.
+          description: The exact path of the environment secret, as an array of segments. This is not the secret value.
+          type: array
+          items:
+            type: string
+      required:
+      - kind
+      - bucket
+      - prefix
+      - region
+      - auth
+    VolumeCreation:
+      example:
+        config:
+          auth:
+          - aws
+          - corpus-reader
+          bucket: example-bucket
+          endpoint: null
+          kind: s3
+          prefix: corpus/
+          region: us-east-1
+        name: corpus
+      title: VolumeCreation
+      type: object
+      properties:
+        name:
+          type: string
+        config:
+          $ref: '#/components/schemas/VolumeConfigInput'
+      required:
+      - name
+      - config
+    VolumeKind:
+      type: string
+      enum:
+      - s3
+    VolumeUpdate:
+      example:
+        config:
+          auth:
+          - aws
+          - corpus-reader
+          bucket: archive-bucket
+          endpoint: null
+          kind: s3
+          prefix: corpus/
+          region: us-east-1
+        currentRevision: 0
+      title: VolumeUpdate
+      type: object
+      properties:
+        currentRevision:
+          description: The current revision, in the inclusive range 0..=9223372036854775807.
+          type: integer
+          format: uint64
+        config:
+          $ref: '#/components/schemas/VolumeConfigInput'
+      required:
+      - currentRevision
+      - config
   securitySchemes:
     Cookie:
       type: apiKey

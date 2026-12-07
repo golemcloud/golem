@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use anyhow::Context;
-use golem_client::api::RegistryServiceClient;
+use golem_client::api::{RegistryServiceClient, RegistryServiceDeleteAccountError};
 use golem_client::model::AccountUpdate;
 use golem_common::model::account::{
-    AccountCreation, AccountEmail, AccountRevision, AccountSetPlan,
+    AccountCreation, AccountDeletionHoldCreation, AccountEmail, AccountRevision, AccountSetPlan,
 };
 use golem_common::model::account_usage::StorageResourceLimitValue;
 use golem_common::model::api::error_code;
@@ -313,4 +313,151 @@ async fn owner_cannot_share_set_plan_on_the_own_account(
     assert_api_error(&result, 403, error_code::AUTH_FORBIDDEN);
 
     Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn deletion_hold_refuses_account_delete_until_removed(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let admin = deps.admin().await;
+    let owner = deps.user().await?;
+    let holder = deps.user().await?;
+
+    let admin_client = admin.registry_service_client().await;
+    let owner_client = owner.registry_service_client().await;
+    let holder_client = holder.registry_service_client().await;
+
+    share_permissions(
+        &admin,
+        &holder,
+        &format!("deletion-hold-{}", Uuid::new_v4()),
+        account_patterns(
+            &owner.account_email,
+            &holder.account_email,
+            &["view", "hold-deletion"],
+        ),
+    )
+    .await?;
+
+    let reason = "The account has an active subscription.".to_string();
+    let hold = holder_client
+        .place_account_deletion_hold(
+            &owner.account_id.0,
+            &holder.account_id.0,
+            &AccountDeletionHoldCreation {
+                reason: reason.clone(),
+            },
+        )
+        .await?;
+    assert_eq!(hold.account_id, owner.account_id);
+    assert_eq!(hold.holder_account_id, holder.account_id);
+    assert_eq!(hold.reason, reason);
+
+    {
+        let holds = owner_client
+            .list_account_deletion_holds(&owner.account_id.0)
+            .await?;
+        assert_eq!(holds.values, vec![hold.clone()]);
+    }
+
+    let account = owner_client.get_account(&owner.account_id.0).await?;
+    {
+        let result = owner_client
+            .delete_account(&owner.account_id.0, account.revision.into())
+            .await;
+        let_assert_conflict_with_reason(result, &reason);
+    }
+
+    {
+        let result = owner_client
+            .remove_account_deletion_hold(&owner.account_id.0, &holder.account_id.0)
+            .await;
+        assert_api_error(&result, 403, error_code::AUTH_FORBIDDEN);
+    }
+
+    {
+        let result = owner_client
+            .place_account_deletion_hold(
+                &owner.account_id.0,
+                &holder.account_id.0,
+                &AccountDeletionHoldCreation {
+                    reason: "replaced by the owner".to_string(),
+                },
+            )
+            .await;
+        assert_api_error(&result, 403, error_code::AUTH_FORBIDDEN);
+    }
+
+    admin_client
+        .remove_account_deletion_hold(&owner.account_id.0, &holder.account_id.0)
+        .await?;
+    holder_client
+        .remove_account_deletion_hold(&owner.account_id.0, &holder.account_id.0)
+        .await?;
+
+    owner_client
+        .delete_account(&owner.account_id.0, account.revision.into())
+        .await?;
+
+    {
+        let result = holder_client
+            .place_account_deletion_hold(
+                &owner.account_id.0,
+                &holder.account_id.0,
+                &AccountDeletionHoldCreation { reason },
+            )
+            .await;
+        assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
+    }
+
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn deletion_hold_of_a_holder_that_is_no_account_is_not_found(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let admin = deps.admin().await;
+    let owner = deps.user().await?;
+    let admin_client = admin.registry_service_client().await;
+
+    let result = admin_client
+        .place_account_deletion_hold(
+            &owner.account_id.0,
+            &Uuid::new_v4(),
+            &AccountDeletionHoldCreation {
+                reason: "a typo in the holder ID".to_string(),
+            },
+        )
+        .await;
+    assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
+
+    let holds = admin_client
+        .list_account_deletion_holds(&owner.account_id.0)
+        .await?;
+    assert_eq!(holds.values, vec![]);
+
+    Ok(())
+}
+
+fn let_assert_conflict_with_reason(
+    result: Result<
+        golem_client::model::Empty,
+        golem_client::Error<RegistryServiceDeleteAccountError>,
+    >,
+    reason: &str,
+) {
+    match result {
+        Err(golem_client::Error::Item(RegistryServiceDeleteAccountError::Error409(body))) => {
+            assert_eq!(body.code, "ACCOUNT_DELETION_HELD");
+            assert!(
+                body.error.contains(reason),
+                "the error must name the reason of the hold: {}",
+                body.error
+            );
+        }
+        other => panic!("expected 409 ACCOUNT_DELETION_HELD, got {other:?}"),
+    }
 }

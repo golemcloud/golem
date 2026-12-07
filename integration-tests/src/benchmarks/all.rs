@@ -145,7 +145,7 @@ async fn main() -> anyhow::Result<()> {
             )
             .expect("Failed to save merged result");
         println!("{}", merged.view());
-        if merged.failure_count() > 0 {
+        if merged.failure_count() > 0 || merged.invalid_count() > 0 {
             std::process::exit(1);
         }
         return Ok(());
@@ -172,7 +172,7 @@ async fn main() -> anyhow::Result<()> {
 
     let tracer_provider = BenchmarkTestDependencies::init_logging(&params);
 
-    let failure_count = match &params.benchmark_config {
+    let failure_or_invalid_count = match &params.benchmark_config {
         BenchmarkConfig::Benchmark {
             name,
             version,
@@ -226,7 +226,7 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     println!("{}", result.view());
                 }
-                result.failure_count()
+                result.failure_count() + result.invalid_count() as u64
             } else {
                 print_non_existing_benchmark(&benchmarks_by_name, name);
             }
@@ -361,7 +361,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 println!("{}", suite_result.view());
             }
-            suite_result.failure_count()
+            suite_result.failure_count() + suite_result.invalid_count() as u64
         }
         BenchmarkConfig::Density {
             action,
@@ -450,12 +450,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // The results are already written and printed at this point, so failing
-    // the process loses nothing: it only makes a run with failed attempts
+    // the process loses nothing: it only makes a run with failures or invalidity
     // visible to whatever scheduled it (the daily CI workflow goes red).
-    if failure_count > 0 {
+    if failure_or_invalid_count > 0 {
         eprintln!(
-            "Benchmark recorded {failure_count} failed attempts; \
-             see the FAILURES sections above. Exiting with status 1."
+            "Benchmark recorded failures or invalid configurations; \
+             see the FAILURES and INVALID sections above. Exiting with status 1."
         );
         std::process::exit(1);
     }
@@ -915,6 +915,9 @@ async fn cloud_preflight_warmup(mode: &TestMode, verbosity: Level, otlp: bool) {
     let invoke_result = tokio::time::timeout(WARMUP_BUDGET, async {
         for i in 0..50usize {
             let result = invoke_and_await_agent(
+                &recorder,
+                "",
+                None,
                 &user,
                 &component,
                 &warmup_agent,
@@ -922,6 +925,13 @@ async fn cloud_preflight_warmup(mode: &TestMode, verbosity: Level, otlp: bool) {
                 data_value!("warmup"),
             )
             .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    warn!("Pre-flight warmup invocation failed: {error}");
+                    break;
+                }
+            };
             info!(
                 "Pre-flight warmup invocation {}/50: {}ms",
                 i + 1,
@@ -1190,7 +1200,7 @@ async fn run_density(
             } else {
                 println!("{}", suite_result.view());
             }
-            suite_result.failure_count()
+            suite_result.failure_count() + suite_result.invalid_count() as u64
         }
     };
 

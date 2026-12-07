@@ -66,38 +66,53 @@ impl ComponentServiceLocalFileSystem {
         }
     }
 
+    #[tracing::instrument(level = "debug", skip_all)]
     async fn refresh_index(&self) -> Result<(), WorkerExecutorError> {
         let permit = self.updating_index.acquire().await;
-
-        let mut new_processed_files: Vec<String> = vec![];
-        let mut new_metadata: Vec<LocalFileSystemComponentMetadata> = vec![];
-        {
-            let current = self.index.read().await;
-
-            let mut reader = tokio::fs::read_dir(&self.root).await?;
-            while let Some(entry) = reader.next_entry().await? {
+        let processed_files = self.index.read().await.processed_files.clone();
+        let root = self.root.clone();
+        // Scan and decode in one blocking job, rather than scheduling a blocking-pool
+        // handoff for each directory batch and metadata file while holding the index lock.
+        let (new_processed_files, new_metadata) = spawn_blocking(move || {
+            let mut new_processed_files: Vec<String> = vec![];
+            let mut new_metadata = vec![];
+            for entry in std::fs::read_dir(&root)? {
+                let entry = entry?;
                 if let Ok(file_name) = entry.file_name().into_string()
-                    && !current.processed_files.contains(&file_name)
+                    && !processed_files.contains(&file_name)
                     && file_name.ends_with(".json")
                 {
                     new_processed_files.push(file_name.clone());
 
-                    let file_content = tokio::fs::read_to_string(self.root.join(file_name.clone()))
-                        .await
-                        .map_err(|e| WorkerExecutorError::Unknown {
-                            details: format!("Failed to read content from file {file_name}: {e}"),
-                        })?;
-
-                    let metadata = serde_json::from_str(&file_content).map_err(|e| {
+                    let file_content =
+                        std::fs::read_to_string(root.join(&file_name)).map_err(|e| {
                             WorkerExecutorError::Unknown {
-                                details: format!("Failed to deserialize properties of component from {file_name}: {e}")
+                                details: format!(
+                                    "Failed to read content from file {file_name}: {e}"
+                                ),
                             }
                         })?;
 
-                    new_metadata.push(metadata);
+                    let metadata: LocalFileSystemComponentMetadata = serde_json::from_str(
+                        &file_content,
+                    )
+                    .map_err(|e| WorkerExecutorError::Unknown {
+                        details: format!(
+                            "Failed to deserialize properties of component from {file_name}: {e}"
+                        ),
+                    })?;
+
+                    new_metadata.push(CachedComponentMetadata {
+                        wasm_filename: metadata.wasm_filename.clone(),
+                        component: metadata.into(),
+                    });
                 };
             }
-        }
+            Ok::<_, WorkerExecutorError>((new_processed_files, new_metadata))
+        })
+        .instrument(tracing::Span::current())
+        .await
+        .map_err(|error| WorkerExecutorError::unknown(error.to_string()))??;
 
         {
             let mut current = self.index.write().await;
@@ -107,9 +122,9 @@ impl ComponentServiceLocalFileSystem {
             }
 
             for metadata in new_metadata {
-                let component_id = metadata.component_id;
-                let component_revision = metadata.revision;
-                let component_name = metadata.component_name.clone();
+                let component_id = metadata.component.id;
+                let component_revision = metadata.component.revision;
+                let component_name = metadata.component.component_name.0.clone();
 
                 current
                     .latest_revision
@@ -138,14 +153,14 @@ impl ComponentServiceLocalFileSystem {
     async fn get_component_from_path(
         &self,
         engine: &Engine,
-        metadata: &LocalFileSystemComponentMetadata,
+        metadata: &CachedComponentMetadata,
     ) -> Result<wasmtime::component::Component, WorkerExecutorError> {
-        let LocalFileSystemComponentMetadata {
-            component_id,
+        let Component {
+            id: component_id,
             revision: component_revision,
             wasm_hash,
             ..
-        } = *metadata;
+        } = metadata.component;
         let key = CacheKey {
             component_id,
             component_revision,
@@ -237,9 +252,10 @@ impl ComponentServiceLocalFileSystem {
             metadata.ok_or(WorkerExecutorError::ComponentNotFound { component_id })?
         };
 
-        Ok(metadata.into())
+        Ok(metadata.component)
     }
 
+    #[tracing::instrument(level = "debug", skip_all, fields(%component_id))]
     async fn get_latest_metadata(
         &self,
         component_id: ComponentId,
@@ -262,7 +278,7 @@ impl ComponentServiceLocalFileSystem {
             None => Err(WorkerExecutorError::ComponentNotFound { component_id })?,
         };
 
-        Ok(metadata.into())
+        Ok(metadata.component)
     }
 }
 
@@ -290,9 +306,10 @@ impl ComponentService for ComponentServiceLocalFileSystem {
 
         let component = self.get_component_from_path(engine, &metadata).await?;
 
-        Ok((component, Component::from(metadata)))
+        Ok((component, metadata.component))
     }
 
+    #[tracing::instrument(level = "debug", skip_all, fields(%component_id))]
     async fn get_metadata(
         &self,
         component_id: ComponentId,
@@ -327,7 +344,7 @@ impl ComponentService for ComponentServiceLocalFileSystem {
             .await
             .metadata
             .values()
-            .map(|local_metadata| Component::from(local_metadata.clone()))
+            .map(|metadata| metadata.component.clone())
             .collect()
     }
 
@@ -336,7 +353,7 @@ impl ComponentService for ComponentServiceLocalFileSystem {
 
 struct ComponentMetadataIndex {
     processed_files: HashSet<String>,
-    metadata: HashMap<CacheKey, LocalFileSystemComponentMetadata>,
+    metadata: HashMap<CacheKey, CachedComponentMetadata>,
     latest_revision: HashMap<ComponentId, ComponentRevision>,
     id_by_name: HashMap<String, ComponentId>,
 }
@@ -350,6 +367,12 @@ impl ComponentMetadataIndex {
             id_by_name: HashMap::new(),
         }
     }
+}
+
+#[derive(Clone)]
+struct CachedComponentMetadata {
+    wasm_filename: String,
+    component: Component,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

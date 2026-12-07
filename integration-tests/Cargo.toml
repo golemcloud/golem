@@ -56,6 +56,7 @@ wasmtime = { workspace = true }
 golem-shard-manager = { workspace = true }
 
 aws-sdk-s3 = { workspace = true }
+golem-cli = { workspace = true }
 flate2 = { workspace = true }
 goldenfile = { workspace = true }
 h2 = { workspace = true }
