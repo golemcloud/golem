@@ -720,7 +720,7 @@ mod tests {
             OwnerKind::ComponentAgent,
             None,
             start_index,
-            ComponentRevision::INITIAL,
+            Some(ComponentRevision::INITIAL),
             ClaimVisibility::Hidden,
         )
         .await
