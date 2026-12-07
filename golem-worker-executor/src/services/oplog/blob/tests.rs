@@ -408,3 +408,33 @@ async fn a_scan_charges_every_listed_chunk_of_an_agent() {
         ((2, 6), agents, listed_objects)
     );
 }
+
+/// A release whose handle has no retention record removes the record of the blob level. A record
+/// that an earlier incarnation left there, such as after a delete that stopped, would otherwise
+/// be read as the retention of the agent.
+#[test]
+async fn a_release_without_a_retention_record_removes_a_stale_one() {
+    use crate::services::oplog::retention::OplogRetention;
+    use golem_common::model::ShardEpoch;
+    use golem_common::model::component::ComponentRevision;
+
+    let service = blob_archive(Arc::new(InMemoryBlobStorage::new()));
+    let agent = owned_agent_id(EnvironmentId::new(), 1);
+    let archive = service
+        .open(&agent, MODE, Some(ShardEpoch(1)))
+        .await
+        .unwrap();
+    archive
+        .append(&[(OplogIndex::INITIAL, log_entry("create"))])
+        .await
+        .unwrap();
+    let stale =
+        OplogRetention::at_boundary(OplogIndex::from_u64(5), ComponentRevision::new(1).unwrap());
+
+    assert!(archive.keep_released_retention(Some(stale)).await.unwrap());
+    let kept = service.released_retention(&agent, MODE).await.unwrap();
+    assert!(archive.keep_released_retention(None).await.unwrap());
+    let after = service.released_retention(&agent, MODE).await.unwrap();
+
+    assert_eq!((kept, after), (Some(stale), None));
+}

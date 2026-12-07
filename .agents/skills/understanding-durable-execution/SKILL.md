@@ -1902,6 +1902,19 @@ owner leaves by:
   admission after a delete is open to any epoch, as before: a constructor of an older owner
   creates a new incarnation, and the newer owner's next open reads it and fences the older one
   from then on.
+- **Layout rules of the layers.** The existence anchor, the transfers and the listings rely on
+  these rules. A change to them, such as an oplog cut that moves `Create` out of the layers,
+  must change the anchor with them.
+  - A layer holds `Create` alone, or in one contiguous run from index 1
+    (`validate_transfer_source` in `multilayer/transfer.rs` accepts one run).
+  - Only a transfer trim (`drop_prefix`) and a delete remove the chunk that holds `Create`.
+  - The directory `{agent}/` of a blob level holds only chunk objects, their reservations and
+    small named records, such as `retention`. Every listing of the agent pages through it, and a
+    scan charges each of its keys, so larger data of an agent goes to a namespace of its own.
+  - The blob record `{agent}/retention` holds the retention of the released agent only. A
+    release whose handle has no retention record removes it
+    (`OplogArchive::keep_released_retention`), so a record that an earlier incarnation left is
+    not read as the retention of the agent.
 - **Archive write claim.** The epoch alone does not tell two incarnations apart: an agent deleted
   and created again with the same ID can get the same shard epoch, and a request of the old
   incarnation's transfer that lands late would then append its entries to the new incarnation's

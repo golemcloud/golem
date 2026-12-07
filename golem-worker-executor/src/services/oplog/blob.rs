@@ -880,8 +880,10 @@ impl OplogArchive for BlobOplogArchive {
 
     /// Stores `retention` next to the chunks, where [`BlobOplogArchiveService::released_retention`]
     /// reads it, after it confirmed that the level's epoch record still holds this handle's epoch.
-    /// A handle without an epoch holds no released oplog. Without a record the key keeps what it
-    /// holds: a retention that an earlier release stored there is the one that the oplog has.
+    /// A handle without an epoch holds no released oplog. Without a record the key is removed:
+    /// the open of a released agent stores its record in the key-value storage again, so a key
+    /// that the release finds without a record is a stale one, such as the record of an earlier
+    /// incarnation that a stopped delete left, and the agent would read it as its own.
     async fn keep_released_retention(
         &self,
         retention: Option<OplogRetention>,
@@ -890,15 +892,23 @@ impl OplogArchive for BlobOplogArchive {
             return Ok(false);
         }
         self.fence.assert_epoch().await?;
-        if let Some(retention) = retention {
-            let encoded = golem_common::serialization::serialize(&retention)
-                .map_err(|error| self.maintenance("encode the retention of", error))?;
-            let key = discovery::retention_key(&self.owned_agent_id.agent_id);
-            self.blob_storage
-                .with("blob_oplog", "write_retention")
-                .put_raw(self.namespace(), Path::new(&key), &encoded)
+        let key = discovery::retention_key(&self.owned_agent_id.agent_id);
+        match retention {
+            Some(retention) => {
+                let encoded = golem_common::serialization::serialize(&retention)
+                    .map_err(|error| self.maintenance("encode the retention of", error))?;
+                self.blob_storage
+                    .with("blob_oplog", "write_retention")
+                    .put_raw(self.namespace(), Path::new(&key), &encoded)
+                    .await
+                    .map_err(|error| self.maintenance("write the retention of", error))?;
+            }
+            None => self
+                .blob_storage
+                .with("blob_oplog", "remove_retention")
+                .delete(self.namespace(), Path::new(&key))
                 .await
-                .map_err(|error| self.maintenance("write the retention of", error))?;
+                .map_err(|error| self.maintenance("remove the retention of", error))?,
         }
         Ok(true)
     }
