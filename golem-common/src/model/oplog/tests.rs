@@ -1525,6 +1525,48 @@ fn entry_type_and_function_name_match_only_the_entry_metadata() {
     assert!(matches(&frame, "\"http::client::send\""));
 }
 
+/// A field path matches in any case, with the lowercase of the whole name: the key `ΟΣ` of a span
+/// attribute ends with a final sigma, which lowercases to `ς` and not to `σ`.
+#[test]
+fn a_field_path_matches_a_non_ascii_key_in_any_case() {
+    let entry = PublicOplogEntry::Start(StartParams {
+        timestamp: Timestamp::now_utc().rounded(),
+        parent_start_index: None,
+        function_name: "test".to_string(),
+        invocation_id: None,
+        observational_owner: None,
+        request: None,
+        durable_function_type: PublicDurableFunctionType::ReadRemote(Empty {}),
+        span_started: Some(PublicSpanStarted {
+            span_id: SpanId::generate(),
+            trace_id: TraceId::generate(),
+            trace_states: vec![],
+            parent_span_id: None,
+            links: vec![],
+            started_at: Timestamp::now_utc().rounded(),
+            attributes: vec![PublicAttribute {
+                key: "ΟΣ".into(),
+                value: PublicAttributeValue::String(StringAttributeValue {
+                    value: "needle".into(),
+                }),
+            }],
+            kind: PublicSpanKind::Internal,
+        }),
+        denial: None,
+    });
+
+    for query in [
+        "span-started.attributes.ΟΣ:needle",
+        "span-started.attributes.ος:needle",
+        "SPAN-STARTED.attributes.ΟΣ:needle",
+    ] {
+        assert!(
+            entry.matches(&CompiledQuery::parse(query).unwrap()),
+            "{query}"
+        );
+    }
+}
+
 #[test]
 fn secret_disguise_payloads_preserve_identity_and_recorded_holder() {
     use crate::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInRef};

@@ -38,10 +38,11 @@ impl PublicOplogEntry {
         let at_path = || {
             path.len() == query_path.len()
                 && path.iter().zip(query_path).all(|(segment, query_segment)| {
-                    segment
-                        .chars()
-                        .flat_map(char::to_lowercase)
-                        .eq(query_segment.chars())
+                    if segment.is_ascii() {
+                        segment.eq_ignore_ascii_case(query_segment)
+                    } else {
+                        segment.to_lowercase() == *query_segment
+                    }
                 })
         };
         (query_path.is_empty() || at_path()) && query.matches(s)
