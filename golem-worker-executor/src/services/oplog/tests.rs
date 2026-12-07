@@ -1578,6 +1578,12 @@ pub(crate) struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    pause_chunk_get: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 
 impl ReadCountingBlobStorage {
@@ -1619,6 +1625,7 @@ impl<B> ReadCountingBlobStorage<B> {
             held_puts: std::sync::Mutex::new(Vec::new()),
             pause_put: std::sync::Mutex::new(None),
             pause_read: std::sync::Mutex::new(None),
+            pause_chunk_get: std::sync::Mutex::new(None),
         }
     }
 
@@ -1668,6 +1675,20 @@ impl<B> ReadCountingBlobStorage<B> {
 
     fn fail_next_delete_dir(&self) {
         self.fail_delete_dir_once.store(true, Ordering::Relaxed);
+    }
+
+    /// Holds the next read of a whole archive chunk with its validator before it reaches the
+    /// storage, until the returned sender fires.
+    fn pause_next_chunk_get(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.pause_chunk_get.lock().unwrap() = Some((started_tx, release_rx));
+        (started_rx, release_tx)
     }
 
     pub(crate) fn pause_next_read(
@@ -1871,6 +1892,11 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: &BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<Option<(Vec<u8>, String)>, anyhow::Error> {
+        let pause = self.pause_chunk_get.lock().unwrap().take();
+        if let Some((started, release)) = pause {
+            let _ = started.send(());
+            let _ = release.await;
+        }
         self.inner.get_archive_chunk_at(namespace, path).await
     }
 
@@ -6899,6 +6925,58 @@ async fn a_delete_paused_before_its_anchor_step_loses_to_a_takeover(_tracing: &T
             .exists(&owned, AgentMode::Durable)
             .await
             .unwrap()
+    );
+    let blobs: Arc<dyn BlobStorage + Send + Sync> = blob_storage.clone();
+    assert_eq!(blob_objects(&blobs, &owned, 1).await, 2);
+}
+
+/// A delete that reads the blob `Create` while a newer owner opens and pins it: the delete reads
+/// the pinned chunk, and the newer owner's epoch record refuses it, so the anchor stays.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_delete_that_reads_the_anchor_after_a_takeover_pinned_it_is_refused(_tracing: &Tracing) {
+    let (indexed, blob_storage, owned, metadata, expected) =
+        blob_anchored_agent("anchor-read-versus-takeover").await;
+    let deleting = blob_anchored_service(&indexed, &blob_storage).await;
+    let (read_started, release_read) = blob_storage.pause_next_chunk_get();
+    let delete = tokio::spawn({
+        let deleting = deleting.clone();
+        let owned = owned.clone();
+        async move {
+            deleting
+                .delete(
+                    &mut deleting.lock_lifecycle(&owned.agent_id).await,
+                    &owned,
+                    AgentMode::Durable,
+                    Some(ShardEpoch(5)),
+                )
+                .await
+        }
+    });
+    read_started.await.unwrap();
+
+    let taking_over = blob_anchored_service(&indexed, &blob_storage).await;
+    let owner = open_as_owner(&taking_over, &owned, &metadata, 6).await;
+    release_read.send(()).unwrap();
+
+    match delete.await.unwrap() {
+        Err(OplogError::Fenced(fence)) => {
+            assert_eq!(fence.expected_epoch, ShardEpoch(5));
+            assert_eq!(fence.actual_epoch, Some(ShardEpoch(6)));
+        }
+        other => panic!("expected the delete to be fenced, got {other:?}"),
+    }
+    assert_eq!(
+        owner.read_exact(OplogIndex::INITIAL, 2).await.unwrap(),
+        expected,
+        "the newer owner still reads its `Create`"
+    );
+    assert!(
+        taking_over
+            .exists(&owned, AgentMode::Durable)
+            .await
+            .unwrap(),
+        "the anchor of the newer owner is not retired"
     );
     let blobs: Arc<dyn BlobStorage + Send + Sync> = blob_storage.clone();
     assert_eq!(blob_objects(&blobs, &owned, 1).await, 2);

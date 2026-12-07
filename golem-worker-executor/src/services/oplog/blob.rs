@@ -158,13 +158,16 @@ impl OplogArchiveService for BlobOplogArchiveService {
             ))
         };
         if let Some(expected_epoch) = expected_epoch {
+            // The read comes before the check: an open that pins after the read changes the
+            // bytes, so the replacement below fails, and an open that pinned before it recorded
+            // its epoch first, so the check refuses the delete.
+            let anchors = read_anchors(self.blob_storage.as_ref(), &namespace, owned_agent_id)
+                .await
+                .map_err(|error| maintenance("read the anchor of", &error))?;
             // The delete records its epoch as an open does (a release removed the record with the
             // rows), so a newer owner's record refuses it before it touches the level.
             fence.record_epoch(expected_epoch).await?;
             fence.check_epoch(expected_epoch).await?;
-            let anchors = read_anchors(self.blob_storage.as_ref(), &namespace, owned_agent_id)
-                .await
-                .map_err(|error| maintenance("read the anchor of", &error))?;
             for (path, validator, _) in anchors {
                 let retired = self
                     .blob_storage
