@@ -88,8 +88,9 @@ impl MultiSqliteKeyValueStorage {
     }
 
     /// Removes, in every agent database under the root, up to `limit` namespaces whose expiry is
-    /// at or before `now_millis`, with their rows, and answers how many it removed. A database
-    /// that fails is logged and skipped, so that the others are still swept.
+    /// at or before `now_millis`, with their rows, and answers the largest number that it removed
+    /// from one database. A database that fails is logged and skipped, so that the others are
+    /// still swept.
     pub async fn remove_expired_namespaces(
         &self,
         now_millis: i64,
@@ -108,23 +109,30 @@ impl MultiSqliteKeyValueStorage {
         .await
         .map_err(|error| KeyValueStorageError::Other(error.to_string()))?
         .map_err(|error| KeyValueStorageError::Other(error.to_string()))?;
+        // One pass over the databases is one sweep, and `limit` holds for each database. The
+        // answer is the largest count of one database, so the sweep loop repeats only while a
+        // database still had a full batch to remove.
         let mut removed = 0;
         for db in databases {
-            let max_connections = self.max_connections;
-            let foreign_keys = self.foreign_keys;
-            let db_path = self.root_dir.join(&db).to_string_lossy().to_string();
-            let result = match self
-                .cache
-                .get_or_insert_simple(&db, async move || {
-                    Self::init_storage(max_connections, foreign_keys, db_path).await
-                })
-                .await
-            {
-                Ok(storage) => storage.remove_expired_namespaces(now_millis, limit).await,
-                Err(error) => Err(error),
+            // The pool of an agent in use is in the cache. A database without a pool there gets a
+            // pool for this sweep only, so the sweep does not evict the pools of agents in use.
+            let result = match self.cache.try_get(&db).await {
+                Some(storage) => storage.remove_expired_namespaces(now_millis, limit).await,
+                None => {
+                    let db_path = self.root_dir.join(&db).to_string_lossy().to_string();
+                    match Self::init_storage(self.max_connections, self.foreign_keys, db_path).await
+                    {
+                        Ok(storage) => {
+                            let result = storage.remove_expired_namespaces(now_millis, limit).await;
+                            storage.pool().close().await;
+                            result
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
             };
             match result {
-                Ok(count) => removed += count,
+                Ok(count) => removed = removed.max(count),
                 Err(error) => {
                     tracing::warn!(database = %db, %error, "Failed to remove expired key-value namespaces")
                 }
@@ -498,6 +506,10 @@ impl KeyValueStorage for MultiSqliteKeyValueStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::keyvalue::expiry_deadline_millis;
+    use golem_common::model::environment::EnvironmentId;
+    use golem_common::model::{AgentFingerprint, AgentId, OwnedAgentId};
+    use pretty_assertions::assert_eq;
     use test_r::test;
 
     test_r::enable!();
@@ -527,5 +539,96 @@ mod tests {
 
         assert!(matches!(error, KeyValueStorageError::Other(_)), "{error:?}");
         assert!(!error.is_retryable(true));
+    }
+
+    /// Writes one row in each of `namespaces`, which expire after a minute.
+    async fn write_expiring(
+        storage: &MultiSqliteKeyValueStorage,
+        namespaces: &[KeyValueStorageNamespace],
+    ) {
+        for namespace in namespaces {
+            assert!(
+                storage
+                    .compare_and_mutate_many(
+                        "test",
+                        "write",
+                        "key-value",
+                        namespace.clone(),
+                        "key",
+                        None,
+                        &[("key", b"value")],
+                        &[],
+                        Duration::from_secs(60),
+                    )
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    /// A sweep does not put the pool of a database into the cache, so it evicts no pool of an
+    /// agent in use, and `limit` holds for each database: the answer is the largest number of
+    /// namespaces removed from one database, so the sweep loop repeats only while one database
+    /// had a full batch.
+    #[test]
+    async fn the_expiry_sweep_keeps_the_pool_cache_and_bounds_each_database() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let storage = MultiSqliteKeyValueStorage::new(tempdir.path(), 1, false);
+        let environment_id = EnvironmentId::new();
+        let namespaces = |agent: u128| {
+            let owned_agent_id = OwnedAgentId::new(environment_id, &AgentId::from_parts(7, agent));
+            let fingerprint = AgentFingerprint::new();
+            [
+                KeyValueStorageNamespace::AgentStatus {
+                    owned_agent_id: owned_agent_id.clone(),
+                    fingerprint,
+                },
+                KeyValueStorageNamespace::AgentInvocationResultIndex {
+                    owned_agent_id: owned_agent_id.clone(),
+                    fingerprint,
+                },
+                KeyValueStorageNamespace::AgentStatusCheckpoint {
+                    owned_agent_id,
+                    fingerprint,
+                },
+            ]
+        };
+        let in_use = namespaces(1);
+        let archived = namespaces(2);
+        write_expiring(&storage, &in_use[..1]).await;
+        // Another storage on the same root writes the archived agent, so its pool is not in the
+        // cache of the swept storage.
+        write_expiring(
+            &MultiSqliteKeyValueStorage::new(tempdir.path(), 1, false),
+            &archived,
+        )
+        .await;
+        let cached_before = storage.cache.keys().await;
+
+        let after_expiry = expiry_deadline_millis(Duration::from_secs(120));
+        let first = storage
+            .remove_expired_namespaces(after_expiry, 2)
+            .await
+            .unwrap();
+        let second = storage
+            .remove_expired_namespaces(after_expiry, 2)
+            .await
+            .unwrap();
+        let cached_after = storage.cache.keys().await;
+        let mut left = Vec::new();
+        for namespace in in_use[..1].iter().chain(&archived) {
+            left.extend(
+                storage
+                    .get("test", "read", "key-value", namespace.clone(), "key")
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        assert_eq!(cached_before.len(), 1);
+        assert_eq!(
+            (first, second, cached_after, left),
+            (2, 1, cached_before, Vec::new())
+        );
     }
 }
