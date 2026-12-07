@@ -1,6 +1,6 @@
 ---
 name: golem-debug-agent-history
-description: "Querying the operation log. Use when dumping or searching the oplog, reading the timeline of an agent or of an invocation, debugging agent behavior from its recorded history, or exporting an obfuscated oplog for a bug report."
+description: "Querying the operation log. Use when dumping or searching the oplog, reading the timeline of an agent or of an invocation, comparing two agents or two invocations, debugging agent behavior from its recorded history, or exporting an obfuscated oplog for a bug report."
 ---
 
 # Debugging Agent History
@@ -169,4 +169,20 @@ Each call reads one page of the oplog and prints its timeline entries. Pass the 
 ```shell
 golem --format json agent timeline <AGENT_ID>
 golem --format json agent timeline <AGENT_ID> --cursor '<cursor-of-previous-page>'
+```
+
+## `agent diff` and `invocation diff` — Where Two Runs Part
+
+Compare two agents, or two invocations, to find where they part, for example two runs of one method, or an agent and its fork after both ran on. The diff aligns the two oplogs entry by entry from the start; for invocations, it takes only the entries of each invocation, as `invocation timeline` attributes them, with the entries that complete their calls. It reports the length of the common part (`common`), then the entries from the first position at which they differ, as pairs. Each entry of a pair has its oplog index, its `kind`, and its host function (`function`), `request` and `result` where it has them. Two entries are the same when these are the same; oplog indexes, timestamps and IDs do not count. A pair has `null` on the side that has no entry at the position.
+
+```shell
+golem agent diff <AGENT_A> <AGENT_B> [--cursor <CURSOR>]
+golem invocation diff <INVOCATION_A> <INVOCATION_B> [--cursor <CURSOR>]
+```
+
+Each call reads one page of the oplog of each operand. Pass the `cursor` of the output back with `--cursor`, with the same operands, to read the next page, until the output has no cursor. A page can have no pairs and still have a cursor while the common part goes on; the first page with pairs shows where the operands part. The diff needs `oplog : read` on both operands; without it on one of them, it shows nothing. In structured formats the output is one `agent.diff` or `invocation.diff` document with `common`, `pairs` and an optional `cursor`.
+
+```shell
+golem --format json invocation diff <INVOCATION_A> <INVOCATION_B>
+golem --format json invocation diff <INVOCATION_A> <INVOCATION_B> --cursor '<cursor-of-previous-page>'
 ```
