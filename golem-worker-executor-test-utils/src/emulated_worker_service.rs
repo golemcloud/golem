@@ -485,6 +485,7 @@ impl Handler {
                 auth_ctx: request.auth_ctx,
                 caller: request.caller,
                 expected_fingerprint: None,
+                never_live: false,
             })
             .await
             .map_err(transport_error)?

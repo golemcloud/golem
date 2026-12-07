@@ -7,7 +7,7 @@ description: "Adding secrets to MoonBit Golem agents. Use when the user asks to 
 
 ## Overview
 
-Secrets are sensitive configuration values (API keys, passwords, tokens) stored per-environment and accessed at runtime via `@config.Secret[T]` from the Golem MoonBit SDK. Unlike regular config fields, the config value carries an opaque secret handle and plaintext is revealed only when agent code calls `.get()`. Manage secrets via the CLI. Use `secretDefaults` in `golem.yaml` only for development placeholders; never commit real credentials.
+Secrets are sensitive configuration values (API keys, passwords, tokens) stored per-environment and accessed at runtime via `@config.Secret[T]` from the Golem MoonBit SDK. The config record retains a secret path, not plaintext or a pinned capability. Each `.get()` loads a fresh opaque secret handle and reveals it. Regular static config remains the constructor-materialized value. Manage secrets via the CLI. Use `secretDefaults` in `golem.yaml` only for development placeholders; never commit real credentials.
 
 ## Declaring Secrets in a Config Struct
 
@@ -116,7 +116,7 @@ secretDefaults:
 
 - Secrets use the same `@config.Config[T]` constructor injection mechanism as regular typed config
 - If the agent also needs non-secret typed config guidance, use `golem-add-config-moonbit` alongside this skill
-- Secret paths are **normalized to camelCase** by the platform — MoonBit `snake_case` field names like `api_key` become `apiKey` in the CLI and manifest (e.g., `golem secret create apiKey ...`)
+- Generated declaration paths use **lowerCamelCase** — MoonBit field names like `api_key` become `apiKey`, and `httpURL` becomes `httpUrl` in the CLI and manifest. Explicit `#derive.config(name="...")` aliases remain exact path segments. Catalog selectors and secret data are not recased
 - The `--type` argument accepts type names using the project's language syntax (e.g., `String`, `UInt`, `Bool`); if parsing as MoonBit fails, the other supported languages' type syntax is tried
 - Secrets are stored **per-environment**, not per-agent-instance
 - Missing required secrets cause agent creation to fail, not deployment

@@ -1,0 +1,34 @@
+error: schema kind `enum` requires nonempty, payloadless cases
+ --> tests/compile_fail/invalid_sum_kind.rs:5:1
+  |
+5 | enum PayloadEnum {
+  | ^^^^
+
+error: schema kind `enum` requires nonempty, payloadless cases
+  --> tests/compile_fail/invalid_sum_kind.rs:11:1
+   |
+11 | enum DecodePayloadEnum {
+   | ^^^^
+
+error: schema kind `enum` requires nonempty, payloadless cases
+  --> tests/compile_fail/invalid_sum_kind.rs:17:1
+   |
+17 | enum WirePayloadEnum {
+   | ^^^^
+
+error: schema kind requires a non-union Rust enum
+  --> tests/compile_fail/invalid_sum_kind.rs:22:1
+   |
+22 | / #[schema(kind = "variant")]
+23 | | struct NotAnEnum;
+   | |_________________^
+
+error: schema kind requires a non-union Rust enum
+  --> tests/compile_fail/invalid_sum_kind.rs:26:1
+   |
+26 | / #[schema(union, kind = "variant")]
+27 | | enum ConflictingKind {
+28 | |     #[schema(prefix = "x")]
+29 | |     Value(String),
+30 | | }
+   | |_^

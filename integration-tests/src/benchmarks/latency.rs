@@ -111,8 +111,7 @@ impl Benchmark for LatencySmall {
         context: &Self::IterationContext,
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue {
-        benchmark_context.run(context, recorder).await;
-        Ok(())
+        benchmark_context.run(context, recorder).await
     }
 
     async fn cleanup_iteration(
@@ -216,8 +215,7 @@ impl<const SDK: usize> Benchmark for LatencyMedium<SDK> {
         context: &Self::IterationContext,
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue {
-        benchmark_context.run(context, recorder).await;
-        Ok(())
+        benchmark_context.run(context, recorder).await
     }
 
     async fn cleanup_iteration(
@@ -325,46 +323,57 @@ impl LatencyBenchmark {
         }
     }
 
-    pub async fn run(&self, iteration: &IterationContext, recorder: BenchmarkRecorder) {
+    pub async fn run(
+        &self,
+        iteration: &IterationContext,
+        recorder: BenchmarkRecorder,
+    ) -> BenchmarkResultValue {
+        let recorder = &recorder;
         let result_futures = iteration
             .agent_ids
             .iter()
-            .map(move |agent_id| async move {
+            .enumerate()
+            .map(move |(idx, agent_id)| async move {
                 let user_clone = iteration.user.clone();
 
                 let cold_result = invoke_and_await_agent(
+                    recorder,
+                    "cold-",
+                    Some(idx),
                     &user_clone,
                     &iteration.component,
                     agent_id,
                     "echo",
                     data_value!("benchmark"),
                 )
-                .await;
+                .await?;
 
                 let mut hot_results = vec![];
                 for _ in 0..iteration.length {
                     let hot_result = invoke_and_await_agent(
+                        recorder,
+                        "hot-",
+                        Some(idx),
                         &user_clone,
                         &iteration.component,
                         agent_id,
                         "echo",
                         data_value!("benchmark"),
                     )
-                    .await;
+                    .await?;
                     hot_results.push(hot_result);
                 }
 
-                (cold_result, hot_results)
+                Ok::<_, golem_test_framework::benchmark::BenchmarkError>((cold_result, hot_results))
             })
             .collect::<Vec<_>>();
 
-        let results = result_futures.join().await;
-        for (idx, (cold_result, hot_results)) in results.iter().enumerate() {
-            cold_result.record(&recorder, "cold-", idx.to_string().as_str());
-            for hot_result in hot_results {
-                hot_result.record(&recorder, "hot-", idx.to_string().as_str());
-            }
-        }
+        result_futures
+            .join()
+            .await
+            .into_iter()
+            .collect::<BenchmarkResultValue<Vec<_>>>()?;
+        Ok(())
     }
 
     pub async fn cleanup_iteration(

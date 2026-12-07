@@ -5,6 +5,8 @@ import { field, t, type SchemaGraph, type SchemaType } from "../src/internal/sch
 import { schemaGraphToWit } from "../src/internal/schema-model/wit.js"
 import { fromCanonicalJson, SchemaRenderError } from "../src/internal/reflection/schemaRender.js"
 import { schemaValueConforms } from "../src/internal/reflection/schemaValidation.js"
+import { validateSchemaGraph } from "../src/internal/schema-model/validation.js"
+import { metadata as annotateMetadata } from "../src/WitTypes.js"
 
 interface ConformanceCase {
   id: string
@@ -17,6 +19,11 @@ interface ConformanceCase {
 }
 
 interface ConformanceCorpus {
+  metadataExamples: {
+    valid: string[]
+    invalid: string[]
+    paired: { child: string[]; field: string[]; accepted: boolean; childFirst?: JsonValue }[]
+  }
   version: string
   schemaKinds: string[]
   restrictionKinds: string[]
@@ -26,7 +33,7 @@ interface ConformanceCorpus {
 
 const corpus = JSON.parse(
   readFileSync(
-    new URL("../../../test-data/reflection-conformance/v1.json", import.meta.url),
+    new URL("../../../test-data/schema-conformance/model-v1.json", import.meta.url),
     "utf8",
   ),
 ) as ConformanceCorpus
@@ -293,6 +300,55 @@ function executeCase(testCase: ConformanceCase): void {
 }
 
 describe("reflection conformance corpus", () => {
+  it("validates both child and field examples before preserving child precedence", () => {
+    for (const pair of corpus.metadataExamples.paired) {
+      const graph = {
+        defs: new Map(),
+        root: t.record([
+          field(
+            "name",
+            { body: { tag: "string" }, metadata: { aliases: [], examples: pair.child } },
+            {
+              aliases: [],
+              examples: pair.field,
+            },
+          ),
+        ]),
+      }
+      expect(validateSchemaGraph(graph).length === 0).toBe(pair.accepted)
+      const render = () => new SchemaRef(schemaGraphToWit(graph)).toJsonSchema()
+      if (!pair.accepted) expect(render).toThrow()
+      else expect(render()).toHaveProperty("properties.name.examples", pair.childFirst)
+    }
+  })
+  it("rejects malformed metadata examples and preserves valid JSON values", () => {
+    for (const [examples, accepted] of [
+      [corpus.metadataExamples.valid, true],
+      [corpus.metadataExamples.invalid, false],
+    ] as const) {
+      for (const example of examples) {
+        const metadata = { aliases: [], examples: [example] }
+        if (accepted) expect(() => annotateMetadata(metadata)).not.toThrow()
+        else expect(() => annotateMetadata(metadata)).toThrow()
+        for (const root of [
+          { body: { tag: "string" } as const, metadata },
+          t.record([field("name", t.string(), metadata)]),
+        ]) {
+          const graph = { defs: new Map(), root }
+          expect(validateSchemaGraph(graph).length === 0).toBe(accepted)
+          const render = () => new SchemaRef(schemaGraphToWit(graph)).toJsonSchema()
+          if (!accepted) expect(render).toThrow()
+          else {
+            const rendered = render() as {
+              examples: JsonValue
+              properties?: { name: { examples: JsonValue } }
+            }
+            expect((rendered.properties?.name ?? rendered).examples).toEqual([JSON.parse(example)])
+          }
+        }
+      }
+    }
+  })
   it("has a valid version, unique declared case IDs, and recognized operations", () => {
     expect(corpus.version).toBe("1.0.0")
     const ids = corpus.cases.map((testCase) => testCase.id)

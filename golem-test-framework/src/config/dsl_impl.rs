@@ -16,8 +16,8 @@ use crate::components::redis::Redis;
 use crate::config::TestDependencies;
 use crate::dsl::invocation_session::{InvocationSession, InvocationStartBuilder};
 use crate::dsl::{
-    AgentResult, EnvironmentOptions, TestDsl, TestDslExtended, WorkerLogEventStream,
-    build_ifs_archive, default_agent_initial_permissions_without_card_grants,
+    AgentResult, EnvironmentOptions, StoreComponentBuilder, TestDsl, TestDslExtended,
+    WorkerLogEventStream, build_ifs_archive, default_agent_initial_permissions_without_card_grants,
     default_agent_type_provision_config_creation_for_account, deployment_from_plan,
 };
 use crate::model::IFSEntry;
@@ -338,6 +338,15 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         self.account_email.clone()
     }
 
+    fn component(
+        &self,
+        environment_id: &EnvironmentId,
+        name: &str,
+    ) -> StoreComponentBuilder<'_, Self> {
+        StoreComponentBuilder::new(self, *environment_id, name.to_string())
+            .with_required_static_config(&[])
+    }
+
     async fn store_component_with(
         &self,
         wasm_name: &str,
@@ -402,7 +411,6 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                 &ComponentCreation {
                     package_metadata: None,
                     component_name,
-                    config_schema: Default::default(),
                     component_provision_config: Default::default(),
                     agent_types,
                     agent_type_provision_configs,
@@ -502,7 +510,6 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                 &ComponentUpdate {
                     package_metadata: None,
                     current_revision: previous_revision,
-                    config_schema: None,
                     component_provision_config: None,
                     agent_types: updated_wasm
                         .as_ref()
@@ -624,7 +631,7 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                 },
             )
             .await
-            .map_err(|e| anyhow!("Agent invocation failed: {e}"))?;
+            .context("Agent invocation failed")?;
         Ok(())
     }
 

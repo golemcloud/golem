@@ -1,0 +1,67 @@
+# Applications, environments and deployments
+
+An installation is a Golem cluster or single node. An environment is a record in that installation. It belongs to an application, and the application belongs to an account. One installation can hold many environments. An environment called `prod` can live on a staging installation. Environments with the same name on different installations are unrelated.
+
+## Select an environment
+
+In this template block, each key under `environments` is an environment name. Its `server` selects the installation.
+
+```yaml
+environments:
+  local:          # Environment name selected by --local (-L).
+    server: local # Local installation.
+  cloud:          # Environment name selected by --cloud (-C).
+    server: cloud # Golem Cloud installation.
+```
+
+The template uses the same names for both levels because `--local` and `--cloud` select environments named exactly `local` and `cloud` in the manifest. For another installation, configure `server` with a custom `url` and `auth`.
+
+The `environments.<name>` entry in `golem.yaml` supplies CLI configuration: the server, account, component presets and deployment options. The registry environment holds deployment revisions, agents, secrets and the volume catalog. The CLI finds the registry record by application and environment name in the account on the selected installation. A first deploy creates the record if it does not exist.
+
+`golem deploy` accepts only environment names defined in the manifest. Inspection commands such as `golem component list` also accept `<app>/<env>` and `<account>/<app>/<env>`. Use the account email for `<account>`.
+
+The qualified reference identifies the environment, not the installation. For example, `golem --profile local component list -E my-app/local` inspects `my-app` on the local installation. `golem --profile local deploy -E my-app/local --yes` rejects the qualified reference.
+
+## Know what changes independently
+
+Secrets and volume catalog entries are environment state. Use `golem volume` or the REST API to change the catalog without a deploy. With an environment selected from the manifest, all four volume commands can create a missing application or environment. Qualified environment references only look up existing records.
+
+`golem volume update` replaces the full storage target. If you omit `--prefix`, the target uses the bucket root. If you omit `--endpoint`, the update removes the custom endpoint. The command creates an entry revision only when the configuration changes. It can change the bucket, prefix, credential reference or storage provider.
+
+The `auth` field names an environment secret. Use an array of path segments in REST, such as `["aws", "corpus-reader"]`, or use `--auth aws.corpus-reader` in the CLI. The catalog stores and returns the segments exactly as submitted. Changing the spelling to `aws.corpus_reader` changes the reference and creates a revision. Putting back the unchanged configuration from GET leaves the revision unchanged. You can save a reference before the secret exists. Do not supply credentials in this field.
+
+A deployment revision records the component revisions and routes that the environment deploys. A deploy with no change creates no deployment revision. A component revision changes when its code, configuration or provisioning changes.
+
+[Type placements](https://linear.app/golem-cloud/issue/GOL-1620) add the resolved volume entry to the deployed record. A catalog update alone does not retarget an existing placement. A later deployment can record a different entry revision while retaining the same path inside the agent. A *pin* refers to an object version, not to a catalog revision.
+
+An agent stays on its component revision until you update it. Choose `--update-agents` during deploy, `golem component update-agents` for a component, or `golem agent update` for one agent. An agent update creates no deployment revision.
+
+A rollback with `golem deploy --revision` or `golem deploy --version` selects the earlier deployment if its content hash differs from the current one. If the hashes match, the CLI sends no rollback request and leaves the current deployment selected. Agent actions can come from command flags or the environment's CLI settings, such as `cli.reset` or `cli.redeployAgents`. Without those actions, rollback leaves agents on their current component revisions. It does not rewind the volume catalog. [GOL-2130](https://linear.app/golem-cloud/issue/GOL-2130) covers volume name resolution during rollback.
+
+## Follow a deployment timeline
+
+Start with a new local environment and components A, B and C. Do not set any agent actions in the environment or on the deploy commands. The table shows the deployment revision and the component revisions it selects. After each step, run `golem environment list -L` from the application directory. Check the `Deployment Revision` column in the `local` row for this application. Use `golem component list -L` to check the component revisions.
+
+| Step | Command | Deployment revision | Component revisions |
+| --- | --- | --- | --- |
+| First deploy | `golem deploy -L --yes` | 0 | A: 0, B: 0, C: 0 |
+| Change only A's code | `golem deploy -L --yes` | 1 | A: 1, B: 0, C: 0 |
+| Change a deployment route without changing a component | `golem deploy -L --yes` | 2 | A: 1, B: 0, C: 0 |
+| Make no changes | `golem deploy -L --yes` | 2 | A: 1, B: 0, C: 0 |
+| Roll back after updating agents | `golem deploy -L --revision 0 --yes` | 0 | A: 0, B: 0, C: 0 |
+
+For the agent steps, assume A exports `CounterAgent` with a string key. Start two keyed agents at deployment 0:
+
+```sh
+golem agent create -L --keyed 'CounterAgent("first")'
+golem agent create -L --keyed 'CounterAgent("second")'
+```
+
+Both agents stay on component revision 0 through deployment 2. Before the rollback, update them one at a time:
+
+```sh
+golem agent update -L 'CounterAgent("first")' automatic 1 --await
+golem agent update -L 'CounterAgent("second")' automatic 1 --await
+```
+
+Use `golem agent get -L 'CounterAgent("first")'` and the equivalent command for `second` to check the agent revisions. The first update leaves `second` on revision 0. After each update, check the `local` row with `golem environment list -L`. The deployment revision stays at 2. After the rollback both agents stay on revision 1.
