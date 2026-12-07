@@ -1152,6 +1152,56 @@ async fn expired_cache_namespaces_are_swept_with_their_rows(
     );
 }
 
+/// A compare-and-mutate that the compare refuses writes nothing, so it does not move the expiry
+/// of a namespace that holds rows: the namespace still expires at the deadline of its last
+/// write.
+#[test]
+async fn a_refused_compare_and_mutate_keeps_the_expiry_of_its_namespace(
+    _deps: &WorkerExecutorTestDependencies,
+    #[dimension(kvs)] kvs: &Arc<dyn GetKeyValueStorage + Send + Sync>,
+) {
+    let Some((storage, sweep)) = kvs.swept_key_value_storage().await else {
+        return;
+    };
+    let namespace = cas_namespace();
+    for (expected, expiry, applied) in [
+        (None, Duration::ZERO, true),
+        (Some(b"wrong".as_slice()), Duration::from_secs(3600), false),
+    ] {
+        assert_eq!(
+            storage
+                .compare_and_mutate_many(
+                    SVC,
+                    API,
+                    ENTITY,
+                    namespace.clone(),
+                    "guard",
+                    expected,
+                    &[("guard", b"value".as_slice())],
+                    &[],
+                    expiry,
+                )
+                .await
+                .unwrap(),
+            applied
+        );
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    assert_eq!(
+        sweep(now + 1000).await,
+        1,
+        "the refused write did not renew the expiry"
+    );
+    assert_eq!(
+        storage.keys(SVC, API, namespace).await.unwrap(),
+        Vec::<String>::new()
+    );
+}
+
 #[test]
 async fn namespace_routing_rejects_expiry_for_persistent_namespaces(
     _deps: &WorkerExecutorTestDependencies,

@@ -394,14 +394,23 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         self.pool
             .with_tx(svc_name, api_name, move |tx| {
                 async move {
-                    // The expiry row is locked first, as the sweep locks it before the rows.
+                    // The expiry row is locked first, as the sweep locks it before the rows. Its
+                    // deadline changes only when the compare matches, below: a refused write
+                    // writes nothing, so it does not keep the namespace alive.
                     if let Some(expires_at) = expires_at {
                         tx.execute(
                             sqlx::query(
-                                "INSERT INTO kv_namespace_expiry (namespace, expires_at) VALUES ($1, $2) ON CONFLICT (namespace) DO UPDATE SET expires_at = EXCLUDED.expires_at;",
+                                "INSERT INTO kv_namespace_expiry (namespace, expires_at) VALUES ($1, $2) ON CONFLICT (namespace) DO NOTHING;",
                             )
                             .bind(&namespace)
                             .bind(expires_at),
+                        )
+                        .await?;
+                        tx.execute(
+                            sqlx::query(
+                                "SELECT 1 FROM kv_namespace_expiry WHERE namespace = $1 FOR UPDATE;",
+                            )
+                            .bind(&namespace),
                         )
                         .await?;
                     }
@@ -466,6 +475,16 @@ impl KeyValueStorage for PostgresKeyValueStorage {
                                 )
                                 .bind(&namespace)
                                 .bind(&key),
+                            )
+                            .await?;
+                        }
+                        if let Some(expires_at) = expires_at {
+                            tx.execute(
+                                sqlx::query(
+                                    "UPDATE kv_namespace_expiry SET expires_at = $2 WHERE namespace = $1;",
+                                )
+                                .bind(&namespace)
+                                .bind(expires_at),
                             )
                             .await?;
                         }
