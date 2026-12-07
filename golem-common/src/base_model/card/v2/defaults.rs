@@ -30,9 +30,8 @@ const LEADING_GRANTS: [&str; 3] = [
 
 /// The grants of a default card after its secret grants. The card manages no cards and carries
 /// no token permission, because its `agent` grants reach every agent of the environment. It
-/// names its `agent` and `rdbms` verbs, so that it gives no `delete`, `simulate-crash` or
-/// `unanalyzed`.
-const TRAILING_GRANTS: [&str; 20] = [
+/// names its `agent` and `rdbms` verbs, so that it gives no `delete` or `unanalyzed`.
+const TRAILING_GRANTS: [&str; 21] = [
     "agent(?env) @ ?agent : create : *",
     "agent(?env) @ ?agent : invoke : *",
     "agent(?env) @ ?agent : exec : *",
@@ -44,6 +43,7 @@ const TRAILING_GRANTS: [&str; 20] = [
     "agent(?env) @ ?agent : revert : *",
     "agent(?env) @ ?agent : activate-processor : *",
     "agent(?env) @ ?agent : deactivate-processor : *",
+    "agent(?env) @ ?agent : simulate-crash : *",
     "agent(?env) @ ?agent : replay : *",
     "agent(?env) @ ?agent : close-webhook : *",
     "invocation(?env) @ ?agent : cancel : *",

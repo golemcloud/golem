@@ -89,6 +89,7 @@ fn the_agent_default_card_holds_exactly_the_default_grants() {
             "agent(?env) @ ?agent : revert : *",
             "agent(?env) @ ?agent : activate-processor : *",
             "agent(?env) @ ?agent : deactivate-processor : *",
+            "agent(?env) @ ?agent : simulate-crash : *",
             "agent(?env) @ ?agent : replay : *",
             "agent(?env) @ ?agent : close-webhook : *",
             "invocation(?env) @ ?agent : cancel : *",
@@ -148,6 +149,7 @@ fn the_tool_default_card_names_the_tool_and_takes_its_secrets_from_the_binding()
             "agent(?env) @ ?env/pdf : revert : *",
             "agent(?env) @ ?env/pdf : activate-processor : *",
             "agent(?env) @ ?env/pdf : deactivate-processor : *",
+            "agent(?env) @ ?env/pdf : simulate-crash : *",
             "agent(?env) @ ?env/pdf : replay : *",
             "agent(?env) @ ?env/pdf : close-webhook : *",
             "invocation(?env) @ ?env/pdf : cancel : *",
@@ -240,7 +242,7 @@ fn a_secret_path_that_is_not_one_exact_key_fails() {
 }
 
 #[test]
-fn default_cards_manage_nothing_destructive_make_no_tokens_and_prove_no_identity() {
+fn default_cards_delete_nothing_make_no_tokens_and_prove_no_identity() {
     let all = SecretKeyScope::All;
     let cards = [
         agent_card(&[secret_path(&["service", "apiKey"])]),
@@ -249,7 +251,6 @@ fn default_cards_manage_nothing_destructive_make_no_tokens_and_prove_no_identity
     let refused = [
         Verb::Network(NetworkVerb::ProveIdentity),
         Verb::Agent(AgentVerb::Delete),
-        Verb::Agent(AgentVerb::SimulateCrash),
         Verb::Agent(AgentVerb::Limit),
         Verb::Rdbms(RdbmsVerb::Unanalyzed),
     ];
