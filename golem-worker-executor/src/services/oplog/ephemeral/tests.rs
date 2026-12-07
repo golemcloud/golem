@@ -17,11 +17,11 @@ use uuid::Uuid;
 use golem_common::model::InvocationId;
 
 use super::*;
-use crate::services::oplog::ArchiveClaim;
 use crate::services::oplog::multilayer::{
     MultiLayerOplogService, OplogArchiveResult, OplogArchiveService, new_transfer_fiber,
 };
 use crate::services::oplog::primary::PrimaryOplogService;
+use crate::services::oplog::{ArchiveClaim, ScanPage};
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use async_trait::async_trait;
 use golem_common::model::AgentFingerprint;
@@ -228,8 +228,12 @@ impl OplogArchiveService for SingletonArchiveService {
         _: Option<AgentMode>,
         cursor: ScanCursor,
         _: u64,
-    ) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError> {
-        Ok((cursor, Vec::new()))
+    ) -> Result<ScanPage, WorkerExecutorError> {
+        Ok(ScanPage {
+            cursor,
+            agent_ids: Vec::new(),
+            examined_keys: 0,
+        })
     }
     async fn get_last_index(
         &self,

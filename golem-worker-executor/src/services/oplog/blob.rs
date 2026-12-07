@@ -17,7 +17,7 @@ use crate::services::oplog::multilayer::{OplogArchive, OplogArchiveError, OplogA
 use crate::services::oplog::reader::{OplogReadError, OplogReadSource, verify_persisted_entries};
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{
-    ArchiveClaim, CompressedOplogChunk, OplogArchiveService, OplogError, OplogFence,
+    ArchiveClaim, CompressedOplogChunk, OplogArchiveService, OplogError, OplogFence, ScanPage,
 };
 use crate::storage::indexed::{IndexedStorage, IndexedStorageNamespace};
 use async_trait::async_trait;
@@ -239,7 +239,7 @@ impl OplogArchiveService for BlobOplogArchiveService {
         modes: Option<AgentMode>,
         cursor: ScanCursor,
         count: u64,
-    ) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError> {
+    ) -> Result<ScanPage, WorkerExecutorError> {
         discovery::scan_for_type(
             self.blob_storage.as_ref(),
             self.level,

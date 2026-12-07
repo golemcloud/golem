@@ -81,7 +81,7 @@ async fn scan(
     service: &BlobOplogArchiveService,
     environment_id: EnvironmentId,
 ) -> BTreeSet<OwnedAgentId> {
-    let (cursor, agents) = service
+    let page = service
         .scan_for_type(
             &environment_id,
             golem_common::model::type_id::TypeId::try_from(7u32).unwrap(),
@@ -91,8 +91,8 @@ async fn scan(
         )
         .await
         .unwrap();
-    assert!(cursor.is_finished());
-    agents.into_iter().collect()
+    assert!(page.cursor.is_finished());
+    page.agent_ids.into_iter().collect()
 }
 
 async fn observe(service: &BlobOplogArchiveService, agent: &OwnedAgentId) -> Observed {
@@ -335,5 +335,76 @@ async fn a_directory_without_a_published_chunk_holds_no_archive() {
                 BTreeMap::from([(OplogIndex::INITIAL, entry)])
             )
         )
+    );
+}
+
+/// A scan charges the keys that it listed, not the agents that it found: an agent with three
+/// chunks costs three keys. Over all pages, the scan charges each object of the level once.
+#[test]
+async fn a_scan_charges_every_listed_chunk_of_an_agent() {
+    let storage: Arc<dyn BlobStorage + Send + Sync> = Arc::new(InMemoryBlobStorage::new());
+    let service = blob_archive(storage.clone());
+    let environment_id = EnvironmentId::new();
+    let agents = (1..=4)
+        .map(|h| owned_agent_id(environment_id, h))
+        .collect::<BTreeSet<_>>();
+    for agent in &agents {
+        let archive = service.open(agent, MODE, None).await.unwrap();
+        for index in 1..=3 {
+            archive
+                .append(&[(
+                    OplogIndex::from_u64(index),
+                    log_entry(&format!("entry-{index}")),
+                )])
+                .await
+                .unwrap();
+        }
+    }
+    let listed_objects = storage
+        .list_blobs_below(
+            "test",
+            "count",
+            BlobStorageNamespace::CompressedOplog {
+                environment_id,
+                type_tag: 7,
+                agent_mode: MODE,
+                level: 0,
+            },
+            Path::new(""),
+        )
+        .await
+        .unwrap()
+        .len() as u64;
+    assert_eq!(listed_objects, 12, "each agent holds three chunks");
+
+    let mut cursor = ScanCursor::default();
+    let mut pages = Vec::new();
+    loop {
+        let page = service
+            .scan_for_type(
+                &environment_id,
+                golem_common::model::type_id::TypeId::try_from(7u32).unwrap(),
+                Some(MODE),
+                cursor,
+                6,
+            )
+            .await
+            .unwrap();
+        pages.push((page.agent_ids, page.examined_keys));
+        if page.cursor.is_finished() {
+            break;
+        }
+        cursor = page.cursor;
+    }
+
+    let first_page = (pages[0].0.len(), pages[0].1);
+    let found = pages
+        .iter()
+        .flat_map(|(agents, _)| agents.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    let charged = pages.iter().map(|(_, examined)| examined).sum::<u64>();
+    assert_eq!(
+        (first_page, found, charged),
+        ((2, 6), agents, listed_objects)
     );
 }

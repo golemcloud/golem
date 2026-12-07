@@ -281,10 +281,11 @@ async fn drain(
     let mut cursor = ScanCursor::default();
     let mut acc: Vec<OwnedAgentId> = Vec::new();
     loop {
-        let (next_cursor, ids) = service
+        let page = service
             .scan_for_type(environment_id, type_id, modes, cursor, page_size)
             .await
             .unwrap();
+        let (next_cursor, ids) = (page.cursor, page.agent_ids);
         assert!(ids.len() as u64 <= page_size);
         acc.extend(ids);
         if next_cursor.is_finished() {

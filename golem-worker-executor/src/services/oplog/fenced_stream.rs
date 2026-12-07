@@ -14,7 +14,7 @@
 
 use crate::metrics::oplog::record_oplog_storage_retry;
 use crate::services::oplog::{
-    ArchiveClaim, OplogArchiveError, OplogError, OplogFence, PrimaryOplogService,
+    ArchiveClaim, OplogArchiveError, OplogError, OplogFence, PrimaryOplogService, ScanPage,
     decode_scan_cursor, epoch_record_service, epoch_record_verdict, next_scan_cursor,
     record_epoch_verdict, refuse_if_fenced, retry_scan_storage_op,
 };
@@ -618,7 +618,7 @@ pub(crate) async fn scan_type_streams(
     cursor: ScanCursor,
     count: u64,
     meta: impl Fn(AgentMode) -> IndexedStorageMetaNamespace,
-) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError> {
+) -> Result<ScanPage, WorkerExecutorError> {
     let state = decode_scan_cursor(&cursor, modes)?;
     let namespace = meta(state.mode);
     let prefix = OwnedAgentId::type_storage_key_prefix(*environment_id, type_id);
@@ -641,9 +641,10 @@ pub(crate) async fn scan_type_streams(
     )
     .await?;
 
-    let next_cursor = next_scan_cursor(state, modes, next_resume)?;
-    Ok((
-        next_cursor,
-        PrimaryOplogService::owned_agent_ids_of_keys(environment_id, keys),
-    ))
+    // Each key is the stream of one agent.
+    Ok(ScanPage {
+        cursor: next_scan_cursor(state, modes, next_resume)?,
+        examined_keys: keys.len() as u64,
+        agent_ids: PrimaryOplogService::owned_agent_ids_of_keys(environment_id, keys),
+    })
 }

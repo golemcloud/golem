@@ -17,7 +17,7 @@ use crate::services::oplog::multilayer::{
     OplogArchive, OplogArchiveError, OplogArchiveResult, OplogArchiveService,
 };
 use crate::services::oplog::reader::{OplogReadError, OplogReadSource, verify_persisted_entries};
-use crate::services::oplog::{ArchiveClaim, OplogError, OplogFence};
+use crate::services::oplog::{ArchiveClaim, OplogError, OplogFence, ScanPage};
 use crate::storage::indexed::{
     IndexedStorage, IndexedStorageMetaNamespace, IndexedStorageNamespace,
 };
@@ -152,7 +152,7 @@ impl OplogArchiveService for CompressedOplogArchiveService {
         modes: Option<AgentMode>,
         cursor: ScanCursor,
         count: u64,
-    ) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError> {
+    ) -> Result<ScanPage, WorkerExecutorError> {
         let level = self.level;
         scan_type_streams(
             &self.indexed_storage,

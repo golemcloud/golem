@@ -20,7 +20,7 @@
 
 use super::BlobOplogArchiveService;
 use crate::services::oplog::multilayer::{OplogArchiveError, OplogArchiveResult};
-use crate::services::oplog::{decode_scan_cursor, next_scan_cursor};
+use crate::services::oplog::{ScanPage, decode_scan_cursor, next_scan_cursor};
 use crate::storage::indexed::ScanResume;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
@@ -309,7 +309,7 @@ pub async fn scan_for_type(
     modes: Option<AgentMode>,
     cursor: ScanCursor,
     count: u64,
-) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError> {
+) -> Result<ScanPage, WorkerExecutorError> {
     if count == 0 {
         return Err(WorkerExecutorError::invalid_request(
             "Blob oplog scan count must be positive",
@@ -336,6 +336,9 @@ pub async fn scan_for_type(
         level,
     };
     let page_keys = count.min(u64::from(MAX_PAGE_KEYS)) as u32;
+    // The scan charges every key that the listing gave, not one key for each agent. A page of
+    // only directory markers counts as one key, because it still costs a request.
+    let mut examined_keys = 0u64;
     let page = loop {
         let page = storage
             .with("blob_oplog", "scan")
@@ -352,6 +355,7 @@ pub async fn scan_for_type(
                     error => WorkerExecutorError::runtime(error.to_string()),
                 }
             })?;
+        examined_keys += page.blobs.len().max(1) as u64;
         // A page can hold only directory markers. Keep its cursor until a page gives a blob key
         // to record, or the storage reports the end.
         if !page.blobs.is_empty() || page.next_cursor.is_none() {
@@ -390,5 +394,9 @@ pub async fn scan_for_type(
     } else {
         None
     };
-    Ok((next_scan_cursor(state, modes, resume)?, agents))
+    Ok(ScanPage {
+        cursor: next_scan_cursor(state, modes, resume)?,
+        agent_ids: agents,
+        examined_keys,
+    })
 }

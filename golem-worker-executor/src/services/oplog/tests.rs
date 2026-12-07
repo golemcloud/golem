@@ -221,7 +221,7 @@ impl OplogArchiveService for RecordingArchiveService {
         modes: Option<AgentMode>,
         cursor: ScanCursor,
         count: u64,
-    ) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError> {
+    ) -> Result<ScanPage, WorkerExecutorError> {
         self.inner
             .scan_for_type(environment_id, type_id, modes, cursor, count)
             .await
@@ -460,7 +460,7 @@ impl OplogArchiveService for BlockingArchiveService {
         modes: Option<AgentMode>,
         cursor: ScanCursor,
         count: u64,
-    ) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError> {
+    ) -> Result<ScanPage, WorkerExecutorError> {
         self.inner
             .scan_for_type(environment_id, type_id, modes, cursor, count)
             .await

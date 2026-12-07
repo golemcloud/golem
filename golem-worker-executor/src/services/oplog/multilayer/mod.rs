@@ -257,7 +257,7 @@ pub trait OplogArchiveService: Debug + Send + Sync {
         modes: Option<AgentMode>,
         cursor: ScanCursor,
         count: u64,
-    ) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError>;
+    ) -> Result<ScanPage, WorkerExecutorError>;
 
     /// Gets the last stored oplog entry's id in the archive
     async fn get_last_index(

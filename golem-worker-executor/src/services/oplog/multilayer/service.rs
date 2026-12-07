@@ -777,10 +777,13 @@ impl OplogService for MultiLayerOplogService {
                 })
             }
             layer if layer <= self.lower.len().get() => {
-                let (new_cursor, unfiltered_ids) = self.lower[layer - 1]
+                let ScanPage {
+                    cursor: new_cursor,
+                    agent_ids: unfiltered_ids,
+                    examined_keys,
+                } = self.lower[layer - 1]
                     .scan_for_type(environment_id, type_id, modes, cursor.clone(), count)
                     .await?;
-                let examined_keys = unfiltered_ids.len() as u64;
 
                 let agent_ids = self
                     .filter_ids_existing_on_lower_layers(unfiltered_ids, active_mode, layer)

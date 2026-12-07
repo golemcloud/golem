@@ -2147,7 +2147,7 @@ impl OplogArchiveService for Miscounting {
         modes: Option<AgentMode>,
         cursor: golem_common::model::ScanCursor,
         count: u64,
-    ) -> Result<(golem_common::model::ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError> {
+    ) -> Result<crate::services::oplog::ScanPage, WorkerExecutorError> {
         self.inner
             .scan_for_type(environment_id, type_id, modes, cursor, count)
             .await
