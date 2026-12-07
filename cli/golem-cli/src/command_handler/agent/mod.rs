@@ -1219,20 +1219,35 @@ impl AgentCommandHandler {
         let mut end = None;
         let mut had_entries = false;
         loop {
-            let page = self
-                .ctx
-                .golem_clients()
-                .await?
-                .worker
-                .get_agent_log(
-                    &environment_id.0,
-                    &agent_id.0,
-                    self.ctx.http_batch_size(),
-                    cursor.as_ref(),
-                    None,
+            let page = async {
+                anyhow::Ok(
+                    self.ctx
+                        .golem_clients()
+                        .await?
+                        .worker
+                        .get_agent_log(
+                            &environment_id.0,
+                            &agent_id.0,
+                            self.ctx.http_batch_size(),
+                            cursor.as_ref(),
+                            None,
+                        )
+                        .await
+                        .map_service_error()?,
                 )
-                .await
-                .map_service_error()?;
+            }
+            .await;
+            let page = match page {
+                Ok(page) => page,
+                Err(error) => {
+                    // The lines that the earlier pages left open are output that was read, so
+                    // they show before the error.
+                    if !structured {
+                        text.finish();
+                    }
+                    return Err(error);
+                }
+            };
             let end = *end.get_or_insert(page.last_index);
             let (entries, next) = AgentLogEntryView::page_up_to(page.entries, page.next, end);
             for entry in entries {
