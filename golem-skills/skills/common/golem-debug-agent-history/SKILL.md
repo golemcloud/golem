@@ -123,6 +123,12 @@ Find every control and update request, with who requested it (`requester.origina
 golem agent oplog <AGENT_ID> --query "requester:/.+/"
 ```
 
+Find entries by their metadata only: `entry-type` matches the type of the entry and `function-name` the host function of a `Start` entry, so a payload value with the same text does not match (write a `/` in a regular expression as `\/`):
+```shell
+golem agent oplog <AGENT_ID> --query 'entry-type:/^(Control|Revert)$/'
+golem agent oplog <AGENT_ID> --query 'function-name:/^http::client::send$/'
+```
+
 Read a search page by page, passing back the `cursor` of each page until a page has none:
 ```shell
 golem --format json agent oplog <AGENT_ID> --query "error" --page

@@ -61,29 +61,36 @@ const CALLS: &[&str] = &[
     "http::client::send",
 ];
 
-/// The entry kinds that a timeline shows, as the oplog query spells them.
+/// The entry types that a timeline shows.
 const KINDS: &[&str] = &[
-    "pending-agent-invocation",
-    "agent-invocation-started",
-    "agent-invocation-returned",
-    "agent-invocation-finished",
-    "agent-invocation-failed",
-    "agent-invocation-settled",
-    "cancel-invocation",
-    "error",
-    "control",
-    "pending-update",
-    "revert",
-    "activate-plugin",
-    "deactivate-plugin",
+    "PendingAgentInvocation",
+    "AgentInvocationStarted",
+    "AgentInvocationReturned",
+    "AgentInvocationFinished",
+    "AgentInvocationFailed",
+    "AgentInvocationSettled",
+    "CancelPendingInvocation",
+    "Error",
+    "Control",
+    "PendingUpdate",
+    "Revert",
+    "ActivatePlugin",
+    "DeactivatePlugin",
 ];
 
-/// The oplog query of a timeline: one regular expression that matches exactly the kind names in
-/// [`KINDS`] and the function names in [`WAITS`] and [`CALLS`]. An entry that only quotes one of
-/// these strings also matches; [`classify`] leaves it out.
+/// The oplog query of a timeline: the entries whose type is in [`KINDS`], and the `Start` entries
+/// whose function is in [`WAITS`] or [`CALLS`]. A custom durable function with one of these names
+/// also matches.
 pub fn timeline_query() -> String {
-    let names = KINDS.iter().chain(WAITS).chain(CALLS).copied();
-    format!("/^({})$/", names.collect::<Vec<_>>().join("|"))
+    let exactly = |names: &mut dyn Iterator<Item = &&str>| {
+        let names = names.map(|name| name.replace('/', "\\/"));
+        format!("/^({})$/", names.collect::<Vec<_>>().join("|"))
+    };
+    format!(
+        "entry-type:{} OR function-name:{}",
+        exactly(&mut KINDS.iter()),
+        exactly(&mut WAITS.iter().chain(CALLS))
+    )
 }
 
 /// One page of a timeline.
@@ -888,7 +895,8 @@ mod tests {
     }
 
     /// The query of a timeline selects every entry that a timeline shows, and not a call of
-    /// another function whose name contains a shown one.
+    /// another function whose name contains a shown one, nor an entry that only quotes a shown
+    /// name.
     #[test]
     fn the_query_selects_the_shown_entries() {
         let query = CompiledQuery::parse(&timeline_query()).unwrap();
@@ -903,7 +911,22 @@ mod tests {
         for entry in &shown {
             assert!(entry.matches(&query), "{entry:?}");
         }
-        let hidden = start(7, "golem::api::get_promise_result_of_other", Some(1)).1;
-        assert!(!hidden.matches(&query));
+        let log = |message: &str| {
+            PublicOplogEntry::Log(LogParams {
+                timestamp: timestamp(7),
+                level: LogLevel::Info,
+                context: String::new(),
+                message: message.to_string(),
+                trace_context: None,
+            })
+        };
+        let hidden = [
+            start(7, "golem::api::get_promise_result_of_other", Some(1)).1,
+            log("golem::api::get_promise_result"),
+            log("control"),
+        ];
+        for entry in &hidden {
+            assert!(!entry.matches(&query), "{entry:?}");
+        }
     }
 }
