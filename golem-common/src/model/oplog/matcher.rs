@@ -127,6 +127,15 @@ impl PublicOplogEntry {
     }
 
     fn matches_leaf_query(&self, query_path: &[String], query: &LeafQuery) -> bool {
+        // These fields match the metadata of the entry and nothing else, so that a payload field
+        // or a span attribute with the same name cannot match.
+        match query_path {
+            [field] if field == "entry-type" => return query.matches(self.entry_type()),
+            [field] if field == "function-name" => {
+                return matches!(self, PublicOplogEntry::Start(params) if query.matches(&params.function_name));
+            }
+            _ => {}
+        }
         match self {
             PublicOplogEntry::Create(_params) => {
                 Self::string_match("create", &[], query_path, query)

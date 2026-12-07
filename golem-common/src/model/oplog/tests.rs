@@ -1463,6 +1463,68 @@ fn matcher_matches_variant_payload_under_case_path() {
     assert!(entry.matches(&CompiledQuery::parse("request.some:42").unwrap()));
 }
 
+/// The fields `entry-type` and `function-name` match only the type of the entry and the function
+/// name of a `Start`, also when a payload has a field with the same name. A search without a
+/// field still matches the payload.
+#[test]
+fn entry_type_and_function_name_match_only_the_entry_metadata() {
+    let start = |function_name: &str| {
+        PublicOplogEntry::Start(StartParams {
+            timestamp: Timestamp::now_utc().rounded(),
+            parent_start_index: None,
+            function_name: function_name.to_string(),
+            invocation_id: None,
+            observational_owner: None,
+            request: Some(typed(
+                SchemaType::record(vec![nf("url", SchemaType::string())]),
+                SchemaValue::Record {
+                    fields: vec![SchemaValue::String("golem::api::get_promise_result".into())],
+                },
+            )),
+            durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
+            span_started: None,
+            denial: None,
+        })
+    };
+    let frame = PublicOplogEntry::HostStreamFrame(
+        crate::model::oplog::public_oplog_entry::HostStreamFrameParams {
+            timestamp: Timestamp::now_utc().rounded(),
+            parent_start_index: OplogIndex::from_u64(2),
+            kind: crate::model::oplog::HostStreamKind::P3HttpRequestBody,
+            payload: typed(
+                SchemaType::record(vec![
+                    nf("entry-type", SchemaType::string()),
+                    nf("function-name", SchemaType::string()),
+                ]),
+                SchemaValue::Record {
+                    fields: vec![
+                        SchemaValue::String("Start".into()),
+                        SchemaValue::String("http::client::send".into()),
+                    ],
+                },
+            ),
+        },
+    );
+    let send = start("http::client::send");
+    let matches = |entry: &PublicOplogEntry, query: &str| {
+        entry.matches(&CompiledQuery::parse(query).unwrap())
+    };
+
+    assert!(matches(&send, "entry-type:/^Start$/"));
+    assert!(matches(&send, "function-name:/^http::client::send$/"));
+    assert!(matches(&send, "function-name:client"));
+    assert!(!matches(&send, "entry-type:/^End$/"));
+    assert!(!matches(
+        &send,
+        "function-name:/^golem::api::get_promise_result$/"
+    ));
+    assert!(matches(&send, "\"golem::api::get_promise_result\""));
+    assert!(matches(&frame, "entry-type:/^HostStreamFrame$/"));
+    assert!(!matches(&frame, "entry-type:/^Start$/"));
+    assert!(!matches(&frame, "function-name:/^http::client::send$/"));
+    assert!(matches(&frame, "\"http::client::send\""));
+}
+
 #[test]
 fn secret_disguise_payloads_preserve_identity_and_recorded_holder() {
     use crate::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInRef};
