@@ -443,39 +443,53 @@ impl Agent {
         executor: &TestWorkerExecutor,
         operation: Operation,
     ) -> anyhow::Result<(OplogIndex, String)> {
-        let before = self.records(executor).await?.snapshots.len();
         self.apply_all(executor, &[operation]).await?;
-        // The snapshot record of the operation comes after the invocation ends, so the wait
-        // looks only at the records that the oplog did not hold before the operation.
-        let name = poll_some(
+        // The snapshot record of an invocation comes after the invocation returns, but before the
+        // next invocation starts. Thus the record of the operation comes after the start of the
+        // operation, the newest method invocation, and the record of the operation before it
+        // does not.
+        poll_some(
             SNAPSHOT_TIMEOUT,
             "a confirmed snapshot of the operation",
             || async {
-                let records = self.records(executor).await?;
-                Ok(records
-                    .snapshots
-                    .get(before..)
-                    .and_then(|newer| newer.iter().rev().flatten().next())
-                    .filter(|name| records.is_confirmed(name))
-                    .map(|name| name.to_string()))
+                let oplog = executor
+                    .get_oplog(&self.worker_id, OplogIndex::INITIAL)
+                    .await?;
+                let started = oplog
+                    .iter()
+                    .rposition(|entry| {
+                        matches!(
+                            &entry.entry,
+                            PublicOplogEntry::AgentInvocationStarted(start)
+                                if matches!(
+                                    start.invocation,
+                                    PublicAgentInvocation::AgentMethodInvocation(_)
+                                )
+                        )
+                    })
+                    .ok_or_else(|| anyhow!("the oplog has no start of the operation"))?;
+                let record = oplog[started..]
+                    .iter()
+                    .rev()
+                    .find_map(|entry| match &entry.entry {
+                        PublicOplogEntry::Snapshot(snapshot) => snapshot
+                            .filesystem_snapshot
+                            .clone()
+                            .map(|name| (entry.oplog_index, name)),
+                        _ => None,
+                    });
+                Ok(record.filter(|(_, name)| {
+                    oplog.iter().any(|entry| {
+                        matches!(
+                            &entry.entry,
+                            PublicOplogEntry::SnapshotConfirmed(confirmed)
+                                if confirmed.filesystem_snapshot == *name
+                        )
+                    })
+                }))
             },
         )
-        .await?;
-        let oplog = executor
-            .get_oplog(&self.worker_id, OplogIndex::INITIAL)
-            .await?;
-        oplog
-            .iter()
-            .rev()
-            .find_map(|entry| match &entry.entry {
-                PublicOplogEntry::Snapshot(snapshot)
-                    if snapshot.filesystem_snapshot.as_ref() == Some(&name) =>
-                {
-                    Some((entry.oplog_index, name.clone()))
-                }
-                _ => None,
-            })
-            .ok_or_else(|| anyhow!("no snapshot record has the name {name}"))
+        .await
     }
 
     /// Stops the agent, starts it again and gives the kinds of the oplog entries that the start
