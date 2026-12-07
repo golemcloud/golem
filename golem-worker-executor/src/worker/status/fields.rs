@@ -658,6 +658,7 @@ pub(super) fn calculate_invocation_results(
     requests: InvocationRequests,
     deleted_regions: &DeletedRegions,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
+    invocations_since_snapshot: &mut u64,
 ) -> (InvocationResultMembership, InvocationRequests, RunningAfter) {
     let mut invocation_results = invocation_results;
     let revert_count = entries
@@ -671,6 +672,15 @@ pub(super) fn calculate_invocation_results(
     );
     let mut requests = requests;
 
+    let last_snapshot = entries.iter().rev().find_map(|(index, entry)| {
+        (matches!(entry, OplogEntry::Snapshot { .. })
+            && !deleted_regions.is_in_deleted_region(*index))
+        .then_some(*index)
+    });
+    if last_snapshot.is_some() {
+        *invocations_since_snapshot = 0;
+    }
+
     let running_after =
         fold_invocation_result_entries(&mut requests, deleted_regions, entries, |key, position| {
             // A withdrawal never replaces a result the membership holds. A key that only the
@@ -679,6 +689,34 @@ pub(super) fn calculate_invocation_results(
             // answer a miss from them.
             if position.end == InvocationEnd::Cancelled && invocation_results.contains_key(key) {
                 return;
+            }
+            // Count only completions accepted by the result fold. In particular, a rejection
+            // after a user cancellation is not another completed invocation.
+            if last_snapshot.is_none_or(|snapshot| position.terminal > snapshot)
+                && matches!(
+                    position.end,
+                    InvocationEnd::Completed | InvocationEnd::Failed
+                )
+                && matches!(
+                    entries.get(&position.terminal),
+                    Some(
+                        OplogEntry::AgentInvocationFinished { .. }
+                            | OplogEntry::AgentInvocationFailed {
+                                entity_parent_start_index: None,
+                                ..
+                            }
+                            | OplogEntry::Error {
+                                kind: OplogErrorKind::Invocation,
+                                invocation_id: Some(_),
+                                entity_parent_start_index: None,
+                                error: AgentError::InvalidRequest(_)
+                                    | AgentError::PermissionDenied(_),
+                                ..
+                            }
+                    )
+                )
+            {
+                *invocations_since_snapshot = invocations_since_snapshot.saturating_add(1);
             }
             // A rejection `Error` names its cancelled request only when the cancellation was
             // folded with it; otherwise the earlier fold has recorded the request.
