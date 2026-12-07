@@ -1142,6 +1142,7 @@ pub async fn in_task_retry_loop<Ctx, T, E, C, Op, Fut, ISF, ISFut>(
     mut task_ctx: TaskRetryContext<Ctx>,
     classify: C,
     floor: impl Fn(&E) -> Duration,
+    describe: impl Fn(&E, &mut RetryProperties),
     mut operation: Op,
     interrupt_signal_factory: ISF,
 ) -> Result<T, E>
@@ -1167,6 +1168,7 @@ where
 
                 let mut retry_properties = task_ctx.retry_properties.clone();
                 retry_properties.set("error-type", PredicateValue::Text("transient".to_string()));
+                describe(&err, &mut retry_properties);
 
                 retry_state.raise_next_delay_to(floor(&err));
                 let decision = retry_state
