@@ -449,14 +449,16 @@ async fn mcp_serve_reads_return_the_cli_json() {
     invoke(&ctx, "local", agent).await;
 
     let invocations = cli_json(&ctx, &["invocation", cmd::LIST, "--agent", agent]).await;
-    let invocation_id = invocations[0]["invocations"]
+    let increments = invocations[0]["invocations"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|invocation| invocation["operation"] == "increment")
-        .expect("the counter has an increment invocation")["invocationId"]
-        .as_str()
-        .unwrap();
+        .filter(|invocation| invocation["operation"] == "increment")
+        .map(|invocation| invocation["invocationId"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    let [invocation_id, other_increment] = increments[..] else {
+        panic!("the counter has two increment invocations: {increments:?}");
+    };
 
     let client = mcp_client(&ctx, &["-E", "local"]).await;
     let reads = [
@@ -494,6 +496,16 @@ async fn mcp_serve_reads_return_the_cli_json() {
             "invocation timeline",
             json!({"invocation_id": invocation_id}),
             vec!["invocation", "timeline", invocation_id],
+        ),
+        (
+            "agent diff",
+            json!({"a": agent, "b": agent}),
+            vec![cmd::AGENT, "diff", agent, agent],
+        ),
+        (
+            "invocation diff",
+            json!({"a": invocation_id, "b": other_increment}),
+            vec!["invocation", "diff", invocation_id, other_increment],
         ),
     ];
     let covered = reads
