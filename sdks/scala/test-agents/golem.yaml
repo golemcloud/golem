@@ -5,6 +5,12 @@ environments:
   local:
     server: local
 
+secretDefaults:
+  local:
+    apiKey: test-api-key
+    db:
+      password: test-password
+
 includes:
 - ../scala-js-template.yaml
 

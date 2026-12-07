@@ -218,7 +218,7 @@ the CLI rather than checking them into the manifest.
 - Regular fields are field Effects; secret fields provide a `.get` Effect that yields a redacted
   value.
 - Secret paths retain TypeScript camelCase and are scoped per environment, not per agent instance.
-- A missing required secret prevents the agent from being created successfully.
+- Deployment rejects a missing required secret unless a matching default initializes it. An existing secret without a value can still fail at agent startup.
 - Keep versions of `effect` and `@golemcloud/effect-golem` aligned with the generated project.
 - If the agent also needs detailed non-secret config guidance, use `golem-add-config-effect`.
 - Run `golem build` after changing config schemas or agent definitions.

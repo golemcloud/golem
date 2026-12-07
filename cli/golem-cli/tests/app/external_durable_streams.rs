@@ -498,6 +498,13 @@ async fn agent_list_pages_cross_the_components_of_an_application() {
         environments:
           local:
             server: local
+        secretDefaults:
+          local:
+            bearer: fixture
+            secret: fixture
+            complex_secret: {{foo: fixture, bar: 1}}
+            nested: {{nested_secret: 42}}
+            secret_path: fixture
         components:
           golem-it:external-durable-streams:
             componentWasm: external-durable-streams.wasm
@@ -693,6 +700,13 @@ async fn external_durable_streams_golem_gateway_e2e() {
         environments:
           local:
             server: local
+        secretDefaults:
+          local:
+            bearer: fixture
+            secret: fixture
+            complex_secret: {{foo: fixture, bar: 1}}
+            nested: {{nested_secret: 42}}
+            secret_path: fixture
         components:
           golem-it:external-durable-streams:
             componentWasm: external-durable-streams.wasm
@@ -958,6 +972,9 @@ async fn external_durable_streams_reference_server_e2e() {
         environments:
           local:
             server: local
+        secretDefaults:
+          local:
+            bearer: fixture
         components:
           golem-it:external-durable-streams:
             componentWasm: external-durable-streams.wasm
