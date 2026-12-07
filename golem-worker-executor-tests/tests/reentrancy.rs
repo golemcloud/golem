@@ -1068,3 +1068,83 @@ async fn a_constructor_self_await_is_refused_and_its_self_call_runs_after_it(
     drop(executor);
     Ok(())
 }
+
+/// Serial A awaits non-serial B, and B reads `peek` on A. A read of the same key that an earlier
+/// call on B queued on A cannot run until A's invocation returns, so the read from A's call tree
+/// does not join it: it is refused with `reentrant-call`, and the queued read runs after A's
+/// invocation.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_read_from_the_call_tree_does_not_join_a_queued_read_of_the_same_key(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let a = HopAgent::start(&executor, &component, &context, "a", false).await?;
+    let b = HopAgent::start(&executor, &component, &context, "b", true).await?;
+    let release = create_release(&executor, &component, &a).await?;
+
+    let via_key = IdempotencyKey::fresh();
+    let via_params = || data_value!(b.name.clone(), Some(release.clone()));
+    executor
+        .invoke_agent_with_key(&component, &a.key, &via_key, "peek_via", via_params())
+        .await?;
+    eventually(
+        "A runs peek_via",
+        || started(&executor, &a, "peek_via"),
+        |starts| *starts == 1,
+    )
+    .await?;
+    let queued_key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &b.key,
+            &queued_key,
+            "peek_on",
+            data_value!(a.name.clone()),
+        )
+        .await?;
+    eventually(
+        "the first read is queued on A",
+        || pending(&executor, &a, "peek"),
+        |count| *count == 1,
+    )
+    .await?;
+    executor
+        .complete_promise(&component.environment_id, &release, vec![1])
+        .await?;
+
+    let via: String = executor
+        .invoke_and_await_agent_with_key(&component, &a.key, &via_key, "peek_via", via_params())
+        .await?
+        .into_typed()?;
+    assert_eq!(via, "err:reentrant-call");
+    let queued: String = executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &b.key,
+            &queued_key,
+            "peek_on",
+            data_value!(a.name.clone()),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(queued, "ok:0");
+    assert_eq!(
+        started(&executor, &a, "peek").await?,
+        1,
+        "only the queued read runs on A"
+    );
+
+    drop(executor);
+    Ok(())
+}
