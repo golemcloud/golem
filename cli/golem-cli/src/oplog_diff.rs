@@ -34,7 +34,6 @@
 //! next oplog pages until the call ends. Each page reads both operands, so a page needs `oplog :
 //! read` on both.
 
-use crate::error::service::MapServiceError;
 use crate::timeline::{
     Anchors, Owner, PageStart, call_start, operation, owner, read_entry, read_page,
 };
@@ -42,7 +41,7 @@ use anyhow::bail;
 use golem_client::api::WorkerClient;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{
-    OplogCursor, OplogIndex, PublicAgentInvocationResult, PublicOplogEntry, PublicOplogPageEntry,
+    OplogCursor, OplogIndex, PublicAgentInvocationResult, PublicOplogEntry,
 };
 use golem_common::model::{AgentId, InvocationId};
 use golem_common::schema::TypedSchemaValue;
@@ -403,38 +402,82 @@ fn align(cursor: DiffCursor, a: OperandPage, b: OperandPage) -> DiffPage {
     }
 }
 
+/// What a diff reads of the oplog of an operand.
+trait OplogReads {
+    /// One page of at most `count` entries of the oplog of `operand` at `start`, of the oplog
+    /// query `query` when it is given, each entry in full, and the cursor of the next page when
+    /// the oplog has entries after the page.
+    async fn page(
+        &mut self,
+        operand: &DiffOperand,
+        start: &PageStart,
+        query: Option<&str>,
+        count: u64,
+    ) -> anyhow::Result<(Vec<(OplogIndex, PublicOplogEntry)>, Option<OplogCursor>)>;
+
+    /// The entry of the oplog of `operand` at `index` in full: `None` when the entry is below the
+    /// retained start of the oplog.
+    async fn entry(
+        &mut self,
+        operand: &DiffOperand,
+        index: OplogIndex,
+    ) -> anyhow::Result<Option<PublicOplogEntry>>;
+}
+
+/// The oplog reads of a diff through the worker service.
+struct ClientReads<'a, C>(&'a C);
+
+impl<C: WorkerClient> OplogReads for ClientReads<'_, C> {
+    async fn page(
+        &mut self,
+        operand: &DiffOperand,
+        start: &PageStart,
+        query: Option<&str>,
+        count: u64,
+    ) -> anyhow::Result<(Vec<(OplogIndex, PublicOplogEntry)>, Option<OplogCursor>)> {
+        let mut entries = Vec::new();
+        let next = read_page(
+            self.0,
+            &operand.environment_id,
+            &operand.agent_id,
+            start,
+            query,
+            count,
+            |index, entry| entries.push((index, entry.clone())),
+        )
+        .await?;
+        Ok((entries, next))
+    }
+
+    async fn entry(
+        &mut self,
+        operand: &DiffOperand,
+        index: OplogIndex,
+    ) -> anyhow::Result<Option<PublicOplogEntry>> {
+        read_entry(self.0, &operand.environment_id, &operand.agent_id, index).await
+    }
+}
+
 /// Where the items of `operand` start: the retained start of an agent's oplog, or the first
 /// entry that names the invocation. An item of an invocation never comes before the first entry
 /// that names it, which the oplog query finds.
 async fn first_start(
-    client: &impl WorkerClient,
+    reads: &mut impl OplogReads,
     operand: &DiffOperand,
 ) -> anyhow::Result<PageStart> {
     let Some(invocation) = operand.invocation else {
         return Ok(PageStart::RetainedStart);
     };
-    let page = client
-        .get_oplog(
-            &operand.environment_id.0,
-            &operand.agent_id.0,
-            None,
-            1,
-            None,
+    let (entries, next) = reads
+        .page(
+            operand,
+            &PageStart::RetainedStart,
             Some(&invocation_query(invocation)),
-            None,
-            None,
-            None,
-            None,
-            None,
+            1,
         )
-        .await
-        .map_service_error()?;
-    let first = page.entries.first().map(|entry| match entry {
-        PublicOplogPageEntry::Included(entry) => entry.oplog_index,
-        PublicOplogPageEntry::Omitted(omitted) => omitted.oplog_index,
-    });
-    match (first, page.next) {
-        (Some(index), _) => Ok(PageStart::From(index)),
+        .await?;
+    match (entries.first(), next) {
+        (Some((index, _)), _) => Ok(PageStart::From(*index)),
         // The search ended at its scan budget before a match: no entry before the cursor names
         // the invocation.
         (None, Some(next)) => Ok(PageStart::From(OplogIndex::from_u64(next.next_oplog_index))),
@@ -481,42 +524,26 @@ async fn look_ahead(
 /// Reads the items of `operand` that start on the oplog page at `at`, and the entries that end
 /// the calls among them after the item `at.skip`.
 async fn read_operand(
-    client: &impl WorkerClient,
+    reads: &mut impl OplogReads,
     operand: &DiffOperand,
     at: &OperandPosition,
     count: u64,
 ) -> anyhow::Result<OperandPage> {
-    let (environment_id, agent_id) = (&operand.environment_id, &operand.agent_id);
     let mut entries = OperandEntries::default();
-    let next = read_page(
-        client,
-        environment_id,
-        agent_id,
-        &at.start,
-        None,
-        count,
-        |index, entry| entries.add(index, entry),
-    )
-    .await?;
+    let (page, next) = reads.page(operand, &at.start, None, count).await?;
+    for (index, entry) in &page {
+        entries.add(*index, entry);
+    }
     let mut entries = entries
         .of(operand.invocation, async |index| {
-            read_entry(client, environment_id, agent_id, index).await
+            reads.entry(operand, index).await
         })
         .await?;
     let skip = (at.skip as usize).min(entries.len());
     look_ahead(&mut entries[skip..], next.clone(), async |cursor| {
-        let mut page = Vec::new();
-        let next = read_page(
-            client,
-            environment_id,
-            agent_id,
-            &PageStart::Cursor(cursor),
-            None,
-            count,
-            |index, entry| page.push((index, entry.clone())),
-        )
-        .await?;
-        Ok((page, next))
+        reads
+            .page(operand, &PageStart::Cursor(cursor), None, count)
+            .await
     })
     .await?;
     Ok(OperandPage { entries, next })
@@ -531,23 +558,33 @@ pub async fn read_diff_page(
     cursor: Option<&DiffCursor>,
     count: u64,
 ) -> anyhow::Result<DiffPage> {
+    diff_page(&mut ClientReads(client), a, b, cursor, count).await
+}
+
+async fn diff_page(
+    reads: &mut impl OplogReads,
+    a: &DiffOperand,
+    b: &DiffOperand,
+    cursor: Option<&DiffCursor>,
+    count: u64,
+) -> anyhow::Result<DiffPage> {
     let cursor = match cursor {
         Some(cursor) => cursor.clone(),
         None => DiffCursor {
             position: 0,
             common: 0,
             a: OperandPosition {
-                start: first_start(client, a).await?,
+                start: first_start(reads, a).await?,
                 skip: 0,
             },
             b: OperandPosition {
-                start: first_start(client, b).await?,
+                start: first_start(reads, b).await?,
                 skip: 0,
             },
         },
     };
-    let a_page = read_operand(client, a, &cursor.a, count).await?;
-    let b_page = read_operand(client, b, &cursor.b, count).await?;
+    let a_page = read_operand(reads, a, &cursor.a, count).await?;
+    let b_page = read_operand(reads, b, &cursor.b, count).await?;
     Ok(align(cursor, a_page, b_page))
 }
 
