@@ -234,6 +234,9 @@ async fn start_chaos_post_server(fail_count: usize) -> ChaosPostServer {
                     let mut buf = [0u8; 8192];
                     let mut accumulated: Vec<u8> = Vec::new();
                     let mut requests_on_this_conn = 0usize;
+                    // Headers of the last request answered with 500, whose body the
+                    // server left unread at the front of `accumulated`.
+                    let mut undrained_headers: Option<Vec<u8>> = None;
 
                     loop {
                         // Read more bytes from the socket (or whatever's leftover from
@@ -244,6 +247,17 @@ async fn start_chaos_post_server(fail_count: usize) -> ChaosPostServer {
                             Err(_) => return,
                         };
                         accumulated.extend_from_slice(&buf[..n]);
+
+                        // The unread body of the previous request can arrive after its
+                        // 500 response; on its own it is not a request. Only bytes after
+                        // its end are a new request on this connection, which a server
+                        // that did not drain the body parses as garbage.
+                        if let Some(headers) = &undrained_headers {
+                            match request_body_len(headers, &accumulated) {
+                                Some(body_len) if accumulated.len() > body_len => {}
+                                _ => continue,
+                            }
+                        }
 
                         // Find the end-of-headers marker.
                         let header_end = match find_double_crlf(&accumulated) {
@@ -305,16 +319,20 @@ async fn start_chaos_post_server(fail_count: usize) -> ChaosPostServer {
                             // Discard the consumed headers; *leave* the body bytes
                             // sitting in `accumulated` (that's the bug-trigger
                             // condition — the body was never drained).
+                            undrained_headers = Some(accumulated[..header_end].to_vec());
                             accumulated.drain(..header_end + 4);
                             // Loop and wait for more bytes (the resend) on the same
                             // keep-alive connection.
                         } else {
                             tracing::info!(attempt, "chaos-post server: success path 200");
                             // Drain the request body before responding.
-                            let content_length =
-                                content_length(&accumulated[..header_end]).unwrap_or(0);
                             let body_start = header_end + 4;
-                            while accumulated.len() < body_start + content_length {
+                            while request_body_len(
+                                &accumulated[..header_end],
+                                &accumulated[body_start..],
+                            )
+                            .is_none()
+                            {
                                 let n = match socket.read(&mut buf).await {
                                     Ok(0) => break,
                                     Ok(n) => n,
@@ -352,17 +370,49 @@ fn find_double_crlf(data: &[u8]) -> Option<usize> {
     data.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn content_length(headers_raw: &[u8]) -> Option<usize> {
+fn header_value(headers_raw: &[u8], name: &str) -> Option<String> {
     let s = std::str::from_utf8(headers_raw).ok()?;
-    for line in s.split("\r\n") {
-        let lower = line.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("content-length:")
-            && let Ok(n) = rest.trim().parse::<usize>()
-        {
-            return Some(n);
+    s.split("\r\n").find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_string())
+    })
+}
+
+/// The length of the request body at the start of `data`, framed as the request `headers_raw`
+/// declare (`Content-Length` or chunked), or `None` while the body is incomplete.
+fn request_body_len(headers_raw: &[u8], data: &[u8]) -> Option<usize> {
+    if let Some(len) =
+        header_value(headers_raw, "content-length").and_then(|value| value.parse::<usize>().ok())
+    {
+        return (data.len() >= len).then_some(len);
+    }
+    if !header_value(headers_raw, "transfer-encoding")
+        .is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
+    {
+        return Some(0);
+    }
+    let mut pos = 0;
+    loop {
+        let line_end = pos + data[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&data[pos..line_end]).ok()?;
+        let size = usize::from_str_radix(size_line.split(';').next()?.trim(), 16).ok()?;
+        pos = line_end + 2;
+        if size == 0 {
+            // The last chunk is followed by optional trailers and an empty line.
+            let rest = &data[pos..];
+            return if rest.starts_with(b"\r\n") {
+                Some(pos + 2)
+            } else {
+                find_double_crlf(rest).map(|idx| pos + idx + 4)
+            };
+        }
+        pos += size + 2;
+        if data.len() < pos {
+            return None;
         }
     }
-    None
 }
 
 /// Reproducer for the "V2" manifest-only HTTP 5xx retry path when the
