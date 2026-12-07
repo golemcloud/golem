@@ -114,9 +114,13 @@ The read stops at the end of the oplog when it started; use `agent stream` to fo
 
 A page can end early when the server's scan budget ends the read, so a page with a `cursor` can have fewer entries, or none. Keep reading until a page has no `cursor`.
 
+### Text Output
+
+The text output shows the recorded output as `agent stream` shows it. It joins the writes of an invocation to stdout, and to stderr, into lines, and shows each line with the invocation that wrote it. A line shows when a write ends it, so it can show after output that the agent wrote later. A line that no write ends shows before an omitted entry and at the end of the read. With `--page`, the command joins only the writes of the page.
+
 ### Structured Output
 
-Without `--page`, the command emits one `agent.log` document per recorded write or log record. Each document has `oplogIndex`, `timestamp`, `kind` (`stdout`, `stderr`, `log`, or `omitted`), `level`, `context`, `message`, and `invocationId` when an invocation wrote the entry. With `--page`, it emits one `agent.log-page` document with `entries` (the `agent.log` documents of the page) and, when more output follows, `cursor`.
+Without `--page`, the command emits one `agent.log` document per recorded write or log record, in the order the agent wrote them. Each document has `oplogIndex`, `timestamp`, `kind` (`stdout`, `stderr`, `log`, or `omitted`), `level`, `context`, `message`, and `invocationId` when an invocation wrote the entry. With `--page`, it emits one `agent.log-page` document with `entries` (the `agent.log` documents of the page) and, when more output follows, `cursor`.
 
 An entry that is too large for a page has `kind: "omitted"`, its `oplogIndex` and its `size`. Read it in full with `golem agent oplog <AGENT_ID> --from <oplogIndex>`, which needs the permission to read the oplog.
 
