@@ -148,13 +148,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .get(&environment_id, type_id, filter)
             .await?;
 
-        let mut result = Vec::new();
-        for worker_metadata in workers {
-            let worker_metadata = self.with_expected_requests(worker_metadata).await;
-            result.push(Self::create_proto_metadata(worker_metadata, None)?);
-        }
-
-        Ok(result)
+        workers
+            .into_iter()
+            .map(|metadata| Self::create_proto_metadata(metadata, None))
+            .collect()
     }
 
     pub(super) async fn get_workers_metadata_internal(

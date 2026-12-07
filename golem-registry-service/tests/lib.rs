@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
+use std::sync::Once;
 use test_r::{sequential_suite, test_dep};
 
 pub mod builtin_tools;
@@ -27,12 +28,18 @@ sequential_suite!(repo);
 #[derive(Debug)]
 pub struct Tracing;
 
+// The global subscriber can be installed only once per process, and a retry of a failed test
+// creates its dependencies again in the same process.
+static TRACING_INIT: Once = Once::new();
+
 impl Tracing {
     pub fn init() -> Self {
-        init_tracing_with_default_debug_env_filter(
-            &TracingConfig::test_pretty_without_time("registry-service-integ-tests")
-                .with_env_overrides(),
-        );
+        TRACING_INIT.call_once(|| {
+            init_tracing_with_default_debug_env_filter(
+                &TracingConfig::test_pretty_without_time("registry-service-integ-tests")
+                    .with_env_overrides(),
+            );
+        });
         Self
     }
 }

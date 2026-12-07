@@ -37,6 +37,7 @@ use golem_common::schema::FromSchema;
 #[cfg(test)]
 use golem_common::schema::{SchemaGraph, SchemaType};
 use golem_common::{agent_key, data_value};
+use golem_test_framework::benchmark::languages::Sdk;
 use golem_test_framework::benchmark::storage_metrics::{
     StorageMetricsClient, StorageOperation, StorageSnapshot,
 };
@@ -63,7 +64,7 @@ pub type StreamingRpcRecovery = StreamingRecovery<1>;
 pub type StreamingRpcRecoverySiblings = StreamingRecovery<2>;
 pub type StreamingRpcRecoveryNested = StreamingRecovery<3>;
 
-pub struct StreamingRecovery<const CASE: u8> {
+pub struct StreamingRecovery<const CASE: u8, const SDK: usize = 0> {
     config: RunConfig,
 }
 
@@ -89,8 +90,8 @@ pub struct RecoveryIteration {
     baseline: Option<StorageSnapshot>,
 }
 
-fn error(phase: &str, error: impl std::fmt::Display) -> BenchmarkError {
-    BenchmarkError::new(phase, error)
+fn error(phase: &str, error: impl Into<anyhow::Error>) -> BenchmarkError {
+    BenchmarkError::from_error(phase, error.into())
 }
 
 async fn phase<T>(
@@ -100,7 +101,7 @@ async fn phase<T>(
     tokio::time::timeout(PHASE, future)
         .await
         .map_err(|e| error(name, e))?
-        .map_err(|e| error(name, format!("{e:#}")))
+        .map_err(|e| error(name, e))
 }
 
 fn session_key(report: &SessionCheckpoint) -> anyhow::Result<InvocationId> {
@@ -351,17 +352,12 @@ fn session_records(history: &[PublicOplogEntryWithIndex]) -> Vec<PublicOplogEntr
 }
 
 #[async_trait]
-impl<const CASE: u8> Benchmark for StreamingRecovery<CASE> {
+impl<const CASE: u8, const SDK: usize> Benchmark for StreamingRecovery<CASE, SDK> {
     type BenchmarkContext = RecoveryContext;
     type IterationContext = RecoveryIteration;
 
     fn name() -> &'static str {
-        match CASE {
-            0 => "streaming-rpc-reconnect",
-            1 => "streaming-rpc-recovery",
-            2 => "streaming-rpc-recovery-siblings",
-            _ => "streaming-rpc-recovery-nested",
-        }
+        Sdk::ALL[SDK].streaming_name(4 + usize::from(CASE))
     }
 
     fn description() -> &'static str {
@@ -446,7 +442,7 @@ impl<const CASE: u8> Benchmark for StreamingRecovery<CASE> {
         otlp: bool,
     ) -> BenchmarkResultValue<RecoveryContext> {
         if !matches!(mode, TestMode::Spawned { .. }) || cluster_size != 1 {
-            return Err(error(
+            return Err(BenchmarkError::new(
                 "setup-context",
                 "streaming recovery benchmarks require spawned mode and one executor",
             ));
@@ -468,7 +464,7 @@ impl<const CASE: u8> Benchmark for StreamingRecovery<CASE> {
     async fn create(_mode: &TestMode, config: RunConfig) -> BenchmarkResultValue<Self> {
         if CASE > 3 || config.length < 4 || config.length > ((u32::MAX - 100_000) / 3 - 8) as usize
         {
-            return Err(error(
+            return Err(BenchmarkError::new(
                 "create",
                 "invalid recovery case or length (requires >=4 and overflow-safe u32 values)",
             ));
@@ -491,11 +487,10 @@ impl<const CASE: u8> Benchmark for StreamingRecovery<CASE> {
                 return Err(e);
             }
         };
+        let (fixture, name) = Sdk::ALL[SDK].streaming_fixture();
         let component = phase(
             "setup-component",
-            user.component(&env.id, "golem_it_agent_rpc_rust_release")
-                .name("golem-it:agent-rpc-rust")
-                .store(),
+            user.component(&env.id, fixture).name(name).store(),
         )
         .await;
         let component = match component {
@@ -611,7 +606,7 @@ impl<const CASE: u8> Benchmark for StreamingRecovery<CASE> {
     }
 }
 
-impl<const CASE: u8> StreamingRecovery<CASE> {
+impl<const CASE: u8, const SDK: usize> StreamingRecovery<CASE, SDK> {
     fn topology(&self) -> Topology {
         match CASE {
             2 => Topology::Siblings,
@@ -792,7 +787,7 @@ impl<const CASE: u8> StreamingRecovery<CASE> {
             Ok(())
         }
         .await;
-        result.map_err(|e| error("setup-seeding", format!("{e:#}")))
+        result.map_err(|e| error("setup-seeding", e))
     }
 
     async fn measure(
@@ -811,7 +806,10 @@ impl<const CASE: u8> StreamingRecovery<CASE> {
             )
             .await?;
             if !cluster.all_reaped() {
-                return Err(error("executor-stop", "executor exit not confirmed"));
+                return Err(BenchmarkError::new(
+                    "executor-stop",
+                    "executor exit not confirmed",
+                ));
             }
             recorder.duration(&ResultKey::primary("executor-stop"), started.elapsed());
             let sessions = std::mem::take(&mut *iteration.sessions.lock().await);

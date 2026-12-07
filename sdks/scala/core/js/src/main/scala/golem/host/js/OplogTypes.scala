@@ -657,6 +657,7 @@ sealed trait JsDeactivatePluginParameters extends js.Object {
 sealed trait JsRevertParameters extends js.Object {
   def timestamp: JsDatetime        = js.native
   def droppedRegion: JsOplogRegion = js.native
+  def restoredRevision: js.BigInt  = js.native
 }
 
 // --- CancelPendingInvocationParameters ---
@@ -706,6 +707,14 @@ sealed trait JsSnapshotParameters extends js.Object {
 sealed trait JsSnapshotConfirmedParameters extends js.Object {
   def timestamp: JsDatetime      = js.native
   def filesystemSnapshot: String = js.native
+}
+
+// --- SecretStandInCreatedParameters ---
+
+@js.native
+sealed trait JsSecretStandInCreatedParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def secret: String        = js.native
 }
 
 // --- SpanClosedParameters ---

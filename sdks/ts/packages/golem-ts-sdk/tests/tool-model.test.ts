@@ -1655,86 +1655,37 @@ describe('internal extended tool model', () => {
   });
 
   it.each([
-    ['u8', compileSchema(s.u8({ max: 300 }))],
-    ['s8', compileSchema(s.s8({ min: -129 }))],
-    ['f32', compileSchema(s.f32({ min: 0.1 }))],
-  ])('rejects a numeric restriction not representable by %s', (_name, codec) => {
-    const tool = new ExtendedToolType(
-      '1.0.0',
-      command('numeric', {
-        body: body({
-          positionals: {
-            fixed: [
-              {
-                name: 'value',
-                doc: emptyDoc(),
-                codec,
-                required: true,
-                acceptsStdio: false,
-              },
-            ],
-          },
-        }),
+    ['u8', s.u8({ max: 300 })],
+    ['s8', s.s8({ min: -129 })],
+    ['f32', s.f32({ min: 0.1 })],
+  ])('rejects a numeric restriction not representable by %s', (_name, schema) => {
+    expect(() => compileSchema(schema)).toThrow(/invalid-numeric-restriction/);
+    expect(() =>
+      toolDefinition('invalid').body((body) => body.positional('value', schema)),
+    ).toThrowError(
+      expect.objectContaining({
+        code: 'ill-formed-schema',
+        message: expect.stringContaining('schema at positional value: '),
       }),
     );
-
-    expect(() => validateExtendedTool(tool)).toThrowError(
-      expect.objectContaining({ code: 'ill-formed-schema' }),
+    expect(() =>
+      toolDefinition('invalid').body((body) => body.option('timeout', schema)),
+    ).toThrowError(
+      expect.objectContaining({
+        code: 'ill-formed-schema',
+        message: expect.stringContaining('schema at option --timeout: '),
+      }),
     );
   });
 
   it('rejects a pure recursive schema alias', () => {
     let alias!: z.ZodType<unknown>;
     alias = z.lazy(() => alias);
-    const codec = compileSchema(alias);
-    const tool = new ExtendedToolType(
-      '1.0.0',
-      command('recursive', {
-        body: body({
-          positionals: {
-            fixed: [
-              {
-                name: 'value',
-                doc: emptyDoc(),
-                codec,
-                required: true,
-                acceptsStdio: false,
-              },
-            ],
-          },
-        }),
-      }),
-    );
-
-    expect(() => validateExtendedTool(tool)).toThrowError(
-      expect.objectContaining({ code: 'ill-formed-schema' }),
-    );
+    expect(() => compileSchema(alias)).toThrow(/recursive-alias/);
   });
 
   it('rejects nested nullable option schemas that collapse distinct values', () => {
-    const codec = compileSchema(z.string().nullable().optional());
-    const tool = new ExtendedToolType(
-      '1.0.0',
-      command('nullable', {
-        body: body({
-          positionals: {
-            fixed: [
-              {
-                name: 'value',
-                doc: emptyDoc(),
-                codec,
-                required: true,
-                acceptsStdio: false,
-              },
-            ],
-          },
-        }),
-      }),
-    );
-
-    expect(() => validateExtendedTool(tool)).toThrowError(
-      expect.objectContaining({ code: 'ill-formed-schema' }),
-    );
+    expect(() => compileSchema(s.option(s.option(z.string())))).toThrow(/nullable-nesting/);
   });
 
   it('allows value-is to compare one element of a recursive list root', () => {
@@ -1944,33 +1895,13 @@ describe('internal extended tool model', () => {
   });
 
   it('rejects non-primitive map keys during producer validation', () => {
-    const codec = compileSchema(
-      KeyValue(z.string(), {
-        keySchema: z.object({ id: z.string() }),
-      }),
-    );
-    const tool = new ExtendedToolType(
-      '1.0.0',
-      command('lookup', {
-        body: body({
-          positionals: {
-            fixed: [
-              {
-                name: 'entries',
-                doc: emptyDoc(),
-                codec,
-                required: true,
-                acceptsStdio: false,
-              },
-            ],
-          },
+    expect(() =>
+      compileSchema(
+        KeyValue(z.string(), {
+          keySchema: z.object({ id: z.string() }),
         }),
-      }),
-    );
-
-    expect(() => validateExtendedTool(tool)).toThrowError(
-      expect.objectContaining({ code: 'ill-formed-schema' }),
-    );
+      ),
+    ).toThrow(/map-key-not-primitive/);
   });
 
   it('rejects ambiguous canonical input models from multiple-parent command trees', () => {
@@ -1991,9 +1922,17 @@ describe('internal extended tool model', () => {
   });
 
   it.each([
-    ['u8 bounds outside the representation', compileSchema(s.u8({ max: 300 }))],
-    ['f32 bounds that do not round-trip through f32', compileSchema(s.f32({ min: 0.1 }))],
-  ])('rejects ill-formed numeric restrictions: %s', (_name, codec) => {
+    ['u8 bounds outside the representation', t.u8({ max: { tag: 'unsigned', val: 300n } })],
+    [
+      'f32 bounds that do not round-trip through f32',
+      t.f32({ min: { tag: 'float-bits', val: 0x3fb999999999999an } }),
+    ],
+  ])('rejects ill-formed numeric restrictions: %s', (_name, root) => {
+    const codec: SchemaCodec = {
+      graph: { defs: new Map(), root },
+      toValue: () => v.u8(0),
+      fromValue: () => 0,
+    };
     const tool = new ExtendedToolType(
       '1.0.0',
       command('numeric', {
@@ -2466,46 +2405,26 @@ describe('internal extended tool model', () => {
   it.each([
     [
       'a quantity mantissa outside s64',
-      compileSchema(
-        Quantity({
-          baseUnit: 'B',
-          min: { mantissa: 2n ** 63n, scale: 0, unit: 'B' },
-        }),
-      ),
+      Quantity({
+        baseUnit: 'B',
+        min: { mantissa: 2n ** 63n, scale: 0, unit: 'B' },
+      }),
     ],
     [
       'a quantity scale outside s32',
-      compileSchema(
-        Quantity({
-          baseUnit: 'B',
-          max: { mantissa: 1n, scale: 2 ** 31, unit: 'B' },
-        }),
-      ),
-    ],
-    ['a fractional binary byte bound', compileSchema(Bytes({ minBytes: 1.5 }))],
-    ['a binary byte bound outside u32', compileSchema(Bytes({ maxBytes: 2 ** 32 }))],
-  ])('rejects schema restrictions not representable on the WIT wire: %s', (_description, codec) => {
-    const tool = new ExtendedToolType(
-      '1.0.0',
-      command('invalid', {
-        body: body({
-          positionals: {
-            fixed: [
-              {
-                name: 'value',
-                doc: emptyDoc(),
-                codec,
-                required: true,
-                acceptsStdio: false,
-              },
-            ],
-          },
-        }),
+      Quantity({
+        baseUnit: 'B',
+        max: { mantissa: 1n, scale: 2 ** 31, unit: 'B' },
       }),
-    );
-
-    expect(() => validateExtendedTool(tool)).toThrowError(
-      expect.objectContaining({ code: 'ill-formed-schema' }),
-    );
-  });
+    ],
+    ['a fractional binary byte bound', Bytes({ minBytes: 1.5 })],
+    ['a binary byte bound outside u32', Bytes({ maxBytes: 2 ** 32 })],
+  ])(
+    'rejects schema restrictions not representable on the WIT wire: %s',
+    (_description, schema) => {
+      expect(() => compileSchema(schema)).toThrow(
+        /invalid-quantity-bound|invalid-binary-byte-range/,
+      );
+    },
+  );
 });

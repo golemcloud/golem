@@ -20,7 +20,7 @@ use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::InternalRetryResult;
 use crate::durable_host::concurrent::Cancellable;
 use crate::durable_host::concurrent::DurableCallSession;
-use crate::durable_host::concurrent::authorize_live_permissions_at_serialized_access;
+use crate::durable_host::concurrent::authorize_live_permissions_at_serialized_access_with;
 use crate::durable_host::durability::ClassifiedHostError;
 use crate::durable_host::durability::HostFailureKind;
 use crate::durable_host::durability::InFunctionRetryHost;
@@ -728,17 +728,38 @@ where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
-    let targets = match &result {
+    let (targets, bypass) = match &result {
         Ok(value) => {
-            accessor.with(|mut access| secret_hold_targets_for_value(access.get(), value))?
+            let (environments, environment_id) = accessor.with(|mut access| {
+                let ctx = access.get();
+                (
+                    ctx.state.environment_state_service.clone(),
+                    ctx.owner_component_metadata().environment_id,
+                )
+            });
+            match secret_hold_targets_for_value(environments.as_ref(), environment_id, value).await
+            {
+                Ok(targets) => targets,
+                Err(WorkerExecutorError::PermissionDenied { .. }) => {
+                    return Ok(Err(InternalRpcError::Denied {
+                        details: "permission denied".into(),
+                    }));
+                }
+                Err(error) => return Err(error),
+            }
         }
         Err(_) => return Ok(result),
     };
     if targets.is_empty() {
         return Ok(result);
     }
-    match authorize_live_permissions_at_serialized_access(accessor, accessor.getter(), &targets)
-        .await?
+    match authorize_live_permissions_at_serialized_access_with(
+        accessor,
+        accessor.getter(),
+        &targets,
+        bypass,
+    )
+    .await?
     {
         Ok(_) => Ok(result),
         Err(_) => Ok(Err(InternalRpcError::Denied {

@@ -70,6 +70,19 @@ pub fn expect_variant(
 }
 
 ///|
+/// Expect a Union value, retaining its branch tag and complete body.
+pub fn expect_union(
+  v : @model.SchemaValue,
+  context : String,
+) -> (String, @model.SchemaValue) raise FromSchemaError {
+  match v {
+    Union(tag, body) => (tag, body)
+    other =>
+      raise FromSchemaError::shape_mismatch("union", value_kind(other), context)
+  }
+}
+
+///|
 /// Raise `OutOfRange` if a decoded case index exceeds the known case count.
 pub fn check_case_index(
   case : UInt32,

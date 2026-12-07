@@ -272,6 +272,16 @@ fn render_oplog_attribution_lines(attribution: &PublicOplogEntryAttribution) -> 
                 lines.push(format_entity_invocation(pad, ancestor, false));
             }
             lines.push(format_entity_invocation(pad, &context.invocation, true));
+            if let Some(env_overlay) = &context.invocation.env_overlay {
+                lines.push(format!(
+                    "{pad}env overlay:       {}",
+                    env_overlay
+                        .iter()
+                        .map(|(name, value)| format!("{name}={value}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
+            }
             if let Some(PublicEntityInvocationOperation::Tool(tool)) = &context.invocation.operation
             {
                 lines.push(format!(
@@ -776,6 +786,10 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}to oplog index:    {}",
                     format_id(&params.dropped_region.start.previous()),
                 ));
+                logln(format!(
+                    "{pad}restored revision: {}",
+                    format_id(&params.restored_revision),
+                ));
             }
             PublicOplogEntry::CancelPendingInvocation(params) => {
                 logln(format_message_highlight("CANCEL INVOCATION"));
@@ -1164,6 +1178,14 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&format!("{:?}", params.reason))
                 ));
             }
+            PublicOplogEntry::SecretStandInCreated(params) => {
+                logln(format_message_highlight("SECRET STAND-IN CREATED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!("{pad}secret:            {}", params.secret));
+            }
             PublicOplogEntry::CardDerived(params) => {
                 logln(format_message_highlight("CARD DERIVED"));
                 logln(format!(
@@ -1442,7 +1464,7 @@ fn render_requester_lines(pad: &str, requester: &PublicCaller) -> Vec<String> {
 /// The role lines of a caller, its tokens, and the claims of its users when the entry holds them
 /// (only for a reader that asked for them). The claims of an immediate caller that is the same
 /// principal as the original one show once.
-fn render_caller_lines(pad: &str, caller: &PublicCaller) -> Vec<String> {
+pub(crate) fn render_caller_lines(pad: &str, caller: &PublicCaller) -> Vec<String> {
     let mut lines = vec![format!(
         "{pad}original caller:   {}",
         format_id(&caller.original)
@@ -1782,8 +1804,8 @@ mod tests {
 
     /// The role and token lines of [`caller`].
     const CALLER_LINES: [&str; 5] = [
-        r#"original caller:   user ("http://test-idp.com","bob")"#,
-        r#"immediate caller:  agent ("https://golem.example","agent:relay")"#,
+        "original caller:   user bob (http://test-idp.com)",
+        "immediate caller:  agent Relay 00000007-0000-8000-8000-0000000000c0 (env 00000000-0000-0000-0000-0000000000e0)",
         "tokens:",
         r#"- 00000000-0000-0000-0000-0000000070c1 made by ("https://golem.example","account:1")"#,
         "- 00000000-0000-0000-0000-0000000070c2 (no maker)",
@@ -2124,6 +2146,7 @@ mod tests {
                 name: "authorize".to_string(),
             },
             start_index: golem_common::model::OplogIndex::from_u64(7),
+            env_overlay: None,
             call_mode: PublicEntityCallMode::Synchronous,
             operation: None,
         };
@@ -2133,6 +2156,10 @@ mod tests {
                 name: "filesystem".to_string(),
             },
             start_index: golem_common::model::OplogIndex::from_u64(11),
+            env_overlay: Some(std::collections::BTreeMap::from([
+                ("COLUMNS".to_string(), "132".to_string()),
+                ("TERM".to_string(), "xterm".to_string()),
+            ])),
             call_mode: PublicEntityCallMode::Asynchronous,
             operation: Some(PublicEntityInvocationOperation::Tool(
                 PublicToolInvocationOperation {
@@ -2161,6 +2188,7 @@ mod tests {
                 "entity chain:",
                 "tool middleware authorize (start #7, synchronous)",
                 "tool filesystem (start #11, asynchronous) [current]",
+                "env overlay:       COLUMNS=132 TERM=xterm",
                 "tool command:      files lookup",
                 "stdin requested:   true",
                 "stdout requested:  false",
@@ -2204,8 +2232,9 @@ mod tests {
                 fields: vec![
                     SchemaValue::Secret(SecretValuePayload {
                         secret_id,
+                        environment_id: uuid::Uuid::nil().into(),
+                        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                         config_key: Some(vec!["database".to_string(), "password".to_string()]),
-                        version: 7,
                         resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
                         category: Some("api-key".to_string()),
                     }),
@@ -2243,13 +2272,13 @@ mod tests {
                     &secret_id.to_string(),
                     "database",
                     "password",
-                    "\"version\":7",
                     "\"resolvedAt\":\"2023-11-14T22:13:20Z\"",
                     "\"category\":\"api-key\"",
                     "<redacted: quota-token>",
                     "<redacted: permission-card>",
                 ],
             );
+            assert!(!rendered.contains("\"version\":"));
             assert!(!rendered.contains("<redacted: secret>"));
             assert!(!rendered.contains("secretValue"));
             assert!(!rendered.contains("private-quota-resource"));
@@ -2261,19 +2290,22 @@ mod tests {
     fn oplog_secret_reveal_payloads_show_audit_metadata_without_secret_values() {
         let secret_id = uuid::Uuid::from_u128(3);
         let request = HostRequestSecretReveal {
-            secret_id,
+            identity: golem_common::base_model::oplog::secret::SecretStandInIdentity {
+                environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
+                owner: golem_schema::schema::schema_value::SecretOwner::Environment,
+                secret_id,
+            },
             expected_type: SchemaGraph::anonymous(SchemaType::string()),
         }
         .into_typed_schema_value()
         .expect("secret reveal request must be schema-encodable");
         let response = HostResponseSecretRevealed {
             secret_id,
-            pinned_revision: 11,
             resolved_at: SerializableDateTime {
                 seconds: 1_700_000_004,
                 nanoseconds: 0,
             },
-            result: Ok(()),
+            result: Ok(golem_common::model::agent_secret::AgentSecretRevision::new(11).unwrap()),
             audit: SecretRevealAudit {
                 calling_agent: golem_common::model::AgentId::from_parts(7, 1),
                 config_key: Some(vec!["database".to_string(), "password".to_string()]),
@@ -2436,8 +2468,8 @@ mod tests {
                 "    update attempt:    12",
                 "    type:              automatic",
                 "    requested by:",
-                r#"      original caller:   user ("http://test-idp.com","bob")"#,
-                r#"      immediate caller:  agent ("https://golem.example","agent:relay")"#,
+                "      original caller:   user bob (http://test-idp.com)",
+                "      immediate caller:  agent Relay 00000007-0000-8000-8000-0000000000c0 (env 00000000-0000-0000-0000-0000000000e0)",
                 "      tokens:",
                 r#"        - 00000000-0000-0000-0000-0000000070c1 made by ("https://golem.example","account:1")"#,
                 "        - 00000000-0000-0000-0000-0000000070c2 (no maker)",
@@ -2479,9 +2511,9 @@ mod tests {
         assert_eq!(
             rendered,
             [
-                r#"    original caller:   user ("http://test-idp.com","bob")"#,
+                "    original caller:   user bob (http://test-idp.com)",
                 r#"    claims:            {"email":"bob@mail.example","sub":"bob"}"#,
-                r#"    immediate caller:  user ("http://test-idp.com","bob")"#,
+                "    immediate caller:  user bob (http://test-idp.com)",
                 "    claims:            same as original",
                 "    tokens:            none",
             ]

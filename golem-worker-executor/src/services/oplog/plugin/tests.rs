@@ -514,7 +514,7 @@ impl FakeComponentService {
                 environment_plugin_grant_id: Default::default(),
                 priority: golem_common::model::component::PluginPriority(0),
                 parameters: BTreeMap::new(),
-                plugin_registration_id: PluginRegistrationId::new(),
+                plugin_registration_id: Some(PluginRegistrationId::new()),
                 plugin_name: "test-oplog-plugin".to_string(),
                 plugin_version: "1.0.0".to_string(),
                 oplog_processor_component_id: Some(ComponentId::new()),
@@ -574,7 +574,7 @@ impl ComponentService for FakeComponentService {
                     .to_polymorphic_card(),
                     plugins: self.installed_plugins.clone(),
                     env: BTreeMap::new(),
-                    config: Vec::new(),
+                    config: Default::default(),
                     files: Vec::new(),
                 },
             )])
@@ -604,8 +604,7 @@ impl ComponentService for FakeComponentService {
                 vec![],
                 provision_configs,
             )
-            .with_component_config(
-                Default::default(),
+            .with_component_provision_config(
                 golem_common::base_model::component_metadata::ComponentProvisionConfig {
                     plugins: self.installed_plugins.clone(),
                     ..Default::default()
@@ -644,6 +643,7 @@ impl ComponentService for FakeComponentService {
 #[allow(dead_code)]
 struct InMemoryOplog {
     entries: std::sync::Mutex<Vec<OplogEntry>>,
+    payloads: std::sync::Mutex<HashMap<Uuid, Vec<u8>>>,
     current_idx: std::sync::Mutex<OplogIndex>,
     committed_idx: std::sync::Mutex<OplogIndex>,
     checkpoint_add_gate:
@@ -663,6 +663,7 @@ impl InMemoryOplog {
     fn new() -> Self {
         Self {
             entries: std::sync::Mutex::new(Vec::new()),
+            payloads: std::sync::Mutex::new(HashMap::new()),
             current_idx: std::sync::Mutex::new(OplogIndex::NONE),
             committed_idx: std::sync::Mutex::new(OplogIndex::NONE),
             checkpoint_add_gate: std::sync::Mutex::new(None),
@@ -872,16 +873,32 @@ impl Oplog for InMemoryOplog {
         Ok(self.entries.lock().unwrap().len() as u64)
     }
 
-    async fn upload_raw_payload(&self, _data: Vec<u8>) -> Result<RawOplogPayload, String> {
-        unimplemented!()
+    async fn upload_raw_payload(&self, data: Vec<u8>) -> Result<RawOplogPayload, String> {
+        let payload_id = PayloadId::new();
+        let md5_hash = md5::compute(&data).to_vec();
+        self.payloads.lock().unwrap().insert(payload_id.0, data);
+        Ok(RawOplogPayload::External {
+            payload_id,
+            md5_hash,
+        })
     }
 
     async fn download_raw_payload(
         &self,
-        _payload_id: PayloadId,
-        _md5_hash: Vec<u8>,
+        payload_id: PayloadId,
+        md5_hash: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
-        unimplemented!()
+        let data = self
+            .payloads
+            .lock()
+            .unwrap()
+            .get(&payload_id.0)
+            .cloned()
+            .ok_or_else(|| "payload not found".to_string())?;
+        if md5::compute(&data).to_vec() != md5_hash {
+            return Err("payload checksum mismatch".into());
+        }
+        Ok(data)
     }
 
     fn fence(&self) -> Option<OplogFence> {
@@ -2040,6 +2057,272 @@ async fn direct_checkpoint_commits_are_returned_even_after_cache_pruning() {
         3
     );
     assert!(oplog.commit(CommitLevel::Always).await.unwrap().is_empty());
+}
+
+/// A never-live owner's oplog reaches no oplog processor, whether the mark comes from the
+/// owner's status or from the `Create` entry of a new oplog. The unmarked control with the same
+/// active plugin and the same commits reaches it.
+#[test]
+async fn a_never_live_owners_oplog_reaches_no_oplog_processor() {
+    for (marked_status, marked_create, expect_sends) in [
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let installation_id = PluginInstallationId::new();
+        let (mut metadata, _) = test_worker_metadata(HashSet::from([installation_id]));
+        metadata.last_known_status.never_live = marked_status;
+        let status_lock = read_only_lock::arc_swap::ReadOnlyView::new(Arc::new(
+            arc_swap::ArcSwap::from_pointee(metadata.last_known_status.clone()),
+        ));
+        let recording_plugin = Arc::new(RecordingOplogProcessorPlugin::new());
+        let primary: Arc<dyn OplogService> = Arc::new(
+            crate::services::oplog::PrimaryOplogService::new(
+                Arc::new(crate::storage::indexed::memory::InMemoryIndexedStorage::new()),
+                Arc::new(golem_service_base::storage::blob::memory::InMemoryBlobStorage::new()),
+                1,
+                1,
+                100,
+                32,
+                golem_common::model::RetryConfig::default(),
+            )
+            .await,
+        );
+        let service = ForwardingOplogService::new(
+            primary,
+            recording_plugin.clone(),
+            Arc::new(FakeComponentService::with_one_oplog_processor_plugin(
+                installation_id,
+            )),
+            1,
+            Duration::from_secs(3600),
+        );
+        let owned_agent_id = OwnedAgentId::new(metadata.environment_id, &metadata.agent_id);
+        let create_entry =
+            OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
+                component_id: metadata.component_id,
+                agent_type_name: metadata.agent_type_name.clone(),
+                canonical_key: metadata.canonical_key.clone(),
+                constructor_parameters: metadata.constructor_parameters.clone(),
+                agent_id: metadata.agent_id,
+                owner_kind: metadata.owner_kind,
+                agent_mode: AgentMode::Durable,
+                component_revision: ComponentRevision::INITIAL,
+                env: Vec::new(),
+                environment_id: metadata.environment_id,
+                created_by: metadata.created_by,
+                parent: None,
+                component_size: 100,
+                initial_total_linear_memory_size: 100,
+                initial_active_plugins: HashSet::from([installation_id]),
+                local_agent_config: Vec::new(),
+                instance_id: Uuid::new_v4(),
+                create_request: metadata.create_request.clone(),
+                never_live: marked_create,
+                standalone_tool: None,
+            }))
+            .rounded();
+        let oplog = service
+            .create(
+                &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
+                &owned_agent_id,
+                AgentMode::Durable,
+                create_entry,
+                metadata,
+                status_lock,
+                crate::services::oplog::tests::default_execution_status(AgentMode::Durable),
+                None,
+            )
+            .await
+            .unwrap();
+        for delta in 1..=3 {
+            oplog.add(grow_memory(delta)).await.unwrap();
+            oplog.commit(CommitLevel::Always).await.unwrap();
+        }
+
+        assert_eq!(
+            recording_plugin.send_count().await > 0,
+            expect_sends,
+            "marked by status: {marked_status}, marked by Create: {marked_create}"
+        );
+        if !expect_sends {
+            assert_eq!(
+                recording_plugin
+                    .resolve_count
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+        }
+    }
+}
+
+#[test]
+async fn processors_redact_secret_stand_ins_without_changing_recovery_records() {
+    use crate::services::oplog::OplogOps;
+    use golem_common::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
+    use golem_common::model::oplog::host_functions::HostFunctionName;
+    use golem_common::model::oplog::payload::HostResponseSecretDisguised;
+    use golem_common::model::oplog::{DurableFunctionType, HostResponse, OplogPayload};
+
+    for (storage, cancelled) in [
+        ("inline", false),
+        ("serialized", false),
+        ("external", false),
+        ("inline", true),
+        ("serialized", true),
+        ("external", true),
+    ] {
+        let installation_id = PluginInstallationId::new();
+        let (metadata, status) = test_worker_metadata(HashSet::from([installation_id]));
+        let mapping = SecretStandInMapping {
+            holder_environment_id: metadata.environment_id,
+            holder: metadata.agent_id,
+            identity: SecretStandInIdentity {
+                environment_id: metadata.environment_id,
+                owner: golem_common::schema::schema_value::SecretOwner::Environment,
+                secret_id: Uuid::from_u128(73),
+            },
+            path: vec!["service".into(), "token".into()],
+            stand_in: format!("golem_secret_{}", "b7".repeat(32)),
+        };
+        let inner: Arc<dyn Oplog> = Arc::new(InMemoryOplog::new());
+        let plugin = Arc::new(RecordingOplogProcessorPlugin::new());
+        let oplog = ForwardingOplog::new(
+            inner.clone(),
+            plugin.clone(),
+            Arc::new(FakeComponentService::with_one_oplog_processor_plugin(
+                installation_id,
+            )),
+            metadata,
+            status,
+            OplogIndex::NONE,
+            Box::new(|| {}),
+            1,
+            Duration::from_secs(3600),
+        )
+        .await;
+        let start = oplog
+            .add(OplogEntry::Start {
+                timestamp: Timestamp::now_utc(),
+                parent_start_index: None,
+                function_name: HostFunctionName::GolemSecretsDisguise,
+                invocation_id: None,
+                observational_owner: None,
+                request: None,
+                durable_function_type: DurableFunctionType::ReadRemote,
+                span_started: None,
+                denial: None,
+            })
+            .await
+            .unwrap();
+        // The token-free terminal needs no Start lookup outside its batch.
+        oplog.commit(CommitLevel::Always).await.unwrap();
+        let hint = oplog
+            .add(OplogEntry::secret_stand_in_created(Box::new(
+                mapping.clone(),
+            )))
+            .await
+            .unwrap();
+        let response: HostResponse = HostResponseSecretDisguised {
+            result: Ok((&mapping).into()),
+        }
+        .into();
+        let payload = match storage {
+            "serialized" => OplogPayload::SerializedInline {
+                bytes: golem_common::serialization::serialize(&response).unwrap(),
+                cached: None,
+            },
+            "external" => inner
+                .upload_raw_payload(golem_common::serialization::serialize(&response).unwrap())
+                .await
+                .unwrap()
+                .into_payload()
+                .unwrap(),
+            _ => OplogPayload::Inline(Box::new(response)),
+        };
+        let terminal = if cancelled {
+            OplogEntry::Cancelled {
+                timestamp: Timestamp::now_utc(),
+                start_index: start,
+                partial: Some(payload),
+                span_finished: None,
+            }
+        } else {
+            OplogEntry::End {
+                timestamp: Timestamp::now_utc(),
+                start_index: start,
+                response: Some(payload),
+                forced_commit: false,
+                span_finished: None,
+                span_attributes: None,
+            }
+        };
+        let end = oplog.add(terminal).await.unwrap();
+        oplog.commit(CommitLevel::Always).await.unwrap();
+
+        let sends = plugin.sends().await;
+        let forwarded = sends
+            .iter()
+            .flat_map(|send| &send.entries)
+            .collect::<Vec<_>>();
+        assert!(forwarded.iter().any(|entry| matches!(entry, OplogEntry::SecretStandInCreated { mapping, .. } if mapping.stand_in == "‹secret service.token›")));
+        let payload = forwarded
+            .iter()
+            .find_map(|entry| match entry {
+                OplogEntry::End {
+                    response: Some(response),
+                    ..
+                }
+                | OplogEntry::Cancelled {
+                    partial: Some(response),
+                    ..
+                } => Some(response.clone()),
+                _ => None,
+            })
+            .expect("processor receives the terminal");
+        let HostResponse::SecretDisguised(projected) =
+            inner.download_payload(payload).await.unwrap()
+        else {
+            panic!("the response keeps its typed shape");
+        };
+        assert_eq!(projected.result.unwrap(), (&mapping).into());
+        for send in sends {
+            let bytes = golem_common::serialization::serialize(&send.entries).unwrap();
+            assert!(
+                !bytes
+                    .windows(mapping.stand_in.len())
+                    .any(|bytes| bytes == mapping.stand_in.as_bytes())
+            );
+        }
+        let stored = inner
+            .read_exact(hint, end.as_u64() - hint.as_u64() + 1)
+            .await
+            .unwrap();
+        let OplogEntry::SecretStandInCreated {
+            mapping: retained, ..
+        } = &stored[&hint]
+        else {
+            unreachable!()
+        };
+        assert_eq!(retained.as_ref(), &mapping);
+        let retained = match &stored[&end] {
+            OplogEntry::End {
+                response: Some(payload),
+                ..
+            }
+            | OplogEntry::Cancelled {
+                partial: Some(payload),
+                ..
+            } => payload,
+            _ => unreachable!(),
+        };
+        let HostResponse::SecretDisguised(retained) =
+            inner.download_payload(retained.clone()).await.unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(retained.result.unwrap(), (&mapping).into());
+    }
 }
 
 fn standalone_metadata(

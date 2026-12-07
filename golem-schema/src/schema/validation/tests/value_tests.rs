@@ -192,8 +192,9 @@ fn leaf_paired() -> BoxedStrategy<(SchemaType, SchemaValue)> {
             SchemaType::secret(SecretSpec::default()),
             SchemaValue::Secret(SecretValuePayload {
                 secret_id: uuid::Uuid::nil(),
+                environment_id: uuid::Uuid::nil().into(),
+                owner: crate::schema::schema_value::SecretOwner::Environment,
                 config_key: None,
-                version: 0,
                 resolved_at: Timestamp::now(),
                 category: None,
             })

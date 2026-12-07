@@ -38,7 +38,7 @@ use poem_openapi::types::Type;
 use poem_openapi::{ApiExtractor, ApiExtractorType, ExtractParamOptions};
 use poem_openapi_derive::{ApiResponse, Enum, Object, OpenApi, Union};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tracing::Instrument;
 
@@ -674,6 +674,11 @@ pub struct NativeToolInvocationRequest {
     pub input: Option<ExternalTypedSchemaValue>,
     pub mode: NativeToolInvocationMode,
     pub schedule_at: Option<OpenApiTimestamp>,
+    /// Environment variables for the invocation and every tool call it makes. They apply over
+    /// the owner's `env` and never replace Golem's own variables.
+    #[oai(default)]
+    #[serde(default)]
+    pub env_overlay: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]
@@ -856,8 +861,9 @@ mod tests {
     fn agent_requests_reject_forged_host_managed_parameters() {
         let forged = serde_json::to_value(SchemaValue::Secret(SecretValuePayload {
             secret_id: Uuid::nil(),
+            environment_id: Uuid::nil().into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
             config_key: None,
-            version: 1,
             resolved_at: Timestamp::new(0, 0).unwrap(),
             category: None,
         }))

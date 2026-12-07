@@ -130,6 +130,21 @@ pub(super) struct StatusOplogReader<'a> {
     horizon: OplogIndex,
 }
 
+/// The component revision that a read of the oplog decodes the entries from `index` with until the
+/// next switch: the revision of the last switch before `index` in `status`, also a switch in a
+/// deleted region. `None` when no switch comes before `index`.
+pub(crate) fn decoding_revision_at(
+    status: &AgentStatusRecord,
+    index: OplogIndex,
+) -> Option<ComponentRevision> {
+    status
+        .component_revision_switches
+        .iter()
+        .rev()
+        .find(|(switch, _)| *switch < index)
+        .map(|(_, revision)| *revision)
+}
+
 // update a worker status with new entries. Returns None if the status cannot be calculated from the new entries alone and needs to be recalculated from the beginning.
 pub fn update_status_with_new_entries(
     agent_mode: AgentMode,
@@ -290,6 +305,24 @@ fn update_status_with_precomputed_regions(
         calculate_received_card_transfers(last_known.received_card_transfers, &new_entries);
     let source_card_transfers =
         calculate_source_card_transfers(last_known.source_card_transfers, &new_entries);
+    let mut secret_stand_ins = last_known.secret_stand_ins;
+    for (index, entry) in &new_entries {
+        if !deleted_regions.is_in_deleted_region(*index)
+            && let OplogEntry::SecretStandInCreated { mapping, .. } = entry
+        {
+            if secret_stand_ins.iter().any(|existing| {
+                existing.holder_environment_id == mapping.holder_environment_id
+                    && existing.holder == mapping.holder
+                    && existing.identity == mapping.identity
+                    && existing != mapping.as_ref()
+            }) {
+                return Err("conflicting secret stand-in mapping".into());
+            }
+            if !secret_stand_ins.contains(mapping) {
+                secret_stand_ins.push(mapping.as_ref().clone());
+            }
+        }
+    }
     let entity_replay_progress = entity_replay::calculate_entity_replay_progress(
         last_known.entity_replay_progress,
         skipped_regions,
@@ -420,6 +453,13 @@ fn update_status_with_precomputed_regions(
         &new_entries,
     );
 
+    let mut component_revision_switches = last_known.component_revision_switches;
+    component_revision_switches.extend(new_entries.iter().filter_map(|(index, entry)| {
+        entry
+            .specifies_component_revision()
+            .map(|revision| (*index, revision))
+    }));
+
     Ok(AgentStatusRecord {
         oplog_idx: new_entries
             .keys()
@@ -450,9 +490,11 @@ fn update_status_with_precomputed_regions(
         pending_updates,
         failed_updates,
         successful_updates,
+        component_revision_switches,
         invocation_results,
         received_card_transfers,
         source_card_transfers,
+        secret_stand_ins,
         entity_replay_progress,
         resolved_names,
         durable_stream_sessions,

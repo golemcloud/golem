@@ -212,6 +212,7 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::Snapshot { .. } => {}
             OplogEntry::SnapshotConfirmed { .. } => {}
             OplogEntry::SpanClosed { .. } => {}
+            OplogEntry::SecretStandInCreated { .. } => {}
             OplogEntry::RpcWaiterRegistered { .. } => {}
             OplogEntry::RpcWaitersWoken { .. } => {}
             OplogEntry::OplogProcessorCheckpoint { .. } => {}

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::benchmark::config::RunConfig;
-use crate::benchmark::{BenchmarkPartition, BenchmarkRecorder, BenchmarkSuite};
+use crate::benchmark::{BenchmarkPartition, BenchmarkRecorder, BenchmarkSuite, InvalidReason};
 use colored::Colorize;
 use comfy_table::presets::NOTHING;
 use comfy_table::{Attribute, Cell, CellAlignment, ContentArrangement, Table};
@@ -358,6 +358,25 @@ impl Ord for RunConfigView {
     }
 }
 
+impl Display for RunConfigView {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let mut scope = Vec::new();
+        if let Some(cluster_size) = self.cluster_size {
+            scope.push(format!("cluster size {cluster_size}"));
+        }
+        if let Some(length) = self.length {
+            scope.push(format!("length {length}"));
+        }
+        if let Some(size) = self.size {
+            scope.push(format!("size {size}"));
+        }
+        if !scope.is_empty() {
+            write!(f, " ({})", scope.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DurationResultView {
     pub avg: Duration,
@@ -422,11 +441,19 @@ pub struct FailureView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InvalidRunView {
+    config: RunConfigView,
+    reasons: Vec<InvalidReason>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BenchmarkResultView {
     name: String,
     description: String,
     results: HashMap<ResultKey, Vec<BenchmarkResultItemView>>,
     failures: Vec<FailureView>,
+    invalid_runs: Vec<InvalidRunView>,
 }
 
 impl BenchmarkResultView {
@@ -437,6 +464,11 @@ impl BenchmarkResultView {
 
 impl Display for BenchmarkResultView {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        for run in &self.invalid_runs {
+            for reason in &run.reasons {
+                writeln!(f, "INVALID{}: {reason}", run.config)?;
+            }
+        }
         if !self.failures.is_empty() {
             writeln!(
                 f,
@@ -451,27 +483,12 @@ impl Display for BenchmarkResultView {
             )?;
             for failure in &self.failures {
                 let config = &failure.config;
-                let mut scope = Vec::new();
-                if let Some(cluster_size) = config.cluster_size {
-                    scope.push(format!("cluster size {cluster_size}"));
-                }
-                if let Some(length) = config.length {
-                    scope.push(format!("length {length}"));
-                }
-                if let Some(size) = config.size {
-                    scope.push(format!("size {size}"));
-                }
-                let scope = if scope.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", scope.join(", "))
-                };
                 writeln!(
                     f,
                     "{}",
                     format!(
-                        "  {} failed attempts for '{}'{scope}",
-                        failure.count, failure.key
+                        "  {} failed attempts for '{}'{}",
+                        failure.count, failure.key, config
                     )
                     .red()
                 )?;
@@ -834,6 +851,8 @@ pub struct BenchmarkSuiteResult {
     #[serde(deserialize_with = "deserialize_schema_version")]
     pub schema_version: u32,
     pub harness_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_selection: Option<super::languages::SdkSelection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partitions: Vec<BenchmarkPartition>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -860,7 +879,7 @@ pub struct BenchmarkSuiteResult {
 }
 
 /// Bump when the measurement lifecycle or common workload contract changes.
-pub const HARNESS_VERSION: u32 = 2;
+pub const HARNESS_VERSION: u32 = 3;
 
 fn deserialize_schema_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
     let version = u32::deserialize(deserializer)?;
@@ -1042,6 +1061,7 @@ impl BenchmarkSuiteResult {
         Self {
             schema_version: 2,
             harness_version: HARNESS_VERSION,
+            sdk_selection: None,
             partitions: vec![],
             suite_fingerprint: None,
             suite: suite.to_string(),
@@ -1074,6 +1094,18 @@ impl BenchmarkSuiteResult {
         partials: Vec<Self>,
     ) -> anyhow::Result<Self> {
         use anyhow::{bail, ensure};
+        let first = partials
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("no partial results"))?;
+        let fingerprint = suite.fingerprint();
+        let selected;
+        let suite = if let Some(selection) = &first.sdk_selection {
+            selection.validate()?;
+            selected = suite.select_sdks(selection);
+            &selected
+        } else {
+            suite
+        };
         suite.validate_entry_names()?;
         let mut expected = BTreeMap::new();
         let mut expected_partitions = BTreeSet::new();
@@ -1099,9 +1131,6 @@ impl BenchmarkSuiteResult {
                 );
             }
         }
-        let first = partials
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("no partial results"))?;
         first
             .source
             .as_ref()
@@ -1115,7 +1144,6 @@ impl BenchmarkSuiteResult {
         merged.results.clear();
         merged.partitions.clear();
         merged.environment.clear();
-        let fingerprint = suite.fingerprint();
         let mut seen_partitions = BTreeSet::new();
         let mut seen_entries = BTreeSet::new();
         let mut artifacts = first
@@ -1123,6 +1151,10 @@ impl BenchmarkSuiteResult {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("partial results require artifact provenance"))?;
         for partial in &partials {
+            ensure!(
+                partial.sdk_selection == first.sdk_selection,
+                "SDK selection mismatch"
+            );
             ensure!(
                 partial.schema_version == 2 && partial.harness_version == first.harness_version,
                 "schema or harness mismatch"
@@ -1263,6 +1295,9 @@ impl BenchmarkSuiteResult {
                         "incomplete iteration evidence for {}",
                         entry.name
                     );
+                    for iteration in &result.iteration_results {
+                        iteration.validate()?;
+                    }
                 }
                 merged.results.push(entry.clone());
             }
@@ -1301,6 +1336,7 @@ impl BenchmarkSuiteResult {
                     && input.source == first.source
                     && input.artifacts == first.artifacts
                     && input.runner == first.runner
+                    && input.sdk_selection == first.sdk_selection
                     && input.suite == first.suite,
                 "iteration source, harness or artifact mismatch"
             );
@@ -1320,6 +1356,11 @@ impl BenchmarkSuiteResult {
                 "iteration entry mismatch"
             );
             let run = &entry.results[0];
+            for reason in &run.invalid_reasons {
+                if !result.invalid_reasons.contains(reason) {
+                    result.invalid_reasons.push(reason.clone());
+                }
+            }
             ensure!(
                 run.run_config == result.run_config
                     && entry.iterations > 0
@@ -1393,6 +1434,19 @@ impl BenchmarkSuiteResult {
     /// suite. Non-zero means the run must not be read as a clean measurement.
     pub fn failure_count(&self) -> u64 {
         self.results.iter().map(|r| r.failure_count()).sum()
+    }
+
+    pub fn invalid_count(&self) -> usize {
+        self.results
+            .iter()
+            .map(|entry| {
+                entry
+                    .results
+                    .iter()
+                    .filter(|run| !run.invalid_reasons.is_empty())
+                    .count()
+            })
+            .sum()
     }
 
     pub fn view(&self) -> BenchmarkSuiteResultView {
@@ -1542,6 +1596,13 @@ impl BenchmarkResult {
         self.results.iter().map(|r| r.failure_count()).sum()
     }
 
+    pub fn invalid_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|run| !run.invalid_reasons.is_empty())
+            .count()
+    }
+
     pub fn view(&self) -> BenchmarkResultView {
         let show_cluster_size = self.runs.iter().map(|c| c.cluster_size).unique().count() > 1;
         let show_size = self.runs.iter().map(|c| c.size).unique().count() > 1;
@@ -1559,7 +1620,11 @@ impl BenchmarkResult {
         let mut results: HashMap<ResultKey, Vec<BenchmarkResultItemView>> = HashMap::new();
 
         for key in all_keys {
-            for result in &self.results {
+            for result in self
+                .results
+                .iter()
+                .filter(|result| result.invalid_reasons.is_empty())
+            {
                 let config = RunConfigView {
                     cluster_size: if show_cluster_size {
                         Some(result.run_config.cluster_size)
@@ -1592,6 +1657,7 @@ impl BenchmarkResult {
         }
 
         let mut failures = Vec::new();
+        let mut invalid_runs = Vec::new();
         for result in &self.results {
             let config = RunConfigView {
                 cluster_size: if show_cluster_size {
@@ -1610,6 +1676,12 @@ impl BenchmarkResult {
                     None
                 },
             };
+            if !result.invalid_reasons.is_empty() {
+                invalid_runs.push(InvalidRunView {
+                    config: config.clone(),
+                    reasons: result.invalid_reasons.clone(),
+                });
+            }
             for (key, failure) in result.failures.iter().sorted_by_key(|(k, _)| (*k).clone()) {
                 failures.push(FailureView {
                     config: config.clone(),
@@ -1625,6 +1697,7 @@ impl BenchmarkResult {
             description: self.description.clone(),
             results,
             failures,
+            invalid_runs,
         }
     }
 }
@@ -1632,6 +1705,8 @@ impl BenchmarkResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchmarkRunResult {
     pub run_config: RunConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalid_reasons: Vec<InvalidReason>,
     /// One record per requested iteration; lifecycle failures remain separate.
     pub iteration_results: Vec<IterationResult>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
@@ -1645,6 +1720,10 @@ pub struct BenchmarkRunResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IterationResult {
     pub index: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalid_reasons: Vec<InvalidReason>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub non_measurements: HashMap<ResultKey, super::NonMeasurement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
     /// Durations in milliseconds, matching the aggregate duration encoding.
@@ -1653,10 +1732,35 @@ pub struct IterationResult {
     pub failures: HashMap<ResultKey, Vec<String>>,
 }
 
+impl IterationResult {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for (key, status) in &self.non_measurements {
+            anyhow::ensure!(
+                !status.reason().trim().is_empty(),
+                "non-measurement requires a reason"
+            );
+            anyhow::ensure!(
+                !self.duration_samples.contains_key(key) && !self.count_samples.contains_key(key),
+                "non-measurement cannot contain numeric samples"
+            );
+            if matches!(status, super::NonMeasurement::Invalid { .. }) {
+                anyhow::ensure!(
+                    self.failures
+                        .get(key)
+                        .is_some_and(|failures| !failures.is_empty()),
+                    "invalid measurement requires failure evidence"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 impl BenchmarkRunResult {
     pub fn new(run_config: RunConfig) -> Self {
         Self {
             run_config,
+            invalid_reasons: Vec::new(),
             iteration_results: Vec::new(),
             duration_results: HashMap::new(),
             count_results: HashMap::new(),
@@ -1688,6 +1792,11 @@ impl BenchmarkRunResult {
     }
 
     pub fn add(&mut self, record: BenchmarkRecorder) {
+        for reason in record.invalid_reasons() {
+            if !self.invalid_reasons.contains(&reason) {
+                self.invalid_reasons.push(reason);
+            }
+        }
         for (key, durations) in record.durations() {
             if durations.is_empty() {
                 continue;
@@ -1719,6 +1828,8 @@ impl BenchmarkRunResult {
     pub fn add_iteration(&mut self, index: usize, recorder: BenchmarkRecorder) {
         self.iteration_results.push(IterationResult {
             index,
+            invalid_reasons: recorder.invalid_reasons(),
+            non_measurements: recorder.non_measurements(),
             skipped: None,
             duration_samples: recorder
                 .durations()
@@ -1743,6 +1854,8 @@ impl BenchmarkRunResult {
         self.iteration_results
             .extend((0..iterations).map(|index| IterationResult {
                 index,
+                invalid_reasons: Vec::new(),
+                non_measurements: HashMap::new(),
                 skipped: Some(reason.to_string()),
                 duration_samples: HashMap::new(),
                 count_samples: HashMap::new(),
@@ -1760,6 +1873,7 @@ mod tests {
         BenchmarkSuiteResult {
             schema_version: 2,
             harness_version: HARNESS_VERSION,
+            sdk_selection: None,
             partitions: vec![],
             suite_fingerprint: None,
             suite: "CI".to_string(),
@@ -1999,6 +2113,69 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_series_retain_reasons_and_never_contribute_samples() {
+        use super::super::NonMeasurement;
+        let key = ResultKey::primary("invocation");
+        let recorder = BenchmarkRecorder::new();
+        recorder.duration(&key, Duration::from_millis(7));
+        recorder.non_measurement(
+            &key,
+            NonMeasurement::Invalid {
+                reason: "wrong CPU result".into(),
+            },
+        );
+        let invalid_reason = InvalidReason::Authentication {
+            route: "/anonymous".into(),
+            status: 403,
+        };
+        recorder.invalidate(invalid_reason.clone());
+        let mut result = BenchmarkRunResult::new(run_config());
+        result.add_iteration(0, recorder);
+        let recorder = BenchmarkRecorder::new();
+        recorder.non_measurement(
+            &key,
+            NonMeasurement::NotApplicable {
+                reason: "no HTTP mount".into(),
+            },
+        );
+        result.add_iteration(1, recorder);
+        result.keep_primary_only();
+        result.drop_zero_counts(false);
+        result.drop_details();
+        let mut parsed: BenchmarkRunResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert!(parsed.duration_results.is_empty());
+        assert!(parsed.count_results.is_empty());
+        assert_eq!(parsed.failure_count(), 1);
+        assert_eq!(parsed.invalid_reasons, vec![invalid_reason.clone()]);
+        assert_eq!(
+            parsed.iteration_results[0].invalid_reasons,
+            vec![invalid_reason]
+        );
+        assert!(parsed.iteration_results[1].invalid_reasons.is_empty());
+        assert_eq!(
+            parsed.iteration_results[0].non_measurements[&key].reason(),
+            "wrong CPU result"
+        );
+        assert_eq!(
+            parsed.iteration_results[1].non_measurements[&key].reason(),
+            "no HTTP mount"
+        );
+        for iteration in &parsed.iteration_results {
+            iteration.validate().unwrap();
+        }
+        parsed.iteration_results[1]
+            .duration_samples
+            .insert(key.clone(), vec![0.0]);
+        assert!(parsed.iteration_results[1].validate().is_err());
+        parsed.iteration_results[1].duration_samples.clear();
+        parsed.iteration_results[1]
+            .non_measurements
+            .insert(key, NonMeasurement::NotApplicable { reason: " ".into() });
+        assert!(parsed.iteration_results[1].validate().is_err());
+    }
+
+    #[test]
     fn suite_report_is_loud_about_failures_and_silent_without_them() {
         let mut clean = BenchmarkRunResult::new(run_config());
         clean.add(recorder_with_failures(&[]));
@@ -2059,6 +2236,91 @@ mod tests {
         let mut result = serde_json::to_value(suite_result()).unwrap();
         result.as_object_mut().unwrap().remove("harness_version");
         assert!(serde_json::from_value::<BenchmarkSuiteResult>(result).is_err());
+    }
+
+    #[test]
+    fn console_scopes_invalid_runs_and_keeps_only_valid_performance_rows() {
+        let runs: Vec<_> = [7, 13, 19]
+            .into_iter()
+            .map(|size| RunConfig {
+                size,
+                ..run_config()
+            })
+            .collect();
+        let results = runs
+            .iter()
+            .map(|config| {
+                let recorder = BenchmarkRecorder::new();
+                recorder.duration(
+                    &"invocation".into(),
+                    Duration::from_millis(config.size as u64),
+                );
+                recorder.count(&"items".into(), config.size as u64);
+                if config.size != 7 {
+                    recorder.invalidate(InvalidReason::Authentication {
+                        route: "/anonymous".into(),
+                        status: 403,
+                    });
+                }
+                let mut run = BenchmarkRunResult::new(config.clone());
+                run.add_iteration(0, recorder);
+                run
+            })
+            .collect();
+        let mut result = BenchmarkResult {
+            name: "latency".into(),
+            description: String::new(),
+            entry_version: 1,
+            iterations: 1,
+            series_key: "key".into(),
+            measurement_environment: measurement_environment(),
+            ceiling: None,
+            runs,
+            results,
+            run_id: None,
+        };
+        let shown = result.view().to_string();
+        let invalid: Vec<_> = shown
+            .lines()
+            .filter(|line| line.contains("INVALID"))
+            .collect();
+        assert_eq!(invalid.len(), 2);
+        for size in [13, 19] {
+            assert!(
+                invalid
+                    .iter()
+                    .any(|line| line.contains(&format!("size {size}"))
+                        && line.contains("/anonymous")
+                        && line.contains("403")),
+                "{shown}"
+            );
+        }
+        let (_, tables) = shown.split_once("Results for").unwrap();
+        assert!(tables.contains("7.00ms"), "{shown}");
+        assert!(!tables.contains("13"), "{shown}");
+        assert!(!tables.contains("19"), "{shown}");
+        let saved: BenchmarkResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap(),
+            serde_json::to_value(&result).unwrap()
+        );
+        for run in &saved.results {
+            assert_eq!(
+                run.iteration_results[0].duration_samples[&ResultKey::primary("invocation")],
+                vec![run.run_config.size as f64]
+            );
+        }
+        result.results.remove(0);
+        let shown = result.view().to_string();
+        assert_eq!(
+            shown
+                .lines()
+                .filter(|line| line.contains("INVALID"))
+                .count(),
+            2
+        );
+        assert!(!shown.contains("Results for"), "{shown}");
     }
 
     fn measurement_environment() -> MeasurementEnvironment {
@@ -2176,7 +2438,7 @@ mod tests {
         let environment = measurement_environment();
         assert_eq!(
             environment.series_key(HARNESS_VERSION, 3),
-            "9905faa1e871f7cab96a278f371b15b238f7e77b80c04664fb35c371db3e4a24"
+            "9bf68d593be4fe0ef70c350aead67806c9ff4aa414212de513feae815c8a8d9e"
         );
         let key = environment.series_key(1, 3);
         assert_eq!(key, environment.series_key(1, 3));
@@ -2264,6 +2526,10 @@ mod tests {
         let mut template = suite_result();
         template.run_id = Some("workflow-17-attempt-2".into());
         template.suite_fingerprint = Some(suite.fingerprint());
+        template.sdk_selection = Some(super::super::languages::SdkSelection::new(
+            jiff::civil::date(2026, 12, 1),
+            true,
+        ));
         template.source = Some(BenchmarkSource {
             repository: Some("golemcloud/golem".into()),
             commit_sha: Some("a".repeat(40)),
@@ -2319,6 +2585,12 @@ mod tests {
                             let recorder = BenchmarkRecorder::new();
                             if index == 1 {
                                 recorder.failure(&"invocation".into(), "failed middle iteration");
+                                if config.size == 7 {
+                                    recorder.invalidate(InvalidReason::Authentication {
+                                        route: "/anonymous".into(),
+                                        status: 401,
+                                    });
+                                }
                             } else {
                                 recorder.duration(
                                     &"invocation".into(),
@@ -2366,6 +2638,14 @@ mod tests {
         );
         assert_eq!(merged.artifacts.as_ref().unwrap().fixtures.len(), 4);
         assert_eq!(merged.failure_count(), 3);
+        assert_eq!(merged.invalid_count(), 1);
+        assert_eq!(
+            merged.results[0].results[0].iteration_results[1]
+                .invalid_reasons
+                .len(),
+            1
+        );
+        assert!(merged.results[0].results[1].invalid_reasons.is_empty());
         assert_ne!(
             merged.results[0]
                 .measurement_environment
@@ -2395,7 +2675,7 @@ mod tests {
         duplicate_suite.benchmarks[1].name = "startup-no-cache".into();
         assert!(duplicate_suite.validate_entry_names().is_err());
 
-        for mutation in 0..18 {
+        for mutation in 0..21 {
             let mut wrong = partials.clone();
             match mutation {
                 0 => wrong[1].source.as_mut().unwrap().commit_sha = Some("commit-b".into()),
@@ -2451,10 +2731,20 @@ mod tests {
                         partial.source.as_mut().unwrap().commit_sha = Some("short".into());
                     }
                 }
-                _ => {
+                17 => {
                     for partial in &mut wrong {
                         partial.source.as_mut().unwrap().source_ref = None;
                     }
+                }
+                18 => wrong[1].sdk_selection = None,
+                19 => {
+                    for partial in &mut wrong {
+                        partial.sdk_selection.as_mut().unwrap().selected.pop();
+                    }
+                }
+                _ => {
+                    wrong[0].results[0].results.pop();
+                    wrong[0].results[0].runs.pop();
                 }
             }
             assert!(

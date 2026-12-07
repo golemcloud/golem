@@ -125,6 +125,7 @@ where
         | OplogEntry::FilesystemOrderingPoint { .. }
         | OplogEntry::ToolAttachmentControl { .. }
         | OplogEntry::SnapshotConfirmed { .. }
+        | OplogEntry::SecretStandInCreated { .. }
         | OplogEntry::SpanClosed { .. }
         | OplogEntry::RpcWaiterRegistered { .. }
         | OplogEntry::RpcWaitersWoken { .. } => {}

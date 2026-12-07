@@ -43,6 +43,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ReadStreamSlotSuccess, ResolveRevertLastInvocationsRequest, ResumeWorkerRequest,
     RevertWorkerRequest, SearchOplogResponse, UpdateWorkerRequest,
 };
+use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::RetryConfig;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentConfigEntryDto;
@@ -80,7 +81,10 @@ use golem_service_base::service::routing_table::{HasRoutingTableService, Routing
 use std::pin::Pin;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
@@ -593,6 +597,34 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for ExistingAg
     }
 }
 
+/// What an invocation read takes from the request entry of the invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvocationCallerRead {
+    /// No caller; the request entry is not read.
+    Skip,
+    /// The caller without claims.
+    Hidden,
+    /// The caller with claims, only when the request entry is still the one at `request_index`,
+    /// which the worker service authorized.
+    Shown { request_index: u64 },
+}
+
+impl InvocationCallerRead {
+    fn claims(self) -> ClaimVisibility {
+        match self {
+            Self::Shown { .. } => ClaimVisibility::Shown,
+            Self::Skip | Self::Hidden => ClaimVisibility::Hidden,
+        }
+    }
+
+    fn expected_request_index(self) -> Option<u64> {
+        match self {
+            Self::Shown { request_index } => Some(request_index),
+            Self::Skip | Self::Hidden => None,
+        }
+    }
+}
+
 #[async_trait]
 pub trait WorkerClient: Send + Sync {
     async fn invocation_handle(
@@ -840,14 +872,15 @@ pub trait WorkerClient: Send + Sync {
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<bool>;
 
-    /// `None` when the agent has no invocation with this ID.
+    /// No summary when the agent has no invocation with this ID.
     async fn get_invocation(
         &self,
         agent_id: &AgentId,
         invocation_id: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
+        caller: InvocationCallerRead,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Option<workerexecutor::v1::InvocationSummary>>;
+    ) -> WorkerResult<workerexecutor::v1::GetInvocationSuccess>;
 
     /// Lists one page. The agent, environment and caller of `request` are filled in here.
     async fn list_invocations(
@@ -1026,6 +1059,79 @@ pub struct WorkerExecutorWorkerClient {
     routing_table_service: Arc<RoutingTableService>,
     /// Admits oplog entry reads, each of which holds one full oplog entry in memory.
     oplog_entry_reads: Arc<Semaphore>,
+    running_snapshots: Cache<RunningSnapshotKey, (), Arc<Vec<ExistingAgent>>, WorkerExecutorError>,
+    listings: Cache<ListingKey, (), Arc<tokio::sync::Mutex<Listing>>, WorkerExecutorError>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ListingKey {
+    id: uuid::Uuid,
+    environment_id: EnvironmentId,
+    type_id: TypeId,
+    filter: Option<AgentFilter>,
+    precise: bool,
+    caller: AuthCtx,
+}
+
+/// The worker service owns the walk: two successive storage pages may come from different
+/// executors. Only the most recent continuation can be retried, with its original limits.
+#[derive(Default)]
+struct Listing {
+    seen: HashSet<AgentId>,
+    storage_cursor: Option<ScanCursor>,
+    next_page: u64,
+    last_response: Option<(u64, Option<PageScanRequest>, FoundAgents<ExistingAgent>)>,
+}
+
+const MAX_LISTING_IDS: usize = 65_536;
+
+impl Listing {
+    /// Do not refill a short or empty page: the executor's grant bounds the original scan.
+    /// Commit the new IDs and the next storage cursor together, only after a successful scan.
+    fn finish_page(
+        &mut self,
+        id: uuid::Uuid,
+        count: u64,
+        page_scan: Option<PageScanRequest>,
+        mut response: FoundAgents<ExistingAgent>,
+    ) -> WorkerResult<FoundAgents<ExistingAgent>> {
+        let mut new_ids = HashSet::new();
+        response.agents.retain(|agent| {
+            let id = agent.metadata.agent_id;
+            !self.seen.contains(&id) && new_ids.insert(id)
+        });
+        let first = self.next_page == 0;
+        if first && response.cursor.is_none() {
+            return Ok(response);
+        }
+        if self.seen.len() + new_ids.len() > MAX_LISTING_IDS {
+            return Err(WorkerExecutorError::invalid_request(
+                "Agent listing reached its in-memory ID limit; restart with a narrower filter",
+            )
+            .into());
+        }
+        self.next_page += 1;
+        self.storage_cursor = response.cursor.take();
+        if self.storage_cursor.is_some() {
+            self.seen.extend(new_ids);
+            response.cursor = Some(ScanCursor::new(format!("list1_{id}:{}", self.next_page)));
+        } else {
+            self.seen = HashSet::new();
+        }
+        if !first {
+            self.last_response = Some((count, page_scan, response.clone()));
+        }
+        Ok(response)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RunningSnapshotKey {
+    id: uuid::Uuid,
+    environment_id: EnvironmentId,
+    type_id: TypeId,
+    filter: AgentFilter,
+    caller: AuthCtx,
 }
 
 impl WorkerExecutorWorkerClient {
@@ -1042,6 +1148,24 @@ impl WorkerExecutorWorkerClient {
             worker_executor_retries,
             routing_table_service,
             oplog_entry_reads: Arc::new(Semaphore::new(max_concurrent_oplog_entry_reads)),
+            running_snapshots: Cache::new(
+                Some(64),
+                FullCacheEvictionMode::LeastRecentlyUsed(1),
+                BackgroundEvictionMode::OlderThan {
+                    ttl: std::time::Duration::from_secs(60),
+                    period: std::time::Duration::from_secs(10),
+                },
+                "running_agent_snapshots",
+            ),
+            listings: Cache::new(
+                Some(64),
+                FullCacheEvictionMode::LeastRecentlyUsed(1),
+                BackgroundEvictionMode::OlderThan {
+                    ttl: std::time::Duration::from_secs(60),
+                    period: std::time::Duration::from_secs(10),
+                },
+                "agent_listing_sessions",
+            ),
         }
     }
 
@@ -1051,9 +1175,10 @@ impl WorkerExecutorWorkerClient {
         environment_id: EnvironmentId,
         filter: Option<AgentFilter>,
         auth_ctx: AuthCtx,
+        replayable: bool,
     ) -> WorkerResult<Vec<ExistingAgent>> {
         let result = self.call_worker_executor(
-            AllExecutors,
+            AllExecutors { replayable },
             "get_running_workers_metadata",
             move |worker_executor_client| {
                 Box::pin(
@@ -1622,38 +1747,144 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         validate_agent_enumeration_count(count)?;
         validate_page_scan(page_scan)?;
 
-        if let Some(running_filter) =
-            running_metadata_fast_path_filter(&filter, &cursor, page_scan.is_some())
-        {
-            let result = self
-                .find_running_metadata_internal(
-                    type_id,
-                    environment_id,
-                    Some(running_filter),
-                    auth_ctx.clone(),
+        if let Some(running_filter) = running_metadata_fast_path_filter(&filter) {
+            // One resident fan-out uses the whole call allowance. It does not examine stored keys.
+            let grant = page_scan.map(|r| PageScanGrant {
+                calls: 1,
+                keys: r.keys,
+                millis: r.millis,
+            });
+            let invalid = || {
+                WorkerExecutorError::invalid_request(
+                    "Invalid or expired running-agent snapshot cursor; restart the listing",
                 )
-                .await?;
-            // The fast path returns no cursor, so it is only complete when every match fits in
-            // one page.
-            if result.len() <= count as usize {
-                return Ok(FoundAgents {
-                    cursor: None,
-                    agents: result,
-                    page_scan: None,
-                });
+            };
+            let (id, offset) = if cursor.is_finished() {
+                (uuid::Uuid::new_v4(), 0usize)
+            } else {
+                let (id, offset) = cursor
+                    .as_str()
+                    .strip_prefix("run1_")
+                    .and_then(|s| s.split_once(':'))
+                    .ok_or_else(invalid)?;
+                (
+                    id.parse().map_err(|_| invalid())?,
+                    offset.parse().map_err(|_| invalid())?,
+                )
+            };
+            let key = RunningSnapshotKey {
+                id,
+                environment_id,
+                type_id,
+                filter: running_filter,
+                caller: auth_ctx,
+            };
+            let snapshot = if cursor.is_finished() {
+                let mut agents = self
+                    .find_running_metadata_internal(
+                        type_id,
+                        environment_id,
+                        Some(key.filter.clone()),
+                        key.caller.clone(),
+                        page_scan.is_none(),
+                    )
+                    .await?;
+                agents.sort_unstable_by_key(|a| a.metadata.agent_id);
+                agents.dedup_by_key(|a| a.metadata.agent_id);
+                if agents.len() as u64 <= count {
+                    return Ok(FoundAgents {
+                        cursor: None,
+                        agents,
+                        page_scan: grant,
+                    });
+                }
+                self.running_snapshots
+                    .get_or_insert_simple(&key, async move || Ok(Arc::new(agents)))
+                    .await?
+            } else {
+                self.running_snapshots.get(&key).await.ok_or_else(invalid)?
+            };
+            if offset >= snapshot.len() {
+                return Err(invalid().into());
             }
+            let end = offset
+                .saturating_add(usize::try_from(count).unwrap_or(usize::MAX))
+                .min(snapshot.len());
+            return Ok(FoundAgents {
+                cursor: (end < snapshot.len()).then(|| ScanCursor::new(format!("run1_{id}:{end}"))),
+                agents: snapshot[offset..end].to_vec(),
+                page_scan: grant,
+            });
         }
-        self.find_metadata_internal(
+        let invalid = || {
+            WorkerExecutorError::invalid_request(
+                "Invalid or expired agent listing cursor; restart the listing",
+            )
+        };
+        let first = cursor.is_finished();
+        let (id, page) = if first {
+            (uuid::Uuid::new_v4(), 0u64)
+        } else {
+            let (id, page) = cursor
+                .as_str()
+                .strip_prefix("list1_")
+                .and_then(|s| s.split_once(':'))
+                .ok_or_else(invalid)?;
+            (
+                id.parse().map_err(|_| invalid())?,
+                page.parse().map_err(|_| invalid())?,
+            )
+        };
+        let key = ListingKey {
+            id,
+            environment_id,
             type_id,
             filter,
-            cursor,
-            count,
             precise,
-            page_scan,
-            environment_id,
-            auth_ctx,
-        )
-        .await
+            caller: auth_ctx,
+        };
+        let session = if first {
+            Arc::default()
+        } else {
+            self.listings.get(&key).await.ok_or_else(invalid)?
+        };
+        let mut listing = session.lock().await;
+        if !first && page.checked_add(1) == Some(listing.next_page) {
+            let (previous_count, previous_scan, response) =
+                listing.last_response.as_ref().ok_or_else(invalid)?;
+            if (*previous_count, *previous_scan) != (count, page_scan) {
+                return Err(invalid().into());
+            }
+            return Ok(response.clone());
+        }
+        if page != listing.next_page {
+            return Err(invalid().into());
+        }
+        let storage_cursor = if first {
+            ScanCursor::default()
+        } else {
+            listing.storage_cursor.clone().ok_or_else(invalid)?
+        };
+        let response = self
+            .find_metadata_internal(
+                type_id,
+                key.filter.clone(),
+                storage_cursor,
+                count,
+                precise,
+                page_scan,
+                environment_id,
+                key.caller.clone(),
+            )
+            .await?;
+        let response = listing.finish_page(id, count, page_scan, response)?;
+        drop(listing);
+        if first && response.cursor.is_some() {
+            self.listings
+                .get_or_insert_simple(&key, async move || Ok(session))
+                .await?;
+        }
+        Ok(response)
     }
 
     async fn resume(
@@ -2238,6 +2469,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     environment_id: Some(environment_id.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
                     caller: Some(caller.clone()),
+                    never_live: false,
                 }))
             },
             |response| match response.into_inner() {
@@ -2395,8 +2627,9 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         invocation_id: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
+        caller: InvocationCallerRead,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Option<workerexecutor::v1::InvocationSummary>> {
+    ) -> WorkerResult<workerexecutor::v1::GetInvocationSuccess> {
         let agent_id = *agent_id;
         let invocation_id = *invocation_id;
         self.call_worker_executor(
@@ -2409,12 +2642,15 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
                         invocation_id: Some(invocation_id.0.into()),
+                        claims: caller.claims().to_protobuf(),
+                        expected_request_index: caller.expected_request_index(),
+                        include_caller: caller != InvocationCallerRead::Skip,
                     },
                 ))
             },
             |response| match response.into_inner().result {
                 Some(workerexecutor::v1::get_invocation_response::Result::Success(success)) => {
-                    Ok(success.invocation)
+                    Ok(success)
                 }
                 Some(workerexecutor::v1::get_invocation_response::Result::Failure(err)) => {
                     Err(err.into())
@@ -3352,21 +3588,12 @@ fn is_filter_with_running_status(filter: &AgentFilter) -> bool {
     }
 }
 
-/// The filter for the running-agents fast path, when the request can use it. The enumeration of
+/// The filter for a resident running-agent snapshot. The enumeration of
 /// running agents has no default durability mode, so the filter gets the default of the full
 /// enumeration: durable agents only, unless the filter mentions a mode.
-fn running_metadata_fast_path_filter(
-    filter: &Option<AgentFilter>,
-    cursor: &ScanCursor,
-    page_call: bool,
-) -> Option<AgentFilter> {
-    // The fast path asks every executor for all of its active agents, so a call of a listing
-    // page, which scans within a page share, does not take it.
-    if page_call {
-        return None;
-    }
+fn running_metadata_fast_path_filter(filter: &Option<AgentFilter>) -> Option<AgentFilter> {
     let filter = filter.as_ref()?;
-    if !cursor.is_finished() || !is_filter_with_running_status(filter) {
+    if !is_filter_with_running_status(filter) {
         return None;
     }
     Some(if filter.mentions_mode() {
@@ -3384,7 +3611,7 @@ mod running_metadata_fast_path_tests {
     use super::running_metadata_fast_path_filter;
     use golem_common::base_model::worker_filter::FilterComparator;
     use golem_common::model::agent::AgentMode;
-    use golem_common::model::{AgentFilter, AgentStatus, ScanCursor};
+    use golem_common::model::{AgentFilter, AgentStatus};
     use test_r::test;
 
     fn running() -> AgentFilter {
@@ -3396,35 +3623,9 @@ mod running_metadata_fast_path_tests {
     }
 
     #[test]
-    fn running_filter_uses_fast_path_only_without_a_cursor() {
-        assert!(
-            running_metadata_fast_path_filter(&Some(running()), &ScanCursor::default(), false)
-                .is_some()
-        );
-        assert!(
-            running_metadata_fast_path_filter(
-                &Some(running()),
-                &ScanCursor::new("malformed".to_string()),
-                false
-            )
-            .is_none()
-        );
-    }
-
-    /// The fast path asks every executor for all of its active agents with no scan budget, so a
-    /// call of a listing page never takes it.
-    #[test]
-    fn a_page_call_does_not_take_the_fast_path() {
-        assert!(
-            running_metadata_fast_path_filter(&Some(running()), &ScanCursor::default(), true)
-                .is_none()
-        );
-    }
-
-    #[test]
     fn fast_path_lists_durable_agents_unless_the_filter_mentions_a_mode() {
         assert_eq!(
-            running_metadata_fast_path_filter(&Some(running()), &ScanCursor::default(), false),
+            running_metadata_fast_path_filter(&Some(running())),
             Some(AgentFilter::new_and(vec![
                 running(),
                 mode(AgentMode::Durable)
@@ -3435,11 +3636,7 @@ mod running_metadata_fast_path_tests {
             AgentFilter::new_or(vec![mode(AgentMode::Ephemeral), mode(AgentMode::Durable)]),
         ]);
         assert_eq!(
-            running_metadata_fast_path_filter(
-                &Some(ephemeral.clone()),
-                &ScanCursor::default(),
-                false
-            ),
+            running_metadata_fast_path_filter(&Some(ephemeral.clone())),
             Some(ephemeral)
         );
     }
@@ -4281,6 +4478,8 @@ mod rejection_mapping_tests {
         /// the semaphore, and returns a `Log` entry at the requested index.
         oplog_entry_release: Option<Arc<tokio::sync::Semaphore>>,
         listing_failure: Option<tonic::Code>,
+        residents: Arc<std::sync::Mutex<Vec<golem_api_grpc::proto::golem::worker::AgentMetadata>>>,
+        listing_pages: BTreeMap<String, GetWorkersMetadataSuccessResponse>,
     }
 
     macro_rules! unimplemented_unary {
@@ -4429,11 +4628,18 @@ mod rejection_mapping_tests {
                 .map(Response::new)
         }
         unimplemented_unary!(resume_worker, ResumeWorkerRequest, ResumeWorkerResponse);
-        unimplemented_unary!(
-            get_running_workers_metadata,
-            GetRunningWorkersMetadataRequest,
-            GetRunningWorkersMetadataResponse
-        );
+        async fn get_running_workers_metadata(
+            &self,
+            _: Request<GetRunningWorkersMetadataRequest>,
+        ) -> Result<Response<GetRunningWorkersMetadataResponse>, Status> {
+            Ok(Response::new(GetRunningWorkersMetadataResponse {
+                result: Some(get_running_workers_metadata_response::Result::Success(
+                    GetRunningWorkersMetadataSuccessResponse {
+                        workers: self.residents.lock().unwrap().clone(),
+                    },
+                )),
+            }))
+        }
         async fn get_workers_metadata(
             &self,
             request: Request<GetWorkersMetadataRequest>,
@@ -4442,22 +4648,24 @@ mod rejection_mapping_tests {
             if let Some(code) = self.listing_failure {
                 return Err(Status::new(code, "connection reset"));
             }
-            let page_scan = request
-                .into_inner()
-                .page_scan
-                .map(|page_scan| PageScanGrant {
-                    calls: 1,
-                    keys: page_scan.keys,
-                    millis: page_scan.millis,
-                });
+            let request = request.into_inner();
+            let page_scan = request.page_scan.map(|page_scan| PageScanGrant {
+                calls: 1,
+                keys: page_scan.keys,
+                millis: page_scan.millis,
+            });
+            let mut page = if self.listing_pages.is_empty() {
+                GetWorkersMetadataSuccessResponse::default()
+            } else {
+                let cursor: super::ScanCursor = request.cursor.unwrap().into();
+                self.listing_pages
+                    .get(cursor.as_str())
+                    .cloned()
+                    .ok_or_else(|| Status::invalid_argument("unexpected storage cursor"))?
+            };
+            page.page_scan = page_scan;
             Ok(Response::new(GetWorkersMetadataResponse {
-                result: Some(get_workers_metadata_response::Result::Success(
-                    GetWorkersMetadataSuccessResponse {
-                        workers: vec![],
-                        cursor: None,
-                        page_scan,
-                    },
-                )),
+                result: Some(get_workers_metadata_response::Result::Success(page)),
             }))
         }
         unimplemented_unary!(update_worker, UpdateWorkerRequest, UpdateWorkerResponse);
@@ -4731,6 +4939,127 @@ mod rejection_mapping_tests {
         crate::api::common::ApiEndpointError::from(error)
             .into_response()
             .status()
+    }
+
+    #[test]
+    async fn running_pages_keep_the_original_resident_snapshot() {
+        use golem_common::base_model::worker_filter::FilterComparator;
+        use golem_common::model::{AgentFilter, AgentStatus, PageScanRequest, ScanCursor};
+        let env = EnvironmentId::new();
+        let executor = RejectingExecutor::default();
+        let residents = executor.residents.clone();
+        let general_calls = executor.calls.clone();
+        let agent = |n| golem_api_grpc::proto::golem::worker::AgentMetadata {
+            agent_id: Some(AgentId::from_parts(7, n).into()),
+            component_id: Some(super::ComponentId::new().into()),
+            environment_id: Some(env.into()),
+            created_by: Some(AccountId::new().into()),
+            created_at: Some(Default::default()),
+            component_revision: 1,
+            ..Default::default()
+        };
+        *residents.lock().unwrap() = vec![agent(2), agent(1)];
+        let (client, _) = client_against(executor, 32 * 1024 * 1024).await;
+        let page = |env, cursor| {
+            client.find_metadata(
+                7u32.try_into().unwrap(),
+                Some(AgentFilter::new_status(
+                    FilterComparator::Equal,
+                    AgentStatus::Running,
+                )),
+                cursor,
+                1,
+                false,
+                Some(PageScanRequest::FIRST),
+                env,
+                AuthCtx::System,
+            )
+        };
+        let first = page(env, ScanCursor::default()).await.unwrap();
+        assert_eq!(first.agents[0].metadata.agent_id, AgentId::from_parts(7, 1));
+        let cursor = first.cursor.unwrap();
+        *residents.lock().unwrap() = vec![agent(3)];
+        assert!(page(EnvironmentId::new(), cursor.clone()).await.is_err());
+        for _ in 0..2 {
+            let last = page(env, cursor.clone()).await.unwrap();
+            assert!(last.cursor.is_none());
+            assert_eq!(last.agents[0].metadata.agent_id, AgentId::from_parts(7, 2));
+        }
+        let fresh = page(env, ScanCursor::default()).await.unwrap();
+        assert_eq!(fresh.agents[0].metadata.agent_id, AgentId::from_parts(7, 3));
+        assert_eq!(general_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    async fn general_listing_skips_archived_prefix_of_an_agent_already_returned() {
+        use golem_common::model::{PageScanRequest, ScanCursor};
+        let env = EnvironmentId::new();
+        let agent = |n| golem_api_grpc::proto::golem::worker::AgentMetadata {
+            agent_id: Some(AgentId::from_parts(7, n).into()),
+            component_id: Some(super::ComponentId::new().into()),
+            environment_id: Some(env.into()),
+            created_by: Some(AccountId::new().into()),
+            created_at: Some(Default::default()),
+            component_revision: 1,
+            ..Default::default()
+        };
+        let storage_page = |ids: &[u64], next: Option<&str>| GetWorkersMetadataSuccessResponse {
+            workers: ids.iter().map(|n| agent((*n).into())).collect(),
+            cursor: next.map(|s| ScanCursor::new(s.to_string()).into()),
+            page_scan: None,
+        };
+        let executor = RejectingExecutor {
+            listing_pages: BTreeMap::from([
+                (String::new(), storage_page(&[1, 2], Some("archive"))),
+                ("archive".into(), storage_page(&[1], Some("archive-next"))),
+                ("archive-next".into(), storage_page(&[3, 2], None)),
+            ]),
+            ..Default::default()
+        };
+        let calls = executor.calls.clone();
+        let (client, _) = client_against(executor, 32 * 1024 * 1024).await;
+        let page = |env, cursor| {
+            client.find_metadata(
+                7u32.try_into().unwrap(),
+                None,
+                cursor,
+                2,
+                false,
+                Some(PageScanRequest {
+                    keys: 2,
+                    millis: 10,
+                }),
+                env,
+                AuthCtx::System,
+            )
+        };
+        let ids = |p: &super::FoundAgents<super::ExistingAgent>| {
+            p.agents
+                .iter()
+                .map(|a| a.metadata.agent_id)
+                .collect::<Vec<_>>()
+        };
+        let first = page(env, ScanCursor::default()).await.unwrap();
+        assert_eq!(
+            ids(&first),
+            [AgentId::from_parts(7, 1), AgentId::from_parts(7, 2)]
+        );
+        let cursor = first.cursor.unwrap();
+        assert!(page(EnvironmentId::new(), cursor.clone()).await.is_err());
+        let second = page(env, cursor.clone()).await.unwrap();
+        assert!(second.agents.is_empty());
+        assert_eq!(second.page_scan.unwrap().keys, 2);
+        let retry = page(env, cursor.clone()).await.unwrap();
+        assert!(retry.agents.is_empty());
+        assert_eq!(retry.cursor, second.cursor);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let next = second.cursor.unwrap();
+        let last = page(env, next.clone()).await.unwrap();
+        assert!(last.cursor.is_none());
+        assert_eq!(ids(&last), [AgentId::from_parts(7, 3)]);
+        assert_eq!(ids(&page(env, next).await.unwrap()), ids(&last));
+        assert!(page(env, cursor).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     /// A page call that found no executor fails at once: the routing would retry it with no end,

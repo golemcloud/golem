@@ -21,9 +21,59 @@ import {
 }
 
 // Values
+pub fn cabi_realloc(Int32, Int32, Int32, Int32) -> Int32
+
 pub fn collect_app_config_overrides(AppConfigOverride, Array[String]) -> Array[@common.TypedAgentConfigValue] raise @common.AgentError
 
 pub fn collect_database_config_overrides(DatabaseConfigOverride, Array[String]) -> Array[@common.TypedAgentConfigValue] raise @common.AgentError
+
+pub fn wasmExportAsyncInitialize(Int32, Int32, Int32) -> Int32
+
+pub fn wasmExportAsyncInvokeGolemAgentGuest(Int32, Int32, Int32) -> Int32
+
+pub fn wasmExportAsyncInvokeGolemToolGuest(Int32, Int32, Int32) -> Int32
+
+pub fn wasmExportAsyncInvokeToolMiddleware(Int32, Int32, Int32) -> Int32
+
+pub fn wasmExportAsyncLoad(Int32, Int32, Int32) -> Int32
+
+pub fn wasmExportAsyncSave(Int32, Int32, Int32) -> Int32
+
+pub fn wasmExportDiscoverAgentTypes() -> Int32
+
+pub fn wasmExportDiscoverAgentTypesPostReturn(Int32) -> Unit
+
+pub fn wasmExportDiscoverToolMiddlewares() -> Int32
+
+pub fn wasmExportDiscoverToolMiddlewaresPostReturn(Int32) -> Unit
+
+pub fn wasmExportDiscoverTools() -> Int32
+
+pub fn wasmExportDiscoverToolsPostReturn(Int32) -> Unit
+
+pub fn wasmExportGetDefinition() -> Int32
+
+pub fn wasmExportGetDefinitionPostReturn(Int32) -> Unit
+
+pub fn wasmExportGetTool(Int32, Int32) -> Int32
+
+pub fn wasmExportGetToolMiddleware(Int32, Int32) -> Int32
+
+pub fn wasmExportGetToolMiddlewarePostReturn(Int32) -> Unit
+
+pub fn wasmExportGetToolPostReturn(Int32) -> Unit
+
+pub fn wasmExportInitialize(Int32, Int32, Int32, Int32, Int32) -> Int32
+
+pub fn wasmExportInvokeGolemAgentGuest(Int32, Int32, Int32, Int32, Int32) -> Int32
+
+pub fn wasmExportInvokeGolemToolGuest(Int32) -> Int32
+
+pub fn wasmExportInvokeToolMiddleware(Int32) -> Int32
+
+pub fn wasmExportLoad(Int32, Int32, Int32, Int32, Int32, Int32, Int32) -> Int32
+
+pub fn wasmExportSave() -> Int32
 
 // Errors
 
@@ -126,11 +176,12 @@ pub fn CanonicalGitClient::new_for(String) -> Self
 pub fn CanonicalGitClient::remote(Self, UInt32, @schema.Path, Bool, Map[String, String]) -> CanonicalGitRemoteClient
 pub fn CanonicalGitClient::stash(Self, UInt32, @schema.Path) -> CanonicalGitStashClient
 
+#derive(Eq)
 pub(all) enum CanonicalGitOutputMode {
   Human
   Porcelain
   Json
-} derive(Eq)
+}
 pub impl @schema.FromSchema for CanonicalGitOutputMode
 pub impl @schema.FromWire for CanonicalGitOutputMode
 pub impl @schema.IntoSchema for CanonicalGitOutputMode
@@ -168,11 +219,12 @@ pub fn CanonicalGrepClient::new() -> Self
 pub fn CanonicalGrepClient::new_for(String) -> Self
 pub async fn CanonicalGrepClient::replace(Self, CanonicalGrepColorMode, Bool, String, String, Array[@schema.Path]) -> Result[UInt64, @tool.ToolError[CanonicalGrepError]]
 
+#derive(Eq)
 pub(all) enum CanonicalGrepColorMode {
   Always
   Never
   Auto
-} derive(Eq)
+}
 pub impl @schema.FromSchema for CanonicalGrepColorMode
 pub impl @schema.FromWire for CanonicalGrepColorMode
 pub impl @schema.IntoSchema for CanonicalGrepColorMode
@@ -230,6 +282,7 @@ pub impl @tool-core.ToolErrorSchema for CanonicalStashError
 type ConfiguredAgent
 pub fn ConfiguredAgent::get_request_count(Self) -> UInt64
 pub fn ConfiguredAgent::handle_request(Self) -> Unit
+pub fn ConfiguredAgent::settings(Self) -> String
 
 pub(all) struct ConfiguredAgentClient {
   client : @rpc.AgentClient
@@ -242,18 +295,23 @@ pub fn ConfiguredAgentClient::get_by_id(@schema.AgentId) -> Self raise @host.Rpc
 pub fn ConfiguredAgentClient::get_get_request_count_invocation(@rpc.InvocationId) -> @rpc.Invocation[UInt64]
 pub fn ConfiguredAgentClient::get_handle_request_invocation(@rpc.InvocationId) -> @rpc.Invocation[Unit]
 pub async fn ConfiguredAgentClient::get_request_count(Self, scope_card? : @permissions.ScopeCard) -> UInt64
+pub fn ConfiguredAgentClient::get_settings_invocation(@rpc.InvocationId) -> @rpc.Invocation[String]
 pub async fn ConfiguredAgentClient::handle_request(Self, scope_card? : @permissions.ScopeCard) -> Unit
 pub async fn ConfiguredAgentClient::schedule_get_request_count(Self, @system-clock.Instant) -> @rpc.Invocation[UInt64]
 pub async fn ConfiguredAgentClient::schedule_handle_request(Self, @system-clock.Instant) -> @rpc.Invocation[Unit]
+pub async fn ConfiguredAgentClient::schedule_settings(Self, @system-clock.Instant) -> @rpc.Invocation[String]
 pub async fn[T] ConfiguredAgentClient::scoped_create(keyed? : Bool, config? : AppConfigOverride, env? : Array[(String, String)], async (Self) -> T) -> T
 pub async fn[T] ConfiguredAgentClient::scoped_get_by_id(@schema.AgentId, async (Self) -> T) -> T
 pub async fn[T] ConfiguredAgentClient::scoped_upsert(async (Self) -> T) -> T
 pub fn ConfiguredAgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
+pub async fn ConfiguredAgentClient::settings(Self, scope_card? : @permissions.ScopeCard) -> String
 pub async fn ConfiguredAgentClient::trigger_get_request_count(Self) -> @rpc.Invocation[UInt64]
 pub async fn ConfiguredAgentClient::trigger_handle_request(Self) -> @rpc.Invocation[Unit]
+pub async fn ConfiguredAgentClient::trigger_settings(Self) -> @rpc.Invocation[String]
 pub fn ConfiguredAgentClient::upsert() -> Self raise
 
-type Counter derive(ToJson, @json.FromJson)
+#derive(@json.FromJson, @json.ToJson)
+type Counter
 pub fn Counter::decrement(Self) -> Unit
 pub fn Counter::get_value(Self) -> UInt64
 pub fn Counter::increment(Self) -> Unit
@@ -438,11 +496,12 @@ pub async fn MultipartIndexClient::trigger_append(Self, Bytes) -> @rpc.Invocatio
 pub async fn MultipartIndexClient::trigger_read_index(Self) -> @rpc.Invocation[(Int32, Bytes)]
 pub fn MultipartIndexClient::upsert(String) -> Self raise
 
+#derive(Eq, @json.FromJson, @json.ToJson)
 pub(all) enum Priority {
   Low
   Medium
   High
-} derive(Eq, ToJson, @json.FromJson)
+}
 pub impl @schema.FromSchema for Priority
 pub impl @schema.FromWire for Priority
 pub impl @schema.IntoSchema for Priority
@@ -488,18 +547,20 @@ pub fn Site::serve(Self, @http.HttpRequest) -> @http.HttpResponse
 
 type StaticSite
 
+#derive(@json.FromJson, @json.ToJson)
 pub(all) struct TaskInfo {
   title : String
   priority : Priority
   description : String?
-} derive(ToJson, @json.FromJson)
+}
 pub impl @schema.FromSchema for TaskInfo
 pub impl @schema.FromWire for TaskInfo
 pub impl @schema.IntoSchema for TaskInfo
 pub impl @schema.IntoWire for TaskInfo
 pub impl @schema.WireSchema for TaskInfo
 
-type TaskManager derive(ToJson, @json.FromJson)
+#derive(@json.FromJson, @json.ToJson)
+type TaskManager
 pub fn TaskManager::add_task(Self, TaskInfo) -> UInt64
 pub fn TaskManager::get_by_priority(Self, Priority) -> Array[TaskInfo]
 pub fn TaskManager::get_tasks(Self) -> Array[TaskInfo]

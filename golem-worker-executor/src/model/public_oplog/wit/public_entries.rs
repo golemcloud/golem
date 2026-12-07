@@ -279,6 +279,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
             start: dropped_region.start.into(),
             end: dropped_region.end.into(),
         },
+        restored_revision: restored_revision.get(),
     } }
     CancelPendingInvocation { record CancelPendingInvocationParams => CancelPendingInvocationParameters {
         timestamp: timestamp.into(),
@@ -453,6 +454,10 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         resource_start_index: resource_start_index.map(Into::into),
         span_finished: public_span_finished_to_wit(span_finished),
+    } }
+    SecretStandInCreated { record SecretStandInCreatedParams => SecretStandInCreatedParameters {
+        timestamp: timestamp.into(),
+        secret: secret,
     } }
     RpcWaiterRegistered { record RpcWaiterRegisteredParams => RpcWaiterRegisteredParameters {
         timestamp: timestamp.into(),

@@ -98,7 +98,7 @@ func (s *Secret[T]) secretAdopt(h *types.Secret) {
 // the config-materialization path.
 func readSecretValue[T any](d *definitions, path []string) (T, error) {
 	var zero T
-	handleRes := host.GetConfigValue(path, d.GraphForType(reflect.TypeFor[Secret[T]]()))
+	handleRes := host.GetConfigValue(path, d.ConfigGraphForType(reflect.TypeFor[Secret[T]]()))
 	if handleRes.IsErr() {
 		return zero, configValueErrorToGo(path, handleRes.Err())
 	}
@@ -113,7 +113,7 @@ func readSecretValue[T any](d *definitions, path []string) (T, error) {
 
 // configSecretHandle mints a fresh handle to a config secret, for sending it.
 func configSecretHandle[T any](d *definitions, path []string) (*types.Secret, error) {
-	handleRes := host.GetConfigValue(path, d.GraphForType(reflect.TypeFor[Secret[T]]()))
+	handleRes := host.GetConfigValue(path, d.ConfigGraphForType(reflect.TypeFor[Secret[T]]()))
 	if handleRes.IsErr() {
 		return nil, configValueErrorToGo(path, handleRes.Err())
 	}
@@ -125,7 +125,11 @@ func configSecretHandle[T any](d *definitions, path []string) (*types.Secret, er
 func revealSecret[T any](d *definitions, path []string, handle *types.Secret) (T, error) {
 	var zero T
 	innerType := reflect.TypeFor[T]()
-	res := reveal.Reveal(handle, d.GraphForType(innerType))
+	graph := d.GraphForType(innerType)
+	if len(path) != 0 {
+		graph = d.ConfigGraphForType(innerType)
+	}
+	res := reveal.Reveal(handle, graph)
 	if res.IsErr() {
 		return zero, secretErrorToGo(path, res.Err())
 	}

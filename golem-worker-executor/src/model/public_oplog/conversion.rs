@@ -18,8 +18,8 @@ use crate::services::oplog::{
 };
 use golem_common::model::durable_stream::StreamSessionRecord;
 use golem_common::model::oplog::payload::types::{
-    PublicRpcResponse, PublicToolOperationTerminal, RecordedRpcResult, RecordedToolResult,
-    RemoteResultReference, SerializableCustomToolError, SerializableToolError,
+    PublicRpcResponse, PublicSecretDisguised, PublicToolOperationTerminal, RecordedRpcResult,
+    RecordedToolResult, RemoteResultReference, SerializableCustomToolError, SerializableToolError,
     SerializableToolOperationTerminal, SerializableToolResultValue, SerializableToolRpcError,
     SerializableToolStructuredResult,
 };
@@ -46,6 +46,13 @@ pub(super) fn host_response_to_public_value(
             .into_typed_schema_value()
             .map_err(|error| error.to_string())
         }
+        HostResponse::SecretDisguised(response) => PublicSecretDisguised {
+            result: response
+                .result
+                .map(|reference| format!("‹secret {}›", reference.path.join("."))),
+        }
+        .into_typed_schema_value()
+        .map_err(|error| error.to_string()),
         response => response
             .into_typed_schema_value()
             .map_err(|error| error.to_string()),
@@ -278,6 +285,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
         component_revision: ComponentRevision,
         claims: ClaimVisibility,
         pinned_plugins: Option<&[InstalledPlugin]>,
+        expected_request_window: Option<&RangeInclusive<OplogIndex>>,
     ) -> Result<Self, PublicEntryError> {
         let standalone = owner_kind == OwnerKind::StandaloneTool;
         let value = match value {
@@ -621,11 +629,13 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     }
                 };
 
+                // The entry records the revision that ran the invocation. A read that starts inside
+                // a region that a revert deleted can hold another revision.
                 let public_result = agent_invocation_result_to_public(
                     components.clone(),
                     owner_component_id,
                     agent_type_name,
-                    component_revision,
+                    entry_component_revision,
                     method_name.clone(),
                     invocation_result,
                 )
@@ -846,16 +856,21 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 update_attempt_index,
                 failure_class,
                 divergence: match divergence {
-                    Some(divergence) => Some(
-                        with_expected_request(
-                            divergence,
-                            &oplog_service,
-                            owned_agent_id,
-                            agent_mode,
+                    Some(divergence)
+                        if expected_request_window
+                            .is_none_or(|window| window.contains(&divergence.oplog_index)) =>
+                    {
+                        Some(
+                            with_expected_request(
+                                divergence,
+                                &oplog_service,
+                                owned_agent_id,
+                                agent_mode,
+                            )
+                            .await,
                         )
-                        .await,
-                    ),
-                    None => None,
+                    }
+                    divergence => divergence,
                 },
                 snapshot_assisted_details: snapshot_assisted_details.map(|details| {
                     PublicFailedSnapshotAssistedUpdateDetails {
@@ -978,9 +993,11 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             OplogEntry::Revert {
                 timestamp,
                 dropped_region,
+                restored_revision,
             } => Ok(PublicOplogEntry::Revert(RevertParams {
                 timestamp,
                 dropped_region,
+                restored_revision,
             })),
             OplogEntry::CancelPendingInvocation {
                 timestamp,
@@ -1353,6 +1370,12 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     reason,
                 },
             )),
+            OplogEntry::SecretStandInCreated { timestamp, mapping } => Ok(
+                PublicOplogEntry::SecretStandInCreated(SecretStandInCreatedParams {
+                    timestamp,
+                    secret: format!("‹secret {}›", mapping.path.join(".")),
+                }),
+            ),
             OplogEntry::CardDerived {
                 timestamp,
                 card,

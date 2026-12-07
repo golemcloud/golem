@@ -501,6 +501,11 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             }
             let _ = writeln!(result, "{pad}span finished:     {:?}", params.span_finished);
         }
+        PublicOplogEntry::SecretStandInCreated(params) => {
+            let _ = writeln!(result, "SECRET STAND-IN CREATED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}secret:            {}", params.secret);
+        }
         PublicOplogEntry::RpcWaiterRegistered(params) => {
             let _ = writeln!(result, "RPC WAITER REGISTERED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);

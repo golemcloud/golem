@@ -32,6 +32,10 @@ async fn standalone_host_result_is_readable_on_tag_zero() {
             componentWasm: {wasm}
             tools:
               native-conformance: {{}}
+        agents:
+          EnvironmentProbeCaller:
+            config:
+              marker: tag-zero-fixture
         "#, version = versions::sdk::MANIFEST, wasm = wasm.display()},
     )
     .unwrap();

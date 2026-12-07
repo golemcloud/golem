@@ -24,6 +24,8 @@ import (
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	secrets "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_secrets_types"
+	"github.com/golemcloud/golem/sdks/go/golem/internal/witschema"
+	witTypes "go.bytecodealliance.org/pkg/wit/types"
 )
 
 // Config/secret declaration and the pure read core are unit-tested here; the
@@ -41,7 +43,7 @@ type demoDBConfig struct {
 }
 type demoAppConfig struct {
 	Greeting string
-	Db       demoDBConfig
+	Db       demoDBConfig `golemConfig:"nested"`
 }
 
 // cfgConfiguredAgent registers the "Cfg" agent's definition (with config type Cfg
@@ -91,6 +93,57 @@ func TestConfigDeclarationsInMetadata(t *testing.T) {
 			}
 			if key == "greeting" && body.Tag() != types.SchemaTypeBodyStringType {
 				t.Errorf("greeting: value type tag = %d, want string(%d)", body.Tag(), types.SchemaTypeBodyStringType)
+			}
+		}
+	})
+}
+
+func TestConfigDefaultsInMetadata(t *testing.T) {
+	type cfg struct {
+		Unset    *string
+		Null     *string `golemDefault:"null"`
+		Greeting string  `golemDefault:"\"hello\""`
+		Password Secret[string]
+	}
+	withDefs(t, func(d *definitions) {
+		cfgConfiguredAgent[cfg](d)
+		want := map[string]witTypes.Option[string]{
+			"unset":    witTypes.None[string](),
+			"null":     witTypes.Some("null"),
+			"greeting": witTypes.Some(`"hello"`),
+			"password": witTypes.None[string](),
+		}
+		out, errs := d.discover()
+		if len(errs) != 0 {
+			t.Fatalf("unexpected definition errors: %v", errs)
+		}
+		if len(out[0].Config) != len(want) {
+			t.Fatalf("want %d config declarations, got %d", len(want), len(out[0].Config))
+		}
+		graph, err := witschema.GraphToCore(out[0].Schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range out[0].Config {
+			key := strings.Join(decl.Path, "/")
+			expected, ok := want[key]
+			if !ok || decl.DefaultValue.IsSome() != expected.IsSome() {
+				t.Errorf("%s: default = %v, want %v", key, decl.DefaultValue, expected)
+			}
+			if expected.IsSome() && decl.DefaultValue.IsSome() {
+				value, err := witschema.ValueToCore(decl.DefaultValue.Some())
+				if err != nil {
+					t.Fatal(err)
+				}
+				ref, err := graph.Ref(decl.ValueType)
+				if err != nil {
+					t.Fatal(err)
+				}
+				json, err := ref.UnpackJSONBytes(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertConfigJSON(t, json, []byte(expected.Some()))
 			}
 		}
 	})
@@ -167,7 +220,7 @@ func TestExtractSecretHandle(t *testing.T) {
 // reads — the pure half of AgentConfig.Get, tested with a fake reader (the real
 // reader hits the host).
 func TestMaterializeConfig(t *testing.T) {
-	got, err := materializeConfig[demoAppConfig](func(lf configLeaf) (reflect.Value, error) {
+	got, err := materializeConfig[demoAppConfig](newDefinitions(), func(lf configLeaf) (reflect.Value, error) {
 		switch strings.Join(lf.path, "/") {
 		case "greeting":
 			return reflect.ValueOf("hello"), nil
@@ -191,6 +244,30 @@ func TestMaterializeConfig(t *testing.T) {
 	}
 	if pw, err := got.Db.Password.Get(); err != nil || pw != "s3cr3t" {
 		t.Errorf("Db.Password.Get() = %q", pw)
+	}
+}
+
+func TestConfigCacheHit(t *testing.T) {
+	prev := active
+	defer func() { active = prev }()
+
+	active = nil
+	if _, ok := cachedAgentConfig[demoAppConfig](); ok {
+		t.Fatal("miss expected with no active instance")
+	}
+	active = &instance{}
+	if _, ok := cachedAgentConfig[demoAppConfig](); ok {
+		t.Fatal("miss expected before the first materialize")
+	}
+
+	active.config = demoAppConfig{Greeting: "cached", Db: demoDBConfig{Url: "db://x"}}
+	got, ok := cachedAgentConfig[demoAppConfig]()
+	if !ok || got.Greeting != "cached" || got.Db.Url != "db://x" {
+		t.Fatalf("cached config = %+v, hit = %v", got, ok)
+	}
+	active = &instance{}
+	if _, ok := cachedAgentConfig[demoAppConfig](); ok {
+		t.Fatal("new instance must not inherit the previous config")
 	}
 }
 
@@ -294,32 +371,6 @@ func TestWithConfigUndeclaredRejected(t *testing.T) {
 	})
 }
 
-// TestConfigCacheHit — once a worker's config is materialized it is cached on the
-// instance; the pure cache-hit path returns it as-is with no host read (so a hot
-// method's Config(ctx) is near-free). Misses report ok=false so the caller reads.
-func TestConfigCacheHit(t *testing.T) {
-	prev := active
-	defer func() { active = prev }()
-
-	active = nil
-	if _, ok := cachedAgentConfig[demoAppConfig](); ok {
-		t.Fatal("miss expected with no active instance")
-	}
-	active = &instance{}
-	if _, ok := cachedAgentConfig[demoAppConfig](); ok {
-		t.Fatal("miss expected before the first materialize")
-	}
-
-	active.config = demoAppConfig{Greeting: "cached", Db: demoDBConfig{Url: "db://x"}}
-	got, ok := cachedAgentConfig[demoAppConfig]()
-	if !ok {
-		t.Fatal("hit expected after caching")
-	}
-	if got.Greeting != "cached" || got.Db.Url != "db://x" {
-		t.Fatalf("cached config = %+v", got)
-	}
-}
-
 func TestSecretErrorToGo(t *testing.T) {
 	cases := []struct {
 		name string
@@ -405,8 +456,7 @@ func TestConfigFieldsTakeRestrictionTags(t *testing.T) {
 	})
 }
 
-// Reading the config through another agent's definition is refused, instead of
-// caching a value of the wrong type for the running agent.
+// Reading the config through another agent's definition is refused.
 func TestConfigThroughAnotherAgentsDefinitionIsRefused(t *testing.T) {
 	running := &instance{def: &agentEntry{name: "Shop"}}
 	if err := checkConfigDefinition(running, "Shop"); err != nil {

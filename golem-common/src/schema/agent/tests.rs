@@ -573,8 +573,9 @@ fn projected_helper_keeps_defs_reachable_from_secret_inner() {
     });
     let value = SchemaValue::Secret(SecretValuePayload {
         secret_id: uuid::Uuid::nil(),
+        environment_id: uuid::Uuid::nil().into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: None,
-        version: 0,
         resolved_at: jiff::Timestamp::new(0, 0).unwrap(),
         category: None,
     });
@@ -625,6 +626,48 @@ fn validate_accepts_agent_type_without_p3_stubs() {
         ..sample_agent_type()
     };
     assert!(agent.validate().is_ok());
+}
+
+#[test]
+fn validate_rejects_malformed_schema_examples() {
+    for (example, accepted) in [(r#""Ada""#, true), ("Ada", false)] {
+        let metadata = MetadataEnvelope {
+            examples: vec![example.into()],
+            ..Default::default()
+        };
+        let mut parameter = NamedField::user_supplied("direct", SchemaType::string());
+        parameter.metadata = metadata.clone();
+        let nested = NamedField::user_supplied(
+            "nested",
+            SchemaType::record(vec![NamedFieldType {
+                name: "name".into(),
+                body: SchemaType::string(),
+                metadata,
+            }]),
+        );
+        for field in [parameter, nested] {
+            let name = field.name.clone();
+            let agent = AgentTypeSchema {
+                methods: vec![method("inspect", vec![field], OutputSchema::Unit)],
+                ..sample_agent_type()
+            };
+            if accepted {
+                agent
+                    .validate()
+                    .expect("valid JSON example must be accepted");
+            } else {
+                let error = agent
+                    .validate()
+                    .expect_err("malformed example must not deploy");
+                assert!(
+                    error.contains(&format!(
+                        "method 'inspect' parameter '{name}': invalid JSON example:"
+                    )),
+                    "unexpected error: {error}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -975,6 +1018,7 @@ fn validate_rejects_future_in_config_value_type() {
             source: AgentConfigSource::Local,
             path: vec!["a".to_string(), "b".to_string()],
             value_type: SchemaType::future(Some(SchemaType::string())),
+            default_value: None,
         }],
         ..sample_agent_type()
     };

@@ -6,11 +6,13 @@
 // invocation; and the stream and read-only restrictions of the host functions.
 
 use super::*;
-use golem_common::model::agent::AgentTypeName;
+use golem_common::model::OwnedInvocationId;
+use golem_common::model::agent::{AgentMode, AgentTypeName};
 use golem_common::model::component::ComponentId;
 use golem_common::model::oplog::HostRequestGolemRpcInvocationHandle;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::oplog_shape::assert_settled_oplog;
+use golem_test_framework::dsl::invocation_error::InvocationErrorExt;
+use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use pretty_assertions::assert_eq;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -609,7 +611,7 @@ async fn a_withdrawn_invocation_stays_cancelled_for_its_starter_across_a_restart
         "a cancelled await is answered once, without retries"
     );
     assert_eq!(ends_of(&caller_oplog, awaits[0]), 1);
-    assert_settled_oplog(&caller_oplog, &[], &[]);
+    OplogShape::of(&caller_oplog).assert_settled();
     Ok(())
 }
 
@@ -617,77 +619,262 @@ async fn a_withdrawn_invocation_stays_cancelled_for_its_starter_across_a_restart
 /// runs it early nor misses its result, and it is `Completed` afterwards. This holds for a
 /// durable target and for an ephemeral target that has never started.
 #[test]
-#[timeout("3 minutes")]
+#[timeout("4 minutes")]
 async fn a_scheduled_handle_moves_from_scheduled_to_completed_at_its_due_time(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    const LEAD: Duration = Duration::from_secs(3);
     let context = TestContext::new(last_unique_id);
     let f = Fixture::start(deps, &context, fixture, TestExecutorOverrides::default()).await?;
-    let server = agent_key!("ScheduledInvocationServer", "scheduled-handle-server");
-    f.executor
-        .start_agent(&f.component.id, server.clone())
-        .await?;
-    let probe = agent_key!("HandleProbe", "scheduled-handle-probe");
-    f.executor
-        .start_agent(&f.component.id, probe.clone())
-        .await?;
+    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        let mut observed_before_due = false;
+        for attempt in 1..=2 {
+            if scheduled_handle_attempt(&f, mode, attempt).await? {
+                observed_before_due = true;
+                break;
+            }
+        }
+        anyhow::ensure!(
+            observed_before_due,
+            "{mode:?}: pre-due observation window exhausted after two validated attempts"
+        );
+    }
+    Ok(())
+}
 
-    let (seconds, nanoseconds, due) = due_in(LEAD);
-    let id: String = f
-        .call(
-            &probe,
-            "schedule_global_inc",
-            data_value!("scheduled-handle-server", 17u64, seconds, nanoseconds),
+/// A missed observation window is retryable only after this invocation's effects and history
+/// have passed every check. Errors, timeouts and early execution never return `false`.
+async fn scheduled_handle_attempt(
+    f: &Fixture,
+    mode: AgentMode,
+    attempt: usize,
+) -> anyhow::Result<bool> {
+    const LEAD: Duration = Duration::from_secs(15);
+    const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+    let ephemeral = mode == AgentMode::Ephemeral;
+    let name = format!("scheduled-handle-{mode:?}-{attempt}");
+    let server = agent_key!("ScheduledInvocationServer", name.clone());
+    if !ephemeral {
+        within(
+            OPERATION_TIMEOUT,
+            "the scheduled handle's durable target startup",
+            f.executor.start_agent(&f.component.id, server.clone()),
         )
-        .await?;
-    let scheduled: HandleAnswer = f.call(&probe, "status", data_value!(id.clone())).await?;
-    assert_eq!(scheduled, HandleAnswer::status("Scheduled"));
-    let early: u64 = f.call(&server, "get_global_value", data_value!()).await?;
-    assert_eq!(early, 0);
-    let awaited: HandleAnswer = f
-        .call(&probe, "await_unit", data_value!(id.clone()))
-        .await?;
+        .await??;
+    }
+    let probe = agent_key!("HandleProbe", name.clone());
+    let caller = within(
+        OPERATION_TIMEOUT,
+        "the scheduled handle's probe startup",
+        f.executor.start_agent(&f.component.id, probe.clone()),
+    )
+    .await??;
+    // Public oplog timestamps have millisecond precision. Send and check the same rounded-up
+    // deadline, so rounding cannot make a legitimate boundary start appear early.
+    let due_millis = (SystemTime::now() + LEAD)
+        .duration_since(UNIX_EPOCH)?
+        .as_nanos()
+        .div_ceil(1_000_000) as u64;
+    let due = UNIX_EPOCH + Duration::from_millis(due_millis);
+    let deadline = golem_common::model::Timestamp::from(due_millis);
+    let schedule = if ephemeral {
+        "schedule_ephemeral_inc"
+    } else {
+        "schedule_global_inc"
+    };
+    let requested_at = SystemTime::now();
+    let id: String = within(
+        OPERATION_TIMEOUT,
+        "schedule acceptance",
+        f.call(
+            &probe,
+            schedule,
+            data_value!(
+                name.clone(),
+                if ephemeral { 0u64 } else { 17u64 },
+                due_millis / 1000,
+                ((due_millis % 1000) * 1_000_000) as u32
+            ),
+        ),
+    )
+    .await??;
+    let handle: OwnedInvocationId = id.parse().map_err(anyhow::Error::msg)?;
+    let key = handle.id();
+    let target = OwnedAgentId::new(
+        f.executor.context.default_environment_id,
+        handle.agent_id().expect("a scheduled agent invocation"),
+    );
+    eprintln!("{mode:?} attempt {attempt}, {id}, due={deadline}, requested={requested_at:?}");
+    let status_requested_at = SystemTime::now();
+    let scheduled: HandleAnswer = within(
+        OPERATION_TIMEOUT,
+        "the scheduled handle's initial status",
+        f.call(&probe, "status", data_value!(id.clone())),
+    )
+    .await??;
+    let status_received_at = SystemTime::now();
+    let status_before_due = status_received_at < due;
+    eprintln!(
+        "{id}: status request={status_requested_at:?}, receipt={status_received_at:?}, answer={scheduled:?}, before_due={status_before_due}"
+    );
+    if status_before_due {
+        assert_eq!(scheduled, HandleAnswer::status("Scheduled"), "{id}");
+    } else {
+        assert!(
+            matches!(&scheduled, HandleAnswer::Status { status }
+                if matches!(status.as_str(), "Scheduled" | "Pending" | "Running" | "Waiting" | "Completed")),
+            "{id}: unexpected late status {scheduled:?}"
+        );
+    }
+    let effects_requested_at = SystemTime::now();
+    let early: (u64, u64) = if ephemeral {
+        within(
+            OPERATION_TIMEOUT,
+            "the ephemeral target's initial effects",
+            f.call(&probe, "ephemeral_effects", data_value!(name.clone())),
+        )
+        .await??
+    } else {
+        let value: u64 = within(
+            OPERATION_TIMEOUT,
+            "the durable target's initial value",
+            f.call(&server, "get_global_value", data_value!()),
+        )
+        .await??;
+        (value, 0)
+    };
+    let effects_received_at = SystemTime::now();
+    let effects_before_due = effects_received_at < due;
+    eprintln!(
+        "{id}: effects request={effects_requested_at:?}, receipt={effects_received_at:?}, answer={early:?}, before_due={effects_before_due}"
+    );
+    if effects_before_due {
+        assert_eq!(early, (0, 0), "{id}: the target must not run early");
+    } else if ephemeral {
+        // These are two independent reads, so even (0, 1) can straddle execution.
+        assert!(early.0 <= 1 && early.1 <= 1, "{id}: {early:?}");
+    } else {
+        assert!(matches!(early, (0 | 17, 0)), "{id}: {early:?}");
+    }
+    let awaited: HandleAnswer = within(
+        OPERATION_TIMEOUT,
+        "the scheduled handle's result",
+        f.call(&probe, "await_unit", data_value!(id.clone())),
+    )
+    .await??;
     assert_eq!(awaited, HandleAnswer::Unit);
     assert!(
         SystemTime::now() >= due,
         "the await must not run the invocation early"
     );
-    let completed: HandleAnswer = f.call(&probe, "status", data_value!(id.clone())).await?;
+    let completed: HandleAnswer = within(
+        OPERATION_TIMEOUT,
+        "the scheduled handle's completed status",
+        f.call(&probe, "status", data_value!(id.clone())),
+    )
+    .await??;
     assert_eq!(completed, HandleAnswer::status("Completed"));
-    let value: u64 = f.call(&server, "get_global_value", data_value!()).await?;
-    assert_eq!(value, 17);
-
-    let (seconds, nanoseconds, due) = due_in(LEAD);
-    let target = "scheduled-handle-ephemeral";
-    let id: String = f
-        .call(
-            &probe,
-            "schedule_ephemeral_inc",
-            data_value!(target, 0u64, seconds, nanoseconds),
+    if ephemeral {
+        let effects: (u64, u64) = within(
+            OPERATION_TIMEOUT,
+            "the ephemeral target's final effects",
+            f.call(&probe, "ephemeral_effects", data_value!(name)),
         )
-        .await?;
-    let scheduled: HandleAnswer = f.call(&probe, "status", data_value!(id.clone())).await?;
-    assert_eq!(scheduled, HandleAnswer::status("Scheduled"));
-    let effects: (u64, u64) = f
-        .call(&probe, "ephemeral_effects", data_value!(target))
-        .await?;
-    assert_eq!(effects, (0, 0), "the ephemeral target has not started");
-    let awaited: HandleAnswer = f
-        .call(&probe, "await_unit", data_value!(id.clone()))
-        .await?;
-    assert_eq!(awaited, HandleAnswer::Unit);
-    assert!(SystemTime::now() >= due);
-    let effects: (u64, u64) = f
-        .call(&probe, "ephemeral_effects", data_value!(target))
-        .await?;
-    assert_eq!(effects, (1, 1), "the ephemeral target ran once");
-    let completed: HandleAnswer = f.call(&probe, "status", data_value!(id.clone())).await?;
-    assert_eq!(completed, HandleAnswer::status("Completed"));
-    Ok(())
+        .await??;
+        assert_eq!(effects, (1, 1), "{id}: the ephemeral target ran once");
+    } else {
+        let value: u64 = within(
+            OPERATION_TIMEOUT,
+            "the durable target's final value",
+            f.call(&server, "get_global_value", data_value!()),
+        )
+        .await??;
+        assert_eq!(value, 17, "{id}: the scheduled increment ran once");
+    }
+
+    let history = within(
+        OPERATION_TIMEOUT,
+        "the scheduled target's settled history",
+        f.executor.wait_for_oplog(
+            &target,
+            OPERATION_TIMEOUT,
+            "the scheduled target's settled history",
+            |oplog| OplogShape::of(oplog).ensure_settled().is_ok(),
+        ),
+    )
+    .await??;
+    let pending: Vec<_> = history.iter().filter_map(|entry| match &entry.entry {
+        PublicOplogEntry::PendingAgentInvocation(pending)
+            if matches!(&pending.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                if method.invocation_id == key) => Some(pending),
+        _ => None,
+    }).collect();
+    assert_eq!(pending.len(), 1, "{id}: one scheduled acceptance");
+    assert_eq!(pending[0].not_before, Some(deadline), "{id}");
+    let invocation = history.invocation(&key);
+    assert_eq!(invocation.started.len(), 1, "{id}: one execution");
+    assert_eq!(invocation.terminals.len(), 1, "{id}: one result");
+    assert!(matches!(
+        invocation.terminals[0].entry,
+        PublicOplogEntry::AgentInvocationFinished(_)
+    ));
+    assert!(
+        invocation.started[0].entry.timestamp() >= deadline,
+        "{id}: scheduled execution started before due"
+    );
+    if ephemeral {
+        let constructors: Vec<_> = history
+            .iter()
+            .filter(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
+                if matches!(started.invocation, PublicAgentInvocation::AgentInitialization(_)))
+            })
+            .collect();
+        assert_eq!(constructors.len(), 1, "{id}: one constructor execution");
+        assert!(
+            constructors[0].entry.timestamp() >= deadline,
+            "{id}: constructor started before due"
+        );
+        let begun: Vec<_> = history
+            .iter()
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::Restart(_)))
+            .collect();
+        assert_eq!(begun.len(), 1, "{id}: one ephemeral execution");
+        assert!(
+            begun[0].entry.timestamp() >= deadline,
+            "{id}: ephemeral execution began before due"
+        );
+    }
+    OplogShape::of(&history).assert_settled();
+    let caller_history = within(
+        OPERATION_TIMEOUT,
+        "the probe's settled history",
+        f.executor.wait_for_oplog(
+            &caller,
+            OPERATION_TIMEOUT,
+            "the probe's settled history",
+            |oplog| OplogShape::of(oplog).ensure_settled().is_ok(),
+        ),
+    )
+    .await??;
+    let awaits = starts_of(&caller_history, HANDLE_AWAIT);
+    assert_eq!(awaits.len(), 1, "{id}: one guest await");
+    assert_eq!(awaited_invocation(&caller_history, awaits[0]), key.0);
+    assert_eq!(ends_of(&caller_history, awaits[0]), 1);
+    let await_started_at = caller_history
+        .iter()
+        .find(|entry| entry.oplog_index == awaits[0])
+        .unwrap()
+        .entry
+        .timestamp();
+    let observed_before_due =
+        status_before_due && effects_before_due && await_started_at < deadline;
+    eprintln!(
+        "{mode:?} attempt {attempt}, {id}, due={deadline}, requested={requested_at:?}, status_received={status_received_at:?} ({scheduled:?}), effects_received={effects_received_at:?} ({early:?}), await_started={await_started_at}, validated=true, observed_before_due={observed_before_due}"
+    );
+    Ok(observed_before_due)
 }
 
 /// A cancel near a durable schedule's due time either withdraws the invocation, which then
@@ -916,7 +1103,7 @@ async fn a_kept_invocation_id_rebuilds_its_handle_after_a_snapshot_restore(
         started(&f.oplog(&target).await?, "inc_after_promise").len(),
         1
     );
-    assert_settled_oplog(&f.oplog(&caller).await?, &[], &[]);
+    OplogShape::of(&f.oplog(&caller).await?).assert_settled();
     Ok(())
 }
 
@@ -997,7 +1184,7 @@ async fn a_replayed_status_read_returns_the_recorded_intermediate_status(
     );
     let fresh: HandleAnswer = f.call(&probe, "status", data_value!(id)).await?;
     assert_eq!(fresh, HandleAnswer::status("Completed"));
-    assert_settled_oplog(&f.oplog(&caller).await?, &[], &[]);
+    OplogShape::of(&f.oplog(&caller).await?).assert_settled();
     Ok(())
 }
 
@@ -1091,7 +1278,7 @@ async fn a_handle_await_recovers_from_committed_crash_prefixes(
             1,
             "checkpoint {checkpoint:?}"
         );
-        assert_settled_oplog(&recovered, &[], &[]);
+        OplogShape::of(&recovered).assert_settled();
         assert_eq!(
             started(&f.oplog(&target).await?, "inc_after_promise").len(),
             1,
@@ -1208,7 +1395,7 @@ async fn a_schedule_recovers_from_committed_crash_prefixes(
             1,
             "checkpoint {checkpoint:?}"
         );
-        assert_settled_oplog(&recovered, &[], &[]);
+        OplogShape::of(&recovered).assert_settled();
 
         let counter = executor
             .start_agent(&counter_component.id, counter_id.clone())
@@ -1363,7 +1550,7 @@ async fn two_concurrent_handle_awaits_keep_their_attribution_across_a_restart(
         recovered,
         "recovery keeps both original awaits"
     );
-    assert_settled_oplog(&oplog, &[], &[]);
+    OplogShape::of(&oplog).assert_settled();
     let end_a = oplog
         .iter()
         .find(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start_a))
@@ -1520,18 +1707,19 @@ async fn guest_handle_calls_keep_their_stream_and_read_only_restrictions(
         )
         .await;
     let error = cancel.expect_err("a read-only method cannot cancel");
+    let worker_error = error.worker_error();
     assert!(
-        error.chain().any(|cause| matches!(
-            cause.downcast_ref::<WorkerExecutorError>(),
+        matches!(
+            worker_error,
             Some(WorkerExecutorError::InvocationFailed {
                 error: golem_common::model::oplog::AgentError::ReadOnlyViolation(violation),
                 ..
             }) if violation.host_function == "golem::rpc::invocation::cancel"
         ) || matches!(
-            cause.downcast_ref::<WorkerExecutorError>(),
+            worker_error,
             Some(WorkerExecutorError::ReadOnlyViolation { host_function, .. })
                 if host_function == "golem::rpc::invocation::cancel"
-        )),
+        ),
         "a read-only cancel fails with a typed read-only violation: {error:?}"
     );
     let status: HandleAnswer = f.call(&probe, "held_status", data_value!()).await?;

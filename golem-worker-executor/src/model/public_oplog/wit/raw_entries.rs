@@ -356,6 +356,10 @@ before (value) {}
             start: golem_common::model::OplogIndex::from_u64(params.dropped_region.start),
             end: golem_common::model::OplogIndex::from_u64(params.dropped_region.end),
         },
+        restored_revision: params
+        .restored_revision
+        .try_into()
+        .map_err(|e: String| e)?,
     } }
     CancelPendingInvocation { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -554,6 +558,10 @@ before (value) {}
         entity_parent_start_index: params.entity_parent_start_index.map(golem_common::base_model::OplogIndex::from_u64),
         resource_start_index: params.resource_start_index.map(golem_common::base_model::OplogIndex::from_u64),
         span_finished: raw_span_finished_from_wit(params.span_finished)?,
+    } }
+    SecretStandInCreated { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        mapping: serde_json::from_slice(&params.mapping).map_err(|error| error.to_string())?,
     } }
     RpcWaiterRegistered { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -833,6 +841,7 @@ before (value) {}
             start: dropped_region.start.into(),
             end: dropped_region.end.into(),
         },
+        restored_revision: restored_revision.get(),
     } }
     CancelPendingInvocation { record () => CancelPendingInvocationParameters {
         timestamp: timestamp.into(),
@@ -1030,6 +1039,10 @@ before (value) {}
         entity_parent_start_index: entity_parent_start_index.map(Into::into),
         resource_start_index: resource_start_index.map(Into::into),
         span_finished: raw_span_finished_to_wit(span_finished),
+    } }
+    SecretStandInCreated { record () => RawSecretStandInCreatedParameters {
+        timestamp: timestamp.into(),
+        mapping: serde_json::to_vec(&mapping).map_err(|error| error.to_string())?,
     } }
     RpcWaiterRegistered { record () => RpcWaiterRegisteredParameters {
         timestamp: timestamp.into(),

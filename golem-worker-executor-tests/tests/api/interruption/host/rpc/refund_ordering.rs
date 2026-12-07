@@ -1,4 +1,6 @@
 use super::*;
+use crate::api::interruption::support::raw_history;
+use golem_test_framework::dsl::{spin_until, within};
 use golem_worker_executor::services::oplog::CommitLevel;
 use golem_worker_executor::services::resource_limits::ResourceUsageFlusher;
 use golem_worker_executor::workerctx::default::Context;
@@ -70,7 +72,7 @@ pub(super) async fn usage_flushes(
     policy_revision: u64,
     count: usize,
 ) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    within(STEP_TIMEOUT, "owner usage flushes", async {
         let mut seen = 0;
         while seen < count {
             let current = flushes.recv().await.context("owner usage flusher closed")?;
@@ -91,59 +93,54 @@ pub(super) async fn entry_count(
 ) -> anyhow::Result<()> {
     // Raw oplog timestamps have millisecond precision on persistence.
     let persisted = intercepted.clone().rounded();
-    tokio::time::timeout(STOP_BOUND, async {
-        loop {
+    let persisted = &persisted;
+    spin_until(
+        STOP_BOUND,
+        "intercepted GrowMemory append count",
+        move || async move {
             worker
                 .commit_oplog_and_update_state(CommitLevel::Always)
                 .await?;
-            let entries = worker
-                .oplog()
-                .read_exact(
-                    OplogIndex::INITIAL,
-                    worker.oplog().current_oplog_index().await.as_u64(),
-                )
-                .await?;
+            let entries = raw_history(worker).await?.entries;
             let count = entries
                 .values()
                 .cloned()
                 .map(OplogEntry::rounded)
-                .filter(|entry| entry == &persisted)
+                .filter(|entry| entry == persisted)
                 .count();
             ensure!(
                 count <= expected,
                 "intercepted GrowMemory append count {count}, expected {expected}: {intercepted:?}"
             );
-            if count == expected {
-                return Ok(());
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?
+            Ok(if count == expected {
+                Ok(())
+            } else {
+                Err(format!("{count} appends"))
+            })
+        },
+    )
+    .await
 }
 
 pub(super) async fn physical_cleanup(worker: &Arc<Worker<Context>>) -> anyhow::Result<()> {
-    tokio::time::timeout(STOP_BOUND, async {
-        while worker.is_loaded().await {
-            tokio::task::yield_now().await;
-        }
-        worker.join_accepted_stops_for_test().await?;
-        worker.retained_cleanup_for_test().await?;
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .context("RPC Store cleanup exceeded the existing stop bound")??;
+    within(
+        STOP_BOUND,
+        "RPC Store cleanup exceeded the existing stop bound",
+        async {
+            while worker.is_loaded().await {
+                tokio::task::yield_now().await;
+            }
+            worker.join_accepted_stops_for_test().await?;
+            worker.retained_cleanup_for_test().await?;
+            Ok::<_, anyhow::Error>(())
+        },
+    )
+    .await??;
     Ok(())
 }
 
 pub(super) async fn compute_suspension(worker: &Arc<Worker<Context>>) -> anyhow::Result<()> {
-    let entries = worker
-        .oplog()
-        .read_exact(
-            OplogIndex::INITIAL,
-            worker.oplog().current_oplog_index().await.as_u64(),
-        )
-        .await?;
+    let entries = raw_history(worker.as_ref()).await?.entries;
     let mut suspends = 0;
     for entry in entries.values() {
         match entry {
@@ -169,7 +166,7 @@ pub(super) async fn cleanup(
     let mut errors = Vec::new();
     for (worker, id) in workers.into_iter().zip(ids) {
         let interrupt = tokio::time::timeout(
-            Duration::from_secs(5),
+            CLEANUP_TIMEOUT,
             executor.interrupt(&OwnedAgentId::new(
                 executor.context.default_environment_id,
                 id,

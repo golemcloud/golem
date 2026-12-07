@@ -24,6 +24,7 @@ use crate::base_model::card::{
     BlobResourcePattern, FilesystemResourcePattern, KvResourcePattern, NetworkResourcePattern,
     OplogResourcePattern, RdbmsResourcePattern, SecretResourcePattern, ToolResourcePattern,
 };
+use crate::base_model::domain_registration::Domain;
 use crate::base_model::{AgentFingerprint, AgentId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -160,6 +161,24 @@ fn plain_text(text: &str) -> bool {
         })
 }
 
+/// Whether a resource of a domain class is in its one form: a domain under an account's
+/// wildcard registration for `account.domain-registration`, and the canonical spelling of a
+/// registered domain (lower case, no trailing dot, port kept), after an optional leading `*.`
+/// label, for `environment.domain-registration` and `domain`. Grants, exceptions and requests
+/// all use this form, so two spellings of one domain never meet.
+pub(super) fn domain_text_fits(class: Class, text: &str) -> bool {
+    match class {
+        Class::AccountDomainRegistration => is_domain(text),
+        Class::EnvironmentDomainRegistration | Class::Domain => {
+            let name = text.strip_prefix("*.").unwrap_or(text);
+            Domain(name.into())
+                .canonical()
+                .is_ok_and(|canonical| canonical.0 == name)
+        }
+        _ => true,
+    }
+}
+
 /// A domain under an account's wildcard registration: lowercase DNS labels, at least two of
 /// them, with no wildcard and no IP address.
 fn is_domain(text: &str) -> bool {
@@ -244,6 +263,10 @@ pub enum ResourcePattern {
     Text(String),
 }
 
+/// The most segments that a filesystem path pattern may have. The limit bounds the work of
+/// comparing two path patterns.
+pub const MAX_PATH_SEGMENTS: usize = 256;
+
 impl ResourcePattern {
     pub fn parse(class: Class, text: &str) -> Result<Self, ParseError> {
         let invalid = || ParseError::InvalidResource {
@@ -256,9 +279,15 @@ impl ResourcePattern {
             _ => {}
         }
         match class {
-            Class::Filesystem => FilesystemResourcePattern::parse_resource(text)
-                .map(Self::Filesystem)
-                .map_err(|_| invalid()),
+            Class::Filesystem => {
+                let pattern =
+                    FilesystemResourcePattern::parse_resource(text).map_err(|_| invalid())?;
+                let FilesystemResourcePattern::Path(path) = &pattern;
+                if path.segments.len() > MAX_PATH_SEGMENTS {
+                    return Err(ParseError::PathTooLong);
+                }
+                Ok(Self::Filesystem(pattern))
+            }
             Class::Network => NetworkResourcePattern::parse_resource(text)
                 .map(Self::Network)
                 .map_err(|_| invalid()),
@@ -311,9 +340,7 @@ impl ResourcePattern {
             }
             Self::Pair(_) => verb == Some(Verb::Card(CardVerb::Install)),
             Self::Card(_) => matches!(verb, Some(Verb::Card(CardVerb::Revoke | CardVerb::Inspect))),
-            Self::Text(text) => {
-                !selects_nothing && (class != Class::AccountDomainRegistration || is_domain(text))
-            }
+            Self::Text(text) => !selects_nothing && domain_text_fits(class, text),
             _ => !selects_nothing,
         }
     }

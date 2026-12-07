@@ -85,9 +85,15 @@ message OplogEntry {
     SpanClosedParameters SpanClosed = 70;
     MemorySizeReconciledParameters MemorySizeReconciled = 72;
     FilesystemOrderingPointParameters FilesystemOrderingPoint = 75;
-    RpcWaiterRegisteredParameters RpcWaiterRegistered = 76;
-    RpcWaitersWokenParameters RpcWaitersWoken = 77;
+    SecretStandInCreatedParameters SecretStandInCreated = 76;
+    RpcWaiterRegisteredParameters RpcWaiterRegistered = 77;
+    RpcWaitersWokenParameters RpcWaitersWoken = 78;
   }
+}
+
+message SecretStandInCreatedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  string secret = 2;
 }
 
 message AgentInvocationReturnedParameters {
@@ -837,6 +843,7 @@ message RevertParameters {
   google.protobuf.Timestamp timestamp = 1;
   uint64 start = 2;
   uint64 end = 3;
+  uint64 restored_revision = 4;
 }
 
 message CancelInvocationParameters {
@@ -1006,6 +1013,7 @@ message PublicEntityInvocation {
   optional uint64 start_index = 2;
   PublicEntityCallMode call_mode = 3;
   PublicEntityInvocationOperation operation = 4;
+  map<string, string> env_overlay = 5;
 }
 
 message PublicEntityInvocationContext {

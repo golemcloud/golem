@@ -70,3 +70,65 @@ Throughput RPC targets keep the same route class across iterations. With multipl
 executors, size ≥ 2 measures local and remote paths in every iteration; size 1 measures
 local only. A single executor cannot measure remote RPC. If the routing table is
 unavailable, results remain unlabeled rather than claiming measured route coverage.
+
+## SDK coverage and rotation
+
+`golem-test-framework/src/benchmark/languages.rs` owns fixture, agent, HTTP and metric
+names. The original Rust/TypeScript entries and metric keys are unchanged. New SDK
+entries start at version 1. Changing an existing workload, timer or cache setup requires
+an entry-version bump in every suite that uses it; adding rotation metadata does not.
+
+The CI suite covers ordinary calls, HTTP, RPC, latency, cold start, sleep, durability
+and streaming for Rust, TypeScript, Effect, Scala, MoonBit and Go. The streaming tool
+cases vary the caller SDK against the same Rust provider. The RPC streaming cases use
+each SDK's producer and consumer, including history, reconnect and recovery cases.
+The original TS and Effect components keep their original agent definitions. Added
+sleep, durability, ordinary Effect and streaming workloads use the separate
+`benchmark_agent_ts_workloads` and `benchmark_agent_effect_workloads` components.
+Existing entries keep their fixture, series name and version.
+
+New benchmark-agent fixtures validate Unicode echo, zero/large byte lists and odd/even
+matrix inputs before measurement. For the new SDK cold-start and latency entries,
+validation runs once on a disposable spawned stack. The harness stops that stack before
+it creates the measured stack, which starts with fresh executor and compilation caches.
+These entries report `invalid` in provided/cloud mode because the harness cannot isolate
+those shared caches. The original Rust/TS entries retain their existing cache setup.
+
+`suite --sdk-date YYYY-MM-DD` selects Rust and TypeScript plus one SDK from
+`[Effect, Scala, MoonBit, Go]`, indexed by whole UTC days since 1970-01-01 modulo four.
+`--full-matrix` with the same date selects all six. Without `--sdk-date`, a suite uses
+all its declared entries. CI freezes the date from the original workflow run's creation
+timestamp, so reruns crossing midnight keep their selection. Each build attempt gets
+its own result timestamp, shared by its four partitions, so a rerun does not conflict
+with a previously published attempt. The result records the
+date, selected SDKs, rotation order and full-matrix flag, outside series identity.
+An off-rotation SDK is not an unsupported capability and does not produce `n/a`.
+
+Selection precedes artifact checks, provenance and partition expansion. Every partition
+and the merge use the same selection. Merge rejects disagreement or missing selected
+configurations. The four partitions and three iteration positions remain unchanged.
+Build the fixture bundle with `cargo make build-benchmark-components`; this prepares
+the in-tree SDKs and uses the pinned Scala, MoonBit and Golem Go toolchains.
+
+An iteration's `non_measurements` map can record `n/a` for an unsupported capability or
+`invalid` for failed fixture validation, always with a nonempty reason. These keys have
+no numeric samples. Invalid results also retain failure evidence and fail the job.
+The companion results reader validates and displays these states separately from
+numeric samples. Deploy that reader before publishing records with these fields.
+
+## Generated cold-start fixture handoff
+
+`benchmarks::cold_start_fixture::measure_checked_fixture` consumes the existing
+`golem-size-analysis::fixtures` descriptors and stable `sdk/fixture` identities. Its
+caller supplies a fresh deployed application, the matching executor/cache configuration
+and an invocation adapter returning canonical results plus complete HTTP/tool channel
+evidence. It times only the first call, checks the remaining calls after that timer,
+and records the duration only after all checks pass. A missing descriptor or failed
+call records `invalid`. Each call has a bounded timeout.
+
+The generated bundle and its deployment adapter are not present yet. GOL-1321 owns
+generation, reproducibility and handoff wiring; GOL-1378 owns AI fixtures. Until those
+fixtures land, the registered cold-start cases use only `benchmark-agent-*`. New
+descriptor-backed entries start at version 1 and must share the benchmark-agent
+executor settings and cache state. Do not substitute handwritten fixtures or time
+descriptor generation, deployment or the whole checked-call list as cold start.

@@ -18,11 +18,14 @@
 // the side effect of registering its `SchemaWalker` with the adapter.
 
 import { describe, it, expect } from 'vitest';
+import { z } from 'zod';
 import * as vb from 'valibot';
 import { type as arkType } from 'arktype';
 import { Schema } from 'effect';
 
 import { compileSchema } from '../src/schema/adapter';
+import { directSchemaValueFromWit, directSchemaValueToWit } from '../src/schema/public';
+import { schemaValueFromWit, schemaValueToWit } from '../src/internal/schema-model';
 import '../src/schema/valibot';
 import '../src/schema/arktype';
 import '../src/schema/effect';
@@ -68,9 +71,8 @@ describe('Valibot walker', () => {
     const nullish = compileSchema(vb.nullish(vb.string()));
     expect(nullish.fromValue(nullish.toValue(null))).toBeUndefined();
 
-    const nested = compileSchema(vb.optional(vb.nullable(vb.string())));
-    expect(nested.fromValue(nested.toValue(undefined))).toBeUndefined();
-    expect(nested.fromValue(nested.toValue(null))).toBeNull();
+    const mixed = compileSchema(vb.optional(vb.nullable(vb.string())));
+    expect(mixed.fromValue(mixed.toValue(null))).toBeUndefined();
   });
 
   it('maps arrays element-wise', () => {
@@ -140,16 +142,10 @@ describe('Valibot walker', () => {
     expect(variant.fromValue(variant.toValue(b))).toEqual(b);
   });
 
-  it('maps a plain (non-discriminated) union to a variant and round-trips by case', () => {
-    const u = compileSchema(vb.union([vb.string(), vb.number(), vb.boolean()]));
-    expect(u.graph.root.body.tag).toBe('variant');
-    expect(
-      (u.graph.root.body as { tag: 'variant'; cases: { name: string }[] }).cases.map((c) => c.name),
-    ).toEqual(['case0', 'case1', 'case2']);
-    for (const [val, idx] of [['hi', 0] as const, [5, 1] as const, [true, 2] as const]) {
-      expect((u.toValue(val) as { caseIndex: number }).caseIndex).toBe(idx);
-      expect(u.fromValue(u.toValue(val))).toEqual(val);
-    }
+  it('rejects unnamed primitive sums', () => {
+    expect(() => compileSchema(vb.union([vb.string(), vb.number(), vb.boolean()]))).toThrow(
+      /explicit|names/,
+    );
   });
 });
 
@@ -227,15 +223,34 @@ describe('ArkType walker', () => {
     expect(tup.fromValue(tup.toValue(value))).toEqual(value);
   });
 
-  it('maps a string-literal union to an enum', () => {
-    const en = compileSchema(ark("'red' | 'green' | 'blue'"));
-    expect(en.graph.root.body.tag).toBe('enum');
-    const cases = (en.graph.root.body as { tag: 'enum'; cases: readonly string[] }).cases;
-    expect([...cases].sort()).toEqual(['blue', 'green', 'red']);
-    // Round-trip each case through its own index.
-    for (const c of cases) {
-      expect(en.fromValue(en.toValue(c))).toBe(c);
+  it('preserves omitted optional tuple suffixes through both codecs', () => {
+    const tuple = ['string', 'number?', 'boolean?'];
+    for (const schema of [ark(tuple), ark({ value: tuple })]) {
+      const codec = compileSchema(schema);
+      for (const native of [
+        ['kept'],
+        ['kept', 0],
+        ['kept', 23, false],
+        ['kept', undefined, false],
+      ]) {
+        const value = codec.fields ? { value: native } : native;
+        const model = codec.toValue(value);
+        expect(codec.fromValue(model)).toEqual(value);
+        expect(directSchemaValueFromWit(codec, schemaValueToWit(model))).toEqual(value);
+        expect(schemaValueFromWit(directSchemaValueToWit(codec, value))).toEqual(model);
+      }
     }
+    const required = compileSchema(ark(['string', 'number | undefined']));
+    const value = ['kept', undefined];
+    expect(directSchemaValueFromWit(required, directSchemaValueToWit(required, value))).toEqual(
+      value,
+    );
+  });
+
+  it('maps a string-literal union in ArkType native order', () => {
+    const codec = compileSchema(ark("'red' | 'green' | 'blue'"));
+    expect(codec.graph.root.body).toEqual({ tag: 'enum', cases: ['blue', 'green', 'red'] });
+    expect(codec.fromValue(codec.toValue('green'))).toBe('green');
   });
 
   it('maps a single literal to its base primitive', () => {
@@ -251,13 +266,8 @@ describe('ArkType walker', () => {
     expect(rec.fromValue(rec.toValue(value))).toEqual(value);
   });
 
-  it('maps a plain (non-literal) union to a variant and round-trips by structure', () => {
-    const u = compileSchema(ark('string | number'));
-    expect(u.graph.root.body.tag).toBe('variant');
-    // ArkType may normalize branch order, so assert round-trip correctness
-    // (structural disambiguation picks the right case) rather than a fixed index.
-    expect(u.fromValue(u.toValue('hi'))).toBe('hi');
-    expect(u.fromValue(u.toValue(5))).toBe(5);
+  it('rejects unnamed primitive sums', () => {
+    expect(() => compileSchema(ark('string | number'))).toThrow(/explicit|names/);
   });
 });
 
@@ -275,7 +285,154 @@ const std = <A, I>(schema: Schema.Schema<A, I>) => {
   return { '~standard': fnForm['~standard'], ast: schema.ast };
 };
 
+describe('nullish option mapping', () => {
+  it.each([
+    ['Zod nullish', z.string().nullish()],
+    ['Zod nullable then optional', z.string().nullable().optional()],
+    ['Zod optional then nullable', z.string().optional().nullable()],
+    ['Valibot nullish', vb.nullish(vb.string())],
+    ['Valibot nullable then optional', vb.optional(vb.nullable(vb.string()))],
+    ['Valibot optional then nullable', vb.nullable(vb.optional(vb.string()))],
+    ['Valibot nullable then undefinedable', vb.undefinedable(vb.nullable(vb.string()))],
+    ['Valibot optional then nullish', vb.nullish(vb.optional(vb.string()))],
+    ['ArkType nullish', ark('string | null | undefined')],
+    ['Effect nullish', std(Schema.Union(Schema.String, Schema.Null, Schema.Undefined))],
+  ] as const)('maps %s to one option', (_name, schema) => {
+    const codec = compileSchema(schema);
+    expect(codec.graph.root.body).toEqual({
+      tag: 'option',
+      element: expect.objectContaining({ body: expect.objectContaining({ tag: 'string' }) }),
+    });
+    for (const input of [null, undefined, 'present']) {
+      expect(codec.fromValue(codec.toValue(input))).toBe(input ?? undefined);
+      // Direct encoding requires the canonical native output, not fresh input.
+      const output = input ?? undefined;
+      expect(directSchemaValueFromWit(codec, directSchemaValueToWit(codec, output))).toBe(output);
+    }
+  });
+
+  it.each([
+    ['Zod optional', z.string().optional().optional(), undefined],
+    ['Zod nullable', z.string().nullable().nullable(), null],
+    ['Valibot optional', vb.optional(vb.optional(vb.string())), undefined],
+    ['Valibot nullable', vb.nullable(vb.nullable(vb.string())), null],
+    ['Valibot undefinedable', vb.optional(vb.undefinedable(vb.string())), undefined],
+  ] as const)('collapses repeated %s wrappers without changing absence', (_name, schema, none) => {
+    const codec = compileSchema(schema);
+    expect(codec.graph.root.body).toEqual({
+      tag: 'option',
+      element: expect.objectContaining({ body: expect.objectContaining({ tag: 'string' }) }),
+    });
+    for (const input of [none, 'present']) {
+      expect(codec.fromValue(codec.toValue(input))).toBe(input);
+      expect(directSchemaValueFromWit(codec, directSchemaValueToWit(codec, input))).toBe(input);
+    }
+  });
+});
+
+describe('declared record fields', () => {
+  it.each([
+    ['Zod', z.object({ note: z.string().optional() }), true],
+    ['Valibot', vb.object({ note: vb.optional(vb.string()) }), true],
+    ['ArkType', ark({ 'note?': 'string' }), false],
+    ['Effect', std(Schema.Struct({ note: Schema.optional(Schema.String) })), false],
+  ] as const)('preserves %s optional-field presence in both codecs', (_vendor, schema, present) => {
+    const codec = compileSchema(schema);
+    for (const input of [{}, { note: undefined }, { note: 'own' }]) {
+      for (const output of [
+        codec.fromValue(codec.toValue(input)),
+        directSchemaValueFromWit(codec, directSchemaValueToWit(codec, input)),
+      ]) {
+        expect(Object.hasOwn(output as object, 'note')).toBe(present || input.note !== undefined);
+        expect(output).toEqual(input);
+      }
+    }
+  });
+
+  it('preserves prototype-declared Effect tagged-variant payloads', () => {
+    const codec = compileSchema(
+      std(
+        Schema.Union(
+          Schema.Struct({ _tag: Schema.Literal('Ready'), name: Schema.String }),
+          Schema.Struct({ _tag: Schema.Literal('Empty') }),
+        ),
+      ),
+    );
+    class Input {
+      get _tag() {
+        return 'Ready' as const;
+      }
+      get name() {
+        return 'Alice';
+      }
+      get unrelated() {
+        throw new Error('undeclared getter');
+      }
+    }
+    expect(codec.fromValue(codec.toValue(new Input()))).toStrictEqual({
+      _tag: 'Ready',
+      name: 'Alice',
+    });
+  });
+
+  it.each([
+    ['Zod', z.object({ name: z.string() })],
+    ['Valibot', vb.object({ name: vb.string() })],
+    ['ArkType', ark({ name: 'string' })],
+    ['Effect', std(Schema.Struct({ name: Schema.String }))],
+  ] as const)('reads declared getters without copying the prototype in %s', (_vendor, schema) => {
+    class Input {
+      get name() {
+        return 'Alice';
+      }
+      get unrelated() {
+        throw new Error('undeclared getter');
+      }
+    }
+    const codec = compileSchema(schema);
+    const input = new Input();
+    expect(codec.fromValue(codec.toValue(input))).toEqual({ name: 'Alice' });
+    const decoded = directSchemaValueFromWit(codec, directSchemaValueToWit(codec, input));
+    expect(decoded).toEqual({ name: 'Alice' });
+    expect(Object.getPrototypeOf(decoded)).toBe(Object.prototype);
+  });
+
+  it.each([
+    ['Zod', z.object({ constructor: z.string().optional(), ['__proto__']: z.string() })],
+    ['Valibot', vb.object({ constructor: vb.optional(vb.string()), ['__proto__']: vb.string() })],
+    [
+      'Effect',
+      std(
+        Schema.Struct({
+          constructor: Schema.optional(Schema.String),
+          ['__proto__']: Schema.String,
+        }),
+      ),
+    ],
+  ] as const)(
+    'ignores ambient fields and preserves an explicit __proto__ in %s',
+    (_vendor, schema) => {
+      const codec = compileSchema(schema);
+      const input = { ['__proto__']: 'own' };
+      for (const output of [
+        codec.fromValue(codec.toValue(input)),
+        directSchemaValueFromWit(codec, directSchemaValueToWit(codec, input)),
+      ]) {
+        expect(output).toEqual({ constructor: undefined, ['__proto__']: 'own' });
+        expect(Object.hasOwn(output as object, '__proto__')).toBe(true);
+        expect(Object.getPrototypeOf(output)).toBe(Object.prototype);
+      }
+    },
+  );
+});
+
 describe('Effect Schema walker', () => {
+  it('rejects transformations rather than encoding native outputs as their input type', () => {
+    expect(() => compileSchema(std(Schema.NumberFromString))).toThrow(
+      /transformations are not supported/,
+    );
+  });
+
   it('reports the expected ~standard vendor', () => {
     expect(std(Schema.String)['~standard'].vendor).toBe('effect');
   });
@@ -384,11 +541,9 @@ describe('Effect Schema walker', () => {
     expect(variant.fromValue(variant.toValue(b))).toEqual(b);
   });
 
-  it('maps a plain (non-tagged) union to a variant and round-trips by structure', () => {
-    const u = compileSchema(std(Schema.Union(Schema.String, Schema.Number, Schema.Boolean)));
-    expect(u.graph.root.body.tag).toBe('variant');
-    for (const val of ['hi', 5, true] as const) {
-      expect(u.fromValue(u.toValue(val))).toEqual(val);
-    }
+  it('rejects unnamed primitive sums', () => {
+    expect(() =>
+      compileSchema(std(Schema.Union(Schema.String, Schema.Number, Schema.Boolean))),
+    ).toThrow(/explicit|names/);
   });
 });

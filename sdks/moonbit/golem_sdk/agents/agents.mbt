@@ -8,19 +8,33 @@ let state : AgentState = AgentState::new()
 /// Internal mutable state for the agent registry.
 priv struct AgentState {
   registered_agents : @hashmap.HashMap[String, RegisteredAgent]
+  declaration_errors : Array[String]
   mut agent_instance : AgentInstance?
 }
 
 ///|
 /// Creates a new empty agent state.
 fn AgentState::new() -> AgentState {
-  { registered_agents: @hashmap.HashMap([]), agent_instance: None, }
+  {
+    registered_agents: @hashmap.HashMap([]),
+    declaration_errors: [],
+    agent_instance: None,
+  }
 }
 
 ///|
 /// Registers an agent type in the global registry. Called during `init` by generated code.
 pub fn register_agent(agent : RegisteredAgent) -> Unit {
   state.registered_agents.set(agent.name, agent)
+}
+
+///|
+/// Retains a declaration failure for discovery without trapping initialization.
+pub fn register_declaration_error(
+  name : String,
+  error : @common.AgentError,
+) -> Unit {
+  state.declaration_errors.push(name + ": " + repr(error))
 }
 
 ///|
@@ -31,7 +45,10 @@ pub fn get_registered_agent(name : String) -> RegisteredAgent? {
 
 ///|
 /// Returns the `AgentType` definitions for all registered agents.
-pub fn get_all_registered_agents() -> Array[@common.AgentType] {
+pub fn get_all_registered_agents() -> Array[@common.AgentType] raise @common.AgentError {
+  if !state.declaration_errors.is_empty() {
+    raise @common.AgentError::InvalidInput(state.declaration_errors.join("\n"))
+  }
   state.registered_agents.to_array().map(kv => kv.1.agent_type)
 }
 
@@ -61,11 +78,12 @@ pub(open) trait MultipartSnapshottable {
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum SnapshotData {
   Json(Bytes)
   Binary(Bytes)
   Multipart(MultipartSnapshot)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SnapshotData with Debug::{to_repr}
@@ -75,10 +93,11 @@ pub extend SnapshotData with Eq::{equal, not_equal}
 
 ///|
 /// Indicates the serialization format used for snapshots.
+#derive(Debug, Eq)
 pub(all) enum SnapshotFormat {
   Json
   Binary
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SnapshotFormat with Debug::{to_repr}

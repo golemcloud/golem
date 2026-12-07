@@ -2,6 +2,7 @@ use super::*;
 use golem_common::model::agent::{AgentConfigEntryDto, InvocationFreshnessDisposition};
 use golem_common::model::card::ScopeCard;
 use golem_common::model::invocation_context::InvocationContextStack;
+use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand};
 use golem_worker_executor::worker::target::ResolvedTarget;
 use pretty_assertions::assert_eq;
@@ -14,6 +15,8 @@ inherit_test_dep!(
     #[tagged_as("agent_rpc_rust")]
     PrecompiledComponent
 );
+
+const INVOKE_AND_AWAIT: &str = "golem::rpc::wasm-rpc::invoke_and_await";
 
 /// Which call reaches the target but never returns to the caller: the call stays pending until the
 /// executor is dropped.
@@ -32,7 +35,6 @@ enum Hold {
 /// `hold_first_cancel`, the first invocation handle cancellation is held the same way after the
 /// target commits it.
 struct HoldResponseRpc {
-    inner: Arc<dyn Rpc>,
     hold: Hold,
     activations: Arc<Mutex<Vec<Option<IdempotencyKey>>>>,
     attempts: Arc<Mutex<Vec<Option<IdempotencyKey>>>>,
@@ -46,16 +48,10 @@ struct HoldResponseRpc {
 }
 
 #[async_trait]
-impl Rpc for HoldResponseRpc {
-    async fn wake_waiter(
-        &self,
-        waiter: &golem_worker_executor::services::rpc_waiters::RpcWaiter,
-    ) -> Result<(), golem_service_base::error::worker_executor::WorkerExecutorError> {
-        self.inner.wake_waiter(waiter).await
-    }
-
+impl RpcDecorator for HoldResponseRpc {
     async fn invocation_handle(
         &self,
+        inner: &dyn Rpc,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &golem_common::model::caller::Caller,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
@@ -64,8 +60,7 @@ impl Rpc for HoldResponseRpc {
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         golem_service_base::error::worker_executor::WorkerExecutorError,
     > {
-        let result = self
-            .inner
+        let result = inner
             .invocation_handle(invocation_id, caller, operation, auth)
             .await;
         if operation
@@ -96,6 +91,7 @@ impl Rpc for HoldResponseRpc {
 
     async fn create_and_initialize(
         &self,
+        inner: &dyn Rpc,
         target: ResolvedTarget,
         exclusive: bool,
         self_created_by: AccountId,
@@ -117,8 +113,7 @@ impl Rpc for HoldResponseRpc {
             activations.push(Some(idempotency_key.clone()));
             matches!(self.hold, Hold::Activation) && activations.len() == 1
         };
-        let demand = self
-            .inner
+        let demand = inner
             .create_and_initialize(
                 target,
                 exclusive,
@@ -138,9 +133,9 @@ impl Rpc for HoldResponseRpc {
         }
         demand
     }
-
     async fn schedule_invocation(
         &self,
+        inner: &dyn Rpc,
         owned_agent_id: &OwnedAgentId,
         expected_fingerprint: golem_common::model::AgentFingerprint,
         request_key: golem_common::model::InvocationRequestKey,
@@ -154,8 +149,7 @@ impl Rpc for HoldResponseRpc {
             schedules.push(request_key.clone());
             matches!(self.hold, Hold::Schedule) && schedules.len() == 1
         };
-        let result = self
-            .inner
+        let result = inner
             .schedule_invocation(
                 owned_agent_id,
                 expected_fingerprint,
@@ -172,9 +166,9 @@ impl Rpc for HoldResponseRpc {
         }
         result
     }
-
     async fn create_demand(
         &self,
+        inner: &dyn Rpc,
         agent: ResolvedTarget,
         method: &str,
         invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
@@ -197,8 +191,7 @@ impl Rpc for HoldResponseRpc {
             activations.push(key.clone());
             matches!(self.hold, Hold::Activation) && activations.len() == 1
         };
-        let demand = self
-            .inner
+        let demand = inner
             .create_demand(
                 agent,
                 method,
@@ -220,9 +213,9 @@ impl Rpc for HoldResponseRpc {
         }
         demand
     }
-
     async fn invoke_and_await(
         &self,
+        inner: &dyn Rpc,
         agent: ResolvedTarget,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
@@ -249,8 +242,7 @@ impl Rpc for HoldResponseRpc {
             attempts.push(key.clone());
             matches!(self.hold, Hold::Response(held) if attempts.len() == held + 1)
         };
-        let result = self
-            .inner
+        let result = inner
             .invoke_and_await(
                 agent,
                 key,
@@ -273,41 +265,6 @@ impl Rpc for HoldResponseRpc {
             std::future::pending::<()>().await;
         }
         result
-    }
-
-    async fn invoke(
-        &self,
-        agent: ResolvedTarget,
-        key: Option<IdempotencyKey>,
-        freshness: InvocationFreshnessDisposition,
-        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
-        method: String,
-        input: SchemaValue,
-        created_by: AccountId,
-        caller: &AgentId,
-        env: &[(String, String)],
-        stack: InvocationContextStack,
-        callee_caller: &Caller,
-        config: Vec<AgentConfigEntryDto>,
-        auth: &AuthCtx,
-    ) -> Result<(), RpcError> {
-        self.inner
-            .invoke(
-                agent,
-                key,
-                freshness,
-                expected_callee_fingerprint,
-                method,
-                input,
-                created_by,
-                caller,
-                env,
-                stack,
-                callee_caller,
-                config,
-                auth,
-            )
-            .await
     }
 }
 
@@ -420,7 +377,6 @@ async fn held_response_restart_case(
     expected_count: u64,
     anonymous_root: bool,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let callee_callers = Arc::new(Mutex::new(Vec::new()));
     let effect_applied = Arc::new(tokio::sync::Notify::new());
@@ -430,26 +386,28 @@ async fn held_response_restart_case(
             let callee_callers = callee_callers.clone();
             let effect_applied = effect_applied.clone();
             move |rpc| {
-                Arc::new(HoldResponseRpc {
-                    inner: rpc,
-                    hold: Hold::Response(held),
-                    activations: Arc::default(),
-                    attempts: attempts.clone(),
-                    callee_callers: callee_callers.clone(),
-                    effect_applied: effect_applied.clone(),
-                    hold_first_cancel: false,
-                    cancel_results: Arc::default(),
-                    schedules: Arc::default(),
-                })
+                Arc::new(DecoratedRpc::new(
+                    Arc::new(HoldResponseRpc {
+                        hold: Hold::Response(held),
+                        activations: Arc::default(),
+                        attempts: attempts.clone(),
+                        callee_callers: callee_callers.clone(),
+                        effect_applied: effect_applied.clone(),
+                        hold_first_cancel: false,
+                        cancel_results: Arc::default(),
+                        schedules: Arc::default(),
+                    }),
+                    rpc,
+                ))
             }
         })),
         ..Default::default()
     };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, fixture, overrides).await?;
     let target_id = agent_key!("RpcCounter", "held-response-target");
     let caller = executor
         .start_agent(&component.id, caller_id.clone())
@@ -462,20 +420,16 @@ async fn held_response_restart_case(
         }
     };
     let key = IdempotencyKey::fresh();
-    let invocation = {
-        let executor = root(&executor);
-        let component = component.clone();
-        let caller_id = caller_id.clone();
-        let key = key.clone();
-        let method = method.to_string();
-        let input = input.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent_with_key(&component, &caller_id, &key, &method, input)
-                .await
-        })
-    };
-    tokio::time::timeout(Duration::from_secs(30), effect_applied.notified()).await?;
+
+    // The held dispatch reaches the target, applies its effect and never answers the caller.
+    let invocation = root(&executor).spawn_invoke_and_await_with_key(
+        &component,
+        &caller_id,
+        &key,
+        method,
+        input.clone(),
+    );
+    within(SETTLE_TIMEOUT, "the held effect", effect_applied.notified()).await?;
     let stored_before_crash = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
     assert_eq!(
         executor
@@ -484,18 +438,19 @@ async fn held_response_restart_case(
             .iter()
             .filter(|entry| matches!(entry,
                 golem_common::model::oplog::OplogEntry::Start { function_name, .. }
-                    if function_name.to_string() == "golem::rpc::wasm-rpc::invoke_and_await"))
+                    if function_name.to_string() == INVOKE_AND_AWAIT))
             .count(),
         held + 1,
         "every dispatched RPC must already have a committed Start before its response arrives"
     );
-    invocation.abort();
-    let _ = invocation.await;
-    drop(executor);
+    let executor = executor
+        .abort_and_restart(invocation, Teardown::Drop)
+        .await?;
 
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    tokio::time::timeout(
-        Duration::from_secs(30),
+    // The recovered root call redispatches the lost call.
+    within(
+        SETTLE_TIMEOUT,
+        "the recovered root call",
         root(&executor)
             .invoke_and_await_agent_with_key(&component, &caller_id, &key, method, input),
     )
@@ -509,11 +464,8 @@ async fn held_response_restart_case(
         .into_typed::<u64>()?;
     let rpc_starts = |oplog: &[PublicOplogEntryWithIndex]| {
         oplog
+            .starts_of(INVOKE_AND_AWAIT)
             .iter()
-            .filter(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::Start(start)
-                    if start.function_name == "golem::rpc::wasm-rpc::invoke_and_await")
-            })
             .map(|entry| entry.oplog_index)
             .collect::<Vec<_>>()
     };
@@ -583,7 +535,6 @@ async fn committed_scheduled_cancellation_completes_after_caller_restart(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     let effect_applied = Arc::new(tokio::sync::Notify::new());
     let cancel_results = Arc::new(Mutex::new(Vec::new()));
     let overrides = TestExecutorOverrides {
@@ -591,26 +542,28 @@ async fn committed_scheduled_cancellation_completes_after_caller_restart(
             let effect_applied = effect_applied.clone();
             let cancel_results = cancel_results.clone();
             move |rpc| {
-                Arc::new(HoldResponseRpc {
-                    inner: rpc,
-                    hold: Hold::Response(0),
-                    activations: Arc::default(),
-                    attempts: Arc::default(),
-                    callee_callers: Arc::default(),
-                    effect_applied: effect_applied.clone(),
-                    hold_first_cancel: true,
-                    cancel_results: cancel_results.clone(),
-                    schedules: Arc::default(),
-                })
+                Arc::new(DecoratedRpc::new(
+                    Arc::new(HoldResponseRpc {
+                        hold: Hold::Response(0),
+                        activations: Arc::default(),
+                        attempts: Arc::default(),
+                        callee_callers: Arc::default(),
+                        effect_applied: effect_applied.clone(),
+                        hold_first_cancel: true,
+                        cancel_results: cancel_results.clone(),
+                        schedules: Arc::default(),
+                    }),
+                    rpc,
+                ))
             }
         })),
         ..Default::default()
     };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, fixture, overrides).await?;
     let server_name = "held-cancellation-target";
     let server = agent_key!("ScheduledInvocationServer", server_name);
     let caller_id = agent_key!("ScheduledInvocationClient", "held-cancellation-owner");
@@ -636,33 +589,30 @@ async fn committed_scheduled_cancellation_completes_after_caller_restart(
         .and_then(|pending| pending.idempotency_key().cloned())
         .expect("the schedule must commit a future pending invocation on the target");
 
+    // The target commits the cancellation, then the caller crashes before its `End`.
     let key = IdempotencyKey::fresh();
-    let invocation = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let caller_id = caller_id.clone();
-        let key = key.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &caller_id,
-                    &key,
-                    "cancel_scheduled",
-                    data_value!(),
-                )
-                .await
-        })
-    };
-    tokio::time::timeout(Duration::from_secs(30), effect_applied.notified()).await?;
+    let invocation = executor.spawn_invoke_and_await_with_key(
+        &component,
+        &caller_id,
+        &key,
+        "cancel_scheduled",
+        data_value!(),
+    );
+    within(
+        SETTLE_TIMEOUT,
+        "the committed cancellation",
+        effect_applied.notified(),
+    )
+    .await?;
     assert_eq!(*cancel_results.lock().unwrap(), vec![true]);
-    invocation.abort();
-    let _ = invocation.await;
-    drop(executor);
+    let executor = executor
+        .abort_and_restart(invocation, Teardown::Drop)
+        .await?;
 
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    tokio::time::timeout(
-        Duration::from_secs(30),
+    // Recovery repeats the cancellation and finds nothing left to cancel.
+    within(
+        SETTLE_TIMEOUT,
+        "the recovered cancellation",
         executor.invoke_and_await_agent_with_key(
             &component,
             &caller_id,
@@ -679,25 +629,14 @@ async fn committed_scheduled_cancellation_completes_after_caller_restart(
         "recovery must repeat the committed cancellation once and find nothing left to cancel"
     );
     let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
-    let cancel_starts = oplog
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::Start(start)
-            if start.function_name == "golem::rpc::invocation::cancel")
-        })
-        .map(|entry| entry.oplog_index)
-        .collect::<Vec<_>>();
+    let cancel_starts = oplog.starts_of("golem::rpc::invocation::cancel");
     assert_eq!(
         cancel_starts.len(),
         1,
         "the repair must complete the original Start"
     );
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::End(end)
-                if end.start_index == cancel_starts[0]))
-            .count(),
+        oplog.call(cancel_starts[0].oplog_index).ends.len(),
         1,
         "the cancellation Start must have exactly one End"
     );
@@ -739,17 +678,19 @@ async fn committed_schedule_completes_after_caller_restart(
             let effect_applied = effect_applied.clone();
             let schedules = schedules.clone();
             move |rpc| {
-                Arc::new(HoldResponseRpc {
-                    inner: rpc,
-                    hold: Hold::Schedule,
-                    activations: Arc::default(),
-                    attempts: Arc::default(),
-                    callee_callers: Arc::default(),
-                    effect_applied: effect_applied.clone(),
-                    hold_first_cancel: false,
-                    cancel_results: Arc::default(),
-                    schedules: schedules.clone(),
-                })
+                Arc::new(DecoratedRpc::new(
+                    Arc::new(HoldResponseRpc {
+                        hold: Hold::Schedule,
+                        activations: Arc::default(),
+                        attempts: Arc::default(),
+                        callee_callers: Arc::default(),
+                        effect_applied: effect_applied.clone(),
+                        hold_first_cancel: false,
+                        cancel_results: Arc::default(),
+                        schedules: schedules.clone(),
+                    }),
+                    rpc,
+                ))
             }
         })),
         ..Default::default()
@@ -886,7 +827,7 @@ async fn committed_schedule_completes_after_caller_restart(
             .count(),
         1
     );
-    golem_test_framework::dsl::oplog_shape::assert_settled_oplog(&oplog, &[], &[]);
+    OplogShape::of(&oplog).assert_settled();
     Ok(())
 }
 
@@ -903,7 +844,6 @@ async fn durable_rpc_activation_repeats_its_key_after_restart(
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     let activations = Arc::new(Mutex::new(Vec::new()));
     let callee_callers = Arc::new(Mutex::new(Vec::new()));
     let created = Arc::new(tokio::sync::Notify::new());
@@ -913,26 +853,28 @@ async fn durable_rpc_activation_repeats_its_key_after_restart(
             let callee_callers = callee_callers.clone();
             let created = created.clone();
             move |rpc| {
-                Arc::new(HoldResponseRpc {
-                    inner: rpc,
-                    hold: Hold::Activation,
-                    activations: activations.clone(),
-                    attempts: Arc::default(),
-                    callee_callers: callee_callers.clone(),
-                    effect_applied: created.clone(),
-                    hold_first_cancel: false,
-                    cancel_results: Arc::default(),
-                    schedules: Arc::default(),
-                })
+                Arc::new(DecoratedRpc::new(
+                    Arc::new(HoldResponseRpc {
+                        hold: Hold::Activation,
+                        activations: activations.clone(),
+                        attempts: Arc::default(),
+                        callee_callers: callee_callers.clone(),
+                        effect_applied: created.clone(),
+                        hold_first_cancel: false,
+                        cancel_results: Arc::default(),
+                        schedules: Arc::default(),
+                    }),
+                    rpc,
+                ))
             }
         })),
         ..Default::default()
     };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, fixture, overrides).await?;
     let caller_id = agent_key!("RpcAuthTester", "held-activation-caller");
     let caller = executor
         .start_agent(&component.id, caller_id.clone())
@@ -961,15 +903,15 @@ async fn durable_rpc_activation_repeats_its_key_after_restart(
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(30), created.notified()).await?;
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    invocation.abort();
-    let _ = invocation.await;
-    drop(executor);
+    within(SETTLE_TIMEOUT, "the held activation", created.notified()).await?;
+    let executor = executor
+        .abort_and_restart(invocation, Teardown::Shutdown)
+        .await?;
 
-    let executor = start_with_overrides(deps, &context, overrides).await?;
-    tokio::time::timeout(
-        Duration::from_secs(30),
+    // The recovered root call repeats the activation.
+    within(
+        SETTLE_TIMEOUT,
+        "the recovered root call",
         executor.invoke_and_await_agent_impl(
             &component,
             &caller_id,
@@ -988,17 +930,8 @@ async fn durable_rpc_activation_repeats_its_key_after_restart(
         activations[1], activations[0],
         "the repaired activation must reuse the key of the activation whose result was lost"
     );
-    let create_requests = executor
-        .stored_oplog(&target.agent_id)
-        .await
-        .into_iter()
-        .filter_map(|entry| match entry {
-            golem_common::model::oplog::OplogEntry::Create { parameters, .. } => {
-                Some(parameters.create_request)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let target_oplog = executor.stored_oplog(&target.agent_id).await;
+    let create_requests = target_oplog.create_requests();
     assert_eq!(create_requests.len(), 1);
     assert_eq!(
         create_requests[0].kind,
@@ -1008,16 +941,13 @@ async fn durable_rpc_activation_repeats_its_key_after_restart(
     let caller_fingerprint = executor.get_worker_metadata(&caller).await?.fingerprint;
     // Every attempt across the restart gives the target the same caller: the account that
     // started the root call, and the calling agent.
-    let expected = Caller {
-        immediate: callers::agent_in(
-            caller.agent_id,
-            caller_id.agent_type.clone(),
-            caller_fingerprint,
-            caller.environment_id,
-        )
-        .immediate,
-        ..account
-    };
+    let expected = agent_caller(
+        account,
+        caller.agent_id,
+        caller_id.agent_type.clone(),
+        caller_fingerprint,
+        caller.environment_id,
+    );
     let callee_callers = callee_callers
         .lock()
         .unwrap()

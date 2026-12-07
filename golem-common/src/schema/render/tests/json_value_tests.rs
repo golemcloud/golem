@@ -58,7 +58,7 @@ proptest! {
     fn json_value_validates_against_json_schema((ty, value) in paired_strategy()) {
         let graph = SchemaGraph::anonymous(ty.clone());
         let json = to_json_value(&graph, &ty, &value).expect("to_json_value");
-        let schema = golem_schema::schema::render::json_schema::to_json_schema(&graph, &ty);
+        let schema = golem_schema::schema::render::json_schema::to_json_schema(&graph, &ty).unwrap();
         let compiled = jsonschema::draft202012::new(&schema).expect("compile schema");
         prop_assert!(
             compiled.is_valid(&json),
@@ -766,8 +766,9 @@ fn multimodal_variant_list_round_trips_through_json() {
 fn secret_value() -> SchemaValue {
     SchemaValue::Secret(SecretValuePayload {
         secret_id: uuid::Uuid::nil(),
+        environment_id: uuid::Uuid::nil().into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: None,
-        version: 0,
         resolved_at: JiffTimestamp::new(0, 0).unwrap(),
         category: None,
     })
@@ -797,10 +798,14 @@ fn to_json_value_emits_canonical_capability_form() {
     };
     let mut expected = serde_json::Map::new();
     expected.insert("secretId".to_string(), json!(secret.secret_id.to_string()));
+    expected.insert(
+        "environmentId".to_string(),
+        json!(secret.environment_id.uuid.to_string()),
+    );
+    expected.insert("owner".to_string(), json!({"kind": "environment"}));
     if let Some(config_key) = secret.config_key {
         expected.insert("configKey".to_string(), json!(config_key));
     }
-    expected.insert("version".to_string(), json!(secret.version));
     expected.insert(
         "resolvedAt".to_string(),
         json!(secret.resolved_at.to_string()),
@@ -842,7 +847,7 @@ fn permission_card_json_round_trip_matches_schema_and_redacts() {
     let decoded = from_json_value(&graph, &ty, &json).expect("decode permission-card");
     assert_eq!(decoded, value);
 
-    let schema = golem_schema::schema::render::json_schema::to_json_schema(&graph, &ty);
+    let schema = golem_schema::schema::render::json_schema::to_json_schema(&graph, &ty).unwrap();
     let compiled = jsonschema::draft202012::new(&schema).expect("compile permission-card schema");
     assert!(
         compiled.is_valid(&json),

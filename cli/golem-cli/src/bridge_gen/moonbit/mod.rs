@@ -568,11 +568,14 @@ impl MoonBitBridgeGenerator {
         } else {
             self.type_derives()
         };
+        if !derives.is_empty() {
+            writer.line(derives);
+        }
         match resolved {
             SchemaType::Record { fields, .. } => {
                 let field_names = self.record_field_idents(fields);
                 if fields.is_empty() {
-                    writer.line(format!("pub(all) struct {name} {{}} {}", derives));
+                    writer.line(format!("pub(all) struct {name} {{}}"));
                 } else {
                     writer.line(format!("pub(all) struct {name} {{"));
                     writer.indent();
@@ -581,7 +584,7 @@ impl MoonBitBridgeGenerator {
                         writer.line(format!("{} : {field_type}", field_names[idx]));
                     }
                     writer.dedent();
-                    writer.line(format!("}} {derives}"));
+                    writer.line("}");
                 }
             }
             SchemaType::Variant { cases, .. } => {
@@ -598,7 +601,7 @@ impl MoonBitBridgeGenerator {
                     }
                 }
                 writer.dedent();
-                writer.line(format!("}} {derives}"));
+                writer.line("}");
             }
             SchemaType::Enum { cases, .. } => {
                 let case_names = self.variant_case_idents(cases.iter().map(|c| c.as_str()));
@@ -608,12 +611,12 @@ impl MoonBitBridgeGenerator {
                     writer.line(case_name.clone());
                 }
                 writer.dedent();
-                writer.line(format!("}} {derives}"));
+                writer.line("}");
             }
             SchemaType::Flags { flags, .. } => {
                 let flag_names = self.record_field_idents_from(flags.iter().map(|f| f.as_str()));
                 if flag_names.is_empty() {
-                    writer.line(format!("pub(all) struct {name} {{}} {}", derives));
+                    writer.line(format!("pub(all) struct {name} {{}}"));
                 } else {
                     writer.line(format!("pub(all) struct {name} {{"));
                     writer.indent();
@@ -621,7 +624,7 @@ impl MoonBitBridgeGenerator {
                         writer.line(format!("{flag_name} : Bool"));
                     }
                     writer.dedent();
-                    writer.line(format!("}} {derives}"));
+                    writer.line("}");
                 }
             }
             SchemaType::Union { spec, .. } => {
@@ -634,7 +637,7 @@ impl MoonBitBridgeGenerator {
                     writer.line(format!("{}({payload_type})", branch_names[idx]));
                 }
                 writer.dedent();
-                writer.line(format!("}} {derives}"));
+                writer.line("}");
             }
             other => {
                 bail!("Unexpected non-composite type reached write_type_definition: {other:?}")
@@ -657,8 +660,8 @@ impl MoonBitBridgeGenerator {
 
     fn type_derives(&self) -> &'static str {
         match self.mode {
-            MoonBitBridgeMode::ExternalRest => "derive(Debug, Eq)",
-            MoonBitBridgeMode::GuestWasmRpc => "derive(Eq)",
+            MoonBitBridgeMode::ExternalRest => "#derive(Debug, Eq)",
+            MoonBitBridgeMode::GuestWasmRpc => "#derive(Eq)",
         }
     }
 
@@ -738,13 +741,6 @@ impl MoonBitBridgeGenerator {
         for mm in &self.multimodals {
             writer
                 .doc("A multimodal value: a sequence of modality items, each carrying a payload.");
-            writer.line(format!("pub(all) enum {} {{", mm.name));
-            writer.indent();
-            for (idx, (_, payload)) in mm.cases.iter().enumerate() {
-                let ty = self.type_reference(payload)?;
-                writer.line(format!("{}({ty})", mm.case_idents[idx]));
-            }
-            writer.dedent();
             let mut derives = self.type_derives();
             if self.mode == MoonBitBridgeMode::GuestWasmRpc {
                 for (_, payload) in &mm.cases {
@@ -759,7 +755,17 @@ impl MoonBitBridgeGenerator {
                     }
                 }
             }
-            writer.line(format!("}} {derives}"));
+            if !derives.is_empty() {
+                writer.line(derives);
+            }
+            writer.line(format!("pub(all) enum {} {{", mm.name));
+            writer.indent();
+            for (idx, (_, payload)) in mm.cases.iter().enumerate() {
+                let ty = self.type_reference(payload)?;
+                writer.line(format!("{}({ty})", mm.case_idents[idx]));
+            }
+            writer.dedent();
+            writer.line("}");
             if !derives.is_empty() {
                 self.write_type_extensions(writer, &mm.name);
             }
@@ -836,23 +842,26 @@ impl MoonBitBridgeGenerator {
     }
 
     fn write_guest_codec_support(&self, writer: &mut MoonBitWriter) {
-        let source = r#"pub(all) suberror CodecError { CodecError(String) } derive(Debug, Eq)
+        let source = r#"#derive(Debug, Eq)
+pub(all) suberror CodecError { CodecError(String) }
 
 pub extend CodecError with Debug::{to_repr}
 pub extend CodecError with Eq::{equal, not_equal}
 
+#derive(Debug, Eq)
 pub(all) enum UnstructuredText {
   Inline(String, String?)
   Url(String)
-} derive(Debug, Eq)
+}
 
 pub extend UnstructuredText with Debug::{to_repr}
 pub extend UnstructuredText with Eq::{equal, not_equal}
 
+#derive(Debug, Eq)
 pub(all) enum UnstructuredBinary {
   Inline(FixedArray[Byte], String?)
   Url(String)
-} derive(Debug, Eq)
+}
 
 pub extend UnstructuredBinary with Debug::{to_repr}
 pub extend UnstructuredBinary with Eq::{equal, not_equal}
@@ -3861,6 +3870,6 @@ mod tests {
         assert!(!client.contains("trigger_exchange"));
         assert!(!client.contains("schedule_exchange"));
         let manifest = std::fs::read_to_string(target.join("moon.mod")).unwrap();
-        assert!(manifest.contains("\"moonbitlang/async@0.21.2\""));
+        assert!(manifest.contains("\"moonbitlang/async@0.22.11\""));
     }
 }

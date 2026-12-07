@@ -186,8 +186,11 @@ impl SchemaRef {
     }
 
     #[cfg(feature = "json")]
-    pub fn to_json_schema(&self, include_draft_marker: bool) -> serde_json::Value {
-        let mut schema = to_reflection_json_schema(&self.graph, &self.root, include_draft_marker);
+    pub fn to_json_schema(
+        &self,
+        include_draft_marker: bool,
+    ) -> Result<serde_json::Value, GolemReflectError> {
+        let mut schema = to_reflection_json_schema(&self.graph, &self.root, include_draft_marker)?;
         if let Some(fields) = self.root_record_with_defaults() {
             for (field, default) in fields.iter().zip(self.root_field_defaults.iter()) {
                 let Some(default) = default else {
@@ -209,7 +212,7 @@ impl SchemaRef {
                 }
             }
         }
-        schema
+        Ok(schema)
     }
 }
 
@@ -1660,7 +1663,7 @@ mod tests {
         validate_declared_output,
     };
     use crate::bindings::golem::agent::common as wire_common;
-    use crate::schema::render::from_json_value;
+    use crate::schema::render::{RenderError, from_json_value};
     use crate::schema::schema_type::{NumericBound, NumericRestrictions};
     use crate::schema::validation::{is_equivalent_cross_graph, validate_graph, validate_value};
     use crate::schema::{
@@ -1746,7 +1749,10 @@ mod tests {
             schema.unpack_json(&packed).expect("unpack canonical JSON"),
             json!({ "name": "demo", "enabled": true })
         );
-        assert_eq!(schema.to_json_schema(true)["type"], json!("object"));
+        assert_eq!(
+            schema.to_json_schema(true).unwrap()["type"],
+            json!("object")
+        );
         assert_eq!(
             schema
                 .pack_json(&json!({ "name": "demo" }))
@@ -1758,7 +1764,23 @@ mod tests {
                 ]
             }
         );
-        assert_eq!(schema.to_json_schema(false)["required"], json!(["name"]));
+        assert_eq!(
+            schema.to_json_schema(false).unwrap()["required"],
+            json!(["name"])
+        );
+    }
+
+    #[test]
+    fn reflection_json_schema_reports_invalid_examples() {
+        let ty = SchemaType::string().with_metadata(MetadataEnvelope {
+            examples: vec!["Ada".into()],
+            ..Default::default()
+        });
+        let schema = SchemaRef::new(SchemaGraph::anonymous(ty));
+        assert!(matches!(
+            schema.to_json_schema(false),
+            Err(GolemReflectError::SchemaRender(RenderError::Json(_)))
+        ));
     }
 
     #[test]
@@ -1769,7 +1791,7 @@ mod tests {
             SchemaType::stream(None),
         ] {
             let schema = SchemaRef::new(SchemaGraph::anonymous(ty));
-            assert_eq!(schema.to_json_schema(false)["not"], json!({}));
+            assert_eq!(schema.to_json_schema(false).unwrap()["not"], json!({}));
         }
     }
 
@@ -1920,7 +1942,9 @@ mod tests {
                 );
                 for ty in types {
                     assert_conformance_subset(
-                        &SchemaRef::new(SchemaGraph::anonymous(ty)).to_json_schema(false),
+                        &SchemaRef::new(SchemaGraph::anonymous(ty))
+                            .to_json_schema(false)
+                            .unwrap(),
                         &expected["schema"],
                         id,
                     );
@@ -2024,7 +2048,7 @@ mod tests {
 
     fn conformance_corpus() -> Value {
         serde_json::from_str(include_str!(
-            "../../../../../test-data/reflection-conformance/v1.json"
+            "../../../../../test-data/schema-conformance/model-v1.json"
         ))
         .expect("valid reflection conformance corpus")
     }
@@ -2090,7 +2114,7 @@ mod tests {
                 }
                 "json-schema" => {
                     let schema = conformance_schema(fixture, id);
-                    let rendered = schema.to_json_schema(false);
+                    let rendered = schema.to_json_schema(false).unwrap();
                     let path = case["path"]
                         .as_str()
                         .unwrap_or_else(|| panic!("{id}: missing path"));

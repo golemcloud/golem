@@ -10,7 +10,7 @@
 
 use super::guest_invocation_handles::{HandleAnswer, RpcCallOutcome, ends_of, started, starts_of};
 use super::*;
-use golem_worker_executor_test_utils::{WakeRecording, WakeRecordingRpc};
+use golem_worker_executor_test_utils::{RpcDecorator, WakeRecording};
 use pretty_assertions::assert_eq;
 use std::time::{SystemTime, UNIX_EPOCH};
 use test_r::test;
@@ -57,9 +57,7 @@ impl Wakes {
                 config.suspend.rpc_poll_after = poll_after;
                 config.suspend.rpc_wake_fallback_after = fallback;
             })),
-            wrap_rpc: Some(Arc::new(move |rpc| {
-                Arc::new(WakeRecordingRpc::new(rpc, recording.clone()))
-            })),
+            wrap_rpc: Some(Arc::new(recording).wrap_rpc()),
             ..Default::default()
         }
     }

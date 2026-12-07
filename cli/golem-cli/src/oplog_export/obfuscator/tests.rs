@@ -1265,8 +1265,9 @@ fn value_fields_only_with_keep_flags() {
 fn host_managed_values_redacted() {
     let secret = SchemaValue::Secret(golem_common::schema::SecretValuePayload {
         secret_id: Uuid::from_u128(99),
+        environment_id: Uuid::nil().into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["MARKERKEY".into()]),
-        version: 1,
         resolved_at: jiff::Timestamp::now(),
         category: Some("MARKERCAT".into()),
     });
@@ -3654,6 +3655,10 @@ fn report_entry_json_shape() {
                     start_index: OplogIndex::from_u64(2),
                     call_mode: golem_common::model::oplog::PublicEntityCallMode::Synchronous,
                     operation: None,
+                    env_overlay: Some(std::collections::BTreeMap::from([(
+                        "COLUMNS".to_string(),
+                        "MARKEROVERLAY".to_string(),
+                    )])),
                 },
                 ancestors: vec![],
             },
@@ -3687,6 +3692,8 @@ fn report_entry_json_shape() {
     assert_eq!(value["attribution"]["case"], "Entity");
     assert_eq!(value["attribution"]["payload"]["kind"], "record");
     assert_no_marker(&value.to_string(), "MARKERTOOL");
+    assert_no_marker(&value.to_string(), "MARKEROVERLAY");
+    assert!(value["attribution"].to_string().contains("COLUMNS"));
 
     let invocation = with_entry(
         4,
@@ -4342,6 +4349,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
                 start: OplogIndex::from_u64(5),
                 end: OplogIndex::from_u64(10),
             },
+            restored_revision: golem_common::model::component::ComponentRevision::new(3).unwrap(),
         }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: ts(),
@@ -4622,6 +4630,10 @@ fn entity_invocation() -> golem_common::model::oplog::PublicEntityInvocation {
         },
         start_index: OplogIndex::from_u64(2),
         call_mode: PublicEntityCallMode::Synchronous,
+        env_overlay: Some(std::collections::BTreeMap::from([(
+            "COLUMNS".to_string(),
+            "MARKER".to_string(),
+        )])),
         operation: Some(PublicEntityInvocationOperation::Tool(
             PublicToolInvocationOperation {
                 command_path: vec!["MARKER".into()],

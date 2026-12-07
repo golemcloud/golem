@@ -38,6 +38,7 @@ use crate::command_handler::app::tool_middleware::{
     ResolvedToolMiddlewareGrants, grant_execution_decision,
 };
 use crate::command_handler::app::version_strategy::{ResolvedAppVersionSource, compute_version};
+use crate::command_handler::component::staging::ComponentStager;
 use crate::command_handler::template::EnvVarRenderer;
 use crate::context::Context;
 use crate::error::service::{MapServiceError, ServiceError};
@@ -58,7 +59,7 @@ use crate::model::app::{
 };
 use crate::model::component::{
     PendingRemoteInitialFile, RemoteToolMiddlewareDeploymentPlan,
-    ResolvedManifestComponentsAndTools, ToolManifestProvisionConfig,
+    ResolvedManifestComponentsAndTools, ToolManifestProvisionConfig, processor_staging_order,
 };
 use crate::model::config::{collect_unused_leaf_paths, value_at_path};
 use crate::model::deploy::{
@@ -67,7 +68,9 @@ use crate::model::deploy::{
     PostDeployError, PostDeployResult, PostDeploySummary, ToolPublicationPlan,
     UpdateStagedComponentError, build_environment_setup_plan, preferred_source_language_for_setup,
 };
-use crate::model::deploy::{DeployPlanView, log_unified_diff, log_unified_diff_for_path};
+use crate::model::deploy::{
+    DeployPlanView, UploadSizes, log_unified_diff, log_unified_diff_for_path,
+};
 use crate::model::deploy::{DeploymentListView, DeploymentNewView};
 use crate::model::environment::{EnvironmentResolveMode, ResolvedEnvironmentIdentity};
 use crate::model::help::AvailableComponentNamesHelp;
@@ -509,22 +512,33 @@ impl AppCommandHandler {
             build_config
         };
 
-        let result = self
-            .build(
-                &build_config,
-                component_name.component_name,
-                &ApplicationComponentSelectMode::CurrentDir,
+        let result = async {
+            let completed = self
+                .build(
+                    &build_config,
+                    component_name.component_name,
+                    &ApplicationComponentSelectMode::CurrentDir,
+                )
+                .await?;
+            let app_ctx = self.ctx.app_context_lock().await;
+            let app_ctx = app_ctx.some_or_err()?;
+            crate::app::build::sizes::record(
+                app_ctx.application(),
+                &completed,
+                build_args.gzip_size,
             )
-            .await;
+            .await
+        }
+        .await;
 
         logln("");
-        let outcome = logged_finished_or_failed_to(result, "building", "build application");
-        if outcome.is_ok() {
-            self.ctx
-                .log_handler()
-                .log_output(crate::model::app::BuildResult { built: true })?;
+        match result {
+            Ok(summary) => {
+                logged_finished_or_failed_to(Ok(()), "building", "build application")?;
+                self.ctx.log_handler().log_output(summary)
+            }
+            Err(error) => logged_finished_or_failed_to(Err(error), "building", "build application"),
         }
-        outcome
     }
 
     pub async fn cmd_clean(&self, component_name: OptionalComponentNames) -> anyhow::Result<()> {
@@ -1440,6 +1454,36 @@ impl AppCommandHandler {
             return Ok(None);
         }
 
+        let mut component_upload_sizes = BTreeMap::new();
+        if deploy_diff.has_apply_work()
+            && let Some(diff_stage) = &deploy_diff.diff_stage
+        {
+            for (name, change) in &diff_stage.components {
+                let component_diff = match change {
+                    diff::BTreeMapDiffValue::Create => None,
+                    diff::BTreeMapDiffValue::Update(diff) => Some(diff),
+                    diff::BTreeMapDiffValue::Delete => continue,
+                };
+                let component_name = ComponentName(name.clone());
+                let stager = ComponentStager::new(
+                    self.ctx.file_download_client().clone(),
+                    deploy_diff.deployable_manifest_component(&component_name),
+                    HashMap::new(),
+                    component_diff,
+                )?;
+                if let Some(size) = stager
+                    .upload_size(&deploy_diff.file_sizes[&component_name])
+                    .await
+                    .with_context(|| {
+                        format!("Failed to calculate upload sizes for component {name}")
+                    })?
+                {
+                    component_upload_sizes.insert(name.clone(), size);
+                }
+            }
+        }
+        let upload_sizes = UploadSizes::from(component_upload_sizes);
+
         let deployment_version = self.compute_deploy_version().await?;
 
         let (stage_is_same_as_current, deploy_diff) = {
@@ -1538,6 +1582,7 @@ impl AppCommandHandler {
                         deployment_diff: &deploy_diff.diff,
                         tool_publications: &deploy_diff.tool_publication_plan,
                         environment_setup: deploy_diff.environment_setup.as_ref(),
+                        upload_sizes: &upload_sizes,
                     })?;
                 }
                 if deploy_diff.has_deployment_request_changes() && !deployment_version.0.is_empty()
@@ -1668,19 +1713,36 @@ impl AppCommandHandler {
             .map(|(index, import)| resolve_mcp_import_env_vars(import, index))
             .collect::<anyhow::Result<Vec<_>>>()?;
 
+        let mut file_sizes = BTreeMap::new();
         let diffable_local_components = {
+            let component_handler = self.ctx.component_handler();
+            let wasm_hashes = components
+                .iter()
+                .map(|(component_name, properties)| {
+                    Ok((
+                        component_name.clone(),
+                        component_handler.component_wasm_hash(component_name, properties)?,
+                    ))
+                })
+                .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
             let mut diffable_components = BTreeMap::<String, diff::HashOf<diff::Component>>::new();
-            for (component_name, component_deploy_properties) in &components {
-                let diffable_component = self
-                    .ctx
-                    .component_handler()
+            // A processor component comes before the components that install it, because an
+            // installation compares the deployment hash of the whole processor component.
+            let mut component_hashes = BTreeMap::<ComponentName, diff::Hash>::new();
+            for component_name in processor_staging_order(&components)? {
+                let (diffable_component, component_file_sizes) = component_handler
                     .diffable_local_component(
                         &environment,
                         component_name,
-                        component_deploy_properties,
+                        &components[component_name],
+                        &wasm_hashes,
+                        &component_hashes,
                     )
                     .await?;
-                diffable_components.insert(component_name.0.clone(), diffable_component.into());
+                file_sizes.insert(component_name.clone(), component_file_sizes);
+                let diffable_component: diff::HashOf<diff::Component> = diffable_component.into();
+                component_hashes.insert(component_name.clone(), diffable_component.hash()?);
+                diffable_components.insert(component_name.0.clone(), diffable_component);
             }
             diffable_components
         };
@@ -1786,6 +1848,7 @@ impl AppCommandHandler {
                 environment_tool_middleware_bindings: dynamic_environment_bindings,
                 agent_tool_middleware_bindings: dynamic_agent_bindings,
             },
+            file_sizes,
             diffable_local_deployment,
             local_deployment_hash,
             tool_publication_plan,
@@ -1976,6 +2039,7 @@ impl AppCommandHandler {
         Ok(DeployDiff {
             environment: deploy_quick_diff.environment,
             deployable_manifest: deploy_quick_diff.deployable_manifest,
+            file_sizes: deploy_quick_diff.file_sizes,
             diffable_local_deployment: deploy_quick_diff.diffable_local_deployment,
             local_deployment_hash: deploy_quick_diff.local_deployment_hash,
             current_deployment,
@@ -3148,7 +3212,16 @@ impl AppCommandHandler {
             Ok(())
         };
 
-        for (component_name, component_diff) in &diff_stage.components {
+        // Components that the manifest no longer has (deletions) go first.
+        let staging_rank = deploy_diff
+            .staging_order()?
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| (name.0.as_str(), index + 1))
+            .collect::<HashMap<_, _>>();
+        let mut staged_components = diff_stage.components.iter().collect::<Vec<_>>();
+        staged_components.sort_by_key(|(name, _)| staging_rank.get(name.as_str()).copied());
+        for (component_name, component_diff) in staged_components {
             approve(staging_operation(component_diff), component_name)?;
 
             let component_name = ComponentName(component_name.to_string());
@@ -3789,7 +3862,7 @@ impl AppCommandHandler {
         build_config: &BuildConfig,
         component_names: Vec<ComponentName>,
         default_component_select_mode: &ApplicationComponentSelectMode,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<BTreeSet<ComponentName>> {
         self.must_select_components(component_names, default_component_select_mode)
             .await?;
         let mut demanded_tools = BTreeSet::new();
@@ -3872,7 +3945,7 @@ impl AppCommandHandler {
                 )
                 .await;
             match result {
-                Ok(()) => return Ok(()),
+                Ok(completed) => return Ok(completed),
                 Err(error) => {
                     // Compilation can reveal owner bindings and middleware dependencies.
                     // Resume preparation only for a new requirement, never for a repeated failure.
@@ -3913,6 +3986,7 @@ impl AppCommandHandler {
             None,
         )
         .await
+        .map(|_| ())
     }
 
     async fn build_selected(
@@ -3921,7 +3995,7 @@ impl AppCommandHandler {
         resolved_tool_grants: &ResolvedToolGrants,
         resolved_tool_middleware_grants: &ResolvedToolMiddlewareGrants,
         environment_tool_names: Option<&BTreeSet<String>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<BTreeSet<ComponentName>> {
         let environment_tools = self
             .resolve_build_environment_tools(build_config, environment_tool_names)
             .await?;

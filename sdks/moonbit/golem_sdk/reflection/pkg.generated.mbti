@@ -13,6 +13,7 @@ import {
   "golemcloud/golem_sdk/tool",
   "golemcloud/golem_sdk/tool-core",
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
@@ -27,33 +28,37 @@ pub fn get_all_tool_types() -> Array[ToolType] raise ReflectError
 pub fn get_tool_type(String) -> ToolType raise ReflectError
 
 // Errors
+#derive(Eq, @debug.Debug)
 pub(all) suberror ReflectError {
   Discovery(String)
   Identity(String)
   Schema(String)
   Json(String, path~ : Array[String])
   Remote(AgentRpcError)
-} derive(Eq, @debug.Debug)
+}
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub struct AgentMethod {
   name : String
   description : String
   prompt_hint : String?
   input : SchemaRef
   output : SchemaRef?
-} derive(Eq, @debug.Debug)
+}
 pub fn AgentMethod::description(Self) -> String
 pub fn AgentMethod::input(Self) -> SchemaRef
 pub fn AgentMethod::name(Self) -> String
 pub fn AgentMethod::output(Self) -> SchemaRef?
 pub fn AgentMethod::prompt_hint(Self) -> String?
 
+#derive(Eq, @debug.Debug)
 pub(all) enum AgentMode {
   Durable
   Ephemeral
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum AgentRpcError {
   Protocol(String)
   Denied(String)
@@ -67,8 +72,9 @@ pub(all) enum AgentRpcError {
   Conflict(String)
   Cancelled(String)
   CannotCancelRunning(String)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub struct AgentType {
   name : String
   description : String
@@ -78,13 +84,13 @@ pub struct AgentType {
   constructor_input : SchemaRef
   methods : Array[AgentMethod]
   config : Array[ReflectedConfigDeclaration]
-} derive(Eq, @debug.Debug)
+}
 pub fn AgentType::config(Self) -> Array[ReflectedConfigDeclaration]
 pub fn AgentType::constructor_input(Self) -> SchemaRef
-pub async fn AgentType::create_json(Self, Json, keyed? : Bool, config? : Array[ReflectedConfigJsonValue], env? : Array[(String, String)]) -> ReflectedAgentClient
+pub async fn AgentType::create_json(Self, @json.Json, keyed? : Bool, config? : Array[ReflectedConfigJsonValue], env? : Array[(String, String)]) -> ReflectedAgentClient
 pub async fn AgentType::create_value(Self, @schema_model.SchemaValue, keyed? : Bool, config? : Array[ReflectedConfigValue], env? : Array[(String, String)]) -> ReflectedAgentClient
 pub fn AgentType::description(Self) -> String
-pub fn AgentType::ephemeral_json(Self, Json) -> ReflectedAgentClient raise ReflectError
+pub fn AgentType::ephemeral_json(Self, @json.Json) -> ReflectedAgentClient raise ReflectError
 pub fn AgentType::ephemeral_value(Self, @schema_model.SchemaValue) -> ReflectedAgentClient raise ReflectError
 pub fn AgentType::find_method(Self, String) -> AgentMethod?
 pub fn AgentType::get_by_id(Self, @schema.AgentId) -> ReflectedAgentClient raise ReflectError
@@ -94,7 +100,7 @@ pub fn AgentType::name(Self) -> String
 pub fn AgentType::pack_config_json(Self, Array[ReflectedConfigJsonValue]) -> Array[@golemcloud/golem_sdk/interface/golem/agent/common.TypedAgentConfigValue] raise ReflectError
 pub fn AgentType::serial(Self) -> Bool
 pub fn AgentType::source_language(Self) -> String
-pub fn AgentType::upsert_json(Self, Json) -> ReflectedAgentClient raise ReflectError
+pub fn AgentType::upsert_json(Self, @json.Json) -> ReflectedAgentClient raise ReflectError
 pub fn AgentType::upsert_value(Self, @schema_model.SchemaValue) -> ReflectedAgentClient raise ReflectError
 pub fn AgentType::validate_config_values(Self, Array[ReflectedConfigValue]) -> Array[@golemcloud/golem_sdk/interface/golem/agent/common.TypedAgentConfigValue] raise ReflectError
 
@@ -111,9 +117,10 @@ pub fn DynamicAgentClient::set_default_scope_card(Self, @permissions.ScopeCard?)
 pub async fn DynamicAgentClient::trigger_value(Self, String, @schema_model.SchemaValue) -> @rpc.Invocation[@schema_model.SchemaValue?]
 pub fn DynamicAgentClient::upsert(String, @schema_model.SchemaValue) -> Self raise ReflectError
 
+#derive(Eq, @debug.Debug)
 pub(all) struct DynamicToolClient {
   name : String
-} derive(Eq, @debug.Debug)
+}
 pub async fn DynamicToolClient::invoke_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[@tool-core.InvocationResult, @tool.ToolError[ReflectedToolCustomError]]
 pub fn DynamicToolClient::new(String) -> Self
 pub fn DynamicToolClient::start_value(Self, Array[String], @schema_model.TypedSchemaValue, stdin? : @async-core.Stream[Byte]?, stdout? : Bool, stderr? : Bool) -> Result[@tool.ToolInvocation[ReflectedToolCustomError], @tool.ToolError[ReflectedToolCustomError]]
@@ -134,15 +141,17 @@ pub fn FullAgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) ->
 pub async fn[I : @schema.IntoSchema, O : @schema.IntoSchema + @schema.FromSchema] FullAgentClient::trigger(Self, String, I, @schema.TypeTag[O]) -> @rpc.Invocation[O]
 pub fn[C : @schema.IntoSchema] FullAgentClient::upsert(String, C) -> Self raise ReflectError
 
+#derive(Eq, @debug.Debug)
 pub(all) struct InvocationMetadata {
   agent_id : @schema.AgentId
   invocation_id : @rpc.InvocationId
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct InvocationOutput[T] {
   metadata : InvocationMetadata
   value : T
-} derive(Eq, @debug.Debug)
+}
 
 pub(all) struct MethodOnlyAgentClient {
   // private fields
@@ -161,43 +170,50 @@ pub(all) struct ReflectedAgentClient {
 }
 pub async fn ReflectedAgentClient::agent_id(Self) -> @schema.AgentId
 pub fn ReflectedAgentClient::drop(Self) -> Unit
-pub async fn ReflectedAgentClient::invoke_json(Self, String, Json, scope_card? : @permissions.ScopeCard) -> InvocationOutput[Json?]
+pub async fn ReflectedAgentClient::invoke_json(Self, String, @json.Json, scope_card? : @permissions.ScopeCard) -> InvocationOutput[@json.Json?]
 pub async fn ReflectedAgentClient::invoke_value(Self, String, @schema_model.SchemaValue, scope_card? : @permissions.ScopeCard) -> InvocationOutput[@schema_model.SchemaValue?]
-pub async fn ReflectedAgentClient::schedule_json(Self, @system-clock.Instant, String, Json) -> @rpc.Invocation[Json?]
+pub async fn ReflectedAgentClient::schedule_json(Self, @system-clock.Instant, String, @json.Json) -> @rpc.Invocation[@json.Json?]
 pub async fn ReflectedAgentClient::schedule_value(Self, @system-clock.Instant, String, @schema_model.SchemaValue) -> @rpc.Invocation[@schema_model.SchemaValue?]
 pub fn ReflectedAgentClient::set_default_scope_card(Self, @permissions.ScopeCard?) -> Unit
-pub async fn ReflectedAgentClient::trigger_json(Self, String, Json) -> @rpc.Invocation[Json?]
+pub async fn ReflectedAgentClient::trigger_json(Self, String, @json.Json) -> @rpc.Invocation[@json.Json?]
 pub async fn ReflectedAgentClient::trigger_value(Self, String, @schema_model.SchemaValue) -> @rpc.Invocation[@schema_model.SchemaValue?]
 
+#derive(Eq, @debug.Debug)
 pub struct ReflectedConfigDeclaration {
   path : Array[String]
   source : @golemcloud/golem_sdk/interface/golem/agent/common.AgentConfigSource
   schema : SchemaRef
-} derive(Eq, @debug.Debug)
+  default_value : @schema_model.SchemaValue?
+}
+pub fn ReflectedConfigDeclaration::default_value(Self) -> @schema_model.SchemaValue?
 pub fn ReflectedConfigDeclaration::path(Self) -> Array[String]
 pub fn ReflectedConfigDeclaration::schema(Self) -> SchemaRef
 pub fn ReflectedConfigDeclaration::source(Self) -> @golemcloud/golem_sdk/interface/golem/agent/common.AgentConfigSource
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ReflectedConfigJsonValue {
   path : Array[String]
-  value : Json
-} derive(Eq, @debug.Debug)
+  value : @json.Json
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ReflectedConfigValue {
   path : Array[String]
   value : @schema_model.SchemaValue
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub struct ReflectedToolClient {
   tool : ToolType
-} derive(Eq, @debug.Debug)
+}
 pub fn ReflectedToolClient::command(Self, Array[String]) -> ToolCommand raise ReflectError
 pub fn ReflectedToolClient::tool(Self) -> ToolType
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ReflectedToolCustomError {
   name : String
   payload : @schema_model.TypedSchemaValue
-} derive(Eq, @debug.Debug)
+}
 
 pub struct ReflectedToolInvocation {
   // private fields
@@ -209,20 +225,23 @@ pub async fn ReflectedToolInvocation::get(Self) -> Result[@schema_model.SchemaVa
 pub fn ReflectedToolInvocation::stderr(Self) -> @async-core.Stream[Byte]?
 pub fn ReflectedToolInvocation::stdout(Self) -> @async-core.Stream[Byte]?
 
+#derive(Eq, @debug.Debug)
 pub struct SchemaRef {
   graph : @schema_model.SchemaGraph
   root : @schema_model.SchemaType
   // private fields
-} derive(Eq, @debug.Debug)
+}
 pub fn SchemaRef::contains_stream(Self) -> Bool
 pub fn SchemaRef::graph(Self) -> @schema_model.SchemaGraph
-pub fn SchemaRef::pack_json(Self, Json) -> @schema_model.SchemaValue raise ReflectError
+pub fn SchemaRef::new(@schema_model.SchemaGraph, root_defaults? : Map[String, @schema_model.SchemaValue]) -> Self
+pub fn SchemaRef::pack_json(Self, @json.Json) -> @schema_model.SchemaValue raise ReflectError
 pub fn SchemaRef::root(Self) -> @schema_model.SchemaType
-pub fn SchemaRef::to_json_schema(Self, include_draft_marker? : Bool) -> Json
+pub fn SchemaRef::to_json_schema(Self, include_draft_marker? : Bool) -> @json.Json raise ReflectError
 pub fn SchemaRef::typed_value(Self, @schema_model.SchemaValue) -> @schema_model.TypedSchemaValue raise ReflectError
-pub fn SchemaRef::unpack_json(Self, @schema_model.SchemaValue) -> Json raise ReflectError
+pub fn SchemaRef::unpack_json(Self, @schema_model.SchemaValue) -> @json.Json raise ReflectError
 pub fn SchemaRef::validate_value(Self, @schema_model.SchemaValue) -> Unit raise ReflectError
 
+#derive(Eq, @debug.Debug)
 pub struct ToolArgument {
   kind : String
   name : String
@@ -233,7 +252,7 @@ pub struct ToolArgument {
   schema : SchemaRef
   optional_carrier : Bool
   // private fields
-} derive(Eq, @debug.Debug)
+}
 pub fn ToolArgument::aliases(Self) -> Array[String]
 pub fn ToolArgument::default(Self) -> @schema_model.SchemaValue? raise ReflectError
 pub fn ToolArgument::kind(Self) -> String
@@ -251,6 +270,7 @@ pub fn[Client] ToolClientDefinition::client_for(Self[Client], String) -> Client 
 pub fn[Client] ToolClientDefinition::named(String, (String) -> Client) -> Self[Client]
 pub fn[Client] ToolClientDefinition::unnamed((String) -> Client) -> Self[Client]
 
+#derive(Eq, @debug.Debug)
 pub struct ToolCommand {
   tool : ToolType
   path : Array[String]
@@ -260,27 +280,28 @@ pub struct ToolCommand {
   input_schema : SchemaRef
   result : SchemaRef?
   // private fields
-} derive(Eq, @debug.Debug)
+}
 pub fn ToolCommand::arguments(Self) -> Array[ToolArgument]
 pub fn ToolCommand::input_schema(Self) -> SchemaRef
-pub async fn ToolCommand::invoke_json(Self, Json, stdin? : @async-core.Stream[Byte]?) -> Result[Json?, @tool.ToolError[ReflectedToolCustomError]]
+pub async fn ToolCommand::invoke_json(Self, @json.Json, stdin? : @async-core.Stream[Byte]?) -> Result[@json.Json?, @tool.ToolError[ReflectedToolCustomError]]
 pub async fn ToolCommand::invoke_value(Self, @schema_model.SchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[@schema_model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]]
 pub fn ToolCommand::is_callable(Self) -> Bool
-pub fn ToolCommand::pack_json(Self, Json) -> Result[@schema_model.SchemaValue, @tool.ToolError[ReflectedToolCustomError]]
+pub fn ToolCommand::pack_json(Self, @json.Json) -> Result[@schema_model.SchemaValue, @tool.ToolError[ReflectedToolCustomError]]
 pub fn ToolCommand::path(Self) -> Array[String]
 pub fn ToolCommand::result(Self) -> SchemaRef?
 pub fn ToolCommand::start_value(Self, @schema_model.SchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[ReflectedToolInvocation, @tool.ToolError[ReflectedToolCustomError]]
 pub fn ToolCommand::subcommands(Self) -> Array[String]
 pub fn ToolCommand::tool(Self) -> ToolType
-pub fn ToolCommand::trigger_json(Self, Json, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
+pub fn ToolCommand::trigger_json(Self, @json.Json, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
 pub fn ToolCommand::trigger_value(Self, @schema_model.SchemaValue, stdin? : @async-core.Stream[Byte]?) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]]
 
+#derive(Eq, @debug.Debug)
 pub struct ToolType {
   lookup_name : String
   definition : @golemcloud/golem_sdk/interface/golem/tool/common.Tool
   implemented_by : @types.ComponentId
   // private fields
-} derive(Eq, @debug.Debug)
+}
 pub fn ToolType::client(Self) -> ReflectedToolClient
 pub fn ToolType::command(Self, Array[String]) -> ToolCommand raise ReflectError
 pub fn ToolType::from_registered(@host.RegisteredTool) -> Self raise ReflectError

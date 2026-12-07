@@ -73,6 +73,16 @@ async fn main() -> anyhow::Result<()> {
     let benchmarks_by_name = benchmark_registry();
 
     let params = BenchmarkCliParameters::parse_from(std::env::args_os());
+    let sdk_selection = match &params.benchmark_config {
+        BenchmarkConfig::Suite {
+            sdk_date,
+            full_matrix,
+            ..
+        } => sdk_date.map(|date| {
+            golem_test_framework::benchmark::languages::SdkSelection::new(date, *full_matrix)
+        }),
+        _ => None,
+    };
     golem_test_framework::benchmark::set_run_deadline(std::time::Duration::from_secs(
         params.run_deadline_secs,
     ));
@@ -109,6 +119,10 @@ async fn main() -> anyhow::Result<()> {
         let merged =
             BenchmarkSuiteResult::merge_partials(&suite, params.benchmark_config.mode(), partials)
                 .expect("Failed to merge partial results");
+        anyhow::ensure!(
+            merged.sdk_selection == sdk_selection,
+            "unexpected SDK selection"
+        );
         if let Some(commit) = source_commit_sha {
             assert_eq!(
                 merged.source.as_ref().and_then(|s| s.commit_sha.as_ref()),
@@ -131,7 +145,7 @@ async fn main() -> anyhow::Result<()> {
             )
             .expect("Failed to save merged result");
         println!("{}", merged.view());
-        if merged.failure_count() > 0 {
+        if merged.failure_count() > 0 || merged.invalid_count() > 0 {
             std::process::exit(1);
         }
         return Ok(());
@@ -146,6 +160,9 @@ async fn main() -> anyhow::Result<()> {
         let raw_suite = std::fs::read_to_string(path).expect("Failed to read benchmark suite");
         let suite: BenchmarkSuite =
             serde_yaml::from_str(&raw_suite).expect("Failed to parse benchmark suite");
+        let suite = sdk_selection
+            .as_ref()
+            .map_or_else(|| suite.clone(), |selection| suite.select_sdks(selection));
         validate_benchmark_names(&benchmarks_by_name, &suite);
         check_suite_fixture_artifacts(params.benchmark_config.mode(), &suite)
             .expect("Missing benchmark suite component artifacts");
@@ -155,7 +172,7 @@ async fn main() -> anyhow::Result<()> {
 
     let tracer_provider = BenchmarkTestDependencies::init_logging(&params);
 
-    let failure_count = match &params.benchmark_config {
+    let failure_or_invalid_count = match &params.benchmark_config {
         BenchmarkConfig::Benchmark {
             name,
             version,
@@ -209,7 +226,7 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     println!("{}", result.view());
                 }
-                result.failure_count()
+                result.failure_count() + result.invalid_count() as u64
             } else {
                 print_non_existing_benchmark(&benchmarks_by_name, name);
             }
@@ -236,6 +253,9 @@ async fn main() -> anyhow::Result<()> {
             validate_benchmark_names(&benchmarks_by_name, &suite);
 
             let fingerprint = suite.fingerprint();
+            let suite = sdk_selection
+                .as_ref()
+                .map_or_else(|| suite.clone(), |selection| suite.select_sdks(selection));
             let suite = if let Some(partition) = partition {
                 suite
                     .select_partition(*partition)
@@ -274,6 +294,7 @@ async fn main() -> anyhow::Result<()> {
             .await;
 
             let mut suite_result = BenchmarkSuiteResult::new(&suite.name);
+            suite_result.sdk_selection = sdk_selection.clone();
             suite_result.suite_fingerprint = Some(fingerprint);
             suite_result.partitions = partition.iter().copied().collect();
             suite_result.run_id = run_id.clone();
@@ -340,7 +361,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 println!("{}", suite_result.view());
             }
-            suite_result.failure_count()
+            suite_result.failure_count() + suite_result.invalid_count() as u64
         }
         BenchmarkConfig::Density {
             action,
@@ -429,12 +450,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // The results are already written and printed at this point, so failing
-    // the process loses nothing: it only makes a run with failed attempts
+    // the process loses nothing: it only makes a run with failures or invalidity
     // visible to whatever scheduled it (the daily CI workflow goes red).
-    if failure_count > 0 {
+    if failure_or_invalid_count > 0 {
         eprintln!(
-            "Benchmark recorded {failure_count} failed attempts; \
-             see the FAILURES sections above. Exiting with status 1."
+            "Benchmark recorded failures or invalid configurations; \
+             see the FAILURES and INVALID sections above. Exiting with status 1."
         );
         std::process::exit(1);
     }
@@ -536,7 +557,65 @@ fn benchmark_registry() -> BenchmarkRegistry {
         "streaming-rpc-recovery-nested",
         Box::new(run_benchmark::<benchmarks::streaming_recovery::StreamingRpcRecoveryNested>),
     );
+    register_sdk_benchmarks::<1>(&mut benchmarks_by_name);
+    register_sdk_benchmarks::<2>(&mut benchmarks_by_name);
+    register_sdk_benchmarks::<3>(&mut benchmarks_by_name);
+    register_sdk_benchmarks::<4>(&mut benchmarks_by_name);
+    register_lifecycle_benchmarks::<1>(&mut benchmarks_by_name);
+    register_lifecycle_benchmarks::<2>(&mut benchmarks_by_name);
+    register_lifecycle_benchmarks::<3>(&mut benchmarks_by_name);
+    register_lifecycle_benchmarks::<4>(&mut benchmarks_by_name);
+    register_lifecycle_benchmarks::<5>(&mut benchmarks_by_name);
+    register_streaming_benchmarks::<1>(&mut benchmarks_by_name);
+    register_streaming_benchmarks::<2>(&mut benchmarks_by_name);
+    register_streaming_benchmarks::<3>(&mut benchmarks_by_name);
+    register_streaming_benchmarks::<4>(&mut benchmarks_by_name);
+    register_streaming_benchmarks::<5>(&mut benchmarks_by_name);
     benchmarks_by_name
+}
+
+fn register<B: Benchmark + 'static>(registry: &mut BenchmarkRegistry) {
+    assert!(
+        registry
+            .insert(B::name(), Box::new(run_benchmark::<B>))
+            .is_none()
+    );
+}
+
+fn register_streaming_benchmarks<const SDK: usize>(registry: &mut BenchmarkRegistry) {
+    register::<benchmarks::streaming::Streaming<true, SDK>>(registry);
+    register::<benchmarks::streaming::Streaming<false, SDK>>(registry);
+    register::<benchmarks::streaming_history::StreamingRpcHistory<SDK>>(registry);
+    register::<benchmarks::streaming_history::StreamingRpcColdIndexed<SDK>>(registry);
+    register::<benchmarks::streaming_recovery::StreamingRecovery<0, SDK>>(registry);
+    register::<benchmarks::streaming_recovery::StreamingRecovery<1, SDK>>(registry);
+    register::<benchmarks::streaming_recovery::StreamingRecovery<2, SDK>>(registry);
+    register::<benchmarks::streaming_recovery::StreamingRecovery<3, SDK>>(registry);
+}
+
+fn register_lifecycle_benchmarks<const SDK: usize>(registry: &mut BenchmarkRegistry) {
+    registry.insert(
+        benchmarks::sleep::Sleep::<SDK>::name(),
+        Box::new(run_benchmark::<benchmarks::sleep::Sleep<SDK>>),
+    );
+    registry.insert(
+        benchmarks::durability_overhead::DurabilityOverhead::<SDK>::name(),
+        Box::new(run_benchmark::<benchmarks::durability_overhead::DurabilityOverhead<SDK>>),
+    );
+}
+
+fn register_sdk_benchmarks<const SDK: usize>(registry: &mut BenchmarkRegistry) {
+    register::<benchmarks::cold_start_unknown::ColdStartUnknownMedium<SDK>>(registry);
+    register::<benchmarks::latency::LatencyMedium<SDK>>(registry);
+    register::<benchmarks::throughput::ThroughputEcho<false, SDK>>(registry);
+    register::<benchmarks::throughput::ThroughputEcho<true, SDK>>(registry);
+    // Effect's original dedicated large-input entry keeps its measurement contract.
+    if SDK != 1 {
+        register::<benchmarks::throughput::ThroughputLargeInput<false, SDK>>(registry);
+    }
+    register::<benchmarks::throughput::ThroughputLargeInput<true, SDK>>(registry);
+    register::<benchmarks::throughput::ThroughputCpuIntensive<false, SDK>>(registry);
+    register::<benchmarks::throughput::ThroughputCpuIntensive<true, SDK>>(registry);
 }
 
 fn run_benchmark<'a, B: Benchmark>(
@@ -776,6 +855,9 @@ async fn cloud_preflight_warmup(mode: &TestMode, verbosity: Level, otlp: bool) {
     let invoke_result = tokio::time::timeout(WARMUP_BUDGET, async {
         for i in 0..50usize {
             let result = invoke_and_await_agent(
+                &recorder,
+                "",
+                None,
                 &user,
                 &component,
                 &warmup_agent,
@@ -783,6 +865,13 @@ async fn cloud_preflight_warmup(mode: &TestMode, verbosity: Level, otlp: bool) {
                 data_value!("warmup"),
             )
             .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    warn!("Pre-flight warmup invocation failed: {error}");
+                    break;
+                }
+            };
             info!(
                 "Pre-flight warmup invocation {}/50: {}ms",
                 i + 1,
@@ -1051,7 +1140,7 @@ async fn run_density(
             } else {
                 println!("{}", suite_result.view());
             }
-            suite_result.failure_count()
+            suite_result.failure_count() + suite_result.invalid_count() as u64
         }
     };
 

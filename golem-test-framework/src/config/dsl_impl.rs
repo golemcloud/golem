@@ -14,10 +14,11 @@
 
 use crate::components::redis::Redis;
 use crate::config::TestDependencies;
+use crate::dsl::invocation_session::{InvocationSession, InvocationStartBuilder};
 use crate::dsl::{
-    AgentResult, EnvironmentOptions, TestDsl, TestDslExtended, WorkerLogEventStream,
-    build_ifs_archive, default_agent_initial_permissions_without_card_grants,
-    default_agent_type_provision_config_creation_for_account,
+    AgentResult, EnvironmentOptions, StoreComponentBuilder, TestDsl, TestDslExtended,
+    WorkerLogEventStream, build_ifs_archive, default_agent_initial_permissions_without_card_grants,
+    default_agent_type_provision_config_creation_for_account, deployment_from_plan,
 };
 use crate::model::IFSEntry;
 use anyhow::{Context, anyhow};
@@ -25,7 +26,10 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::SplitStream;
 use futures::{SinkExt, StreamExt};
-use golem_api_grpc::proto::golem::worker::LogEvent;
+use golem_api_grpc::proto::golem::worker::v1::worker_service_client::WorkerServiceClient;
+use golem_api_grpc::proto::golem::worker::{
+    InvocationStart, LogEvent, ResumeAttach, invocation_request,
+};
 use golem_client::api::{
     AgentClient, InvocationClient, RegistryServiceClient, RegistryServiceClientLive, WorkerClient,
     WorkerClientLive, WorkerError,
@@ -54,7 +58,7 @@ use golem_common::model::component::{
     ToolProvisionConfigUpdate,
 };
 use golem_common::model::deployment::DeploymentRevision;
-use golem_common::model::deployment::{CurrentDeployment, DeploymentCreation, DeploymentVersion};
+use golem_common::model::deployment::{CurrentDeployment, DeploymentCreation};
 use golem_common::model::environment::{
     Environment, EnvironmentCreation, EnvironmentId, EnvironmentName,
 };
@@ -66,6 +70,7 @@ use golem_common::model::{
     AgentEvent, AgentFilter, AgentId, IdempotencyKey, OplogIndex, PromiseId, ScanCursor,
 };
 use golem_common::schema::{ExternalSchemaValue, TypedSchemaValue};
+use golem_service_base::model::auth::AuthCtx;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -276,6 +281,49 @@ impl<Deps: TestDependencies> TestUserContext<Deps> {
             ..self
         }
     }
+
+    /// Starts an [`InvocationStartBuilder`] for `method` of an agent of `component`, with the
+    /// system auth context of the worker service's trusted gRPC API. The worker service fills in
+    /// the component owner. An ephemeral key target needs
+    /// [`InvocationStartBuilder::agent_type_id`], because the registry assigns the type IDs.
+    pub fn invocation<'a>(
+        &self,
+        component: &'a ComponentDto,
+        method: &str,
+    ) -> InvocationStartBuilder<'a> {
+        InvocationStartBuilder::new(component, method, AuthCtx::System)
+    }
+
+    /// Sends `start` to the worker service's `InvocationSession` RPC and opens its session.
+    /// Reads no response. The session validates every frame in both directions.
+    pub async fn open_session(&self, start: InvocationStart) -> anyhow::Result<InvocationSession> {
+        self.open_worker_service_session(invocation_request::Request::Start(start))
+            .await
+    }
+
+    /// Sends `resume` to the worker service's `InvocationSession` RPC and opens its session.
+    /// Reads no response. The session validates every frame in both directions.
+    pub async fn resume_session(&self, resume: ResumeAttach) -> anyhow::Result<InvocationSession> {
+        self.open_worker_service_session(invocation_request::Request::ResumeAttach(resume))
+            .await
+    }
+
+    async fn open_worker_service_session(
+        &self,
+        first: invocation_request::Request,
+    ) -> anyhow::Result<InvocationSession> {
+        let worker_service = self.deps.worker_service();
+        let address = format!(
+            "http://{}:{}",
+            worker_service.grpc_host(),
+            worker_service.gprc_port()
+        );
+        InvocationSession::open(first, true, |requests| async move {
+            let mut client = WorkerServiceClient::connect(address).await?;
+            Ok(client.invoke_agent_session(requests).await?.into_inner())
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -288,6 +336,15 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
 
     fn account_email(&self) -> AccountEmail {
         self.account_email.clone()
+    }
+
+    fn component(
+        &self,
+        environment_id: &EnvironmentId,
+        name: &str,
+    ) -> StoreComponentBuilder<'_, Self> {
+        StoreComponentBuilder::new(self, *environment_id, name.to_string())
+            .with_required_static_config(&[])
     }
 
     async fn store_component_with(
@@ -354,7 +411,6 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                 &ComponentCreation {
                     package_metadata: None,
                     component_name,
-                    config_schema: Default::default(),
                     component_provision_config: Default::default(),
                     agent_types,
                     agent_type_provision_configs,
@@ -454,7 +510,6 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                 &ComponentUpdate {
                     package_metadata: None,
                     current_revision: previous_revision,
-                    config_schema: None,
                     component_provision_config: None,
                     agent_types: updated_wasm
                         .as_ref()
@@ -576,7 +631,7 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                 },
             )
             .await
-            .map_err(|e| anyhow!("Agent invocation failed: {e}"))?;
+            .context("Agent invocation failed")?;
         Ok(())
     }
 
@@ -1171,23 +1226,7 @@ impl<Deps: TestDependencies> TestDslExtended for TestUserContext<Deps> {
             .get_environment_deployment_plan(&environment_id.0)
             .await?;
 
-        let mut deployment_creation = DeploymentCreation {
-            current_revision: plan.current_revision,
-            expected_deployment_hash: plan.deployment_hash,
-            version: DeploymentVersion(Uuid::new_v4().to_string()),
-            publish_tools: Vec::new(),
-            remote_tools: Vec::new(),
-            mcp_imports: Vec::new(),
-            publish_tool_middlewares: Vec::new(),
-            remote_tool_middlewares: Vec::new(),
-            universal_tool_middlewares: Vec::new(),
-            environment_tool_middleware_bindings: Default::default(),
-            agent_tool_middleware_bindings: Default::default(),
-            agent_secret_defaults: Vec::new(),
-            quota_resource_defaults: Vec::new(),
-            retry_policy_defaults: Vec::new(),
-            replace_incompatible_agent_secrets: false,
-        };
+        let mut deployment_creation = deployment_from_plan(&plan, &Uuid::new_v4().to_string());
 
         modify_deployment(&mut deployment_creation);
 
