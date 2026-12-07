@@ -3965,7 +3965,7 @@ async fn oplog_pages_omit_entries_larger_than_the_entry_limit() {
             OwnerKind::ComponentAgent,
             None,
             omitted.oplog_index,
-            Some(omitted.component_revision),
+            omitted.component_revision,
             ClaimVisibility::Hidden,
         )
         .await
@@ -3992,7 +3992,7 @@ async fn oplog_pages_omit_entries_larger_than_the_entry_limit() {
         OwnerKind::ComponentAgent,
         None,
         snapshot_index,
-        None,
+        page_revision,
         ClaimVisibility::Hidden,
     )
     .await
@@ -4028,7 +4028,7 @@ async fn oplog_pages_omit_entries_larger_than_the_entry_limit() {
             OwnerKind::ComponentAgent,
             None,
             large_log_index.next(),
-            None,
+            page_revision,
             ClaimVisibility::Hidden,
         )
         .await
@@ -4791,7 +4791,7 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
                 OwnerKind::StandaloneTool,
                 None,
                 checkpoint_index,
-                Some(ComponentRevision::new(9).unwrap()),
+                ComponentRevision::new(9).unwrap(),
                 claims,
             )
             .await
@@ -5140,7 +5140,7 @@ async fn hidden_claims_do_not_make_an_oplog_entry_omitted() {
         OwnerKind::ComponentAgent,
         None,
         started_index,
-        Some(omitted.component_revision),
+        omitted.component_revision,
         ClaimVisibility::Shown,
     )
     .await
@@ -5982,6 +5982,152 @@ fn a_range_read_never_gets_more_than_the_configured_allowance() {
     );
 }
 
+/// The single-entry read takes the component revision of an entry from the status of the agent,
+/// and not from a scan of the oplog up to the entry. Both give the same revision at each entry
+/// after the `Create` entry: with no update, after an update, after a revert that drops the
+/// update, and in an oplog whose retained start is after the update and after the revert. At the
+/// `Create` entry, the status gives the revision of the `Create` entry.
+#[test]
+async fn the_status_gives_the_component_revision_that_a_scan_gives() {
+    use crate::services::oplog::retention::{RetentionOplogService, advance_oplog_retention};
+    use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
+    use crate::worker::status::{component_revision_at, update_status_with_new_entries};
+    use golem_common::model::caller::Caller;
+
+    let key_value_storage = Arc::new(InMemoryKeyValueStorage::new());
+    let primary = PrimaryOplogService::new(
+        Arc::new(InMemoryIndexedStorage::new()),
+        Arc::new(InMemoryBlobStorage::new()),
+        1,
+        1,
+        100,
+        32,
+        RetryConfig::default(),
+    )
+    .await;
+    let oplog_service: Arc<dyn OplogService> = Arc::new(RetentionOplogService::new(
+        Arc::new(primary),
+        key_value_storage.clone(),
+    ));
+    let environment_id = EnvironmentId::new();
+    let agent_id = AgentId::from_parts(7, 1);
+    let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
+    let oplog = oplog_service
+        .open(
+            &mut oplog_service.lock_lifecycle(&agent_id).await,
+            &owned_agent_id,
+            AgentMode::Durable,
+            None,
+            make_agent_metadata(agent_id, AccountId::new(), environment_id),
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            None,
+        )
+        .await
+        .unwrap();
+    let revision = |value: u64| ComponentRevision::new(value).unwrap();
+    let created = revision(3);
+    let update = |target: u64| {
+        OplogEntry::pending_update(
+            UpdateDescription::Automatic {
+                target_revision: revision(target),
+            },
+            None,
+            Box::new(Caller::anonymous()),
+        )
+    };
+    let successful = |target: u64| {
+        OplogEntry::successful_update(revision(target), 100, None, HashSet::new(), None, None)
+    };
+    let entries: BTreeMap<OplogIndex, OplogEntry> = [
+        create_entry_with_revision(&owned_agent_id, created, None),
+        log_entry(2),
+        update(4),
+        successful(4),
+        log_entry(5),
+        OplogEntry::revert(
+            OplogRegion::from_range(3..=5),
+            created,
+            Box::new(Caller::anonymous()),
+        ),
+        log_entry(7),
+        update(6),
+        successful(6),
+        log_entry(10),
+        log_entry(11),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(position, entry)| (OplogIndex::from_u64(position as u64 + 1), entry))
+    .collect();
+    for entry in entries.values() {
+        oplog.add(entry.clone()).await.unwrap();
+    }
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let status = update_status_with_new_entries(
+        AgentMode::Durable,
+        AgentStatusRecord::default(),
+        entries,
+        &RetryConfig::default(),
+    )
+    .unwrap()
+    .expect("a fold from the beginning");
+    let from_status =
+        |index: u64| component_revision_at(&status, created, OplogIndex::from_u64(index));
+    let scanned = async |index: u64| {
+        let retention = oplog_service
+            .retention(&owned_agent_id, AgentMode::Durable)
+            .await
+            .unwrap();
+        find_component_revision_at(
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            retention,
+            OplogIndex::from_u64(index),
+        )
+        .await
+        .unwrap()
+    };
+    let advance = async |to: u64| {
+        advance_oplog_retention(
+            key_value_storage.as_ref(),
+            oplog_service.as_ref(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::from_u64(to),
+        )
+        .await
+        .unwrap()
+    };
+
+    assert_eq!(
+        [1, 2, 4, 5, 6, 7, 9, 10, 11].map(from_status),
+        [3, 3, 3, 4, 4, 3, 3, 6, 6].map(revision),
+        "the revision at each index: the Create entry, no update, after the update, after the \
+         revert and after the second update"
+    );
+    for index in 2..=11 {
+        assert_eq!(from_status(index), scanned(index).await, "at {index}");
+    }
+    advance(7).await;
+    for index in 7..=11 {
+        assert_eq!(
+            from_status(index),
+            scanned(index).await,
+            "at {index}, with the retained start after the revert"
+        );
+    }
+    advance(10).await;
+    for index in 10..=11 {
+        assert_eq!(
+            from_status(index),
+            scanned(index).await,
+            "at {index}, with the retained start after the second update"
+        );
+    }
+}
+
 #[test]
 async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as_expired() {
     use crate::services::oplog::retention::{RetentionOplogService, advance_oplog_retention};
@@ -6138,7 +6284,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
             OwnerKind::ComponentAgent,
             None,
             OplogIndex::from_u64(index),
-            None,
+            ComponentRevision::INITIAL,
             ClaimVisibility::Hidden,
         )
     };
@@ -6988,7 +7134,7 @@ async fn a_read_from_index_0_of_a_full_oplog_starts_at_index_1() {
         OwnerKind::ComponentAgent,
         None,
         OplogIndex::NONE,
-        None,
+        ComponentRevision::INITIAL,
         ClaimVisibility::Hidden,
     )
     .await;

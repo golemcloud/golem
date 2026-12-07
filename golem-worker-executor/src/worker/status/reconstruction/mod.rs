@@ -190,6 +190,30 @@ where
     .await
 }
 
+/// The latest status of the agent: its cached status, folded forward over the entries after it.
+/// `None` when the agent does not exist.
+pub async fn latest_agent_status<T>(
+    this: &T,
+    owned_agent_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+    agent_mode: AgentMode,
+) -> Result<Option<AgentStatusRecord>, WorkerExecutorError>
+where
+    T: HasOplogService + HasConfig + HasComponentService + HasWorkerService + Sync,
+{
+    let Some(cached) = this.worker_service().get(owned_agent_id).await? else {
+        return Ok(None);
+    };
+    Ok(calculate_last_known_status_with_checkpoint(
+        this,
+        owned_agent_id,
+        fingerprint,
+        agent_mode,
+        cached.last_known_status,
+    )
+    .await?)
+}
+
 /// Calculates the latest worker status, trying baselines in order of decreasing freshness:
 ///
 /// 1. the live cached status (`last_known`), folded forward — the common cold-load path;

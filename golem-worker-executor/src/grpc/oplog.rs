@@ -21,6 +21,7 @@ use super::{
     get_public_oplog_range_page, golem, min, oplog_page_cursor, oplog_page_start,
     oplog_range_allowance, search_public_oplog_page,
 };
+use crate::worker::status::{component_revision_at, latest_agent_status};
 use golem_common::base_model::caller::ClaimVisibility;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -197,6 +198,31 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .acquire_owned()
             .await
             .expect("the oplog entry read semaphore is never closed");
+        let oplog_index = OplogIndex::from_u64(request.oplog_index);
+        // Without a revision from a page, the latest status of the agent gives the revision. It
+        // costs the entries after the cached status, and not a scan of the oplog up to the entry.
+        let component_revision = match component_revision {
+            Some(component_revision) => component_revision,
+            None => {
+                let status = latest_agent_status(
+                    &self.services,
+                    &owned_agent_id,
+                    identity.fingerprint,
+                    identity.agent_mode,
+                )
+                .await?
+                .ok_or_else(|| {
+                    WorkerExecutorError::invalid_request(format!(
+                        "agent {owned_agent_id} does not exist"
+                    ))
+                })?;
+                component_revision_at(
+                    &status,
+                    identity.create_parameters().component_revision,
+                    oplog_index,
+                )
+            }
+        };
         let entry = get_public_oplog_entry(
             self.component_service(),
             self.oplog_service(),
@@ -205,7 +231,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             identity.create_parameters().component_id,
             identity.create_parameters().owner_kind,
             agent_type_name.as_ref(),
-            OplogIndex::from_u64(request.oplog_index),
+            oplog_index,
             component_revision,
             ClaimVisibility::from_protobuf(request.claims)
                 .map_err(WorkerExecutorError::invalid_request)?,

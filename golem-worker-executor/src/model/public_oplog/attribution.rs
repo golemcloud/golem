@@ -584,7 +584,7 @@ mod tests {
             OwnerKind::ComponentAgent,
             None,
             start_index,
-            Some(ComponentRevision::INITIAL),
+            ComponentRevision::INITIAL,
             ClaimVisibility::Hidden,
         )
         .await

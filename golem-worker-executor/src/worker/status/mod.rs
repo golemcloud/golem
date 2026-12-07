@@ -63,6 +63,7 @@ pub(super) use reconstruction::fold_committed_status;
 use reconstruction::hydrate_initial_pending_evidence;
 pub(crate) use reconstruction::hydrate_lookup_payloads;
 pub(crate) use reconstruction::hydrate_stream_session_payloads;
+pub(crate) use reconstruction::latest_agent_status;
 pub(crate) use reconstruction::skipped_regions_at;
 pub use reconstruction::try_fold_status_from;
 #[cfg(test)]
@@ -143,6 +144,17 @@ pub(crate) fn decoding_revision_at(
         .rev()
         .find(|(switch, _)| *switch < index)
         .map(|(_, revision)| *revision)
+}
+
+/// The component revision to decode the entry at `index` with: [`decoding_revision_at`] in
+/// `status`, or else `create_revision`, the revision of the `Create` entry. It reads no oplog
+/// entry.
+pub(crate) fn component_revision_at(
+    status: &AgentStatusRecord,
+    create_revision: ComponentRevision,
+    index: OplogIndex,
+) -> ComponentRevision {
+    decoding_revision_at(status, index).unwrap_or(create_revision)
 }
 
 // update a worker status with new entries. Returns None if the status cannot be calculated from the new entries alone and needs to be recalculated from the beginning.
