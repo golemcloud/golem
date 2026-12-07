@@ -3261,8 +3261,8 @@ async fn secret_disguise_public_result_redacts_the_stand_in() {
     let json = serde_json::to_string(&public).unwrap();
     assert!(!json.contains(&stand_in));
     assert!(json.contains("‹secret service.token›"));
-    assert!(public.matches(&Query::parse("service").unwrap()));
-    assert!(!public.matches(&Query::parse(&stand_in).unwrap()));
+    assert!(public.matches(&CompiledQuery::parse("service").unwrap()));
+    assert!(!public.matches(&CompiledQuery::parse(&stand_in).unwrap()));
     let PublicOplogEntry::End(end) = public else {
         unreachable!()
     };
@@ -3307,8 +3307,8 @@ async fn secret_disguise_public_result_redacts_the_stand_in() {
     let json = serde_json::to_string(&public).unwrap();
     assert!(!json.contains(&stand_in));
     assert!(json.contains("‹secret service.token›"));
-    assert!(public.matches(&Query::parse("service").unwrap()));
-    assert!(!public.matches(&Query::parse(&stand_in).unwrap()));
+    assert!(public.matches(&CompiledQuery::parse("service").unwrap()));
+    assert!(!public.matches(&CompiledQuery::parse(&stand_in).unwrap()));
     let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
         public.clone().try_into().unwrap();
     assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
@@ -4194,7 +4194,7 @@ async fn an_oplog_search_returns_at_most_count_matches_and_resumes_after_the_las
     );
 
     // A guest search has the same limit, and still reads no entry after its pinned end.
-    let query = Query::parse("needle").unwrap();
+    let query = CompiledQuery::parse("needle").unwrap();
     let guest = async |from: OplogIndex| {
         search_public_oplog(
             Arc::new(PanicComponentService),
@@ -7047,7 +7047,7 @@ async fn a_guest_search_validates_before_skipping_and_reads_only_revision_metada
     let invalid = "field:(";
     assert_eq!(
         search(invalid).await.err(),
-        Some(Query::parse(invalid).unwrap_err())
+        Some(CompiledQuery::parse(invalid).unwrap_err())
     );
     assert_eq!(retained.indexed_storage.reads(), 0);
 
@@ -7088,7 +7088,7 @@ async fn a_guest_search_that_ends_before_its_start_reads_nothing() {
         start,
         Some(OplogIndex::from_u64(4)),
         10,
-        &Query::parse("context").unwrap(),
+        &CompiledQuery::parse("context").unwrap(),
         ScanBudget::default(),
         ClaimVisibility::Hidden,
         &mut UnrestrictedOwnerStarts,
@@ -7292,7 +7292,7 @@ async fn a_guest_batch_names_the_divergences_outside_it_and_reads_their_requests
         after_start,
         None,
         3,
-        &Query::parse("failed-update").unwrap(),
+        &CompiledQuery::parse("failed-update").unwrap(),
         ScanBudget::default(),
         ClaimVisibility::Hidden,
         &mut UnrestrictedOwnerStarts,

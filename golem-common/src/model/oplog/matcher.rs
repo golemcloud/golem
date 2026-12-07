@@ -14,7 +14,7 @@
 
 pub use super::PublicOplogEntry;
 use crate::base_model::caller::PublicCaller;
-use crate::model::lucene::{LeafQuery, Query};
+use crate::model::lucene::{CompiledQuery, LeafQuery};
 use crate::model::oplog::{
     PublicAgentInvocation, PublicAttribute, PublicAttributeValue, StringAttributeValue,
 };
@@ -23,51 +23,28 @@ use crate::schema::schema_type::SchemaType;
 use crate::schema::schema_value::{ResultValuePayload, SchemaValue};
 
 impl PublicOplogEntry {
-    pub fn matches(&self, query: &Query) -> bool {
-        fn matches_impl(entry: &PublicOplogEntry, query: &Query, field_stack: &[String]) -> bool {
-            match query {
-                Query::Or { queries } => queries
-                    .iter()
-                    .any(|query| matches_impl(entry, query, field_stack)),
-                Query::And { queries } => queries
-                    .iter()
-                    .all(|query| matches_impl(entry, query, field_stack)),
-                Query::Not { query } => !matches_impl(entry, query, field_stack),
-                Query::Regex { .. } => {
-                    entry.matches_leaf_query(field_stack, &query.clone().try_into().unwrap())
-                }
-                Query::Term { .. } => {
-                    entry.matches_leaf_query(field_stack, &query.clone().try_into().unwrap())
-                }
-                Query::Phrase { .. } => {
-                    entry.matches_leaf_query(field_stack, &query.clone().try_into().unwrap())
-                }
-                Query::Field { field, query } => {
-                    let mut new_stack: Vec<String> = field_stack.to_vec();
-                    let parts: Vec<String> = field.split(".").map(|s| s.to_string()).collect();
-                    new_stack.extend(parts);
-                    matches_impl(entry, query, &new_stack)
-                }
-            }
+    pub fn matches(&self, query: &CompiledQuery) -> bool {
+        match query {
+            CompiledQuery::Or(queries) => queries.iter().any(|query| self.matches(query)),
+            CompiledQuery::And(queries) => queries.iter().all(|query| self.matches(query)),
+            CompiledQuery::Not(query) => !self.matches(query),
+            CompiledQuery::Leaf { field, query } => self.matches_leaf_query(field, query),
         }
-
-        matches_impl(self, query, &[])
     }
 
+    /// Matches `s` at `path` when the query names no field, or names `path` in any case.
+    /// `query_path` is in lowercase.
     fn string_match(s: &str, path: &[String], query_path: &[String], query: &LeafQuery) -> bool {
-        let lowercase_path = path
-            .iter()
-            .map(|s| s.to_lowercase())
-            .collect::<Vec<String>>();
-        let lowercase_query_path = query_path
-            .iter()
-            .map(|s| s.to_lowercase())
-            .collect::<Vec<String>>();
-        if lowercase_path == lowercase_query_path || query_path.is_empty() {
-            query.matches(s)
-        } else {
-            false
-        }
+        let at_path = || {
+            path.len() == query_path.len()
+                && path.iter().zip(query_path).all(|(segment, query_segment)| {
+                    segment
+                        .chars()
+                        .flat_map(char::to_lowercase)
+                        .eq(query_segment.chars())
+                })
+        };
+        (query_path.is_empty() || at_path()) && query.matches(s)
     }
 
     /// Matches the kind, the issuer and the subject of both roles of a caller, under the fields

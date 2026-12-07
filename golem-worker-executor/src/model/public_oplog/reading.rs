@@ -398,7 +398,7 @@ async fn read_public_oplog_chunk<B: ChunkBuilder>(
     initial_component_revision: ComponentRevision,
     initial_oplog_index: OplogIndex,
     count: usize,
-    filter: Option<&Query>,
+    filter: Option<&CompiledQuery>,
     claims: ClaimVisibility,
     builder: &mut B,
     pinned_plugins: &mut Option<Vec<InstalledPlugin>>,
@@ -452,7 +452,7 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
     initial_oplog_index: OplogIndex,
     last_index: OplogIndex,
     range: Option<OplogReadBatch>,
-    filter: Option<&Query>,
+    filter: Option<&CompiledQuery>,
     claims: ClaimVisibility,
     builder: &mut B,
     pinned_plugins: &mut Option<Vec<InstalledPlugin>>,
@@ -606,7 +606,7 @@ pub(crate) async fn search_public_oplog(
     initial_oplog_index: OplogIndex,
     last_oplog_index: Option<OplogIndex>,
     count: usize,
-    query: &Query,
+    query: &CompiledQuery,
     budget: ScanBudget,
     claims: ClaimVisibility,
     access: &mut impl OwnerStartAccess,
@@ -654,7 +654,7 @@ pub async fn search_public_oplog_page(
     PublicOplogSearchResult<golem_api_grpc::proto::golem::worker::OplogPageEntry>,
     WorkerExecutorError,
 > {
-    let query = Query::parse(query).map_err(WorkerExecutorError::unknown)?;
+    let query = CompiledQuery::parse(query).map_err(WorkerExecutorError::invalid_request)?;
     search_public_oplog_with(
         component_service,
         oplog_service,
@@ -696,7 +696,7 @@ async fn search_public_oplog_with<B: ChunkBuilder>(
     initial_oplog_index: OplogIndex,
     last_oplog_index: Option<OplogIndex>,
     count: usize,
-    query: &Query,
+    query: &CompiledQuery,
     budget: ScanBudget,
     claims: ClaimVisibility,
     mut builder: B,
@@ -1222,7 +1222,7 @@ pub(crate) async fn search_guest_oplog<R: Future<Output = Result<ComponentRevisi
     claims: ClaimVisibility,
     access: &mut impl OwnerStartAccess,
 ) -> Result<PublicOplogSearchResult, String> {
-    let query = Query::parse(query)?;
+    let query = CompiledQuery::parse(query)?;
     let retention = oplog_service
         .retention(owned_agent_id, agent_mode)
         .await
@@ -1535,6 +1535,64 @@ mod read_error_tests {
         .expect("an undecodable payload must fail the search");
 
         assert_unreadable_at_entry_6(&owned_agent_id, error);
+    }
+
+    /// A query with an invalid regular expression fails the search as an invalid request, and
+    /// fails the guest search with an error, before either reads an entry.
+    #[test]
+    async fn an_invalid_regular_expression_fails_the_search_as_a_request_error() {
+        let (service, owned_agent_id) = oplog_with_undecodable_end().await;
+
+        let error = search_public_oplog_page(
+            Arc::new(UnusedComponentService),
+            service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogRetention::FULL,
+            ComponentId(Uuid::from_u128(0xc0)),
+            OwnerKind::ComponentAgent,
+            None,
+            ComponentRevision::INITIAL,
+            OplogIndex::from_u64(2),
+            PublicOplogPageLimits {
+                count: 10,
+                max_bytes: 1 << 20,
+                max_entry_bytes: 1 << 20,
+            },
+            "/(/",
+            ScanBudget::default(),
+            ClaimVisibility::Hidden,
+        )
+        .await
+        .err()
+        .expect("an invalid regular expression must fail the search");
+        let WorkerExecutorError::InvalidRequest { details } = &error else {
+            panic!("expected an invalid request, got {error:?}");
+        };
+        assert!(details.contains("Invalid regular expression"), "{details}");
+
+        let error = search_guest_oplog(
+            Arc::new(UnusedComponentService),
+            service,
+            &owned_agent_id,
+            AgentMode::Durable,
+            ComponentId(Uuid::from_u128(0xc0)),
+            OwnerKind::ComponentAgent,
+            None,
+            OplogIndex::from_u64(2),
+            None,
+            10,
+            Some(ComponentRevision::INITIAL),
+            |_| async { Ok(ComponentRevision::INITIAL) },
+            "/(/",
+            ScanBudget::default(),
+            ClaimVisibility::Hidden,
+            &mut crate::model::public_oplog::attribution::UnrestrictedOwnerStarts,
+        )
+        .await
+        .err()
+        .expect("an invalid regular expression must fail the guest search");
+        assert!(error.contains("Invalid regular expression"), "{error}");
     }
 
     /// The error is `OplogFailed` for the agent that owns the oplog, and names entry 6 and the

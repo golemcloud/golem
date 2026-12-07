@@ -505,7 +505,7 @@ mod tests {
     };
     use golem_common::model::card::{PublicInvocationWalletPin, WalletVersionToken};
     use golem_common::model::invocation_context::TraceId;
-    use golem_common::model::lucene::Query;
+    use golem_common::model::lucene::CompiledQuery;
     use golem_common::model::oplog::public_oplog_entry::*;
     use golem_common::model::oplog::{
         AgentMethodInvocationParameters, CancelInvocationControl, DurableInvocationId, LogLevel,
@@ -891,7 +891,7 @@ mod tests {
     /// another function whose name contains a shown one.
     #[test]
     fn the_query_selects_the_shown_entries() {
-        let query = Query::parse(&timeline_query()).unwrap();
+        let query = CompiledQuery::parse(&timeline_query()).unwrap();
         let shown = [
             started(1, 0xa, "first").1,
             scheduled(2, 0xd, "later").1,

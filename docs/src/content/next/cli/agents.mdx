@@ -238,6 +238,8 @@ Use `golem agent oplog --query` to return matching entries. `--query` cannot be 
 
 Wildcards, range queries, and fuzzy matching are not supported. Use regular expressions rather than treating `*` or `?` in a bare term as wildcards.
 
+A query that does not parse, or that has an invalid regular expression, fails the search as an invalid request before any entry is read.
+
 The terms and fields are interpreted in the following way:
 
 | Oplog entry                                                  | Matching queries                                                                                                                                              |
