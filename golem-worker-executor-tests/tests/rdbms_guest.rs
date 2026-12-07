@@ -764,9 +764,13 @@ async fn check_rollback_is_rejected(
             if matches!(
                 reason.as_ref(),
                 WorkerExecutorError::Runtime { details }
+                    | WorkerExecutorError::InvocationFailed {
+                        error: golem_common::model::oplog::AgentError::Unknown(details),
+                        ..
+                    }
                     if details.contains("Transaction terminal does not match recorded Drop outcome")
             ),
-        "replay rejects the Rollback terminal where the oplog recorded Drop"
+        "replay must reject Drop where the oplog recorded Rollback"
     );
     assert_eq!(row_count(&run.pool, table).await?, 0);
     Ok(())
