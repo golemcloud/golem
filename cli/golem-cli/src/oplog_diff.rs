@@ -33,10 +33,12 @@
 //! that start on the two pages. When a call on a page is open at the end of the page, the diff
 //! page reads one more oplog page of the operand to find its end. While the end is not found, the
 //! alignment stops at the open call, and the next page goes on looking where this one stopped,
-//! so each page reads a bounded part of each oplog. The cursor holds the index of the next item
-//! of each operand, and the last index of an operand whose oplog ended, so that the size of the
-//! next page does not matter and an operand that ended stays ended. Each page reads both
-//! operands, so a page needs `oplog : read` on both.
+//! so each page reads a bounded part of each oplog. The cursor holds where the next item of each
+//! operand starts, as an oplog cursor with the component revision there, so that the size of the
+//! next page does not matter and the worker does not scan the oplog before the item again. It
+//! also holds the last index of an operand whose oplog ended, on a page or in the look-ahead, so
+//! that an operand that ended stays ended. Each page reads both operands, so a page needs `oplog :
+//! read` on both.
 
 use crate::timeline::{
     Anchors, Owner, PageStart, call_start, operation, owner, read_entry, read_page,
@@ -50,6 +52,7 @@ use golem_common::model::oplog::{
 use golem_common::model::{AgentId, InvocationId};
 use golem_common::schema::TypedSchemaValue;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
@@ -260,7 +263,7 @@ enum OperandPosition {
     /// The search for the first entry of an invocation goes on at this cursor of its query.
     Seeking(OplogCursor),
     /// The next item of the operand starts on the oplog page at `start`. A diff goes on from the
-    /// index of the next item, so the size of the next page does not matter.
+    /// next item, so the size of the next page does not matter.
     At {
         start: PageStart,
         /// Where the look-ahead for the end of the open call at `start` goes on: the oplog
@@ -379,6 +382,8 @@ impl FromStr for DiffCursor {
 struct OperandPage {
     /// The items that start on the oplog page.
     items: Vec<DiffEntry>,
+    /// Where a page that starts at each item reads from.
+    starts: Vec<PageStart>,
     /// How many of the first items the diff can align: all of them when the oplog ends on the
     /// page, and otherwise the items before the first call whose end the page did not read.
     ready: usize,
@@ -395,8 +400,8 @@ impl OperandPage {
     /// Where the operand goes on after the diff aligned `consumed` of its items.
     fn advance(self, consumed: usize) -> OperandPosition {
         match self.items.get(consumed) {
-            Some(next) => OperandPosition::At {
-                start: PageStart::From(next.oplog_index),
+            Some(_) => OperandPosition::At {
+                start: self.starts[consumed].clone(),
                 scanned: self.scanned.filter(|_| consumed == self.ready),
                 end: self.end,
             },
@@ -513,8 +518,8 @@ impl<C: WorkerClient> OplogReads for ClientReads<'_, C> {
 /// Where the items of `operand` start, from the search for the first entry of its invocation
 /// at `search`: the retained start of an agent's oplog, or the first entry that names the
 /// invocation. An item of an invocation never comes before the first entry that names it, which
-/// the oplog query finds. When the search ends at its scan budget before a match, it goes on at
-/// the next page.
+/// the oplog query finds. When the search ends at its scan budget before a match, or matches an
+/// entry that only mentions the invocation, it goes on at the next page.
 async fn seek(
     reads: &mut impl OplogReads,
     operand: &DiffOperand,
@@ -532,13 +537,30 @@ async fn seek(
         .page(operand, &start, Some(&invocation_query(invocation)), 1)
         .await?;
     match (entries.first(), next) {
-        (Some((index, _)), _) => Ok(OperandPosition::At {
-            start: PageStart::From(*index),
-            scanned: None,
-            end: None,
-        }),
-        (None, Some(next)) => Ok(OperandPosition::Seeking(next)),
-        (None, None) => bail!(
+        // A text such as the request of a host call can name the invocation too: only an entry
+        // of the invocation itself starts its items.
+        (Some((index, entry)), next) if matches!(owner(entry), Owner::Invocation(id) if id == invocation) =>
+        {
+            // The entry of an invocation does not change the component revision, so the
+            // revision after it holds at it too.
+            let start = match next {
+                Some(next) if next.next_oplog_index == index.next().as_u64() => {
+                    PageStart::Cursor(OplogCursor {
+                        next_oplog_index: index.as_u64(),
+                        current_component_revision: next.current_component_revision,
+                        query_hash: String::new(),
+                    })
+                }
+                _ => PageStart::From(*index),
+            };
+            Ok(OperandPosition::At {
+                start,
+                scanned: None,
+                end: None,
+            })
+        }
+        (_, Some(next)) => Ok(OperandPosition::Seeking(next)),
+        (_, None) => bail!(
             "the oplog of agent {} has no entry of invocation {}",
             operand.agent_id,
             invocation
@@ -549,6 +571,60 @@ async fn seek(
 /// The oplog query of the entries that name `invocation`.
 fn invocation_query(invocation: InvocationId) -> String {
     format!("\"{}\"", invocation.0)
+}
+
+/// The index of the first entry that a page from `start` reads, when `start` names it.
+fn start_index(start: &PageStart) -> Option<OplogIndex> {
+    match start {
+        PageStart::Cursor(cursor) => Some(OplogIndex::from_u64(cursor.next_oplog_index)),
+        PageStart::From(index) => Some(*index),
+        PageStart::RetainedStart => None,
+    }
+}
+
+/// The component revision that the entries after `entry` are read with, when `entry` sets it.
+fn sets_revision(entry: &PublicOplogEntry) -> Option<u64> {
+    match entry {
+        PublicOplogEntry::Create(params) => Some(params.component_revision.into()),
+        PublicOplogEntry::SuccessfulUpdate(params) => Some(params.target_revision.into()),
+        PublicOplogEntry::Revert(params) => Some(params.restored_revision.into()),
+        _ => None,
+    }
+}
+
+/// Where a page that starts at each entry of `page`, read from `start`, reads from: an oplog
+/// cursor with the component revision at the entry, so that the worker does not scan the oplog
+/// before the entry for it. The revision is the one of the cursor at `start`, or of the last entry
+/// before that sets it. When neither is on the page, it is the revision of `next` while no entry of
+/// the page sets it. The first entry of a page from the retained start reads from there again;
+/// any other entry whose revision is not known reads from its index.
+fn resume_starts(
+    start: &PageStart,
+    page: &[(OplogIndex, PublicOplogEntry)],
+    next: Option<&OplogCursor>,
+) -> HashMap<OplogIndex, PageStart> {
+    let unchanged = page.iter().all(|(_, entry)| sets_revision(entry).is_none());
+    let mut revision = match start {
+        PageStart::Cursor(cursor) => Some(cursor.current_component_revision),
+        _ => next
+            .filter(|_| unchanged)
+            .map(|next| next.current_component_revision),
+    };
+    let mut starts = HashMap::new();
+    for (position, (index, entry)) in page.iter().enumerate() {
+        let resume = match (start, revision) {
+            (PageStart::RetainedStart, _) if position == 0 => PageStart::RetainedStart,
+            (_, Some(revision)) => PageStart::Cursor(OplogCursor {
+                next_oplog_index: index.as_u64(),
+                current_component_revision: revision,
+                query_hash: String::new(),
+            }),
+            (_, None) => PageStart::From(*index),
+        };
+        starts.insert(*index, resume);
+        revision = sets_revision(entry).or(revision);
+    }
+    starts
 }
 
 /// Whether `item` is a call whose end the diff did not read.
@@ -567,6 +643,7 @@ async fn read_operand(
 ) -> anyhow::Result<OperandPage> {
     let seeking = |position: OperandPosition| OperandPage {
         items: Vec::new(),
+        starts: Vec::new(),
         ready: 0,
         ended: false,
         after: position,
@@ -588,15 +665,17 @@ async fn read_operand(
             end,
         } => (start, scanned, end),
     };
-    if let (PageStart::From(from), Some(end)) = (&start, end)
-        && *from > end
+    if let (Some(from), Some(end)) = (start_index(&start), end)
+        && from > end
     {
         // The diff aligned every item of the operand. It still reads the oplog, so that every
         // page needs `oplog : read` on both operands.
-        let last = PageStart::From(end.max(OplogIndex::INITIAL));
-        reads.page(operand, &last, None, 1).await?;
+        reads
+            .page(operand, &PageStart::RetainedStart, None, 1)
+            .await?;
         return Ok(OperandPage {
             items: Vec::new(),
+            starts: Vec::new(),
             ready: 0,
             ended: true,
             after: OperandPosition::At {
@@ -608,47 +687,58 @@ async fn read_operand(
             scanned: None,
         });
     }
-    let before_start = match &start {
-        PageStart::Cursor(cursor) => cursor.next_oplog_index.saturating_sub(1),
-        PageStart::From(index) => index.as_u64().saturating_sub(1),
-        PageStart::RetainedStart => 0,
-    };
-    let counts = |index: &OplogIndex| end.is_none_or(|end| *index <= end);
+    let before_start = start_index(&start).map_or(0, |index| index.as_u64().saturating_sub(1));
+    let mut end = end;
+    let counts = |index: &OplogIndex, end: Option<OplogIndex>| end.is_none_or(|end| *index <= end);
     // While the look-ahead for the open call at `start` goes on from `scanned`, the page holds
     // that call only: the look-ahead did not read the ends of the calls after it.
     let page_size = if scanned.is_some() { 1 } else { count };
     let (page, next) = reads.page(operand, &start, None, page_size).await?;
     let page = page
         .into_iter()
-        .filter(|(index, _)| counts(index))
+        .filter(|(index, _)| counts(index, end))
         .collect::<Vec<_>>();
     let last = page
         .last()
         .map_or(OplogIndex::from_u64(before_start), |(index, _)| *index);
     let ended = next.is_none() || end.is_some_and(|end| last >= end);
-    let end = end.or(next.is_none().then_some(last));
+    end = end.or(next.is_none().then_some(last));
     let mut entries = OperandEntries::default();
     for (index, entry) in &page {
         entries.add(*index, entry);
     }
-    let mut items = entries
+    let items = entries
         .of(operand.invocation, async |index| {
             reads.entry(operand, index).await
         })
         .await?;
+    let resume = resume_starts(&start, &page, next.as_ref());
+    let starts = items
+        .iter()
+        .map(|item| resume[&item.oplog_index].clone())
+        .collect();
+    let mut items = items;
     let mut ready = items.iter().position(open).unwrap_or(items.len());
     let mut scanned_to = None;
     if !ended
         && ready < items.len()
-        && let Some(from) = scanned.or(next.clone())
+        && let Some(from) = scanned.clone().or(next.clone())
     {
         let (later, after) = reads
-            .page(operand, &PageStart::Cursor(from), None, count)
+            .page(operand, &PageStart::Cursor(from.clone()), None, count)
             .await?;
-        for (index, entry) in later.iter().filter(|(index, _)| counts(index)) {
+        for (index, entry) in later.iter().filter(|(index, _)| counts(index, end)) {
             if let Some(start) = call_start(entry) {
                 fold(&mut items, start, *index, entry);
             }
+        }
+        if after.is_none() && end.is_none() {
+            // The look-ahead reached the end of the oplog: the entries that the agent adds
+            // after it do not count, as for a page that reaches the end.
+            end = Some(later.last().map_or(
+                OplogIndex::from_u64(from.next_oplog_index.saturating_sub(1)),
+                |(index, _)| *index,
+            ));
         }
         let reached_end = after.is_none()
             || end.is_some_and(|end| later.last().is_some_and(|(index, _)| *index >= end));
@@ -669,6 +759,7 @@ async fn read_operand(
     };
     Ok(OperandPage {
         items,
+        starts,
         ready: if ended { usize::MAX } else { ready },
         ended,
         after,
@@ -729,7 +820,7 @@ mod tests {
     use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
     use golem_schema::Empty;
     use pretty_assertions::assert_eq;
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::BTreeMap;
     use test_r::test;
     use uuid::Uuid;
 
@@ -1017,6 +1108,7 @@ mod tests {
         };
         let page = async |oplog| OperandPage {
             items: entries_of(None, oplog, vec![]).await.0,
+            starts: Vec::new(),
             ready: usize::MAX,
             ended: true,
             after: start(),
@@ -1372,6 +1464,11 @@ mod tests {
         oplogs: HashMap<AgentId, Vec<PublicOplogEntry>>,
         scan: usize,
         read: usize,
+        /// The page reads that started at an index without a cursor, which make the worker scan
+        /// the oplog before the index for the component revision.
+        from_reads: usize,
+        /// The agents whose oplogs the caller may not read.
+        denied: Vec<AgentId>,
     }
 
     impl FakeOplogs {
@@ -1383,6 +1480,8 @@ mod tests {
                     .collect(),
                 scan: usize::MAX,
                 read: 0,
+                from_reads: 0,
+                denied: Vec::new(),
             }
         }
     }
@@ -1395,7 +1494,13 @@ mod tests {
             query: Option<&str>,
             count: u64,
         ) -> anyhow::Result<(Vec<(OplogIndex, PublicOplogEntry)>, Option<OplogCursor>)> {
+            if self.denied.contains(&operand.agent_id) {
+                bail!("denied");
+            }
             let oplog = &self.oplogs[&operand.agent_id];
+            if matches!(start, PageStart::From(_)) {
+                self.from_reads += 1;
+            }
             let mut at = match start {
                 PageStart::Cursor(cursor) => cursor.next_oplog_index as usize,
                 PageStart::From(index) => index.as_u64() as usize,
@@ -1569,6 +1674,145 @@ mod tests {
                 Some(call(1, Some(8), "End", send, "r", Some("r done"))),
                 Some(call(2, Some(3), "End", send, "s", Some("s done"))),
             ]
+        );
+    }
+
+    /// An operand whose look-ahead reached the end of its oplog stays ended, also when its agent
+    /// adds entries before the next page, and also when the other operand holds the alignment
+    /// before the operand's items.
+    #[test]
+    async fn an_operand_whose_look_ahead_reached_the_end_stays_ended() {
+        let send = "http::client::send";
+        let a = vec![start(1, send, "r", None).1, item(0xa, "old")];
+        let others = [
+            items(&["b1", "b2", "b3"]),
+            vec![
+                start(1, send, "r", None).1,
+                item(0xa, "b2"),
+                item(0xa, "b3"),
+                end(4, 1, "x").1,
+            ],
+        ];
+        for b in others {
+            let mut oplogs = FakeOplogs::new(vec![(1, a.clone()), (2, b)]);
+
+            let pages = follow(
+                &mut oplogs,
+                &agent_operand(1),
+                &agent_operand(2),
+                |_| 1,
+                |page, oplogs| {
+                    if page == 1 {
+                        let a = oplogs.oplogs.get_mut(&AgentId(Uuid::from_u128(1))).unwrap();
+                        a.extend([end(3, 1, "done").1, item(0xa, "appended")]);
+                    }
+                },
+            )
+            .await
+            .unwrap();
+
+            let (_, pairs) = result(&pages);
+            assert_eq!(
+                pairs.iter().map(|pair| pair.a.clone()).collect::<Vec<_>>(),
+                vec![
+                    Some(call(1, None, "Start", send, "r", None)),
+                    Some(project(at(2), &item(0xa, "old"))),
+                    None,
+                ]
+            );
+        }
+    }
+
+    /// A text that names an invocation, such as the request of a host call, is not an entry of
+    /// the invocation: the diff of an invocation that only such texts name fails.
+    #[test]
+    async fn a_text_that_names_an_invocation_is_not_its_entry() {
+        let named = Uuid::from_u128(0xc).to_string();
+        let oplog = vec![
+            item(0xa, "x"),
+            start(2, "f", &named, None).1,
+            item(0xa, "y"),
+        ];
+        let mut oplogs = FakeOplogs::new(vec![(1, oplog.clone()), (2, oplog)]);
+
+        let diff = follow(
+            &mut oplogs,
+            &invocation_operand(1, 0xc),
+            &invocation_operand(2, 0xc),
+            |_| 2,
+            |_, _| {},
+        )
+        .await;
+
+        let error = diff
+            .err()
+            .expect("the oplog has no entry of the invocation");
+        assert!(
+            error.to_string().contains("has no entry of invocation"),
+            "{error}"
+        );
+    }
+
+    /// A diff resumes each operand from the cursor of an oplog page, not from an index: a read
+    /// from an index makes the worker scan the oplog before it. This holds for the first entry of
+    /// an invocation, for a call that stays open over many pages, and for an operand that ended.
+    #[test]
+    async fn a_diff_resumes_from_cursors_and_not_from_indexes() {
+        let send = "http::client::send";
+        let run = |result: &str, extra: bool| {
+            let mut oplog = vec![
+                item(0xb, "o"),
+                item(0xc, "in"),
+                start(3, send, "r", Some(2)).1,
+            ];
+            oplog.extend((0..6).map(|_| item(0xb, "x")));
+            oplog.push(end(10, 3, result).1);
+            oplog.extend(extra.then(|| item(0xc, "extra")));
+            oplog
+        };
+        let mut oplogs = FakeOplogs::new(vec![(1, run("a", false)), (2, run("b", true))]);
+
+        let pages = follow(
+            &mut oplogs,
+            &invocation_operand(1, 0xc),
+            &invocation_operand(2, 0xc),
+            |_| 2,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+
+        let (common, pairs) = result(&pages);
+        assert_eq!(common, 1);
+        assert_eq!(
+            pairs.iter().map(|pair| pair.position).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(oplogs.from_reads, 0, "reads from an index");
+    }
+
+    /// Every page reads both operands, also an operand whose items the diff aligned already: a
+    /// caller who may no longer read it gets no page.
+    #[test]
+    async fn every_page_reads_both_operands() {
+        let mut oplogs = FakeOplogs::new(vec![(1, items(&["1"])), (2, items(&["1", "2", "3"]))]);
+
+        let diff = follow(
+            &mut oplogs,
+            &agent_operand(1),
+            &agent_operand(2),
+            |_| 1,
+            |page, oplogs| {
+                if page == 1 {
+                    oplogs.denied.push(AgentId(Uuid::from_u128(1)));
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            diff.err().map(|error| error.to_string()).as_deref(),
+            Some("denied")
         );
     }
 
