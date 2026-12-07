@@ -44,8 +44,10 @@ const WAITS: &[&str] = &[
     "golem::tool::internal::await-invoke-results",
     "clocks::monotonic-clock::wait-for",
     "clocks::monotonic-clock::wait-until",
-    "monotonic_clock::subscribe_duration",
     "io::poll::poll",
+    "golem:websocket/client::receive",
+    "golem:websocket/client::receive-with-timeout",
+    "golem::tool::host::tool-stdin-closed::wait",
 ];
 
 /// The host functions whose calls are outgoing calls: agent RPC, tool calls and HTTP requests.
@@ -54,12 +56,12 @@ const CALLS: &[&str] = &[
     "golem::rpc::wasm-rpc::trigger",
     "golem::rpc::wasm-rpc::schedule",
     "golem::entity::invoke",
-    "golem::tool::host::tool-rpc::invoke-and-await",
-    "golem::tool::host::tool-rpc::invoke",
-    "golem::tool::host::tool-rpc::async-invoke-and-await",
     "golem::tool::mcp::call",
     "http::client::send",
 ];
+
+/// The host functions whose calls are tool calls that the host rejected before the tool ran.
+const REJECTED_CALLS: &[&str] = &["golem::tool::internal::invocation-rejected"];
 
 /// The entry types that a timeline shows.
 const KINDS: &[&str] = &[
@@ -79,7 +81,7 @@ const KINDS: &[&str] = &[
 ];
 
 /// The oplog query of a timeline: the entries whose type is in [`KINDS`], and the `Start` entries
-/// whose function is in [`WAITS`] or [`CALLS`]. A custom durable function with one of these names
+/// whose function is in [`WAITS`], [`CALLS`] or [`REJECTED_CALLS`]. A custom durable function with one of these names
 /// also matches.
 pub fn timeline_query() -> String {
     let exactly = |names: &mut dyn Iterator<Item = &&str>| {
@@ -89,7 +91,7 @@ pub fn timeline_query() -> String {
     format!(
         "entry-type:{} OR function-name:{}",
         exactly(&mut KINDS.iter()),
-        exactly(&mut WAITS.iter().chain(CALLS))
+        exactly(&mut WAITS.iter().chain(CALLS).chain(REJECTED_CALLS))
     )
 }
 
@@ -129,10 +131,26 @@ pub enum TimelineEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
-    /// The start of a wait, such as for a promise, a timer or the result of a call.
-    Wait { function: String },
-    /// The start of an outgoing call: an agent call, a tool call or an HTTP request.
-    Call { function: String },
+    /// The start of a wait, such as for a promise, a timer or the result of a call. `denial` is
+    /// the reason why the host denied the wait before it ran.
+    Wait {
+        function: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        denial: Option<String>,
+    },
+    /// The start of an outgoing call: an agent call, a tool call or an HTTP request. `denial` is
+    /// the reason why the host denied the call before it ran.
+    Call {
+        function: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        denial: Option<String>,
+    },
+    /// A tool call that the host rejected before the tool ran.
+    RejectedCall {
+        function: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        denial: Option<String>,
+    },
     /// A control of the agent or of an invocation, with the principal that asked for it.
     Control { action: String, actor: PublicCaller },
     /// A failure of the agent, or of the invocation that the entry names.
@@ -228,10 +246,13 @@ fn classify(entry: &PublicOplogEntry) -> Option<(TimelineEvent, Owner)> {
         ),
         E::Start(params) => {
             let function = params.function_name.clone();
+            let denial = params.denial.clone();
             let event = if WAITS.contains(&function.as_str()) {
-                TimelineEvent::Wait { function }
+                TimelineEvent::Wait { function, denial }
             } else if CALLS.contains(&function.as_str()) {
-                TimelineEvent::Call { function }
+                TimelineEvent::Call { function, denial }
+            } else if REJECTED_CALLS.contains(&function.as_str()) {
+                TimelineEvent::RejectedCall { function, denial }
             } else {
                 return None;
             };
@@ -513,6 +534,7 @@ mod tests {
     use golem_common::model::card::{PublicInvocationWalletPin, WalletVersionToken};
     use golem_common::model::invocation_context::TraceId;
     use golem_common::model::lucene::CompiledQuery;
+    use golem_common::model::oplog::host_functions::HostFunctionName;
     use golem_common::model::oplog::public_oplog_entry::*;
     use golem_common::model::oplog::{
         AgentMethodInvocationParameters, CancelInvocationControl, DurableInvocationId, LogLevel,
@@ -653,12 +675,14 @@ mod tests {
     fn wait(function: &str) -> TimelineEvent {
         TimelineEvent::Wait {
             function: function.to_string(),
+            denial: None,
         }
     }
 
     fn call(function: &str) -> TimelineEvent {
         TimelineEvent::Call {
             function: function.to_string(),
+            denial: None,
         }
     }
 
@@ -892,6 +916,67 @@ mod tests {
             .concat()
         );
         assert_eq!(of_invocation, invocation_entries);
+    }
+
+    /// A timeline shows the waits and the calls that the executor records: a websocket receive and
+    /// the wait for a closed tool input are waits, a rejected tool call is shown as rejected, and
+    /// the creation of a timer and the observed tool RPC functions are not shown. A denied call
+    /// shows its denial.
+    #[test]
+    fn the_timeline_shows_the_recorded_waits_and_calls() {
+        let event = |function: &str, denial: Option<&str>| {
+            let (_, mut entry) = start(1, function, None);
+            if let PublicOplogEntry::Start(params) = &mut entry {
+                params.denial = denial.map(str::to_string);
+            }
+            classify(&entry).map(|(event, _)| event)
+        };
+        let wait = |function: &str| TimelineEvent::Wait {
+            function: function.to_string(),
+            denial: None,
+        };
+
+        for function in [
+            "golem:websocket/client::receive",
+            "golem:websocket/client::receive-with-timeout",
+            "golem::tool::host::tool-stdin-closed::wait",
+        ] {
+            assert_eq!(event(function, None), Some(wait(function)), "{function}");
+        }
+        for function in [
+            "monotonic_clock::subscribe_duration",
+            "golem::tool::host::tool-rpc::invoke-and-await",
+            "golem::tool::host::tool-rpc::invoke",
+            "golem::tool::host::tool-rpc::async-invoke-and-await",
+        ] {
+            assert_eq!(event(function, None), None, "{function}");
+        }
+        assert_eq!(
+            event("golem::tool::internal::invocation-rejected", None),
+            Some(TimelineEvent::RejectedCall {
+                function: "golem::tool::internal::invocation-rejected".to_string(),
+                denial: None,
+            })
+        );
+        assert_eq!(
+            event("http::client::send", Some("the destination is not allowed")),
+            Some(TimelineEvent::Call {
+                function: "http::client::send".to_string(),
+                denial: Some("the destination is not allowed".to_string()),
+            })
+        );
+    }
+
+    /// Each function name that a timeline shows is the name of a host function, so a misspelled
+    /// name cannot hide its calls.
+    #[test]
+    fn the_shown_functions_are_host_functions() {
+        for name in WAITS.iter().chain(CALLS).chain(REJECTED_CALLS) {
+            assert!(
+                !matches!(HostFunctionName::from(*name), HostFunctionName::Custom(_)),
+                "{name} is not a host function"
+            );
+        }
     }
 
     /// The query of a timeline selects every entry that a timeline shows, and not a call of

@@ -105,8 +105,9 @@ fn shown(entry: &TimelineEntry) -> String {
                 None => phase.as_str().unwrap().to_string(),
             }
         }
-        TimelineEvent::Wait { function } => format!("wait {function}"),
-        TimelineEvent::Call { function } => format!("call {function}"),
+        TimelineEvent::Wait { function, .. } => format!("wait {function}"),
+        TimelineEvent::Call { function, .. } => format!("call {function}"),
+        TimelineEvent::RejectedCall { function, .. } => format!("rejected call {function}"),
         TimelineEvent::Control { action, .. } => format!("control {action}"),
         TimelineEvent::Error { error } => format!("error {error}"),
     }

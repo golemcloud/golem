@@ -6431,8 +6431,12 @@ fn arb_timeline_event() -> BoxedStrategy<crate::timeline::TimelineEvent> {
                     error,
                 }
             }),
-        arb_small_string().prop_map(|function| TimelineEvent::Wait { function }),
-        arb_small_string().prop_map(|function| TimelineEvent::Call { function }),
+        (arb_small_string(), proptest::option::of(arb_small_string()))
+            .prop_map(|(function, denial)| TimelineEvent::Wait { function, denial }),
+        (arb_small_string(), proptest::option::of(arb_small_string()))
+            .prop_map(|(function, denial)| TimelineEvent::Call { function, denial }),
+        (arb_small_string(), proptest::option::of(arb_small_string()))
+            .prop_map(|(function, denial)| TimelineEvent::RejectedCall { function, denial }),
         (
             prop_oneof![
                 Just("interrupt"),

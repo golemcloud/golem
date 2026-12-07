@@ -93,12 +93,23 @@ fn describe(event: &TimelineEvent) -> String {
             }
             text
         }
-        TimelineEvent::Wait { function } => format!("wait {function}"),
-        TimelineEvent::Call { function } => format!("call {function}"),
+        TimelineEvent::Wait { function, denial } => denied(format!("wait {function}"), denial),
+        TimelineEvent::Call { function, denial } => denied(format!("call {function}"), denial),
+        TimelineEvent::RejectedCall { function, denial } => {
+            denied(format!("rejected call {function}"), denial)
+        }
         TimelineEvent::Control { action, actor } => {
             format!("control {action} by {}", principals(actor))
         }
         TimelineEvent::Error { error } => format!("error: {error}"),
+    }
+}
+
+/// `text`, with the reason why the host denied the call when it did.
+fn denied(text: String, denial: &Option<String>) -> String {
+    match denial {
+        Some(denial) => format!("{text}, denied: {denial}"),
+        None => text,
     }
 }
 

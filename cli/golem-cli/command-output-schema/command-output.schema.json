@@ -1958,6 +1958,7 @@
         { "$ref": "#/definitions/TimelineInvocationEntry" },
         { "$ref": "#/definitions/TimelineWaitEntry" },
         { "$ref": "#/definitions/TimelineCallEntry" },
+        { "$ref": "#/definitions/TimelineRejectedCallEntry" },
         { "$ref": "#/definitions/TimelineControlEntry" },
         { "$ref": "#/definitions/TimelineErrorEntry" }
       ]
@@ -1995,7 +1996,8 @@
           "description": "The invocation of the entry, `<agent ID>.<UUID>`; null for an entry of the agent itself, and for an entry whose invocation the retained oplog does not keep."
         },
         "kind": { "const": "wait" },
-        "function": { "type": "string" }
+        "function": { "type": "string" },
+        "denial": { "type": "string", "description": "The reason why the host denied the wait before it ran." }
       },
       "additionalProperties": false
     },
@@ -2011,7 +2013,25 @@
           "description": "The invocation of the entry, `<agent ID>.<UUID>`; null for an entry of the agent itself, and for an entry whose invocation the retained oplog does not keep."
         },
         "kind": { "const": "call" },
-        "function": { "type": "string" }
+        "function": { "type": "string" },
+        "denial": { "type": "string", "description": "The reason why the host denied the call before it ran." }
+      },
+      "additionalProperties": false
+    },
+    "TimelineRejectedCallEntry": {
+      "type": "object",
+      "description": "A tool call that the host rejected before the tool ran, by its host function.",
+      "required": ["oplogIndex", "timestamp", "invocationId", "kind", "function"],
+      "properties": {
+        "oplogIndex": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string" },
+        "invocationId": {
+          "type": ["string", "null"],
+          "description": "The invocation of the entry, `<agent ID>.<UUID>`; null for an entry of the agent itself, and for an entry whose invocation the retained oplog does not keep."
+        },
+        "kind": { "const": "rejectedCall" },
+        "function": { "type": "string" },
+        "denial": { "type": "string", "description": "The reason why the host denied the call before it ran." }
       },
       "additionalProperties": false
     },
