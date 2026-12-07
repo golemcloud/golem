@@ -505,25 +505,6 @@ impl DefaultWorkerService {
         }
     }
 
-    /// Reads the cached `AgentStatusRecord` for `owned_agent_id`, if any, reassembling it from the
-    /// split hash fields (`core`, `membership`, `regions`, `updates`, `tr:{transfer_id}`,
-    /// `ts:{transfer_id}`). Returns `None` if the `core` field is missing (cache miss) or any
-    /// field cannot be deserialized in the current format (treated as a cache miss).
-    ///
-    /// `agent_mode` is `#[transient]` and not part of `core`, so the returned record carries the
-    /// `Durable` deserialization default; callers must restore it from the authoritative source.
-    pub(super) async fn read_cached_status(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        fingerprint: AgentFingerprint,
-    ) -> Result<Option<AgentStatusRecord>, WorkerExecutorError> {
-        self.read_split_status(
-            owned_agent_id,
-            Self::status_namespace(owned_agent_id, fingerprint),
-        )
-        .await
-    }
-
     /// Reads a split status record (live cache or checkpoint) from `namespace`, reassembling it
     /// from the `core` / `membership` / `regions` / `updates` / `tr:{transfer_id}` /
     /// `ts:{transfer_id}` fields. Returns `None` if `core` is missing (cache miss / torn write) or

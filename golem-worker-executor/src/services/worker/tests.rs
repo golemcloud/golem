@@ -2137,14 +2137,14 @@ async fn deletion_without_current_oplog_cleans_only_the_requested_incarnation() 
 
     assert_eq!(
         service
-            .read_cached_status(&owned_agent_id, first)
+            .read_cached_status(&owned_agent_id, first, AgentMode::Durable)
             .await
             .unwrap(),
         None
     );
     assert_eq!(
         service
-            .read_cached_status(&owned_agent_id, second)
+            .read_cached_status(&owned_agent_id, second, AgentMode::Durable)
             .await
             .unwrap(),
         Some(second_status.clone())
