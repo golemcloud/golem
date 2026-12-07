@@ -21,7 +21,8 @@ use super::{
     get_public_oplog_range_page, golem, min, oplog_page_cursor, oplog_page_start,
     oplog_range_allowance, search_public_oplog_page,
 };
-use crate::worker::status::{component_revision_at, latest_agent_status};
+use crate::model::public_oplog::find_component_revision_at;
+use crate::worker::status::component_revision_at;
 use golem_common::base_model::caller::ClaimVisibility;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -199,29 +200,37 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .await
             .expect("the oplog entry read semaphore is never closed");
         let oplog_index = OplogIndex::from_u64(request.oplog_index);
-        // Without a revision from a page, the latest status of the agent gives the revision. It
-        // costs the entries after the cached status, and not a scan of the oplog up to the entry.
+        // Without a revision from a page, the `Create` entry decodes with its own revision. For
+        // another entry, the cached status gives the revision when it covers the entries before
+        // the entry, and else a scan of the retained entries before the entry gives it. The read
+        // never recomputes the status, which can read below the retained start.
+        let create_revision = identity.create_parameters().component_revision;
         let component_revision = match component_revision {
             Some(component_revision) => component_revision,
-            None => {
-                let status = latest_agent_status(
-                    &self.services,
-                    &owned_agent_id,
-                    identity.fingerprint,
-                    identity.agent_mode,
-                )
+            None if oplog_index <= OplogIndex::INITIAL => create_revision,
+            None => match self
+                .worker_service()
+                .read_cached_status(&owned_agent_id, identity.fingerprint, identity.agent_mode)
                 .await?
-                .ok_or_else(|| {
-                    WorkerExecutorError::invalid_request(format!(
-                        "agent {owned_agent_id} does not exist"
-                    ))
-                })?;
-                component_revision_at(
-                    &status,
-                    identity.create_parameters().component_revision,
-                    oplog_index,
-                )
-            }
+            {
+                Some(status) if status.oplog_idx >= oplog_index.previous() => {
+                    component_revision_at(&status, create_revision, oplog_index)
+                }
+                _ => {
+                    let retention = self
+                        .oplog_service()
+                        .retention(&owned_agent_id, identity.agent_mode)
+                        .await?;
+                    find_component_revision_at(
+                        self.oplog_service(),
+                        &owned_agent_id,
+                        identity.agent_mode,
+                        retention,
+                        oplog_index,
+                    )
+                    .await?
+                }
+            },
         };
         let entry = get_public_oplog_entry(
             self.component_service(),

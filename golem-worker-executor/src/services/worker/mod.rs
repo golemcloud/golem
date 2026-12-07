@@ -386,6 +386,18 @@ pub trait WorkerService: Send + Sync {
         status_value: AgentStatusRecord,
     ) -> Result<AgentStatusRecord, WorkerExecutorError>;
 
+    /// Reads the worker's cached status, if any. A miss does not recompute the status.
+    ///
+    /// Returns `Ok(None)` on a cache miss or stale format, and `Err` when the storage could not be
+    /// read. The transient `agent_mode` field (not part of the persisted `core`) is restored from
+    /// `agent_mode`.
+    async fn read_cached_status(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        agent_mode: AgentMode,
+    ) -> Result<Option<AgentStatusRecord>, WorkerExecutorError>;
+
     /// Reads the worker's *clean* status checkpoint, if any.
     ///
     /// The checkpoint is a full `AgentStatusRecord` written only at structurally clean boundaries

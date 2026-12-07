@@ -200,17 +200,10 @@ impl WorkerService for DefaultWorkerService {
                 let fingerprint = AgentFingerprint(instance_id);
                 let mut status_is_cached = true;
                 let last_known_status = match self
-                    .read_cached_status(owned_agent_id, fingerprint)
+                    .read_cached_status(owned_agent_id, fingerprint, agent_mode)
                     .await?
                 {
-                    Some(mut status) => {
-                        // `agent_mode` is `#[transient]` and therefore not part of the status
-                        // blob; restore it from the authoritative value resolved above so the
-                        // returned record carries the correct mode instead of the `Durable`
-                        // deserialization default.
-                        status.agent_mode = agent_mode;
-                        Some(status)
-                    }
+                    Some(status) => Some(status),
                     // No cached status (cache miss, missing for ephemeral workers, or stale
                     // format) -> recompute from oplog, preferring to fold forward from the clean
                     // checkpoint (if any) over a full re-read.
@@ -916,6 +909,25 @@ impl WorkerService for DefaultWorkerService {
         )
         .await
         .map_err(WorkerExecutorError::runtime)
+    }
+
+    async fn read_cached_status(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        agent_mode: AgentMode,
+    ) -> Result<Option<AgentStatusRecord>, WorkerExecutorError> {
+        let status = self
+            .read_split_status(
+                owned_agent_id,
+                Self::status_namespace(owned_agent_id, fingerprint),
+            )
+            .await?;
+        // `agent_mode` is transient (not part of `core`); restore the authoritative value.
+        Ok(status.map(|mut status| {
+            status.agent_mode = agent_mode;
+            status
+        }))
     }
 
     async fn read_status_checkpoint(

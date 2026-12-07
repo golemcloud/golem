@@ -3636,17 +3636,49 @@ pub async fn remove_cached_status_and_result_index(
             fingerprint,
         },
     ];
-    let [status, result_index] = namespaces.map(|namespace| async move {
-        let keys = storage
-            .keys("test", "remove_cached_status", namespace.clone())
-            .await?;
-        let count = keys.len();
-        storage
-            .del_many("test", "remove_cached_status", namespace, keys.into())
-            .await
-            .map(|_| count)
-    });
-    Ok(futures::future::try_join(status, result_index).await?)
+    let [status, result_index] =
+        namespaces.map(|namespace| remove_key_value_namespace(storage, namespace));
+    futures::future::try_join(status, result_index).await
+}
+
+/// Removes the clean status checkpoint of the agent incarnation `fingerprint` from the key-value
+/// storage of executors started with the SQLite storage config. Call it while no executor runs.
+/// Gives the number of keys that it removed.
+pub async fn remove_status_checkpoint(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+) -> anyhow::Result<usize> {
+    let storage =
+        golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage::configured(
+            &sqlite_storage_config(deps, context),
+        )
+        .await
+        .map_err(|err| anyhow!(err))?;
+    remove_key_value_namespace(
+        &storage,
+        golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace::AgentStatusCheckpoint {
+            owned_agent_id: owned_agent_id.clone(),
+            fingerprint,
+        },
+    )
+    .await
+}
+
+/// Removes every key of `namespace` and gives the number of keys that it removed.
+async fn remove_key_value_namespace(
+    storage: &golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage,
+    namespace: golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace,
+) -> anyhow::Result<usize> {
+    let keys = storage
+        .keys("test", "remove_cached_status", namespace.clone())
+        .await?;
+    let count = keys.len();
+    storage
+        .del_many("test", "remove_cached_status", namespace, keys.into())
+        .await?;
+    Ok(count)
 }
 
 /// The indexed storage of executors started with the SQLite storage config (`start`,
