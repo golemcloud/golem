@@ -4937,6 +4937,9 @@ async fn session_failure_causes_survive_executor_restart(
                     .await?
             }
             "recovery-exit" => {
+                // Takeover requires an attached session. Stop the executor while the client
+                // is still connected so it cannot first journal a client-initiated detach.
+                executor.shutdown_and_wait_for_invocation_loops().await?;
                 drop(requests);
                 drop(responses);
                 drop(executor);
