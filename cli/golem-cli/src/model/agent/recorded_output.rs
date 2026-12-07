@@ -16,10 +16,9 @@
 
 use crate::log::print_line;
 use crate::model::agent::AgentLogStreamOptions;
-use crate::model::agent::stream::AgentStreamEvent;
+use crate::model::agent::stream::{AgentStreamEvent, OutputLines, print_colored_line};
 use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::TextOutput;
-use colored::Colorize;
 use colored::control::SHOULD_COLORIZE;
 use golem_common::model::oplog::{LogLevel, OplogCursor, PublicOplogEntry, PublicOplogPageEntry};
 use golem_common::model::{InvocationId, Timestamp};
@@ -114,54 +113,124 @@ impl AgentLogEntryView {
             .collect();
         (entries, next.filter(|next| next.next_oplog_index <= end))
     }
+}
 
-    /// The lines of the entry as `golem agent stream` shows them.
-    fn text_lines(&self) -> Vec<(AgentStreamEvent, String)> {
-        let options = AgentLogStreamOptions {
-            colors: SHOULD_COLORIZE.should_colorize(),
-            show_timestamp: true,
-            show_level: true,
-            logs_only: false,
-        };
-        let event = |message: &str| match self.kind {
-            AgentLogEntryKind::Stdout => AgentStreamEvent::stdout(self.timestamp, message, None),
-            AgentLogEntryKind::Stderr => AgentStreamEvent::stderr(self.timestamp, message, None),
-            AgentLogEntryKind::Log | AgentLogEntryKind::Omitted => AgentStreamEvent::log(
-                self.timestamp,
-                &self.level,
-                self.context.clone(),
-                message.to_string(),
-                None,
-            ),
-        };
-        if self.kind == AgentLogEntryKind::Omitted {
-            let event = AgentStreamEvent::log(
-                self.timestamp,
-                "OMITTED",
-                String::new(),
-                format!(
-                    "The entry at oplog index {index} has {size} bytes, more than an oplog page holds; read it with `golem agent oplog --from {index}`",
-                    index = self.oplog_index,
-                    size = self.size.unwrap_or_default(),
-                ),
-                None,
-            );
-            let text = event.render_text(&options);
-            return vec![(event, text)];
+/// The text of an agent's recorded output as `golem agent stream` shows it: the writes to stdout
+/// and stderr assembled into lines, each line with the invocation that wrote it. A line that a
+/// write leaves open stays pending until a later write completes it or `finish` shows it, so one
+/// instance assembles the lines of all pages of a read.
+pub struct AgentLogText {
+    agent_name: Option<String>,
+    options: AgentLogStreamOptions,
+    stdout: OutputLines,
+    stderr: OutputLines,
+}
+
+impl AgentLogText {
+    /// `agent_name` is the agent's display form, which the invocation IDs show as in
+    /// `golem agent stream`; without it they show only the invocation ID.
+    pub fn new(agent_name: Option<String>) -> Self {
+        Self {
+            agent_name,
+            options: AgentLogStreamOptions {
+                colors: SHOULD_COLORIZE.should_colorize(),
+                show_timestamp: true,
+                show_level: true,
+                logs_only: false,
+            },
+            stdout: OutputLines::default(),
+            stderr: OutputLines::default(),
         }
-        let mut lines = self.message.lines().collect::<Vec<_>>();
-        if lines.is_empty() && self.kind == AgentLogEntryKind::Log {
-            // A log record shows its time, level and context also without a message.
-            lines.push("");
+    }
+
+    /// Prints the lines that the entry completes.
+    pub fn print(&mut self, entry: &AgentLogEntryView) {
+        let lines = self.lines(entry);
+        self.print_lines(lines);
+    }
+
+    /// Prints the lines that are still pending.
+    pub fn finish(&mut self) {
+        let lines = self.finish_lines();
+        self.print_lines(lines);
+    }
+
+    fn print_lines(&self, lines: Vec<(golem_common::model::LogLevel, AgentStreamEvent)>) {
+        for (level, event) in lines {
+            print_colored_line(
+                level,
+                &event.render_text(&self.options),
+                self.options.colors,
+            );
+        }
+    }
+
+    /// The lines that the entry completes, each with the level that colors it.
+    fn lines(
+        &mut self,
+        entry: &AgentLogEntryView,
+    ) -> Vec<(golem_common::model::LogLevel, AgentStreamEvent)> {
+        let invocation_id = entry
+            .invocation_id
+            .as_ref()
+            .map(|id| match &self.agent_name {
+                Some(agent_name) => format!("{agent_name}.{id}"),
+                None => id.to_string(),
+            });
+        let timestamp = entry.timestamp;
+        let colored = |event: AgentStreamEvent| (event.text_log_level(), event);
+        match entry.kind {
+            AgentLogEntryKind::Stdout => {
+                self.stdout.last_timestamp = timestamp;
+                self.stdout
+                    .write(&entry.message, invocation_id)
+                    .into_iter()
+                    .map(|(line, id)| colored(AgentStreamEvent::stdout(timestamp, &line, id)))
+                    .collect()
+            }
+            AgentLogEntryKind::Stderr => {
+                self.stderr.last_timestamp = timestamp;
+                self.stderr
+                    .write(&entry.message, invocation_id)
+                    .into_iter()
+                    .map(|(line, id)| colored(AgentStreamEvent::stderr(timestamp, &line, id)))
+                    .collect()
+            }
+            AgentLogEntryKind::Log => vec![colored(AgentStreamEvent::log(
+                timestamp,
+                &entry.level,
+                entry.context.clone(),
+                entry.message.clone(),
+                invocation_id,
+            ))],
+            AgentLogEntryKind::Omitted => vec![(
+                golem_common::model::LogLevel::Warn,
+                AgentStreamEvent::log(
+                    timestamp,
+                    "OMITTED",
+                    String::new(),
+                    format!(
+                        "The entry at oplog index {index} has {size} bytes, more than an oplog page holds; read it with `golem agent oplog --from {index}`",
+                        index = entry.oplog_index,
+                        size = entry.size.unwrap_or_default(),
+                    ),
+                    None,
+                ),
+            )],
+        }
+    }
+
+    fn finish_lines(&mut self) -> Vec<(golem_common::model::LogLevel, AgentStreamEvent)> {
+        let mut lines = Vec::new();
+        if let Some((line, id)) = self.stdout.flush() {
+            let event = AgentStreamEvent::stdout(self.stdout.last_timestamp, &line, id);
+            lines.push((event.text_log_level(), event));
+        }
+        if let Some((line, id)) = self.stderr.flush() {
+            let event = AgentStreamEvent::stderr(self.stderr.last_timestamp, &line, id);
+            lines.push((event.text_log_level(), event));
         }
         lines
-            .into_iter()
-            .map(|line| {
-                let event = event(line);
-                let text = event.render_text(&options);
-                (event, text)
-            })
-            .collect()
     }
 }
 
@@ -171,24 +240,9 @@ impl StructuredOutput for AgentLogEntryView {
 
 impl TextOutput for AgentLogEntryView {
     fn log(&self) {
-        for (event, text) in self.text_lines() {
-            if SHOULD_COLORIZE.should_colorize() {
-                let colored = match self.kind {
-                    AgentLogEntryKind::Omitted => text.yellow(),
-                    _ => match event.text_log_level() {
-                        golem_common::model::LogLevel::Trace => text.blue(),
-                        golem_common::model::LogLevel::Debug => text.green(),
-                        golem_common::model::LogLevel::Info => text.white(),
-                        golem_common::model::LogLevel::Warn => text.yellow(),
-                        golem_common::model::LogLevel::Error => text.red(),
-                        golem_common::model::LogLevel::Critical => text.red().bold(),
-                    },
-                };
-                print_line(colored);
-            } else {
-                print_line(text);
-            }
-        }
+        let mut text = AgentLogText::new(None);
+        text.print(self);
+        text.finish();
     }
 }
 
@@ -202,6 +256,9 @@ pub struct AgentLogPageView {
     /// The cursor of the next page, when the oplog has entries after this page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// The agent's display form, which the text output shows with the invocation IDs.
+    #[serde(skip)]
+    pub agent_name: Option<String>,
 }
 
 fn serialize_log_documents<S: serde::Serializer>(
@@ -224,9 +281,11 @@ impl StructuredOutput for AgentLogPageView {
 
 impl TextOutput for AgentLogPageView {
     fn log(&self) {
+        let mut text = AgentLogText::new(self.agent_name.clone());
         for entry in &self.entries {
-            entry.log();
+            text.print(entry);
         }
+        text.finish();
         if let Some(cursor) = &self.cursor {
             print_line("");
             print_line(format!("Cursor of the next page: {cursor}"));
@@ -319,8 +378,58 @@ mod tests {
             message: String::new(),
             size: None,
         };
-        let lines = entry.text_lines();
+        let lines = AgentLogText::new(None).lines(&entry);
         assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].1.contains("alarm"), "{lines:?}");
+        assert_eq!(lines[0].1.context, "alarm", "{lines:?}");
+    }
+
+    #[test]
+    fn the_text_assembles_the_writes_of_an_invocation_into_lines_across_pages() {
+        let (a, b) = (
+            InvocationId(uuid::Uuid::new_v4()),
+            InvocationId(uuid::Uuid::new_v4()),
+        );
+        let write = |kind, message: &str, invocation_id: InvocationId| AgentLogEntryView {
+            oplog_index: 1,
+            timestamp: Timestamp::now_utc(),
+            kind,
+            invocation_id: Some(invocation_id),
+            level: String::new(),
+            context: String::new(),
+            message: message.to_string(),
+            size: None,
+        };
+        let shown = |lines: Vec<(golem_common::model::LogLevel, AgentStreamEvent)>| {
+            lines
+                .into_iter()
+                .map(|(_, event)| (event.message, event.invocation_id))
+                .collect::<Vec<_>>()
+        };
+        let label = |id: &InvocationId| Some(format!("Counter(\"c\").{id}"));
+        let mut text = AgentLogText::new(Some("Counter(\"c\")".to_string()));
+
+        // The first page ends inside a line of invocation A.
+        assert_eq!(
+            shown(text.lines(&write(AgentLogEntryKind::Stdout, "hel", a))),
+            vec![]
+        );
+        assert_eq!(
+            shown(text.lines(&write(AgentLogEntryKind::Stdout, "lo\nwor", a))),
+            vec![("hello".to_string(), label(&a))]
+        );
+        assert_eq!(
+            shown(text.lines(&write(AgentLogEntryKind::Stderr, "oops", b))),
+            vec![]
+        );
+        // The second page completes it.
+        assert_eq!(
+            shown(text.lines(&write(AgentLogEntryKind::Stdout, "ld\n", a))),
+            vec![("world".to_string(), label(&a))]
+        );
+        assert_eq!(
+            shown(text.finish_lines()),
+            vec![("oops".to_string(), label(&b))],
+            "the end of the read shows the line that no write completed"
+        );
     }
 }

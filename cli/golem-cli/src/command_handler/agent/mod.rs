@@ -49,7 +49,7 @@ use crate::model::agent::oplog::{AgentOplogEntryView, AgentOplogPageView};
 use crate::model::agent::oplog_html::{
     OplogViewerDocument, OplogViewerMode, render_oplog_viewer_html,
 };
-use crate::model::agent::recorded_output::{AgentLogEntryView, AgentLogPageView};
+use crate::model::agent::recorded_output::{AgentLogEntryView, AgentLogPageView, AgentLogText};
 use crate::model::agent::{
     AgentAddress, AgentCreateView, AgentGetView, AgentListCursor, AgentUpsertView,
     agent_id_display, format_agent_id_match, format_timestamp,
@@ -1213,6 +1213,8 @@ impl AgentCommandHandler {
         let agent_id = self.agent_id_of(&agent_id_match).await?;
         let environment_id = agent_id_match.environment.environment_id;
 
+        let structured = self.ctx.format().is_structured();
+        let mut text = AgentLogText::new(Some(agent_id_match.display_name()));
         let mut cursor = Option::<OplogCursor>::None;
         let mut end = None;
         let mut had_entries = false;
@@ -1235,7 +1237,11 @@ impl AgentCommandHandler {
             let (entries, next) = AgentLogEntryView::page_up_to(page.entries, page.next, end);
             for entry in entries {
                 had_entries = true;
-                self.ctx.log_handler().log_output(entry)?;
+                if structured {
+                    self.ctx.log_handler().log_output(entry)?;
+                } else {
+                    text.print(&entry);
+                }
             }
             match next {
                 Some(next) => cursor = Some(next),
@@ -1243,8 +1249,11 @@ impl AgentCommandHandler {
             }
         }
 
-        if !self.ctx.format().is_structured() && !had_entries {
-            log_warn("The agent has no recorded output.")
+        if !structured {
+            text.finish();
+            if !had_entries {
+                log_warn("The agent has no recorded output.")
+            }
         }
 
         Ok(())
@@ -1282,6 +1291,7 @@ impl AgentCommandHandler {
                 .filter_map(AgentLogEntryView::from_page_entry)
                 .collect(),
             cursor: page.next.map(|cursor| cursor.to_string()),
+            agent_name: Some(agent_id_match.display_name()),
         })
     }
 

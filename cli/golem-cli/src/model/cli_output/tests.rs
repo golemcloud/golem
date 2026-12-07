@@ -4685,7 +4685,11 @@ fn arb_agent_log_page() -> OutputDocumentStrategy {
             ),
         )
             .prop_map(|(entries, cursor)| {
-                crate::model::agent::recorded_output::AgentLogPageView { entries, cursor }
+                crate::model::agent::recorded_output::AgentLogPageView {
+                    entries,
+                    cursor,
+                    agent_name: None,
+                }
             }),
     )
 }

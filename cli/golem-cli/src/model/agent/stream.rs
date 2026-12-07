@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::log::print_line;
 use crate::model::agent::AgentLogStreamOptions;
 use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::format_stderr;
+use colored::Colorize;
 use golem_common::model::{LogLevel, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -283,9 +285,94 @@ impl AgentStreamEvent {
     }
 }
 
+/// The writes to one output stream of an agent, stdout or stderr, assembled into the lines that
+/// `golem agent stream` and `golem agent log` show.
+pub struct OutputLines {
+    pending: String,
+    pending_invocation_id: Option<String>,
+    /// The time of the last write, which the pending line shows when it is flushed.
+    pub last_timestamp: Timestamp,
+}
+
+impl Default for OutputLines {
+    fn default() -> Self {
+        Self {
+            pending: String::new(),
+            pending_invocation_id: None,
+            last_timestamp: Timestamp::now_utc(),
+        }
+    }
+}
+
+impl OutputLines {
+    /// Splits a write into complete lines, each with its invocation ID. A line split across
+    /// several writes of one invocation keeps the invocation ID of the write that started it; a
+    /// pending line of another invocation is completed first. An unterminated last line stays
+    /// pending.
+    pub fn write(
+        &mut self,
+        message: &str,
+        invocation_id: Option<String>,
+    ) -> Vec<(String, Option<String>)> {
+        let mut complete = Vec::new();
+        if !self.pending.is_empty() && self.pending_invocation_id != invocation_id {
+            complete.push((
+                std::mem::take(&mut self.pending),
+                self.pending_invocation_id.take(),
+            ));
+        }
+        let continues_pending = !self.pending.is_empty();
+        let lines = message.lines().collect::<Vec<_>>();
+        for (idx, line) in lines.iter().enumerate() {
+            let (text, id) = if idx == 0 && continues_pending {
+                (
+                    format!("{}{line}", std::mem::take(&mut self.pending)),
+                    self.pending_invocation_id.take(),
+                )
+            } else {
+                (line.to_string(), invocation_id.clone())
+            };
+            if idx == lines.len() - 1 && !message.ends_with('\n') {
+                self.pending = text;
+                self.pending_invocation_id = id;
+            } else {
+                complete.push((text, id));
+            }
+        }
+        complete
+    }
+
+    /// The pending line, which no write completed yet.
+    pub fn flush(&mut self) -> Option<(String, Option<String>)> {
+        (!self.pending.is_empty()).then(|| {
+            (
+                std::mem::take(&mut self.pending),
+                self.pending_invocation_id.take(),
+            )
+        })
+    }
+}
+
+/// Prints a line of agent output, colored by its level when `colors` is set.
+pub fn print_colored_line(level: LogLevel, line: &str, colors: bool) {
+    if colors {
+        let colored = match level {
+            LogLevel::Trace => line.blue(),
+            LogLevel::Debug => line.green(),
+            LogLevel::Info => line.white(),
+            LogLevel::Warn => line.yellow(),
+            LogLevel::Error => line.red(),
+            LogLevel::Critical => line.red().bold(),
+        };
+        print_line(colored);
+    } else {
+        print_line(line);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AgentStreamEvent, AgentStreamEventKind};
+    use super::{AgentStreamEvent, AgentStreamEventKind, OutputLines};
     use crate::model::agent::AgentLogStreamOptions;
     use golem_common::model::Timestamp;
     use std::str::FromStr;
@@ -367,6 +454,46 @@ mod tests {
                 logs_only: false,
             }),
             format!("[INVOKE  ] STARTED  run ({invocation_id})")
+        );
+    }
+
+    #[test]
+    fn output_lines_attribute_each_line_to_the_invocation_that_wrote_it() {
+        let (a, b) = (Some("a".to_string()), Some("b".to_string()));
+        let mut lines = OutputLines::default();
+        let mut write = |message: &str, id: &Option<String>| lines.write(message, id.clone());
+
+        assert_eq!(
+            write("one\ntwo\nthree\n", &a),
+            vec![
+                ("one".to_string(), a.clone()),
+                ("two".to_string(), a.clone()),
+                ("three".to_string(), a.clone())
+            ]
+        );
+        assert_eq!(write("par", &a), vec![]);
+        assert_eq!(
+            write("tial\nnext", &a),
+            vec![("partial".to_string(), a.clone())]
+        );
+        assert_eq!(
+            write("done\n", &b),
+            vec![
+                ("next".to_string(), a.clone()),
+                ("done".to_string(), b.clone())
+            ]
+        );
+        assert_eq!(write("init ", &None), vec![]);
+        assert_eq!(
+            write("done\nfirst ", &None),
+            vec![("init done".to_string(), None)]
+        );
+        assert_eq!(
+            write("call\n", &a),
+            vec![
+                ("first ".to_string(), None),
+                ("call".to_string(), a.clone())
+            ]
         );
     }
 }
