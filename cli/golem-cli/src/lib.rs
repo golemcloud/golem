@@ -45,6 +45,7 @@ pub mod fs;
 pub mod fuzzy;
 pub mod log;
 pub mod model;
+pub mod oplog_diff;
 pub mod oplog_export;
 pub mod package;
 pub mod process;
