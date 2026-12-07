@@ -1359,7 +1359,6 @@ impl TestDsl for TestWorkerExecutor {
         }
     }
 
-    #[tracing::instrument(level = "info", skip_all, fields(%agent_id, path, latest))]
     async fn read_file(
         &self,
         agent_id: &OwnedAgentId,
@@ -1371,6 +1370,49 @@ impl TestDsl for TestWorkerExecutor {
         } else {
             FileReadMode::NewestSnapshot
         };
+        self.read_file_in_mode(agent_id, path, mode).await
+    }
+
+    #[tracing::instrument(level = "info", skip_all, fields(%source_agent_id))]
+    async fn fork_worker(
+        &self,
+        source_agent_id: &OwnedAgentId,
+        oplog_index: OplogIndex,
+    ) -> anyhow::Result<OwnedAgentId> {
+        let type_id = source_agent_id
+            .agent_id
+            .type_id()
+            .ok_or_else(|| anyhow!("Agent {source_agent_id} has no agent type to fork"))?;
+        let target_agent_id = AgentId::random(type_id);
+        self.fork_worker_to(source_agent_id, &target_agent_id, oplog_index)
+            .await
+    }
+
+    #[tracing::instrument(level = "info", skip_all, fields(%source_agent_id))]
+    async fn fork_worker_never_live(
+        &self,
+        source_agent_id: &OwnedAgentId,
+        oplog_index: OplogIndex,
+    ) -> anyhow::Result<OwnedAgentId> {
+        let type_id = source_agent_id
+            .agent_id
+            .type_id()
+            .ok_or_else(|| anyhow!("Agent {source_agent_id} has no agent type to fork"))?;
+        let target_agent_id = AgentId::random(type_id);
+        self.fork_worker_to_with_mark(source_agent_id, &target_agent_id, oplog_index, true)
+            .await
+    }
+}
+
+impl TestWorkerExecutor {
+    /// Reads the file at `path` of the agent in `mode` and gives where the read found it.
+    #[tracing::instrument(level = "info", skip_all, fields(%agent_id, path, ?mode))]
+    pub async fn read_file_in_mode(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+        mode: FileReadMode,
+    ) -> anyhow::Result<(FileReadSource, Bytes)> {
         let mut stream = self
             .client
             .clone()
@@ -1458,38 +1500,6 @@ impl TestDsl for TestWorkerExecutor {
         Ok((source, Bytes::from(bytes)))
     }
 
-    #[tracing::instrument(level = "info", skip_all, fields(%source_agent_id))]
-    async fn fork_worker(
-        &self,
-        source_agent_id: &OwnedAgentId,
-        oplog_index: OplogIndex,
-    ) -> anyhow::Result<OwnedAgentId> {
-        let type_id = source_agent_id
-            .agent_id
-            .type_id()
-            .ok_or_else(|| anyhow!("Agent {source_agent_id} has no agent type to fork"))?;
-        let target_agent_id = AgentId::random(type_id);
-        self.fork_worker_to(source_agent_id, &target_agent_id, oplog_index)
-            .await
-    }
-
-    #[tracing::instrument(level = "info", skip_all, fields(%source_agent_id))]
-    async fn fork_worker_never_live(
-        &self,
-        source_agent_id: &OwnedAgentId,
-        oplog_index: OplogIndex,
-    ) -> anyhow::Result<OwnedAgentId> {
-        let type_id = source_agent_id
-            .agent_id
-            .type_id()
-            .ok_or_else(|| anyhow!("Agent {source_agent_id} has no agent type to fork"))?;
-        let target_agent_id = AgentId::random(type_id);
-        self.fork_worker_to_with_mark(source_agent_id, &target_agent_id, oplog_index, true)
-            .await
-    }
-}
-
-impl TestWorkerExecutor {
     /// Deletes the recorded incarnation without looking up its metadata again. This also
     /// permits joining or retrying deletion after its durable state has been removed.
     pub async fn delete_worker_with_fingerprint(
