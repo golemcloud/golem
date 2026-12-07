@@ -175,7 +175,7 @@ golem agent diff <AGENT_A> <AGENT_B> [--cursor <CURSOR>]
 golem invocation diff <INVOCATION_A> <INVOCATION_B> [--cursor <CURSOR>]
 ```
 
-Each call reads one page of the oplog of each operand, and the pages after it where a call on the page ends. Pass the `cursor` of the output back with `--cursor`, with the same operands, to read the next page, until the output has no cursor. A page can have no pairs and still have a cursor while the common part goes on; the first page with pairs shows where the operands part. The diff needs `oplog : read` on both operands; without it on one of them, it shows nothing. In structured formats the output is one `agent.diff` or `invocation.diff` document with `common`, `pairs` and an optional `cursor`.
+Each call reads one page of the oplog of each operand, and at most one more page of each to find the end of an open call. While a call stays open, the page stops at it and the next page goes on looking for its end. A cursor keeps where each operand goes on, so the next page can have another page size, and an operand whose oplog ended stays ended when its agent runs on. Pass the `cursor` of the output back with `--cursor`, with the same operands, to read the next page, until the output has no cursor. A page can have no pairs and still have a cursor while the common part goes on or a call stays open; the first page with pairs shows where the operands part. The diff needs `oplog : read` on both operands; without it on one of them, it shows nothing. In structured formats the output is one `agent.diff` or `invocation.diff` document with `common`, `pairs` and an optional `cursor`.
 
 ```shell
 golem --format json invocation diff <INVOCATION_A> <INVOCATION_B>
