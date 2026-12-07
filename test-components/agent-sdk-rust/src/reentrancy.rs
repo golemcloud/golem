@@ -5,7 +5,8 @@
 use golem_rust::agentic::spawn_local;
 use golem_rust::{
     FromSchema, FromWire, GolemReflectError, IntoSchema, IntoWire, PromiseId, ScheduledTime,
-    WireSchema, agent_definition, agent_implementation, await_promise, create_promise,
+    WireSchema, agent_client, agent_definition, agent_implementation, await_promise,
+    create_promise, read_only,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -65,10 +66,25 @@ pub trait SerialHop {
     /// agent, and returns the outcome of that call back.
     async fn create_callback(&self, name: String) -> String;
 
+    /// Waits for `before`, then awaits `peek_on(<this agent>)` on the `SharedHop` named `via` and
+    /// returns its outcome.
+    async fn peek_via(&self, via: String, before: Option<PromiseId>) -> String;
+
     fn total(&self) -> u64;
+
+    /// The total, as a read-only method whose result the executor may cache.
+    #[read_only]
+    fn peek(&self) -> u64;
 
     /// The outcomes `route` returned, in order.
     fn outcomes(&self) -> Vec<String>;
+}
+
+/// A method-only client of `SerialHop`, whose awaited calls return RPC errors instead of
+/// trapping.
+#[agent_client]
+pub trait SerialHopPeeker {
+    fn peek(&self) -> u64;
 }
 
 #[agent_definition(serial = false)]
@@ -103,6 +119,10 @@ pub trait SharedHop {
     /// Calls `CallbackOnCreate(name, <this agent>)`, whose constructor calls back into this
     /// agent, and returns the outcome of that call back.
     async fn create_callback(&self, name: String) -> String;
+
+    /// Awaits `peek` on the `SerialHop` named `target` and returns `ok:<total>`, or
+    /// `err:<rpc-error>` when the call is refused.
+    async fn peek_on(&self, target: String) -> String;
 
     fn total(&self) -> u64;
 
@@ -351,7 +371,18 @@ impl SerialHop for SerialHopImpl {
         vec![first, second]
     }
 
+    async fn peek_via(&self, via: String, before: Option<PromiseId>) -> String {
+        wait_for(&before).await;
+        SharedHopClient::upsert(via)
+            .peek_on(self.0.name.clone())
+            .await
+    }
+
     fn total(&self) -> u64 {
+        self.0.total.get()
+    }
+
+    fn peek(&self) -> u64 {
         self.0.total.get()
     }
 
@@ -400,6 +431,17 @@ impl SharedHop for SharedHopImpl {
 
     async fn create_callback(&self, name: String) -> String {
         self.0.create_callback(name).await
+    }
+
+    async fn peek_on(&self, target: String) -> String {
+        let peeked = async {
+            let agent_id = SerialHopClient::upsert(target).agent_id().await?;
+            SerialHopPeekerClient::get_by_id(&agent_id)?.peek().await
+        };
+        match peeked.await {
+            Ok(output) => format!("ok:{}", output.value),
+            Err(error) => outcome_of(&error),
+        }
     }
 
     fn total(&self) -> u64 {

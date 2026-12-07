@@ -714,6 +714,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     }
                 }
 
+                // The cache key holds no ancestry, so a pending miss can belong to a caller
+                // outside the call tree that has to wait for this tree's invocation on the
+                // agent. A caller whose tree lists the agent goes through its own admission,
+                // which refuses it with `reentrant-call` when it would wait for its ancestor.
+                if invocation.ancestors().lists(&self.owned_agent_id.agent_id) {
+                    break 'observation;
+                }
+
                 // Coalesce concurrent first-time misses for this key. Only the
                 // first caller spawns the underlying invocation; subsequent
                 // concurrent callers wait on the same pending entry inside
