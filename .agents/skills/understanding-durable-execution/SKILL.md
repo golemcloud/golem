@@ -1948,7 +1948,11 @@ owner leaves by:
   primary record and the epoch records of its levels stay until it stops (memory pressure stops
   a loaded idle agent; the idle-expiry sweep drops only unloaded ones). Test on PostgreSQL with
   S3: `archive_footprint.rs::archived_agents_keep_no_rows_in_postgres`, which counts every row
-  of the key-value, indexed and scheduler schemas.
+  of the key-value, indexed and scheduler schemas. An agent with a wake that is still due is not
+  fully archived: a scheduled invocation is in the oplog, but its `WakeInvocation` row stays in
+  the scheduler storage until its deadline, because nothing else loads an unloaded agent then.
+  The same holds for the other timers of an agent (`Resume`, `ExpireDurableStreamSession`,
+  `DeleteFinishedInvocation`).
 
 Recording a `ShardLost` retirement cancels `owner_retirement_requested`, so every owner write gate
 refuses at once, fences the durable stream producer, and stops the `AgentStatusFlusher` and

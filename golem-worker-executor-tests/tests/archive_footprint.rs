@@ -14,7 +14,9 @@
 
 //! The footprint of archived agents in the primary database: on PostgreSQL with S3 blob storage,
 //! an agent whose whole oplog is in the blob archive, and which the executor's cache dropped,
-//! keeps no row, so the rows do not grow with the number of archived agents.
+//! keeps no row, so the rows do not grow with the number of archived agents. An agent with a wake
+//! that is still due, such as a scheduled invocation whose deadline has not passed, is not fully
+//! archived: it keeps the scheduler row of that wake until the wake fires.
 
 use crate::Tracing;
 use crate::oplog_blob_archive::shared_bucket_s3;
