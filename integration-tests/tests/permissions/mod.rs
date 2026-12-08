@@ -621,7 +621,7 @@ fn is_unknown_agent(error: &anyhow::Error) -> bool {
 #[test]
 #[timeout("8m")]
 #[tracing::instrument]
-async fn file_reads_need_a_filesystem_read_permission_for_the_path(
+async fn file_reads_and_listings_need_a_filesystem_permission_for_the_path(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
@@ -674,6 +674,12 @@ async fn file_reads_need_a_filesystem_read_permission_for_the_path(
         "filesystem({agent_path}) @ {} : read : /logs/**",
         reader.account_email.as_str()
     ));
+    for verb in ["stat", "list"] {
+        logs.push(format!(
+            "filesystem({agent_path}) @ {} : {verb} : /logs/**",
+            reader.account_email.as_str()
+        ));
+    }
     share_permissions(&owner, &reader, "view-oplog-and-logs", logs).await?;
 
     // No filesystem grant reads no file.
@@ -692,6 +698,28 @@ async fn file_reads_need_a_filesystem_read_permission_for_the_path(
         .get_file_contents(&worker, "/secret.txt")
         .await
         .expect_err("a filesystem grant must not read a path outside its pattern");
+    assert!(is_unknown_agent(&outside), "{outside:#}");
+
+    // No filesystem grant lists no directory.
+    let denied = viewer
+        .get_file_system_node(&worker, "/logs")
+        .await
+        .expect_err("a share without a filesystem grant must not list a directory");
+    assert!(is_unknown_agent(&denied), "{denied:#}");
+
+    // A filesystem grant lists only the directories that it names.
+    let listed = reader.get_file_system_node(&worker, "/logs").await?;
+    assert_eq!(
+        listed
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a.txt"]
+    );
+    let outside = reader
+        .get_file_system_node(&worker, "/")
+        .await
+        .expect_err("a filesystem grant must not list a directory outside its pattern");
     assert!(is_unknown_agent(&outside), "{outside:#}");
 
     Ok(())
