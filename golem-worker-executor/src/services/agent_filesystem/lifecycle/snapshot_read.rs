@@ -28,6 +28,7 @@ use golem_common::model::filesystem::{
     FileReadMetadata, FileReadSource, validate_file_read_path,
 };
 use golem_service_base::model::FileReadResponse;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -274,20 +275,17 @@ async fn read_record(
     let record: CaptureRecord = serde_json::from_slice(&bytes)
         .map_err(|error| restore_failure("decode the record of a filesystem snapshot", error))?;
     // A start refuses a record that leaves out a path without a read-only declaration.
-    let declared_read_only = |path: &Path| {
-        record
-            .initial_files
-            .iter()
-            .chain(record.provisioned_files.iter())
-            .any(|file| {
-                Path::new(&file.path.to_rel_string()) == path
-                    && file.permissions == AgentFilePermissions::ReadOnly
-            })
-    };
+    let read_only = record
+        .initial_files
+        .iter()
+        .chain(record.provisioned_files.iter())
+        .filter(|file| file.permissions == AgentFilePermissions::ReadOnly)
+        .map(|file| PathBuf::from(file.path.to_rel_string()))
+        .collect::<HashSet<_>>();
     match record
         .left_out
         .iter()
-        .find(|left_out| !declared_read_only(left_out))
+        .find(|left_out| !read_only.contains(&***left_out))
     {
         Some(path) => Err(restore_failure(
             "check the record of a filesystem snapshot",
