@@ -10,11 +10,11 @@ node test-components/oplog-processor-js/build.mjs ts
 node test-components/oplog-processor-js/build.mjs effect
 ```
 
-Each fixture uses the SDK build output and injects its application JavaScript into the SDK's
-`wasm/oplog_processor_guest.wasm`. They produce `test-components/oplog_processor_ts.wasm` and
-`test-components/oplog_processor_effect.wasm`. Use these files directly as `componentWasm` when
-packaging or deploying a processor component. The normal `agent_guest.wasm` does not export a
-processor, and no agent initialization is needed for these guests.
+Each fixture pre-initializes the SDK's `wasm/oplog_processor_guest.wasm` with its bundled JavaScript.
+This keeps JavaScript startup work outside the server's limited config discovery call. The builds
+produce `test-components/oplog_processor_ts.wasm` and `test-components/oplog_processor_effect.wasm`.
+Use these files directly as `componentWasm` when packaging or deploying a processor component.
+The normal `agent_guest.wasm` does not export a processor.
 
 Set installation parameter `callbackUrl` to the callback endpoint. The optional `settings` override
 is a whole record such as `{ batchLimit: 31, labels: [packaged, audit] }`. Without an override,

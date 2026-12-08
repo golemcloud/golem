@@ -95,7 +95,7 @@ try {
 execFileSync(
   'wasm-rquickjs',
   [
-    'inject-js',
+    'optimize',
     '--input',
     join(sdk, 'wasm/oplog_processor_guest.wasm'),
     '--output',
