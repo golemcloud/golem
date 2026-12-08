@@ -285,7 +285,9 @@ object Guest {
                     toolContext = Some(context)
                     scalaStdout = stdout.toOption.map(new JsToolOutputStream(_))
                     scalaStderr = stderr.toOption.map(new JsToolOutputStream(_))
-                    invoker(path, in, scalaStdin, scalaStdout, scalaStderr, context)
+                    InvocationCancellation.run(context.signal) {
+                      invoker(path, in, scalaStdin, scalaStdout, scalaStderr, context)
+                    }
                 }
             }
         }
@@ -296,7 +298,10 @@ object Guest {
     // A `Left` (declared tool error) is surfaced as a rejection carrying the
     // wire-encoded `tool-error`; a failed Future (user code error) propagates as
     // an unhandled rejection so it becomes a WASM trap.
-    val completed = invoked.transformWith { invocationResult =>
+    val completed = invoked.recover {
+      case error if toolContext.exists(context => CancellationController.isCancellation(context.signal, error)) =>
+        Left(WitToolError.Cancelled)
+    }.transformWith { invocationResult =>
       val encoded = Future
         .fromTry(invocationResult)
         .flatMap {

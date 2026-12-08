@@ -1171,9 +1171,11 @@ oplog_entry! {
         wit_public_type: "invocation-cancel-requested-parameters"
         raw {
             invocation_id: InvocationId,
+            entity_parent_start_index: Option<OplogIndex>,
         }
         public {
             invocation_id: InvocationId,
+            entity_parent_start_index: Option<OplogIndex>,
         }
     },
     /// Internal preparation and protection of an awaited RPC. Public rendering omits the proof

@@ -365,8 +365,9 @@ function isTypedSchemaValue(value: unknown): boolean {
   }
 }
 function isToolError(value: unknown): value is ToolError {
-  if (!implementationObject(value) || typeof value.tag !== 'string' || !hasOwn(value, 'val'))
-    return false;
+  if (!implementationObject(value) || typeof value.tag !== 'string') return false;
+  if (value.tag === 'cancelled') return true;
+  if (!hasOwn(value, 'val')) return false;
   switch (value.tag) {
     case 'invalid-tool-name':
     case 'invalid-input':

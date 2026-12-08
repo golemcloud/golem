@@ -40,12 +40,12 @@ pub use status::{
     DEFAULT_INVOCATION_RESULT_BLOOM_HASHES, DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY,
     DURABLE_STREAM_SESSION_RECENT_CAPACITY, DurableStreamSessionIndex, DurableStreamSessionStatus,
     EntityReplayBoundary, EntityReplayProgress, ExportForkAdmissions, ExportForkReservation,
-    FailedUpdateRecord, InvocationEnd, InvocationOperation, InvocationRequestRef,
-    InvocationResultBloom, InvocationResultMembership, InvocationResultPosition,
-    MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope, OplogProcessorCheckpointState,
-    PendingCardEventRef, PendingUpdateKind, PendingUpdateRef, RpcWaiter, RunningInvocation,
-    RunningInvocations, RunningPhase, SnapshotFiles, SuccessfulUpdateRecord,
-    UsableAutomaticSnapshot,
+    FailedUpdateRecord, InvocationCancelScope, InvocationEnd, InvocationOperation,
+    InvocationRequestRef, InvocationResultBloom, InvocationResultMembership,
+    InvocationResultPosition, MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope,
+    OplogProcessorCheckpointState, PendingCardEventRef, PendingUpdateKind, PendingUpdateRef,
+    RpcWaiter, RunningInvocation, RunningInvocations, RunningPhase, SnapshotFiles,
+    SuccessfulUpdateRecord, UsableAutomaticSnapshot,
 };
 
 #[cfg(test)]

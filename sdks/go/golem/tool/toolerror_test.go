@@ -15,6 +15,7 @@
 package tool
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"github.com/golemcloud/golem/sdks/go/golem"
@@ -62,6 +63,8 @@ func declareLookup(r *toolRegistry, d *definitions) (*Command[Lookup, LookupArgs
 			panic(offline.New(golem.Unit{}))
 		case "boom":
 			panic("something went wrong")
+		case "cancelled":
+			return "", fmt.Errorf("stopped: %w", context.Canceled)
 		}
 		return "found " + in.Name, nil
 	})
@@ -189,6 +192,18 @@ func TestDeclaredErrorTravelsAsCustomErrorWithItsPayload(t *testing.T) {
 	obj, ok := payload.(map[string]any)
 	if !ok || obj["name"] != "missing" {
 		t.Errorf("payload is %v, want the raised record", payload)
+	}
+}
+
+func TestToolCancellationKeepsItsWireKind(t *testing.T) {
+	_, r, d := buildToolFor(t, func(r *toolRegistry, d *definitions) { declareLookup(r, d) })
+	got := invokeLookup(t, d, r, "cancelled")
+	if !got.IsErr() || got.Err().Tag() != types.ToolErrorCancelled {
+		t.Fatal("context cancellation did not produce tool-error.cancelled")
+	}
+	remote := toolCallErrorFromWit("lookup", nil, types.MakeToolRpcErrorRemoteToolError(got.Err()))
+	if remote.Kind != CallCancelled {
+		t.Fatalf("tool cancellation was classified as %v", remote.Kind)
 	}
 }
 

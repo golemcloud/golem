@@ -955,6 +955,10 @@ declare module 'golem:core/types@2.0.0' {
   {
     tag: 'custom-error'
     val: CustomToolError
+  } |
+  /** The body cooperatively ended after its own committed cancellation request. */
+  {
+    tag: 'cancelled'
   };
   export type ToolRpcError =
   {

@@ -9,45 +9,51 @@
 use super::support::{
     CALLER_AGENT_TYPE, ENTITY_INVOKE_FN, PROBE_TOOL, ProbeChain, ProbeEffectServer, QUIET_WINDOW,
     agent_type_owner, assert_one_terminal_before_finished, chain_occurrences_mut,
-    wait_for_completed_entity_terminal,
+    wait_for_completed_entity_terminal, wait_for_promise_checkpoint_to_await,
 };
 use super::*;
 use golem_common::model::oplog::PublicEntityCallMode;
 use golem_test_framework::dsl::assert_pending_for;
 use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
-use golem_worker_executor_test_utils::{CrashCheckpoint, EntityReconstructionBodyGateHandle};
+use golem_worker_executor_test_utils::{
+    CrashCheckpoint, EntityReconstructionBodyGateHandle, PromiseCheckpoint,
+};
 use std::fmt::Debug;
 use std::pin::Pin;
 use test_r::test;
 use tokio::sync::mpsc::error::TryRecvError;
 
-/// The race middleware that cancels its loser and detaches an observer child.
+/// The race middleware that requests its loser's cancellation and detaches an observer child.
 const RACE_MIDDLEWARE: &str = "streaming-race-settlement";
 
-/// The checkpoints of the race once the loser is cancelled and its completion gate is entered.
+/// The checkpoints of the race once the loser's cancellation is requested and its completion
+/// gate is entered.
 struct RaceAdmission {
-    /// Holds the cancelled loser's body at its checkpoint.
-    cancelled: CrashCheckpoint,
+    /// The promise that the loser's body awaits until it observes the cancellation request.
+    cancelled: PromiseCheckpoint,
     /// Holds the detached observer child.
     detached: CrashCheckpoint,
     /// The `Start` of the cancelled loser leaf.
     cancelled_start: OplogIndex,
 }
 
-/// Admits the loser leaf, gates its body completion on its own `Start`, releases the
-/// cancellation, and waits until the detached observer child arrives.
+/// Admits the loser leaf once its body awaits a promise, gates its body completion on its own
+/// `Start`, releases the cancellation request, and waits until the detached observer child
+/// arrives.
 async fn admit_and_cancel_loser<F: Future<Output = R>, R: Debug>(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
     checkpoints: &mut CrashCheckpointServer,
     promises: &mut PromiseCheckpointServer,
+    provider_promises: &mut PromiseCheckpointServer,
     loser_completion: &mut EntityReconstructionBodyGateHandle,
     mut invocation: Pin<&mut F>,
 ) -> anyhow::Result<RaceAdmission> {
     let cancelled = tokio::select! {
         result = invocation.as_mut() => panic!("race settled before loser admission: {result:?}"),
-        arrival = checkpoints.reach("middleware-race-cancelled") => arrival?,
+        arrival = provider_promises.reach("middleware-race-cancelled") => arrival?,
     };
+    wait_for_promise_checkpoint_to_await(executor, &worker_id.agent_id, &cancelled).await?;
     let cancel_ready = promises.reach("middleware-race-cancel-ready").await?;
     // The promise holds the middleware before cancellation and before either later sibling
     // is admitted, so this is the cancelled leaf's durable identity.
@@ -81,7 +87,7 @@ async fn admit_and_cancel_loser<F: Future<Output = R>, R: Debug>(
 /// Waits until all three leaves are admitted, the middleware and a successful sibling have
 /// ended, and the sibling holds no tool operation, then commits the oplog. This flushes the
 /// other terminals before the loser is released, so their commits cannot incidentally make its
-/// later cancellation visible to the public oplog reader.
+/// later `End` visible to the public oplog reader.
 async fn wait_for_sibling_and_middleware_settlement(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
@@ -129,22 +135,22 @@ async fn wait_for_sibling_and_middleware_settlement(
     .await?
 }
 
-/// Waits until the loser's `Cancelled` terminal is in the public oplog.
-async fn wait_for_loser_cancelled(
+/// Waits until the loser's cooperative `End` is in the public oplog.
+async fn wait_for_loser_end(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
     cancelled_start: OplogIndex,
 ) -> anyhow::Result<()> {
-    let what = "loser Cancelled terminal";
+    let what = "cooperative loser End";
     within(
         SETTLE_TIMEOUT,
         what,
         spin_until(SETTLE_TIMEOUT, what, || async {
-            // Cancellation can remain buffered while the detached child holds the owner open.
+            // The loser's End can remain buffered while the detached child holds the owner open.
             executor.commit_oplog(&worker_id.agent_id).await?;
             let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-            if oplog.call(cancelled_start).cancellations.is_empty() {
-                Ok(Err("no Cancelled yet".to_string()))
+            if oplog.call(cancelled_start).ends.is_empty() {
+                Ok(Err("no End yet".to_string()))
             } else {
                 Ok(Ok(()))
             }
@@ -153,9 +159,10 @@ async fn wait_for_loser_cancelled(
     .await?
 }
 
-/// Every admitted sibling settles once before the race finishes, and exactly one of them is
-/// cancelled; the middleware settles once too.
-fn assert_race_terminals(oplog: &[PublicOplogEntryWithIndex]) {
+/// Every admitted sibling settles once before the race finishes and none is aborted; the loser
+/// receives one cancellation request, observes it once, and returns its successful result. The
+/// middleware settles once too.
+fn assert_race_terminals(oplog: &[PublicOplogEntryWithIndex], cancelled_start: OplogIndex) {
     let leaf_starts = oplog
         .entity_starts(PublicAgentEntityKind::Tool, PROBE_TOOL)
         .into_iter()
@@ -170,8 +177,40 @@ fn assert_race_terminals(oplog: &[PublicOplogEntryWithIndex]) {
         .calls(Calls::entity(PublicAgentEntityKind::Tool, PROBE_TOOL))
         .each_has(Terminals::at_least(1))
         .calls(Calls::entity(PublicAgentEntityKind::Tool, PROBE_TOOL))
-        .total(Terminals::exactly(1).cancelled_only())
+        .total(Terminals::none().cancelled_only())
         .check();
+    assert_eq!(
+        oplog
+            .iter()
+            .filter(|entry| matches!(&entry.entry,
+                PublicOplogEntry::InvocationCancelRequested(request)
+                    if request.entity_parent_start_index == Some(cancelled_start)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        oplog
+            .iter()
+            .filter(|entry| matches!((&entry.entry, &entry.attribution),
+                (PublicOplogEntry::InvocationCancelDelivered(_),
+                    PublicOplogEntryAttribution::Entity(entity))
+                    if entity.invocation.start_index == cancelled_start))
+            .count(),
+        1
+    );
+    let loser = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::End(end) if end.start_index == cancelled_start => Some(end),
+            _ => None,
+        })
+        .expect("the loser returned after observing cancellation");
+    let terminal =
+        PublicToolOperationTerminal::from_value(loser.response.as_ref().unwrap().value()).unwrap();
+    assert!(
+        terminal.result.is_ok(),
+        "an infallible handler can preserve its successful return: {terminal:?}"
+    );
     let finished = oplog
         .last_index_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
         .expect("race invocation finished");
@@ -187,7 +226,7 @@ fn assert_race_terminals(oplog: &[PublicOplogEntryWithIndex]) {
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
-async fn middleware_race_cancels_loser_drops_observer_and_settles_all_siblings(
+async fn middleware_race_requests_loser_cancellation_drops_observer_and_settles_all_siblings(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
@@ -208,6 +247,7 @@ async fn middleware_race_cancels_loser_drops_observer_and_settles_all_siblings(
     let caller_component = &chain.fixture.caller;
     let mut checkpoints = CrashCheckpointServer::start().await?;
     let mut promises = PromiseCheckpointServer::start().await?;
+    let mut provider_promises = PromiseCheckpointServer::start().await?;
     let agent_id = agent_key!(CALLER_AGENT_TYPE, "middleware-race-settlement");
     let worker_id = executor
         .start_agent_with(
@@ -217,6 +257,7 @@ async fn middleware_race_cancels_loser_drops_observer_and_settles_all_siblings(
                 .agent_env("")
                 .into_iter()
                 .chain(promises.agent_env("MIDDLEWARE"))
+                .chain(provider_promises.agent_env("PROVIDER"))
                 .collect::<HashMap<_, _>>(),
             Vec::new(),
         )
@@ -240,13 +281,14 @@ async fn middleware_race_cancels_loser_drops_observer_and_settles_all_siblings(
         &worker_id,
         &mut checkpoints,
         &mut promises,
+        &mut provider_promises,
         &mut loser_completion,
         invocation.as_mut(),
     )
     .await?;
     wait_for_sibling_and_middleware_settlement(executor, &worker_id, cancelled_start).await?;
     loser_completion.release();
-    wait_for_loser_cancelled(executor, &worker_id, cancelled_start).await?;
+    wait_for_loser_end(executor, &worker_id, cancelled_start).await?;
     drop(cancelled);
 
     // The detached observer child keeps the parent open until it is released.
@@ -261,7 +303,7 @@ async fn middleware_race_cancels_loser_drops_observer_and_settles_all_siblings(
     assert_eq!(result, "race-winner[leaf(race-sibling(asymmetric-17))]");
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    assert_race_terminals(&oplog);
+    assert_race_terminals(&oplog, cancelled_start);
     drop(checkpoints);
     drop(promises);
     Ok(())

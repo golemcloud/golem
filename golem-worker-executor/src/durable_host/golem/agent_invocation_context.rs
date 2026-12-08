@@ -59,7 +59,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 
     async fn is_cancel_requested(&mut self) -> anyhow::Result<bool> {
         DurabilityHost::observe_function_call(self, "golem_agent", "is_cancel_requested");
-        let Some(invocation_id) = self.own_invocation_id() else {
+        let Some(scope) = self.cancel_scope() else {
             return Ok(false);
         };
         let handle = DurableCallSession::<GolemAgentIsCancelRequested, NotCancellable>::start(
@@ -75,7 +75,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                         .public_state
                         .worker()
                         .cancel_requests()
-                        .is_requested(&invocation_id),
+                        .is_requested(&scope),
                 })
             })
             .await?;
@@ -88,7 +88,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         let ctx = host.get();
         DurabilityHost::observe_function_call(ctx, "golem_agent", "cancel_requested");
         let delivered = ctx
-            .own_invocation_id()
+            .cancel_scope()
             .and(ctx.state.invocation_state().cancel_delivery.as_ref())
             .map(|delivery| {
                 let delivered: DeliveredFuture = Box::pin(delivery.delivered());
@@ -100,13 +100,13 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
-    /// The invocation whose cancel request the guest code of this Store observes. An entity
-    /// Store observes none: its body does not receive the enclosing invocation's request.
-    fn own_invocation_id(&self) -> Option<golem_common::model::InvocationId> {
-        if self.entity_invocation_scope.is_some() {
-            return None;
-        }
-        self.current_invocation_id().map(|id| id.id())
+    /// Entity bodies keep the enclosing invocation ID but observe only their own request.
+    pub(crate) fn cancel_scope(&self) -> Option<golem_common::model::InvocationCancelScope> {
+        self.current_invocation_id()
+            .map(|id| golem_common::model::InvocationCancelScope {
+                invocation_id: id.id(),
+                entity_parent_start_index: self.entity_parent_start_index(),
+            })
     }
 }
 

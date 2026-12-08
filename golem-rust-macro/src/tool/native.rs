@@ -383,6 +383,16 @@ fn synthesize_native_invoke(
         }
         let (ok, err) = super::definition::split_result(&command.output);
         let encode = if err.is_some() {
+            let call = quote! {
+                {
+                    let __result = #call;
+                    use golem_native_tool::CancelledResult as _;
+                    if (&&golem_native_tool::CancelProbe(&__result)).reports_cancellation() {
+                        return Ok(Err(golem_native_tool::NativeToolRpcError::Cancelled));
+                    }
+                    __result
+                }
+            };
             if ok.is_some() {
                 quote! { match #call { Ok(value) => golem_native_tool::encode_result(&value).map(|value| golem_native_tool::NativeToolStructuredResult { result: Some(value) }), Err(error) => match golem_native_tool::agentic::ToolErrorSchema::to_error_payload_value(&error) { Ok((name, payload)) => Err(golem_native_tool::NativeToolRpcError::Custom { name, payload }), Err(error) => Err(golem_native_tool::NativeToolRpcError::InvalidResult(error)) } } }
             } else {

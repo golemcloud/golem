@@ -158,7 +158,7 @@ export function encodeToolInvokeError<Errors>(
     return { tag: 'constraint-violation', val: error.cause.val };
   }
   if (error.cause.tag === 'cancelled') {
-    return { tag: 'constraint-violation', val: 'underlying invocation was cancelled' };
+    return { tag: 'cancelled' };
   }
   if (error.cause.tag === 'resource-exhausted') {
     return { tag: 'constraint-violation', val: error.cause.val };
@@ -1054,6 +1054,7 @@ function presentedOutcomeOutput(
 
 function isWireToolError(value: unknown): value is WireToolError {
   if (!isObject(value) || typeof value.tag !== 'string') return false;
+  if (value.tag === 'cancelled') return true;
   if (value.tag === 'custom-error') return true;
   if (!hasOwn(value, 'val')) return false;
   switch (value.tag) {
@@ -1168,6 +1169,6 @@ function preflightTypedSchemaValue(value: WireTypedSchemaValue, drainOnFailure =
 }
 
 function errorMessage(error: unknown): string {
-  if (isWireToolError(error) && typeof error.val === 'string') return error.val;
+  if (isWireToolError(error) && 'val' in error && typeof error.val === 'string') return error.val;
   return error instanceof Error ? error.message : String(error);
 }
