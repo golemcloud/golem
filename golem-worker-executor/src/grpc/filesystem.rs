@@ -116,15 +116,16 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         }
     }
 
-    /// Reads the file of an unloaded or failed agent in `mode` without a start: from the
-    /// filesystem snapshot that a start restores now, which is not the agent's live files. A read
-    /// in `NewestSnapshot` mode does this for an agent that can run, and a read in either mode for
-    /// an agent that failed or exited, which gives `FilesNotReconstructible` without a snapshot.
-    /// `None` leaves the read to the live files, which a start loads: the agent is starting, it is
-    /// loaded and has not failed, it is ephemeral or reserved, it can run and has no snapshot to
-    /// read, or it is never-live, which the start refuses. A failed agent can stay loaded, but its instance refuses all work. As a start does,
-    /// the read skips a periodic record whose snapshot the store cannot restore and selects again;
-    /// the skip holds for this read only.
+    /// Reads the file of an unloaded or failed agent in `mode` without a start: from the filesystem
+    /// snapshot that a start restores now, which is not the agent's live files. A read in
+    /// `NewestSnapshot` mode does this for an agent that can run, and a read in either mode for an
+    /// agent that failed or exited, which gives `FilesNotReconstructible` without a snapshot. A
+    /// failed or exited ephemeral agent always gives `FilesNotReconstructible`. `None` leaves the
+    /// read to the live files, which a start loads: the agent is starting, it is loaded and has not
+    /// failed, it is reserved, it is ephemeral and has not failed, it can run and has no snapshot
+    /// to read, or it is never-live, which the start refuses. A failed agent can stay loaded, but
+    /// its instance refuses all work. As a start does, the read skips a periodic record whose
+    /// snapshot the store cannot restore and selects again; the skip holds for this read only.
     async fn read_file_without_start(
         &self,
         request: &GetFileContentsRequest,
@@ -163,10 +164,16 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 metadata.canonical_key.as_deref(),
             )?;
         }
-        if metadata.agent_mode == AgentMode::Ephemeral {
-            return Ok(None);
-        }
         let worker = Worker::get_exact_existing_suspended(self, &owned_agent_id).await?;
+        if metadata.agent_mode == AgentMode::Ephemeral {
+            // An ephemeral agent does not start from a snapshot, and a failed one never runs again.
+            let status =
+                Self::not_found_if_deleting(&worker, worker.try_get_last_known_status().await)
+                    .await?;
+            return Ok(
+                has_failed(status.status).then_some(Err(FileReadError::FilesNotReconstructible))
+            );
+        }
         Self::not_found_if_deleting(
             &worker,
             worker

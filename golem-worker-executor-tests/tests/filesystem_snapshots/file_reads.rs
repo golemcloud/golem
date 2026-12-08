@@ -20,6 +20,8 @@ use super::*;
 use golem_common::model::AgentStatus;
 use golem_common::model::RetryConfig;
 use golem_common::model::filesystem::{FileReadHead, FileReadMode, FileReadSource};
+use golem_schema::model::CardId as SchemaCardId;
+use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -35,6 +37,10 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("snapshot_sqlite_effect")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("host_api_tests")]
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
@@ -627,4 +633,78 @@ async fn a_read_after_a_manual_update_gives_the_saved_files_and_not_the_target_r
         Ok(())
     })
     .await
+}
+
+/// A failed ephemeral agent takes no snapshots, so it has no readable files in either mode: while
+/// its failed instance stays resident, and after a restart of the executor reconstructs it.
+#[test]
+#[timeout("4m")]
+async fn a_failed_ephemeral_agent_has_no_readable_files(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        failing_without_retries(TestExecutorOverrides::default()),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let key = agent_key!("EphemeralScopeCardAgent", "failed-ephemeral");
+    let idempotency_key = IdempotencyKey::fresh();
+    let agent = crate::agent::ephemeral_agent_id(
+        &executor,
+        component.environment_id,
+        &key,
+        &idempotency_key,
+        "revoke_card_by_id",
+    );
+    // The agent holds no such card, so the method panics.
+    let failed = executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &key,
+            &idempotency_key,
+            "revoke_card_by_id",
+            data_value!(SchemaCardId::from(uuid::Uuid::new_v4())),
+        )
+        .await;
+    anyhow::ensure!(failed.is_err(), "the failing invocation gave {failed:?}");
+    executor
+        .wait_for_status(&agent, AgentStatus::Failed, FAILURE_TIMEOUT)
+        .await?;
+
+    let assert_not_reconstructible = |executor: &TestWorkerExecutor, phase: &'static str| {
+        let executor = executor.clone();
+        let agent = agent.clone();
+        async move {
+            for latest in [false, true] {
+                let error = executor
+                    .read_file(&agent, "/a.txt", latest)
+                    .await
+                    .expect_err("a failed ephemeral agent has no readable files");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("FILE_READ_ERROR_FILES_NOT_RECONSTRUCTIBLE"),
+                    "{phase}, latest: {latest}: {error:#}"
+                );
+            }
+            anyhow::Ok(())
+        }
+    };
+    assert_not_reconstructible(&executor, "resident").await?;
+    let executor = executor.restart(Teardown::Release).await?;
+    assert_not_reconstructible(&executor, "after a restart").await?;
+    assert_eq!(
+        executor.get_worker_metadata(&agent).await?.status,
+        AgentStatus::Failed
+    );
+    Ok(())
 }

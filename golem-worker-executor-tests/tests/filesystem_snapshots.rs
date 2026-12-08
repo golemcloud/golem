@@ -71,6 +71,10 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(
+    #[tagged_as("host_api_tests")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
     #[tagged_as("agent_sdk_moonbit")]
     PrecompiledComponent
 );
