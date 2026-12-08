@@ -131,6 +131,16 @@
       "options": {
         "session": true
       }
+    },
+    {
+      "name": "session: exec redirections stay from one line to the next",
+      "script": "exec 3>/tmp/s.log\necho hi >&3\nexec 3>&-\ncat /tmp/s.log\nexec 4>&1 >/tmp/o\necho into\nexec 1>&4 4>&-\ncat /tmp/o\nexec 4>&1 1>&-\necho lost\nexec 1>&4 4>&-\necho back\nexec 5</tmp/s.log\nread -r l <&5; echo \"read $l\"\nexec 6>&2 2>&1\nls /nosuch\nexec 2>&6 6>&-\necho restored >&2\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
     }
   ]
 }

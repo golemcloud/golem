@@ -158,13 +158,20 @@ impl SessionOutput for CallOutput {
     }
 }
 
-/// Copies the call's `stdin` into the session's input; its end, however it ends, ends the input.
+/// Copies the call's `stdin` into the session's input. Its clean end ends the input; a failure
+/// hangs it up, as a terminal that goes away.
 #[cfg(target_arch = "wasm32")]
 async fn pump(mut stdin: InputStream, input: SessionInput) {
-    while let Some(Ok(chunk)) = stdin.next().await {
-        input.push(&chunk);
+    loop {
+        match stdin.next().await {
+            Some(Ok(chunk)) => input.push(&chunk),
+            Some(Err(failure)) => {
+                log::warn!("session stdin failed: {failure:?}");
+                return input.hang_up();
+            }
+            None => return input.end(),
+        }
     }
-    input.end();
 }
 
 pub async fn run_session(

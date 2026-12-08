@@ -77,7 +77,17 @@ pub struct Session {
     input: Option<SessionInput>,
     /// Whether the last line of an interactive session ended its shell.
     ended: bool,
+    /// The streams an interactive session's descriptors 1 and 2 point at. The session points its
+    /// descriptors 0–2 once, so the `exec` redirections of one line stay for the next.
+    line_output: Option<LineOutput>,
 }
+
+/// Where a run's standard output and standard error go: a call's output is collected here and
+/// returned when the run ends.
+#[cfg(not(target_arch = "wasm32"))]
+type LineOutput = (std::fs::File, std::fs::File);
+#[cfg(target_arch = "wasm32")]
+type LineOutput = (Buffer, Buffer);
 
 /// Where an interactive session writes its prompts and its commands' output.
 #[allow(
@@ -166,6 +176,7 @@ impl Session {
             stop_request: None,
             input: None,
             ended: false,
+            line_output: None,
         };
         session.set_identity()?;
         session.enable_stateless_mode();
@@ -518,7 +529,8 @@ impl Session {
             .write_all(stateless::diagnostic("bash", lines).as_bytes());
     }
 
-    /// Point the shell's own descriptors 0–2 at this run's streams.
+    /// Point the shell's own descriptors 0–2 at this run's streams. A call does this for each
+    /// run; an interactive session does it once (see [`Self::line_output`]).
     ///
     /// They go in the shell's open files, not in the run's `ExecutionParameters`: a command
     /// looks up a descriptor in its parameters before the shell's table, and `exec 2>&1`
@@ -539,27 +551,38 @@ impl Session {
     async fn execute_program(&mut self, script: &str, here_document_warnings: &str) -> LineResult {
         use std::io::{Read, Seek, SeekFrom};
         let captured = async {
-            let mut stdout = tempfile::tempfile()?;
-            let mut stderr = tempfile::tempfile()?;
-            let stdin = match &self.input {
-                Some(input) => input.open_file(),
-                None => OpenFile::from(tempfile::tempfile()?),
+            let (mut stdout, mut stderr) = match &self.line_output {
+                Some((stdout, stderr)) => (stdout.try_clone()?, stderr.try_clone()?),
+                None => {
+                    let stdout = tempfile::tempfile()?;
+                    let stderr = tempfile::tempfile()?;
+                    let stdin = match &self.input {
+                        Some(input) => input.open_file(),
+                        None => OpenFile::from(tempfile::tempfile()?),
+                    };
+                    self.install_stdio(
+                        stdin,
+                        OpenFile::from(stdout.try_clone()?),
+                        OpenFile::from(stderr.try_clone()?),
+                    );
+                    if self.input.is_some() {
+                        self.line_output = Some((stdout.try_clone()?, stderr.try_clone()?));
+                    }
+                    (stdout, stderr)
+                }
             };
             let mut params = self.shell.default_exec_params();
             params.set_context(self.commands.clone());
-            self.install_stdio(
-                stdin,
-                OpenFile::from(stdout.try_clone()?),
-                OpenFile::from(stderr.try_clone()?),
-            );
             let result = self.evaluate(script, here_document_warnings, &params).await;
             drop(params);
-            stdout.seek(SeekFrom::Start(0))?;
-            stderr.seek(SeekFrom::Start(0))?;
             let mut out = Vec::new();
             let mut err = Vec::new();
-            stdout.read_to_end(&mut out)?;
-            stderr.read_to_end(&mut err)?;
+            for (file, bytes) in [(&mut stdout, &mut out), (&mut stderr, &mut err)] {
+                file.seek(SeekFrom::Start(0))?;
+                file.read_to_end(bytes)?;
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
+            }
             Ok::<_, std::io::Error>((result, out, err))
         }
         .await;
@@ -571,20 +594,28 @@ impl Session {
 
     #[cfg(target_arch = "wasm32")]
     async fn execute_program(&mut self, script: &str, here_document_warnings: &str) -> LineResult {
-        let stdout = Buffer::default();
-        let stderr = Buffer::default();
+        let (stdout, stderr) = match &self.line_output {
+            Some(output) => output.clone(),
+            None => {
+                let output = (Buffer::default(), Buffer::default());
+                // A script reads empty input; a session's command reads the session's input.
+                let stdin = self.input.as_ref().map_or_else(
+                    || brush_core::openfiles::from_bytes(Vec::new()),
+                    SessionInput::open_file,
+                );
+                self.install_stdio(
+                    stdin,
+                    OpenFile::Stream(Box::new(output.0.clone())),
+                    OpenFile::Stream(Box::new(output.1.clone())),
+                );
+                if self.input.is_some() {
+                    self.line_output = Some(output.clone());
+                }
+                output
+            }
+        };
         let mut params = self.shell.default_exec_params();
         params.set_context(self.commands.clone());
-        // A script reads empty input; a session's command reads the session's input.
-        let stdin = self.input.as_ref().map_or_else(
-            || brush_core::openfiles::from_bytes(Vec::new()),
-            SessionInput::open_file,
-        );
-        self.install_stdio(
-            stdin,
-            OpenFile::Stream(Box::new(stdout.clone())),
-            OpenFile::Stream(Box::new(stderr.clone())),
-        );
         // The script runs as process `$$`, so `kill $$` reaches it. Its background jobs run in
         // the call's job scope, apart from it: a job outlives the subshell, stage or child shell
         // that started it, and a signal that ends the script leaves its jobs to be stopped below.
@@ -649,8 +680,11 @@ impl Session {
             None => result,
         };
         // The shell's descriptors close as it exits, so an output process substitution it made
-        // one of them (`exec > >(tee log)`) sees the end of its input and finishes.
-        self.shell.replace_open_files(std::iter::empty());
+        // one of them (`exec > >(tee log)`) sees the end of its input and finishes. An
+        // interactive session keeps them from one line to the next until its shell exits.
+        if self.input.is_none() || self.ended {
+            self.shell.replace_open_files(std::iter::empty());
+        }
         let notes = self.stop_leftover_jobs().await;
         jobs.cancel_and_join().await;
         drop(params);

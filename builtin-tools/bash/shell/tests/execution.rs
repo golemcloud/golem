@@ -1053,6 +1053,52 @@ fn an_error_ends_its_command_but_set_e_ends_the_session() {
 }
 
 #[test]
+fn exec_redirections_stay_from_one_line_to_the_next() {
+    run(async {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path().display().to_string();
+        let (stdout, stderr, status) = interact(
+            &keyed("k"),
+            &dir,
+            "exec 3>log\necho hi >&3\ncat log\nexec 4>&1 >/dev/null\necho hidden\nexec 1>&4 4>&-\n\
+             echo back\n",
+        )
+        .await;
+        let prompt = format!("k:{dir}$ ");
+        assert_eq!(
+            stdout,
+            format!("{}hi\n{}back\n{prompt}", prompt.repeat(3), prompt.repeat(4))
+        );
+        assert_eq!(stderr, "exit\n");
+        assert_eq!(status, 0);
+    });
+}
+
+#[test]
+fn a_failed_input_ends_the_session_as_a_hang_up() {
+    run(async {
+        let mut shell = Session::new_interactive().await.unwrap();
+        shell.set_working_dir("/").unwrap();
+        let input = SessionInput::default();
+        input.push(b"trap 'echo bye $?' EXIT\n(exit 7)\n");
+        input.hang_up();
+        let mut transcript = Transcript::default();
+        let status = shell.interact(input, &keyed("k"), &mut transcript).await;
+        assert_eq!(
+            String::from_utf8(transcript.stdout).unwrap(),
+            "k:/$ k:/$ k:/$ bye 7\n",
+            "the EXIT trap runs with the last status"
+        );
+        assert_eq!(
+            String::from_utf8(transcript.stderr).unwrap(),
+            "",
+            "bash writes no `exit` on a hang-up"
+        );
+        assert_eq!(status, 129);
+    });
+}
+
+#[test]
 fn a_command_reads_the_input_that_follows_it() {
     run(async {
         let (stdout, stderr, _) =

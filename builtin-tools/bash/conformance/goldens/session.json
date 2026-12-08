@@ -90,6 +90,16 @@
     "text": "before\n"
    }
   },
+  "session: exec redirections stay from one line to the next": {
+   "script": "12b9c6d6178e5d2f",
+   "status": 0,
+   "stderr": {
+    "text": "bash: echo: write error: Bad file descriptor\nrestored\nexit\n"
+   },
+   "stdout": {
+    "text": "hi\ninto\nback\nread hi\nls: cannot access '/nosuch': No such file or directory\n"
+   }
+  },
   "session: exit ends it with its status and runs the EXIT trap": {
    "script": "a3790d8bd4aac468",
    "status": 3,

@@ -10,6 +10,9 @@ use brush_core::{
 
 use super::{AgentIdentity, Session, SessionInput, SessionOutput, prompt, stateless};
 
+/// The status of a session whose input hung up: a shell that SIGHUP ended.
+const HUNG_UP: u8 = 128 + 1;
+
 /// The `exit` builtin as Brush runs it.
 static EXIT: LazyLock<CommandExecuteFunc<brush_core::extensions::DefaultShellExtensions>> =
     LazyLock::new(|| {
@@ -39,7 +42,8 @@ impl Session {
     /// command (with the continuation prompt for each further line it needs), runs it, and writes
     /// its output. The command that runs reads what follows it on `input`. At the end of the
     /// input the shell exits with the last command's status, after `exit` on stderr, as bash
-    /// does. Returns the status the shell exits with.
+    /// does; when the input hung up, it exits as bash does on SIGHUP. Returns the status the
+    /// shell exits with.
     pub async fn interact(
         &mut self,
         input: SessionInput,
@@ -80,12 +84,17 @@ impl Session {
                 }
             }
             if at_end {
-                output.stderr(b"exit\n".to_vec()).await;
+                // A hang-up ends bash -i without `exit` on stderr: it runs the EXIT trap and dies
+                // of SIGHUP.
+                let hung_up = input.hung_up();
+                if !hung_up {
+                    output.stderr(b"exit\n".to_vec()).await;
+                }
                 self.ended = true;
                 let result = self.run("").await;
                 output.stdout(result.stdout).await;
                 output.stderr(result.stderr).await;
-                return result.exit_code;
+                return if hung_up { HUNG_UP } else { result.exit_code };
             }
         }
     }
