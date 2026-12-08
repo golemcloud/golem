@@ -491,42 +491,27 @@ describe('snapshot — typed state', () => {
     }
   });
 
-  it('refuses at registration a state with a marker and an option of an option outside a field', () => {
-    const name = 'PrincipalSnapshotNestedOptionList';
-    defineAgent({
-      name,
-      id: { name: z.string() },
-      snapshotting: {
-        state: z.object({
-          creator: s.principalRef(),
-          notes: z.array(z.string().nullable().optional()),
-        }),
-      },
-      methods: { check: method({ input: {}, returns: z.void() }) },
-    });
-    expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
-      expect.stringContaining('an option of an option at state.notes'),
-    ]);
-  });
-
-  it('restores a PrincipalRef inside a plain union member', async () => {
+  it('restores a PrincipalRef inside a tagged union member', async () => {
     const creator = new PrincipalRef('https://login.example/', 'Subject-1');
-    const name = 'PrincipalSnapshotPlainUnion';
+    const name = 'PrincipalSnapshotTaggedUnion';
     let seen: unknown;
     defineAgent({
       name,
       id: { name: z.string() },
       snapshotting: {
         state: z.object({
-          owner: z.union([z.object({ creator: s.principalRef() }), z.string()]),
+          owner: z.union([
+            z.object({ kind: z.literal('person'), creator: s.principalRef() }),
+            z.object({ kind: z.literal('team'), team: z.string() }),
+          ]),
         }),
       },
       methods: { check: method({ input: {}, returns: z.void() }) },
     }).implement({
-      init: () => ({ owner: { creator } }),
+      init: () => ({ owner: { kind: 'person' as const, creator } }),
       methods: {
         check() {
-          seen = typeof this.owner === 'string' ? this.owner : this.owner.creator;
+          seen = 'creator' in this.owner ? this.owner.creator : undefined;
         },
       },
     });
@@ -537,37 +522,22 @@ describe('snapshot — typed state', () => {
     expect((seen as PrincipalRef).equals(creator)).toBe(true);
   });
 
-  it('saves a negative zero and maps keyed by objects or PrincipalRef values next to a marker', async () => {
+  it('saves a negative zero next to a marker', async () => {
     const creator = new PrincipalRef('https://login.example/', 'Subject-1');
-    const approver = new PrincipalRef('https://other.example/', 'Subject-2');
-    const name = 'PrincipalSnapshotMapKeys';
-    let seen: { n: number; byObject: Map<{ k: string }, number>; votes: Map<PrincipalRef, number> };
+    const name = 'PrincipalSnapshotNegativeZero';
+    let seen: { n: number; creator: PrincipalRef } | undefined;
     defineAgent({
       name,
       id: { name: z.string() },
       snapshotting: {
-        state: z.object({
-          n: z.number(),
-          byObject: z.map(z.object({ k: z.string() }), z.number()),
-          votes: z.map(s.principalRef() as unknown as z.ZodType<PrincipalRef>, z.number()),
-        }),
+        state: z.object({ n: z.number(), creator: s.principalRef() }),
       },
       methods: { check: method({ input: {}, returns: z.void() }) },
     }).implement({
-      init: () => ({
-        n: Math.round(-0.4),
-        byObject: new Map([
-          [{ k: 'a' }, 1],
-          [{ k: 'b' }, 2],
-        ]),
-        votes: new Map([
-          [creator, 3],
-          [approver, 4],
-        ]),
-      }),
+      init: () => ({ n: Math.round(-0.4), creator }),
       methods: {
         check() {
-          seen = { n: this.n, byObject: this.byObject, votes: this.votes };
+          seen = { n: this.n, creator: this.creator };
         },
       },
     });
@@ -575,42 +545,10 @@ describe('snapshot — typed state', () => {
     const restored = await restore(name, snapshot.data);
     await restored.invoke('check', schemaValueToWit(v.record([])), anonymousContext);
     expect(seen!.n).toBe(0);
-    expect([...seen!.byObject]).toEqual([
-      [{ k: 'a' }, 1],
-      [{ k: 'b' }, 2],
-    ]);
-    const votes = [...seen!.votes];
-    expect(votes.map(([, count]) => count)).toEqual([3, 4]);
-    expect(votes[0][0]).toBeInstanceOf(PrincipalRef);
-    expect(votes[0][0].equals(creator)).toBe(true);
-    expect(votes[1][0].equals(approver)).toBe(true);
+    expect(seen!.creator.equals(creator)).toBe(true);
   });
 
-  it('refuses at save a state with a marker whose map key loses a key at restore', async () => {
-    const name = 'PrincipalSnapshotChangedMapKey';
-    defineAgent({
-      name,
-      id: { name: z.string() },
-      snapshotting: {
-        state: z.object({
-          creator: s.principalRef(),
-          byObject: z.map(z.object({ k: z.string() }), z.number()),
-        }),
-      },
-      methods: { check: method({ input: {}, returns: z.void() }) },
-    }).implement({
-      init: () => ({
-        creator: new PrincipalRef('https://login.example/', 'Subject-1'),
-        byObject: new Map([[{ k: 'a', extra: 1 } as { k: string }, 1]]),
-      }),
-      methods: { check() {} },
-    });
-    await expect((await initiate(name)).saveSnapshot()).rejects.toContain(
-      'the restored state differs at byObject.0.key.extra',
-    );
-  });
-
-  it('returns the member of a tagged plain union that the method chose', async () => {
+  it('returns the member of a tagged union that the method chose', async () => {
     const creator = new PrincipalRef('https://login.example/', 'Subject-1');
     const name = 'PrincipalTaggedUnionResult';
     defineAgent({
@@ -641,16 +579,16 @@ describe('snapshot — typed state', () => {
     expect(wire.caseIndex).toBe(1);
   });
 
-  it('restores a PrincipalRef inside a lazy plain union member', async () => {
+  it('restores a PrincipalRef inside a lazy object', async () => {
     const creator = new PrincipalRef('https://login.example/', 'Subject-1');
-    const name = 'PrincipalSnapshotLazyUnion';
+    const name = 'PrincipalSnapshotLazyObject';
     let seen: unknown;
     defineAgent({
       name,
       id: { name: z.string() },
       snapshotting: {
         state: z.object({
-          owner: z.union([z.lazy(() => z.object({ creator: s.principalRef() })), z.string()]),
+          owner: z.lazy(() => z.object({ creator: s.principalRef() })),
         }),
       },
       methods: { check: method({ input: {}, returns: z.void() }) },
@@ -658,7 +596,7 @@ describe('snapshot — typed state', () => {
       init: () => ({ owner: { creator } }),
       methods: {
         check() {
-          seen = typeof this.owner === 'string' ? this.owner : this.owner.creator;
+          seen = this.owner.creator;
         },
       },
     });

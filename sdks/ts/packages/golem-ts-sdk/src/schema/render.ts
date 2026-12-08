@@ -45,24 +45,12 @@ function resolve(graph: SchemaGraph, type: SchemaType, seen = new Set<string>())
   return resolve(graph, definition.body, seen);
 }
 
-/**
- * The element type `option<T>` of a type `option<option<T>>`, else `undefined`.
- * With `nestedOptionKeys`, a record field of such a type writes its outer `None`
- * as a missing key, so that `null` holds only the inner `None`.
- */
-export function nestedOptionElement(graph: SchemaGraph, type: SchemaType): SchemaType | undefined {
-  const outer = resolve(graph, type).body;
-  if (outer.tag !== 'option') return undefined;
-  return resolve(graph, outer.element).body.tag === 'option' ? outer.element : undefined;
-}
-
 export function fromCanonicalJson(
   graph: SchemaGraph,
   type: SchemaType,
   json: JsonValue,
   path: Path = [],
   fieldDefaults?: RecordFieldDefaults,
-  nestedOptionKeys = false,
 ): SchemaValue {
   const body = resolve(graph, type).body;
   switch (body.tag) {
@@ -140,27 +128,7 @@ export function fromCanonicalJson(
             if (resolve(graph, field.body).body.tag === 'option') return { tag: 'option' };
             fail([...path, field.name], `missing field '${field.name}'`);
           }
-          const nested = nestedOptionKeys ? nestedOptionElement(graph, field.body) : undefined;
-          if (nested !== undefined)
-            return {
-              tag: 'option',
-              value: fromCanonicalJson(
-                graph,
-                nested,
-                object[field.name],
-                [...path, field.name],
-                undefined,
-                nestedOptionKeys,
-              ),
-            };
-          return fromCanonicalJson(
-            graph,
-            field.body,
-            object[field.name],
-            [...path, field.name],
-            undefined,
-            nestedOptionKeys,
-          );
+          return fromCanonicalJson(graph, field.body, object[field.name], [...path, field.name]);
         }),
       };
     }
@@ -180,14 +148,7 @@ export function fromCanonicalJson(
       return {
         tag: 'variant',
         caseIndex,
-        payload: fromCanonicalJson(
-          graph,
-          variantCase.payload,
-          payload,
-          [...path, name],
-          undefined,
-          nestedOptionKeys,
-        ),
+        payload: fromCanonicalJson(graph, variantCase.payload, payload, [...path, name]),
       };
     }
     case 'enum': {
@@ -215,14 +176,7 @@ export function fromCanonicalJson(
       return {
         tag: 'tuple',
         elements: body.elements.map((entry, index) =>
-          fromCanonicalJson(
-            graph,
-            entry,
-            values[index],
-            [...path, index],
-            undefined,
-            nestedOptionKeys,
-          ),
+          fromCanonicalJson(graph, entry, values[index], [...path, index]),
         ),
       };
     }
@@ -232,14 +186,7 @@ export function fromCanonicalJson(
       if (body.tag === 'fixed-list' && values.length !== body.length)
         fail(path, `expected ${body.length} elements`);
       const elements = values.map((entry, index) =>
-        fromCanonicalJson(
-          graph,
-          body.element,
-          entry,
-          [...path, index],
-          undefined,
-          nestedOptionKeys,
-        ),
+        fromCanonicalJson(graph, body.element, entry, [...path, index]),
       );
       return body.tag === 'list' ? { tag: 'list', elements } : { tag: 'fixed-list', elements };
     }
@@ -248,22 +195,8 @@ export function fromCanonicalJson(
         const pair = expectArray(entry, [...path, index]);
         if (pair.length !== 2) fail([...path, index], 'expected a two-element map entry');
         return {
-          key: fromCanonicalJson(
-            graph,
-            body.key,
-            pair[0],
-            [...path, index, 0],
-            undefined,
-            nestedOptionKeys,
-          ),
-          value: fromCanonicalJson(
-            graph,
-            body.value,
-            pair[1],
-            [...path, index, 1],
-            undefined,
-            nestedOptionKeys,
-          ),
+          key: fromCanonicalJson(graph, body.key, pair[0], [...path, index, 0]),
+          value: fromCanonicalJson(graph, body.value, pair[1], [...path, index, 1]),
         };
       });
       return { tag: 'map', entries };
@@ -271,10 +204,7 @@ export function fromCanonicalJson(
     case 'option':
       return json === null
         ? { tag: 'option' }
-        : {
-            tag: 'option',
-            value: fromCanonicalJson(graph, body.element, json, path, undefined, nestedOptionKeys),
-          };
+        : { tag: 'option', value: fromCanonicalJson(graph, body.element, json, path) };
     case 'result': {
       const object = expectObject(json, path);
       const keys = Object.keys(object);
@@ -289,17 +219,7 @@ export function fromCanonicalJson(
       }
       return {
         tag: 'result',
-        result: {
-          tag,
-          value: fromCanonicalJson(
-            graph,
-            expected,
-            payload,
-            [...path, tag],
-            undefined,
-            nestedOptionKeys,
-          ),
-        },
+        result: { tag, value: fromCanonicalJson(graph, expected, payload, [...path, tag]) },
       };
     }
     case 'union': {
@@ -311,7 +231,7 @@ export function fromCanonicalJson(
       return {
         tag: 'union',
         unionTag: matches[0].tag,
-        body: fromCanonicalJson(graph, matches[0].body, json, path, undefined, nestedOptionKeys),
+        body: fromCanonicalJson(graph, matches[0].body, json, path),
       };
     }
     case 'secret':
@@ -331,7 +251,6 @@ export function toCanonicalJson(
   type: SchemaType,
   value: SchemaValue,
   path: Path = [],
-  nestedOptionKeys = false,
 ): JsonValue {
   const body = resolve(graph, type).body;
   if (body.tag === 'secret' || body.tag === 'quota-token' || body.tag === 'permission-card')
@@ -412,26 +331,10 @@ export function toCanonicalJson(
       if (value.fields.length !== fields.length)
         fail(path, `expected ${fields.length} record fields, found ${value.fields.length}`);
       return Object.fromEntries(
-        fields.flatMap((field, index) => {
-          const fieldValue = value.fields[index];
-          const fieldPath = [...path, field.name];
-          const nested = nestedOptionKeys ? nestedOptionElement(graph, field.body) : undefined;
-          if (nested !== undefined && fieldValue.tag === 'option') {
-            if (fieldValue.value === undefined) return [];
-            return [
-              [
-                field.name,
-                toCanonicalJson(graph, nested, fieldValue.value, fieldPath, nestedOptionKeys),
-              ],
-            ];
-          }
-          return [
-            [
-              field.name,
-              toCanonicalJson(graph, field.body, fieldValue, fieldPath, nestedOptionKeys),
-            ],
-          ];
-        }),
+        fields.map((field, index) => [
+          field.name,
+          toCanonicalJson(graph, field.body, value.fields[index], [...path, field.name]),
+        ]),
       );
     }
     case 'variant': {
@@ -440,13 +343,10 @@ export function toCanonicalJson(
       return value.payload === undefined
         ? entry.name
         : {
-            [entry.name]: toCanonicalJson(
-              graph,
-              entry.payload!,
-              value.payload,
-              [...path, entry.name],
-              nestedOptionKeys,
-            ),
+            [entry.name]: toCanonicalJson(graph, entry.payload!, value.payload, [
+              ...path,
+              entry.name,
+            ]),
           };
     }
     case 'enum':
@@ -465,7 +365,7 @@ export function toCanonicalJson(
       if (value.elements.length !== elements.length)
         fail(path, `expected ${elements.length} tuple elements, found ${value.elements.length}`);
       return value.elements.map((entry, index) =>
-        toCanonicalJson(graph, elements[index], entry, [...path, index], nestedOptionKeys),
+        toCanonicalJson(graph, elements[index], entry, [...path, index]),
       );
     }
     case 'list':
@@ -478,24 +378,20 @@ export function toCanonicalJson(
           (body as Extract<SchemaTypeBody, { tag: 'list' | 'fixed-list' }>).element,
           entry,
           [...path, index],
-          nestedOptionKeys,
         ),
       );
     case 'map':
       return value.entries.map((entry, index) => [
-        toCanonicalJson(
-          graph,
-          (body as Extract<SchemaTypeBody, { tag: 'map' }>).key,
-          entry.key,
-          [...path, index, 0],
-          nestedOptionKeys,
-        ),
+        toCanonicalJson(graph, (body as Extract<SchemaTypeBody, { tag: 'map' }>).key, entry.key, [
+          ...path,
+          index,
+          0,
+        ]),
         toCanonicalJson(
           graph,
           (body as Extract<SchemaTypeBody, { tag: 'map' }>).value,
           entry.value,
           [...path, index, 1],
-          nestedOptionKeys,
         ),
       ]);
     case 'option':
@@ -506,7 +402,6 @@ export function toCanonicalJson(
             (body as Extract<SchemaTypeBody, { tag: 'option' }>).element,
             value.value,
             path,
-            nestedOptionKeys,
           );
     case 'result': {
       const expected =
@@ -517,13 +412,7 @@ export function toCanonicalJson(
         [value.result.tag]:
           value.result.value === undefined
             ? null
-            : toCanonicalJson(
-                graph,
-                expected!,
-                value.result.value,
-                [...path, value.result.tag],
-                nestedOptionKeys,
-              ),
+            : toCanonicalJson(graph, expected!, value.result.value, [...path, value.result.tag]),
       };
     }
     case 'union':
@@ -534,7 +423,6 @@ export function toCanonicalJson(
         )?.body ?? fail(path, `unknown union tag '${value.unionTag}'`),
         value.body,
         path,
-        nestedOptionKeys,
       );
     case 'secret':
     case 'quota-token':

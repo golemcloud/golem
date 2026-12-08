@@ -72,40 +72,7 @@ describe('s.principalRef()', () => {
     expect(decoded.equals(original)).toBe(true);
   });
 
-  it('is selected inside a Zod or Valibot plain union member', async () => {
-    const rejections: unknown[] = [];
-    const onRejection = (reason: unknown) => rejections.push(reason);
-    process.on('unhandledRejection', onRejection);
-    try {
-      const original = new PrincipalRef('https://login.example/', 'Subject-1');
-      for (const schema of [
-        z.union([z.object({ creator: s.principalRef() }), z.string()]),
-        vb.union([
-          vb.object({ creator: s.principalRef() as unknown as vb.GenericSchema<PrincipalRef> }),
-          vb.string(),
-        ]),
-      ]) {
-        const codec = compileSchema(schema);
-        const wire = codec.toValue({ creator: original }) as Extract<
-          SchemaValue,
-          { tag: 'variant' }
-        >;
-        expect(wire.caseIndex).toBe(0);
-        const decoded = codec.fromValue(wire) as { creator: PrincipalRef };
-        expect(decoded.creator).toBeInstanceOf(PrincipalRef);
-        expect(decoded.creator.equals(original)).toBe(true);
-        expect((codec.toValue('text') as Extract<SchemaValue, { tag: 'variant' }>).caseIndex).toBe(
-          1,
-        );
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      expect(rejections).toEqual([]);
-    } finally {
-      process.off('unhandledRejection', onRejection);
-    }
-  });
-
-  it('keeps the literal tag of a plain union whose members hold a PrincipalRef', () => {
+  it('keeps the literal tag of a tagged union whose members hold a PrincipalRef', () => {
     const creator = new PrincipalRef('https://login.example/', 'Subject-1');
     const asValibot = s.principalRef() as unknown as vb.GenericSchema<PrincipalRef>;
     for (const schema of [
@@ -130,31 +97,6 @@ describe('s.principalRef()', () => {
         expect(decoded.creator.equals(creator)).toBe(true);
       }
     }
-  });
-
-  it('refuses a plain union that has a capability member and another member', () => {
-    const secret = s.secret(z.string());
-    const zodSecret = secret as unknown as z.ZodType<unknown>;
-    const vbSecret = secret as unknown as vb.GenericSchema<unknown>;
-    for (const schema of [
-      z.union([
-        z.object({ kind: z.literal('a'), key: secret }),
-        z.object({ kind: z.literal('b'), key: secret }),
-      ]),
-      z.union([
-        z.object({ key: secret }),
-        z.object({ other: z.string(), key: z.object({}).optional() }),
-      ]),
-      z.union([z.object({ key: secret }), z.record(z.string(), z.object({ v: z.string() }))]),
-      z.union([z.object({ key: secret }), z.string()]),
-      z.union([zodSecret, z.object({ v: z.string() })]),
-      z.union([z.array(zodSecret), z.array(z.object({ v: z.string() }))]),
-      z.union([z.object({ key: z.object({}) }), z.object({ key: secret })]),
-      vb.union([vb.object({ key: vb.object({}) }), vb.object({ key: vbSecret })]),
-    ]) {
-      expect(() => compileSchema(schema)).toThrow('Plain union member');
-    }
-    expect(() => compileSchema(z.union([z.object({ key: secret })]))).not.toThrow();
   });
 
   it('is accepted in an agent definition as a parameter, a result and a nested field', async () => {
