@@ -108,9 +108,31 @@ fn a_held_card_gives_a_handle_without_a_delivery() {
     let set = DeliveredCards::new(a.clone());
     assert_eq!(set.admit(&a, &c.id, None, Some(&c)), Ok(()));
 
-    let other = card(11, vec![], None);
+    // A held card does not depend on whose delivered set is passed.
+    let b = agent(2);
+    assert_eq!(set.admit(&b, &c.id, None, Some(&c)), Ok(()));
+}
+
+#[test]
+fn a_held_card_with_another_id_leaves_the_decision_to_the_delivered_set() {
+    let a = agent(1);
+    let held = card(10, vec![], None);
+    let delivered_card = card(11, vec![], Some(invocation(5)));
+    let set = DeliveredCards::fold(
+        a.clone(),
+        [delivered(&delivered_card, &a, DeliveryVia::Attached)],
+    );
+
     assert_eq!(
-        set.admit(&a, &other.id, None, Some(&c)),
+        set.admit(&a, &delivered_card.id, None, Some(&held)),
+        Err(HandleRefusal::WrongInvocation)
+    );
+    assert_eq!(
+        set.admit(&a, &delivered_card.id, Some(&invocation(5)), Some(&held)),
+        Ok(())
+    );
+    assert_eq!(
+        set.admit(&a, &card(12, vec![], None).id, None, Some(&held)),
         Err(HandleRefusal::NotHeldOrDelivered)
     );
 }
@@ -133,7 +155,7 @@ fn a_held_confined_card_gives_a_handle_only_in_its_invocation() {
 }
 
 #[test]
-fn a_card_delivered_twice_is_recorded_once_and_survives_a_snapshot() {
+fn a_card_delivered_twice_is_recorded_once_and_survives_a_snapshot_load() {
     let a = agent(1);
     let c = card(10, vec![], None);
     let set = DeliveredCards::fold(
