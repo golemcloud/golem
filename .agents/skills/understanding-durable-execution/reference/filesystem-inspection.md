@@ -8,7 +8,8 @@ does not invoke an exported method or append an invocation to the oplog.
 The CLI's existing file-contents command already reaches this executor operation through REST.
 The metadata-first stream replaces that operation's full-buffer implementation; it is not a
 second filesystem API. HTTP filesystem bindings reuse it, while static initial-file serving
-reads blob storage without activating an agent. Directory listing remains a separate operation.
+reads blob storage without activating an agent. Directory listing remains a separate operation,
+with the same modes and the same snapshot selection.
 
 ## Ownership and wire boundary
 
@@ -55,11 +56,16 @@ reads blob storage without activating an agent. Directory listing remains a sepa
    cancellation. Existing initialization, replay, failure, update and ephemeral lifecycle rules
    apply. A read of the live files has no
    filesystem-read-specific admission limit, semaphore, timeout or error. A read from a
-   filesystem snapshot, of an unloaded or failed agent (`read_file_without_start` in
+   filesystem snapshot, of an unloaded or failed agent (`without_start` in
    `grpc/filesystem.rs`), does not start the agent: it takes one of its own
    `max_concurrent_restores` read slots (`StoreRestore::try_read_slot`), holds it until its body
    ends, and gives `FileReadError::Busy` (`AGENT_FILE_READS_BUSY`, HTTP 429) at once when every
-   slot is taken.
+   slot is taken. A listing of such an agent selects the snapshot the same way and lists one
+   saved directory with `FilesystemSnapshotStore::list_directory`
+   (`lifecycle/snapshot_read.rs::list_snapshot_directory`). It adds the read-only files that the
+   capture record leaves out and the other names of a link group, and leaves out symbolic links,
+   so each listed file reads from the same snapshot. A task of its own holds the slot and the
+   scratch directory until the store call ends.
 2. Reads and listings run beside invocations, never in the invocation queue. While the agent is
    resident and initialized, the invocation loop publishes its filesystem generation in
    `worker/external_reads.rs::ExternalReads` (`InnerInvocationLoop::publish_residency_once_initialized`),

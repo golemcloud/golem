@@ -62,6 +62,8 @@ A management read of one file, with `golem agent file-contents` or the REST `fil
 
 The read gives the file as the snapshot saved it. A start from the snapshot also installs the initial files of the component revision it replays from, such as the target revision of a pending manual update. The read does not, so it can give an old initial file, or no file, where the started agent has a new initial file.
 
+A listing of a directory, with `golem agent files` or the REST `files` endpoint, follows the same rules. For an unloaded or failed agent, it lists the directory of the same snapshot, as the snapshot saved it, and reports the oplog index of the snapshot record. A read of each listed file gives the file from the same snapshot while no newer snapshot exists. A listing does not show symbolic links, so each listed path reads from the same source. A read-only initial file that the snapshot leaves out has no saved modification time, so the listing gives it `lastModified` 0, as a live listing gives for an unknown time.
+
 An unloaded agent without such a snapshot is loaded and read live. A failed agent without one gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. Reads of failed agents therefore need filesystem snapshots, which are disabled by default. With `--latest` (`latest=true` in REST), an agent that can run is loaded and read live; a failed agent still reads its snapshot. A never-live agent, such as a sandbox fork, refuses file reads with `AGENT_NEVER_LIVE` (HTTP 409), also when it has a snapshot. File routes of HTTP APIs always read live files.
 
 ## Failures

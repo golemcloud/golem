@@ -12,10 +12,12 @@ The `<AGENT_ID>` format depends on the agent's language — refer to the languag
 ## `agent files` — List Files in an Agent's Directory
 
 ```shell
-golem agent files <AGENT_ID> [PATH]
+golem agent files <AGENT_ID> [PATH] [--latest]
 ```
 
 Lists the files and directories in the given agent's virtual filesystem. If `[PATH]` is omitted it defaults to `/` (the root directory).
+
+A loaded agent lists its live directory. An unloaded or failed agent lists the directory of its newest filesystem snapshot, without a start of the agent, and `agent file-contents` reads each listed file from the same snapshot. A snapshot listing leaves out symbolic links, and a read-only initial file that the snapshot leaves out has the modification time 0. An unloaded agent without a snapshot is loaded and lists its live directory. A failed agent without a snapshot gives the error `AGENT_FILES_NOT_RECONSTRUCTIBLE`.
 
 ### Arguments
 
@@ -23,6 +25,7 @@ Lists the files and directories in the given agent's virtual filesystem. If `[PA
 |----------|-------------|
 | `<AGENT_ID>` | The agent to inspect, e.g. `CounterAgent("c1")` |
 | `[PATH]` | Directory path to list (default: `/`) |
+| `--latest` | Load an unloaded agent and list its live directory instead of its newest snapshot. A failed agent still lists the directory of its newest snapshot. |
 
 ### Examples
 
@@ -40,6 +43,8 @@ Get output as JSON:
 ```shell
 golem agent files 'CounterAgent("c1")' --format json
 ```
+
+Structured output uses `$type: "agent.files"` and reports `source` and `nodes`. The `source` is `{"kind": "live"}` for the live directory, or `{"kind": "snapshot", "oplogIndex": N}` for the directory of the filesystem snapshot at oplog index `N`.
 
 ## `agent file-contents` — Download a File from an Agent
 

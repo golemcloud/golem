@@ -2,7 +2,7 @@ import { Callout } from "nextra/components"
 
 # Filesystem Snapshots
 
-Filesystem snapshots save a durable agent's files to blob storage alongside its application snapshot. They preserve files when an agent recovers from a snapshot, performs a snapshot-based manual update, or uses a snapshot-assisted automatic update. They also let `golem agent file-contents` read a file of an unloaded or failed agent without a start; a failed agent's files are readable only from a filesystem snapshot. See [File reads](/next/operate/filesystem_snapshots/recovery#file-reads). For agent code and snapshotting policies, see [Snapshotting](/next/develop/snapshotting#agent-files-and-snapshots).
+Filesystem snapshots save a durable agent's files to blob storage alongside its application snapshot. They preserve files when an agent recovers from a snapshot, performs a snapshot-based manual update, or uses a snapshot-assisted automatic update. They also let `golem agent files` and `golem agent file-contents` list and read the files of an unloaded or failed agent without a start; a failed agent's files are readable only from a filesystem snapshot. See [File reads](/next/operate/filesystem_snapshots/recovery#file-reads). For agent code and snapshotting policies, see [Snapshotting](/next/develop/snapshotting#agent-files-and-snapshots).
 
 The native macOS local server enables filesystem snapshots by default. Standalone executors and other local-server platforms disable them by default. Set `filesystem_snapshots.enabled = true` to enable them there. Ephemeral agents do not take snapshots.
 
