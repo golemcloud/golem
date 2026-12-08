@@ -244,6 +244,8 @@ func toolCallErrorFromWit(tool string, path []string, e types.RpcError) *CallErr
 			out.Kind, out.Message = CallConstraintViolation, te.ConstraintViolation()
 		case types.ToolErrorInvalidResult:
 			out.Kind, out.Message = CallInvalidResult, te.InvalidResult()
+		case types.ToolErrorCancelled:
+			out.Kind = CallCancelled
 		case types.ToolErrorCustomError:
 			ce := te.CustomError()
 			out.Kind, out.ErrorName, out.payload = CallDeclaredError, ce.Name, typedValue(ce.Payload)

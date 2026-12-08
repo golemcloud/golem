@@ -564,6 +564,7 @@ before (value) {}
     InvocationCancelRequested { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        entity_parent_start_index: params.entity_parent_start_index.map(golem_common::base_model::OplogIndex::from_u64),
     } }
     AwaitedRpc { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -1123,6 +1124,7 @@ before (value) {}
     InvocationCancelRequested { record () => InvocationCancelRequestedParameters {
         timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.0.into(),
+        entity_parent_start_index: entity_parent_start_index.map(Into::into),
     } }
     AwaitedRpc { record () => RawAwaitedRpcParameters {
         timestamp: timestamp_to_instant(timestamp),

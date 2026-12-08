@@ -223,6 +223,8 @@ fn[E] map_wire_rpc_error(
       RemoteTool(ConstraintViolation(message))
     @types.RemoteToolError(@types.InvalidResult(message)) =>
       RemoteTool(InvalidResult(message))
+    @types.RemoteToolError(@types.ToolError::Cancelled) =>
+      Rpc(Cancelled("tool invocation was cancelled"))
   }
 }
 

@@ -302,7 +302,8 @@ fn update_status_with_precomputed_regions(
     } = regions;
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
-    let requests = InvocationRequests::of_status(&last_known);
+    let mut requests = InvocationRequests::of_status(&last_known);
+    requests.skipped_regions = skipped.clone();
     let webhooks_and_promises = fields::WebhookAndPromiseFields {
         webhooks: last_known.webhooks,
         promises: last_known.promises,

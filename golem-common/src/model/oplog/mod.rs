@@ -189,6 +189,10 @@ impl OplogEntry {
             | OplogEntry::InvocationCancelDelivered {
                 entity_parent_start_index,
                 ..
+            }
+            | OplogEntry::InvocationCancelRequested {
+                entity_parent_start_index,
+                ..
             } => EntityAttribution::of_store(*entity_parent_start_index),
             OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::WebhookCreated { .. }
@@ -226,7 +230,6 @@ impl OplogEntry {
             | OplogEntry::SimulatedCrash { .. }
             | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
-            | OplogEntry::InvocationCancelRequested { .. }
             | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }

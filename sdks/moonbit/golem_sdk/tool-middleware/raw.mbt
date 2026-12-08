@@ -477,6 +477,8 @@ pub fn[E] RawToolInvocation::decode_input(
     @types.ToolError::ConstraintViolation(message) =>
       Err(ConstraintViolation(message))
     @types.ToolError::InvalidResult(message) => Err(InvalidResult(message))
+    @types.ToolError::Cancelled =>
+      Err(Cancelled("tool invocation was cancelled"))
     @types.ToolError::CustomError(value) => {
       @model.drop_wit_capabilities(value.payload.value)
       Err(
@@ -855,6 +857,7 @@ fn decode_raw_tool_error(
     @types.ToolError::ConstraintViolation(message) =>
       ConstraintViolation(message)
     @types.ToolError::InvalidResult(message) => InvalidResult(message)
+    @types.ToolError::Cancelled => Cancelled("tool invocation was cancelled")
     @types.ToolError::CustomError(error) => UnknownToolError(error)
   }
 }
@@ -879,8 +882,8 @@ pub fn encode_raw_tool_error(
       @types.ToolError::InvalidResult("internal error: \{message}")
     NotFound(message)
     | Conflict(message)
-    | ReentrantCall(message)
-    | Cancelled(message) => @types.ToolError::ConstraintViolation(message)
+    | ReentrantCall(message) => @types.ToolError::ConstraintViolation(message)
+    Cancelled(_) => @types.ToolError::Cancelled
     RemoteAgentError(error) => {
       if error is @types.AgentError::CustomError(payload) {
         @model.drop_wit_capabilities(payload.value)

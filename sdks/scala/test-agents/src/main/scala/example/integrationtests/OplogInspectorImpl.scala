@@ -189,9 +189,9 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
       case OplogApi.OplogEntry.RpcWaiterRegistered(t, inv, waiter, _, _) =>
         s"RPC_WAITER_REGISTERED @ ${t.seconds}s inv=$inv waiter=$waiter"
       case OplogApi.OplogEntry.RpcWaitersWoken(t, inv)          => s"RPC_WAITERS_WOKEN @ ${t.seconds}s inv=$inv"
-      case OplogApi.OplogEntry.InvocationCancelRequested(t, id) =>
+      case OplogApi.OplogEntry.InvocationCancelRequested(t, id, _) =>
         s"INVOCATION_CANCEL_REQUESTED @ ${t.seconds}s invocation=$id"
-      case OplogApi.OplogEntry.InvocationCancelDelivered(t, id) =>
+      case OplogApi.OplogEntry.InvocationCancelDelivered(t, id, _) =>
         s"INVOCATION_CANCEL_DELIVERED @ ${t.seconds}s invocation=$id"
       case OplogApi.OplogEntry.AwaitedRpc(t, id, kind) =>
         s"AWAITED_RPC @ ${t.seconds}s invocation=$id kind=$kind"

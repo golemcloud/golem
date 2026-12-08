@@ -150,20 +150,20 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.SnapshotConfirmed(ts, fs)               => s"snapshot-confirmed($ts,$fs)"
     case OplogEntry.PeriodicSnapshotRejections(ts, indexes) =>
       s"periodic-snapshot-rejections($ts,$indexes)"
-    case OplogEntry.SecretStandInCreated(ts, secret) => s"secret-stand-in-created($ts,$secret)"
-    case OplogEntry.WebhookCreated(p)                => s"webhook-created(${p.number},${p.kind})"
-    case OplogEntry.PromiseCreated(p)                => s"promise-created(${p.number},${p.creatingInvocationId})"
-    case OplogEntry.WebhookClosed(p)                 => s"webhook-closed(${p.number})"
-    case OplogEntry.PromiseCompleted(p)              => s"promise-completed(${p.number})"
-    case OplogEntry.WebhookGate(p)                   => s"webhook-gate(${p.number},${p.open})"
-    case OplogEntry.SpanClosed(ts, idx, sf)          => s"span-closed($ts,$idx,${sf.outcome})"
-    case e: OplogEntry.FilesystemOrderingPoint       => s"filesystem-ordering-point(${e.anchor},${e.point})"
-    case e: OplogEntry.RpcWaiterRegistered           => s"rpc-waiter-registered(${e.invocationId},${e.waiterAgentId})"
-    case e: OplogEntry.RpcWaitersWoken               => s"rpc-waiters-woken(${e.invocationId})"
-    case OplogEntry.InvocationCancelRequested(_, id) => s"cancel-requested($id)"
-    case OplogEntry.InvocationCancelDelivered(_, id) => s"cancel-delivered($id)"
-    case OplogEntry.AwaitedRpc(_, id, kind)          => s"awaited-rpc($id,$kind)"
-    case OplogEntry.OplogProcessorCheckpoint(p)      => s"checkpoint(${p.confirmedUpTo})"
+    case OplogEntry.SecretStandInCreated(ts, secret)    => s"secret-stand-in-created($ts,$secret)"
+    case OplogEntry.WebhookCreated(p)                   => s"webhook-created(${p.number},${p.kind})"
+    case OplogEntry.PromiseCreated(p)                   => s"promise-created(${p.number},${p.creatingInvocationId})"
+    case OplogEntry.WebhookClosed(p)                    => s"webhook-closed(${p.number})"
+    case OplogEntry.PromiseCompleted(p)                 => s"promise-completed(${p.number})"
+    case OplogEntry.WebhookGate(p)                      => s"webhook-gate(${p.number},${p.open})"
+    case OplogEntry.SpanClosed(ts, idx, sf)             => s"span-closed($ts,$idx,${sf.outcome})"
+    case e: OplogEntry.FilesystemOrderingPoint          => s"filesystem-ordering-point(${e.anchor},${e.point})"
+    case e: OplogEntry.RpcWaiterRegistered              => s"rpc-waiter-registered(${e.invocationId},${e.waiterAgentId})"
+    case e: OplogEntry.RpcWaitersWoken                  => s"rpc-waiters-woken(${e.invocationId})"
+    case OplogEntry.InvocationCancelRequested(_, id, _) => s"cancel-requested($id)"
+    case OplogEntry.InvocationCancelDelivered(_, id, _) => s"cancel-delivered($id)"
+    case OplogEntry.AwaitedRpc(_, id, kind)             => s"awaited-rpc($id,$kind)"
+    case OplogEntry.OplogProcessorCheckpoint(p)         => s"checkpoint(${p.confirmedUpTo})"
   }
 
   private val mockAgentId = golem.AgentId(java.util.UUID.fromString("0a1b2c3d-4e5f-8a6b-9c7d-0e1f2a3b4c5d"))
@@ -233,8 +233,8 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.FilesystemOrderingPoint(ts, BigInt(21), BigInt(1)),
       OplogEntry.RpcWaiterRegistered(ts, invocationUuid, mockAgentId, invocationUuid, invocationUuid),
       OplogEntry.RpcWaitersWoken(ts, invocationUuid),
-      OplogEntry.InvocationCancelRequested(ts, invocationUuid),
-      OplogEntry.InvocationCancelDelivered(ts, invocationUuid),
+      OplogEntry.InvocationCancelRequested(ts, invocationUuid, Some(BigInt(7))),
+      OplogEntry.InvocationCancelDelivered(ts, invocationUuid, None),
       OplogEntry.AwaitedRpc(ts, invocationUuid, "bound"),
       OplogEntry.AgentInvocationFinished(
         AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L, true)

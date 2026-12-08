@@ -547,6 +547,7 @@ fn[E] decode_tool_error_with_ownership(
     @types.ToolError::ConstraintViolation(message) =>
       ConstraintViolation(message)
     @types.ToolError::InvalidResult(message) => InvalidResult(message)
+    @types.ToolError::Cancelled => Cancelled("tool invocation was cancelled")
     @types.ToolError::CustomError(error) => {
       let decoded = match
         @toolCore.decode_typed_value(error.payload, "tool error") {
@@ -593,8 +594,8 @@ pub fn encode_tool_error(
       @types.ToolError::InvalidResult("internal error: \{message}")
     NotFound(message)
     | Conflict(message)
-    | ReentrantCall(message)
-    | Cancelled(message) => @types.ToolError::ConstraintViolation(message)
+    | ReentrantCall(message) => @types.ToolError::ConstraintViolation(message)
+    Cancelled(_) => @types.ToolError::Cancelled
     RemoteAgentError(error) => {
       if error is @types.AgentError::CustomError(payload) {
         @model.drop_wit_capabilities(payload.value)

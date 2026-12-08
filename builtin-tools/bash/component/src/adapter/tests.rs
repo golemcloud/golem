@@ -385,6 +385,11 @@ fn tool_failures_map_to_shell_statuses_and_messages() {
             "tool invocation cancelled",
         ),
         (
+            RpcError::RemoteToolError(ToolError::Cancelled),
+            130,
+            "tool invocation was cancelled",
+        ),
+        (
             RpcError::RemoteAgentError(AgentError::Cancelled),
             130,
             "invocation was cancelled",

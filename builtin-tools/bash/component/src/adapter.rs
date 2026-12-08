@@ -156,6 +156,9 @@ fn rpc_failure(
         RpcError::Denied(message) => (3, message),
         RpcError::NotFound(message) => (127, message),
         RpcError::Cancelled(message) => (130, message),
+        RpcError::RemoteToolError(ToolError::Cancelled) => {
+            (130, "tool invocation was cancelled".into())
+        }
         RpcError::RemoteAgentError(AgentError::Cancelled) => {
             (130, "invocation was cancelled".into())
         }

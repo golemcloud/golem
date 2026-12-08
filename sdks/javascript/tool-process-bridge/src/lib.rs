@@ -547,6 +547,9 @@ fn rpc_error(error: RpcError, declared: &BTreeMap<String, u8>) -> (u8, String, &
     use golem_rust::schema::wit::wire::ToolError;
     match error {
         RpcError::Cancelled(message) => (130, message, "cancelled"),
+        RpcError::RemoteToolError(ToolError::Cancelled) => {
+            (130, "tool invocation was cancelled".into(), "cancelled")
+        }
         RpcError::Denied(message) => (3, message, "denied"),
         RpcError::NotFound(message) => (127, message, "not-found"),
         RpcError::RemoteToolError(
@@ -839,6 +842,12 @@ mod tests {
                 RpcError::Cancelled("Cancelled".into()),
                 130,
                 "Cancelled",
+                "cancelled",
+            ),
+            (
+                RpcError::RemoteToolError(ToolError::Cancelled),
+                130,
+                "tool invocation was cancelled",
                 "cancelled",
             ),
             (RpcError::Denied("denied".into()), 3, "denied", "denied"),

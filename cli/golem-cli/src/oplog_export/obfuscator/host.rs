@@ -323,6 +323,9 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemAgentIsCancelRequested => {
             pair::<host_functions::GolemAgentIsCancelRequested>(Bare::Neither)
         }
+        HostFunctionName::GolemAgentCancelRequested => {
+            pair::<host_functions::GolemAgentCancelRequested>(Bare::Neither)
+        }
         HostFunctionName::GolemAgentDurableStreamReaderOpen => {
             pair::<host_functions::GolemAgentDurableStreamReaderOpen>(Bare::Neither)
         }
@@ -669,6 +672,7 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemToolAwaitInvokeResults => {
             pair::<host_functions::GolemToolAwaitInvokeResults>(Bare::Neither)
         }
+        HostFunctionName::GolemToolCancel => pair::<host_functions::GolemToolCancel>(Bare::Neither),
         HostFunctionName::GolemEntityInvoke => {
             pair::<host_functions::GolemEntityInvoke>(Bare::Both)
         }

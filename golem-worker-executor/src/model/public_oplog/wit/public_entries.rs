@@ -461,6 +461,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     InvocationCancelRequested { record InvocationCancelRequestedParams => InvocationCancelRequestedParameters {
         timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.0.into(),
+        entity_parent_start_index: entity_parent_start_index.map(Into::into),
     } }
     AwaitedRpc { record AwaitedRpcParams => AwaitedRpcParameters {
         timestamp: timestamp_to_instant(timestamp),

@@ -69,9 +69,9 @@ func TestWitTagSwitchesCoverEveryCase(t *testing.T) {
 		// toolcall.go toolCallErrorFromWit, outer switch.
 		{"golem_core_types", "RpcError", "toolcall.go toolCallErrorFromWit", 10},
 		// toolcall.go toolCallErrorFromWit, remote tool error.
-		{"golem_core_types", "ToolError", "toolcall.go toolCallErrorFromWit", 6},
+		{"golem_core_types", "ToolError", "toolcall.go toolCallErrorFromWit", 7},
 		// toolerror.go toolErrorToGo, without the optional tool package.
-		{"golem_core_types", "ToolError", "toolerror.go toolErrorToGo", 6},
+		{"golem_core_types", "ToolError", "toolerror.go toolErrorToGo", 7},
 		// client.go agentErrorToGo.
 		{"golem_core_types", "AgentError", "client.go agentErrorToGo", 6},
 		// rpc.go rpcErrorToGo.

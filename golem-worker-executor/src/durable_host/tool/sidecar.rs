@@ -87,6 +87,17 @@ impl<Ctx: WorkerCtx> EntityInvocationBody<Ctx, HostResponseEntityInvocation> for
                 self.cancellation,
             )
             .await;
+            if let Some(delivery) = store
+                .data_mut()
+                .durable_ctx_mut()
+                .state
+                .invocations
+                .loop_entry_mut()
+                .cancel_delivery
+                .take()
+            {
+                delivery.close();
+            }
             store.data().durable_ctx().entity_body_finalization.begin();
             if result.is_err() {
                 durability::abort_producer_disposals(store.data_mut().durable_ctx_mut()).await;
@@ -177,11 +188,16 @@ async fn materialize_returned_tool_response<Ctx: WorkerCtx>(
                 }
             })
         }
-        Err(error) => Err(validate_declared_tool_error(
-            decode_guest_tool_error(error, ctx),
-            output_contract,
-            allow_undeclared_custom_error,
-        )),
+        Err(error) => Err(match decode_guest_tool_error(error, ctx) {
+            Some(error) => {
+                validate_declared_tool_error(error, output_contract, allow_undeclared_custom_error)
+            }
+            None => ctx
+                .tool_cancelled_result()
+                .resolve()
+                .await
+                .map_err(|error| wasmtime::Error::msg(error.to_string()))?,
+        }),
     };
     super::host::abandon_tool_writers(ctx).map_err(wasmtime::Error::from_anyhow)?;
     let interrupt = ctx.create_interrupt_signal();
@@ -236,9 +252,12 @@ pub(super) async fn materialize_guest_tool_response<Ctx: WorkerCtx>(
     }
     let response = accessor
         .with(
-            |mut access| -> Result<super::ToolInvokeResponse, WorkerExecutorError> {
+            |mut access| -> Result<
+                Result<super::ToolInvokeResponse, super::response::ToolCancelledResult>,
+                WorkerExecutorError,
+            > {
                 let ctx = access.data_mut().durable_ctx_mut();
-                Ok(match result {
+                Ok(Ok(match result {
                     Ok(result) => {
                         if result.stdout.is_some() || result.stderr.is_some() {
                             return Err(WorkerExecutorError::runtime(
@@ -260,15 +279,25 @@ pub(super) async fn materialize_guest_tool_response<Ctx: WorkerCtx>(
                             }
                         })
                     }
-                    Err(error) => Err(validate_declared_tool_error(
-                        decode_guest_tool_error(error, ctx),
-                        output_contract,
-                        allow_undeclared_custom_error,
-                    )),
-                })
+                    Err(error) => match decode_guest_tool_error(error, ctx) {
+                        Some(error) => Err(validate_declared_tool_error(
+                            error,
+                            output_contract,
+                            allow_undeclared_custom_error,
+                        )),
+                        None => return Ok(Err(ctx.tool_cancelled_result())),
+                    },
+                }))
             },
         )
         .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
+    let response = match response {
+        Ok(response) => response,
+        Err(cancelled) => Err(cancelled
+            .resolve()
+            .await
+            .map_err(|error| wasmtime::Error::msg(error.to_string()))?),
+    };
     let (completed, completion) = super::oneshot::channel();
     accessor.with(|mut access| {
         let ctx = access.data_mut().durable_ctx_mut();

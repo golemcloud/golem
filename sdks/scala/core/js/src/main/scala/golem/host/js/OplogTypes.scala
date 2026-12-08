@@ -866,8 +866,9 @@ sealed trait JsRpcWaitersWokenParameters extends js.Object {
 
 @js.native
 sealed trait JsInvocationCancelParameters extends js.Object {
-  def timestamp: JsDatetime = js.native
-  def invocationId: JsUuid  = js.native
+  def timestamp: JsDatetime                         = js.native
+  def invocationId: JsUuid                          = js.native
+  def entityParentStartIndex: js.UndefOr[js.BigInt] = js.native
 }
 
 // --- AwaitedRpcParameters ---

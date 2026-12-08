@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The delivery of an invocation's cancel request to the guest code of the primary Store that
-//! runs it.
+//! The delivery of an invocation's cancel request to the guest code of its Store.
 //!
 //! A request reaches the guest through the future of `cancel-requested`, as an async input, at a
 //! guest block that no import holds. The producer of that future drives the delivery, so the
@@ -30,10 +29,11 @@
 //! settlement nor idle.
 
 use super::replay_state::{ReplayDeliveryBarrier, ReplayState};
+use crate::services::HasWorker;
 use crate::services::oplog::Oplog;
 use crate::worker::cancel_requests::CancelRequests;
 use crate::worker::suspension::RuntimeStore;
-use golem_common::model::InvocationId;
+use golem_common::model::InvocationCancelScope;
 use golem_common::model::Timestamp;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -55,11 +55,16 @@ enum Phase {
 /// The delivery of one invocation's cancel request, shared by the futures of `cancel-requested`
 /// that the invocation's guest code takes.
 pub(super) struct CancelDelivery {
-    invocation_id: InvocationId,
+    scope: InvocationCancelScope,
     requests: Arc<CancelRequests>,
     replay_state: ReplayState,
     oplog: Arc<dyn Oplog>,
     runtime: Arc<RuntimeStore>,
+    continue_live: Box<
+        dyn Fn() -> futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>>
+            + Send
+            + Sync,
+    >,
     phase: watch::Sender<Phase>,
     /// Held by the future that drives the delivery; another future takes over when it drops.
     driver: Mutex<()>,
@@ -80,24 +85,60 @@ enum BarrierSlot {
 }
 
 impl CancelDelivery {
-    pub(super) fn new(
-        invocation_id: InvocationId,
-        requests: Arc<CancelRequests>,
-        replay_state: ReplayState,
-        oplog: Arc<dyn Oplog>,
-        runtime: Arc<RuntimeStore>,
-    ) -> Self {
-        Self {
-            invocation_id,
-            requests,
-            replay_state,
-            oplog,
+    pub(super) fn new<Ctx: crate::workerctx::WorkerCtx>(
+        scope: InvocationCancelScope,
+        ctx: &super::DurableWorkerCtx<Ctx>,
+    ) -> Option<Self> {
+        let runtime = ctx.runtime_suspension.clone()?;
+        let replay = ctx.state.replay_state.clone();
+        let role = ctx.state.store_replay_state.clone();
+        let rejected = ctx.rejects_live_continuation_at_replay_tail();
+        let transition = Arc::new(ctx.live_continuation_at_replay_tail_factory(
+            true,
+            "tool cancellation delivery".to_string(),
+        ));
+        let continue_live = Box::new(
+            move || -> futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>> {
+                let replay = replay.clone();
+                let role = role.clone();
+                let transition = transition.clone();
+                Box::pin(async move {
+                    use super::replay_to_live::StoreReplayState;
+                    if matches!(role, StoreReplayState::Primary) {
+                        replay.await_live_published().await;
+                        return Ok(());
+                    }
+                    if role.is_live(false) {
+                        return Ok(());
+                    }
+                    if rejected {
+                        return std::future::pending().await;
+                    }
+                    loop {
+                        replay.await_natural_tail_end(None).await?;
+                        match transition().await? {
+                            super::BeginReplayToLive::ReplayResumed => continue,
+                            super::BeginReplayToLive::Pending(pending) => {
+                                pending.finish_at(None).await?.require_live()?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                })
+            },
+        );
+        Some(Self {
+            scope,
+            requests: ctx.public_state.worker().cancel_requests().clone(),
+            replay_state: ctx.state.replay_state.clone(),
+            oplog: ctx.state.oplog.clone(),
             runtime,
+            continue_live,
             phase: watch::Sender::new(Phase::Open),
             driver: Mutex::new(()),
             barrier: std::sync::Mutex::new(BarrierSlot::Idle),
             barrier_changed: Notify::new(),
-        }
+        })
     }
 
     /// Closes the delivery: a request that has not reached the guest code no longer does.
@@ -162,11 +203,15 @@ impl CancelDelivery {
                     BarrierSlot::Idle => {
                         let delivery = Arc::downgrade(self);
                         let replay_state = self.replay_state.clone();
-                        let invocation_id = self.invocation_id;
+                        let scope = self.scope;
                         let task = wasmtime_wasi::runtime::spawn(
                             async move {
                                 let result = replay_state
-                                    .await_cancel_delivery(invocation_id, None, marker)
+                                    .await_cancel_delivery(
+                                        scope.invocation_id,
+                                        scope.entity_parent_start_index,
+                                        marker,
+                                    )
                                     .await;
                                 let Some(delivery) = delivery.upgrade() else {
                                     return;
@@ -198,10 +243,11 @@ impl CancelDelivery {
     }
 
     async fn deliver(self: &Arc<Self>) -> Result<(), WorkerExecutorError> {
-        if let Some(marker) = self
-            .replay_state
-            .cancel_delivery_marker(self.invocation_id, None)
-        {
+        tracing::debug!(scope = ?self.scope, "Cancel delivery is being polled");
+        if let Some(marker) = self.replay_state.cancel_delivery_marker(
+            self.scope.invocation_id,
+            self.scope.entity_parent_start_index,
+        ) {
             self.take_barrier(marker).await?;
             self.runtime.hold_cancel_delivery().guest_block().await;
             self.phase.send_if_modified(|phase| {
@@ -217,9 +263,12 @@ impl CancelDelivery {
             }
             return Ok(());
         }
-        self.requests.requested(self.invocation_id).await;
-        self.replay_state.await_live_published().await;
+        self.requests.requested(self.scope).await;
+        tracing::debug!(scope = ?self.scope, "Cancel delivery observed its committed request");
+        (self.continue_live)().await?;
+        tracing::debug!(scope = ?self.scope, "Cancel delivery waits for a guest block");
         self.runtime.hold_cancel_delivery().guest_block().await;
+        tracing::debug!(scope = ?self.scope, "Cancel delivery reached a guest block");
         // The marker's place is reserved before the guest can react to the request, and only
         // while the entry is open, so it precedes the settlement.
         let mut append = None;
@@ -230,8 +279,8 @@ impl CancelDelivery {
                     self.oplog
                         .enqueue_add(OplogEntry::InvocationCancelDelivered {
                             timestamp: Timestamp::now_utc(),
-                            invocation_id: self.invocation_id,
-                            entity_parent_start_index: None,
+                            invocation_id: self.scope.invocation_id,
+                            entity_parent_start_index: self.scope.entity_parent_start_index,
                         }),
                 );
                 *phase = Phase::Delivered;
@@ -242,15 +291,15 @@ impl CancelDelivery {
             // The guest receives the request in this poll; the append completes on its own. A
             // failed append fails the Store on its own path, so it is only reported here.
             let replay_state = self.replay_state.clone();
-            let invocation_id = self.invocation_id;
+            let scope = self.scope;
             tokio::spawn(
                 async move {
                     match append.await {
                         Ok(marker) => {
-                            replay_state.record_cancel_delivery(invocation_id, None, marker)
+                            replay_state.record_cancel_delivery(scope.invocation_id, scope.entity_parent_start_index, marker)
                         }
                         Err(error) => {
-                            warn!(%error, %invocation_id, "Cancel delivery marker not appended")
+                            warn!(%error, invocation_id = %scope.invocation_id, "Cancel delivery marker not appended")
                         }
                     }
                 }

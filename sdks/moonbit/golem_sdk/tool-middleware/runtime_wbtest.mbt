@@ -6,6 +6,7 @@ test "tool invoke error mapping preserves every protocol variant" {
     InvalidInput("input"),
     ConstraintViolation("constraint"),
     InvalidResult("result"),
+    Cancelled("cancelled"),
   ]
   for error in errors {
     let mapped : ToolInvokeError[String] = error.map_tool(value => {
@@ -45,6 +46,10 @@ test "wire protocol errors retain their exact middleware variants" {
   assert_true(
     decode(@types.ToolError::InvalidResult("bad result"))
     is InvalidResult("bad result"),
+  )
+  assert_true(decode(@types.ToolError::Cancelled) is Cancelled(_))
+  assert_true(
+    encode_tool_error(Cancelled("cancelled")) is @types.ToolError::Cancelled,
   )
 }
 
@@ -1330,9 +1335,7 @@ test "underlying terminals retain cancellation and resource exhaustion across co
     }
     assert_eq(
       encode_tool_error(Cancelled("underlying invocation was cancelled")),
-      @types.ToolError::ConstraintViolation(
-        "underlying invocation was cancelled",
-      ),
+      @types.ToolError::Cancelled,
     )
     assert_eq(
       encode_tool_error(ResourceExhausted("quota")),

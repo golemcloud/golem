@@ -1093,7 +1093,7 @@ impl EnvOverlayProbe for EnvOverlayProbeImpl {
 
 #[tool_definition(version = "1.0.0")]
 pub trait MiddlewareProbe {
-    async fn apply(&self, value: String) -> String;
+    async fn apply(&self, context: golem_rust::tool::InvocationContext, value: String) -> String;
 }
 
 #[derive(Debug, Clone, IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
@@ -1156,6 +1156,7 @@ impl MiddlewareProbeMiddleware for TrapIsolationMiddleware {
     async fn apply(
         &self,
         underlying: &MiddlewareProbeUnderlying,
+        _context: InvocationContext,
         value: String,
     ) -> Result<String, golem_rust::tool::ToolInvokeError<std::convert::Infallible>> {
         if value == "parent-trap" {
@@ -1186,14 +1187,25 @@ impl MiddlewareProbeMiddleware for TrapIsolationMiddleware {
 
 #[tool_implementation]
 impl MiddlewareProbe for MiddlewareProbeImpl {
-    async fn apply(&self, value: String) -> String {
+    async fn apply(&self, context: InvocationContext, value: String) -> String {
         if value == "nested-permanent-trap" {
             panic!("deterministic nested child trap");
         }
-        if value.starts_with("early-child(")
-            || value.starts_with("race-cancelled(")
-            || value.starts_with("race-detached(")
-        {
+        if value.starts_with("race-cancelled(") {
+            let _ = golem_rust::generate_idempotency_key();
+            let cancelled = async {
+                context.signal().cancelled().await;
+            };
+            (
+                wait_at_promise_checkpoint("middleware-race-cancelled"),
+                cancelled,
+            )
+                .race()
+                .await;
+            assert!(context.signal().is_requested());
+            return format!("leaf({value})");
+        }
+        if value.starts_with("early-child(") || value.starts_with("race-detached(") {
             let _ = golem_rust::generate_idempotency_key();
             if value.starts_with("early-child(")
                 && std::env::var("PROVIDER_PROMISE_CHECKPOINT_PORT").is_ok()
@@ -1203,8 +1215,6 @@ impl MiddlewareProbe for MiddlewareProbeImpl {
             }
             let checkpoint = if value.starts_with("early-child(") {
                 "middleware-early-child"
-            } else if value.starts_with("race-cancelled(") {
-                "middleware-race-cancelled"
             } else {
                 "middleware-race-detached"
             };
@@ -1340,32 +1350,47 @@ pub struct TypedInputEvidence {
 
 #[tool_definition(version = "1.0.0")]
 pub trait TypedInputStream {
-    async fn consume(&self, input: AgentStream<TypedInputItem>) -> Vec<TypedInputEvidence>;
+    async fn consume(
+        &self,
+        context: golem_rust::tool::InvocationContext,
+        input: AgentStream<TypedInputItem>,
+    ) -> Result<Vec<TypedInputEvidence>, StreamingError>;
 }
 
 struct TypedInputStreamImpl;
 
 #[tool_implementation]
 impl TypedInputStream for TypedInputStreamImpl {
-    async fn consume(&self, mut input: AgentStream<TypedInputItem>) -> Vec<TypedInputEvidence> {
-        let first = input
-            .next()
-            .await
-            .expect("typed tool input has a first item")
-            .expect("read first typed tool input item");
-        wait_at_promise_checkpoint("typed-input-provider-consumed-first").await;
-        let mut evidence = vec![TypedInputEvidence {
-            label: first.label,
-            ordinal: first.ordinal,
-        }];
-        while let Some(item) = input.next().await {
-            let item = item.expect("read remaining typed tool input item");
-            evidence.push(TypedInputEvidence {
-                label: item.label,
-                ordinal: item.ordinal,
-            });
-        }
-        evidence
+    async fn consume(
+        &self,
+        context: InvocationContext,
+        mut input: AgentStream<TypedInputItem>,
+    ) -> Result<Vec<TypedInputEvidence>, StreamingError> {
+        let read = async {
+            let first = input
+                .next()
+                .await
+                .expect("typed tool input has a first item")
+                .expect("read first typed tool input item");
+            wait_at_promise_checkpoint("typed-input-provider-consumed-first").await;
+            let mut evidence = vec![TypedInputEvidence {
+                label: first.label,
+                ordinal: first.ordinal,
+            }];
+            while let Some(item) = input.next().await {
+                let item = item.expect("read remaining typed tool input item");
+                evidence.push(TypedInputEvidence {
+                    label: item.label,
+                    ordinal: item.ordinal,
+                });
+            }
+            Ok(evidence)
+        };
+        let cancelled = async {
+            context.signal().cancelled().await;
+            Err(StreamingError::Cancelled)
+        };
+        (read, cancelled).race().await
     }
 }
 
@@ -1380,6 +1405,14 @@ pub struct StreamSummary {
 pub enum StreamingError {
     #[tool_error(kind = "runtime-error", exit_code = 7)]
     Declared { bytes_read: u64 },
+    #[tool_error(kind = "runtime-error", exit_code = 130)]
+    Cancelled,
+}
+
+impl golem_rust::agentic::IsCancelled for StreamingError {
+    fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
 }
 
 #[derive(ToolError)]
@@ -1541,6 +1574,7 @@ pub trait Streaming {
 pub trait CapableStreaming {
     async fn run_capable(
         &self,
+        context: golem_rust::tool::InvocationContext,
         path: String,
         stdin: InputStream,
         stdout: OutputStream,
@@ -1912,6 +1946,137 @@ async fn run_nested_capable(bytes: Vec<u8>) -> Vec<u8> {
     output
 }
 
+async fn run_nested_cancellation(
+    context: InvocationContext,
+    mode: &str,
+    mut stdout: OutputStream,
+) -> Result<StreamSummary, StreamingError> {
+    let (setup, writer_mode) = mode.split_once(':').expect("setup and writer mode");
+    if matches!(setup, "before-setup" | "after-handle") {
+        wait_at_promise_checkpoint("nested-parent-before-setup").await;
+    }
+    let rpc = ToolRpc::create("capable-streaming").expect("nested capable tool");
+    let (writer, stdin, closed) = tool_host::create_stdin().await;
+    let (target, mut output) = tool_host::create_output().await;
+    let child = rpc.start_nested(
+        &["run-capable".to_string()],
+        raw_capable_input(&format!("cancel-child:{writer_mode}")),
+        Some(stdin),
+        Some(target),
+        None,
+    );
+    if setup == "after-handle" {
+        wait_at_promise_checkpoint("nested-parent-after-handle").await;
+    }
+    writer
+        .write(b"first:alpha".to_vec())
+        .await
+        .expect("first input");
+    writer
+        .write(b"second:beta-17".to_vec())
+        .await
+        .expect("second input");
+    if writer_mode != "normal" {
+        context.signal().cancelled().await;
+        // Dropping the call requests the child's cancellation and ends its observation. The
+        // child releases its stdin only when it selected its result.
+        child.cancel();
+        closed.wait().await;
+    }
+    // The writer stays open until the child selected its result. In particular, neither
+    // dropping a losing race future nor draining stdout can release the child's blocked work.
+    let result = child.observe().await;
+    drop(writer);
+    if writer_mode == "normal" {
+        result.expect("normal child result");
+    } else {
+        assert!(matches!(
+            result.as_ref().map_err(|error| error.as_ref()),
+            Err(wire::RpcError::Cancelled(_))
+        ));
+    }
+    while let Some(item) = output.next().await {
+        stdout
+            .write(item.expect("child stdout"))
+            .await
+            .expect("forward child output");
+    }
+    stdout.finish().await.expect("finish nested output");
+    if matches!(writer_mode, "ignore" | "normal") {
+        Ok(StreamSummary {
+            chunks_read: 2,
+            bytes_read: 25,
+            output_closed: false,
+        })
+    } else {
+        Err(StreamingError::Cancelled)
+    }
+}
+
+async fn run_cancellable_prefix(
+    context: InvocationContext,
+    mode: &str,
+    mut stdin: InputStream,
+    mut stdout: OutputStream,
+) -> Result<StreamSummary, StreamingError> {
+    let mut prefix = Vec::new();
+    for expected in [b"first:alpha".as_slice(), b"second:beta-17".as_slice()] {
+        let item = stdin
+            .next()
+            .await
+            .expect("input stays open")
+            .expect("input item");
+        assert_eq!(item, expected);
+        prefix.extend(item);
+    }
+    write_owner_file("/cooperative-prefix.bin", &prefix).expect("record local prefix");
+    announce_middleware_probe_effect("cooperative-prefix").await;
+    stdout.write(prefix).await.expect("completed prefix write");
+    wait_at_promise_checkpoint("nested-child-prefix").await;
+    if matches!(mode, "ignore" | "normal") {
+        stdout
+            .write(b":normal".to_vec())
+            .await
+            .expect("normal suffix");
+        stdout.finish().await.expect("normal output");
+        return Ok(StreamSummary {
+            chunks_read: 2,
+            bytes_read: 25,
+            output_closed: false,
+        });
+    }
+    let mut concurrent_stdout = stdout.clone();
+    let work = async {
+        if matches!(mode, "pending" | "before-write") {
+            let mut write = std::pin::pin!(stdout.write(vec![0x93; 64]));
+            std::future::poll_fn(|cx| {
+                assert!(write.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert!(matches!(
+                concurrent_stdout.write(b"overlapping".to_vec()).await,
+                Err(tool_host::StreamWriteError::ConcurrentOperation)
+            ));
+            write.await.expect("pending writer");
+            panic!("the unread output must keep the writer pending");
+        }
+        let item = stdin.next().await;
+        panic!("stdin must stay open without an extra item: {item:?}");
+    };
+    let cancel = async {
+        context.signal().cancelled().await;
+    };
+    (work, cancel).race().await;
+    assert!(context.signal().is_requested());
+    stdout
+        .write(b":cancelled".to_vec())
+        .await
+        .expect("cancel suffix");
+    stdout.finish().await.expect("cancel output");
+    Err(StreamingError::Cancelled)
+}
+
 async fn run_nested(
     stdin: InputStream,
     mut stdout: OutputStream,
@@ -2107,8 +2272,10 @@ async fn run_open_request_body_transmit_wait(
     unreachable!("the open transmission wait returns only through cancellation")
 }
 
-// Holds a nested `marker-echo` tool call whose stdin stays open. Pauses at a promise checkpoint,
-// then writes one stdout chunk and waits until the caller cancels.
+// Holds a nested `marker-echo-held` tool call whose stdin stays open. Pauses at a promise
+// checkpoint, then writes one stdout chunk and waits until the caller cancels. The body owns the
+// call's native import, so its return on cancellation drops the import, which requests the
+// child's cancellation. The child ignores the request; the dropped writer closes its stdin.
 async fn run_open_nested_invoke_wait(
     mut stdout: OutputStream,
 ) -> Result<StreamSummary, StreamingError> {
@@ -2117,33 +2284,36 @@ async fn run_open_nested_invoke_wait(
     let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
     let (writer, nested_stdin, _closed) = tool_host::create_stdin().await;
     let (nested_target, mut nested_stdout) = tool_host::create_output().await;
-    let nested = rpc.start_nested(
-        &["run".to_string()],
-        raw_run_input("marker-echo"),
+    let call = rpc.invoke_and_await(
+        vec!["run".to_string()],
+        raw_run_input("marker-echo-held"),
         Some(nested_stdin),
         Some(nested_target),
         None,
     );
-    writer
-        .write(b"open".to_vec())
-        .await
-        .expect("write nested stdin");
+    let result = async {
+        let result = call.await;
+        panic!("the nested call with open stdin returned {result:?}");
+    };
+    let input = async {
+        writer
+            .write(b"open".to_vec())
+            .await
+            .expect("write nested stdin");
+        std::future::pending::<()>().await;
+    };
     let drain = async {
         while let Some(item) = nested_stdout.next().await {
             item.expect("nested marker-echo stdout failed");
         }
         std::future::pending::<()>().await;
     };
-    let result = async {
-        let result = nested.observe().await;
-        panic!("the nested call with open stdin returned {result:?}");
-    };
     let checkpoint = async {
         wait_at_promise_checkpoint("open-call-held").await;
         assert!(write_chunk(&mut stdout, b"open-call-held".to_vec()).await);
         std::future::pending::<()>().await;
     };
-    (drain, result, checkpoint).join().await;
+    (result, input, drain, checkpoint).join().await;
     unreachable!("the open nested invoke wait returns only through cancellation")
 }
 
@@ -2532,14 +2702,81 @@ impl Streaming for StreamingImpl {
         if mode.starts_with("http-") {
             return stream_through_http(mode, stdin, stdout).await;
         }
-        if mode == "open-receive-wait" {
-            return run_open_websocket_receive_wait(stdout).await;
+        if matches!(
+            mode.as_str(),
+            "open-receive-wait" | "open-transmit-wait" | "open-nested-invoke-wait"
+        ) {
+            let work = async {
+                match mode.as_str() {
+                    "open-receive-wait" => run_open_websocket_receive_wait(stdout).await,
+                    "open-transmit-wait" => run_open_request_body_transmit_wait(stdout).await,
+                    _ => run_open_nested_invoke_wait(stdout).await,
+                }
+            };
+            let cancelled = async {
+                context.signal().cancelled().await;
+                Err(StreamingError::Cancelled)
+            };
+            return (work, cancelled).race().await;
         }
-        if mode == "open-transmit-wait" {
-            return run_open_request_body_transmit_wait(stdout).await;
+        if mode == "unrequested-cancel" {
+            return Err(StreamingError::Cancelled);
         }
-        if mode == "open-nested-invoke-wait" {
-            return run_open_nested_invoke_wait(stdout).await;
+        if matches!(mode.as_str(), "accepted-unread" | "cancelled-echo") {
+            let work = async {
+                stdout
+                    .write(MARKER.to_vec())
+                    .await
+                    .expect("accept unread marker");
+                if mode == "accepted-unread" {
+                    println!("accepted-unread-marker");
+                }
+                while stdin.next().await.is_some() {}
+                Ok(StreamSummary {
+                    chunks_read: 0,
+                    bytes_read: 0,
+                    output_closed: false,
+                })
+            };
+            let cancelled = async {
+                context.signal().cancelled().await;
+                Err(StreamingError::Cancelled)
+            };
+            let result = (work, cancelled).race().await;
+            if matches!(result, Err(StreamingError::Cancelled)) {
+                stdout
+                    .fail(ByteStreamFailure::Cancelled)
+                    .await
+                    .expect("cancel stdout");
+            }
+            return result;
+        }
+        if matches!(mode.as_str(), "cooperative-cancel" | "cooperative-success") {
+            assert!(!context.signal().is_requested());
+            stdout.write(MARKER.to_vec()).await.expect("ready marker");
+            let read = async {
+                stdin.next().await.expect("stdin item").expect("stdin read");
+                panic!("stdin must remain open while cancellation is requested");
+            };
+            let cancelled = async {
+                context.signal().cancelled().await;
+            };
+            (read, cancelled).race().await;
+            assert!(context.signal().is_requested());
+            stdout
+                .write(b"cancel-observed".to_vec())
+                .await
+                .expect("cancellation marker");
+            stdout.finish().await.expect("finish after cancellation");
+            return if mode == "cooperative-cancel" {
+                Err(StreamingError::Cancelled)
+            } else {
+                Ok(StreamSummary {
+                    chunks_read: 0,
+                    bytes_read: 0,
+                    output_closed: false,
+                })
+            };
         }
         if let Some(size) = mode.strip_prefix("piped-unread-source:") {
             let size: usize = size.parse().expect("source chunk size");
@@ -2668,6 +2905,7 @@ impl Streaming for StreamingImpl {
         if matches!(
             mode.as_str(),
             "marker-echo"
+                | "marker-echo-held"
                 | "trap"
                 | "trap-after-clean-eof"
                 | "native-trap-after-clean-eof"
@@ -2710,14 +2948,6 @@ impl Streaming for StreamingImpl {
                 assert_eq!(stdin.next().await.unwrap().unwrap(), b"cancel");
                 drop(write);
                 println!("pending-output-write-dropped");
-                while stdin.next().await.is_some() {}
-            }
-            "accepted-unread" => {
-                stdout
-                    .write(MARKER.to_vec())
-                    .await
-                    .expect("accept unread marker");
-                println!("accepted-unread-marker");
                 while stdin.next().await.is_some() {}
             }
             "empty" => {}
@@ -3019,6 +3249,11 @@ impl Streaming for StreamingImpl {
             let _ = stdout.finish().await;
             wait_at_crash_checkpoint(&(), "provider-clean-stdout-before-trap").await;
             panic!("deterministic streaming tool trap after clean stdout");
+        }
+        if mode == "marker-echo-held" {
+            // Stays running after its stdin closed, until the test saw the cancellation request
+            // that its caller's drop sent.
+            wait_at_promise_checkpoint("open-call-child-held").await;
         }
         summary.output_closed |= stdout.finish().await.is_err();
         Ok(summary)
@@ -3369,19 +3604,34 @@ struct CapableStreamingImpl;
 impl CapableStreaming for CapableStreamingImpl {
     async fn run_capable(
         &self,
+        context: InvocationContext,
         path: String,
         mut stdin: InputStream,
         mut stdout: OutputStream,
     ) -> Result<StreamSummary, StreamingError> {
-        let mut bytes = Vec::new();
-        let mut chunks_read = 0;
-        while let Some(item) = stdin.next().await {
-            let Ok(chunk) = item else {
-                break;
-            };
-            chunks_read += 1;
-            bytes.extend(chunk);
+        if let Some(mode) = path.strip_prefix("cancel-parent:") {
+            return run_nested_cancellation(context, mode, stdout).await;
         }
+        if let Some(mode) = path.strip_prefix("cancel-child:") {
+            return run_cancellable_prefix(context, mode, stdin, stdout).await;
+        }
+        let read = async {
+            let mut bytes = Vec::new();
+            let mut chunks_read = 0;
+            while let Some(item) = stdin.next().await {
+                let Ok(chunk) = item else {
+                    break;
+                };
+                chunks_read += 1;
+                bytes.extend(chunk);
+            }
+            Ok((bytes, chunks_read))
+        };
+        let cancelled = async {
+            context.signal().cancelled().await;
+            Err(StreamingError::Cancelled)
+        };
+        let (bytes, chunks_read) = (read, cancelled).race().await?;
 
         if let Some(path) = path.strip_prefix("return-cutoff-file:") {
             write_owner_file(path, b"before").expect("write before return");

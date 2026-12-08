@@ -1011,6 +1011,11 @@ pub trait ToolStreamingCaller {
     async fn capable_stdout_before_result(&self, path: String, input: Vec<u8>) -> Vec<u8>;
     async fn hold_synchronous_capable_input(&self, input: Vec<u8>);
     async fn hold_fire_and_forget_capable_input(&self, input: Vec<u8>);
+    async fn cooperative_nested_cancellation(
+        &self,
+        context: golem_rust::agentic::InvocationContext,
+        mode: String,
+    ) -> (bool, Vec<u8>);
     async fn hold_capable_child_after_return(&self, input: Vec<u8>);
     async fn hold_capable_live_output_checkpoint(&self, path: String, input: Vec<u8>);
     async fn capable_modes(&self) -> Vec<String>;
@@ -2682,7 +2687,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let (mut cancel_source, cancel_stdin) =
             golem_rust::golem_agentic::wit_stream::new::<Result<Vec<u8>, ByteStreamFailure>>();
         let mut cancelled = StreamingClient::default()
-            .run("marker-echo".to_string(), cancel_stdin)
+            .run("cancelled-echo".to_string(), cancel_stdin)
             .await
             .expect("start native cancellation case");
         assert_eq!(first_chunk(&mut cancelled).await, b"marker:");
@@ -4288,14 +4293,11 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         // Poll the result throughout the gate wait, not only after cancellation.
         let (result, (), timer) = (raw_result(&native), cancel, timer).join().await;
         assert!(
-            matches!(
-                result.as_ref().map_err(|error| error.as_ref()),
-                Err(RpcError::Cancelled(_))
-            ),
-            "explicit native cancellation must select cancelled"
+            result.is_ok(),
+            "the native handler preserves its successful return after observing cancellation"
         );
         vec![
-            "cancelled".to_string(),
+            "cancel-observed".to_string(),
             timer.to_string(),
             ClockRaceClient::new()
                 .follow_up()
@@ -4391,7 +4393,9 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         assert_eq!(raw_chunk(&mut cancel_stdout).await, b"native:started");
         assert_eq!(raw_chunk(&mut cancel_stderr).await, b"diagnostic:started");
         cancelled.cancel();
-        assert!(raw_result(&cancelled).await.is_err());
+        raw_result(&cancelled)
+            .await
+            .expect("native handler returned success after cancellation");
 
         let (counter_target, counter_stdout) = tool_host::create_output().await;
         rpc.invoke_and_await(
@@ -4993,7 +4997,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let (cancel_target, mut cancel_stdout) = tool_host::create_output().await;
         let cancelled = rpc.start_nested(
             &path,
-            raw_input("marker-echo"),
+            raw_input("cancelled-echo"),
             Some(pump_tool_stdin(cancel_stdin)),
             Some(cancel_target),
             None,
@@ -5313,6 +5317,37 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         wait_at_crash_checkpoint("fire-capable-parent-open").await;
     }
 
+    async fn cooperative_nested_cancellation(
+        &self,
+        context: InvocationContext,
+        mode: String,
+    ) -> (bool, Vec<u8>) {
+        let rpc = ToolRpc::create("capable-streaming").expect("capable tool");
+        let (writer, stdin, _closed) = tool_host::create_stdin().await;
+        let (target, stdout) = tool_host::create_output().await;
+        let parent = rpc.start_nested(
+            &["run-capable".to_string()],
+            raw_capable_input(&format!("cancel-parent:{mode}")),
+            Some(stdin),
+            Some(target),
+            None,
+        );
+        if !mode.ends_with(":normal") {
+            context.signal().cancelled().await;
+            parent.cancel();
+        }
+        let result = parent.observe().await;
+        let cancelled = matches!(
+            result.as_ref().map_err(|error| error.as_ref()),
+            Err(RpcError::Cancelled(_))
+        );
+        if !cancelled {
+            result.expect("nested parent result");
+        }
+        drop(writer);
+        (cancelled, read_all(stdout).await)
+    }
+
     async fn hold_capable_child_after_return(&self, input: Vec<u8>) {
         spawn_local(async move {
             wait_at_crash_checkpoint("capable-child-after-return").await;
@@ -5498,7 +5533,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 .is_empty()
         );
         cancelled.cancel();
-        let _ = raw_result(&cancelled).await;
+        assert!(matches!(
+            raw_result(&cancelled).await.as_ref().map_err(|error| error.as_ref()),
+            Err(RpcError::Cancelled(_))
+        ));
         drop(cancelled_source);
         drop(cancelled);
         drop(cancelled_stdout);
@@ -6009,9 +6047,12 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         assert!(source.write_all(vec![Ok(input)]).await.is_empty());
         wait_at_crash_checkpoint("capable-open-input").await;
         result.cancel();
+        assert!(matches!(
+            raw_result(&result).await.as_ref().map_err(|error| error.as_ref()),
+            Err(RpcError::Cancelled(_))
+        ));
         drop(source);
         drop(stdout);
-        let _ = raw_result(&result).await;
     }
 
     async fn hold_capable_checkpoint(&self, path: String, input: Vec<u8>) {

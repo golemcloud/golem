@@ -6086,21 +6086,12 @@ async fn local_cancellation_intent_recovers_without_retry_and_preserves_terminal
 
 /// Reads an item and a terminal through the observer-enabled tool input path.
 async fn producer_cancel_observed_at_the_end_of_input(
-    failure: Option<StreamError>,
+    terminal: StreamTerminal,
 ) -> Option<StreamError> {
     let (producer, streams, reader, handle) = backpressured_session_input().await;
     drop(reader);
-    match failure {
-        Some(error) => producer
-            .cancel_open(
-                None,
-                handle.stream_id,
-                StreamTerminalAuthor::Host,
-                StreamTerminal::Failed(error),
-            )
-            .await
-            .unwrap(),
-        None => {
+    match terminal {
+        StreamTerminal::Finished => {
             producer
                 .end(
                     None,
@@ -6112,6 +6103,10 @@ async fn producer_cancel_observed_at_the_end_of_input(
                 .await
                 .unwrap();
         }
+        terminal => producer
+            .cancel_open(None, handle.stream_id, StreamTerminalAuthor::Host, terminal)
+            .await
+            .unwrap(),
     }
     let observed = Arc::new(OnceLock::new());
     let mut consumer = DurableInputProducer::new(
@@ -6152,12 +6147,20 @@ async fn a_producer_cancel_ends_the_input_and_reports_its_reason() {
         ))),
     ] {
         assert_eq!(
-            producer_cancel_observed_at_the_end_of_input(Some(error.clone())).await,
+            producer_cancel_observed_at_the_end_of_input(StreamTerminal::Failed(error.clone()))
+                .await,
             Some(error),
         );
     }
     assert_eq!(
-        producer_cancel_observed_at_the_end_of_input(None).await,
+        producer_cancel_observed_at_the_end_of_input(StreamTerminal::ConsumerCancelled {
+            details: Some("session completed with unread input".into()),
+        })
+        .await,
+        Some(StreamError::Cancelled),
+    );
+    assert_eq!(
+        producer_cancel_observed_at_the_end_of_input(StreamTerminal::Finished).await,
         None
     );
 }
@@ -6165,12 +6168,15 @@ async fn a_producer_cancel_ends_the_input_and_reports_its_reason() {
 #[test]
 #[test_r::timeout("15s")]
 async fn ordinary_input_propagates_producer_failure_instead_of_eof() {
-    for error in [
-        StreamError::Interrupted("input deleted".into()),
-        StreamError::Trapped("producer trapped".into()),
-        StreamError::ResourceExhausted("memory limit".into()),
-        StreamError::Abandoned,
-        StreamError::Cancelled,
+    for terminal in [
+        StreamTerminal::Failed(StreamError::Interrupted("input deleted".into())),
+        StreamTerminal::Failed(StreamError::Trapped("producer trapped".into())),
+        StreamTerminal::Failed(StreamError::ResourceExhausted("memory limit".into())),
+        StreamTerminal::Failed(StreamError::Abandoned),
+        StreamTerminal::Failed(StreamError::Cancelled),
+        StreamTerminal::ConsumerCancelled {
+            details: Some("session completed with unread input".into()),
+        },
     ] {
         let (producer, streams, reader, handle) = backpressured_session_input().await;
         drop(reader);
@@ -6179,7 +6185,7 @@ async fn ordinary_input_propagates_producer_failure_instead_of_eof() {
                 None,
                 handle.stream_id,
                 StreamTerminalAuthor::Host,
-                StreamTerminal::Failed(error.clone()),
+                terminal.clone(),
             )
             .await
             .unwrap();
@@ -6197,8 +6203,8 @@ async fn ordinary_input_propagates_producer_failure_instead_of_eof() {
             consumer.receive_value(None).await.unwrap(),
             Some(DurableInputEvent::Terminal {
                 authored_by: StreamTerminalAuthor::Host,
-                terminal: StreamTerminal::Failed(ref failure),
-            }) if failure == &error
+                terminal: ref actual,
+            }) if actual == &terminal
         ));
     }
 }

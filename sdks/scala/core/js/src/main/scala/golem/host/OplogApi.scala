@@ -741,10 +741,18 @@ object OplogApi {
     final case class RpcWaitersWoken(ts: ContextApi.DateTime, invocationId: UUID) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
-    final case class InvocationCancelRequested(ts: ContextApi.DateTime, invocationId: UUID) extends OplogEntry {
+    final case class InvocationCancelRequested(
+      ts: ContextApi.DateTime,
+      invocationId: UUID,
+      entityParentStartIndex: Option[BigInt]
+    ) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
-    final case class InvocationCancelDelivered(ts: ContextApi.DateTime, invocationId: UUID) extends OplogEntry {
+    final case class InvocationCancelDelivered(
+      ts: ContextApi.DateTime,
+      invocationId: UUID,
+      entityParentStartIndex: Option[BigInt]
+    ) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
     final case class AwaitedRpc(ts: ContextApi.DateTime, invocationId: UUID, recordKind: String) extends OplogEntry {
@@ -970,10 +978,18 @@ object OplogApi {
           RpcWaitersWoken(ts = parseDateTime(ww.timestamp), invocationId = JsUuid.toUuid(ww.invocationId))
         case "invocation-cancel-requested" =>
           val ic = v.asInstanceOf[JsInvocationCancelParameters]
-          InvocationCancelRequested(ts = parseDateTime(ic.timestamp), invocationId = JsUuid.toUuid(ic.invocationId))
+          InvocationCancelRequested(
+            ts = parseDateTime(ic.timestamp),
+            invocationId = JsUuid.toUuid(ic.invocationId),
+            entityParentStartIndex = ic.entityParentStartIndex.toOption.map(index => BigInt(index.toString))
+          )
         case "invocation-cancel-delivered" =>
           val ic = v.asInstanceOf[JsInvocationCancelParameters]
-          InvocationCancelDelivered(ts = parseDateTime(ic.timestamp), invocationId = JsUuid.toUuid(ic.invocationId))
+          InvocationCancelDelivered(
+            ts = parseDateTime(ic.timestamp),
+            invocationId = JsUuid.toUuid(ic.invocationId),
+            entityParentStartIndex = ic.entityParentStartIndex.toOption.map(index => BigInt(index.toString))
+          )
         case "awaited-rpc" =>
           val ar = v.asInstanceOf[JsAwaitedRpcParameters]
           AwaitedRpc(

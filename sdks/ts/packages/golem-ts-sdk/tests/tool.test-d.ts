@@ -535,6 +535,7 @@ type OptionalStreamContext = Parameters<
 >[1];
 const contextWithoutOptionalStdin: OptionalStreamContext = {
   caller: undefined as never,
+  signal: new AbortController().signal,
 };
 void contextWithoutOptionalStdin;
 
@@ -1066,6 +1067,7 @@ const mappedAdapterCause:
   | { readonly tag: 'invalid-input'; readonly val: string }
   | { readonly tag: 'constraint-violation'; readonly val: string }
   | { readonly tag: 'invalid-result'; readonly val: string }
+  | { readonly tag: 'cancelled' }
   | {
       readonly tag: 'unknown-error';
       readonly name: string;

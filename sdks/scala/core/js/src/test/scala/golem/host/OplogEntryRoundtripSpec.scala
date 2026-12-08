@@ -1062,7 +1062,28 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         js.Dynamic.literal(timestamp = ts(), invocationId = invocationUuidJs)
       )
       val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.InvocationCancelRequested]
-      assertTrue(parsed.invocationId == invocationUuid)
+      assertTrue(parsed.invocationId == invocationUuid, parsed.entityParentStartIndex.isEmpty)
+    },
+    test("InvocationCancelRequested keeps the entity Start index of each request") {
+      def request(start: Int) = OplogEntry
+        .fromJs(
+          wrapEntry(
+            "invocation-cancel-requested",
+            js.Dynamic.literal(
+              timestamp = ts(),
+              invocationId = invocationUuidJs,
+              entityParentStartIndex = js.BigInt(start.toString)
+            )
+          )
+        )
+        .asInstanceOf[OplogEntry.InvocationCancelRequested]
+      val first  = request(12)
+      val second = request(49)
+      assertTrue(
+        first.invocationId == second.invocationId,
+        first.entityParentStartIndex.contains(BigInt(12)),
+        second.entityParentStartIndex.contains(BigInt(49))
+      )
     },
     test("InvocationCancelDelivered from dynamic") {
       val raw = wrapEntry(
@@ -1070,7 +1091,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         js.Dynamic.literal(timestamp = ts(), invocationId = invocationUuidJs)
       )
       val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.InvocationCancelDelivered]
-      assertTrue(parsed.invocationId == invocationUuid)
+      assertTrue(parsed.invocationId == invocationUuid, parsed.entityParentStartIndex.isEmpty)
     },
     test("AwaitedRpc from dynamic") {
       val raw = wrapEntry(
