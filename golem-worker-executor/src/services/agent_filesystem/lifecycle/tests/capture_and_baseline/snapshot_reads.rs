@@ -36,6 +36,9 @@ struct CaptureRestore {
     held: std::sync::Mutex<Option<RestoreHold>>,
     /// The paths of the capture directory that the listings listed, in order.
     listed: std::sync::Mutex<Vec<PathBuf>>,
+    /// The hold of the next listing: it says that it started, and it lists when the test
+    /// releases it.
+    held_listing: std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 /// What a held restore of one file waits on: it says that it started, it writes the file when the
@@ -63,7 +66,17 @@ impl CaptureRestore {
             restored: std::sync::Mutex::default(),
             held: std::sync::Mutex::default(),
             listed: std::sync::Mutex::default(),
+            held_listing: std::sync::Mutex::default(),
         })
+    }
+
+    /// Holds the next listing, which runs on when its caller drops, as a store call does. Gives the
+    /// receiver of its start and the sender of its release.
+    fn hold_next_listing(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, started_receiver) = oneshot::channel();
+        let (release_sender, release) = oneshot::channel();
+        *self.held_listing.lock().unwrap() = Some((started, release));
+        (started_receiver, release_sender)
     }
 
     /// Holds the next restore of one file. The held restore runs as a job of its own, as a
@@ -133,6 +146,14 @@ impl RestoreFile for CaptureRestore {
 
     async fn list_directory(&self, path: &Path) -> Result<SavedListing, anyhow::Error> {
         self.listed.lock().unwrap().push(path.to_path_buf());
+        let held = self.held_listing.lock().unwrap().take();
+        if let Some((started, release)) = held {
+            tokio::spawn(async move {
+                let _ = started.send(());
+                let _ = release.await;
+            })
+            .await?;
+        }
         Ok(self.list_blocking(path)?)
     }
 }
@@ -439,6 +460,61 @@ async fn a_shutdown_waits_for_a_snapshot_read_dropped_before_its_head() {
     // The dropped read still works in the scratch directory, so the shutdown waits for it.
     assert_eq!(ended_while_held, None);
     assert_eq!(written, Ok(SavedEntry::File));
+}
+
+#[test]
+async fn a_shutdown_waits_for_a_snapshot_listing_dropped_before_it_ends() {
+    let mut ended_while_held = Vec::new();
+    for hold_listing in [false, true] {
+        let store = InitialFileStore::new().await;
+        let filesystems = crate::services::agent_filesystem::AgentFilesystems::new(
+            &crate::services::golem_config::FilesystemStorageConfig::default(),
+            Arc::clone(&store.service),
+        )
+        .await
+        .unwrap();
+        let restore = CaptureRestore::new(
+            &[("a.txt", b"saved")],
+            &record(&[], serde_json::json!([]), serde_json::json!([])),
+            1,
+        );
+        // The listing restores the record first, and then lists the directory.
+        let (started, release) = if hold_listing {
+            restore.hold_next_listing()
+        } else {
+            let held = restore.hold_next_restore();
+            let (released_sender, released) = oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = released.await;
+                let _ = held.release.send(());
+            });
+            (held.started, released_sender)
+        };
+
+        {
+            let dropped = filesystems.list_snapshot_directory(Arc::clone(&restore), "/");
+            tokio::pin!(dropped);
+            tokio::select! {
+                result = &mut dropped => panic!("the held listing ended: {result:?}"),
+                started = started => started.unwrap(),
+            }
+        }
+        let shut_down = filesystems.shut_down();
+        tokio::pin!(shut_down);
+        let ended = match tokio::time::timeout(Duration::from_millis(500), &mut shut_down).await {
+            Ok(result) => Some(result.map_err(|error| error.to_string())),
+            Err(_) => None,
+        };
+        release.send(()).unwrap();
+        if ended.is_none() {
+            shut_down.await.unwrap();
+        }
+        ended_while_held.push((hold_listing, ended));
+    }
+
+    // The dropped listing still works in the scratch directory, so the shutdown waits for it
+    // while it restores the record and while it lists the directory.
+    assert_eq!(ended_while_held, vec![(false, None), (true, None)]);
 }
 
 /// Lists `path` from the snapshot that `restore` gives.
