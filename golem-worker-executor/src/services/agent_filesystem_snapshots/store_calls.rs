@@ -30,7 +30,8 @@ use super::registry::{JobRuns, JobTicket, Registry};
 use super::transitions::{self, CallKind};
 use crate::filesystem_snapshot::{
     AgentSnapshots, CallError, ChangeDetection, Failed, FilesystemSnapshotStore, ReadError,
-    RestoreFailure, RunSlots, SaveError, SavedEntry, Slot, SnapshotInfo, SnapshotName, Withdrawal,
+    RestoreFailure, RunSlots, SaveError, SavedEntry, SavedListing, Slot, SnapshotInfo,
+    SnapshotName, Withdrawal,
 };
 use crate::metrics::filesystem_snapshots::{DeleteOperation, DeleteOutcome};
 use crate::services::agent_filesystem::{RestoreClass, RestoreError, RestoreFile, RestoreTree};
@@ -1030,6 +1031,20 @@ impl RestoreFile for StoreRestore {
             .map_err(|error| {
                 anyhow::Error::new(error).context(format!(
                     "restore a file of the filesystem snapshot {}",
+                    self.name
+                ))
+            })
+    }
+
+    /// A call takes no slot of the restores, so it does not wait for the restores of starts.
+    async fn list_directory(&self, path: &Path) -> Result<SavedListing, anyhow::Error> {
+        let name = super::store_name(&self.name)?;
+        self.store
+            .list_directory(&self.agent, &name, path, &self.file_slots)
+            .await
+            .map_err(|error| {
+                anyhow::Error::new(error).context(format!(
+                    "list a directory of the filesystem snapshot {}",
                     self.name
                 ))
             })

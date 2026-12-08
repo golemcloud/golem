@@ -1353,6 +1353,7 @@ pub(crate) async fn file_system_node_is_not_found(
             component_owner_account_id: Some(executor.context.account_id.into()),
             auth_ctx: Some(executor.auth_ctx().into()),
             caller: Some(callers::anonymous().into()),
+            mode: golem_api_grpc::proto::golem::worker::FileReadMode::NewestSnapshot as i32,
         })
         .await?
         .into_inner();

@@ -2496,14 +2496,17 @@ impl WorkerService {
             .await
     }
 
+    /// Lists the node at `path` of the agent in `mode`, and gives where the listing found the
+    /// files.
     pub async fn get_file_system_node(
         &self,
         agent_id: &OwnedAgentId,
         path: CanonicalFilePath,
+        mode: FileReadMode,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
         surface: Surface,
-    ) -> WorkerResult<Vec<ComponentFileSystemNode>> {
+    ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)> {
         let agent = self
             .managed_agent(
                 agent_id,
@@ -2525,6 +2528,7 @@ impl WorkerService {
             .get_file_system_node(
                 &agent_id.agent_id,
                 path,
+                mode,
                 agent_id.environment_id,
                 agent.component.account_id,
                 auth_ctx,
@@ -6939,12 +6943,13 @@ mod tests {
             &self,
             _: &AgentId,
             _: CanonicalFilePath,
+            _: FileReadMode,
             _: EnvironmentId,
             _: AccountId,
             _: AuthCtx,
-        ) -> WorkerResult<Vec<ComponentFileSystemNode>> {
+        ) -> WorkerResult<(FileReadSource, Vec<ComponentFileSystemNode>)> {
             self.effects.lock().unwrap().push("filesystem-node");
-            Ok(Vec::new())
+            Ok((FileReadSource::Live, Vec::new()))
         }
 
         async fn get_agent_wallet(
@@ -8662,7 +8667,14 @@ mod tests {
             .unwrap();
         harness
             .worker_service
-            .get_file_system_node(&owned, path.clone(), None, auth_ctx.clone(), Surface::Rest)
+            .get_file_system_node(
+                &owned,
+                path.clone(),
+                FileReadMode::NewestSnapshot,
+                None,
+                auth_ctx.clone(),
+                Surface::Rest,
+            )
             .await
             .unwrap();
         let _contents = harness

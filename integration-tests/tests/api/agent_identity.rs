@@ -1315,7 +1315,11 @@ async fn management_statuses(
         ),
         (
             "get_files",
-            status(&client.get_files(&environment, &agent, "/", None).await),
+            status(
+                &client
+                    .get_files(&environment, &agent, "/", None, None)
+                    .await,
+            ),
         ),
         (
             "get_agent_wallet",

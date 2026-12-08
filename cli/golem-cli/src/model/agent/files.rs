@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::log::logln;
+use crate::model::agent::action_result::AgentFileSource;
 use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::*;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentFilesView {
+    pub source: AgentFileSource,
     pub nodes: Vec<FileNodeView>,
 }
 

@@ -35,8 +35,8 @@ use golem_client::api::{
     WorkerClientLive, WorkerError,
 };
 use golem_client::model::{
-    AgentKeyRequest, CompleteParameters, CreateAgentRequest, UpdateWorkerRequest,
-    WorkersMetadataRequest,
+    AgentFilesSourceKind, AgentKeyRequest, CompleteParameters, CreateAgentRequest,
+    UpdateWorkerRequest, WorkersMetadataRequest,
 };
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::account::{AccountEmail, AccountId};
@@ -1096,20 +1096,34 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         Ok(invocation.state == golem_client::model::InvocationState::Cancelled)
     }
 
-    async fn get_file_system_node(
+    async fn list_files(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Vec<AgentFileSystemNode>> {
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Vec<AgentFileSystemNode>)> {
         let client = self
             .deps
             .worker_service()
             .worker_http_client(&self.token)
             .await;
         let result = client
-            .get_files(&agent_id.environment_id.0, &agent_id.agent_id.0, path, None)
+            .get_files(
+                &agent_id.environment_id.0,
+                &agent_id.agent_id.0,
+                path,
+                None,
+                Some(latest),
+            )
             .await?;
-        Ok(result.nodes)
+        let source = match (result.source.kind, result.source.oplog_index) {
+            (AgentFilesSourceKind::Live, None) => FileReadSource::Live,
+            (AgentFilesSourceKind::Snapshot, Some(index)) => FileReadSource::Snapshot {
+                index: OplogIndex::from_u64(index),
+            },
+            _ => return Err(anyhow!("Invalid source of the listed files")),
+        };
+        Ok((source, result.nodes))
     }
 
     async fn read_file(

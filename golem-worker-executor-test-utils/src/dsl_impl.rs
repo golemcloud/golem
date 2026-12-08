@@ -15,7 +15,6 @@
 use super::TestWorkerExecutor;
 use crate::component_writer::CachedAnalysis;
 use anyhow::anyhow;
-use applying::Apply;
 use bytes::Bytes;
 use golem_api_grpc::proto::golem::worker::{
     AgentInvocationMode, AgentKey as ProtoAgentKey, AgentTarget as ProtoAgentTarget,
@@ -1307,56 +1306,18 @@ impl TestDsl for TestWorkerExecutor {
     }
 
     #[tracing::instrument(level = "info", skip_all, fields(%agent_id, path))]
-    async fn get_file_system_node(
+    async fn list_files(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Vec<AgentFileSystemNode>> {
-        let response = self
-            .client
-            .clone()
-            .get_file_system_node(GetFileSystemNodeRequest {
-                agent_id: Some(agent_id.agent_id.into()),
-                path: path.to_string(),
-                environment_id: Some(agent_id.environment_id.into()),
-                component_owner_account_id: Some(self.context.account_id.into()),
-                auth_ctx: Some(self.auth_ctx().into()),
-                caller: Some(Caller::anonymous().into()),
-            })
-            .await?
-            .into_inner();
-
-        match response.result {
-            Some(workerexecutor::v1::get_file_system_node_response::Result::DirSuccess(data)) => {
-                data.nodes
-                    .into_iter()
-                    .map(|v| {
-                        let converted: ComponentFileSystemNode = v
-                            .try_into()
-                            .map_err(|_| anyhow!("Failed to convert node"))?;
-                        Ok::<_, anyhow::Error>(converted.into())
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            }
-            Some(workerexecutor::v1::get_file_system_node_response::Result::FileSuccess(data)) => {
-                let file_node = data
-                    .file
-                    .ok_or(anyhow!("Missing file data in response"))?
-                    .apply(ComponentFileSystemNode::try_from)
-                    .map_err(|_| anyhow!("Failed to convert file node"))?
-                    .into();
-                Ok(vec![file_node])
-            }
-            Some(workerexecutor::v1::get_file_system_node_response::Result::NotFound(_)) => {
-                Ok(Vec::new())
-            }
-            Some(workerexecutor::v1::get_file_system_node_response::Result::Failure(error)) => {
-                Err(anyhow!("Error getting file system node: {error:?}"))
-            }
-            None => Err(anyhow!(
-                "No response from golem-worker-executor list-directory call"
-            )),
-        }
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Vec<AgentFileSystemNode>)> {
+        let mode = if latest {
+            FileReadMode::Latest
+        } else {
+            FileReadMode::NewestSnapshot
+        };
+        self.list_files_in_mode(agent_id, path, mode).await
     }
 
     async fn read_file(
@@ -1407,6 +1368,75 @@ impl TestDsl for TestWorkerExecutor {
 impl TestWorkerExecutor {
     /// Reads the file at `path` of the agent in `mode` and gives where the read found it.
     #[tracing::instrument(level = "info", skip_all, fields(%agent_id, path, ?mode))]
+    /// Lists the node at `path` of the agent in `mode`, and gives where the listing found the
+    /// files. A path that names nothing gives no nodes. A worker error of a failed listing is
+    /// typed, and a file read error, such as `FilesNotReconstructible`, is a `FileReadError`.
+    pub async fn list_files_in_mode(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+        mode: FileReadMode,
+    ) -> anyhow::Result<(FileReadSource, Vec<AgentFileSystemNode>)> {
+        let response = self
+            .client
+            .clone()
+            .get_file_system_node(GetFileSystemNodeRequest {
+                agent_id: Some(agent_id.agent_id.into()),
+                path: path.to_string(),
+                environment_id: Some(agent_id.environment_id.into()),
+                component_owner_account_id: Some(self.context.account_id.into()),
+                auth_ctx: Some(self.auth_ctx().into()),
+                caller: Some(Caller::anonymous().into()),
+                mode: golem_api_grpc::proto::golem::worker::FileReadMode::from(mode) as i32,
+            })
+            .await?
+            .into_inner();
+        let source = || {
+            response
+                .source
+                .ok_or(FileReadError::InvalidResponse)
+                .and_then(FileReadSource::try_from)
+                .map_err(|error| anyhow!("Invalid listing source: {error}"))
+        };
+        let convert = |node: golem_api_grpc::proto::golem::worker::FileSystemNode| {
+            ComponentFileSystemNode::try_from(node)
+                .map(AgentFileSystemNode::from)
+                .map_err(|_| anyhow!("Failed to convert node"))
+        };
+        match response.result.clone() {
+            Some(workerexecutor::v1::get_file_system_node_response::Result::DirSuccess(data)) => {
+                let nodes = data
+                    .nodes
+                    .into_iter()
+                    .map(convert)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((source()?, nodes))
+            }
+            Some(workerexecutor::v1::get_file_system_node_response::Result::FileSuccess(data)) => {
+                let node = convert(data.file.ok_or(anyhow!("Missing file data in response"))?)?;
+                Ok((source()?, vec![node]))
+            }
+            Some(workerexecutor::v1::get_file_system_node_response::Result::NotFound(_)) => {
+                Ok((source()?, Vec::new()))
+            }
+            Some(workerexecutor::v1::get_file_system_node_response::Result::Failure(error)) => {
+                let message = format!("Error getting file system node: {error:?}");
+                Err(anyhow::Error::new(
+                    WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+                )
+                .context(message))
+            }
+            Some(workerexecutor::v1::get_file_system_node_response::Result::ReadError(error)) => {
+                Err(anyhow::Error::new(
+                    FileReadError::try_from(error).unwrap_or(FileReadError::InvalidResponse),
+                ))
+            }
+            None => Err(anyhow!(
+                "No response from golem-worker-executor list-directory call"
+            )),
+        }
+    }
+
     pub async fn read_file_in_mode(
         &self,
         agent_id: &OwnedAgentId,

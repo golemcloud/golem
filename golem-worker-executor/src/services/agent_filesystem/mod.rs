@@ -264,6 +264,20 @@ impl AgentFilesystems {
         .await
     }
 
+    /// Lists the guest path `path` in a filesystem snapshot, as [`list_snapshot_directory`] says,
+    /// in the scratch directory of the executor.
+    pub(crate) async fn list_snapshot_directory(
+        &self,
+        snapshot: Arc<impl RestoreFile + 'static>,
+        path: &str,
+    ) -> Result<golem_service_base::model::GetFileSystemNodeResult, SnapshotReadFailure> {
+        let work = self
+            .admission
+            .enter()
+            .ok_or(golem_common::model::filesystem::FileReadError::Lifecycle)?;
+        list_snapshot_directory(work, self.scratch.path(), snapshot, path).await
+    }
+
     /// Returns the file loader that owns the `.initial-files` host directory.
     ///
     /// Each call gives the same loader. No other loader can have the directory, because the loader

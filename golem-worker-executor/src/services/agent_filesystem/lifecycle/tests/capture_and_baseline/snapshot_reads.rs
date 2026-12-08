@@ -13,12 +13,15 @@
 // limitations under the License.
 
 use super::*;
-use crate::filesystem_snapshot::SavedEntry;
+use crate::filesystem_snapshot::{SavedEntry, SavedListing, SavedNode, SavedNodeKind};
 use golem_common::model::filesystem::{
     FileByteSelection, FileReadError, FileReadHead, FileReadSource,
 };
 use golem_common::model::oplog::OplogIndex;
-use golem_service_base::model::FileReadResponse;
+use golem_service_base::model::{
+    ComponentFileSystemNode, ComponentFileSystemNodeDetails, FileReadResponse,
+    GetFileSystemNodeResult,
+};
 use std::time::Duration;
 use test_r::test;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
@@ -123,6 +126,63 @@ impl RestoreFile for CaptureRestore {
                 .await?
             }
         }
+    }
+
+    async fn list_directory(&self, path: &Path) -> Result<SavedListing, anyhow::Error> {
+        Ok(self.list_blocking(path)?)
+    }
+}
+
+impl CaptureRestore {
+    /// Lists the path of the capture directory as the store does: the walk follows no symlink.
+    fn list_blocking(&self, path: &Path) -> std::io::Result<SavedListing> {
+        let node = |path: &Path, metadata: &std::fs::Metadata| SavedNode {
+            name: path.file_name().unwrap().into(),
+            kind: if metadata.is_file() {
+                SavedNodeKind::File {
+                    size: metadata.len(),
+                }
+            } else if metadata.is_dir() {
+                SavedNodeKind::Directory
+            } else if metadata.is_symlink() {
+                SavedNodeKind::Symlink
+            } else {
+                SavedNodeKind::Other
+            },
+            modified: metadata.modified().ok(),
+            read_only: metadata.permissions().readonly(),
+        };
+        let components = path.components().collect::<Vec<_>>();
+        let mut walked = self.capture.path().to_path_buf();
+        for (index, component) in components.iter().enumerate() {
+            walked.push(component);
+            let metadata = match std::fs::symlink_metadata(&walked) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(SavedListing::Absent);
+                }
+                Err(error) => return Err(error),
+            };
+            let last = index + 1 == components.len();
+            if metadata.is_symlink() {
+                return Ok(SavedListing::Symlink);
+            }
+            if metadata.is_file() && last {
+                return Ok(SavedListing::File(node(&walked, &metadata)));
+            }
+            if !metadata.is_dir() {
+                return Ok(SavedListing::NotRegular);
+            }
+        }
+        let mut nodes = std::fs::read_dir(&walked)?
+            .map(|entry| {
+                let path = entry?.path();
+                let metadata = std::fs::symlink_metadata(&path)?;
+                Ok(node(&path, &metadata))
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        nodes.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(SavedListing::Directory(nodes.into_boxed_slice()))
     }
 }
 
@@ -375,4 +435,201 @@ async fn a_shutdown_waits_for_a_snapshot_read_dropped_before_its_head() {
     // The dropped read still works in the scratch directory, so the shutdown waits for it.
     assert_eq!(ended_while_held, None);
     assert_eq!(written, Ok(SavedEntry::File));
+}
+
+/// Lists `path` from the snapshot that `restore` gives.
+async fn list(
+    scratch: &HostDirectory,
+    restore: &Arc<CaptureRestore>,
+    path: &str,
+) -> Result<GetFileSystemNodeResult, SnapshotReadFailure> {
+    list_snapshot_directory((), scratch.path(), Arc::clone(restore), path).await
+}
+
+/// What a test checks of a listed node: the name, the size and the permissions of a file, and
+/// whether the node has the time 0.
+type ListedNode = (String, Option<(u64, AgentFilePermissions)>, bool);
+
+fn listed_node(node: &ComponentFileSystemNode) -> ListedNode {
+    (
+        node.name.clone(),
+        match node.details {
+            ComponentFileSystemNodeDetails::File { permissions, size } => Some((size, permissions)),
+            ComponentFileSystemNodeDetails::Directory => None,
+        },
+        node.last_modified == std::time::SystemTime::UNIX_EPOCH,
+    )
+}
+
+#[test]
+async fn a_listing_gives_the_saved_capture_and_each_listed_file_reads() {
+    let store = InitialFileStore::new().await;
+    let scratch = scratch_directory().await;
+    let left_out = store
+        .declare("/left-out.txt", AgentFilePermissions::ReadOnly, b"declared")
+        .await;
+    let restore = CaptureRestore::new(
+        &[("a.txt", b"saved"), ("dir/b.txt", b"other")],
+        &record(
+            &[&left_out],
+            serde_json::json!(["left-out.txt"]),
+            serde_json::json!([{ "first": "a.txt", "others": ["linked/a.txt"] }]),
+        ),
+        1,
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("a.txt", restore.capture.path().join("tree/link")).unwrap();
+    let file = |name: &str, size| {
+        (
+            name.to_string(),
+            Some((size, AgentFilePermissions::ReadWrite)),
+            false,
+        )
+    };
+
+    let mut found = Vec::new();
+    let mut listed_files = Vec::new();
+    for path in [
+        "/",
+        "/dir",
+        "/linked",
+        "/a.txt",
+        "/left-out.txt",
+        "/linked/a.txt",
+        "/missing",
+        "/left-out.txt/x",
+        "/link",
+    ] {
+        let listed = match list(&scratch, &restore, path).await.unwrap() {
+            GetFileSystemNodeResult::Ok(nodes) => {
+                for node in &nodes {
+                    if let ComponentFileSystemNodeDetails::File { size, .. } = node.details {
+                        let parent = path.trim_end_matches('/');
+                        listed_files.push((format!("{parent}/{}", node.name), size));
+                    }
+                }
+                Some(nodes.iter().map(listed_node).collect::<Vec<_>>())
+            }
+            GetFileSystemNodeResult::File(node) => Some(vec![listed_node(&node)]),
+            GetFileSystemNodeResult::NotFound => None,
+        };
+        found.push((path, listed));
+    }
+    let mut reads = Vec::new();
+    for (path, size) in &listed_files {
+        let response = read(&store, &scratch, &restore, path).await.unwrap();
+        let read_size = match &response.head {
+            FileReadHead::File(metadata) => Some(metadata.total_size),
+            _ => None,
+        };
+        reads.push((path.as_str(), read_size, Some(*size)));
+    }
+
+    assert_eq!(
+        found,
+        vec![
+            // The symlink is left out, the left-out file comes from its declaration without a
+            // saved time, and the other name of a file makes its directory.
+            (
+                "/",
+                Some(vec![
+                    file("a.txt", 5),
+                    ("dir".to_string(), None, false),
+                    (
+                        "left-out.txt".to_string(),
+                        Some((8, AgentFilePermissions::ReadOnly)),
+                        true
+                    ),
+                    ("linked".to_string(), None, true),
+                ])
+            ),
+            ("/dir", Some(vec![file("b.txt", 5)])),
+            // The other name of a file with more than one name has the node of its first name.
+            ("/linked", Some(vec![file("a.txt", 5)])),
+            ("/a.txt", Some(vec![file("a.txt", 5)])),
+            (
+                "/left-out.txt",
+                Some(vec![(
+                    "left-out.txt".to_string(),
+                    Some((8, AgentFilePermissions::ReadOnly)),
+                    true
+                )])
+            ),
+            ("/linked/a.txt", Some(vec![file("a.txt", 5)])),
+            ("/missing", None),
+            // A file that the record names is no directory.
+            ("/left-out.txt/x", None),
+            ("/link", None),
+        ]
+    );
+    // Each file that a listing gives reads from the same capture with the listed size.
+    assert_eq!(
+        reads
+            .iter()
+            .map(|(path, read, _)| (*path, *read))
+            .collect::<Vec<_>>(),
+        reads
+            .iter()
+            .map(|(path, _, listed)| (*path, *listed))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(listed_files.len(), 4, "{listed_files:?}");
+}
+
+#[test]
+async fn a_listing_dropped_before_it_ends_keeps_its_slot_and_directory_until_its_restore_ends() {
+    let scratch = scratch_directory().await;
+    let restore = CaptureRestore::new(
+        &[("a.txt", b"saved")],
+        &record(&[], serde_json::json!([]), serde_json::json!([])),
+        1,
+    );
+    // The listing restores the record first, as a read does.
+    let held = restore.hold_next_restore();
+
+    {
+        let dropped = list(&scratch, &restore, "/");
+        tokio::pin!(dropped);
+        tokio::select! {
+            result = &mut dropped => panic!("the held listing ended: {:?}", result.map(drop)),
+            started = held.started => started.unwrap(),
+        }
+    }
+    let while_held = list(&scratch, &restore, "/").await.map(drop);
+    // A directory that went with the caller would go away in this time.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let directories_while_held = entries(&scratch).len();
+    held.release.send(()).unwrap();
+    let written = held.written.await.unwrap();
+    let mut after_release = list(&scratch, &restore, "/").await;
+    for _ in 0..500 {
+        if !matches!(
+            after_release,
+            Err(SnapshotReadFailure::Read(FileReadError::Busy))
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        after_release = list(&scratch, &restore, "/").await;
+    }
+    let mut left = Vec::new();
+    for _ in 0..500 {
+        left = entries(&scratch);
+        if left.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        while_held,
+        Err(SnapshotReadFailure::Read(FileReadError::Busy))
+    );
+    assert_eq!(directories_while_held, 1);
+    assert_eq!(written, Ok(SavedEntry::File));
+    assert!(
+        matches!(&after_release, Ok(GetFileSystemNodeResult::Ok(nodes)) if nodes.len() == 1),
+        "{after_release:?}"
+    );
+    assert_eq!(left, Vec::<std::ffi::OsString>::new());
 }

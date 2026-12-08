@@ -113,7 +113,45 @@ pub struct GetOplogResponse {
 #[serde(rename_all = "camelCase")]
 #[oai(rename_all = "camelCase")]
 pub struct GetFilesResponse {
+    pub source: AgentFilesSource,
     pub nodes: Vec<AgentFileSystemNode>,
+}
+
+/// Where a listing found the files of an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Object)]
+#[serde(rename_all = "camelCase")]
+#[oai(rename_all = "camelCase")]
+pub struct AgentFilesSource {
+    pub kind: AgentFilesSourceKind,
+    /// The oplog index of the filesystem snapshot record, when the kind is `snapshot`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[oai(skip_serializing_if_is_none)]
+    pub oplog_index: Option<OplogIndex>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, poem_openapi::Enum)]
+#[serde(rename_all = "kebab-case")]
+#[oai(rename_all = "kebab-case")]
+pub enum AgentFilesSourceKind {
+    /// The live files of the agent.
+    Live,
+    /// The files of a filesystem snapshot.
+    Snapshot,
+}
+
+impl From<FileReadSource> for AgentFilesSource {
+    fn from(value: FileReadSource) -> Self {
+        match value {
+            FileReadSource::Live => Self {
+                kind: AgentFilesSourceKind::Live,
+                oplog_index: None,
+            },
+            FileReadSource::Snapshot { index } => Self {
+                kind: AgentFilesSourceKind::Snapshot,
+                oplog_index: Some(index),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Object)]

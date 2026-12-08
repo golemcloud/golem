@@ -1250,11 +1250,23 @@ pub trait TestDsl {
         idempotency_key: &golem_common::model::InvocationId,
     ) -> anyhow::Result<bool>;
 
+    /// Lists the node at `path` of the agent and gives where the listing found the files. Without
+    /// `latest`, an unloaded or failed agent lists its newest filesystem snapshot; with `latest`,
+    /// an agent that can run is loaded and lists its live files.
+    async fn list_files(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Vec<AgentFileSystemNode>)>;
+
     async fn get_file_system_node(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Vec<AgentFileSystemNode>>;
+    ) -> anyhow::Result<Vec<AgentFileSystemNode>> {
+        Ok(self.list_files(agent_id, path, false).await?.1)
+    }
 
     /// Reads the file at `path` of the agent and gives where the read found it. Without `latest`,
     /// an unloaded or failed agent gives the file of its newest filesystem snapshot; with

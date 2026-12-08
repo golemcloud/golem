@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::invocation::CanStartWorker as _;
+use super::invocation::CanStartWorker;
 use super::{
     AgentMode, AgentStatus, CanonicalFilePath, FileByteSelection, FileReadError, FileReadResponse,
     GetFileContentsRequest, GetFileSystemNodeRequest, GetFileSystemNodeResponse,
@@ -20,8 +20,10 @@ use super::{
     WorkerExecutorImpl, golem, validate_file_read_path,
 };
 use crate::services::agent_filesystem::SnapshotReadFailure;
+use crate::services::agent_filesystem_snapshots::StoreRestore;
 use crate::worker::Worker;
 use golem_common::base_model::RESERVED_TYPE_TAG;
+use golem_common::model::environment::EnvironmentId;
 use golem_common::model::filesystem::{FileReadMode, FileReadSource};
 use std::sync::Arc;
 
@@ -37,18 +39,68 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let path = CanonicalFilePath::from_abs_str(&request.path)
             .map_err(|e| WorkerExecutorError::invalid_request(format!("Invalid path: {e}")))?;
 
-        let result = match self.get_existing_running(&request).await {
-            Ok(worker) => {
-                Self::not_found_if_deleting(&worker, worker.get_file_system_node(path).await).await
+        let mode =
+            FileReadMode::try_from(request.mode).map_err(WorkerExecutorError::invalid_request)?;
+        let from_snapshot = if mode == FileReadMode::Live {
+            None
+        } else {
+            let filesystems = self.active_agents().agent_filesystems();
+            let listed = self
+                .without_start(&request, mode, |_, snapshot, source| {
+                    let filesystems = filesystems.clone();
+                    let path = path.as_abs_str().to_string();
+                    async move {
+                        filesystems
+                            .list_snapshot_directory(snapshot, &path)
+                            .await
+                            .map(|result| (result, source))
+                    }
+                })
+                .await;
+            match listed {
+                Ok(listed) => listed,
+                // A missing or deleted agent lists nothing, as on the live path.
+                Err(WorkerExecutorError::AgentNotFound { .. }) => Some(Ok((
+                    GetFileSystemNodeResult::NotFound,
+                    FileReadSource::Live,
+                ))),
+                Err(error) => return Err(error),
             }
-            Err(error) => Err(error),
         };
-        let result = match result {
-            Ok(result) => result,
-            Err(WorkerExecutorError::AgentNotFound { .. }) => GetFileSystemNodeResult::NotFound,
-            Err(error) => return Err(error),
+        let (result, source) = match from_snapshot {
+            Some(Ok(listed)) => listed,
+            Some(Err(error)) => {
+                return Ok(GetFileSystemNodeResponse {
+                    result: Some(
+                        golem::workerexecutor::v1::get_file_system_node_response::Result::ReadError(
+                            golem::worker::FileReadError::from(error) as i32,
+                        ),
+                    ),
+                    source: None,
+                });
+            }
+            None => {
+                let result = match self.get_existing_running(&request).await {
+                    Ok(worker) => {
+                        Self::not_found_if_deleting(
+                            &worker,
+                            worker.get_file_system_node(path).await,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(result) => (result, FileReadSource::Live),
+                    Err(WorkerExecutorError::AgentNotFound { .. }) => {
+                        (GetFileSystemNodeResult::NotFound, FileReadSource::Live)
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         };
 
+        let source = Some(source.into());
         let response = match result {
             GetFileSystemNodeResult::Ok(entries) => GetFileSystemNodeResponse {
                 result: Some(
@@ -58,6 +110,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         },
                     ),
                 ),
+                source,
             },
             GetFileSystemNodeResult::NotFound => GetFileSystemNodeResponse {
                 result: Some(
@@ -65,6 +118,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         golem_schema::proto::golem::common::Empty {},
                     ),
                 ),
+                source,
             },
             GetFileSystemNodeResult::File(file_node) => GetFileSystemNodeResponse {
                 result: Some(
@@ -74,6 +128,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         },
                     ),
                 ),
+                source,
             },
         };
 
@@ -103,7 +158,15 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             FileReadMode::try_from(request.mode).map_err(WorkerExecutorError::invalid_request)?;
         if mode != FileReadMode::Live
             && let Some(result) = self
-                .read_file_without_start(&request, mode, &path, selection)
+                .without_start(&request, mode, |environment_id, snapshot, source| {
+                    let filesystems = self.active_agents().agent_filesystems();
+                    let path = path.as_abs_str().to_string();
+                    async move {
+                        filesystems
+                            .read_snapshot_file(environment_id, snapshot, source, &path, selection)
+                            .await
+                    }
+                })
                 .await?
         {
             return Ok(result);
@@ -117,23 +180,26 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         }
     }
 
-    /// Reads the file of an unloaded or failed agent in `mode` without a start: from the filesystem
-    /// snapshot that a start restores now, which is not the agent's live files. A read in
-    /// `NewestSnapshot` mode does this for an agent that can run, and a read in either mode for an
-    /// agent that failed or exited, which gives `FilesNotReconstructible` without a snapshot. A
-    /// failed or exited ephemeral agent always gives `FilesNotReconstructible`. `None` leaves the
-    /// read to the live files, which a start loads: the agent is starting, it is loaded and has not
-    /// failed, it is reserved, it is ephemeral and has not failed, it can run and has no snapshot
-    /// to read, or it is never-live, which the start refuses. A failed agent can stay loaded, but
-    /// its instance refuses all work. As a start does, the read skips a periodic record whose
-    /// snapshot the store cannot restore and selects again; the skip holds for this read only.
-    async fn read_file_without_start(
+    /// Reads or lists the files of an unloaded or failed agent in `mode` without a start:
+    /// `use_snapshot` takes the filesystem snapshot that a start restores now, which is not the
+    /// agent's live files. A file read and a listing select the same snapshot. `NewestSnapshot`
+    /// mode does this for an agent that can run, and either mode for an agent that failed or
+    /// exited, which gives `FilesNotReconstructible` without a snapshot. A failed or exited
+    /// ephemeral agent always gives `FilesNotReconstructible`. `None` leaves the request to the
+    /// live files, which a start loads: the agent is starting, it is loaded and has not failed, it
+    /// is reserved, it is ephemeral and has not failed, it can run and has no snapshot, or it is
+    /// never-live, which the start refuses. A failed agent can stay loaded, but its instance
+    /// refuses all work. As a start does, the request skips a periodic record whose snapshot the
+    /// store cannot restore and selects again; the skip holds for this request only.
+    async fn without_start<T, Fut>(
         &self,
-        request: &GetFileContentsRequest,
+        request: &impl CanStartWorker,
         mode: FileReadMode,
-        path: &CanonicalFilePath,
-        selection: FileByteSelection,
-    ) -> Result<Option<Result<FileReadResponse, FileReadError>>, WorkerExecutorError> {
+        use_snapshot: impl Fn(EnvironmentId, Arc<StoreRestore>, FileReadSource) -> Fut,
+    ) -> Result<Option<Result<T, FileReadError>>, WorkerExecutorError>
+    where
+        Fut: std::future::Future<Output = Result<T, SnapshotReadFailure>>,
+    {
         request.caller()?;
         let resolved = self.resolve_request_target(request).await?;
         let owned_agent_id = resolved.owned_agent_id;
@@ -203,19 +269,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             let Some(snapshot) = snapshot else {
                 return Ok(failed.then_some(Err(FileReadError::FilesNotReconstructible)));
             };
-            let result = self
-                .active_agents()
-                .agent_filesystems()
-                .read_snapshot_file(
-                    owned_agent_id.environment_id,
-                    Arc::new(snapshot.restore),
-                    FileReadSource::Snapshot {
-                        index: snapshot.index,
-                    },
-                    path.as_abs_str(),
-                    selection,
-                )
-                .await;
+            let result = use_snapshot(
+                owned_agent_id.environment_id,
+                Arc::new(snapshot.restore),
+                FileReadSource::Snapshot {
+                    index: snapshot.index,
+                },
+            )
+            .await;
             match result {
                 Err(
                     SnapshotReadFailure::Restore
@@ -240,8 +301,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     }
 }
 
-/// The most periodic records that one read from a filesystem snapshot skips because the store
-/// cannot restore them.
+/// The most periodic records that one read or listing of a filesystem snapshot skips because the
+/// store cannot restore them.
 const MOST_SKIPPED_SNAPSHOT_READS: usize = 8;
 
 /// The agent failed or exited, so it cannot be loaded and has no live files to read. Its resident

@@ -19,7 +19,8 @@
 use super::*;
 use golem_common::model::AgentStatus;
 use golem_common::model::RetryConfig;
-use golem_common::model::filesystem::{FileReadHead, FileReadMode, FileReadSource};
+use golem_common::model::agent::{AgentFileSystemNode, AgentFileSystemNodeKind};
+use golem_common::model::filesystem::{FileReadError, FileReadHead, FileReadMode, FileReadSource};
 use golem_schema::model::CardId as SchemaCardId;
 use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
@@ -798,4 +799,211 @@ async fn a_failed_ephemeral_agent_has_no_readable_files(
         AgentStatus::Failed
     );
     Ok(())
+}
+
+/// The names, kinds and sizes of the nodes of a listing, in the order of the names.
+fn listed(nodes: &[AgentFileSystemNode]) -> Vec<(String, AgentFileSystemNodeKind, Option<u64>)> {
+    let mut listed = nodes
+        .iter()
+        .map(|node| (node.name.clone(), node.kind, node.size))
+        .collect::<Vec<_>>();
+    listed.sort_by(|left, right| left.0.cmp(&right.0));
+    listed
+}
+
+/// A failed durable agent lists a directory of its newest snapshot, with the index of the snapshot
+/// record, in both modes and without a start. Each file of the listing reads from the same source.
+#[test]
+#[timeout("4m")]
+async fn a_failed_agent_lists_the_directory_of_its_newest_snapshot_without_a_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            failing_without_retries(snapshotting(&store, CONFIRMATION_WAIT, None)),
+        )
+        .await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "failed-listing",
+            &[],
+        )
+        .await?;
+        agent
+            .apply_all(&executor, &[Operation::Mkdir { path: "logs" }])
+            .await?;
+        let (index, _) = agent
+            .apply_and_confirm(
+                &executor,
+                Operation::Write {
+                    path: "logs/a.txt",
+                    content: "saved",
+                },
+            )
+            .await?;
+        agent
+            .fail_after_write(&executor, "logs/b.txt", "after the snapshot")
+            .await?;
+        let loads = executor.instance_load_count(&agent.worker_id.agent_id);
+
+        let mut listings = Vec::new();
+        for mode in [FileReadMode::NewestSnapshot, FileReadMode::Latest] {
+            let (source, nodes) = executor
+                .list_files_in_mode(&agent.worker_id, "/logs", mode)
+                .await?;
+            listings.push((mode, source, listed(&nodes)));
+        }
+        let (read_source, bytes) = executor
+            .read_file(&agent.worker_id, "/logs/a.txt", false)
+            .await?;
+
+        // The listing gives the saved directory, without the file of the failed invocation.
+        let saved = vec![("a.txt".to_string(), AgentFileSystemNodeKind::File, Some(5))];
+        assert_eq!(
+            listings,
+            vec![
+                (
+                    FileReadMode::NewestSnapshot,
+                    FileReadSource::Snapshot { index },
+                    saved.clone()
+                ),
+                (
+                    FileReadMode::Latest,
+                    FileReadSource::Snapshot { index },
+                    saved
+                ),
+            ]
+        );
+        assert_eq!(
+            (read_source, bytes.as_ref()),
+            (FileReadSource::Snapshot { index }, b"saved".as_slice())
+        );
+        // No listing starts the agent, which restores the whole tree.
+        assert_eq!(store.restored_names(), Vec::<String>::new());
+        assert_eq!(
+            executor.instance_load_count(&agent.worker_id.agent_id),
+            loads
+        );
+        assert_eq!(
+            executor.get_worker_metadata(&agent.worker_id).await?.status,
+            AgentStatus::Failed
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// A failed agent without a snapshot has no files to list, in both modes.
+#[test]
+#[timeout("4m")]
+async fn a_failed_agent_without_a_snapshot_has_no_listable_files(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor =
+            start_with_overrides(deps, &context, without_snapshot_records(&store)).await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "failed-listing-without-snapshot",
+            &[],
+        )
+        .await?;
+        agent.apply_all(&executor, &[write("a.txt")]).await?;
+        agent
+            .fail_after_write(&executor, "a.txt", "after the write")
+            .await?;
+
+        let mut errors = Vec::new();
+        for mode in [FileReadMode::NewestSnapshot, FileReadMode::Latest] {
+            let error = executor
+                .list_files_in_mode(&agent.worker_id, "/", mode)
+                .await
+                .expect_err("a failed agent without a snapshot has no listable files");
+            errors.push((mode, error.downcast_ref::<FileReadError>().copied()));
+        }
+
+        assert_eq!(
+            errors,
+            vec![
+                (
+                    FileReadMode::NewestSnapshot,
+                    Some(FileReadError::FilesNotReconstructible)
+                ),
+                (
+                    FileReadMode::Latest,
+                    Some(FileReadError::FilesNotReconstructible)
+                ),
+            ]
+        );
+        assert_eq!(
+            executor.get_worker_metadata(&agent.worker_id).await?.status,
+            AgentStatus::Failed
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// An unloaded agent lists its newest snapshot without a start, and `latest` loads it and lists
+/// its live files.
+#[test]
+#[timeout("4m")]
+async fn an_unloaded_agent_lists_its_newest_snapshot_and_latest_loads_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "unloaded-listing",
+            &[],
+        )
+        .await?;
+        let (index, name) = agent.apply_and_confirm(&executor, write("a.txt")).await?;
+        agent.stop(&executor, &context).await?;
+        let loads = executor.instance_load_count(&agent.worker_id.agent_id);
+        let a_txt = ("a.txt".to_string(), AgentFileSystemNodeKind::File, Some(5));
+
+        let (source, nodes) = executor
+            .list_files_in_mode(&agent.worker_id, "/", FileReadMode::NewestSnapshot)
+            .await?;
+        let unloaded_after_snapshot = (
+            executor.instance_load_count(&agent.worker_id.agent_id) == loads,
+            executor.worker_is_loaded(&agent.worker_id).await,
+            store.restored_names(),
+        );
+        let (latest_source, latest_nodes) = executor
+            .list_files_in_mode(&agent.worker_id, "/", FileReadMode::Latest)
+            .await?;
+
+        assert_eq!(source, FileReadSource::Snapshot { index });
+        assert!(listed(&nodes).contains(&a_txt), "{nodes:?}");
+        assert_eq!(unloaded_after_snapshot, (true, false, Vec::<String>::new()));
+        assert_eq!(latest_source, FileReadSource::Live);
+        assert!(listed(&latest_nodes).contains(&a_txt), "{latest_nodes:?}");
+        // The start of the listing with `latest` restores the snapshot.
+        assert_eq!(store.restored_names(), vec![name]);
+        Ok(())
+    })
+    .await
 }

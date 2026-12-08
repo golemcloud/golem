@@ -498,6 +498,14 @@ impl WorkerApi {
     }
 
     /// List files in an agent
+    ///
+    /// A loaded agent lists its live directory. An unloaded or failed agent lists the directory of
+    /// its newest filesystem snapshot, as the capture of the snapshot saved it, without a start of
+    /// the agent. Each listed file of a snapshot reads from the same snapshot. An unloaded agent
+    /// without a snapshot is loaded and lists its live directory. A failed agent without a
+    /// snapshot gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. With `latest`, an agent that can run is
+    /// loaded and lists its live directory. The `source` field is `live`, or `snapshot` with the
+    /// oplog index of the snapshot.
     #[oai(
         path = "/:environment_id/agents/:agent_id/files/:file_name",
         method = "get",
@@ -509,6 +517,7 @@ impl WorkerApi {
         agent_id: Path<AgentId>,
         file_name: Path<String>,
         #[oai(name = "expectedFingerprint")] expected_fingerprint: Query<Option<AgentFingerprint>>,
+        latest: Query<Option<bool>>,
         token: GolemSecurityScheme,
     ) -> Result<Json<GetFilesResponse>> {
         let auth = self.auth_service.authenticate_token(token.secret()).await?;
@@ -517,11 +526,24 @@ impl WorkerApi {
 
         let response = async {
             let path = make_component_file_path(file_name.0)?;
-            let nodes = self
+            let mode = if latest.0.unwrap_or(false) {
+                FileReadMode::Latest
+            } else {
+                FileReadMode::NewestSnapshot
+            };
+            let (source, nodes) = self
                 .worker_service
-                .get_file_system_node(&agent_id, path, expected_fingerprint.0, auth, Surface::Rest)
+                .get_file_system_node(
+                    &agent_id,
+                    path,
+                    mode,
+                    expected_fingerprint.0,
+                    auth,
+                    Surface::Rest,
+                )
                 .await?;
             Ok(Json(GetFilesResponse {
+                source: source.into(),
                 nodes: nodes.into_iter().map(|n| n.into()).collect(),
             }))
         }

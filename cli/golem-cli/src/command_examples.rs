@@ -432,6 +432,9 @@ pub const AGENT_FILES: &str = "Examples:
   # List a specific directory
   golem-cli agent files 'CounterAgent(\"c1\")' /data
 
+  # Load an unloaded agent and list its live directory instead of its newest snapshot
+  golem-cli agent files 'CounterAgent(\"c1\")' /data --latest
+
   # Machine-readable output
   golem-cli agent files 'CounterAgent(\"c1\")' --format json";
 

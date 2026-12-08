@@ -4593,8 +4593,23 @@ fn arb_path_segment() -> BoxedStrategy<golem_common::model::agent::PathSegment> 
 
 fn arb_agent_files_result() -> OutputDocumentStrategy {
     serialized_output(
-        proptest::collection::vec(arb_file_node(), 0..6)
-            .prop_map(|nodes| crate::model::agent::files::AgentFilesView { nodes }),
+        (
+            proptest::collection::vec(arb_file_node(), 0..6),
+            proptest::option::of(arb_small_u64()),
+        )
+            .prop_map(
+                |(nodes, snapshot)| crate::model::agent::files::AgentFilesView {
+                    source: snapshot.map_or(
+                        crate::model::agent::action_result::AgentFileSource::Live,
+                        |oplog_index| {
+                            crate::model::agent::action_result::AgentFileSource::Snapshot {
+                                oplog_index,
+                            }
+                        },
+                    ),
+                    nodes,
+                },
+            ),
     )
 }
 

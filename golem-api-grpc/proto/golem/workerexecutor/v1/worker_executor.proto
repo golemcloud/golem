@@ -507,6 +507,8 @@ message GetFileSystemNodeRequest {
   reserved 6;
   reserved "principal";
   golem.component.Caller caller = 7;
+  // Where the listing finds the files, as for a file read. LIVE is not used.
+  golem.worker.FileReadMode mode = 8;
 }
 
 message GetFileSystemNodeResponse {
@@ -515,7 +517,12 @@ message GetFileSystemNodeResponse {
     ListFileDataSuccessResponse file_success = 2;
     golem.common.Empty not_found = 3;
     golem.worker.v1.WorkerExecutionError failure = 4;
+    // The listing fails as a file read fails, such as FILES_NOT_RECONSTRUCTIBLE or BUSY.
+    golem.worker.FileReadError read_error = 5;
   }
+  // Where the listing found the files: the live files, or the filesystem snapshot whose record
+  // is at the index.
+  golem.worker.FileReadSource source = 6;
 }
 
 message ListDirectorySuccessResponse {

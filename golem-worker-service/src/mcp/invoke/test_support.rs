@@ -739,10 +739,14 @@ impl WorkerClient for RecordingWorkerClient {
         &self,
         _: &AgentId,
         _: CanonicalFilePath,
+        _: golem_common::model::filesystem::FileReadMode,
         _: EnvironmentId,
         _: AccountId,
         _: AuthCtx,
-    ) -> WorkerResult<Vec<ComponentFileSystemNode>> {
+    ) -> WorkerResult<(
+        golem_common::model::filesystem::FileReadSource,
+        Vec<ComponentFileSystemNode>,
+    )> {
         unimplemented!()
     }
 

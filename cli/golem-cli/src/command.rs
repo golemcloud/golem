@@ -2040,6 +2040,10 @@ pub mod worker {
             /// `/data`). Always starts with `/`.
             #[arg(default_value = "/")]
             path: String,
+            /// List the live directory: load an unloaded agent instead of listing its newest
+            /// filesystem snapshot. A failed agent still lists the directory of its newest snapshot.
+            #[arg(long)]
+            latest: bool,
         },
         /// Get contents of a file in an agent.
         ///

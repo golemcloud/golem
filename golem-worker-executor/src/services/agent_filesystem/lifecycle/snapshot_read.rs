@@ -17,7 +17,7 @@
 
 use super::baseline::{CaptureRecord, RECORD_FILE, TREE_DIRECTORY};
 use crate::filesystem::host_directories::{HostDirectory, HostPath};
-use crate::filesystem_snapshot::SavedEntry;
+use crate::filesystem_snapshot::{SavedEntry, SavedListing, SavedNode, SavedNodeKind};
 use crate::services::file_loader::FileLoader;
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -27,7 +27,10 @@ use golem_common::model::filesystem::{
     FILE_READ_CHUNK_SIZE, FileByteSelection, FileReadError, FileReadExtent, FileReadHead,
     FileReadMetadata, FileReadSource, validate_file_read_path,
 };
-use golem_service_base::model::FileReadResponse;
+use golem_service_base::model::{
+    ComponentFileSystemNode, ComponentFileSystemNodeDetails, FileReadResponse,
+    GetFileSystemNodeResult,
+};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::future::Future;
@@ -49,6 +52,13 @@ pub(crate) trait RestoreFile: Send + Sync {
         path: &Path,
         into: &Path,
     ) -> impl Future<Output = Result<SavedEntry, anyhow::Error>> + Send;
+
+    /// Tells what the path names in the saved capture directory, as
+    /// [`crate::filesystem_snapshot::FilesystemSnapshotStore::list_directory`] does.
+    fn list_directory(
+        &self,
+        path: &Path,
+    ) -> impl Future<Output = Result<SavedListing, anyhow::Error>> + Send;
 }
 
 /// Why a read from a filesystem snapshot gives no response.
@@ -207,15 +217,7 @@ async fn find(
     }
     if left_out(relative) {
         // `read_record` checked that a read-only declaration of the record has the path.
-        let declared = record
-            .initial_files
-            .iter()
-            .chain(record.provisioned_files.iter())
-            .find(|file| {
-                file.permissions == AgentFilePermissions::ReadOnly
-                    && Path::new(&file.path.to_rel_string()) == relative
-            })
-            .ok_or(SnapshotReadFailure::Restore)?;
+        let declared = declaration(&record, relative).ok_or(SnapshotReadFailure::Restore)?;
         let loaded = loader
             .get_source(environment_id, declared.content_hash, declared.size)
             .await
@@ -299,6 +301,206 @@ async fn read_record(
         )),
         None => Ok(record),
     }
+}
+
+/// Lists the guest path `path` in the filesystem snapshot that `snapshot` restores: the entries
+/// of a directory, or the node of a regular file.
+///
+/// The listing gives the capture as it was saved, as [`read_snapshot_file`] reads it, so a read
+/// of each file that the listing gives finds the file. A directory has its regular files and its
+/// directories from `tree/`, the other names of each file with more than one name, and each
+/// read-only declared file that the tree leaves out, as the record names them. A directory that
+/// only such a name makes is a directory too. The listing leaves out symlinks and the other kinds
+/// of entries, which a read refuses. A path that names none of these, or that is below a file,
+/// gives `NotFound`. An entry without a saved modification time, such as a left-out file, has the
+/// time 0.
+///
+/// The listing takes a slot of the reads and a new directory below `scratch`, and holds `work`,
+/// as a read does until it has opened its file. A task of its own holds them until the listing
+/// ends, also when the caller drops it. A failure of the store, and a record that a start cannot
+/// use, give `Restore`.
+pub(crate) async fn list_snapshot_directory<Restore: RestoreFile + 'static>(
+    work: impl Send + 'static,
+    scratch: &HostPath,
+    snapshot: Arc<Restore>,
+    path: &str,
+) -> Result<GetFileSystemNodeResult, SnapshotReadFailure> {
+    let relative = PathBuf::from(path.strip_prefix('/').ok_or(FileReadError::InvalidTarget)?);
+    let slot = snapshot.try_read_slot().ok_or(FileReadError::Busy)?;
+    let scratch = scratch.clone();
+    tokio::spawn(async move {
+        let _work = work;
+        let _slot = slot;
+        let directory = ScratchDirectory(Some(
+            HostDirectory::create_in(&scratch, OsStr::new(&uuid::Uuid::new_v4().to_string()))
+                .await
+                .map_err(|error| storage("make the directory of a snapshot listing", error))?,
+        ));
+        let record = read_record(&directory, &*snapshot).await?;
+        list(&record, &*snapshot, &relative).await
+    })
+    .await
+    .map_err(|error| storage("list a directory of a snapshot", error))?
+}
+
+/// Lists the guest path `relative` in the capture of `record`.
+async fn list(
+    record: &CaptureRecord,
+    snapshot: &impl RestoreFile,
+    relative: &Path,
+) -> Result<GetFileSystemNodeResult, SnapshotReadFailure> {
+    // The names that the record gives and the tree leaves out, with the saved name of each.
+    let named = record
+        .left_out
+        .iter()
+        .map(|left_out| (&**left_out, None))
+        .chain(record.link_groups.iter().flat_map(|group| {
+            group
+                .others
+                .iter()
+                .map(|other| (&**other, Some(&*group.first)))
+        }))
+        .collect::<Vec<_>>();
+    if relative
+        .ancestors()
+        .skip(1)
+        .any(|ancestor| named.iter().any(|(path, _)| *path == ancestor))
+    {
+        return Ok(GetFileSystemNodeResult::NotFound);
+    }
+    if let Some((_, first)) = named.iter().find(|(path, _)| *path == relative) {
+        return Ok(
+            match named_node(record, snapshot, relative, *first).await? {
+                Some(node) => GetFileSystemNodeResult::File(node),
+                None => GetFileSystemNodeResult::NotFound,
+            },
+        );
+    }
+    let below = named
+        .iter()
+        .filter(|(path, _)| path.starts_with(relative) && *path != relative)
+        .collect::<Vec<_>>();
+    let mut nodes = match tree_listing(snapshot, relative).await? {
+        SavedListing::Directory(nodes) => nodes
+            .iter()
+            .filter_map(|node| component_node(node, &node.name))
+            .collect::<Vec<_>>(),
+        SavedListing::File(node) => {
+            return Ok(
+                component_node(&node, relative.file_name().unwrap_or_default())
+                    .map(GetFileSystemNodeResult::File)
+                    .unwrap_or(GetFileSystemNodeResult::NotFound),
+            );
+        }
+        SavedListing::Absent if !below.is_empty() => Vec::new(),
+        SavedListing::Absent | SavedListing::Symlink | SavedListing::NotRegular => {
+            return Ok(GetFileSystemNodeResult::NotFound);
+        }
+    };
+    for (path, first) in below {
+        let Some(child) = path
+            .strip_prefix(relative)
+            .ok()
+            .and_then(|rest| rest.components().next())
+            .map(|component| component.as_os_str().to_string_lossy().to_string())
+        else {
+            continue;
+        };
+        if nodes.iter().any(|node| node.name == child) {
+            continue;
+        }
+        if path.parent() == Some(relative) {
+            if let Some(node) = named_node(record, snapshot, path, *first).await? {
+                nodes.push(node);
+            }
+        } else {
+            nodes.push(ComponentFileSystemNode {
+                name: child,
+                last_modified: std::time::SystemTime::UNIX_EPOCH,
+                details: ComponentFileSystemNodeDetails::Directory,
+            });
+        }
+    }
+    nodes.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(GetFileSystemNodeResult::Ok(nodes))
+}
+
+/// The node of the name `path` that the record gives: a left-out file, from its read-only
+/// declaration, or the other name of the saved file `first`. `None` when the saved file is no
+/// regular file.
+async fn named_node(
+    record: &CaptureRecord,
+    snapshot: &impl RestoreFile,
+    path: &Path,
+    first: Option<&Path>,
+) -> Result<Option<ComponentFileSystemNode>, SnapshotReadFailure> {
+    let name = path.file_name().unwrap_or_default();
+    match first {
+        None => {
+            // `read_record` checked that a read-only declaration of the record has the path.
+            let declared = declaration(record, path).ok_or(SnapshotReadFailure::Restore)?;
+            Ok(Some(ComponentFileSystemNode {
+                name: name.to_string_lossy().to_string(),
+                last_modified: std::time::SystemTime::UNIX_EPOCH,
+                details: ComponentFileSystemNodeDetails::File {
+                    permissions: AgentFilePermissions::ReadOnly,
+                    size: declared.size,
+                },
+            }))
+        }
+        Some(first) => Ok(match tree_listing(snapshot, first).await? {
+            SavedListing::File(node) => component_node(&node, name),
+            _ => None,
+        }),
+    }
+}
+
+/// What the guest path `relative` names in `tree/`.
+async fn tree_listing(
+    snapshot: &impl RestoreFile,
+    relative: &Path,
+) -> Result<SavedListing, SnapshotReadFailure> {
+    snapshot
+        .list_directory(&Path::new(TREE_DIRECTORY).join(relative))
+        .await
+        .map_err(|error| restore_failure("list a directory of a filesystem snapshot", error))
+}
+
+/// The node of a listing for the saved entry `node` with the name `name`. `None` for an entry
+/// that a read refuses: a symlink, or another kind of entry that is not a file or a directory.
+fn component_node(node: &SavedNode, name: &OsStr) -> Option<ComponentFileSystemNode> {
+    let details = match node.kind {
+        SavedNodeKind::File { size } => ComponentFileSystemNodeDetails::File {
+            permissions: if node.read_only {
+                AgentFilePermissions::ReadOnly
+            } else {
+                AgentFilePermissions::ReadWrite
+            },
+            size,
+        },
+        SavedNodeKind::Directory => ComponentFileSystemNodeDetails::Directory,
+        SavedNodeKind::Symlink | SavedNodeKind::Other => return None,
+    };
+    Some(ComponentFileSystemNode {
+        name: name.to_string_lossy().to_string(),
+        last_modified: node.modified.unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+        details,
+    })
+}
+
+/// The read-only declaration of the record at the guest path `path`.
+fn declaration<'a>(
+    record: &'a CaptureRecord,
+    path: &Path,
+) -> Option<&'a golem_common::model::component::InitialAgentFile> {
+    record
+        .initial_files
+        .iter()
+        .chain(record.provisioned_files.iter())
+        .find(|file| {
+            file.permissions == AgentFilePermissions::ReadOnly
+                && Path::new(&file.path.to_rel_string()) == path
+        })
 }
 
 /// What a read holds until its body ends or drops: its directory and its slot. A drop of the hold
