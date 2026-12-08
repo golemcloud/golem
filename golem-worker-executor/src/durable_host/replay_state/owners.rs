@@ -37,6 +37,65 @@ use crate::durable_host::attribution::ExportReturned;
 
 use super::cursor::{boundary_divergence, is_custom_invocation_start, is_entity_invocation_start};
 
+impl super::ReplayState {
+    /// Checks the visible prefix, including buffered appends, without driving the Store. The
+    /// caller must keep admission of the invocation's work closed throughout this check.
+    pub(crate) async fn has_open_calls_of(
+        &self,
+        anchor: OplogIndex,
+        invocation: InvocationId,
+    ) -> Result<bool, WorkerExecutorError> {
+        let (skipped, mut next) = {
+            let state = self.cursor.state.lock().await;
+            (
+                state.skipped_regions.clone(),
+                super::cursor::recovery_metadata_floor(
+                    &state.skipped_regions,
+                    state.initial_snapshot_skip_end,
+                ),
+            )
+        };
+        // CurrentIndex and the subsequent raw reads share the oplog actor's ordering domain.
+        let horizon = self.cursor.oplog.current_oplog_index().await;
+        let mut owners = OwnerMap::default();
+        let mut open = BTreeSet::new();
+        let mut found = false;
+        while next <= horizon {
+            let count = super::CHUNK_SIZE.min(horizon.as_u64() - next.as_u64() + 1);
+            let entries = self.cursor.oplog.read_exact(next, count).await?;
+            next = OplogIndex::from_u64(next.as_u64() + count);
+            for (index, entry) in entries {
+                if skipped.is_in_deleted_region(index) {
+                    continue;
+                }
+                match &entry {
+                    OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
+                        if index == anchor {
+                            found = *invocation_id == invocation;
+                        }
+                        owners.commit_invocation_started(index, *invocation_id);
+                    }
+                    OplogEntry::Start { .. } => {
+                        let Ok(owner) = owners.record_owner(index, &entry, false) else {
+                            return Ok(true);
+                        };
+                        if owner.invocation == InvocationOwner::Anchor(anchor) {
+                            open.insert(index);
+                        }
+                        owners.record_start(index, &entry, owner);
+                    }
+                    OplogEntry::End { start_index, .. }
+                    | OplogEntry::Cancelled { start_index, .. } => {
+                        open.remove(start_index);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(!found || !open.is_empty())
+    }
+}
+
 /// The invocation that owns a committed record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum InvocationOwner {
