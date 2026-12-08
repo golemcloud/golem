@@ -3,33 +3,33 @@ declare module 'golem:rdbms/ignite2@1.5.0' {
     /**
      * @throws Error
      */
-    getColumns(): DbColumn[];
+    getColumns(): Promise<DbColumn[]>;
     /**
      * @throws Error
      */
-    getNext(): DbRow[] | undefined;
+    getNext(): Promise<DbRow[] | undefined>;
   }
   export class DbTransaction {
     /**
      * @throws Error
      */
-    query(statement: string, params: DbValue[]): DbResult;
+    query(statement: string, params: DbValue[]): Promise<DbResult>;
     /**
      * @throws Error
      */
-    queryStream(statement: string, params: DbValue[]): DbResultStream;
+    queryStream(statement: string, params: DbValue[]): Promise<DbResultStream>;
     /**
      * @throws Error
      */
-    execute(statement: string, params: DbValue[]): bigint;
+    execute(statement: string, params: DbValue[]): Promise<bigint>;
     /**
      * @throws Error
      */
-    commit(): void;
+    commit(): Promise<void>;
     /**
      * @throws Error
      */
-    rollback(): void;
+    rollback(): Promise<void>;
   }
   export class DbConnection {
     /**
@@ -38,23 +38,23 @@ declare module 'golem:rdbms/ignite2@1.5.0' {
      * Default port: 10800.
      * @throws Error
      */
-    static open(address: string): DbConnection;
+    static open(address: string): Promise<DbConnection>;
     /**
      * @throws Error
      */
-    query(statement: string, params: DbValue[]): DbResult;
+    query(statement: string, params: DbValue[]): Promise<DbResult>;
     /**
      * @throws Error
      */
-    queryStream(statement: string, params: DbValue[]): DbResultStream;
+    queryStream(statement: string, params: DbValue[]): Promise<DbResultStream>;
     /**
      * @throws Error
      */
-    execute(statement: string, params: DbValue[]): bigint;
+    execute(statement: string, params: DbValue[]): Promise<bigint>;
     /**
      * @throws Error
      */
-    beginTransaction(): DbTransaction;
+    beginTransaction(): Promise<DbTransaction>;
   }
   /**
    * ── Error ──────────────────────────────────────────────────────────────────

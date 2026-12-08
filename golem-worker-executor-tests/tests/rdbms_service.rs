@@ -66,6 +66,11 @@ async fn mysql() -> DockerMysqlRdb {
     DockerMysqlRdb::new(&unique_network_id).await
 }
 
+#[test_dep(scope = Shared, tagged_as = "prepared_transaction")]
+async fn postgres_prepared_transaction() -> DockerPostgresRdb {
+    DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await
+}
+
 #[test_dep(scope = PerWorker)]
 fn rdbms_service() -> RdbmsServiceDefault {
     RdbmsServiceDefault::new(RdbmsConfig {
@@ -570,6 +575,118 @@ async fn postgres_custom_bound_cast_source_is_not_builtin_text(
     }
     transaction.rollback().await.unwrap();
     service.remove(&key, &agent_id).await;
+}
+
+#[test]
+async fn postgres_prepared_transaction_refuses_application_queries(
+    #[tagged_as("prepared_transaction")] postgres: &DockerPostgresRdb,
+    rdbms_service: &RdbmsServiceDefault,
+) {
+    prepared_transaction_refuses_application_queries(
+        rdbms_service.postgres(),
+        &postgres.public_connection_string(),
+    )
+    .await;
+}
+
+#[test]
+async fn mysql_prepared_transaction_refuses_application_queries(
+    mysql: &DockerMysqlRdb,
+    rdbms_service: &RdbmsServiceDefault,
+) {
+    prepared_transaction_refuses_application_queries(
+        rdbms_service.mysql(),
+        &mysql.public_connection_string(),
+    )
+    .await;
+}
+
+async fn prepared_transaction_refuses_application_queries<T: RdbmsType + 'static>(
+    rdbms: Arc<dyn Rdbms<T> + Send + Sync>,
+    address: &str,
+) {
+    let Connection { agent_id, pool_key } = connect(&rdbms, address).await;
+    let table = format!("finalizing_{}", Uuid::new_v4().simple());
+    rdbms
+        .execute(
+            &pool_key,
+            &agent_id,
+            &format!("CREATE TABLE {table} (id INTEGER)"),
+            vec![],
+        )
+        .await
+        .unwrap();
+    for commit in [true, false] {
+        let transaction = rdbms.begin_transaction(&pool_key, &agent_id).await.unwrap();
+        transaction
+            .execute(&format!("INSERT INTO {table} VALUES (1)"), vec![])
+            .await
+            .unwrap();
+        // Construct a cursor opener before preparation but first drive it afterward.
+        let stream = transaction.query_stream("SELECT 1 / 0", vec![]);
+        if commit {
+            transaction.pre_commit().await.unwrap();
+        } else {
+            transaction.pre_rollback().await.unwrap();
+        }
+        assert!(matches!(
+            transaction.execute("SELECT 1 / 0", vec![]).await,
+            Err(RdbmsError::QueryExecutionFailure(_))
+        ));
+        assert!(matches!(
+            transaction.query("SELECT 1 / 0", vec![]).await,
+            Err(RdbmsError::QueryExecutionFailure(_))
+        ));
+        assert!(matches!(
+            stream.await,
+            Err(RdbmsError::QueryExecutionFailure(_))
+        ));
+        if commit {
+            transaction.commit().await.unwrap();
+        } else {
+            transaction.rollback().await.unwrap();
+        }
+        assert!(matches!(
+            transaction
+                .execute(&format!("INSERT INTO {table} VALUES (2)"), vec![])
+                .await,
+            Err(RdbmsError::QueryExecutionFailure(_))
+        ));
+        let result = rdbms
+            .query(
+                &pool_key,
+                &agent_id,
+                &format!("SELECT id FROM {table}"),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.rows.len(),
+            1,
+            "only the first transaction commits; refused SQL cannot escape into autocommit"
+        );
+        assert_eq!(
+            rdbms
+                .get_transaction_status(&pool_key, &agent_id, &transaction.transaction_id())
+                .await
+                .unwrap(),
+            if commit {
+                RdbmsTransactionStatus::Committed
+            } else {
+                RdbmsTransactionStatus::RolledBack
+            }
+        );
+        rdbms
+            .cleanup_transaction(&pool_key, &agent_id, &transaction.transaction_id())
+            .await
+            .unwrap();
+    }
+    rdbms
+        .execute(&pool_key, &agent_id, &format!("DROP TABLE {table}"), vec![])
+        .await
+        .unwrap();
+    rdbms.remove(&pool_key, &agent_id).await;
 }
 
 #[test]

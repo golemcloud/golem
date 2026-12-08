@@ -16,9 +16,11 @@
 
 package golem.host
 
+import golem.FutureInterop
 import golem.host.js._
 
 import java.util.UUID
+import scala.concurrent.{ExecutionContext, Future}
 import scala.scalajs.js
 import scala.scalajs.js.annotation.JSImport
 import scala.scalajs.js.typedarray.Uint8Array
@@ -28,6 +30,11 @@ import scala.scalajs.js.typedarray.Uint8Array
  *
  * Provides fully typed wrappers for `golem:rdbms/postgres@1.5.0`,
  * `golem:rdbms/mysql@1.5.0`, and shared types from `golem:rdbms/types@1.5.0`.
+ *
+ * Every connection, transaction and result-stream operation is an async host
+ * import, so each returns a `Future`. Operations on one connection or one
+ * transaction run in the order they are called; an operation waits while an
+ * earlier one on the same resource is still running.
  */
 object Rdbms {
 
@@ -860,10 +867,22 @@ object Rdbms {
   // Native imports
   // ===========================================================================
 
+  private implicit val ec: ExecutionContext = golem.concurrent.GolemExecutionContext.global
+
+  /**
+   * Starts an async host import and maps its outcome; a throw or rejection
+   * becomes a `DbError`.
+   */
+  private def hostCall[A, B](start: => js.Promise[A])(parse: A => B): Future[Either[DbError, B]] =
+    (try FutureInterop.fromPromise(start)
+    catch { case t: Throwable => Future.failed(t) })
+      .map(a => Right(parse(a)): Either[DbError, B])
+      .recover { case t: Throwable => Left(DbError.fromThrowable(t)) }
+
   @js.native
   @JSImport("golem:rdbms/postgres@1.5.0", "DbConnection")
   private object PostgresDbConnectionClass extends js.Object {
-    def open(address: String): JsDbConnection = js.native
+    def open(address: String): js.Promise[JsDbConnection] = js.native
   }
 
   @js.native
@@ -873,7 +892,7 @@ object Rdbms {
   @js.native
   @JSImport("golem:rdbms/mysql@1.5.0", "DbConnection")
   private object MysqlDbConnectionClass extends js.Object {
-    def open(address: String): JsDbConnection = js.native
+    def open(address: String): js.Promise[JsDbConnection] = js.native
   }
 
   @js.native
@@ -883,7 +902,7 @@ object Rdbms {
   @js.native
   @JSImport("golem:rdbms/ignite2@1.5.0", "DbConnection")
   private object IgniteDbConnectionClass extends js.Object {
-    def open(address: String): JsDbConnection = js.native
+    def open(address: String): js.Promise[JsDbConnection] = js.native
   }
 
   @js.native
@@ -900,49 +919,45 @@ object Rdbms {
 
   final class PostgresConnection private[Rdbms] (private val underlying: JsDbConnection) {
 
-    def query(statement: String, params: List[PostgresDbValue] = Nil): Either[DbError, PostgresDbResult] =
-      try {
+    def query(statement: String, params: List[PostgresDbValue] = Nil): Future[Either[DbError, PostgresDbResult]] =
+      hostCall {
         val jsParams = js.Array[js.Any]()
         params.foreach(p => jsParams.push(PostgresDbValue.toJs(p).asInstanceOf[js.Any]))
-        val raw = underlying.query(statement, jsParams).asInstanceOf[JsDbResult]
-        Right(parsePostgresResult(raw))
-      } catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+        underlying.query(statement, jsParams)
+      }(raw => parsePostgresResult(raw.asInstanceOf[JsDbResult]))
 
-    def execute(statement: String, params: List[PostgresDbValue] = Nil): Either[DbError, Long] =
-      try {
+    def execute(statement: String, params: List[PostgresDbValue] = Nil): Future[Either[DbError, Long]] =
+      hostCall {
         val jsParams = js.Array[js.Any]()
         params.foreach(p => jsParams.push(PostgresDbValue.toJs(p).asInstanceOf[js.Any]))
-        Right(jsAnyToLong(underlying.execute(statement, jsParams).asInstanceOf[js.Any]))
-      } catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+        underlying.execute(statement, jsParams)
+      }(jsAnyToLong)
 
-    def beginTransaction(): Either[DbError, PostgresTransaction] =
-      try Right(new PostgresTransaction(underlying.beginTransaction()))
-      catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+    def beginTransaction(): Future[Either[DbError, PostgresTransaction]] =
+      hostCall(underlying.beginTransaction())(new PostgresTransaction(_))
   }
 
   final class PostgresTransaction private[Rdbms] (private val underlying: JsDbTransaction) {
 
-    def query(statement: String, params: List[PostgresDbValue] = Nil): Either[DbError, PostgresDbResult] =
-      try {
+    def query(statement: String, params: List[PostgresDbValue] = Nil): Future[Either[DbError, PostgresDbResult]] =
+      hostCall {
         val jsParams = js.Array[js.Any]()
         params.foreach(p => jsParams.push(PostgresDbValue.toJs(p).asInstanceOf[js.Any]))
-        Right(parsePostgresResult(underlying.query(statement, jsParams).asInstanceOf[JsDbResult]))
-      } catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+        underlying.query(statement, jsParams)
+      }(raw => parsePostgresResult(raw.asInstanceOf[JsDbResult]))
 
-    def execute(statement: String, params: List[PostgresDbValue] = Nil): Either[DbError, Long] =
-      try {
+    def execute(statement: String, params: List[PostgresDbValue] = Nil): Future[Either[DbError, Long]] =
+      hostCall {
         val jsParams = js.Array[js.Any]()
         params.foreach(p => jsParams.push(PostgresDbValue.toJs(p).asInstanceOf[js.Any]))
-        Right(jsAnyToLong(underlying.execute(statement, jsParams).asInstanceOf[js.Any]))
-      } catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+        underlying.execute(statement, jsParams)
+      }(jsAnyToLong)
 
-    def commit(): Either[DbError, Unit] =
-      try { underlying.commit(); Right(()) }
-      catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+    def commit(): Future[Either[DbError, Unit]] =
+      hostCall(underlying.commit())(_ => ())
 
-    def rollback(): Either[DbError, Unit] =
-      try { underlying.rollback(); Right(()) }
-      catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+    def rollback(): Future[Either[DbError, Unit]] =
+      hostCall(underlying.rollback())(_ => ())
   }
 
   // ===========================================================================
@@ -951,49 +966,45 @@ object Rdbms {
 
   final class MysqlConnection private[Rdbms] (private val underlying: JsDbConnection) {
 
-    def query(statement: String, params: List[MysqlDbValue] = Nil): Either[DbError, MysqlDbResult] =
-      try {
+    def query(statement: String, params: List[MysqlDbValue] = Nil): Future[Either[DbError, MysqlDbResult]] =
+      hostCall {
         val jsParams = js.Array[js.Any]()
         params.foreach(p => jsParams.push(MysqlDbValue.toJs(p).asInstanceOf[js.Any]))
-        val raw = underlying.query(statement, jsParams).asInstanceOf[JsDbResult]
-        Right(parseMysqlResult(raw))
-      } catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+        underlying.query(statement, jsParams)
+      }(raw => parseMysqlResult(raw.asInstanceOf[JsDbResult]))
 
-    def execute(statement: String, params: List[MysqlDbValue] = Nil): Either[DbError, Long] =
-      try {
+    def execute(statement: String, params: List[MysqlDbValue] = Nil): Future[Either[DbError, Long]] =
+      hostCall {
         val jsParams = js.Array[js.Any]()
         params.foreach(p => jsParams.push(MysqlDbValue.toJs(p).asInstanceOf[js.Any]))
-        Right(jsAnyToLong(underlying.execute(statement, jsParams).asInstanceOf[js.Any]))
-      } catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+        underlying.execute(statement, jsParams)
+      }(jsAnyToLong)
 
-    def beginTransaction(): Either[DbError, MysqlTransaction] =
-      try Right(new MysqlTransaction(underlying.beginTransaction()))
-      catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+    def beginTransaction(): Future[Either[DbError, MysqlTransaction]] =
+      hostCall(underlying.beginTransaction())(new MysqlTransaction(_))
   }
 
   final class MysqlTransaction private[Rdbms] (private val underlying: JsDbTransaction) {
 
-    def query(statement: String, params: List[MysqlDbValue] = Nil): Either[DbError, MysqlDbResult] =
-      try {
+    def query(statement: String, params: List[MysqlDbValue] = Nil): Future[Either[DbError, MysqlDbResult]] =
+      hostCall {
         val jsParams = js.Array[js.Any]()
         params.foreach(p => jsParams.push(MysqlDbValue.toJs(p).asInstanceOf[js.Any]))
-        Right(parseMysqlResult(underlying.query(statement, jsParams).asInstanceOf[JsDbResult]))
-      } catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+        underlying.query(statement, jsParams)
+      }(raw => parseMysqlResult(raw.asInstanceOf[JsDbResult]))
 
-    def execute(statement: String, params: List[MysqlDbValue] = Nil): Either[DbError, Long] =
-      try {
+    def execute(statement: String, params: List[MysqlDbValue] = Nil): Future[Either[DbError, Long]] =
+      hostCall {
         val jsParams = js.Array[js.Any]()
         params.foreach(p => jsParams.push(MysqlDbValue.toJs(p).asInstanceOf[js.Any]))
-        Right(jsAnyToLong(underlying.execute(statement, jsParams).asInstanceOf[js.Any]))
-      } catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+        underlying.execute(statement, jsParams)
+      }(jsAnyToLong)
 
-    def commit(): Either[DbError, Unit] =
-      try { underlying.commit(); Right(()) }
-      catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+    def commit(): Future[Either[DbError, Unit]] =
+      hostCall(underlying.commit())(_ => ())
 
-    def rollback(): Either[DbError, Unit] =
-      try { underlying.rollback(); Right(()) }
-      catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+    def rollback(): Future[Either[DbError, Unit]] =
+      hostCall(underlying.rollback())(_ => ())
   }
 
   // ===========================================================================
@@ -1002,49 +1013,45 @@ object Rdbms {
 
   final class IgniteConnection private[Rdbms] (private val underlying: JsDbConnection) {
 
-    def query(statement: String, params: List[IgniteDbValue] = Nil): Either[DbError, IgniteDbResult] =
-      try {
+    def query(statement: String, params: List[IgniteDbValue] = Nil): Future[Either[DbError, IgniteDbResult]] =
+      hostCall {
         val jsParams = js.Array[js.Any]()
         params.foreach(p => jsParams.push(IgniteDbValue.toJs(p).asInstanceOf[js.Any]))
-        val raw = underlying.query(statement, jsParams).asInstanceOf[JsDbResult]
-        Right(parseIgniteResult(raw))
-      } catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+        underlying.query(statement, jsParams)
+      }(raw => parseIgniteResult(raw.asInstanceOf[JsDbResult]))
 
-    def execute(statement: String, params: List[IgniteDbValue] = Nil): Either[DbError, Long] =
-      try {
+    def execute(statement: String, params: List[IgniteDbValue] = Nil): Future[Either[DbError, Long]] =
+      hostCall {
         val jsParams = js.Array[js.Any]()
         params.foreach(p => jsParams.push(IgniteDbValue.toJs(p).asInstanceOf[js.Any]))
-        Right(jsAnyToLong(underlying.execute(statement, jsParams).asInstanceOf[js.Any]))
-      } catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+        underlying.execute(statement, jsParams)
+      }(jsAnyToLong)
 
-    def beginTransaction(): Either[DbError, IgniteTransaction] =
-      try Right(new IgniteTransaction(underlying.beginTransaction()))
-      catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+    def beginTransaction(): Future[Either[DbError, IgniteTransaction]] =
+      hostCall(underlying.beginTransaction())(new IgniteTransaction(_))
   }
 
   final class IgniteTransaction private[Rdbms] (private val underlying: JsDbTransaction) {
 
-    def query(statement: String, params: List[IgniteDbValue] = Nil): Either[DbError, IgniteDbResult] =
-      try {
+    def query(statement: String, params: List[IgniteDbValue] = Nil): Future[Either[DbError, IgniteDbResult]] =
+      hostCall {
         val jsParams = js.Array[js.Any]()
         params.foreach(p => jsParams.push(IgniteDbValue.toJs(p).asInstanceOf[js.Any]))
-        Right(parseIgniteResult(underlying.query(statement, jsParams).asInstanceOf[JsDbResult]))
-      } catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+        underlying.query(statement, jsParams)
+      }(raw => parseIgniteResult(raw.asInstanceOf[JsDbResult]))
 
-    def execute(statement: String, params: List[IgniteDbValue] = Nil): Either[DbError, Long] =
-      try {
+    def execute(statement: String, params: List[IgniteDbValue] = Nil): Future[Either[DbError, Long]] =
+      hostCall {
         val jsParams = js.Array[js.Any]()
         params.foreach(p => jsParams.push(IgniteDbValue.toJs(p).asInstanceOf[js.Any]))
-        Right(jsAnyToLong(underlying.execute(statement, jsParams).asInstanceOf[js.Any]))
-      } catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+        underlying.execute(statement, jsParams)
+      }(jsAnyToLong)
 
-    def commit(): Either[DbError, Unit] =
-      try { underlying.commit(); Right(()) }
-      catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+    def commit(): Future[Either[DbError, Unit]] =
+      hostCall(underlying.commit())(_ => ())
 
-    def rollback(): Either[DbError, Unit] =
-      try { underlying.rollback(); Right(()) }
-      catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+    def rollback(): Future[Either[DbError, Unit]] =
+      hostCall(underlying.rollback())(_ => ())
   }
 
   // ===========================================================================
@@ -1097,21 +1104,18 @@ object Rdbms {
   // ===========================================================================
 
   object Postgres {
-    def open(address: String): Either[DbError, PostgresConnection] =
-      try Right(new PostgresConnection(PostgresDbConnectionClass.open(address)))
-      catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+    def open(address: String): Future[Either[DbError, PostgresConnection]] =
+      hostCall(PostgresDbConnectionClass.open(address))(new PostgresConnection(_))
   }
 
   object Mysql {
-    def open(address: String): Either[DbError, MysqlConnection] =
-      try Right(new MysqlConnection(MysqlDbConnectionClass.open(address)))
-      catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+    def open(address: String): Future[Either[DbError, MysqlConnection]] =
+      hostCall(MysqlDbConnectionClass.open(address))(new MysqlConnection(_))
   }
 
   object Ignite {
-    def open(address: String): Either[DbError, IgniteConnection] =
-      try Right(new IgniteConnection(IgniteDbConnectionClass.open(address)))
-      catch { case t: Throwable => Left(DbError.fromThrowable(t)) }
+    def open(address: String): Future[Either[DbError, IgniteConnection]] =
+      hostCall(IgniteDbConnectionClass.open(address))(new IgniteConnection(_))
   }
 
   def postgresRaw: Any = PostgresModule

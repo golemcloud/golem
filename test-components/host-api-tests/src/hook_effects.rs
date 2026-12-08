@@ -154,14 +154,17 @@ impl HookEffectImpl {
             }
             "rdbms-begin" => {
                 let connection = golem_rust::bindings::golem::rdbms::postgres::DbConnection::open(
-                    &format!("postgres://postgres:postgres@localhost:{port}/postgres"),
+                    format!("postgres://postgres:postgres@localhost:{port}/postgres"),
                 )
+                .await
                 .map_err(|error| format!("open: {error:?}"))?;
                 let transaction = connection
                     .begin_transaction()
+                    .await
                     .map_err(|error| format!("begin: {error:?}"))?;
                 transaction
                     .rollback()
+                    .await
                     .map_err(|error| format!("rollback: {error:?}"))?;
             }
             _ => {}
