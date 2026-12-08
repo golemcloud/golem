@@ -33,7 +33,7 @@ message RawOplogEntry {
     RawAgentInvocationReturnedParameters agent_invocation_returned = 73;
     RawTimestampOnly suspend = 6;
     RawErrorParameters error = 7;
-    RawTimestampOnly interrupted = 10;
+    RawInterruptedParameters interrupted = 10;
     RawTimestampOnly exited = 11;
     RawPendingAgentInvocationParameters pending_agent_invocation = 16;
     RawPendingUpdateParameters pending_update = 17;
@@ -77,7 +77,7 @@ message RawOplogEntry {
     RawDurableStreamRecordParameters stream_items = 60;
     RawDurableStreamRecordParameters stream_terminal = 61;
     RawDurableStreamRecordParameters stream_session = 63;
-    RawTimestampOnly resumed = 64;
+    RawResumedParameters resumed = 64;
     RawTimestampOnly recovery_succeeded = 65;
     RawSnapshotConfirmedParameters snapshot_confirmed = 66;
     RawToolAttachmentReadParameters tool_attachment_read = 67;
@@ -89,6 +89,7 @@ message RawOplogEntry {
     RawRpcWaiterRegisteredParameters rpc_waiter_registered = 76;
     RawRpcWaitersWokenParameters rpc_waiters_woken = 77;
     RawPeriodicSnapshotRejectionsParameters periodic_snapshot_rejections = 78;
+    RawSimulatedCrashParameters simulated_crash = 79;
   }
 }
 
@@ -474,19 +475,43 @@ message RawLogParameters {
 
 message RawActivatePluginParameters {
   golem.component.PluginInstallationId installation_id = 1;
+  // Who requested the activation. Required.
+  golem.component.Caller requester = 2;
 }
 
 message RawDeactivatePluginParameters {
   golem.component.PluginInstallationId installation_id = 1;
+  // Who requested the deactivation. Required.
+  golem.component.Caller requester = 2;
 }
 
 message RawRevertParameters {
   RawOplogRegion dropped_region = 1;
   uint64 restored_revision = 2;
+  // Who requested the revert. Required.
+  golem.component.Caller requester = 3;
+}
+
+message RawInterruptedParameters {
+  // Who asked for the interrupt. Absent for an internal interrupt.
+  optional golem.component.Caller requester = 1;
+}
+
+message RawResumedParameters {
+  // Who asked for the start with a management resume. Absent for a start that no resume asked for.
+  optional golem.component.Caller requester = 1;
+}
+
+// An accepted simulated crash and who requested it.
+message RawSimulatedCrashParameters {
+  // Required.
+  golem.component.Caller requester = 1;
 }
 
 message RawCancelPendingInvocationParameters {
   golem.common.UUID invocation_id = 1;
+  // Who asked for the cancel. Absent for internal cleanup.
+  optional golem.component.Caller requester = 2;
 }
 
 message RawBeginRemoteTransactionParameters {

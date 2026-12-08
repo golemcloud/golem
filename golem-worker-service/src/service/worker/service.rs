@@ -10341,7 +10341,8 @@ mod tests {
 
     /// An agent's resume, revert and cancel through the internal gRPC API must carry their
     /// caller: without one they are refused, and with one the service receives exactly it. A
-    /// wake needs no caller: the service names the account of its auth context.
+    /// wake needs no caller: the service names the account of its auth context. A wake is still
+    /// decided as a resume: without the Resume permission it is refused before the executor.
     #[test]
     async fn an_agents_control_records_the_caller_that_it_carries() {
         use crate::grpcapi::worker::WorkerGrpcApi;
@@ -10359,6 +10360,13 @@ mod tests {
         let agent_id = harness.keyed_agent_id();
         let environment_id = harness.environment_id;
         let system_caller = harness.worker_service.rest_caller(&AuthCtx::system());
+        let may_resume = auth_ctx_with_permissions(vec![agent_target(
+            &agent_id,
+            AgentVerb::Resume,
+            AgentResourcePattern::Empty,
+        )]);
+        let may_not_resume = auth_ctx_with_permissions(Vec::new());
+        let resuming_account = harness.worker_service.rest_caller(&may_resume);
         let named = Caller {
             original: account_caller(&harness, AccountId::new()).original,
             immediate: Principal::Anonymous,
@@ -10457,6 +10465,46 @@ mod tests {
             wake_response.result
         );
         assert_eq!(take_control_requesters(), vec![("resume", system_caller)]);
+
+        let wake_as = |auth: &AuthCtx| ResumeWorkerRequest {
+            auth_ctx: Some(auth.clone().into()),
+            wake: true,
+            ..resume(None)
+        };
+        let denied_wake = api
+            .resume_worker(tonic::Request::new(wake_as(&may_not_resume)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            matches!(
+                denied_wake.result,
+                Some(resume_worker_response::Result::Error(_))
+            ),
+            "a wake without the Resume permission was accepted: {:?}",
+            denied_wake.result
+        );
+        assert!(
+            take_control_requesters().is_empty(),
+            "a wake without the Resume permission reached the executor"
+        );
+        let allowed_wake = api
+            .resume_worker(tonic::Request::new(wake_as(&may_resume)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            matches!(
+                allowed_wake.result,
+                Some(resume_worker_response::Result::Success(_))
+            ),
+            "a wake with the Resume permission was refused: {:?}",
+            allowed_wake.result
+        );
+        assert_eq!(
+            take_control_requesters(),
+            vec![("resume", resuming_account)]
+        );
 
         api.resume_worker(tonic::Request::new(resume(Some(named.clone()))))
             .await

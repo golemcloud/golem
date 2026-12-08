@@ -1692,6 +1692,7 @@ async fn independent_catch_up_cannot_publish_over_newer_generation() {
         OplogEntry::revert(
             OplogRegion::from_index_range(OplogIndex::from_u64(2)..=OplogIndex::from_u64(3)),
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ),
     );
     invocation_pair(&mut entries, 5, &current);
@@ -1885,6 +1886,7 @@ async fn concurrent_generation_catch_up_clears_reverted_results() {
         OplogEntry::revert(
             OplogRegion::from_index_range(OplogIndex::from_u64(2)..=OplogIndex::from_u64(3)),
             ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         ),
     );
     invocation_pair(&mut entries, 5, &current);
@@ -3639,7 +3641,7 @@ async fn invocation_result_index_keeps_a_result_when_a_later_chunk_withdraws_its
     );
     entries.insert(
         OplogIndex::from_u64(5),
-        OplogEntry::cancel_pending_invocation(key),
+        OplogEntry::cancel_pending_invocation(key, None),
     );
     // Chunks of two entries: the result is indexed before the chunk that withdraws the duplicate.
     let (service, _oplog, owned_agent_id) = index_test_service(entries);
@@ -3746,7 +3748,7 @@ async fn a_user_cancellation_of_a_bloom_positive_key_is_not_a_definitive_index_m
     );
     entries.insert(
         OplogIndex::from_u64(9),
-        OplogEntry::cancel_pending_invocation(cancelled),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
     );
     let (service, _oplog, owned_agent_id) = index_test_service(entries.clone());
 
@@ -4027,11 +4029,11 @@ async fn a_background_failure_after_newer_results_is_not_answered_from_an_older_
     entries.insert(OplogIndex::from_u64(5), pending(&second_cancelled));
     entries.insert(
         OplogIndex::from_u64(6),
-        OplogEntry::cancel_pending_invocation(first_cancelled),
+        OplogEntry::cancel_pending_invocation(first_cancelled, None),
     );
     entries.insert(
         OplogIndex::from_u64(7),
-        OplogEntry::cancel_pending_invocation(second_cancelled),
+        OplogEntry::cancel_pending_invocation(second_cancelled, None),
     );
     entries.insert(
         OplogIndex::from_u64(8),

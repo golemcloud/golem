@@ -77,11 +77,23 @@ impl PublicOplogEntry {
         Self::roles_match("caller", caller, query_path, query)
     }
 
-    /// Matches the requester of an update as [`Self::caller_match`] matches a caller, under the
-    /// fields `requester`, `original`, `immediate`, `requester.original` and
+    /// Matches the requester of an update or a control as [`Self::caller_match`] matches a
+    /// caller, under the fields `requester`, `original`, `immediate`, `requester.original` and
     /// `requester.immediate`.
     fn requester_match(requester: &PublicCaller, query_path: &[String], query: &LeafQuery) -> bool {
         Self::roles_match("requester", requester, query_path, query)
+    }
+
+    /// Matches a requester that an internal effect does not have: an entry without one matches
+    /// no requester query.
+    fn optional_requester_match(
+        requester: &Option<PublicCaller>,
+        query_path: &[String],
+        query: &LeafQuery,
+    ) -> bool {
+        requester
+            .as_ref()
+            .is_some_and(|requester| Self::requester_match(requester, query_path, query))
     }
 
     fn roles_match(
@@ -440,8 +452,9 @@ impl PublicOplogEntry {
                 Self::string_match("recoverysucceeded", &[], query_path, query)
                     || Self::string_match("recovery-succeeded", &[], query_path, query)
             }
-            PublicOplogEntry::Interrupted(_params) => {
+            PublicOplogEntry::Interrupted(params) => {
                 Self::string_match("interrupted", &[], query_path, query)
+                    || Self::optional_requester_match(&params.requester, query_path, query)
             }
             PublicOplogEntry::Exited(_params) => {
                 Self::string_match("exited", &[], query_path, query)
@@ -566,24 +579,34 @@ impl PublicOplogEntry {
             PublicOplogEntry::Restart(_params) => {
                 Self::string_match("restart", &[], query_path, query)
             }
-            PublicOplogEntry::Resumed(_params) => {
+            PublicOplogEntry::Resumed(params) => {
                 Self::string_match("resumed", &[], query_path, query)
+                    || Self::optional_requester_match(&params.requester, query_path, query)
             }
-            PublicOplogEntry::ActivatePlugin(_params) => {
+            PublicOplogEntry::ActivatePlugin(params) => {
                 Self::string_match("activateplugin", &[], query_path, query)
                     || Self::string_match("activate-plugin", &[], query_path, query)
+                    || Self::requester_match(&params.requester, query_path, query)
             }
-            PublicOplogEntry::DeactivatePlugin(_params) => {
+            PublicOplogEntry::DeactivatePlugin(params) => {
                 Self::string_match("deactivateplugin", &[], query_path, query)
                     || Self::string_match("deactivate-plugin", &[], query_path, query)
+                    || Self::requester_match(&params.requester, query_path, query)
             }
-            PublicOplogEntry::Revert(_params) => {
+            PublicOplogEntry::Revert(params) => {
                 Self::string_match("revert", &[], query_path, query)
+                    || Self::requester_match(&params.requester, query_path, query)
+            }
+            PublicOplogEntry::SimulatedCrash(params) => {
+                Self::string_match("simulatedcrash", &[], query_path, query)
+                    || Self::string_match("simulated-crash", &[], query_path, query)
+                    || Self::requester_match(&params.requester, query_path, query)
             }
             PublicOplogEntry::CancelPendingInvocation(params) => {
                 Self::string_match("cancel", &[], query_path, query)
                     || Self::string_match("cancel-invocation", &[], query_path, query)
                     || Self::string_match(&params.invocation_id.to_string(), &[], query_path, query)
+                    || Self::optional_requester_match(&params.requester, query_path, query)
             }
             PublicOplogEntry::BeginRemoteTransaction(_params) => {
                 Self::string_match("beginremotetransaction", &[], query_path, query)

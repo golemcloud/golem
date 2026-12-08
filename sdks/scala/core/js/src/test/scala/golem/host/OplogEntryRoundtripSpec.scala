@@ -146,7 +146,10 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
     test("Interrupted from dynamic") {
       val raw    = wrapEntry("interrupted", js.Dynamic.literal(timestamp = ts()))
       val parsed = OplogEntry.fromJs(raw)
-      assertTrue(parsed.isInstanceOf[OplogEntry.Interrupted])
+      assertTrue(
+        parsed.isInstanceOf[OplogEntry.Interrupted],
+        parsed.asInstanceOf[OplogEntry.Interrupted].params.requester.isEmpty
+      )
     },
     test("Exited from dynamic") {
       val raw    = wrapEntry("exited", js.Dynamic.literal(timestamp = ts()))
@@ -168,7 +171,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val parsed = OplogEntry.fromJs(raw)
       assertTrue(
         parsed.isInstanceOf[OplogEntry.Resumed],
-        parsed.timestamp.seconds == BigInt(1700000000)
+        parsed.timestamp.seconds == BigInt(1700000000),
+        parsed.asInstanceOf[OplogEntry.Resumed].params.requester.isEmpty
       )
     },
     test("RecoverySucceeded from dynamic") {
@@ -283,7 +287,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val parsed = OplogEntry.fromJs(raw)
       assertTrue(
         parsed.isInstanceOf[OplogEntry.CancelPendingInvocation],
-        parsed.asInstanceOf[OplogEntry.CancelPendingInvocation].params.invocationId == invocationUuid
+        parsed.asInstanceOf[OplogEntry.CancelPendingInvocation].params.invocationId == invocationUuid,
+        parsed.asInstanceOf[OplogEntry.CancelPendingInvocation].params.requester.isEmpty
       )
     },
     test("BeginRemoteTransaction from dynamic") {
@@ -750,17 +755,20 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
             pluginName = "my-plugin",
             pluginVersion = "1.0",
             parameters = js.Array(js.Tuple2("key", "val"))
-          )
+          ),
+          requester = callerJs
         )
       )
       val parsed = OplogEntry.fromJs(raw)
-      val p      = parsed.asInstanceOf[OplogEntry.ActivatePlugin].params.plugin
+      val params = parsed.asInstanceOf[OplogEntry.ActivatePlugin].params
+      val p      = params.plugin
       assertTrue(
         parsed.isInstanceOf[OplogEntry.ActivatePlugin],
         p.installationId == new java.util.UUID(0L, 1L),
         p.installationName == "first",
         p.name == "my-plugin",
-        p.parameters == Map("key" -> "val")
+        p.parameters == Map("key" -> "val"),
+        params.requester == expectedCaller
       )
     },
     test("DeactivatePlugin from dynamic") {
@@ -776,11 +784,15 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
             pluginName = "my-plugin",
             pluginVersion = "2.0",
             parameters = js.Array[js.Any]()
-          )
+          ),
+          requester = callerJs
         )
       )
       val parsed = OplogEntry.fromJs(raw)
-      assertTrue(parsed.isInstanceOf[OplogEntry.DeactivatePlugin])
+      assertTrue(
+        parsed.isInstanceOf[OplogEntry.DeactivatePlugin],
+        parsed.asInstanceOf[OplogEntry.DeactivatePlugin].params.requester == expectedCaller
+      )
     },
     test("Revert from dynamic") {
       val raw = wrapEntry(
@@ -788,7 +800,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         js.Dynamic.literal(
           timestamp = ts(),
           droppedRegion = js.Dynamic.literal(start = js.BigInt("0"), end = js.BigInt("10")),
-          restoredRevision = js.BigInt("3")
+          restoredRevision = js.BigInt("3"),
+          requester = callerJs
         )
       )
       val parsed = OplogEntry.fromJs(raw)
@@ -797,7 +810,28 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         parsed.isInstanceOf[OplogEntry.Revert],
         r.params.start == BigInt(0),
         r.params.end == BigInt(10),
-        r.params.restoredRevision == BigInt(3)
+        r.params.restoredRevision == BigInt(3),
+        r.params.requester == expectedCaller
+      )
+    },
+    test("The entries of control effects keep their requester from dynamic") {
+      def withRequester(tag: String): OplogEntry =
+        OplogEntry.fromJs(wrapEntry(tag, js.Dynamic.literal(timestamp = ts(), requester = callerJs)))
+      val cancel = OplogEntry.fromJs(
+        wrapEntry(
+          "cancel-pending-invocation",
+          js.Dynamic.literal(timestamp = ts(), invocationId = invocationUuidJs, requester = callerJs)
+        )
+      )
+      val requesters = List(
+        withRequester("interrupted").asInstanceOf[OplogEntry.Interrupted].params.requester,
+        withRequester("resumed").asInstanceOf[OplogEntry.Resumed].params.requester,
+        cancel.asInstanceOf[OplogEntry.CancelPendingInvocation].params.requester,
+        Some(withRequester("simulated-crash").asInstanceOf[OplogEntry.SimulatedCrash].params.requester)
+      )
+      assertTrue(
+        requesters == List.fill(4)(Some(expectedCaller)),
+        cancel.asInstanceOf[OplogEntry.CancelPendingInvocation].params.invocationId == invocationUuid
       )
     },
     test("FailedUpdate with details from dynamic") {

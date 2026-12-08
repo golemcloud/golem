@@ -25,6 +25,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         oom_retry_count: u32,
         existing_start_attempt: Option<Uuid>,
     ) -> Result<Option<Uuid>, WorkerExecutorError> {
+        Self::start_if_needed_by(this, oom_retry_count, existing_start_attempt, None).await
+    }
+    /// Starts the agent if it is not running. `requester` is who asked for the start with a
+    /// management resume; the `Resumed` that a start of an interrupted invocation writes names
+    /// it. A start that no resume asked for passes none.
+    pub(in crate::worker) async fn start_if_needed_by(
+        this: Arc<Worker<Ctx>>,
+        oom_retry_count: u32,
+        existing_start_attempt: Option<Uuid>,
+        requester: Option<Caller>,
+    ) -> Result<Option<Uuid>, WorkerExecutorError> {
         {
             *this.last_resume_request.lock().await = Timestamp::now_utc();
         }
@@ -97,7 +108,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 {
                     this.add_and_commit_oplog_internal(
                         unloaded.lifecycle(),
-                        OplogEntry::resumed(),
+                        OplogEntry::resumed(requester.map(Box::new)),
                         None,
                     )
                     .await?;

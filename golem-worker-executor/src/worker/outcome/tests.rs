@@ -1490,6 +1490,7 @@ async fn evicted_withdrawal(
             OplogEntry::CancelPendingInvocation {
                 timestamp: Timestamp::now_utc(),
                 invocation_id: key,
+                requester: None,
             }
         })
         .await
@@ -1502,6 +1503,7 @@ async fn evicted_withdrawal(
                     .add(OplogEntry::CancelPendingInvocation {
                         timestamp: Timestamp::now_utc(),
                         invocation_id: InvocationId(uuid::Uuid::from_u128(n)),
+                        requester: None,
                     })
                     .await
                     .unwrap();
@@ -1513,6 +1515,7 @@ async fn evicted_withdrawal(
         .add(OplogEntry::CancelPendingInvocation {
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
+            requester: None,
         })
         .await
         .unwrap();
@@ -1624,6 +1627,7 @@ async fn a_lookup_reads_the_older_result_of_a_withdrawal_only_while_the_index_is
         .add(OplogEntry::CancelPendingInvocation {
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
+            requester: None,
         })
         .await
         .unwrap();

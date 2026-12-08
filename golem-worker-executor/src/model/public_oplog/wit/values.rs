@@ -143,6 +143,21 @@ pub(super) fn requester_from_wit(
         .map_err(|error| format!("requester does not decode: {error}"))
 }
 
+/// The raw WIT form of a requester that an internal effect does not have.
+pub(super) fn optional_requester_to_wit(
+    requester: &Option<Box<golem_common::model::caller::Caller>>,
+) -> Result<Option<Vec<u8>>, String> {
+    requester.as_deref().map(requester_to_wit).transpose()
+}
+
+pub(super) fn optional_requester_from_wit(
+    bytes: Option<&[u8]>,
+) -> Result<Option<Box<golem_common::model::caller::Caller>>, String> {
+    bytes
+        .map(|bytes| requester_from_wit(bytes).map(Box::new))
+        .transpose()
+}
+
 fn drain_owned_handles<
     D: QuotaTokenHandleDropper
         + SecretHandleDropper

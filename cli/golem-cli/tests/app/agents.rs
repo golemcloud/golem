@@ -5191,6 +5191,195 @@ async fn test_previous_invocation_failed_revert_workflow() {
     assert!(outputs.stdout_contains("1"));
 }
 
+/// The CLI shows the entry of each management control's effect with the profile's account as its
+/// requester, in text and in JSON, and the oplog search finds the entries by that account.
+#[test]
+async fn test_control_records_name_the_requesting_account() {
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+
+    let outputs = ctx
+        .cli([flag::YES, cmd::NEW, "control-records", flag::TEMPLATE, "ts"])
+        .await;
+    assert!(outputs.success_or_dump());
+    ctx.cd("control-records");
+
+    fs::write_str(
+        ctx.cwd_path_join("src/counter-agent.ts"),
+        indoc! { r#"
+            import { z } from 'zod';
+            import { defineAgent, method, http } from '@golemcloud/golem-ts-sdk';
+
+            export const CounterAgent = defineAgent({
+              name: 'CounterAgent',
+              id: { name: z.string() },
+              http: http.mount('/counters/{name}'),
+              methods: {
+                increment: method({ input: {}, returns: z.number() }),
+                slow: method({ input: {}, returns: z.number() }),
+              },
+            });
+
+            export const CounterAgentImpl = CounterAgent.implement({
+              init: () => ({ count: 0 }),
+              methods: {
+                increment() {
+                  this.count += 1;
+                  return this.count;
+                },
+                async slow() {
+                  await new Promise<void>((resolve) => setTimeout(resolve, 120_000));
+                  return this.count;
+                },
+              },
+            });
+        "# },
+    )
+    .unwrap();
+
+    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
+    assert!(outputs.success_or_dump());
+
+    let agent = r#"CounterAgent("controls")"#;
+    for _ in 0..2 {
+        let outputs = ctx
+            .cli([flag::YES, cmd::AGENT, cmd::INVOKE, agent, "increment"])
+            .await;
+        assert!(outputs.success_or_dump());
+    }
+    let outputs = ctx
+        .cli([
+            flag::YES,
+            cmd::AGENT,
+            "revert",
+            agent,
+            "--number-of-invocations",
+            "1",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+
+    let wait_for_call = || async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let status = get_update_await_metadata(&ctx, agent).await.status;
+                if status == "Running" || status == "Suspended" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the slow invocation must run before it is controlled");
+    };
+    let outputs = ctx
+        .cli([
+            flag::YES,
+            cmd::AGENT,
+            cmd::INVOKE,
+            agent,
+            "slow",
+            "--trigger",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+    wait_for_call().await;
+    let outputs = ctx.cli([flag::YES, cmd::AGENT, "interrupt", agent]).await;
+    assert!(outputs.success_or_dump());
+    let outputs = ctx.cli([flag::YES, cmd::AGENT, "resume", agent]).await;
+    assert!(outputs.success_or_dump());
+    wait_for_call().await;
+    let outputs = ctx
+        .cli([flag::YES, cmd::AGENT, "simulate-crash", agent])
+        .await;
+    assert!(outputs.success_or_dump());
+    wait_for_call().await;
+    let outputs = ctx.cli([flag::YES, cmd::AGENT, "interrupt", agent]).await;
+    assert!(outputs.success_or_dump());
+
+    // JSON: one entry with a requester per control, each requested by the profile's account in
+    // both roles.
+    let outputs = ctx
+        .cli([cmd::AGENT, "oplog", agent, flag::FORMAT, "json"])
+        .await;
+    assert!(outputs.success_or_dump());
+    let entries = outputs.stdout_json::<serde_json::Value>();
+    let records = entries
+        .iter()
+        .filter(|entry| !entry["entry"]["requester"].is_null())
+        .collect::<Vec<_>>();
+    let types = records
+        .iter()
+        .map(|entry| entry["entry"]["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        types,
+        [
+            "Revert",
+            "Interrupted",
+            "Resumed",
+            "SimulatedCrash",
+            "Interrupted"
+        ],
+        "{entries:#?}"
+    );
+    let requester = &records[0]["entry"]["requester"];
+    assert_eq!(requester["original"]["kind"], "account", "{requester}");
+    assert_eq!(requester["original"], requester["immediate"]);
+    for record in &records {
+        assert_eq!(&record["entry"]["requester"], requester, "{record}");
+    }
+    let account_id = requester["original"]["accountId"]
+        .as_str()
+        .expect("an account requester names its account")
+        .to_string();
+
+    // Text: every record shows its requester under "requested by:".
+    let outputs = ctx.cli([cmd::AGENT, "oplog", agent]).await;
+    assert!(outputs.success_or_dump());
+    let text = outputs.stdout_text();
+    let lines = text.lines().collect::<Vec<_>>();
+    let requested = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.trim() == "requested by:")
+        .map(|(index, _)| lines[index + 1].trim())
+        .collect::<Vec<_>>();
+    assert_eq!(requested.len(), 5, "{text}");
+    assert!(
+        requested
+            .iter()
+            .all(|line| line.starts_with("original caller:   account")),
+        "{text}"
+    );
+
+    // The search by the requesting account finds exactly the records.
+    let outputs = ctx
+        .cli([
+            cmd::AGENT,
+            "oplog",
+            agent,
+            "--query",
+            &format!("requester.original:{account_id}"),
+            flag::FORMAT,
+            "json",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+    let found = outputs
+        .stdout_json::<serde_json::Value>()
+        .into_iter()
+        .map(|entry| entry["index"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        found,
+        records
+            .iter()
+            .map(|entry| entry["index"].clone())
+            .collect::<Vec<_>>()
+    );
+}
+
 #[test]
 async fn test_long_agent_key_rejected_in_invoke_repl_and_rpc() {
     let mut ctx = TestContext::new();

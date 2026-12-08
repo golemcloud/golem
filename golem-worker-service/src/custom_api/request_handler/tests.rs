@@ -2518,6 +2518,18 @@ async fn durable_stream_operation_policy_is_isolated_per_route_family() {
     assert_eq!(environment, expected_environment.to_string());
     assert_eq!(revision, DeploymentRevision::INITIAL.to_string());
     assert_eq!(route, "11");
+    // The executor records the request's caller if the delete cancels a queued invocation: the
+    // session user of the authenticated route, in both roles.
+    {
+        use golem_common::model::caller::{Caller, Pair, Principal};
+        let caller: Caller = control.caller.clone().unwrap().try_into().unwrap();
+        let Principal::User(user) = &caller.original else {
+            panic!("an authenticated delete must send its session user: {caller:?}");
+        };
+        assert_eq!(user.pair, Pair::new("http://test-idp.com", "test-user"));
+        assert!(caller.original.equals(&caller.immediate));
+        assert!(caller.tokens.is_empty());
+    }
 
     let response = handler.handle_request(request("stream")).await.unwrap();
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);

@@ -193,6 +193,7 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::ActivatePlugin { .. } => {}
             OplogEntry::DeactivatePlugin { .. } => {}
             OplogEntry::Revert { .. } => {}
+            OplogEntry::SimulatedCrash { .. } => {}
             OplogEntry::CancelPendingInvocation { .. } => {}
             OplogEntry::BeginRemoteTransaction { .. } => {
                 current_status = AgentStatus::Running;

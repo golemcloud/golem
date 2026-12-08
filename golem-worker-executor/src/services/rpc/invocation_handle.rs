@@ -181,7 +181,9 @@ async fn answer<Ctx: WorkerCtx>(
                 InvocationLifecycleState::from(entry.state) as i32,
             ),
             InvocationHandleOperation::Await => awaited(worker, target, key).await?,
-            InvocationHandleOperation::Cancel => cancelled(worker, key, entry.state).await?,
+            InvocationHandleOperation::Cancel => {
+                cancelled(worker, key, entry.state, caller).await?
+            }
             InvocationHandleOperation::RegisterWaiter => {
                 registered_waiter(worker, key, caller).await?
             }
@@ -254,19 +256,20 @@ fn method_output(
     }
 }
 
-/// Withdraws an invocation that has not started. A finished invocation is not cancelled, and a
-/// running one refuses the cancellation.
+/// Withdraws an invocation that has not started, with `caller` as the requester of the cancel. A
+/// finished invocation is not cancelled, and a running one refuses the cancellation.
 async fn cancelled<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
     key: InvocationId,
     state: InvocationState,
+    caller: &Caller,
 ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
     let cancelled = match state {
         InvocationState::Completed
         | InvocationState::Failed
         | InvocationState::Cancelled
         | InvocationState::BackgroundFailed => Ok(false),
-        _ => match worker.cancel_invocation(key).await? {
+        _ => match worker.cancel_invocation(key, Some(caller)).await? {
             CancelInvocationOutcome::Withdrawn => Ok(true),
             CancelInvocationOutcome::NotPending => Ok(false),
             CancelInvocationOutcome::Running => {

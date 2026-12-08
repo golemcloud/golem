@@ -12,6 +12,7 @@ use golem_client::api::RegistryServiceDeployEnvironmentError;
 use golem_common::agent_key;
 use golem_common::base_model::api::error_code;
 use golem_common::model::agent::OwnedAgentId;
+use golem_common::model::caller::PublicPrincipal;
 use golem_common::model::durable_stream::{
     LocalStreamId, SessionStreamRole, StreamError, StreamRegisteredRecord, StreamSessionRecord,
     StreamTerminal, StreamTerminalAuthor, StreamTerminalOrigin,
@@ -2852,6 +2853,28 @@ async fn cancellation_closes_queued_output_without_starting_the_guest(
                         if method.invocation_id == queued.id())
         )),
         "the cancelled queued invocation must never start"
+    );
+    // The delete is a control of the route's caller: the `CancelPendingInvocation` of the queued
+    // invocation names it. The route has no authentication, so the caller is anonymous in both
+    // roles.
+    let requesters = history
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::CancelPendingInvocation(cancel) => {
+                Some((cancel.invocation_id, cancel.requester.clone()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [(cancelled, Some(requester))] = requesters.as_slice() else {
+        panic!("the delete must record one cancel with its requester: {requesters:#?}");
+    };
+    assert_eq!(*cancelled, queued.id());
+    assert!(
+        matches!(requester.original, PublicPrincipal::Anonymous(_))
+            && matches!(requester.immediate, PublicPrincipal::Anonymous(_))
+            && requester.tokens.is_empty(),
+        "the anonymous route caller is the requester: {requester:?}"
     );
     assert_cancelled_output(agent, &path).await?;
     Ok(())

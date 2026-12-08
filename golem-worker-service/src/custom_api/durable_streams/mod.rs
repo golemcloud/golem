@@ -263,7 +263,7 @@ impl DurableStreamsHandler {
             }
             (&Method::POST, _, _) => unreachable!("POST resource policy checked before dispatch"),
             (&Method::DELETE, Some(session), slot) => {
-                self.delete(route, &agent_id, session, slot).await
+                self.delete(request, route, &agent_id, session, slot).await
             }
             (&Method::PUT, Some(session), None) if generated_session => {
                 self.create_generated(request, route, behaviour, &target, &session, expiry_policy)

@@ -843,12 +843,16 @@ interface oplog {
 
     record activate-plugin-parameters {
         timestamp: datetime,
-        plugin: plugin-installation-description
+        plugin: plugin-installation-description,
+        /// Who requested the activation
+        requester: public-caller,
     }
 
     record deactivate-plugin-parameters {
         timestamp: datetime,
-        plugin: plugin-installation-description
+        plugin: plugin-installation-description,
+        /// Who requested the deactivation
+        requester: public-caller,
     }
 
     record revert-parameters {
@@ -856,12 +860,35 @@ interface oplog {
         dropped-region: oplog-region,
         /// The component revision that the agent runs the entries after the revert with: the
         /// revision in effect at the end of the retained history.
-        restored-revision: component-revision
+        restored-revision: component-revision,
+        /// Who requested the revert
+        requester: public-caller,
+    }
+
+    record interrupted-parameters {
+        timestamp: datetime,
+        /// Who asked for the interrupt; none for an internal interrupt
+        requester: option<public-caller>,
+    }
+
+    record resumed-parameters {
+        timestamp: datetime,
+        /// Who asked for the start with a management resume; none for a start that no resume
+        /// asked for
+        requester: option<public-caller>,
+    }
+
+    /// An accepted simulated crash and who requested it
+    record simulated-crash-parameters {
+        timestamp: datetime,
+        requester: public-caller,
     }
 
     record cancel-pending-invocation-parameters {
         timestamp: datetime,
-        invocation-id: uuid
+        invocation-id: uuid,
+        /// Who asked for the cancel; none for internal cleanup
+        requester: option<public-caller>,
     }
 
     record begin-remote-transaction-parameters {
@@ -1305,12 +1332,54 @@ interface oplog {
 
     record raw-activate-plugin-parameters {
         timestamp: datetime,
-        installation-id: plugin-installation-id
+        installation-id: plugin-installation-id,
+        /// Who requested the activation, in the oplog's binary encoding of a caller
+        requester: list<u8>,
     }
 
     record raw-deactivate-plugin-parameters {
         timestamp: datetime,
-        installation-id: plugin-installation-id
+        installation-id: plugin-installation-id,
+        /// Who requested the deactivation, in the oplog's binary encoding of a caller
+        requester: list<u8>,
+    }
+
+    record raw-revert-parameters {
+        timestamp: datetime,
+        dropped-region: oplog-region,
+        /// The component revision that the agent runs the entries after the revert with: the
+        /// revision in effect at the end of the retained history.
+        restored-revision: component-revision,
+        /// Who requested the revert, in the oplog's binary encoding of a caller
+        requester: list<u8>,
+    }
+
+    record raw-interrupted-parameters {
+        timestamp: datetime,
+        /// Who asked for the interrupt, in the oplog's binary encoding of a caller; none for an
+        /// internal interrupt
+        requester: option<list<u8>>,
+    }
+
+    record raw-resumed-parameters {
+        timestamp: datetime,
+        /// Who asked for the start with a management resume, in the oplog's binary encoding of a
+        /// caller; none for a start that no resume asked for
+        requester: option<list<u8>>,
+    }
+
+    record raw-simulated-crash-parameters {
+        timestamp: datetime,
+        /// Who requested the simulated crash, in the oplog's binary encoding of a caller
+        requester: list<u8>,
+    }
+
+    record raw-cancel-pending-invocation-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        /// Who asked for the cancel, in the oplog's binary encoding of a caller; none for internal
+        /// cleanup
+        requester: option<list<u8>>,
     }
 
     record raw-begin-remote-transaction-parameters {
@@ -1377,7 +1446,7 @@ interface oplog {
         recovery-succeeded(timestamp),
         /// Indicates that the agent has been interrupted at this point.
         /// Only used to recompute the agent's (cached) status, has no effect on execution.
-        interrupted(timestamp),
+        interrupted(raw-interrupted-parameters),
         /// Indicates that the agent has been exited using WASI's exit function.
         exited(timestamp),
         /// An invocation request arrived while the agent was busy
@@ -1400,15 +1469,15 @@ interface oplog {
         /// The agent has been restarted, forgetting all its history
         restart(timestamp),
         /// An unfinished durable invocation was admitted to resume
-        resumed(timestamp),
+        resumed(raw-resumed-parameters),
         /// Activates a plugin
         activate-plugin(raw-activate-plugin-parameters),
         /// Deactivates a plugin
         deactivate-plugin(raw-deactivate-plugin-parameters),
         /// Revert an agent to a previous state
-        revert(revert-parameters),
+        revert(raw-revert-parameters),
         /// Cancel a pending invocation
-        cancel-pending-invocation(cancel-pending-invocation-parameters),
+        cancel-pending-invocation(raw-cancel-pending-invocation-parameters),
         /// Begins a transaction operation
         begin-remote-transaction(raw-begin-remote-transaction-parameters),
         /// Pre-Commit of the transaction, indicating that the transaction will be committed
@@ -1468,7 +1537,9 @@ interface oplog {
         rpc-waiter-registered(rpc-waiter-registered-parameters),
         /// The waiters of an invocation are no longer registered: they were woken, or a fork dropped them
         rpc-waiters-woken(rpc-waiters-woken-parameters),
-        periodic-snapshot-rejections(raw-periodic-snapshot-rejections-parameters)
+        periodic-snapshot-rejections(raw-periodic-snapshot-rejections-parameters),
+        /// An accepted simulated crash and who requested it
+        simulated-crash(raw-simulated-crash-parameters)
     }
 
     variant public-oplog-entry {
@@ -1497,7 +1568,7 @@ interface oplog {
         recovery-succeeded(timestamp),
         /// Indicates that the agent has been interrupted at this point.
         /// Only used to recompute the agent's (cached) status, has no effect on execution.
-        interrupted(timestamp),
+        interrupted(interrupted-parameters),
         /// Indicates that the agent has been exited using WASI's exit function.
         exited(timestamp),
         /// An invocation request arrived while the agent was busy
@@ -1520,7 +1591,7 @@ interface oplog {
         /// The agent's has been restarted, forgetting all its history
         restart(timestamp),
         /// An unfinished durable invocation was admitted to resume
-        resumed(timestamp),
+        resumed(resumed-parameters),
         /// Activates a plugin
         activate-plugin(activate-plugin-parameters),
         /// Deactivates a plugin
@@ -1588,7 +1659,9 @@ interface oplog {
         rpc-waiter-registered(rpc-waiter-registered-parameters),
         /// The waiters of an invocation are no longer registered: they were woken, or a fork dropped them
         rpc-waiters-woken(rpc-waiters-woken-parameters),
-        periodic-snapshot-rejections(periodic-snapshot-rejections-parameters)
+        periodic-snapshot-rejections(periodic-snapshot-rejections-parameters),
+        /// An accepted simulated crash and who requested it
+        simulated-crash(simulated-crash-parameters)
     }
 
     /// The kind of an entity that runs inside an agent

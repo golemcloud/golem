@@ -23586,6 +23586,7 @@ components:
           RpcWaiterRegistered: '#/components/schemas/PublicOplogEntry_r#RpcWaiterRegisteredParams'
           RpcWaitersWoken: '#/components/schemas/PublicOplogEntry_r#RpcWaitersWokenParams'
           PeriodicSnapshotRejections: '#/components/schemas/PublicOplogEntry_r#PeriodicSnapshotRejectionsParams'
+          SimulatedCrash: '#/components/schemas/PublicOplogEntry_r#SimulatedCrashParams'
       type: object
       oneOf:
       - $ref: '#/components/schemas/PublicOplogEntry_r#CreateParams'
@@ -23652,6 +23653,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#RpcWaiterRegisteredParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#RpcWaitersWokenParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#PeriodicSnapshotRejectionsParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#SimulatedCrashParams'
     PublicOplogEntryAttribution:
       discriminator:
         propertyName: type
@@ -24325,6 +24327,18 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#SetRetryPolicyParams'
+    PublicOplogEntry_r#SimulatedCrashParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: SimulatedCrash
+            type: string
+            enum:
+            - SimulatedCrash
+        required:
+        - type
+      - $ref: '#/components/schemas/r#SimulatedCrashParams'
     PublicOplogEntry_r#SnapshotConfirmedParams:
       allOf:
       - type: object
@@ -27837,9 +27851,12 @@ components:
           format: date-time
         plugin:
           $ref: '#/components/schemas/PluginInstallationDescription'
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
       required:
       - timestamp
       - plugin
+      - requester
     r#AgentInvocationFailedParams:
       title: r#AgentInvocationFailedParams
       type: object
@@ -27962,6 +27979,8 @@ components:
         invocationId:
           type: string
           format: uuid
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
       required:
       - timestamp
       - invocationId
@@ -28332,9 +28351,12 @@ components:
           format: date-time
         plugin:
           $ref: '#/components/schemas/PluginInstallationDescription'
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
       required:
       - timestamp
       - plugin
+      - requester
     r#DropResourceParams:
       title: r#DropResourceParams
       type: object
@@ -28496,6 +28518,8 @@ components:
         timestamp:
           type: string
           format: date-time
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
       required:
       - timestamp
     r#LogParams:
@@ -28681,6 +28705,8 @@ components:
         timestamp:
           type: string
           format: date-time
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
       required:
       - timestamp
     r#RevertParams:
@@ -28695,10 +28721,13 @@ components:
         restoredRevision:
           type: integer
           format: uint64
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
       required:
       - timestamp
       - droppedRegion
       - restoredRevision
+      - requester
     r#RolledBackRemoteTransactionParams:
       title: r#RolledBackRemoteTransactionParams
       type: object
@@ -28776,6 +28805,18 @@ components:
       required:
       - timestamp
       - policy
+    r#SimulatedCrashParams:
+      title: r#SimulatedCrashParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
+      required:
+      - timestamp
+      - requester
     r#SnapshotConfirmedParams:
       title: r#SnapshotConfirmedParams
       type: object
