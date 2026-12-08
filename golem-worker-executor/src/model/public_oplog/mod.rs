@@ -22,7 +22,7 @@ mod snapshots;
 
 pub use attribution::OwnerStartAccess;
 use attribution::PublicOplogAttributionResolver;
-pub(crate) use attribution::{UnrestrictedOwnerStarts, enrichment_attributions};
+pub(crate) use attribution::{UnrestrictedOwnerStarts, enrichment_owners};
 pub use conversion::PublicEntryError;
 #[cfg(test)]
 use conversion::host_response_to_public_value;

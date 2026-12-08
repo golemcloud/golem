@@ -2426,7 +2426,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             PublicOplogEntry::Log(p) => Ok(OplogEntry::Log {
                 timestamp: p.timestamp,
                 parent_start_index: None,
-                invocation_id: p.invocation_id,
+                invocation: None,
                 level: p.level,
                 context: p.context,
                 message: p.message,

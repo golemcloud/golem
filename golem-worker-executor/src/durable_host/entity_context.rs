@@ -340,6 +340,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
     }
 
+    /// The `AgentInvocationStarted` of the agent invocation that runs code of this Store with no
+    /// enclosing entity `Start`. A log line records it next to
+    /// [`Self::entity_parent_start_index`].
+    pub(crate) fn primary_invocation_anchor(&self) -> Option<OplogIndex> {
+        self.entity_parent_start_index()
+            .is_none()
+            .then(|| self.invocation_anchor())
+            .flatten()
+    }
+
     pub(in crate::durable_host) fn guest_read_order(&self) -> Option<replay_state::GuestReadOrder> {
         self.numbering_anchor()
             .map(|anchor| replay_state::GuestReadOrder { anchor })

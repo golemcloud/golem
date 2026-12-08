@@ -543,7 +543,7 @@ fn raw_log_trace_context_survives_wit_roundtrip() {
     ] {
         let entry = OplogEntry::Log {
             timestamp: Timestamp::now_utc().rounded(),
-            invocation_id: None,
+            invocation: None,
             parent_start_index: None,
             level: LogLevel::Stdout,
             context: "context".to_string(),
@@ -1557,7 +1557,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     let log_index = oplog
         .add(OplogEntry::Log {
             timestamp: Timestamp::now_utc(),
-            invocation_id: None,
+            invocation: None,
             parent_start_index: Some(tool_start),
             level: LogLevel::Info,
             context: "tool".to_string(),
@@ -1636,7 +1636,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     let observational_log = oplog
         .add(OplogEntry::Log {
             timestamp: Timestamp::now_utc(),
-            invocation_id: None,
+            invocation: None,
             parent_start_index: Some(observational_start),
             level: LogLevel::Info,
             context: "custom".to_string(),
@@ -1757,7 +1757,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     let final_log = oplog
         .add(OplogEntry::Log {
             timestamp: Timestamp::now_utc(),
-            invocation_id: None,
+            invocation: None,
             parent_start_index: Some(tool_start),
             level: LogLevel::Info,
             context: "tool".to_string(),
@@ -2144,7 +2144,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
         ),
     ];
     let mut access = RecordingOwnerStarts::default();
-    let attributions = enrichment_attributions(
+    let attributions = enrichment_owners(
         oplog_service.clone(),
         &owned_agent_id,
         AgentMode::Durable,
@@ -2152,7 +2152,10 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
         &mut access,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .into_iter()
+    .map(|owner| owner.attribution)
+    .collect::<Vec<_>>();
     assert_eq!(
         attributions.iter().map(nested_tool).collect::<Vec<_>>(),
         vec![(tool_start, vec![middleware_start]); 2]
@@ -2160,7 +2163,7 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
     assert_eq!(access.checked, vec![child_start, middleware_start]);
     let mut access = RecordingOwnerStarts::denying(middleware_start);
     assert_eq!(
-        enrichment_attributions(
+        enrichment_owners(
             oplog_service.clone(),
             &owned_agent_id,
             AgentMode::Durable,
@@ -2284,7 +2287,7 @@ async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start(
             context: "tool".to_string(),
             message: "retained".to_string(),
             trace_context: None,
-            invocation_id: None,
+            invocation: None,
         })
         .await
         .unwrap();
@@ -2313,7 +2316,7 @@ async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start(
     .unwrap();
 
     let mut access = RecordingOwnerStarts::default();
-    let attributions = enrichment_attributions(
+    let attributions = enrichment_owners(
         oplog_service,
         &owned_agent_id,
         AgentMode::Durable,
@@ -2321,7 +2324,10 @@ async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start(
         &mut access,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .into_iter()
+    .map(|owner| owner.attribution)
+    .collect::<Vec<_>>();
     assert_eq!(attributions[0], PublicOplogEntryAttribution::agent());
     let PublicOplogEntryAttribution::Entity(context) = &attributions[1] else {
         panic!("the retained log keeps the attribution of its tool, got {attributions:?}");
@@ -3878,7 +3884,7 @@ async fn pending_and_started_methods_expose_original_input_without_component_met
 fn log_entry(message_size: usize) -> OplogEntry {
     OplogEntry::Log {
         timestamp: Timestamp::now_utc(),
-        invocation_id: None,
+        invocation: None,
         parent_start_index: None,
         level: LogLevel::Stdout,
         context: "context".to_string(),
@@ -4106,7 +4112,7 @@ async fn oplog_search_pages_share_the_byte_budget_across_chunks_and_count_only_m
             oplog
                 .add(OplogEntry::Log {
                     timestamp: Timestamp::now_utc(),
-                    invocation_id: None,
+                    invocation: None,
                     parent_start_index: None,
                     level: LogLevel::Stderr,
                     context: "context".to_string(),
@@ -4160,7 +4166,7 @@ async fn an_oplog_search_returns_at_most_count_matches_and_resumes_after_the_las
     let (oplog_service, owned_agent_id, oplog) = open_test_oplog("search-count").await;
     let needle = || OplogEntry::Log {
         timestamp: Timestamp::now_utc(),
-        invocation_id: None,
+        invocation: None,
         parent_start_index: None,
         level: LogLevel::Stderr,
         context: "context".to_string(),
@@ -4318,7 +4324,7 @@ async fn a_cursor_carries_the_next_index_and_the_revision_and_a_stale_cursor_is_
         } else if i == 9 {
             OplogEntry::Log {
                 timestamp: Timestamp::now_utc(),
-                invocation_id: None,
+                invocation: None,
                 parent_start_index: None,
                 level: LogLevel::Stderr,
                 context: "context".to_string(),
@@ -6645,7 +6651,7 @@ async fn an_entry_whose_start_is_below_the_retained_start_has_the_agent_attribut
         .oplog
         .add(OplogEntry::Log {
             timestamp: Timestamp::now_utc(),
-            invocation_id: None,
+            invocation: None,
             parent_start_index: Some(entity_start),
             level: LogLevel::Stdout,
             context: "context".to_string(),
@@ -6684,6 +6690,142 @@ async fn an_entry_whose_start_is_below_the_retained_start_has_the_agent_attribut
     );
 }
 
+/// The public `Log` names the invocation that wrote it: the `AgentInvocationStarted` that the raw
+/// entry records as its writer, or that the parents of its entity `Start` reach. Work of the
+/// executor names no invocation. A page read and the enrichment of a guest resolve the same IDs,
+/// also for anchors outside the entries that they read.
+#[test]
+async fn a_public_log_names_the_invocation_that_its_writer_anchor_reaches() {
+    let retained = RetainedAttribution::new().await;
+    retained.oplog.add(log_entry(1)).await.unwrap();
+    let caller = crate::test_callers::sample_caller();
+    let [method, tool, processing, snapshot] = add_invocation_entries(
+        &retained.oplog,
+        invocation_payloads_with_caller(&retained.owned_agent_id, &caller),
+    )
+    .await[..] else {
+        panic!("one started entry for each payload")
+    };
+    let entity = retained.add_entity_start(Some(tool)).await;
+    let nested = retained.add_entity_start(Some(entity)).await;
+    let line = |message: &str, parent_start_index, invocation| OplogEntry::Log {
+        timestamp: Timestamp::now_utc(),
+        parent_start_index,
+        invocation,
+        level: LogLevel::Stdout,
+        context: String::new(),
+        message: message.to_string(),
+        trace_context: None,
+    };
+    let lines = vec![
+        line("method", None, Some(method)),
+        line("tool", None, Some(tool)),
+        line("processing", None, Some(processing)),
+        line("snapshot", None, Some(snapshot)),
+        line("nested entity", Some(nested), None),
+        line("outside any invocation", None, None),
+    ];
+    let mut entries = Vec::new();
+    for entry in lines {
+        let index = retained.oplog.add(entry.clone()).await.unwrap();
+        entries.push((
+            index.as_u64(),
+            golem_common::model::oplog::OplogEnrichmentEntry::Other(entry),
+        ));
+    }
+    retained.oplog.commit(CommitLevel::Always).await.unwrap();
+    let first_line = OplogIndex::from_u64(entries[0].0);
+    let invocation = |ordinal: u128| -> Option<golem_common::model::InvocationId> {
+        Some(Uuid::from_u128(0x100 + ordinal).into())
+    };
+    let expected = vec![
+        ("method".to_string(), invocation(0)),
+        ("tool".to_string(), invocation(1)),
+        ("processing".to_string(), None),
+        ("snapshot".to_string(), None),
+        ("nested entity".to_string(), invocation(1)),
+        ("outside any invocation".to_string(), None),
+    ];
+    let page_lines = |chunk: Vec<PublicOplogEntryWithIndex>| {
+        chunk
+            .into_iter()
+            .map(|entry| match entry.entry {
+                PublicOplogEntry::Log(log) => (log.message, log.invocation_id),
+                other => panic!("expected a log entry, got {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let count = expected.len();
+    let read = move |retained: &RetainedAttribution| {
+        let oplog_service = retained.oplog_service.clone();
+        let owned_agent_id = retained.owned_agent_id.clone();
+        async move {
+            let retention = oplog_service
+                .retention(&owned_agent_id, AgentMode::Durable)
+                .await
+                .unwrap();
+            get_public_oplog_chunk(
+                Arc::new(PanicComponentService),
+                oplog_service,
+                &owned_agent_id,
+                AgentMode::Durable,
+                retention,
+                test_component_id(),
+                OwnerKind::ComponentAgent,
+                None,
+                ComponentRevision::INITIAL,
+                first_line,
+                count,
+                ClaimVisibility::Hidden,
+            )
+            .await
+            .unwrap()
+            .entries
+        }
+    };
+
+    assert_eq!(page_lines(read(&retained).await), expected, "page read");
+
+    let mut access = RecordingOwnerStarts::default();
+    let enriched = enrichment_owners(
+        retained.oplog_service.clone(),
+        &retained.owned_agent_id,
+        AgentMode::Durable,
+        &entries,
+        &mut access,
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|owner| owner.log_invocation_id)
+    .collect::<Vec<_>>();
+    assert_eq!(
+        enriched,
+        expected.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
+        "enrichment"
+    );
+    assert!(
+        [method, tool, processing, snapshot, entity, nested]
+            .iter()
+            .all(|anchor| access.checked.contains(anchor)),
+        "the enrichment reads each anchor outside its entries only after the access check: {:?}",
+        access.checked
+    );
+
+    // The retention never cuts an invocation. A writer anchor below the retained start names no
+    // invocation, as an entity parent `Start` below it gives the agent attribution.
+    retained.advance(processing).await;
+    let mut cut = expected;
+    cut[0].1 = None;
+    cut[1].1 = None;
+    cut[4].1 = None;
+    assert_eq!(
+        page_lines(read(&retained).await),
+        cut,
+        "anchors below the retained start"
+    );
+}
+
 /// An entity `Start` at or after the retained start whose ancestor is below the start keeps its
 /// entity attribution, without the ancestors below the start.
 #[test]
@@ -6696,7 +6838,7 @@ async fn an_entity_whose_ancestor_is_below_the_retained_start_keeps_its_attribut
         .oplog
         .add(OplogEntry::Log {
             timestamp: Timestamp::now_utc(),
-            invocation_id: None,
+            invocation: None,
             parent_start_index: Some(child),
             level: LogLevel::Stdout,
             context: "context".to_string(),

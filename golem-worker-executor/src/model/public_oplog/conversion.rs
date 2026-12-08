@@ -944,7 +944,6 @@ impl PublicOplogEntryOps for PublicOplogEntry {
 
             OplogEntry::Log {
                 timestamp,
-                invocation_id,
                 level,
                 context,
                 message,
@@ -952,7 +951,8 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 ..
             } => Ok(PublicOplogEntry::Log(LogParams {
                 timestamp,
-                invocation_id,
+                // The owner of the entry gives the invocation: see `PublicEntryOwner`.
+                invocation_id: None,
                 level,
                 context,
                 message,
