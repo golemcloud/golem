@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::state_actor::{WorkerStateActorCompletion, WorkerStateActorStop};
+use futures::FutureExt;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
@@ -88,8 +89,11 @@ struct ActorOwner {
 }
 
 impl ActorOwner {
+    /// The completion driver drops its handle only after it sent the result, so the result of an
+    /// actor whose handle is gone is ready without polling the driver.
     fn exited_cleanly(&self) -> bool {
-        self.completion.peek().is_some_and(Result::is_ok)
+        self.stop.strong_count() == 0
+            && matches!(self.completion.clone().now_or_never(), Some(Ok(())))
     }
 }
 
@@ -126,6 +130,11 @@ impl WorkerTasks {
 
     fn pin_worker(&self) -> Option<Arc<dyn Send + Sync>> {
         self.1.as_ref().and_then(Weak::upgrade)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_actor_count(&self) -> usize {
+        self.0.actors.lock().unwrap().owners.len()
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -201,7 +210,7 @@ impl WorkerTasks {
             .unwrap()
             .owners
             .iter()
-            .filter(|owner| owner.completion.peek().is_none())
+            .filter(|owner| owner.stop.strong_count() != 0)
             .count();
         (roots + metadata + actors != 0)
             .then(|| format!("roots={roots} metadata={metadata} actors={actors}"))

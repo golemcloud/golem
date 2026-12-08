@@ -2246,23 +2246,41 @@ mod tests {
     #[test]
     #[timeout("10s")]
     async fn a_stop_reports_a_failed_actor_once_after_its_handle_was_dropped() {
-        let tasks = crate::worker::tasks::WorkerTasks::default();
-        let (status_jobs, _status_rx) = mpsc::unbounded_channel();
-        let stop = WorkerStateActorStop::new(
-            || {},
-            tokio::spawn(async {}),
-            status_jobs,
-            tokio::spawn(async { panic!("injected status actor failure") }),
-            async {},
-        );
-        tasks.register_actor(&stop);
-        assert!(stop.wait().await.is_err());
-        let handle = Arc::downgrade(&stop);
-        drop(stop);
-        // The completion driver drops its handle just after it publishes the result.
-        while handle.strong_count() != 0 {
-            tokio::task::yield_now().await;
+        fn actor(fails: bool) -> Arc<WorkerStateActorStop> {
+            let (status_jobs, _status_rx) = mpsc::unbounded_channel();
+            WorkerStateActorStop::new(
+                || {},
+                tokio::spawn(async {}),
+                status_jobs,
+                tokio::spawn(async move { assert!(!fails, "injected status actor failure") }),
+                async {},
+            )
         }
+        // Waits only on the handle: polling the completion would hide an unpolled one.
+        async fn drop_and_wait_for_exit(stop: Arc<WorkerStateActorStop>) {
+            let handle = Arc::downgrade(&stop);
+            drop(stop);
+            // The completion driver drops its handle just after it publishes the result.
+            while handle.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let tasks = crate::worker::tasks::WorkerTasks::default();
+        let failed = actor(true);
+        let clean = actor(false);
+        tasks.register_actor(&failed);
+        tasks.register_actor(&clean);
+        drop_and_wait_for_exit(failed).await;
+        drop_and_wait_for_exit(clean).await;
+
+        let next = actor(false);
+        tasks.register_actor(&next);
+        assert_eq!(
+            tasks.registered_actor_count(),
+            2,
+            "the next registration prunes the clean actor and keeps the failed one"
+        );
+        drop(next);
 
         let failure = tasks
             .stop_and_wait()
