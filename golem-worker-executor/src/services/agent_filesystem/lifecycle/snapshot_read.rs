@@ -31,7 +31,7 @@ use golem_service_base::model::{
     ComponentFileSystemNode, ComponentFileSystemNodeDetails, FileReadResponse,
     GetFileSystemNodeResult,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -217,7 +217,15 @@ async fn find(
     }
     if left_out(relative) {
         // `read_record` checked that a read-only declaration of the record has the path.
-        let declared = declaration(&record, relative).ok_or(SnapshotReadFailure::Restore)?;
+        let declared = record
+            .initial_files
+            .iter()
+            .chain(record.provisioned_files.iter())
+            .find(|file| {
+                file.permissions == AgentFilePermissions::ReadOnly
+                    && Path::new(&file.path.to_rel_string()) == relative
+            })
+            .ok_or(SnapshotReadFailure::Restore)?;
         let loaded = loader
             .get_source(environment_id, declared.content_hash, declared.size)
             .await
@@ -368,23 +376,26 @@ async fn list(
     {
         return Ok(GetFileSystemNodeResult::NotFound);
     }
+    let mut saved = SavedFiles::new(record, snapshot);
     if let Some((_, first)) = named.iter().find(|(path, _)| *path == relative) {
-        return Ok(
-            match named_node(record, snapshot, relative, *first).await? {
-                Some(node) => GetFileSystemNodeResult::File(node),
-                None => GetFileSystemNodeResult::NotFound,
-            },
-        );
+        return Ok(match saved.named_node(relative, *first).await? {
+            Some(node) => GetFileSystemNodeResult::File(node),
+            None => GetFileSystemNodeResult::NotFound,
+        });
     }
     let below = named
         .iter()
         .filter(|(path, _)| path.starts_with(relative) && *path != relative)
         .collect::<Vec<_>>();
     let mut nodes = match tree_listing(snapshot, relative).await? {
-        SavedListing::Directory(nodes) => nodes
-            .iter()
-            .filter_map(|node| component_node(node, &node.name))
-            .collect::<Vec<_>>(),
+        SavedListing::Directory(entries) => {
+            let nodes = entries
+                .iter()
+                .filter_map(|node| component_node(node, &node.name))
+                .collect::<Vec<_>>();
+            saved.add_directory(relative, entries);
+            nodes
+        }
         SavedListing::File(node) => {
             return Ok(
                 component_node(&node, relative.file_name().unwrap_or_default())
@@ -397,6 +408,10 @@ async fn list(
             return Ok(GetFileSystemNodeResult::NotFound);
         }
     };
+    let mut listed = nodes
+        .iter()
+        .map(|node| node.name.clone())
+        .collect::<HashSet<_>>();
     for (path, first) in below {
         let Some(child) = path
             .strip_prefix(relative)
@@ -406,52 +421,109 @@ async fn list(
         else {
             continue;
         };
-        if nodes.iter().any(|node| node.name == child) {
+        if listed.contains(&child) {
             continue;
         }
-        if path.parent() == Some(relative) {
-            if let Some(node) = named_node(record, snapshot, path, *first).await? {
-                nodes.push(node);
-            }
+        let node = if path.parent() == Some(relative) {
+            saved.named_node(path, *first).await?
         } else {
-            nodes.push(ComponentFileSystemNode {
+            Some(ComponentFileSystemNode {
                 name: child,
                 last_modified: std::time::SystemTime::UNIX_EPOCH,
                 details: ComponentFileSystemNodeDetails::Directory,
-            });
+            })
+        };
+        if let Some(node) = node {
+            listed.insert(node.name.clone());
+            nodes.push(node);
         }
     }
     nodes.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(GetFileSystemNodeResult::Ok(nodes))
 }
 
-/// The node of the name `path` that the record gives: a left-out file, from its read-only
-/// declaration, or the other name of the saved file `first`. `None` when the saved file is no
-/// regular file.
-async fn named_node(
-    record: &CaptureRecord,
-    snapshot: &impl RestoreFile,
-    path: &Path,
-    first: Option<&Path>,
-) -> Result<Option<ComponentFileSystemNode>, SnapshotReadFailure> {
-    let name = path.file_name().unwrap_or_default();
-    match first {
-        None => {
-            // `read_record` checked that a read-only declaration of the record has the path.
-            let declared = declaration(record, path).ok_or(SnapshotReadFailure::Restore)?;
-            Ok(Some(ComponentFileSystemNode {
-                name: name.to_string_lossy().to_string(),
-                last_modified: std::time::SystemTime::UNIX_EPOCH,
-                details: ComponentFileSystemNodeDetails::File {
-                    permissions: AgentFilePermissions::ReadOnly,
-                    size: declared.size,
-                },
-            }))
+/// What a listing found of the saved files: the read-only declarations of the record by path, and
+/// the entries of each directory of `tree/` that the listing looked at, so that it asks the store
+/// once for each directory.
+struct SavedFiles<'a, Restore> {
+    snapshot: &'a Restore,
+    declarations: HashMap<PathBuf, u64>,
+    directories: HashMap<PathBuf, HashMap<Box<OsStr>, SavedNode>>,
+}
+
+impl<'a, Restore: RestoreFile> SavedFiles<'a, Restore> {
+    fn new(record: &CaptureRecord, snapshot: &'a Restore) -> Self {
+        let mut declarations = HashMap::new();
+        for file in record
+            .initial_files
+            .iter()
+            .chain(record.provisioned_files.iter())
+            .filter(|file| file.permissions == AgentFilePermissions::ReadOnly)
+        {
+            declarations
+                .entry(PathBuf::from(file.path.to_rel_string()))
+                .or_insert(file.size);
         }
-        Some(first) => Ok(match tree_listing(snapshot, first).await? {
-            SavedListing::File(node) => component_node(&node, name),
-            _ => None,
-        }),
+        Self {
+            snapshot,
+            declarations,
+            directories: HashMap::new(),
+        }
+    }
+
+    fn add_directory(&mut self, path: &Path, entries: Box<[SavedNode]>) {
+        self.directories.insert(
+            path.to_path_buf(),
+            entries
+                .into_iter()
+                .map(|node| (node.name.clone(), node))
+                .collect(),
+        );
+    }
+
+    /// The node of the name `path` that the record gives: a left-out file, from its read-only
+    /// declaration, or the other name of the saved file `first`. `None` when the saved file is no
+    /// regular file.
+    async fn named_node(
+        &mut self,
+        path: &Path,
+        first: Option<&Path>,
+    ) -> Result<Option<ComponentFileSystemNode>, SnapshotReadFailure> {
+        let name = path.file_name().unwrap_or_default();
+        match first {
+            None => {
+                // `read_record` checked that a read-only declaration of the record has the path.
+                let size = *self
+                    .declarations
+                    .get(path)
+                    .ok_or(SnapshotReadFailure::Restore)?;
+                Ok(Some(ComponentFileSystemNode {
+                    name: name.to_string_lossy().to_string(),
+                    last_modified: std::time::SystemTime::UNIX_EPOCH,
+                    details: ComponentFileSystemNodeDetails::File {
+                        permissions: AgentFilePermissions::ReadOnly,
+                        size,
+                    },
+                }))
+            }
+            Some(first) => {
+                let (Some(directory), Some(first_name)) = (first.parent(), first.file_name())
+                else {
+                    return Ok(None);
+                };
+                if !self.directories.contains_key(directory) {
+                    let entries = match tree_listing(self.snapshot, directory).await? {
+                        SavedListing::Directory(entries) => entries,
+                        _ => Box::default(),
+                    };
+                    self.add_directory(directory, entries);
+                }
+                Ok(self.directories[directory]
+                    .get(first_name)
+                    .filter(|node| matches!(node.kind, SavedNodeKind::File { .. }))
+                    .and_then(|node| component_node(node, name)))
+            }
+        }
     }
 }
 
@@ -486,21 +558,6 @@ fn component_node(node: &SavedNode, name: &OsStr) -> Option<ComponentFileSystemN
         last_modified: node.modified.unwrap_or(std::time::SystemTime::UNIX_EPOCH),
         details,
     })
-}
-
-/// The read-only declaration of the record at the guest path `path`.
-fn declaration<'a>(
-    record: &'a CaptureRecord,
-    path: &Path,
-) -> Option<&'a golem_common::model::component::InitialAgentFile> {
-    record
-        .initial_files
-        .iter()
-        .chain(record.provisioned_files.iter())
-        .find(|file| {
-            file.permissions == AgentFilePermissions::ReadOnly
-                && Path::new(&file.path.to_rel_string()) == path
-        })
 }
 
 /// What a read holds until its body ends or drops: its directory and its slot. A drop of the hold

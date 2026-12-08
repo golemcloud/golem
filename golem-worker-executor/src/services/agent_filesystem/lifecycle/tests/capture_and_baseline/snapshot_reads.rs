@@ -34,6 +34,8 @@ struct CaptureRestore {
     restored: std::sync::Mutex<Vec<PathBuf>>,
     /// The hold of the next restore of one file.
     held: std::sync::Mutex<Option<RestoreHold>>,
+    /// The paths of the capture directory that the listings listed, in order.
+    listed: std::sync::Mutex<Vec<PathBuf>>,
 }
 
 /// What a held restore of one file waits on: it says that it started, it writes the file when the
@@ -60,6 +62,7 @@ impl CaptureRestore {
             slots: Arc::new(Semaphore::new(slots)),
             restored: std::sync::Mutex::default(),
             held: std::sync::Mutex::default(),
+            listed: std::sync::Mutex::default(),
         })
     }
 
@@ -129,6 +132,7 @@ impl RestoreFile for CaptureRestore {
     }
 
     async fn list_directory(&self, path: &Path) -> Result<SavedListing, anyhow::Error> {
+        self.listed.lock().unwrap().push(path.to_path_buf());
         Ok(self.list_blocking(path)?)
     }
 }
@@ -632,4 +636,49 @@ async fn a_listing_dropped_before_it_ends_keeps_its_slot_and_directory_until_its
         "{after_release:?}"
     );
     assert_eq!(left, Vec::<std::ffi::OsString>::new());
+}
+
+#[test]
+async fn a_listing_asks_the_store_once_for_each_directory() {
+    let scratch = scratch_directory().await;
+    let others = (0..20)
+        .map(|index| format!("linked/{index:02}.txt"))
+        .collect::<Vec<_>>();
+    let restore = CaptureRestore::new(
+        &[("a.txt", b"saved"), ("b.txt", b"other")],
+        &record(
+            &[],
+            serde_json::json!([]),
+            serde_json::json!([
+                { "first": "a.txt", "others": others[..10] },
+                { "first": "b.txt", "others": others[10..] },
+            ]),
+        ),
+        1,
+    );
+
+    let listed = list(&scratch, &restore, "/linked").await.unwrap();
+    let store_listings = restore.listed.lock().unwrap().clone();
+
+    let GetFileSystemNodeResult::Ok(nodes) = listed else {
+        panic!("{listed:?}");
+    };
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|node| (node.name.as_str(), listed_node(node).1))
+            .collect::<Vec<_>>(),
+        others
+            .iter()
+            .map(|other| (
+                other.strip_prefix("linked/").unwrap(),
+                Some((5, AgentFilePermissions::ReadWrite))
+            ))
+            .collect::<Vec<_>>()
+    );
+    // The other names of the saved files come from one listing of the directory of the files.
+    assert_eq!(
+        store_listings,
+        vec![PathBuf::from("tree/linked"), PathBuf::from("tree")]
+    );
 }
