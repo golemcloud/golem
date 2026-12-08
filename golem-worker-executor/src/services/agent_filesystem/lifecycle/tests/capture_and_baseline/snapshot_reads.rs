@@ -142,6 +142,7 @@ async fn read(
     path: &str,
 ) -> Result<FileReadResponse, SnapshotReadFailure> {
     read_snapshot_file(
+        (),
         scratch.path(),
         Arc::clone(&store.loader),
         store.environment_id,
@@ -324,4 +325,54 @@ async fn a_read_dropped_before_its_head_keeps_its_slot_and_directory_until_its_r
     assert_eq!(written, Ok(SavedEntry::File));
     assert_eq!(after_release, Ok(b"saved".to_vec()));
     assert_eq!(left, Vec::<std::ffi::OsString>::new());
+}
+
+#[test]
+async fn a_shutdown_waits_for_a_snapshot_read_dropped_before_its_head() {
+    let store = InitialFileStore::new().await;
+    let filesystems = crate::services::agent_filesystem::AgentFilesystems::new(
+        &crate::services::golem_config::FilesystemStorageConfig::default(),
+        Arc::clone(&store.service),
+    )
+    .await
+    .unwrap();
+    let restore = CaptureRestore::new(
+        &[("a.txt", b"saved")],
+        &record(&[], serde_json::json!([]), serde_json::json!([])),
+        1,
+    );
+    let held = restore.hold_next_restore();
+
+    {
+        let dropped = filesystems.read_snapshot_file(
+            store.environment_id,
+            Arc::clone(&restore),
+            FileReadSource::Snapshot {
+                index: OplogIndex::from_u64(7),
+            },
+            "/a.txt",
+            FileByteSelection::Full,
+        );
+        tokio::pin!(dropped);
+        tokio::select! {
+            result = &mut dropped => panic!("the held read ended: {:?}", result.map(drop)),
+            started = held.started => started.unwrap(),
+        }
+    }
+    let shut_down = filesystems.shut_down();
+    tokio::pin!(shut_down);
+    let ended_while_held =
+        match tokio::time::timeout(Duration::from_millis(500), &mut shut_down).await {
+            Ok(result) => Some(result.map_err(|error| error.to_string())),
+            Err(_) => None,
+        };
+    held.release.send(()).unwrap();
+    let written = held.written.await.unwrap();
+    if ended_while_held.is_none() {
+        shut_down.await.unwrap();
+    }
+
+    // The dropped read still works in the scratch directory, so the shutdown waits for it.
+    assert_eq!(ended_while_held, None);
+    assert_eq!(written, Ok(SavedEntry::File));
 }

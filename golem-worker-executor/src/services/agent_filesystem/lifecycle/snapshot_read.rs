@@ -80,9 +80,11 @@ impl From<FileReadError> for SnapshotReadFailure {
 /// writes into a new directory below `scratch`. The slot and the directory go away when the body
 /// ends or drops. A restore of the store runs on when its caller drops, so a task of its own finds
 /// the file and holds the slot and the directory until then, also when the caller of the read
-/// drops before the head. A failure of the store, and a record that a start cannot use, give
-/// `Restore`. A failure of the cache or of the scratch directory gives `Storage`.
+/// drops before the head. The task also holds `work` until it opened the file, so the owner of
+/// `scratch` can wait for the work in it. A failure of the store, and a record that a start cannot
+/// use, give `Restore`. A failure of the cache or of the scratch directory gives `Storage`.
 pub(crate) async fn read_snapshot_file<Restore: RestoreFile + 'static>(
+    work: impl Send + 'static,
     scratch: &HostPath,
     loader: Arc<FileLoader>,
     environment_id: EnvironmentId,
@@ -97,6 +99,7 @@ pub(crate) async fn read_snapshot_file<Restore: RestoreFile + 'static>(
     let relative = PathBuf::from(&path[1..]);
     let scratch = scratch.clone();
     tokio::spawn(async move {
+        let _work = work;
         let directory = ScratchDirectory(Some(
             HostDirectory::create_in(&scratch, OsStr::new(&uuid::Uuid::new_v4().to_string()))
                 .await

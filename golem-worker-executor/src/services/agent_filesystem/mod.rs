@@ -247,11 +247,12 @@ impl AgentFilesystems {
         path: &str,
         selection: golem_common::model::filesystem::FileByteSelection,
     ) -> Result<golem_service_base::model::FileReadResponse, SnapshotReadFailure> {
-        let _work = self
+        let work = self
             .admission
             .enter()
             .ok_or(golem_common::model::filesystem::FileReadError::Lifecycle)?;
         read_snapshot_file(
+            work,
             self.scratch.path(),
             Arc::clone(&self.file_loader),
             environment_id,
