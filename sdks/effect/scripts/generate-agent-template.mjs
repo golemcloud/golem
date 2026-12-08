@@ -39,7 +39,15 @@ for (const template of templateMatrix) {
     "wasi-p3",
   ]
   for (const [name, entry] of modules) args.push("--js-modules", `${name}=${entry}`)
-  args.push("--js-modules", "user=@slot", ...templateGeneratorArgs)
+  const generatorArgs =
+    template.role === "oplog-processor"
+      ? [
+          ...templateGeneratorArgs.slice(0, templateGeneratorArgs.indexOf("--drain-before-return")),
+          "--drain-before-return",
+          "golem:api/oplog-processor",
+        ]
+      : templateGeneratorArgs
+  args.push("--js-modules", "user=@slot", ...generatorArgs)
 
   const result = spawnSync("wasm-rquickjs", args, { cwd: packageDir, stdio: "inherit" })
   if (result.error) throw result.error

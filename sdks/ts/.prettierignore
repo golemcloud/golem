@@ -3,6 +3,7 @@ dist
 node_modules
 package-lock.json
 packages/golem-ts-sdk/agent-template
+packages/golem-ts-sdk/oplog-processor-template
 packages/golem-ts-sdk/agent-tool-middleware-template
 packages/golem-ts-sdk/tool-middleware-template
 packages/golem-ts-sdk/types

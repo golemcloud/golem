@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::model::agent::AgentError;
+use crate::model::agent::{AgentConfigSource, AgentError};
+use crate::model::component_metadata::OplogProcessorConfigDeclaration;
 use crate::model::parsed_function_name::ParsedFunctionName;
-use crate::schema::agent::AgentTypeSchema;
 use crate::schema::agent::wit::{decode_agent_error_rejecting_quota_with, decode_agent_type, wire};
+use crate::schema::agent::{AgentConfigDeclarationSchema, AgentTypeSchema};
+use crate::schema::config::{ConfigOrigin, ConfigSchema, contains_secret};
 use crate::schema::tool::validation::{validate_tool, validate_tool_middleware};
 use crate::schema::tool::wit::tool_middleware_from_wit;
 use crate::schema::tool::wit::wire as tool_wire;
@@ -23,21 +25,23 @@ use crate::schema::tool::{Tool, ToolMiddleware};
 use crate::wasmtime_config::create_wasmtime_config;
 use anyhow::anyhow;
 use golem_schema::schema::SchemaValueStreamHandleRep;
+use golem_schema::schema::wit::wire as schema_wire;
 use golem_schema::schema::wit::{
-    PermissionCardHandleDropper, PermissionCardHandleRep, QuotaTokenHandleDropper,
-    QuotaTokenHandleRep, SecretHandleDropper, SecretHandleRep,
+    GraphDecoder, PermissionCardHandleDropper, PermissionCardHandleRep, QuotaTokenHandleDropper,
+    QuotaTokenHandleRep, SecretHandleDropper, SecretHandleRep, decode_graph, decode_value,
 };
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tracing::{debug, error, trace};
 use wasmtime::component::types::{ComponentInstance, ComponentItem};
 use wasmtime::component::{
     Component, Func, Instance, Linker, LinkerInstance, ResourceTable, ResourceType,
 };
-use wasmtime::{AsContextMut, Engine, Store};
+use wasmtime::{AsContextMut, Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::cli::StdoutStream;
 use wasmtime_wasi::p2::pipe;
 use wasmtime_wasi::{IoCtx, IoData, IoView, WasiCtx, WasiCtxView, WasiView};
@@ -50,6 +54,9 @@ const TOOL_INTERFACE_NAME: &str = "golem:tool/guest@0.1.0";
 const TOOL_FUNCTION_NAME: &str = "discover-tools";
 const MIDDLEWARE_INTERFACE_NAME: &str = "golem:tool/tool-middleware-guest@0.1.0";
 const MIDDLEWARE_FUNCTION_NAME: &str = "discover-tool-middlewares";
+const PROCESSOR_DISCOVERY_FUEL: u64 = 1_000_000_000;
+const PROCESSOR_DISCOVERY_MEMORY: usize = 256 * 1024 * 1024;
+const PROCESSOR_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum ComponentSource<'a> {
     Path(&'a Path),
@@ -64,6 +71,8 @@ pub struct ExtractedComponentMetadata {
     pub agent_types: Vec<AgentTypeSchema>,
     pub tools: Vec<Tool>,
     pub tool_middlewares: Vec<ToolMiddleware>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oplog_processor_config: Option<OplogProcessorConfigDeclaration>,
 }
 
 /// Extracts the agent types, tools, and middleware implemented by a WASM component
@@ -203,6 +212,9 @@ async fn extract_component_metadata_impl(
         wasi: Arc::new(Mutex::new(wasi)),
         io: Arc::new(Mutex::new(io)),
         wasi_http: WasiHttpCtx::new(),
+        limits: StoreLimitsBuilder::new()
+            .memory_size(PROCESSOR_DISCOVERY_MEMORY)
+            .build(),
     };
 
     let component = match wasm {
@@ -210,11 +222,22 @@ async fn extract_component_metadata_impl(
         ComponentSource::Bytes(bytes) => Component::new(&engine, bytes)?,
     };
     let mut store = Store::new(&engine, host);
-    store.set_fuel(u64::MAX)?;
     store.set_epoch_deadline(u64::MAX);
 
     let mut linker_instance = linker.root();
     let component_type = component.component_type();
+    let processor_interface = component_type.exports(&engine).find(|(name, _)| {
+        let name = *name;
+        name == OPLOG_PROCESSOR_INTERFACE_PREFIX
+            || name.starts_with(&format!("{OPLOG_PROCESSOR_INTERFACE_PREFIX}@"))
+    });
+    if processor_interface.is_some() {
+        store.set_fuel(PROCESSOR_DISCOVERY_FUEL)?;
+        store.fuel_async_yield_interval(Some(100_000))?;
+        store.limiter(|host| &mut host.limits);
+    } else {
+        store.set_fuel(u64::MAX)?;
+    }
     for (name, item) in component_type.imports(&engine) {
         let name = name.to_string();
         match item.ty {
@@ -231,7 +254,27 @@ async fn extract_component_metadata_impl(
     }
 
     debug!("Instantiating component");
-    let instance = linker.instantiate_async(&mut store, &component).await?;
+    let (instance, oplog_processor_config) = if let Some((interface, _)) = processor_interface {
+        tokio::time::timeout(PROCESSOR_DISCOVERY_TIMEOUT, async {
+            let instance = linker.instantiate_async(&mut store, &component).await?;
+            let describe = find_exported_function(
+                &mut store,
+                &instance,
+                interface,
+                "describe-installation-config",
+            )
+            .ok_or_else(|| anyhow!("Oplog processor must export describe-installation-config"))?;
+            let config = discover_processor_config(&mut store, describe).await?;
+            Ok::<_, anyhow::Error>((instance, Some(config)))
+        })
+        .await
+        .map_err(|_| anyhow!("Oplog processor config discovery timed out"))??
+    } else {
+        (
+            linker.instantiate_async(&mut store, &component).await?,
+            None,
+        )
+    };
 
     let agent_discover = find_exported_function(
         &mut store,
@@ -261,14 +304,8 @@ async fn extract_component_metadata_impl(
         })
         .flatten();
 
-    // An oplog processor declares no agent types, tools or middlewares.
-    let is_oplog_processor = component_type.exports(&engine).any(|(name, _)| {
-        name == OPLOG_PROCESSOR_INTERFACE_PREFIX
-            || name.starts_with(&format!("{OPLOG_PROCESSOR_INTERFACE_PREFIX}@"))
-    });
-
     if fail_on_missing_discover_method
-        && !is_oplog_processor
+        && oplog_processor_config.is_none()
         && agent_discover.is_none()
         && tool_discover.is_none()
         && middleware_discover.is_none()
@@ -305,6 +342,7 @@ async fn extract_component_metadata_impl(
         agent_types,
         tools,
         tool_middlewares,
+        oplog_processor_config,
     })
 }
 
@@ -346,6 +384,66 @@ pub async fn extract_agent_type_schemas(
         enable_fs_cache,
     )
     .await
+}
+
+#[derive(wasmtime::component::ComponentType, wasmtime::component::Lift)]
+#[component(record)]
+struct InstallationConfigField {
+    path: Vec<String>,
+    #[component(name = "value-type")]
+    value_type: schema_wire::TypeNodeIndex,
+    #[component(name = "default-value")]
+    default_value: Option<schema_wire::SchemaValueTree>,
+}
+
+#[derive(wasmtime::component::ComponentType, wasmtime::component::Lift)]
+#[component(record)]
+struct InstallationConfigSchema {
+    schema: schema_wire::SchemaGraph,
+    fields: Vec<InstallationConfigField>,
+}
+
+async fn discover_processor_config(
+    store: &mut Store<Host>,
+    func: Func,
+) -> anyhow::Result<OplogProcessorConfigDeclaration> {
+    let func = func.typed::<(), (InstallationConfigSchema,)>(&mut *store)?;
+    let (description,) = func.call_async(&mut *store, ()).await?;
+    let decoder = GraphDecoder::new(&description.schema)?;
+    let graph = decode_graph(&description.schema)?;
+    let fields = description
+        .fields
+        .into_iter()
+        .map(|field| {
+            let value_type = decoder.decode_type_at(field.value_type)?;
+            if contains_secret(&graph, &value_type, &mut std::collections::HashSet::new()) {
+                return Err(anyhow!(
+                    "Oplog processor config field '{}' must be static data",
+                    field.path.join(".")
+                ));
+            }
+            Ok(AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                path: field.path,
+                value_type,
+                default_value: field.default_value.as_ref().map(decode_value).transpose()?,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    ConfigSchema::from_declarations(
+        &graph,
+        &fields,
+        &ConfigOrigin {
+            file: "oplog processor component".into(),
+            path: vec!["config".into()],
+            layer: "code".into(),
+            package: None,
+        },
+    )?;
+    Ok(OplogProcessorConfigDeclaration {
+        schema: graph,
+        fields,
+    })
 }
 
 async fn discover_agent_types(
@@ -502,6 +600,7 @@ struct Host {
     pub wasi: Arc<Mutex<WasiCtx>>,
     pub io: Arc<Mutex<IoCtx>>,
     pub wasi_http: WasiHttpCtx,
+    limits: StoreLimits,
 }
 
 impl IoView for Host {
@@ -824,6 +923,7 @@ mod tests {
             agent_types: Vec::new(),
             tools: Vec::new(),
             tool_middlewares: Vec::new(),
+            oplog_processor_config: None,
         };
         assert_eq!(
             serde_json::to_string(&metadata).unwrap(),

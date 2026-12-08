@@ -50,6 +50,7 @@ Runtime endpoints are under `/v1/runtime/envs/{environment_id}/agents/`. They ad
 
 - The OTLP exporter reports `golem.agent.id` as the agent ID and adds `golem.agent.type`. It no longer reports `golem.component.id`.
 - The `process` export of an oplog processor plugin no longer receives a component ID. The agent's environment, agent ID, and agent type are in its metadata.
+- Oplog processors declare their typed installation config and read it through the SDK config accessor. The `process` export no longer receives a list of string parameters.
 
 <Callout type="info">
 Golem 2.0 does not migrate agents created by Golem 1.x.

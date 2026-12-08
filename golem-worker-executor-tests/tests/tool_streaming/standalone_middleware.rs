@@ -209,9 +209,10 @@ async fn build_baseline_and_hosted_deployment(
     provision.plugins = plugins[..2].to_vec();
     provision.env.extend(probe.env());
     let mut repeated_a = plugins[0].clone();
-    repeated_a
-        .parameters
-        .insert("callback-url".into(), processor_effects.url("duplicate-a"));
+    repeated_a.parameters.insert(
+        "callback-url".into(),
+        serde_json::json!(processor_effects.url("duplicate-a")).to_string(),
+    );
     deployment
         .tool_middleware_chains
         .get_mut(&baseline)
@@ -368,10 +369,8 @@ async fn survive_restarts_at_lifecycle_checkpoints(
                 .registration
                 .provision;
             for plugin in &mut provision.plugins {
-                plugin.parameters.insert(
-                    "callback-url".into(),
-                    processor_effects.url(&format!("new-{}", plugin.installation_name)),
-                );
+                plugin.parameters =
+                    processor_effects.parameters(&format!("new-{}", plugin.installation_name));
             }
             chain
                 .deployment
@@ -716,9 +715,10 @@ async fn standalone_concurrent_candidates_use_the_winning_create_for_body_and_pr
         "NATIVE_ORDER_HTTP_PORT".into(),
         loser_server.port.to_string(),
     );
-    provision.plugins[0]
-        .parameters
-        .insert("callback-url".into(), callbacks.url("loser"));
+    provision.plugins[0].parameters.insert(
+        "callback-url".into(),
+        serde_json::json!(callbacks.url("loser")).to_string(),
+    );
     *discovery.first_deployment.write().unwrap() = Some(Arc::new(loser));
     discovery.inner.set_tool_deployment(
         fixture.context.default_environment_id,
@@ -1484,6 +1484,19 @@ impl ProcessorEffects {
         format!("http://{}/{name}", self.address)
     }
 
+    fn parameters(&self, name: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                "callback-url".into(),
+                serde_json::json!(self.url(name)).to_string(),
+            ),
+            (
+                "settings".into(),
+                serde_json::json!({"batchLimit": 23, "labels": ["installation", name]}).to_string(),
+            ),
+        ])
+    }
+
     fn plugin(
         &self,
         context: &TestContext,
@@ -1495,7 +1508,7 @@ impl ProcessorEffects {
             installation_name: name.to_string(),
             environment_plugin_grant_id: Some(EnvironmentPluginGrantId(processor.id.0)),
             priority: PluginPriority(0),
-            parameters: BTreeMap::from([("callback-url".into(), self.url(name))]),
+            parameters: self.parameters(name),
             plugin_registration_id: Some(PluginRegistrationId(processor.id.0)),
             plugin_name: "processor".into(),
             plugin_version: "1".into(),
@@ -1530,6 +1543,15 @@ impl ProcessorEffects {
         .await?;
         while let Ok(callback) = self.callbacks.try_recv() {
             self.observed.push(callback);
+        }
+        for (label, body) in &self.observed {
+            if labels.contains(&label.as_str()) && body["source_worker_id"] == source {
+                assert_eq!(
+                    body["settings"],
+                    serde_json::json!({"batch_limit": 23, "labels": ["installation", label]}),
+                    "processor installation {label} read another installation's config"
+                );
+            }
         }
         Ok(())
     }

@@ -1,0 +1,34 @@
+manifestVersion: 2.0.0
+
+app: oplog-processor-go
+
+includes:
+  - ../golem-test-components-common.yaml
+
+componentTemplates:
+  go-oplog-processor:
+    guestLanguage: go
+    presets:
+      release:
+        build:
+          - command: go tool componentize-go --world golem:agent-guest/oplog-processor-guest build -o "{{ golemTempDir }}/agents/oplog_processor_go.wasm"
+            dir: "{{ componentDir }}"
+            env:
+              GOFLAGS: -tags=golem_oplog_processor
+            mkdirs:
+              - "{{ golemTempDir }}/agents"
+            sources:
+              - "{{ componentDir }}"
+            targets:
+              - "{{ golemTempDir }}/agents/oplog_processor_go.wasm"
+        componentWasm: "{{ golemTempDir }}/agents/oplog_processor_go.wasm"
+
+components:
+  oplog:processor-go:
+    dir: module
+    templates: [go-oplog-processor, go-test-component]
+
+environments:
+  local:
+    server: local
+    componentPresets: release

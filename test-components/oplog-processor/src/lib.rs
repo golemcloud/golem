@@ -1,3 +1,4 @@
+use golem_rust::agentic::Config;
 use golem_rust::bindings::golem::api::oplog::{
     AgentInvocation, OplogEntry, OplogIndex, PublicCaller, PublicOplogEntry, PublicPrincipal,
     enrich_oplog_entries,
@@ -9,7 +10,9 @@ use golem_rust::schema::wit::wire::AgentId;
 use golem_rust::secrets::GuestSecretHandle;
 use golem_rust::wasip3::http::{client, types};
 use golem_rust::wasip3::{wit_future, wit_stream};
-use golem_rust::{FromSchema, agent_client, decode_schema_value, encode_schema_graph};
+use golem_rust::{
+    ConfigSchema, FromSchema, Schema, agent_client, decode_schema_value, encode_schema_graph,
+};
 use uuid::Uuid;
 
 use std::cell::RefCell;
@@ -20,13 +23,9 @@ pub trait SecretHandleAgent {
     fn secret_handles(&self, additional: Vec<GuestSecretHandle>) -> Vec<GuestSecretHandle>;
 }
 
-async fn probe_secrets(config: &[(String, String)]) -> Result<Vec<String>, String> {
+async fn probe_secrets(providers: &str) -> Result<Vec<String>, String> {
     let mut handles = Vec::new();
-    for provider in config
-        .iter()
-        .filter(|(key, _)| key == "secret-provider")
-        .flat_map(|(_, providers)| providers.split(','))
-    {
+    for provider in providers.split(',') {
         let id = Uuid::parse_str(provider).map_err(|error| error.to_string())?;
         let client =
             SecretHandleAgentClient::get_by_id(&id.into()).map_err(|error| error.to_string())?;
@@ -77,6 +76,7 @@ struct BatchCallback {
     /// The caller that the processor runs this batch as
     caller: CallerRecord,
     secret_probe: Option<Result<Vec<String>, String>>,
+    settings: Option<Settings>,
 }
 
 #[derive(serde::Serialize)]
@@ -202,10 +202,30 @@ thread_local! {
 
 struct OplogProcessorComponent;
 
+#[derive(ConfigSchema)]
+struct ProcessorConfig {
+    #[config_schema(rename = "callback-url")]
+    callback_url: Option<String>,
+    #[config_schema(rename = "secret-provider")]
+    secret_provider: Option<String>,
+    settings: Option<Settings>,
+}
+
+#[derive(Schema, serde::Serialize)]
+struct Settings {
+    batch_limit: u32,
+    labels: Vec<String>,
+}
+
 impl OplogProcessorGuest for OplogProcessorComponent {
+    fn describe_installation_config()
+    -> golem_rust::oplog_processor::exports::golem::api::oplog_processor::InstallationConfigSchema
+    {
+        golem_rust::oplog_processor::installation_config_schema::<ProcessorConfig>()
+    }
+
     async fn process(
         account_info: golem_rust::oplog_processor::exports::golem::api::oplog_processor::AccountInfo,
-        config: Vec<(String, String)>,
         agent_id: AgentId,
         metadata: golem_rust::oplog_processor::host::AgentMetadata,
         first_entry_index: OplogIndex,
@@ -215,14 +235,16 @@ impl OplogProcessorGuest for OplogProcessorComponent {
             return Ok(());
         }
 
-        let callback_url = config
-            .iter()
-            .find(|(k, _)| k == "callback-url")
-            .map(|(_, v)| v.clone());
-        let secret_probe = if config.iter().any(|(key, _)| key == "secret-provider") {
-            Some(probe_secrets(&config).await)
-        } else {
-            None
+        let ProcessorConfig {
+            callback_url,
+            secret_provider,
+            settings,
+        } = Config::new()
+            .get()
+            .map_err(|error| format!("failed reading processor config: {error:?}"))?;
+        let secret_probe = match secret_provider {
+            Some(providers) => Some(probe_secrets(&providers).await),
+            None => None,
         };
 
         let account_id = Uuid::from_u64_pair(
@@ -365,6 +387,7 @@ impl OplogProcessorGuest for OplogProcessorComponent {
                     immediate: caller.immediate.into(),
                 },
                 secret_probe,
+                settings,
             };
             let json = serde_json::to_string(&batch).map_err(|err| err.to_string())?;
             send_http_post(&url, json.into_bytes()).await?;

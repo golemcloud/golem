@@ -1,0 +1,36 @@
+manifestVersion: "2.0.0"
+app: oplog-processor-scala
+
+componentTemplates:
+  scala-oplog-processor:
+    guestLanguage: scala
+    presets:
+      release:
+        default: true
+        build:
+        - command: sbt -batch -no-colors -Dsbt.supershell=false "golemBuildComponent oplog:processor .golem/scala.js"
+          sources:
+          - src
+          - build.sbt
+          - project/build.properties
+          - project/plugins.sbt
+          targets:
+          - .golem/scala.js
+          - .generated/oplog_processor_guest.wasm
+        - preinitializeJs: .generated/oplog_processor_guest.wasm
+          module: .golem/scala.js
+          into: "{{ golemTempDir }}/agents/oplog_processor.preinitialized.wasm"
+        componentWasm: "{{ golemTempDir }}/agents/oplog_processor.preinitialized.wasm"
+        customCommands:
+          copy:
+          - command: cp "{{ golemTempDir }}/agents/oplog_processor.preinitialized.wasm" "{{ appRootDir }}/../oplog_processor_scala_release.wasm"
+
+components:
+  oplog:processor:
+    dir: .
+    templates: scala-oplog-processor
+
+environments:
+  local:
+    server: local
+    componentPresets: release

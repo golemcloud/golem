@@ -1739,7 +1739,11 @@ fn mask_manifest_env(key: &str, value: &mut String) {
 
 fn mask_manifest_plugin(plugin: &mut app_raw::PluginInstallation) {
     for (key, value) in &mut plugin.parameters {
-        mask_manifest_env(key, value);
+        if is_sensitive_key(key) {
+            *value = Value::String(mask_secret());
+        } else if value.is_object() || value.is_array() {
+            mask_json_leaf_values(value);
+        }
     }
 }
 

@@ -232,7 +232,7 @@ impl WorkerProxy for ScheduleSession {
         _: ComponentRevision,
         _: InvocationId,
         _: AccountId,
-        _: Vec<(String, String)>,
+        _: Vec<golem_api_grpc::proto::golem::worker::TypedAgentConfigEntry>,
         _: golem_api_grpc::proto::golem::worker::AgentMetadata,
         _: OplogIndex,
         _: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,

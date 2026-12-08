@@ -1,0 +1,32 @@
+manifestVersion: 2.0.0
+
+app: oplog-processor-moonbit
+
+componentTemplates:
+  moonbit-oplog-processor:
+    guestLanguage: moonbit
+    presets:
+      release:
+        default: true
+        build:
+        - command: moon run cmd -- reexports "{{ appRootDir }}/../../sdks/moonbit/golem_sdk" "{{ componentDir }}" --oplog-processor
+          dir: "{{ appRootDir }}/../../sdks/moonbit/golem_sdk_tools"
+        - command: moon run cmd -- agents "{{ appRootDir }}" --component-dir "{{ componentDir }}"
+          dir: "{{ appRootDir }}/../../sdks/moonbit/golem_sdk_tools"
+        - command: moon -C "{{ appRootDir }}" build --target wasm --release component
+        - command: wasm-tools component embed "{{ appRootDir }}/../../sdks/moonbit/golem_sdk/wit" "{{ appRootDir }}/_build/wasm/release/build/golemcloud/oplog_processor_moonbit/component/component.wasm" --world oplog-processor-guest --encoding utf16 --output "{{ appRootDir }}/_build/wasm/release/oplog_processor_moonbit.embed.wasm"
+        - command: wasm-tools component new "{{ appRootDir }}/_build/wasm/release/oplog_processor_moonbit.embed.wasm" --output "{{ appRootDir }}/_build/wasm/release/oplog_processor_moonbit.wasm"
+        componentWasm: "{{ appRootDir }}/_build/wasm/release/oplog_processor_moonbit.wasm"
+        customCommands:
+          copy:
+          - command: cp "{{ appRootDir }}/_build/wasm/release/oplog_processor_moonbit.wasm" "{{ appRootDir }}/../oplog_processor_moonbit_release.wasm"
+
+components:
+  oplog:processor-moonbit:
+    dir: component
+    templates: moonbit-oplog-processor
+
+environments:
+  local:
+    server: local
+    componentPresets: release

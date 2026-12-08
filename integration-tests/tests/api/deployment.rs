@@ -1697,7 +1697,10 @@ async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
         (&redeployer_client, redeployer.account_id, "after-rollback"),
     ] {
         let request_id = PluginInstallationId::new();
-        let parameters = BTreeMap::from([("service-name".into(), version.into())]);
+        let parameters = BTreeMap::from([(
+            "endpoint".into(),
+            serde_json::json!(format!("https://collector.example/{version}")).to_string(),
+        )]);
         request.provision.plugins = vec![InstalledPlugin {
             installation_id: request_id,
             installation_name: "audit".into(),
@@ -1714,6 +1717,78 @@ async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
         let plan = deployer_client
             .get_environment_deployment_plan(&env.id.0)
             .await?;
+        if version == "first" {
+            let denied = redeployer_client
+                .deploy_environment(
+                    &env.id.0,
+                    &DeploymentBuilder::from_plan(&plan, "unauthorized-installation")
+                        .remote_tool(&tool, request.clone())
+                        .build()?,
+                )
+                .await;
+            assert!(
+                matches!(
+                    denied,
+                    Err(golem_client::Error::Item(
+                        RegistryServiceDeployEnvironmentError::Error403(_)
+                    ))
+                ),
+                "installing a new processor requires grant view: {denied:?}"
+            );
+        }
+        if version != "after-rollback" {
+            let mut invalid = request.clone();
+            invalid.provision.plugins[0]
+                .parameters
+                .insert("endpoint".into(), "12".into());
+            let rejected = deployer_client
+                .deploy_environment(
+                    &env.id.0,
+                    &DeploymentBuilder::from_plan(&plan, "invalid")
+                        .remote_tool(&tool, invalid)
+                        .build()?,
+                )
+                .await;
+            let Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(
+                body,
+            ))) = rejected
+            else {
+                panic!("expected invalid processor config to fail deployment, got {rejected:?}");
+            };
+            assert_eq!(body.code, error_code::deployment_validation::FAILED);
+            assert!(
+                body.errors
+                    .iter()
+                    .any(|error| error.contains("declared config type")),
+                "{body:?}"
+            );
+        }
+        if version == "second" {
+            let mut forged = request.clone();
+            forged.provision.plugins[0]
+                .plugin_version
+                .push_str("-forged");
+            let rejected = deployer_client
+                .deploy_environment(
+                    &env.id.0,
+                    &DeploymentBuilder::from_plan(&plan, "forged-processor-pin")
+                        .remote_tool(&tool, forged)
+                        .build()?,
+                )
+                .await;
+            let Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(
+                body,
+            ))) = rejected
+            else {
+                panic!("expected a changed processor pin to fail deployment, got {rejected:?}");
+            };
+            assert!(
+                body.errors
+                    .iter()
+                    .any(|error| error.contains("Invalid processor installations")),
+                "{body:?}"
+            );
+        }
         let deployment = deployer_client
             .deploy_environment(
                 &env.id.0,

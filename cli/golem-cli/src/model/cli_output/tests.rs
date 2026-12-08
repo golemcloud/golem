@@ -1255,7 +1255,7 @@ fn component_manifest_trace_structured_output_masks_secret_payloads() {
                     installation_name: "plugin".into(),
                     parameters: std::collections::HashMap::from([(
                         "token".into(),
-                        "updated-plugin-secret".into(),
+                        json!("updated-plugin-secret"),
                     )]),
                 }],
             ),
@@ -1752,7 +1752,7 @@ fn sample_component_layer_properties() -> crate::model::app::ComponentLayerPrope
                 component: None,
                 parameters: std::collections::HashMap::from_iter([(
                     "apiKey".to_string(),
-                    "manifest-plugin-secret".to_string(),
+                    json!("manifest-plugin-secret"),
                 )]),
             }],
         ),
@@ -7414,7 +7414,10 @@ fn arb_manifest_plugin_installation() -> BoxedStrategy<crate::model::app_raw::Pl
                 name: Some(name),
                 version: Some(version),
                 component: None,
-                parameters,
+                parameters: parameters
+                    .into_iter()
+                    .map(|(key, value)| (key, serde_json::Value::String(value)))
+                    .collect(),
             }
         })
         .boxed()

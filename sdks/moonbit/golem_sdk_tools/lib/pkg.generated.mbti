@@ -386,6 +386,7 @@ pub(all) struct ReadOnlyInfo {
 pub(all) struct ReexportsCommandOptions {
   sdk_path : String
   target_dir : String
+  oplog_processor : Bool
 }
 
 #derive(Eq, @debug.Debug)

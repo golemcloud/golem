@@ -441,7 +441,7 @@ object HostApi {
   private def fromHostRegisteredAgentType(raw: AgentHostApi.RegisteredAgentType): RegisteredAgentType =
     RegisteredAgentType(typeName = raw.agentType.typeName)
 
-  private def fromHostMetadata(m: AgentHostApi.AgentMetadata): AgentMetadata = {
+  private[golem] def fromHostMetadata(m: AgentHostApi.AgentMetadata): AgentMetadata = {
     val args    = if (m.args == null || js.isUndefined(m.args)) Nil else m.args.toList
     val env     = tuplesToMap(m.env)
     val config  = tuplesToMap(m.config)

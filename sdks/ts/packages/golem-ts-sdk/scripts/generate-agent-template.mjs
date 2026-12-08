@@ -45,6 +45,14 @@ for (const template of templateMatrix) {
   rmSync(template.wrapperDirectory, { recursive: true, force: true });
 
   const modules = [[template.sdkModuleName, template.sdkEntry], ...sharedModules];
+  const generatorArgs =
+    template.role === 'oplog-processor'
+      ? [
+          ...templateGeneratorArgs.slice(0, templateGeneratorArgs.indexOf('--drain-before-return')),
+          '--drain-before-return',
+          'golem:api/oplog-processor',
+        ]
+      : templateGeneratorArgs;
 
   const result = spawnSync(
     'wasm-rquickjs',
@@ -61,7 +69,7 @@ for (const template of templateMatrix) {
       ...modules.flatMap(([name, entry]) => ['--js-modules', `${name}=${entry}`]),
       '--js-modules',
       'user=@slot',
-      ...templateGeneratorArgs,
+      ...generatorArgs,
     ],
     {
       stdio: 'inherit',

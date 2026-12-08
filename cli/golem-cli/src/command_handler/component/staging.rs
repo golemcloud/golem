@@ -397,11 +397,7 @@ pub fn resolve_plugin_installation(
         installation_name: plugin.installation_name.clone(),
         source,
         priority: PluginPriority(index as i32),
-        parameters: plugin
-            .parameters
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        parameters: plugin.installation_parameters(),
     })
 }
 
@@ -445,7 +441,7 @@ pub fn plugin_installation_diff(
             name,
             version,
             grant_id,
-            parameters: plugin.parameters.clone().into_iter().collect(),
+            parameters: plugin.installation_parameters(),
         },
     ))
 }

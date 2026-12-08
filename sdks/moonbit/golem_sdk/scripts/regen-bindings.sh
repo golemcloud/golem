@@ -9,7 +9,7 @@
 #   bash scripts/regen-bindings.sh
 #
 # Steps:
-#   1. Generate the default agent/tool/middleware world for both backends.
+#   1. Generate shared bindings for the guest worlds on both backends.
 #   2. Preserve hand-maintained stubs and package descriptors.
 #   3. Fix the s8/s16 lifting bug: the generated code reads signed
 #      bytes/shorts with `mbt_ffi_load8`/`mbt_ffi_load16` (i32.load8_s/load16_s)
@@ -81,8 +81,8 @@ generate_world() {
     --out-dir "$output_dir"
 }
 
-generate_world wasm agent-guest gen
-generate_world wasm-gc agent-guest gen --wasm-gc
+generate_world wasm sdk-bindings gen
+generate_world wasm-gc sdk-bindings gen --wasm-gc
 
 echo "==> Assembling generated roots"
 rm -rf "${GENERATED_ROOTS[@]}" gen-tool-middleware gen-agent-tool-middleware \

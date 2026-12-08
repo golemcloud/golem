@@ -25,7 +25,6 @@ use indexmap::IndexMap;
 use proptest::prelude::*;
 use proptest::string::string_regex;
 use serde_json::Value;
-use std::collections::HashMap;
 #[allow(unused_imports)]
 use test_r::test;
 use url::Url;
@@ -546,7 +545,10 @@ fn arb_plugin_installation_model() -> BoxedStrategy<PluginInstallation> {
             name: Some(name),
             version: Some(version),
             component: None,
-            parameters: parameters.into_iter().collect::<HashMap<_, _>>(),
+            parameters: parameters
+                .into_iter()
+                .map(|(key, value)| (key, serde_json::Value::String(value)))
+                .collect(),
         })
         .boxed()
 }

@@ -60,7 +60,7 @@ agents:
 | `version` | With `name` | Plugin version string |
 | `account` | No | Account that owns the plugin (omit for built-in plugins) |
 | `component` | Instead of `name` and `version` | Name of a component of the application that implements the oplog processor interface, such as one that an installed package unpacked. The installation pins that component's revision, and `golem deploy` refreshes the pin when the component changes. |
-| `parameters` | No | Key-value map of plugin-specific configuration |
+| `parameters` | Depends on the processor schema | Typed installation config. Supply YAML literals of the declared types or a `{ $config: <name> }` reference to static data in the environment's config catalog. |
 
 ### Template Substitution in Plugin Parameters
 

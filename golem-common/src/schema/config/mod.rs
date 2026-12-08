@@ -53,6 +53,7 @@ pub use catalog::{
 pub use descriptor::ConfigDescriptorKind;
 
 use crate::base_model::agent::AgentConfigSource;
+use crate::base_model::component_metadata::OplogProcessorConfigDeclaration;
 use crate::base_model::worker::TypedAgentConfigEntry;
 use crate::schema::agent::{
     AgentConfigDeclarationSchema, agent_secret_value_schema, typed_schema_value_with_projected_defs,
@@ -337,6 +338,14 @@ impl ConfigSchema {
     /// Apply code defaults below explicitly supplied values. A child default
     /// does not make an omitted required group present.
     pub fn apply_missing_defaults(&self, entries: &mut Vec<TypedAgentConfigEntry>) {
+        self.apply_defaults_in_groups(entries, &HashSet::new());
+    }
+
+    fn apply_defaults_in_groups(
+        &self,
+        entries: &mut Vec<TypedAgentConfigEntry>,
+        groups: &HashSet<Vec<String>>,
+    ) {
         let defaults = self
             .fields
             .iter()
@@ -344,9 +353,9 @@ impl ConfigSchema {
                 let value = field.default.as_ref()?;
                 if entries.iter().any(|entry| entry.path == field.path)
                     || (1..field.path.len()).any(|length| {
-                        !entries
-                            .iter()
-                            .any(|entry| entry.path.starts_with(&field.path[..length]))
+                        let prefix = &field.path[..length];
+                        !groups.contains(prefix)
+                            && !entries.iter().any(|entry| entry.path.starts_with(prefix))
                     })
                 {
                     return None;
@@ -436,6 +445,118 @@ impl ConfigSchema {
         }
         Ok(())
     }
+}
+
+impl OplogProcessorConfigDeclaration {
+    /// Fill static processor config from the installation's JSON-encoded parameters.
+    pub fn fill(
+        &self,
+        parameters: &BTreeMap<String, String>,
+        installation: &str,
+    ) -> Result<Vec<TypedAgentConfigEntry>, ConfigError> {
+        let origin = ConfigOrigin {
+            file: installation.into(),
+            path: vec!["parameters".into()],
+            layer: "installation".into(),
+            package: None,
+        };
+        let schema = ConfigSchema::from_declarations(&self.schema, &self.fields, &origin)?;
+        let mut entries = Vec::with_capacity(schema.fields.len());
+        let mut groups = HashSet::new();
+        for (name, input) in parameters {
+            let field_origin = origin.child(name);
+            let path = name.split('.').map(str::to_owned).collect::<Vec<_>>();
+            let json = serde_json::from_str(input)
+                .map_err(|_| field_origin.error("expected a JSON config value"))?;
+            insert_installation_config(
+                &schema,
+                &path,
+                &json,
+                &field_origin,
+                &mut entries,
+                &mut groups,
+            )?;
+        }
+        schema.apply_defaults_in_groups(&mut entries, &groups);
+        for field in &schema.fields {
+            for length in 1..field.path.len() {
+                let prefix = &field.path[..length];
+                if !groups.contains(prefix)
+                    && !entries.iter().any(|entry| entry.path.starts_with(prefix))
+                {
+                    return Err(origin
+                        .child(&prefix.join("."))
+                        .error("required config group is missing"));
+                }
+            }
+            if !matches!(
+                deref_type(&schema.graph, &field.value_type),
+                SchemaType::Option { .. }
+            ) && !entries.iter().any(|entry| entry.path == field.path)
+            {
+                return Err(origin
+                    .child(&field.path.join("."))
+                    .error("required config field is missing"));
+            }
+        }
+        Ok(entries)
+    }
+}
+
+fn insert_installation_config(
+    schema: &ConfigSchema,
+    path: &[String],
+    json: &Value,
+    origin: &ConfigOrigin,
+    entries: &mut Vec<TypedAgentConfigEntry>,
+    groups: &mut HashSet<Vec<String>>,
+) -> Result<(), ConfigError> {
+    if let Some(field) = schema.fields.iter().find(|field| field.path == path) {
+        if entries.iter().any(|entry| entry.path == path) {
+            return Err(origin.error("config field is filled twice"));
+        }
+        let value = golem_schema::schema::render::from_untrusted_json_value(
+            &schema.graph,
+            &field.value_type,
+            json,
+        )
+        .map_err(|_| origin.error("value does not match its declared config type"))?;
+        validate_value(&schema.graph, &field.value_type, &value)
+            .map_err(|_| origin.error("value does not match its declared config type"))?;
+        entries.push(TypedAgentConfigEntry {
+            path: path.to_vec(),
+            value: typed_schema_value_with_projected_defs(
+                &schema.graph,
+                field.value_type.clone(),
+                value,
+            ),
+        });
+    } else {
+        if !schema
+            .fields
+            .iter()
+            .any(|field| field.path.starts_with(path))
+        {
+            return Err(origin.error("config field is not declared"));
+        }
+        let group = json
+            .as_object()
+            .ok_or_else(|| origin.error("config group must be an object"))?;
+        groups.extend((1..=path.len()).map(|length| path[..length].to_vec()));
+        for (name, value) in group {
+            let mut child = path.to_vec();
+            child.push(name.clone());
+            insert_installation_config(
+                schema,
+                &child,
+                value,
+                &origin.child(name),
+                entries,
+                groups,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub fn descriptor_type(ty: &mut SchemaType) {
@@ -613,4 +734,42 @@ pub fn union_branch<'a>(ty: &'a SchemaType, value: &Value) -> Option<&'a SchemaT
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::IntoSchema;
+    use test_r::test;
+
+    #[test]
+    fn processor_defaults_fill_present_groups_only() {
+        let declaration = OplogProcessorConfigDeclaration {
+            schema: SchemaGraph::empty(),
+            fields: vec![AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                path: vec!["export".into(), "batching".into(), "limit".into()],
+                value_type: SchemaType::u32(),
+                default_value: Some(31u32.to_value()),
+            }],
+        };
+        for parameters in [
+            BTreeMap::new(),
+            BTreeMap::from([("export".into(), "{}".into())]),
+        ] {
+            assert!(declaration.fill(&parameters, "audit").is_err());
+        }
+        for (key, input, expected) in [
+            ("export", r#"{"batching":{}}"#, 31u32),
+            ("export.batching", "{}", 31),
+            ("export", r#"{"batching":{"limit":7}}"#, 7),
+        ] {
+            let entries = declaration
+                .fill(&BTreeMap::from([(key.into(), input.into())]), "audit")
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].path, ["export", "batching", "limit"]);
+            assert_eq!(entries[0].value.value(), &expected.to_value());
+        }
+    }
 }

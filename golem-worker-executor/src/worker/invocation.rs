@@ -3666,6 +3666,10 @@ async fn dispatch_call<Ctx: WorkerCtx>(
         } => {
             let guest = load_oplog_processor_guest(store, instance)?;
             let _usage = prepare_metered_guest_call(store, display_name, false).await?;
+            store
+                .data_mut()
+                .durable_ctx_mut()
+                .set_loop_processor_config(config);
             let result = run_guest_call_settled(store, async |accessor| {
                 attribution
                     .armed(
@@ -3673,7 +3677,6 @@ async fn dispatch_call<Ctx: WorkerCtx>(
                         guest.call_process(
                             accessor,
                             account_info,
-                            config,
                             agent_id,
                             metadata,
                             first_entry_index,
@@ -4344,7 +4347,7 @@ enum LoweredCall {
     },
     ProcessOplogEntries {
         account_info: oplog_processor_exports::AccountInfo,
-        config: Vec<(String, String)>,
+        config: Vec<golem_common::model::agent::TypedAgentConfigEntry>,
         agent_id: core_wire::AgentId,
         metadata: golem_api_1_x::host::AgentMetadata,
         first_entry_index: u64,
@@ -4391,7 +4394,7 @@ enum PreparedCall {
     },
     ProcessOplogEntries {
         account_info: oplog_processor_exports::AccountInfo,
-        config: Vec<(String, String)>,
+        config: Vec<golem_common::model::agent::TypedAgentConfigEntry>,
         agent_id: core_wire::AgentId,
         metadata: golem_api_1_x::host::AgentMetadata,
         first_entry_index: u64,

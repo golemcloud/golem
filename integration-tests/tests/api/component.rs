@@ -992,7 +992,10 @@ async fn create_component_with_plugins_and_update_installations(
         )
         .await?;
 
-    let plugin_parameters = BTreeMap::from_iter(vec![("foo".to_string(), "bar".to_string())]);
+    let plugin_parameters = BTreeMap::from([(
+        "settings".to_string(),
+        json!({"batchLimit": 19, "labels": ["api", "test"]}).to_string(),
+    )]);
 
     let component = user
         .component(&env.id, "it_agent_counters_release")
@@ -1119,7 +1122,10 @@ async fn update_component_with_plugin(deps: &EnvBasedTestDependencies) -> anyhow
         )
         .await?;
 
-    let plugin_parameters = BTreeMap::from_iter(vec![("foo".to_string(), "bar".to_string())]);
+    let plugin_parameters = BTreeMap::from([(
+        "settings".to_string(),
+        json!({"batchLimit": 23, "labels": ["agent", "test"]}).to_string(),
+    )]);
 
     let component = user
         .component(&env.id, "it_agent_counters_release")

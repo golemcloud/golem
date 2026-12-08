@@ -418,6 +418,36 @@ pub mod oplog_processor {
     });
 
     pub use __export_golem_rust_oplog_processor_impl as export_oplog_processor;
+
+    #[cfg(feature = "export_golem_agentic")]
+    pub fn installation_config_schema<T: crate::agentic::ConfigSchema>()
+    -> exports::golem::api::oplog_processor::InstallationConfigSchema {
+        use crate::schema::wit::{direct::WireSchemaBuilder, wire::SchemaTypeBody};
+
+        let mut builder = WireSchemaBuilder::default();
+        let fields = crate::agentic::Config::<T>::wire_config_entries(&mut builder)
+            .into_iter()
+            .map(|field| {
+                assert!(
+                    matches!(
+                        field.source,
+                        crate::golem_agentic::golem::agent::common::AgentConfigSource::Local
+                    ),
+                    "processor installation config fields must be static"
+                );
+                exports::golem::api::oplog_processor::InstallationConfigField {
+                    path: field.path,
+                    value_type: field.value_type,
+                    default_value: field.default_value,
+                }
+            })
+            .collect();
+        let root = builder.push(SchemaTypeBody::RecordType(vec![]));
+        exports::golem::api::oplog_processor::InstallationConfigSchema {
+            schema: builder.finish(root),
+            fields,
+        }
+    }
 }
 
 #[cfg(feature = "export_golem_agentic")]

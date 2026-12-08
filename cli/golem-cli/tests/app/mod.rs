@@ -1675,6 +1675,7 @@ fn seed_full_extracted_metadata(
 fn extracted_metadata_json(json: &str) -> String {
     let agent_types: Vec<AgentTypeSchema> = serde_json::from_str(json).unwrap();
     serde_json::to_string(&ExtractedComponentMetadata {
+        oplog_processor_config: None,
         agent_types,
         tools: Vec::new(),
         tool_middlewares: Vec::new(),

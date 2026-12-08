@@ -128,6 +128,8 @@ export { schemaFingerprintV1, SchemaFingerprintError } from './internal/schema-m
 export type { SchemaGraph, SchemaType } from './internal/schema-model/model';
 export { method } from './method';
 export type { InputRecord, MethodSpec } from './method';
+export { defineOplogProcessor } from './oplogProcessor';
+export type { OplogBatch } from './oplogProcessor';
 export type { StandardSchemaV1 } from './schema/standardSchema';
 export { Bytes, KeyValue, Path, Quantity, s, processExitStatusSchema } from './schema/markers';
 export type {

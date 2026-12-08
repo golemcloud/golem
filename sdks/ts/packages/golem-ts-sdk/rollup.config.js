@@ -15,6 +15,7 @@ import path from 'path';
 const external = (id) =>
   id === 'user' ||
   id === 'agent-guest' ||
+  id === 'oplog-processor-guest' ||
   id.startsWith('node:') ||
   id === 'node:sqlite' ||
   id === 'node:fs' ||

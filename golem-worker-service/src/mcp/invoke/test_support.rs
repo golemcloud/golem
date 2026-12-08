@@ -1098,7 +1098,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: ComponentRevision,
         _: golem_common::model::InvocationId,
         _: AccountId,
-        _: HashMap<String, String>,
+        _: Vec<golem_api_grpc::proto::golem::worker::TypedAgentConfigEntry>,
         _: golem_api_grpc::proto::golem::worker::AgentMetadata,
         _: OplogIndex,
         _: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,

@@ -107,6 +107,7 @@ impl ComponentMetadata {
         Self {
             data: Arc::new(ComponentMetadataInnerData {
                 known_exports,
+                oplog_processor_config: None,
                 producers: vec![],
                 memories,
                 component_provision_config: ComponentProvisionConfig::default(),
@@ -132,6 +133,7 @@ impl ComponentMetadata {
         Self {
             data: Arc::new(ComponentMetadataInnerData {
                 known_exports: data.known_exports.clone(),
+                oplog_processor_config: data.oplog_processor_config.clone(),
                 producers: data.producers.clone(),
                 memories: data.memories.clone(),
                 component_provision_config: data.component_provision_config.clone(),
@@ -163,6 +165,7 @@ impl ComponentMetadata {
         Self {
             data: Arc::new(ComponentMetadataInnerData {
                 known_exports: data.known_exports.clone(),
+                oplog_processor_config: data.oplog_processor_config.clone(),
                 producers: data.producers.clone(),
                 memories: data.memories.clone(),
                 component_provision_config: data.component_provision_config.clone(),
@@ -210,6 +213,14 @@ impl ComponentMetadata {
 
     pub fn known_exports(&self) -> &KnownExports {
         &self.data.known_exports
+    }
+
+    pub fn oplog_processor_config(&self) -> Option<&OplogProcessorConfigDeclaration> {
+        self.data.oplog_processor_config.as_ref()
+    }
+
+    pub fn set_oplog_processor_config(&mut self, config: OplogProcessorConfigDeclaration) {
+        Arc::make_mut(&mut self.data).oplog_processor_config = Some(config);
     }
 
     pub fn agent_types(&self) -> &[AgentTypeSchema] {

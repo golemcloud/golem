@@ -119,8 +119,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 WorkerExecutorError::invalid_request(format!("invalid account_id: {e}"))
             })?;
 
-        let mut config: Vec<(String, String)> = request.config.into_iter().collect();
-        config.sort();
+        let config = request
+            .config
+            .into_iter()
+            .map(TypedAgentConfigEntry::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(WorkerExecutorError::invalid_request)?;
 
         let metadata_dto: AgentMetadataDto = request
             .metadata
