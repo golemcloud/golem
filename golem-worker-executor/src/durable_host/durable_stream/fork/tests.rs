@@ -1955,7 +1955,7 @@ async fn fork_cut_full_reconstruction_qualifies_copied_records_and_retains_later
                 },
                 _ => OplogEntry::Log {
                     timestamp,
-                    invocation_id: None,
+                    invocation: None,
                     parent_start_index: None,
                     level: golem_common::model::oplog::LogLevel::Info,
                     context: "fixture".to_string(),

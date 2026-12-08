@@ -21,7 +21,7 @@ mod reading;
 mod snapshots;
 
 use attribution::PublicOplogAttributionResolver;
-pub(crate) use attribution::{OwnerStartAccess, UnrestrictedOwnerStarts, enrichment_attributions};
+pub(crate) use attribution::{OwnerStartAccess, UnrestrictedOwnerStarts, enrichment_owners};
 pub use conversion::PublicEntryError;
 #[cfg(test)]
 use conversion::host_response_to_public_value;

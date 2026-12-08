@@ -16,6 +16,7 @@ use super::*;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
 use golem_common::model::oplog::OplogEnrichmentEntry;
+use golem_common::model::{InvocationId, InvocationOperation};
 
 #[derive(Clone)]
 struct OplogStartAttributionSource {
@@ -49,6 +50,48 @@ impl OplogStartAttributionSource {
     }
 }
 
+/// The ID of the invocation that an `AgentInvocationStarted` entry starts, when the entry is one.
+/// Work of the executor, such as a snapshot or oplog processing, and a manual update have no ID
+/// for their lines, as the guest sees no invocation ID while it runs them.
+fn started_invocation_id(entry: &OplogEntry) -> Option<Option<InvocationId>> {
+    match entry {
+        OplogEntry::AgentInvocationStarted {
+            invocation_id,
+            operation,
+            ..
+        } => Some(
+            matches!(
+                operation.operation(),
+                Some(
+                    InvocationOperation::Method(_)
+                        | InvocationOperation::Constructor
+                        | InvocationOperation::Tool(_)
+                )
+            )
+            .then_some(*invocation_id),
+        ),
+        _ => None,
+    }
+}
+
+/// The owner of an entry, as the public form of the entry reports it.
+pub(crate) struct PublicEntryOwner {
+    pub attribution: PublicOplogEntryAttribution,
+    /// The invocation that wrote a `Log` entry; see
+    /// [`PublicOplogAttributionResolver::log_invocation_id`].
+    pub log_invocation_id: Option<InvocationId>,
+}
+
+impl PublicEntryOwner {
+    /// `entry` with the invocation that wrote it, when it is a `Log` entry.
+    pub(crate) fn complete(&self, mut entry: PublicOplogEntry) -> PublicOplogEntry {
+        if let PublicOplogEntry::Log(log) = &mut entry {
+            log.invocation_id = self.log_invocation_id;
+        }
+        entry
+    }
+}
+
 /// Decides whether an attribution may read a `Start` entry that the read did not load itself.
 pub(crate) trait OwnerStartAccess {
     /// Returns an error, which fails the read, when the reader may not read the entry at `index`.
@@ -67,17 +110,17 @@ impl OwnerStartAccess for UnrestrictedOwnerStarts {
     }
 }
 
-/// The attribution of each of `entries`, which a guest passes to enrich them. The entries stand in
-/// for the oplog at their indexes, so the attribution reads only the owning `Start` entries
-/// outside `entries` from the oplog, after `access` allows each of them. The attribution reads
-/// the retention of the oplog, and reads no `Start` below the retained start.
-pub(crate) async fn enrichment_attributions(
+/// The owner of each of `entries`, which a guest passes to enrich them. The entries stand in for
+/// the oplog at their indexes, so the resolution reads only the owning entries outside `entries`
+/// from the oplog, after `access` allows each of them. The resolution reads the retention of the
+/// oplog, and reads no entry below the retained start.
+pub(crate) async fn enrichment_owners(
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     entries: &[(u64, OplogEnrichmentEntry)],
     access: &mut impl OwnerStartAccess,
-) -> Result<Vec<PublicOplogEntryAttribution>, WorkerExecutorError> {
+) -> Result<Vec<PublicEntryOwner>, WorkerExecutorError> {
     let retention = oplog_service.retention(owned_agent_id, agent_mode).await?;
     let mut resolver =
         PublicOplogAttributionResolver::new(oplog_service, owned_agent_id, agent_mode, retention);
@@ -86,18 +129,21 @@ pub(crate) async fn enrichment_attributions(
             resolver.cache_entry(OplogIndex::from_u64(*index), entry);
         }
     }
-    let mut attributions = Vec::with_capacity(entries.len());
+    let mut owners = Vec::with_capacity(entries.len());
     for (index, entry) in entries {
-        attributions.push(match entry {
-            OplogEnrichmentEntry::CreateProjection { .. } => PublicOplogEntryAttribution::agent(),
+        owners.push(match entry {
+            OplogEnrichmentEntry::CreateProjection { .. } => PublicEntryOwner {
+                attribution: PublicOplogEntryAttribution::agent(),
+                log_invocation_id: None,
+            },
             OplogEnrichmentEntry::Other(entry) => {
                 resolver
-                    .attribution_for_entry(OplogIndex::from_u64(*index), entry, access)
+                    .owner_of_entry(OplogIndex::from_u64(*index), entry, access)
                     .await?
             }
         });
     }
-    Ok(attributions)
+    Ok(owners)
 }
 
 enum AttributionPathNode {
@@ -123,6 +169,8 @@ pub(super) struct PublicOplogAttributionResolver<'a> {
     agent_mode: AgentMode,
     retention: OplogRetention,
     starts: HashMap<OplogIndex, Option<OplogStartAttributionSource>>,
+    /// The invocation ID of each `AgentInvocationStarted` entry that the resolver loaded.
+    invocation_starts: HashMap<OplogIndex, Option<InvocationId>>,
     resolved: HashMap<OplogIndex, Option<PublicEntityInvocationContext>>,
 }
 
@@ -139,6 +187,7 @@ impl<'a> PublicOplogAttributionResolver<'a> {
             agent_mode,
             retention,
             starts: HashMap::new(),
+            invocation_starts: HashMap::new(),
             resolved: HashMap::new(),
         }
     }
@@ -146,11 +195,72 @@ impl<'a> PublicOplogAttributionResolver<'a> {
     pub(super) fn cache_entry(&mut self, index: OplogIndex, entry: &OplogEntry) {
         self.starts
             .insert(index, OplogStartAttributionSource::from_entry(entry));
+        if let Some(invocation_id) = started_invocation_id(entry) {
+            self.invocation_starts.insert(index, invocation_id);
+        }
+    }
+
+    /// The attribution of `entry`, and the invocation that wrote it when it is a `Log` entry.
+    pub(super) async fn owner_of_entry(
+        &mut self,
+        index: OplogIndex,
+        entry: &OplogEntry,
+        access: &mut impl OwnerStartAccess,
+    ) -> Result<PublicEntryOwner, WorkerExecutorError> {
+        Ok(PublicEntryOwner {
+            attribution: self.attribution_for_entry(index, entry, access).await?,
+            log_invocation_id: self.log_invocation_id(index, entry, access).await?,
+        })
+    }
+
+    /// The invocation that wrote the `Log` entry at `index`: the ID of the
+    /// `AgentInvocationStarted` that the entry records as its writer, or that the parents of its
+    /// entity `Start` reach. The oplog retention never cuts an invocation, so it keeps these
+    /// entries as long as it keeps the line. An anchor below the retained start gives no ID, as
+    /// an entity parent `Start` below it gives the agent attribution.
+    async fn log_invocation_id(
+        &mut self,
+        index: OplogIndex,
+        entry: &OplogEntry,
+        access: &mut impl OwnerStartAccess,
+    ) -> Result<Option<InvocationId>, WorkerExecutorError> {
+        let OplogEntry::Log {
+            parent_start_index,
+            invocation,
+            ..
+        } = entry
+        else {
+            return Ok(None);
+        };
+        let mut child = index;
+        let mut next = parent_start_index.or(*invocation);
+        while let Some(current) = next {
+            if current >= child {
+                return Err(WorkerExecutorError::unknown(format!(
+                    "oplog entry {index} has non-causal writer anchor {current}"
+                )));
+            }
+            if !self.retention.retains(current) {
+                return Ok(None);
+            }
+            self.load_entry(current, access).await?;
+            if let Some(invocation_id) = self.invocation_starts.get(&current) {
+                return Ok(*invocation_id);
+            }
+            let start = self.starts.get(&current).cloned().flatten().ok_or_else(|| {
+                WorkerExecutorError::unknown(format!(
+                    "oplog entry {index} writer anchor {current} is neither a Start nor an AgentInvocationStarted"
+                ))
+            })?;
+            child = current;
+            next = start.parent_start_index;
+        }
+        Ok(None)
     }
 
     /// The attribution of `entry`. It reads the `Start` entries that own the entry and that the
     /// resolver did not load yet, after `access` allows each of them.
-    pub(super) async fn attribution_for_entry(
+    async fn attribution_for_entry(
         &mut self,
         index: OplogIndex,
         entry: &OplogEntry,
@@ -431,8 +541,19 @@ impl<'a> PublicOplogAttributionResolver<'a> {
         if !self.retention.retains(index) {
             return Ok(None);
         }
-        if let Some(start) = self.starts.get(&index) {
-            return Ok(start.clone());
+        self.load_entry(index, access).await?;
+        Ok(self.starts.get(&index).cloned().flatten())
+    }
+
+    /// Loads the entry at `index` into the caches, unless the resolver loaded it already. The
+    /// caller checks that the oplog keeps the entry.
+    async fn load_entry(
+        &mut self,
+        index: OplogIndex,
+        access: &mut impl OwnerStartAccess,
+    ) -> Result<(), WorkerExecutorError> {
+        if self.starts.contains_key(&index) {
+            return Ok(());
         }
         access
             .check(index)
@@ -444,11 +565,13 @@ impl<'a> PublicOplogAttributionResolver<'a> {
             .read_exact(self.owned_agent_id, self.agent_mode, index, 1)
             .await?
             .remove(&index);
-        let start = entry
-            .as_ref()
-            .and_then(OplogStartAttributionSource::from_entry);
-        self.starts.insert(index, start.clone());
-        Ok(start)
+        match entry {
+            Some(entry) => self.cache_entry(index, &entry),
+            None => {
+                self.starts.insert(index, None);
+            }
+        }
+        Ok(())
     }
 
     async fn load_public_entity_invocation(

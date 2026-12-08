@@ -1021,7 +1021,7 @@ async fn pending_source_card_transfer_boundary_reads_no_oplog_entry(
                 &source_agent_id.agent_id,
                 OplogEntry::Log {
                     timestamp: Timestamp::now_utc(),
-                    invocation_id: None,
+                    invocation: None,
                     parent_start_index: None,
                     level: LogLevel::Info,
                     context: String::new(),

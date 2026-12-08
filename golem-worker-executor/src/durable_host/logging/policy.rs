@@ -45,15 +45,18 @@ pub async fn emit_log_event_with_state<Ctx: WorkerCtx>(
     oplog: &Arc<dyn Oplog>,
     is_live: bool,
     parent_start_index: Option<OplogIndex>,
+    invocation: Option<OplogIndex>,
     trace_context: Option<LogTraceContext>,
 ) {
     if let Some(mut entry) = event.as_oplog_entry() {
         if let OplogEntry::Log {
             parent_start_index: recorded_parent,
+            invocation: recorded_invocation,
             ..
         } = &mut entry
         {
             *recorded_parent = parent_start_index;
+            *recorded_invocation = invocation;
         }
         if let OplogEntry::Log {
             trace_context: recorded_context,

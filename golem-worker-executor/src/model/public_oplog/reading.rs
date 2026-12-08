@@ -557,8 +557,8 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
             .unwrap_or(current_component_revision);
 
         if filter.is_none_or(|filter| filter.reads(&raw_entry)) {
-            let attribution = attribution_resolver
-                .attribution_for_entry(index, &raw_entry, builder)
+            let owner = attribution_resolver
+                .owner_of_entry(index, &raw_entry, builder)
                 .await?;
             let entry = PublicOplogEntry::from_enrichment_entry(
                 index,
@@ -576,10 +576,11 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
                 expected_request_window.as_ref(),
             )
             .await?;
+            let entry = owner.complete(entry);
             if filter.is_none_or(|filter| filter.keeps(&entry)) {
                 let entry = PublicOplogEntryWithIndex {
                     oplog_index: index,
-                    attribution,
+                    attribution: owner.attribution,
                     entry,
                 };
                 match builder

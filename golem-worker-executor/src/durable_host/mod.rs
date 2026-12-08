@@ -958,6 +958,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             &self.state.oplog,
             self.state.is_live(),
             self.entity_parent_start_index(),
+            self.primary_invocation_anchor(),
             trace_context,
         )
         .await;

@@ -252,7 +252,7 @@ fn log_trace_context_binary_and_raw_protobuf_roundtrip() {
 
     let entry = OplogEntry::Log {
         timestamp: Timestamp::now_utc().rounded(),
-        invocation_id: Some(crate::model::InvocationId::new()),
+        invocation: Some(OplogIndex::from_u64(5)),
         parent_start_index: Some(OplogIndex::from_u64(7)),
         level: LogLevel::Info,
         context: "request".to_string(),
@@ -858,7 +858,7 @@ fn entity_attribution_raw_protobuf_roundtrip() {
         ),
         OplogEntry::Log {
             timestamp: Timestamp::now_utc().rounded(),
-            invocation_id: None,
+            invocation: None,
             parent_start_index,
             level: LogLevel::Info,
             context: "entity".to_string(),
@@ -3937,7 +3937,7 @@ mod scope_projection {
                 11,
                 OplogEntry::Log {
                     timestamp: Timestamp::now_utc(),
-                    invocation_id: None,
+                    invocation: None,
                     parent_start_index: Some(idx(10)),
                     level: LogLevel::Info,
                     context: "entity".to_string(),
@@ -3949,7 +3949,7 @@ mod scope_projection {
                 12,
                 OplogEntry::Log {
                     timestamp: Timestamp::now_utc(),
-                    invocation_id: None,
+                    invocation: None,
                     parent_start_index: None,
                     level: LogLevel::Info,
                     context: "owner".to_string(),

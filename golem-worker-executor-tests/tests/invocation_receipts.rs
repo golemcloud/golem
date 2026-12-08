@@ -359,7 +359,7 @@ async fn commit_gate_observes_either_entry_from_both_pair_append_apis(
             let mut gate = executor.gate_before_next_oplog_commit(&id, matches).await;
             let log = |message: &str| OplogEntry::Log {
                 timestamp: Timestamp::now_utc(),
-                invocation_id: None,
+                invocation: None,
                 parent_start_index: None,
                 level: LogLevel::Info,
                 context: "pair-commit-gate".into(),

@@ -10,13 +10,13 @@ use crate::otlp_json::{
 use crate::state::{PendingSpan, PendingSpanLink, WorkerState};
 use golem_rust::bindings::golem::api::oplog::{
     AgentMode, DurableStreamEventSummary, DurableStreamOutcome, DurableStreamTerminalOutcome,
-    FailedUpdateParameters, GrowMemoryParameters, LogLevel, LogParameters, OplogEntry, OwnerKind,
+    FailedUpdateParameters, GrowMemoryParameters, LogLevel, OplogEntry, OwnerKind,
     RawAgentInvocationFinishedParameters, RawAgentInvocationStartedParameters,
     RawCancelledParameters, RawCreateParameters, RawCreateResourceParameters,
-    RawDropResourceParameters, RawEndParameters, RawOplogProcessorCheckpointParameters,
-    RawSnapshotParameters, RawStartParameters, RawSuccessfulUpdateParameters,
-    RemoteTransactionParameters, SpanAttributes, SpanData, SpanFinished, SpanKind, SpanOutcome,
-    SpanStarted, StreamTerminalOrigin,
+    RawDropResourceParameters, RawEndParameters, RawLogParameters,
+    RawOplogProcessorCheckpointParameters, RawSnapshotParameters, RawStartParameters,
+    RawSuccessfulUpdateParameters, RemoteTransactionParameters, SpanAttributes, SpanData,
+    SpanFinished, SpanKind, SpanOutcome, SpanStarted, StreamTerminalOrigin,
 };
 use std::collections::HashMap;
 
@@ -494,7 +494,11 @@ fn log_level_severity_text(level: &LogLevel) -> &'static str {
     }
 }
 
-fn handle_log(_state: &WorkerState, params: LogParameters, log_records: &mut Vec<OtlpLogRecord>) {
+fn handle_log(
+    _state: &WorkerState,
+    params: RawLogParameters,
+    log_records: &mut Vec<OtlpLogRecord>,
+) {
     let time_ns = datetime_to_nanos(&params.timestamp).to_string();
     let mut attributes = Vec::new();
     if !params.context.is_empty() {
@@ -1229,9 +1233,10 @@ mod tests {
         state.trace_id = "ambient-trace".to_string();
         let output = process_entries(
             &mut state,
-            vec![OplogEntry::Log(LogParameters {
+            vec![OplogEntry::Log(RawLogParameters {
                 timestamp: instant(12, 0),
-                invocation_id: None,
+                parent_start_index: None,
+                invocation: None,
                 level: LogLevel::Info,
                 context: "test".to_string(),
                 message: "correlated".to_string(),
