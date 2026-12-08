@@ -535,17 +535,25 @@ async fn component_processors_installed_from_a_file_package_deliver_each_invocat
             }
         }
 
-        // Any checkpoint before a captured batch was committed before the oplog read.
-        let deliveries = installations.map(|(name, callbacks)| {
-            let batches = callbacks.batches.lock().unwrap();
-            let batches = batches
-                .iter()
-                .filter(|batch| batch.source_worker_id == agent_id)
-                .cloned()
-                .collect::<Vec<_>>();
-            (name, callbacks, batches)
-        });
-        let oplog = json(&ctx, &[cmd::AGENT, "oplog", key]).await;
+        let (oplog, settled_index) = tokio::time::timeout(DELIVERY_TIMEOUT, async {
+            loop {
+                let oplog = json(&ctx, &[cmd::AGENT, "oplog", key]).await;
+                if let Some(finished) = oplog.iter().rev().find(|doc| {
+                    doc["entry"]["type"] == "AgentInvocationFinished"
+                        && doc["entry"]["methodName"] == *methods.last().unwrap()
+                }) && let Some(settled) = oplog.iter().find(|doc| {
+                    doc["entry"]["type"] == "AgentInvocationSettled"
+                        && doc["entry"]["invocationId"] == finished["entry"]["invocationId"]
+                }) {
+                    let index = settled["index"].as_u64().unwrap();
+                    return (oplog, index);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("final invocation of {key} did not settle"));
+
         let checkpoints = oplog
             .iter()
             .filter(|doc| doc["entry"]["type"] == "OplogProcessorCheckpoint")
@@ -558,7 +566,30 @@ async fn component_processors_installed_from_a_file_package_deliver_each_invocat
                 (doc["index"].as_u64().unwrap(), checkpoint)
             })
             .collect::<BTreeMap<_, _>>();
-        let targets = deliveries.map(|(name, callbacks, batches)| {
+        let mut targets = Vec::new();
+        for (name, callbacks) in installations {
+            let batches = tokio::time::timeout(DELIVERY_TIMEOUT, async {
+                loop {
+                    {
+                        let received = callbacks.batches.lock().unwrap();
+                        let batches = received.iter().filter(|batch| {
+                            batch.source_worker_id == agent_id
+                                && batch.first_entry_index <= settled_index
+                        });
+                        if batches.clone().any(|batch| {
+                            batch.first_entry_index + batch.entry_count > settled_index
+                        }) {
+                            // The oplog snapshot already contains every index before these batches.
+                            return batches.cloned().collect::<Vec<_>>();
+                        }
+                    }
+                    callbacks.delivered.notified().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{name} did not deliver settlement {settled_index} for {key}")
+            });
             let expected = std::iter::once("agent-initialization")
                 .chain(methods.iter().copied())
                 .collect::<Vec<_>>();
@@ -582,8 +613,8 @@ async fn component_processors_installed_from_a_file_package_deliver_each_invocat
                 .find(|checkpoint| checkpoint.plugin.installation_name == name)
                 .expect("installation checkpoint");
             assert_eq!(checkpoint.plugin.parameters["callback-url"], callbacks.url);
-            checkpoint.target_agent_id
-        });
+            targets.push(checkpoint.target_agent_id);
+        }
         assert_ne!(
             targets[0], targets[1],
             "the named installations must use different processor agents"
