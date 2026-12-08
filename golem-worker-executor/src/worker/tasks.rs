@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::state_actor::WorkerStateActorStop;
+use super::state_actor::{WorkerStateActorCompletion, WorkerStateActorStop};
+use futures::FutureExt;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
@@ -75,7 +76,25 @@ struct Inner {
 #[derive(Default)]
 struct ActorOwners {
     closed: bool,
-    owners: Vec<Weak<WorkerStateActorStop>>,
+    owners: Vec<ActorOwner>,
+}
+
+/// A registered state actor. The handle is weak, so the registration owns neither the actors nor
+/// their oplog. The completion outlives the handle, so a stop still reports an actor that failed
+/// after its worker dropped the handle.
+#[derive(Clone)]
+struct ActorOwner {
+    stop: Weak<WorkerStateActorStop>,
+    completion: WorkerStateActorCompletion,
+}
+
+impl ActorOwner {
+    /// The completion driver drops its handle only after it sent the result, so the result of an
+    /// actor whose handle is gone is ready without polling the driver.
+    fn exited_cleanly(&self) -> bool {
+        self.stop.strong_count() == 0
+            && matches!(self.completion.clone().now_or_never(), Some(Ok(())))
+    }
 }
 
 impl WorkerTasks {
@@ -93,8 +112,11 @@ impl WorkerTasks {
             !actors.closed,
             "cannot construct a worker on a stopped oplog"
         );
-        actors.owners.retain(|owner| owner.strong_count() != 0);
-        actors.owners.push(Arc::downgrade(actor));
+        actors.owners.retain(|owner| !owner.exited_cleanly());
+        actors.owners.push(ActorOwner {
+            stop: Arc::downgrade(actor),
+            completion: actor.completion(),
+        });
     }
 
     pub(crate) fn for_worker(&self, worker: Arc<dyn Send + Sync>) -> Self {
@@ -108,6 +130,11 @@ impl WorkerTasks {
 
     fn pin_worker(&self) -> Option<Arc<dyn Send + Sync>> {
         self.1.as_ref().and_then(Weak::upgrade)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_actor_count(&self) -> usize {
+        self.0.actors.lock().unwrap().owners.len()
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -148,21 +175,27 @@ impl WorkerTasks {
         let owners = {
             let mut actors = self.0.actors.lock().unwrap();
             actors.closed = true;
-            actors.owners.retain(|owner| owner.strong_count() != 0);
-            actors
-                .owners
-                .iter()
-                .filter_map(Weak::upgrade)
-                .collect::<Vec<_>>()
+            actors.owners.clone()
         };
-        for owner in &owners {
-            owner.request_stop();
+        let live = owners
+            .iter()
+            .map(|owner| owner.stop.upgrade())
+            .collect::<Vec<_>>();
+        for stop in live.iter().flatten() {
+            stop.request_stop();
         }
         let mut result = Ok(());
-        for owner in owners {
-            let completed = owner.stop_and_wait().await;
+        for (owner, stop) in owners.iter().zip(live) {
+            let completed = match stop {
+                Some(stop) => stop.stop_and_wait().await,
+                // Dropping the handle requested the stop.
+                None => owner.completion.clone().await,
+            };
             result = result.and(completed);
         }
+        // Every actor has exited and its failure is in this result. A retried stop reports
+        // nothing again, and no actor registers after the close.
+        self.0.actors.lock().unwrap().owners.clear();
         result
     }
 
@@ -177,7 +210,7 @@ impl WorkerTasks {
             .unwrap()
             .owners
             .iter()
-            .filter(|owner| owner.strong_count() != 0)
+            .filter(|owner| owner.stop.strong_count() != 0)
             .count();
         (roots + metadata + actors != 0)
             .then(|| format!("roots={roots} metadata={metadata} actors={actors}"))
