@@ -75,15 +75,15 @@ describe('agent HTTP routing (Phase 6)', () => {
       [z.string().pipe(z.string()), true],
       [s.option(z.array(z.number())), true],
       [z.string().nullish(), true],
-      [s.option(s.option(z.array(z.string()))), true],
-      [z.record(z.enum(['env', 'region']), z.string()), true],
+      [s.option(s.option(z.array(z.string()))), false, 'nullable-nesting'],
+      [z.record(z.enum(['env', 'region']), z.string()), false, 'map-key-not-primitive'],
       [s.option(z.tuple([z.string(), z.number()])), false],
       [vb.tuple([vb.string(), vb.number()]), false],
-      [vb.union([vb.string(), vb.number()]), false],
+      [s.variant({ text: vb.string(), count: vb.number() }), false],
       [z.array(z.array(z.string())), false],
       [s.text(), false],
     ] as const;
-    for (const [i, [schema, accepted]] of cases.entries()) {
+    for (const [i, [schema, accepted, error]] of cases.entries()) {
       for (const explicit of [false, true]) {
         const name = `queryShapeCase${i}_${explicit}`;
         defineAgent({
@@ -105,7 +105,7 @@ describe('agent HTTP routing (Phase 6)', () => {
         } else {
           expect(get(name), name).toBeUndefined();
           expect(AgentTypeRegistry.getRegistrationError(name)?.join('\n')).toContain(
-            'cannot bind from query',
+            error ?? 'cannot bind from query',
           );
         }
       }

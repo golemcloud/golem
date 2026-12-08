@@ -909,14 +909,13 @@ function attachMetadata(
   schema: Record<string, JsonValue>,
   metadata: SchemaType['metadata'],
 ): Record<string, JsonValue> {
+  const examples = metadata.examples.map(parseJsonValue);
   return {
     ...schema,
     ...(metadata.doc === undefined || schema.description !== undefined
       ? {}
       : { description: metadata.doc }),
-    ...(metadata.examples.length === 0 || schema.examples !== undefined
-      ? {}
-      : { examples: metadata.examples }),
+    ...(examples.length === 0 || schema.examples !== undefined ? {} : { examples }),
     ...(metadata.deprecated === undefined
       ? {}
       : {
@@ -1071,7 +1070,10 @@ function decodeDuration(value: JsonValue, path: Path): bigint {
   );
 }
 
-function discriminatorMatches(rule: { tag: string; val?: unknown }, value: JsonValue): boolean {
+export function discriminatorMatches(
+  rule: { tag: string; val?: unknown },
+  value: JsonValue,
+): boolean {
   if (rule.tag === 'prefix')
     return typeof value === 'string' && value.startsWith(rule.val as string);
   if (rule.tag === 'suffix') return typeof value === 'string' && value.endsWith(rule.val as string);
@@ -1085,7 +1087,7 @@ function discriminatorMatches(rule: { tag: string; val?: unknown }, value: JsonV
       value !== null &&
       !Array.isArray(value) &&
       typeof value === 'object' &&
-      field.fieldName in value &&
+      Object.hasOwn(value, field.fieldName) &&
       (field.literal === undefined ||
         (value as Record<string, JsonValue>)[field.fieldName] === field.literal)
     );
@@ -1095,7 +1097,7 @@ function discriminatorMatches(rule: { tag: string; val?: unknown }, value: JsonV
       value !== null &&
       !Array.isArray(value) &&
       typeof value === 'object' &&
-      !((rule.val as string) in value)
+      !Object.hasOwn(value, rule.val as string)
     );
   }
   return false;

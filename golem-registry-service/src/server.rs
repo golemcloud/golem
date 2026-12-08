@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use anyhow::Context;
 use golem_common::SafeDisplay;
+use golem_common::base_model::volume::{Volume, VolumeUpdate};
 use golem_common::config::{DbConfig, LoadOrDump};
 use golem_common::tracing::init_tracing_with_default_env_filter;
 use golem_registry_service::api::make_open_api_service;
@@ -21,6 +23,7 @@ use golem_registry_service::config::{RegistryServiceConfig, make_config_loader};
 use golem_registry_service::{RegistryService, metrics};
 use golem_service_base::config::BlobStorageConfig;
 use opentelemetry_sdk::trace::SdkTracer;
+use poem_openapi::types::Example;
 use prometheus::Registry;
 use std::panic;
 use tokio::task::JoinSet;
@@ -85,9 +88,21 @@ async fn dump_openapi_yaml() -> anyhow::Result<()> {
     let services = Services::new_without_component_builtins(&config, &mut join_set).await?;
 
     let open_api_service = make_open_api_service(&services);
-    let spec_yaml = open_api_service.spec_yaml();
+    let mut spec: serde_yaml::Value = serde_yaml::from_str(&open_api_service.spec_yaml())?;
     join_set.shutdown().await;
-    print!("{spec_yaml}");
+
+    // Poem generates the response schema, but cannot set a media-type example for one operation.
+    let response = spec["paths"]["/v1/volumes/{volume_id}"]["put"]["responses"]
+        ["200"]["content"]["application/json; charset=utf-8"]
+        .as_mapping_mut()
+        .context("Missing JSON success response for update_volume")?;
+    let update = VolumeUpdate::example();
+    let mut example = serde_yaml::to_value(Volume::example())?;
+    example["revision"] = serde_yaml::to_value(update.current_revision.next()?)?;
+    example["config"] = serde_yaml::to_value(update.config)?;
+    response.insert("example".into(), example);
+
+    print!("{}", serde_yaml::to_string(&spec)?);
     Ok(())
 }
 

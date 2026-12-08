@@ -209,11 +209,14 @@ function makeResponseType(api: OpenAPIV3.Document, operation: OpenAPIV3.Operatio
     return successResponse
   })()
 
-  const jsonResponse = response.content?.["application/json; charset=utf-8"]?.schema
+  const jsonResponse = response.content?.["application/json; charset=utf-8"]
   const octetStreamResponse = response.content?.["application/octet-stream"]
 
-  if (jsonResponse !== undefined) {
-    const sample = OpenAPISampler.sample(jsonResponse as JSONSchema7, undefined, api)
+  if (jsonResponse?.example !== undefined || jsonResponse?.schema !== undefined) {
+    const sample =
+      jsonResponse.example !== undefined
+        ? jsonResponse.example
+        : OpenAPISampler.sample(jsonResponse.schema as JSONSchema7, undefined, api)
     return [
       `**Example Response JSON**`,
       "",

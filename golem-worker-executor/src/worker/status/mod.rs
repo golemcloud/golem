@@ -47,6 +47,7 @@ use fields::calculate_pending_invocations;
 use fields::calculate_plugin_status;
 use fields::calculate_received_card_transfers;
 use fields::calculate_revoked_cards;
+use fields::calculate_rpc_waiters;
 use fields::calculate_source_card_transfers;
 use fields::calculate_total_linear_memory_size;
 use fields::calculate_update_fields;
@@ -272,6 +273,7 @@ fn update_status_with_precomputed_regions(
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
     let requests = InvocationRequests::of_status(&last_known);
+    let mut invocations_since_snapshot = last_known.invocations_since_snapshot;
     let mut terminal_failure_at = last_known.terminal_failure_at;
     let mut terminal_failure_index = last_known.terminal_failure_index;
     let (invocation_results, requests, running_after) = calculate_invocation_results(
@@ -279,6 +281,7 @@ fn update_status_with_precomputed_regions(
         requests,
         deleted_regions,
         &new_entries,
+        &mut invocations_since_snapshot,
     );
     let (status, last_error_kind, current_retry_state, current_retry_at, overridden_retry_config) =
         calculate_latest_worker_status(
@@ -442,6 +445,9 @@ fn update_status_with_precomputed_regions(
 
     let revoked_cards = calculate_revoked_cards(last_known.revoked_cards, &new_entries);
 
+    let rpc_waiters =
+        calculate_rpc_waiters(last_known.rpc_waiters, &invocation_results, &new_entries);
+
     let (active_plugins, oplog_processor_checkpoints) = calculate_plugin_status(
         last_known.active_plugins,
         last_known.oplog_processor_checkpoints,
@@ -465,7 +471,14 @@ fn update_status_with_precomputed_regions(
         state_oplog_idx: new_entries
             .iter()
             .rev()
-            .find(|(_, entry)| !matches!(entry, OplogEntry::AgentInvocationSettled { .. }))
+            .find(|(_, entry)| {
+                !matches!(
+                    entry,
+                    OplogEntry::AgentInvocationSettled { .. }
+                        | OplogEntry::RpcWaiterRegistered { .. }
+                        | OplogEntry::RpcWaitersWoken { .. }
+                )
+            })
             .map(|(index, _)| *index)
             .unwrap_or(last_known.state_oplog_idx),
         status,
@@ -493,6 +506,7 @@ fn update_status_with_precomputed_regions(
         never_live,
         pending_durable_stream_cancellations,
         running: requests.running,
+        rpc_waiters,
         withdrawn_again: requests.withdrawn_again,
         component_revision,
         component_size,
@@ -509,6 +523,7 @@ fn update_status_with_precomputed_regions(
         authoritative_snapshot,
         last_automatic_snapshot,
         previous_usable_automatic_snapshot,
+        invocations_since_snapshot,
         agent_mode,
     })
 }

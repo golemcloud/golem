@@ -743,7 +743,7 @@ async fn finish_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
     Ok(())
 }
 
-fn custom_completion_delivery<Ctx: WorkerCtx>(
+pub fn custom_completion_delivery<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     start_index: OplogIndex,
     replay: Option<concurrent::ReplayDeliveryDisposition>,
@@ -908,6 +908,8 @@ async fn begin_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
             })?;
         let function_name = HostFunctionName::Custom(function_name);
         let function_type: DurableFunctionType = function_type.into();
+        ctx.state
+            .check_never_live_execution(&function_name.to_string())?;
         ctx.state.refuse_on_bootstrap_cursor(&function_name)?;
         if is_write_side_effect(&function_type) {
             DurableWorkerCtx::check_read_only_allows(

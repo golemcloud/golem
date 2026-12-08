@@ -15,18 +15,12 @@
 use crate::durable_host::authorization::targets::{
     RdbmsEngine, TargetError, rdbms_sql_analysis, rdbms_sql_execution, rdbms_target,
 };
-use crate::durable_host::concurrent::{
-    AccessClaimOptions, CallReplayOutcome, DurableCallSession, NotCancellable, ResolvedCall,
-    resolve_current_observational_owner,
-};
 use crate::durable_host::durability::{
     ClassifiedHostError, DurabilityHost, GuestTaskContext, HostFailureKind,
 };
 use crate::durable_host::keyvalue::environment_owner;
 use crate::durable_host::rdbms::serialized::RdbmsRequest;
-use crate::durable_host::{
-    DurableWorkerCtx, InternalRetryResult, LiveAuthorizationPermit, RemoteTransactionHandler,
-};
+use crate::durable_host::{DurableWorkerCtx, RemoteTransactionHandler};
 use crate::services::HasWorker;
 use crate::services::oplog::CommitLevel;
 use crate::services::rdbms::{DbResult, DbRow, RdbmsType};
@@ -34,6 +28,7 @@ use crate::services::rdbms::{RdbmsError, RdbmsService, RdbmsTransactionStatus, R
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
 use async_trait::async_trait;
+use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{
     ClassPermissionTarget, PermissionTarget, RdbmsResourcePattern, RdbmsVerb,
 };
@@ -54,9 +49,11 @@ use tokio::sync::OnceCell;
 use wasmtime::component::{Resource, ResourceTable};
 use wasmtime_wasi::IoView;
 
+mod access;
 mod drop;
 pub mod ignite;
 pub mod mysql;
+mod ops;
 pub mod postgres;
 pub mod serialized;
 pub mod types;
@@ -64,10 +61,16 @@ pub mod types;
 /// Close resident transaction protocols before discarding a trapped Store's resource table.
 /// This uses the guest Drop terminal, including its recorded outcome during replay; it
 /// does not promise that the database rolled the transaction back.
-pub(crate) async fn cleanup_trapped_transactions<Ctx: WorkerCtx>(
+pub async fn cleanup_trapped_transactions<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
 ) -> anyhow::Result<()> {
     use crate::services::rdbms::{ignite::IgniteType, mysql::MysqlType, postgres::PostgresType};
+
+    // A partially consumed native cursor owns the transaction connection mutex. No guest
+    // remains to release it after Store destruction, so discard cursors before finalization.
+    discard_trapped_streams::<Ctx, MysqlType>(ctx)?;
+    discard_trapped_streams::<Ctx, PostgresType>(ctx)?;
+    discard_trapped_streams::<Ctx, IgniteType>(ctx)?;
 
     drop::cleanup_pending::<Ctx, MysqlType>(ctx).await?;
     drop::cleanup_pending::<Ctx, PostgresType>(ctx).await?;
@@ -107,6 +110,21 @@ pub(crate) async fn cleanup_trapped_transactions<Ctx: WorkerCtx>(
     Ok(())
 }
 
+fn discard_trapped_streams<Ctx: WorkerCtx, T: RdbmsType + 'static>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+) -> anyhow::Result<()> {
+    let streams: Vec<_> = ctx
+        .table()
+        .iter_mut()
+        .filter_map(|(rep, entry)| entry.is::<RdbmsResultStreamEntry<T>>().then_some(rep))
+        .collect();
+    for rep in streams {
+        ctx.table()
+            .delete(Resource::<RdbmsResultStreamEntry<T>>::new_own(rep))?;
+    }
+    Ok(())
+}
+
 fn classify_rdbms_error(error: &RdbmsError) -> HostFailureKind {
     match error {
         RdbmsError::ConnectionFailure(_) => HostFailureKind::Transient,
@@ -134,15 +152,42 @@ fn rdbms_retry_properties<Ctx: WorkerCtx>(
 // Trait to map RdbmsType to the correct HostPayloadPair types for durability
 pub trait RdbmsDurabilityPairs {
     const ENGINE: RdbmsEngine;
-    type ConnBeginTransaction: DeniablePair<Req = HostRequestNoInput, Resp = HostResponseGolemRdbmsRowCount>;
-    type ConnExecute: DeniablePair<Req = HostRequestGolemRdbmsRequest, Resp = HostResponseGolemRdbmsRowCount>;
-    type ConnQuery: DeniablePair<Req = HostRequestGolemRdbmsRequest, Resp = HostResponseGolemRdbmsResult>;
-    type ConnQueryStream: DeniablePair<Req = HostRequestNoInput, Resp = HostResponseGolemRdbmsRequest>;
-    type TxnExecute: DeniablePair<Req = HostRequestGolemRdbmsRequest, Resp = HostResponseGolemRdbmsRowCount>;
-    type TxnQuery: DeniablePair<Req = HostRequestGolemRdbmsRequest, Resp = HostResponseGolemRdbmsResult>;
-    type TxnQueryStream: DeniablePair<Req = HostRequestNoInput, Resp = HostResponseGolemRdbmsRequest>;
-    type StreamGetColumns: HostPayloadPair<Req = HostRequestNoInput, Resp = HostResponseGolemRdbmsColumns>;
-    type StreamGetNext: HostPayloadPair<Req = HostRequestNoInput, Resp = HostResponseGolemRdbmsResultChunk>;
+    type ConnBeginTransaction: DeniablePair<Req = HostRequestNoInput, Resp = HostResponseGolemRdbmsRowCount>
+        + Send
+        + Sync
+        + 'static;
+    type ConnExecute: DeniablePair<Req = HostRequestGolemRdbmsRequest, Resp = HostResponseGolemRdbmsRowCount>
+        + Send
+        + Sync
+        + 'static;
+    type ConnQuery: DeniablePair<Req = HostRequestGolemRdbmsRequest, Resp = HostResponseGolemRdbmsResult>
+        + Send
+        + Sync
+        + 'static;
+    type ConnQueryStream: DeniablePair<Req = HostRequestNoInput, Resp = HostResponseGolemRdbmsRequest>
+        + Send
+        + Sync
+        + 'static;
+    type TxnExecute: DeniablePair<Req = HostRequestGolemRdbmsRequest, Resp = HostResponseGolemRdbmsRowCount>
+        + Send
+        + Sync
+        + 'static;
+    type TxnQuery: DeniablePair<Req = HostRequestGolemRdbmsRequest, Resp = HostResponseGolemRdbmsResult>
+        + Send
+        + Sync
+        + 'static;
+    type TxnQueryStream: DeniablePair<Req = HostRequestNoInput, Resp = HostResponseGolemRdbmsRequest>
+        + Send
+        + Sync
+        + 'static;
+    type StreamGetColumns: HostPayloadPair<Req = HostRequestNoInput, Resp = HostResponseGolemRdbmsColumns>
+        + Send
+        + Sync
+        + 'static;
+    type StreamGetNext: HostPayloadPair<Req = HostRequestNoInput, Resp = HostResponseGolemRdbmsResultChunk>
+        + Send
+        + Sync
+        + 'static;
 }
 
 const RDBMS_PERMISSION_DENIED: &str = "RDBMS permission denied";
@@ -190,23 +235,28 @@ async fn resolve_connection_database(
     }
 }
 
-async fn authorize_sql<Ctx, T>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
+/// The permission check of a statement, computed outside the Store. `owner` is the agent's
+/// environment owner, read in the guest import's first poll.
+async fn sql_admission<T>(
+    owner: EnvironmentOwnerPattern,
     pool_key: &RdbmsPoolKey,
     database_identity: &OnceCell<String>,
     statement: &str,
     params: &[T::DbValue],
-) -> anyhow::Result<Result<LiveAuthorizationPermit, String>>
+) -> access::Admission
 where
-    Ctx: WorkerCtx,
     T: RdbmsType + RdbmsDurabilityPairs + 'static,
 {
+    let worded = |denial: String| access::Admission {
+        targets: Err(denial),
+        describe_denial: Box::new(|denial| denial),
+    };
     let database = match connection_database(T::ENGINE, pool_key, database_identity).await {
-        Ok(database) => database,
+        Ok(database) => database.clone(),
         Err(error) => {
-            return Ok(Err(format!(
+            return worded(format!(
                 "{RDBMS_PERMISSION_DENIED}: cannot determine connection database: {error}"
-            )));
+            ));
         }
     };
     let schema = match T::ENGINE {
@@ -214,47 +264,63 @@ where
         RdbmsEngine::Postgres => "public",
         RdbmsEngine::Ignite => "PUBLIC",
     };
-    let targets = match rdbms_sql_analysis(
-        environment_owner(ctx),
-        T::ENGINE,
-        database,
-        schema,
-        statement,
-    )
-    .and_then(|analysis| {
-        analysis.validate_parameters(|index| is_builtin_text_parameter::<T>(params, index))?;
-        Ok(analysis.targets)
-    }) {
-        Ok(targets) => targets,
-        Err(TargetError::SqlNotStaticallyExtractable(reason)) => {
-            let target = PermissionTarget::Rdbms(ClassPermissionTarget {
+    match rdbms_sql_analysis(owner.clone(), T::ENGINE, &database, schema, statement).and_then(
+        |analysis| {
+            analysis.validate_parameters(|index| is_builtin_text_parameter::<T>(params, index))?;
+            Ok(analysis.targets)
+        },
+    ) {
+        Ok(targets) => access::Admission {
+            targets: Ok(targets),
+            describe_denial: Box::new(|error| format!("{RDBMS_PERMISSION_DENIED}: {error}")),
+        },
+        Err(TargetError::SqlNotStaticallyExtractable(reason)) => access::Admission {
+            targets: Ok(vec![PermissionTarget::Rdbms(ClassPermissionTarget {
                 verb: Some(RdbmsVerb::Unanalyzed),
-                owner: environment_owner(ctx),
+                owner,
                 resource: RdbmsResourcePattern::Database {
                     database: database.clone(),
                 },
-            });
-            return Ok(ctx
-                .authorize_live_permissions(&[target])
-                .await?
-                .map_err(|error| {
-                    format!(
-                        "{RDBMS_PERMISSION_DENIED}: cannot safely determine SQL targets: {reason}; \
-                         unsupported SQL requires an explicitly assigned rdbms unanalyzed grant \
-                         on database({database}): {error}"
-                    )
-                }));
-        }
-        Err(error) => {
-            return Ok(Err(format!(
-                "{RDBMS_PERMISSION_DENIED}: cannot safely determine SQL targets: {error}"
-            )));
-        }
+            })]),
+            describe_denial: Box::new(move |error| {
+                format!(
+                    "{RDBMS_PERMISSION_DENIED}: cannot safely determine SQL targets: {reason}; \
+                     unsupported SQL requires an explicitly assigned rdbms unanalyzed grant \
+                     on database({database}): {error}"
+                )
+            }),
+        },
+        Err(error) => worded(format!(
+            "{RDBMS_PERMISSION_DENIED}: cannot safely determine SQL targets: {error}"
+        )),
+    }
+}
+
+/// The permission check of a new transaction: query and mutate on the whole database.
+async fn transaction_admission<T>(
+    owner: EnvironmentOwnerPattern,
+    pool_key: &RdbmsPoolKey,
+    database_identity: &OnceCell<String>,
+) -> access::Admission
+where
+    T: RdbmsType + RdbmsDurabilityPairs + 'static,
+{
+    let targets = match connection_database(T::ENGINE, pool_key, database_identity).await {
+        Err(error) => Err(format!(
+            "{RDBMS_PERMISSION_DENIED}: cannot determine connection database: {error}"
+        )),
+        Ok(database) => [RdbmsVerb::Query, RdbmsVerb::Mutate]
+            .into_iter()
+            .map(|verb| rdbms_target(owner.clone(), verb, database, "*", "*"))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                format!("{RDBMS_PERMISSION_DENIED}: cannot construct database wildcard: {error}")
+            }),
     };
-    Ok(ctx
-        .authorize_live_permissions(&targets)
-        .await?
-        .map_err(|error| format!("{RDBMS_PERMISSION_DENIED}: {error}")))
+    access::Admission {
+        targets,
+        describe_denial: Box::new(|error| format!("{RDBMS_PERMISSION_DENIED}: {error}")),
+    }
 }
 
 // Use only for an admitted call, including repair of its recorded Start. A failed
@@ -277,639 +343,29 @@ fn is_builtin_text_parameter<T: RdbmsType>(params: &[T::DbValue], index: usize) 
         .is_some_and(T::is_builtin_text_parameter)
 }
 
-async fn authorize_transaction<Ctx, T>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    pool_key: &RdbmsPoolKey,
-    database_identity: &OnceCell<String>,
-) -> anyhow::Result<Result<LiveAuthorizationPermit, String>>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + RdbmsDurabilityPairs + 'static,
-{
-    let database = match connection_database(T::ENGINE, pool_key, database_identity).await {
-        Ok(database) => database,
-        Err(error) => {
-            return Ok(Err(format!(
-                "{RDBMS_PERMISSION_DENIED}: cannot determine connection database: {error}"
-            )));
-        }
-    };
-    let targets = [
-        rdbms_target(environment_owner(ctx), RdbmsVerb::Query, database, "*", "*"),
-        rdbms_target(
-            environment_owner(ctx),
-            RdbmsVerb::Mutate,
-            database,
-            "*",
-            "*",
-        ),
-    ]
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>();
-    let targets = match targets {
-        Ok(targets) => targets,
-        Err(error) => {
-            return Ok(Err(format!(
-                "{RDBMS_PERMISSION_DENIED}: cannot construct database wildcard: {error}"
-            )));
-        }
-    };
-    Ok(ctx
-        .authorize_live_permissions(&targets)
-        .await?
-        .map_err(|error| format!("{RDBMS_PERMISSION_DENIED}: {error}")))
-}
-
-/// A transaction request prepared up front (before its side effect): the pool key, the open
-/// transaction handle, and the converted parameters, or the error that prevented preparing it.
-type PreparedTransactionRequest<T> = Result<
-    (
-        RdbmsPoolKey,
-        Arc<dyn crate::services::rdbms::DbTransaction<T> + Send + Sync>,
-        Vec<<T as RdbmsType>::DbValue>,
-    ),
-    RdbmsError,
->;
-
-async fn open_db_connection<Ctx, T, E>(
+async fn open_db_connection<U, Ctx, T>(
+    accessor: &access::RdbmsAccessor<U, Ctx>,
     address: String,
-    ctx: &mut DurableWorkerCtx<Ctx>,
-) -> anyhow::Result<Result<Resource<RdbmsConnection<T>>, E>>
+) -> anyhow::Result<Result<Resource<RdbmsConnection<T>>, RdbmsError>>
 where
+    U: Send + 'static,
     Ctx: WorkerCtx,
     T: RdbmsType + 'static,
-    dyn RdbmsService: RdbmsTypeService<T>,
-    E: From<RdbmsError>,
 {
-    ctx.observe_function_call(T::durability_connection_interface(), "open");
-
     // Opening is deliberately parse-only. The service (and therefore a socket/pool/client) is
     // created after the first statement has been extracted and admitted. Transactions require an
     // admitted wildcard statement set at begin time; ordinary connections remain fully lazy.
-    let result = RdbmsPoolKey::from(&address).map_err(RdbmsError::ConnectionFailure);
-
-    match result {
-        Ok(key) => {
-            let entry = RdbmsConnection::new(key);
-            let resource = ctx.as_wasi_view().table().push(entry)?;
-            Ok(Ok(resource))
-        }
-        Err(error) => Ok(Err(error.into())),
-    }
-}
-
-async fn begin_db_transaction<Ctx, T, E>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsConnection<T>>,
-) -> anyhow::Result<Result<Resource<RdbmsTransactionEntry<T>>, E>>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + RdbmsDurabilityPairs + Send + Sync + 'static,
-    dyn RdbmsService: RdbmsTypeService<T>,
-    E: From<RdbmsError>,
-{
-    // Capture the custom durable invocation that observes the guest task before the first await,
-    // as every direct call does at its initiation.
-    let custom_invocation_context =
-        wasmtime::component::current_guest_task_context::<GuestTaskContext>()
-            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-    let observational_owner =
-        resolve_current_observational_owner(ctx, custom_invocation_context.as_deref())?;
-    let begun = DurableCallSession::<T::ConnBeginTransaction, NotCancellable>::begin(
-        ctx,
-        DurableFunctionType::ReadLocal,
-    )
-    .await?;
-    let (admission, pool_key, _authorization_permit) = match begun.resolve(ctx).await? {
-        ResolvedCall::Live(begun) => {
-            let pool_key = ctx
+    crate::durable_host::attribution::with_import_access(accessor, |mut access| {
+        let ctx = access.get();
+        ctx.observe_function_call(T::durability_connection_interface(), "open");
+        match RdbmsPoolKey::from(&address) {
+            Ok(key) => Ok(Ok(ctx
                 .as_wasi_view()
                 .table()
-                .get::<RdbmsConnection<T>>(entry)?
-                .pool_key
-                .clone();
-            let database_identity = ctx.table().get(entry)?.database_identity.clone();
-            match authorize_transaction::<Ctx, T>(ctx, &pool_key, &database_identity).await? {
-                Ok(permit) => {
-                    let admission = begun
-                        .start_live(ctx, HostRequestNoInput {})
-                        .await?
-                        .complete(ctx, HostResponseGolemRdbmsRowCount { result: Ok(0) })
-                        .await?;
-                    (admission, Some(pool_key), Some(permit))
-                }
-                Err(denial) => (
-                    begun
-                        .start_live_denied(ctx, HostRequestNoInput {}, denial)
-                        .await?,
-                    Some(pool_key),
-                    None,
-                ),
-            }
+                .push(RdbmsConnection::new(key))?)),
+            Err(error) => Ok(Err(RdbmsError::ConnectionFailure(error))),
         }
-        ResolvedCall::Replay(handle) => {
-            let admission = match handle.replay(ctx).await? {
-                CallReplayOutcome::Replayed(response) => response,
-                CallReplayOutcome::Incomplete(live) => {
-                    live.complete(ctx, HostResponseGolemRdbmsRowCount { result: Ok(0) })
-                        .await?
-                }
-            };
-            (admission, None, None)
-        }
-    };
-    if let Err(error) = admission.result {
-        return Ok(Err(RdbmsError::from(error).into()));
-    }
-    let pool_key = match pool_key {
-        Some(pool_key) => pool_key,
-        None => ctx
-            .as_wasi_view()
-            .table()
-            .get::<RdbmsConnection<T>>(entry)?
-            .pool_key
-            .clone(),
-    };
-
-    let result = ctx
-        .begin_transaction_function(
-            observational_owner,
-            RdbmsRemoteTransactionHandler::<T>::new(
-                pool_key.clone(),
-                ctx.state.owned_agent_id.agent_id,
-                ctx.state.rdbms_service.clone(),
-            ),
-        )
-        .await;
-
-    match result {
-        Ok((begin_oplog_idx, transaction_state)) => {
-            if matches!(transaction_state, RdbmsTransactionState::Open(_)) {
-                ctx.as_wasi_view()
-                    .table()
-                    .get_mut::<RdbmsConnection<T>>(entry)?
-                    .initialized = true;
-            }
-            let persisted = !ctx.state.durability_is_suppressed();
-            let mut entry = ctx.table().get(entry)?.new_transaction(
-                transaction_state,
-                begin_oplog_idx,
-                persisted,
-            );
-            drop::detach_recorded_drop(ctx, &mut entry).await?;
-            let resource = ctx.as_wasi_view().table().push(entry)?;
-            ctx.table().get_mut(&resource)?.resource_rep = Some(resource.rep());
-            Ok(Ok(resource))
-        }
-        Err(error) => match error.downcast::<RdbmsError>() {
-            Ok(error) => Ok(Err(error.into())),
-            Err(error) => Err(error),
-        },
-    }
-}
-
-async fn db_connection_durable_execute<Ctx, T, P, E>(
-    statement: String,
-    params: Vec<P>,
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsConnection<T>>,
-) -> anyhow::Result<Result<u64, E>>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + RdbmsDurabilityPairs + 'static,
-    dyn RdbmsService: RdbmsTypeService<T>,
-    T::DbValue: FromRdbmsValue<P>,
-    E: From<RdbmsError>,
-{
-    let agent_id = ctx.state.owned_agent_id.agent_id;
-    let pool_key = ctx
-        .as_wasi_view()
-        .table()
-        .get::<RdbmsConnection<T>>(entry)
-        .map(|v| v.pool_key.clone());
-
-    // The recorded request payload (pool key + statement + parameters) is derived from live,
-    // side-effect-free inputs (`to_db_values` only reads the resource table), so it is computed
-    // up front for the eager host-call `Start`. The actual SQL execution happens only on the live
-    // / incomplete-replay completion path below.
-    let prepared: Result<(RdbmsPoolKey, Vec<T::DbValue>), RdbmsError> = match pool_key {
-        Ok(pool_key) => match to_db_values::<T, P>(params, ctx.as_wasi_view().table()) {
-            Ok(db_params) => Ok((pool_key, db_params)),
-            Err(error) => Err(RdbmsError::QueryParameterFailure(error)),
-        },
-        Err(error) => Err(RdbmsError::other_response_failure(error)),
-    };
-
-    let begun = DurableCallSession::<T::ConnExecute, NotCancellable>::begin(
-        ctx,
-        DurableFunctionType::WriteRemote,
-    )
-    .await?;
-
-    let result = 'result: {
-        let (mut handle, _authorization_permit) = match begun.resolve(ctx).await? {
-            ResolvedCall::Live(begun) => {
-                let request = HostRequestGolemRdbmsRequest {
-                    request: prepared.as_ref().ok().map(|(pool_key, db_params)| {
-                        RdbmsRequest::<T>::new(
-                            pool_key.clone(),
-                            statement.clone(),
-                            db_params.clone(),
-                            None,
-                        )
-                        .into()
-                    }),
-                };
-                let permit = match prepared.as_ref() {
-                    Ok((pool_key, db_params)) => {
-                        let database_identity = ctx.table().get(entry)?.database_identity.clone();
-                        match authorize_sql::<Ctx, T>(
-                            ctx,
-                            pool_key,
-                            &database_identity,
-                            &statement,
-                            db_params,
-                        )
-                        .await?
-                        {
-                            Ok(permit) => Some(permit),
-                            Err(denial) => {
-                                break 'result begun
-                                    .start_live_denied(ctx, request, denial)
-                                    .await?;
-                            }
-                        }
-                    }
-                    Err(_) => None,
-                };
-                (begun.start_live(ctx, request).await?, permit)
-            }
-            ResolvedCall::Replay(handle) => match handle.replay(ctx).await? {
-                CallReplayOutcome::Replayed(replayed) => break 'result replayed,
-                CallReplayOutcome::Incomplete(live) => (live, None),
-            },
-        };
-
-        let result = match &prepared {
-            Ok((pool_key, db_params)) => {
-                let connection = ctx
-                    .state
-                    .rdbms_service
-                    .rdbms_type_service()
-                    .create(pool_key.address.as_str(), &agent_id)
-                    .await;
-                match connection {
-                    Err(error) => Err(error),
-                    Ok(_) => {
-                        ctx.as_wasi_view()
-                            .table()
-                            .get_mut::<RdbmsConnection<T>>(entry)?
-                            .initialized = true;
-                        let properties = rdbms_retry_properties(ctx, "execute", pool_key);
-                        loop {
-                            let result = ctx
-                                .state
-                                .rdbms_service
-                                .deref()
-                                .rdbms_type_service()
-                                .execute(
-                                    pool_key,
-                                    &agent_id,
-                                    &execution_statement::<T>(T::ENGINE, &statement, db_params),
-                                    db_params.clone(),
-                                )
-                                .await;
-                            match handle
-                                .try_trigger_retry_or_loop_with_properties(
-                                    ctx,
-                                    &result,
-                                    classify_rdbms_error,
-                                    properties.clone(),
-                                )
-                                .await?
-                            {
-                                InternalRetryResult::Persist => break result,
-                                InternalRetryResult::RetryInternally => continue,
-                            }
-                        }
-                    }
-                }
-            }
-            Err(error) => Err(error.clone()),
-        };
-
-        let result = result.map_err(|e| e.into());
-        handle
-            .complete(ctx, HostResponseGolemRdbmsRowCount { result })
-            .await?
-    };
-
-    Ok(result.result.map_err(|e| RdbmsError::from(e).into()))
-}
-
-async fn db_connection_durable_query<Ctx, T, P, R, E>(
-    statement: String,
-    params: Vec<P>,
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsConnection<T>>,
-) -> anyhow::Result<Result<R, E>>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + RdbmsDurabilityPairs + 'static,
-    dyn RdbmsService: RdbmsTypeService<T>,
-    T::DbValue: FromRdbmsValue<P>,
-    R: FromRdbmsValue<crate::services::rdbms::DbResult<T>>,
-    E: From<RdbmsError>,
-{
-    let agent_id = ctx.state.owned_agent_id.agent_id;
-    let pool_key = ctx
-        .as_wasi_view()
-        .table()
-        .get::<RdbmsConnection<T>>(entry)
-        .map(|v| v.pool_key.clone());
-
-    // See `db_connection_durable_execute`: the request payload is derived from side-effect-free
-    // live inputs, so it is computed up front for the eager host-call `Start`; the query itself
-    // runs only on the live / incomplete-replay completion path below.
-    let prepared: Result<(RdbmsPoolKey, Vec<T::DbValue>), RdbmsError> = match pool_key {
-        Ok(pool_key) => match to_db_values::<T, P>(params, ctx.as_wasi_view().table()) {
-            Ok(db_params) => Ok((pool_key, db_params)),
-            Err(error) => Err(RdbmsError::QueryParameterFailure(error)),
-        },
-        Err(error) => Err(RdbmsError::other_response_failure(error)),
-    };
-
-    let begun = DurableCallSession::<T::ConnQuery, NotCancellable>::begin(
-        ctx,
-        DurableFunctionType::WriteRemote,
-    )
-    .await?;
-
-    let result = 'result: {
-        let (mut handle, _authorization_permit) = match begun.resolve(ctx).await? {
-            ResolvedCall::Live(begun) => {
-                let request = HostRequestGolemRdbmsRequest {
-                    request: prepared.as_ref().ok().map(|(pool_key, db_params)| {
-                        RdbmsRequest::<T>::new(
-                            pool_key.clone(),
-                            statement.clone(),
-                            db_params.clone(),
-                            None,
-                        )
-                        .into()
-                    }),
-                };
-                let permit = match prepared.as_ref() {
-                    Ok((pool_key, db_params)) => {
-                        let database_identity = ctx.table().get(entry)?.database_identity.clone();
-                        match authorize_sql::<Ctx, T>(
-                            ctx,
-                            pool_key,
-                            &database_identity,
-                            &statement,
-                            db_params,
-                        )
-                        .await?
-                        {
-                            Ok(permit) => Some(permit),
-                            Err(denial) => {
-                                break 'result begun
-                                    .start_live_denied(ctx, request, denial)
-                                    .await?;
-                            }
-                        }
-                    }
-                    Err(_) => None,
-                };
-                (begun.start_live(ctx, request).await?, permit)
-            }
-            ResolvedCall::Replay(handle) => match handle.replay(ctx).await? {
-                CallReplayOutcome::Replayed(replayed) => break 'result replayed,
-                CallReplayOutcome::Incomplete(live) => (live, None),
-            },
-        };
-
-        let result = match &prepared {
-            Ok((pool_key, db_params)) => {
-                let connection = ctx
-                    .state
-                    .rdbms_service
-                    .rdbms_type_service()
-                    .create(pool_key.address.as_str(), &agent_id)
-                    .await;
-                match connection {
-                    Err(error) => Err(error),
-                    Ok(_) => {
-                        ctx.as_wasi_view()
-                            .table()
-                            .get_mut::<RdbmsConnection<T>>(entry)?
-                            .initialized = true;
-                        let properties = rdbms_retry_properties(ctx, "query", pool_key);
-                        loop {
-                            let result = ctx
-                                .state
-                                .rdbms_service
-                                .deref()
-                                .rdbms_type_service()
-                                .query(
-                                    pool_key,
-                                    &agent_id,
-                                    &execution_statement::<T>(T::ENGINE, &statement, db_params),
-                                    db_params.clone(),
-                                )
-                                .await;
-                            match handle
-                                .try_trigger_retry_or_loop_with_properties(
-                                    ctx,
-                                    &result,
-                                    classify_rdbms_error,
-                                    properties.clone(),
-                                )
-                                .await?
-                            {
-                                InternalRetryResult::Persist => break result,
-                                InternalRetryResult::RetryInternally => continue,
-                            }
-                        }
-                    }
-                }
-            }
-            Err(error) => Err(error.clone()),
-        };
-
-        let result = result.map(|result| result.into()).map_err(|e| e.into());
-        handle
-            .complete(ctx, HostResponseGolemRdbmsResult { result })
-            .await?
-    };
-
-    match result.result {
-        Ok(result) => {
-            let result: DbResult<T> = result
-                .try_into()
-                .map_err(|err| anyhow!("Invalid payload: {err}"))?;
-            let result = FromRdbmsValue::from(result, ctx.as_wasi_view().table())
-                .map_err(|e| RdbmsError::QueryResponseFailure(e).into());
-            Ok(result)
-        }
-        Err(error) => Ok(Err(RdbmsError::from(error).into())),
-    }
-}
-
-async fn db_connection_durable_query_stream<Ctx, T, P, E>(
-    statement: String,
-    params: Vec<P>,
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsConnection<T>>,
-) -> anyhow::Result<Result<Resource<RdbmsResultStreamEntry<T>>, E>>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + RdbmsDurabilityPairs + 'static,
-    dyn RdbmsService: RdbmsTypeService<T>,
-    T::DbValue: FromRdbmsValue<P>,
-    E: From<RdbmsError>,
-{
-    let prepared = db_connection_query_stream(statement.clone(), params, ctx, entry);
-    let mut authorization = None;
-    let mut handle =
-        DurableCallSession::<T::ConnQueryStream, NotCancellable>::start_with_options_and_authorize(
-            ctx,
-            HostRequestNoInput {},
-            DurableFunctionType::WriteRemote,
-            AccessClaimOptions {
-                incomplete_repair_authorized_by_scope: true,
-                ..Default::default()
-            },
-            async |ctx| {
-                authorization = match prepared.as_ref() {
-                    Ok(request) => {
-                        let database_identity = ctx.table().get(entry)?.database_identity.clone();
-                        Some(
-                            authorize_sql::<Ctx, T>(
-                                ctx,
-                                &request.pool_key,
-                                &database_identity,
-                                &statement,
-                                &request.params,
-                            )
-                            .await?,
-                        )
-                    }
-                    Err(_) => None,
-                };
-                Ok::<_, anyhow::Error>(
-                    authorization
-                        .as_ref()
-                        .and_then(|result| result.as_ref().err())
-                        .cloned(),
-                )
-            },
-        )
-        .await?;
-    let begin_index = handle.start_index();
-    let reconstructed = !handle.is_live();
-    if handle.is_live()
-        && handle.is_persisted()
-        && let Err(error) = ctx
-            .public_state
-            .worker()
-            .commit_oplog_and_update_state(CommitLevel::Always)
-            .await
-    {
-        handle.abandon_for_trap();
-        return Err(error.into());
-    }
-
-    let result = 'result: {
-        if !handle.is_live() {
-            break 'result handle
-                .replay_or_persist_failure(
-                    ctx,
-                    HostResponseGolemRdbmsRequest {
-                        request: Err(rdbms_stream_lost().into()),
-                    },
-                )
-                .await?;
-        }
-
-        if let Some(Err(error)) = authorization {
-            break 'result handle
-                .complete(
-                    ctx,
-                    HostResponseGolemRdbmsRequest {
-                        request: Err(RdbmsError::QueryExecutionFailure(error).into()),
-                    },
-                )
-                .await?;
-        }
-
-        let result = match &prepared {
-            Ok(request) => match <dyn RdbmsService as RdbmsTypeService<T>>::rdbms_type_service(
-                ctx.state.rdbms_service.deref(),
-            )
-            .create(
-                request.pool_key.address.as_str(),
-                &ctx.state.owned_agent_id.agent_id,
-            )
-            .await
-            {
-                Ok(_) => {
-                    ctx.as_wasi_view()
-                        .table()
-                        .get_mut::<RdbmsConnection<T>>(entry)?
-                        .initialized = true;
-                    Ok(request.clone())
-                }
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error.clone()),
-        };
-        let pool_key_for_props = result
-            .as_ref()
-            .map(|r| r.pool_key.clone())
-            .ok()
-            .or_else(|| {
-                prepared
-                    .as_ref()
-                    .ok()
-                    .map(|request| request.pool_key.clone())
-            });
-        if let Some(pool_key) = pool_key_for_props.as_ref() {
-            let properties = rdbms_retry_properties(ctx, "query-stream", pool_key);
-            handle
-                .try_trigger_retry_with_properties(ctx, &result, classify_rdbms_error, properties)
-                .await?;
-        } else {
-            handle
-                .try_trigger_retry(ctx, &result, classify_rdbms_error)
-                .await?;
-        }
-
-        let result = result.map(|request| request.into()).map_err(|e| e.into());
-        handle
-            .complete(ctx, HostResponseGolemRdbmsRequest { request: result })
-            .await?
-    };
-    match result.request {
-        Ok(request) => {
-            let entry = RdbmsResultStreamEntry::new(
-                request
-                    .try_into()
-                    .map_err(|err| anyhow!("Invalid payload: {err}"))?,
-                if reconstructed {
-                    RdbmsResultStreamState::Lost
-                } else {
-                    RdbmsResultStreamState::New
-                },
-                None,
-                begin_index,
-                T::ENGINE,
-            );
-            let resource = ctx.as_wasi_view().table().push(entry)?;
-            Ok(Ok(resource))
-        }
-        Err(error) => Ok(Err(RdbmsError::from(error).into())),
-    }
+    })
 }
 
 async fn db_connection_drop<Ctx, T>(
@@ -927,7 +383,14 @@ where
         .as_wasi_view()
         .table()
         .get::<RdbmsConnection<T>>(&entry)
-        .map(|connection| (connection.pool_key.clone(), connection.initialized))?;
+        .map(|connection| {
+            (
+                connection.pool_key.clone(),
+                connection
+                    .initialized
+                    .load(std::sync::atomic::Ordering::Acquire),
+            )
+        })?;
 
     if initialized {
         let _ = ctx
@@ -942,197 +405,6 @@ where
         .table()
         .delete::<RdbmsConnection<T>>(entry)?;
     Ok(())
-}
-
-async fn db_result_stream_durable_get_columns<Ctx, T, R, E>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsResultStreamEntry<T>>,
-) -> anyhow::Result<Result<Vec<R>, E>>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + RdbmsDurabilityPairs + 'static,
-    dyn RdbmsService: RdbmsTypeService<T>,
-    R: FromRdbmsValue<T::DbColumn>,
-    E: From<RdbmsError>,
-{
-    let begin_oplog_idx = ctx.table().get(entry)?.begin_index;
-
-    let mut handle = DurableCallSession::<T::StreamGetColumns, NotCancellable>::start_with_options(
-        ctx,
-        HostRequestNoInput {},
-        DurableFunctionType::WriteRemote,
-        AccessClaimOptions {
-            parent_start_index: Some(begin_oplog_idx),
-            incomplete_repair_authorized_by_scope: true,
-            ..Default::default()
-        },
-    )
-    .await?;
-
-    let result = 'result: {
-        if !handle.is_live() {
-            break 'result handle
-                .replay_or_persist_failure(
-                    ctx,
-                    HostResponseGolemRdbmsColumns {
-                        result: Err(rdbms_stream_lost().into()),
-                    },
-                )
-                .await?;
-        }
-
-        let pool_key = ctx
-            .as_wasi_view()
-            .table()
-            .get::<RdbmsResultStreamEntry<T>>(entry)
-            .map(|v| v.request.pool_key.clone());
-        let query_stream = get_db_query_stream(ctx, entry).await;
-        let result = match query_stream {
-            Ok(query_stream) => query_stream.deref().get_columns().await,
-            Err(error) => Err(error),
-        };
-        if is_db_query_stream_in_transaction(ctx, entry)?
-            || matches!(ctx.table().get(entry)?.state, RdbmsResultStreamState::Lost)
-        {
-            // Transaction children cannot retry independently; lost cursors cannot resume.
-        } else if let Ok(pool_key) = pool_key.as_ref() {
-            let properties = rdbms_retry_properties(ctx, "stream-get-columns", pool_key);
-            handle
-                .try_trigger_retry_with_properties(ctx, &result, classify_rdbms_error, properties)
-                .await?;
-        } else {
-            handle
-                .try_trigger_retry(ctx, &result, classify_rdbms_error)
-                .await?;
-        }
-
-        let result = result
-            .map(|columns| columns.into_iter().map(|c| c.into()).collect())
-            .map_err(|err| err.into());
-        handle
-            .complete(ctx, HostResponseGolemRdbmsColumns { result })
-            .await?
-    };
-
-    match result.result {
-        Ok(columns) => {
-            let columns = columns
-                .into_iter()
-                .map(|c| c.try_into())
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| anyhow!("Invalid payload: {err}"))?;
-            let result = columns
-                .into_iter()
-                .map(|r| FromRdbmsValue::from(r, ctx.as_wasi_view().table()))
-                .collect::<Result<Vec<R>, String>>()
-                .map_err(|e| anyhow!(RdbmsError::QueryResponseFailure(e)))?;
-            Ok(Ok(result))
-        }
-        Err(error) => Ok(Err(RdbmsError::from(error).into())),
-    }
-}
-
-async fn db_result_stream_durable_get_next<Ctx, T, R, E>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsResultStreamEntry<T>>,
-) -> anyhow::Result<Result<Option<Vec<R>>, E>>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + RdbmsDurabilityPairs + 'static,
-    dyn RdbmsService: RdbmsTypeService<T>,
-    R: FromRdbmsValue<crate::services::rdbms::DbRow<T::DbValue>>,
-    E: From<RdbmsError>,
-{
-    let begin_oplog_idx = ctx.table().get(entry)?.begin_index;
-
-    let mut handle = DurableCallSession::<T::StreamGetNext, NotCancellable>::start_with_options(
-        ctx,
-        HostRequestNoInput {},
-        DurableFunctionType::WriteRemote,
-        AccessClaimOptions {
-            parent_start_index: Some(begin_oplog_idx),
-            incomplete_repair_authorized_by_scope: true,
-            ..Default::default()
-        },
-    )
-    .await?;
-
-    let result = 'result: {
-        if !handle.is_live() {
-            break 'result handle
-                .replay_or_persist_failure(
-                    ctx,
-                    HostResponseGolemRdbmsResultChunk {
-                        result: Err(rdbms_stream_lost().into()),
-                    },
-                )
-                .await?;
-        }
-
-        let pool_key = ctx
-            .as_wasi_view()
-            .table()
-            .get::<RdbmsResultStreamEntry<T>>(entry)
-            .map(|v| v.request.pool_key.clone());
-        let query_stream = get_db_query_stream(ctx, entry).await;
-        let result = match query_stream {
-            Ok(query_stream) => query_stream.deref().get_next().await,
-            Err(error) => Err(error),
-        };
-        if is_db_query_stream_in_transaction(ctx, entry)?
-            || matches!(ctx.table().get(entry)?.state, RdbmsResultStreamState::Lost)
-        {
-            // Transaction children cannot retry independently; lost cursors cannot resume.
-        } else if let Ok(pool_key) = pool_key.as_ref() {
-            let properties = rdbms_retry_properties(ctx, "stream-get-next", pool_key);
-            handle
-                .try_trigger_retry_with_properties(ctx, &result, classify_rdbms_error, properties)
-                .await?;
-        } else {
-            handle
-                .try_trigger_retry(ctx, &result, classify_rdbms_error)
-                .await?;
-        }
-
-        let result = result
-            .map(|chunk| {
-                chunk.map(|rows| {
-                    rows.into_iter()
-                        .map(|row| row.values.into_iter().map(|v| v.into()).collect())
-                        .collect()
-                })
-            })
-            .map_err(|err| err.into());
-        handle
-            .complete(ctx, HostResponseGolemRdbmsResultChunk { result })
-            .await?
-    };
-
-    match result.result {
-        Ok(rows) => {
-            let rows = match rows {
-                Some(rows) => {
-                    let result = rows
-                        .into_iter()
-                        .map(|serialized_values| {
-                            let row = DbRow {
-                                values: serialized_values
-                                    .into_iter()
-                                    .map(|v| v.try_into())
-                                    .collect::<Result<Vec<_>, _>>()?,
-                            };
-                            FromRdbmsValue::from(row, ctx.as_wasi_view().table())
-                        })
-                        .collect::<Result<Vec<R>, String>>()
-                        .map_err(|e| anyhow!(RdbmsError::QueryResponseFailure(e)))?;
-                    Some(result)
-                }
-                None => None,
-            };
-            Ok(Ok(rows))
-        }
-        Err(error) => Ok(Err(RdbmsError::from(error).into())),
-    }
 }
 
 async fn db_result_stream_drop<Ctx, T>(
@@ -1152,389 +424,6 @@ where
     Ok(())
 }
 
-async fn db_transaction_durable_query<Ctx, T, P, R, E>(
-    statement: String,
-    params: Vec<P>,
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsTransactionEntry<T>>,
-) -> anyhow::Result<Result<R, E>>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + RdbmsDurabilityPairs + 'static,
-    dyn RdbmsService: RdbmsTypeService<T>,
-    T::DbValue: FromRdbmsValue<P>,
-    R: FromRdbmsValue<crate::services::rdbms::DbResult<T>>,
-    E: From<RdbmsError>,
-{
-    let begin_oplog_idx = ctx.table().get(entry)?.begin_index;
-
-    let db_params = to_db_values::<T, P>(params, ctx.as_wasi_view().table());
-    let tx = ctx.table().get(entry)?;
-    let request = HostRequestGolemRdbmsRequest {
-        request: db_params.as_ref().ok().map(|params| {
-            RdbmsRequest::<T>::new(
-                tx.pool_key.clone(),
-                statement.clone(),
-                params.clone(),
-                Some(tx.transaction_id()),
-            )
-            .into()
-        }),
-    };
-    let prepared: PreparedTransactionRequest<T> = match db_params {
-        Ok(db_params) => match get_db_transaction(ctx, entry) {
-            Ok((pool_key, transaction)) => Ok((pool_key, transaction, db_params)),
-            Err(error) => Err(error),
-        },
-        Err(error) => Err(RdbmsError::QueryParameterFailure(error)),
-    };
-
-    let mut authorization = None;
-    let handle =
-        DurableCallSession::<T::TxnQuery, NotCancellable>::start_with_options_and_authorize(
-            ctx,
-            request,
-            DurableFunctionType::WriteRemote,
-            AccessClaimOptions {
-                parent_start_index: Some(begin_oplog_idx),
-                incomplete_repair_authorized_by_scope: true,
-                ..Default::default()
-            },
-            async |ctx| {
-                let pool_key = ctx.table().get(entry)?.pool_key.clone();
-                let database_identity = ctx.table().get(entry)?.database_identity.clone();
-                authorization = Some(
-                    authorize_sql::<Ctx, T>(
-                        ctx,
-                        &pool_key,
-                        &database_identity,
-                        &statement,
-                        prepared
-                            .as_ref()
-                            .map(|(_, _, params)| params.as_slice())
-                            .unwrap_or_default(),
-                    )
-                    .await?,
-                );
-                Ok::<_, anyhow::Error>(
-                    authorization
-                        .as_ref()
-                        .and_then(|result| result.as_ref().err())
-                        .cloned(),
-                )
-            },
-        )
-        .await?;
-
-    let result = 'result: {
-        if !handle.is_live() {
-            break 'result handle
-                .replay_or_persist_failure(
-                    ctx,
-                    HostResponseGolemRdbmsResult {
-                        result: Err(rdbms_transaction_lost().into()),
-                    },
-                )
-                .await?;
-        }
-
-        if let Some(Err(error)) = authorization {
-            break 'result handle
-                .complete(
-                    ctx,
-                    HostResponseGolemRdbmsResult {
-                        result: Err(RdbmsError::QueryExecutionFailure(error).into()),
-                    },
-                )
-                .await?;
-        }
-
-        let result = match &prepared {
-            Ok((_pool_key, transaction, db_params)) => {
-                transaction
-                    .query(
-                        &execution_statement::<T>(T::ENGINE, &statement, db_params),
-                        db_params.clone(),
-                    )
-                    .await
-            }
-            Err(error) => Err(error.clone()),
-        };
-        // Statements belong to this transaction; retrying them independently can repeat effects.
-        let result = result.map(|result| result.into()).map_err(|err| err.into());
-        handle
-            .complete(ctx, HostResponseGolemRdbmsResult { result })
-            .await?
-    };
-
-    match result.result {
-        Ok(result) => {
-            let result = result
-                .try_into()
-                .map_err(|err| anyhow!("Invalid payload: {err}"))?;
-            let result = FromRdbmsValue::from(result, ctx.as_wasi_view().table())
-                .map_err(|e| RdbmsError::QueryResponseFailure(e).into());
-            Ok(result)
-        }
-        Err(error) => Ok(Err(RdbmsError::from(error).into())),
-    }
-}
-
-async fn db_transaction_durable_execute<Ctx, T, P, E>(
-    statement: String,
-    params: Vec<P>,
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsTransactionEntry<T>>,
-) -> anyhow::Result<Result<u64, E>>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + RdbmsDurabilityPairs + 'static,
-    dyn RdbmsService: RdbmsTypeService<T>,
-    T::DbValue: FromRdbmsValue<P>,
-    E: From<RdbmsError>,
-{
-    let begin_oplog_idx = ctx.table().get(entry)?.begin_index;
-
-    let db_params = to_db_values::<T, P>(params, ctx.as_wasi_view().table());
-    let tx = ctx.table().get(entry)?;
-    let request = HostRequestGolemRdbmsRequest {
-        request: db_params.as_ref().ok().map(|params| {
-            RdbmsRequest::<T>::new(
-                tx.pool_key.clone(),
-                statement.clone(),
-                params.clone(),
-                Some(tx.transaction_id()),
-            )
-            .into()
-        }),
-    };
-    let prepared: PreparedTransactionRequest<T> = match db_params {
-        Ok(db_params) => match get_db_transaction(ctx, entry) {
-            Ok((pool_key, transaction)) => Ok((pool_key, transaction, db_params)),
-            Err(error) => Err(error),
-        },
-        Err(error) => Err(RdbmsError::QueryParameterFailure(error)),
-    };
-
-    let mut authorization = None;
-    let handle =
-        DurableCallSession::<T::TxnExecute, NotCancellable>::start_with_options_and_authorize(
-            ctx,
-            request,
-            DurableFunctionType::WriteRemote,
-            AccessClaimOptions {
-                parent_start_index: Some(begin_oplog_idx),
-                incomplete_repair_authorized_by_scope: true,
-                ..Default::default()
-            },
-            async |ctx| {
-                let pool_key = ctx.table().get(entry)?.pool_key.clone();
-                let database_identity = ctx.table().get(entry)?.database_identity.clone();
-                authorization = Some(
-                    authorize_sql::<Ctx, T>(
-                        ctx,
-                        &pool_key,
-                        &database_identity,
-                        &statement,
-                        prepared
-                            .as_ref()
-                            .map(|(_, _, params)| params.as_slice())
-                            .unwrap_or_default(),
-                    )
-                    .await?,
-                );
-                Ok::<_, anyhow::Error>(
-                    authorization
-                        .as_ref()
-                        .and_then(|result| result.as_ref().err())
-                        .cloned(),
-                )
-            },
-        )
-        .await?;
-
-    let result = 'result: {
-        if !handle.is_live() {
-            break 'result handle
-                .replay_or_persist_failure(
-                    ctx,
-                    HostResponseGolemRdbmsRowCount {
-                        result: Err(rdbms_transaction_lost().into()),
-                    },
-                )
-                .await?;
-        }
-
-        if let Some(Err(error)) = authorization {
-            break 'result handle
-                .complete(
-                    ctx,
-                    HostResponseGolemRdbmsRowCount {
-                        result: Err(RdbmsError::QueryExecutionFailure(error).into()),
-                    },
-                )
-                .await?;
-        }
-
-        let result = match &prepared {
-            Ok((_pool_key, transaction, db_params)) => {
-                transaction
-                    .execute(
-                        &execution_statement::<T>(T::ENGINE, &statement, db_params),
-                        db_params.clone(),
-                    )
-                    .await
-            }
-            Err(error) => Err(error.clone()),
-        };
-        let result = result.map_err(|e| e.into());
-        handle
-            .complete(ctx, HostResponseGolemRdbmsRowCount { result })
-            .await?
-    };
-
-    Ok(result.result.map_err(|e| RdbmsError::from(e).into()))
-}
-
-async fn db_transaction_durable_query_stream<Ctx, T, P, E>(
-    statement: String,
-    params: Vec<P>,
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsTransactionEntry<T>>,
-) -> anyhow::Result<Result<Resource<RdbmsResultStreamEntry<T>>, E>>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + RdbmsDurabilityPairs + 'static,
-    T::DbValue: FromRdbmsValue<P>,
-    E: From<RdbmsError>,
-{
-    let entry_rep = entry.rep();
-    let begin_oplog_idx = ctx.table().get(entry)?.begin_index;
-    let prepared = db_transaction_query_stream(statement.clone(), params, ctx, entry);
-    let mut authorization = None;
-    let handle =
-        DurableCallSession::<T::TxnQueryStream, NotCancellable>::start_with_options_and_authorize(
-            ctx,
-            HostRequestNoInput {},
-            DurableFunctionType::WriteRemote,
-            AccessClaimOptions {
-                parent_start_index: Some(begin_oplog_idx),
-                incomplete_repair_authorized_by_scope: true,
-                ..Default::default()
-            },
-            async |ctx| {
-                authorization = match prepared.as_ref() {
-                    Ok(request) => {
-                        let database_identity = ctx.table().get(entry)?.database_identity.clone();
-                        Some(
-                            authorize_sql::<Ctx, T>(
-                                ctx,
-                                &request.pool_key,
-                                &database_identity,
-                                &statement,
-                                &request.params,
-                            )
-                            .await?,
-                        )
-                    }
-                    Err(_) => None,
-                };
-                Ok::<_, anyhow::Error>(
-                    authorization
-                        .as_ref()
-                        .and_then(|result| result.as_ref().err())
-                        .cloned(),
-                )
-            },
-        )
-        .await?;
-    let stream_parent = handle.start_index();
-    let reconstructed = !handle.is_live();
-
-    let result = 'result: {
-        if !handle.is_live() {
-            break 'result handle
-                .replay_or_persist_failure(
-                    ctx,
-                    HostResponseGolemRdbmsRequest {
-                        request: Err(rdbms_transaction_lost().into()),
-                    },
-                )
-                .await?;
-        }
-
-        if let Some(Err(error)) = authorization {
-            break 'result handle
-                .complete(
-                    ctx,
-                    HostResponseGolemRdbmsRequest {
-                        request: Err(RdbmsError::QueryExecutionFailure(error).into()),
-                    },
-                )
-                .await?;
-        }
-
-        let result = if matches!(
-            ctx.table().get(entry)?.state,
-            RdbmsTransactionState::Reconstructed(_)
-        ) {
-            Err(rdbms_transaction_lost())
-        } else {
-            prepared.clone()
-        };
-        let result = result.map(|request| request.into()).map_err(|e| e.into());
-        handle
-            .complete(ctx, HostResponseGolemRdbmsRequest { request: result })
-            .await?
-    };
-    match result.request {
-        Ok(request) => {
-            let entry = RdbmsResultStreamEntry::new(
-                request
-                    .try_into()
-                    .map_err(|e| anyhow!("Invalid payload: {e}"))?,
-                if reconstructed {
-                    RdbmsResultStreamState::Lost
-                } else {
-                    RdbmsResultStreamState::New
-                },
-                Some(entry_rep),
-                stream_parent,
-                T::ENGINE,
-            );
-            let resource = ctx.as_wasi_view().table().push(entry)?;
-            Ok(Ok(resource))
-        }
-        Err(error) => Ok(Err(RdbmsError::from(error).into())),
-    }
-}
-
-async fn db_transaction_durable_rollback<Ctx, T, E>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsTransactionEntry<T>>,
-) -> anyhow::Result<Result<(), E>>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + 'static,
-    E: From<RdbmsError>,
-    dyn RdbmsService: RdbmsTypeService<T>,
-{
-    db_transaction_terminal(ctx, entry, TransactionTerminal::Rollback).await
-}
-
-async fn db_transaction_durable_commit<Ctx, T, E>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsTransactionEntry<T>>,
-) -> anyhow::Result<Result<(), E>>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + 'static,
-    E: From<RdbmsError>,
-    dyn RdbmsService: RdbmsTypeService<T>,
-{
-    db_transaction_terminal(ctx, entry, TransactionTerminal::Commit).await
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum TransactionTerminal {
     Commit,
@@ -1542,22 +431,47 @@ enum TransactionTerminal {
     Drop,
 }
 
-async fn db_transaction_terminal<Ctx, T, E>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsTransactionEntry<T>>,
+/// The terminal of a transaction, as its caller sees it.
+struct EndedTransaction {
+    result: Result<(), RdbmsError>,
+    /// Delivers a commit or rollback result to the guest; a drop has none.
+    delivery: Option<crate::durable_host::concurrent::CompletionDelivery>,
+    /// The recorded run discarded the result: the guest must not receive it again.
+    discarded: bool,
+}
+
+/// Runs the selected terminal using the captured transaction, or replays its recorded outcome.
+async fn end_transaction<Ctx, T>(
+    access: &mut impl crate::durable_host::concurrent::DurableContext<Ctx>,
+    tx: RdbmsTransactionEntry<T>,
     terminal: TransactionTerminal,
-) -> anyhow::Result<Result<(), E>>
+) -> anyhow::Result<EndedTransaction>
 where
     Ctx: WorkerCtx,
     T: RdbmsType + 'static,
-    E: From<RdbmsError>,
     dyn RdbmsService: RdbmsTypeService<T>,
 {
+    use crate::durable_host::calls;
     use golem_common::model::oplog::OplogEntry;
     use golem_common::model::oplog::payload::types::SerializableRdbmsTransactionTerminal as Outcome;
-    let tx = ctx.table().get(entry)?.clone();
+    let deliver = terminal != TransactionTerminal::Drop;
+    let resource = Resource::<RdbmsTransactionEntry<T>>::new_borrow(
+        tx.resource_rep
+            .ok_or_else(|| anyhow!("Transaction resource handle was not installed"))?,
+    );
+    let (service, agent_id) = access.with_ctx(|ctx| {
+        (
+            ctx.state.rdbms_service.rdbms_type_service(),
+            ctx.state.owned_agent_id.agent_id,
+        )
+    });
+    let ended = |result| EndedTransaction {
+        result,
+        delivery: None,
+        discarded: false,
+    };
     if matches!(tx.state, RdbmsTransactionState::Closed(_)) {
-        return Ok(Ok(()));
+        return Ok(ended(Ok(())));
     }
     anyhow::ensure!(
         tx.replay_drop.is_none(),
@@ -1565,30 +479,33 @@ where
     );
     let begin = tx.begin_index;
     // Resolve protocol markers by the scope owner, independent of interleaved transactions.
-    let pre = ctx
-        .state
-        .replay_state
-        .transaction_marker(begin, |e| {
-            if terminal == TransactionTerminal::Commit {
-                e.is_pre_commit_remote_transaction(begin)
-            } else {
-                e.is_pre_rollback_remote_transaction(begin)
-            }
-        })
-        .is_some();
-    let confirmed = ctx
-        .state
-        .replay_state
-        .transaction_marker(begin, |e| {
-            if terminal == TransactionTerminal::Commit {
-                e.is_committed_remote_transaction(begin)
-            } else {
-                e.is_rolled_back_remote_transaction(begin)
-            }
-        })
-        .is_some();
-    if let Some(outcome) = ctx.replay_transaction_terminal(begin).await? {
-        let result = match (terminal, outcome) {
+    let (pre, confirmed) = access.with_ctx(|ctx| {
+        let replay_state = &ctx.state.replay_state;
+        (
+            replay_state
+                .transaction_marker(begin, |e| {
+                    if terminal == TransactionTerminal::Commit {
+                        e.is_pre_commit_remote_transaction(begin)
+                    } else {
+                        e.is_pre_rollback_remote_transaction(begin)
+                    }
+                })
+                .is_some(),
+            replay_state
+                .transaction_marker(begin, |e| {
+                    if terminal == TransactionTerminal::Commit {
+                        e.is_committed_remote_transaction(begin)
+                    } else {
+                        e.is_rolled_back_remote_transaction(begin)
+                    }
+                })
+                .is_some(),
+        )
+    });
+    if let Some(replayed) =
+        calls::replay_transaction_terminal_retained(access, begin, &tx.progress.terminal).await?
+    {
+        let result = match (terminal, replayed.outcome) {
             (TransactionTerminal::Commit, Outcome::Commit(r))
             | (TransactionTerminal::Rollback, Outcome::Rollback(r))
             | (TransactionTerminal::Drop, Outcome::Drop(r)) => r,
@@ -1598,91 +515,127 @@ where
                 ));
             }
         };
-        ctx.table().get_mut(entry)?.set_closed();
-        return Ok(result.map_err(|e| RdbmsError::from(e).into()));
+        let delivery = access.with_ctx(|ctx| {
+            ctx.table().get_mut(&resource)?.set_closed();
+            Ok::<_, anyhow::Error>(replayed.delivery.filter(|_| deliver).map(|disposition| {
+                crate::durable_host::durability::custom_completion_delivery(
+                    ctx,
+                    begin,
+                    Some(disposition),
+                )
+            }))
+        })?;
+        return Ok(EndedTransaction {
+            result: result.map_err(RdbmsError::from),
+            delivery,
+            discarded: deliver && replayed.delivery.is_none(),
+        });
     }
-    let result = match tx.state {
-        RdbmsTransactionState::Reconstructed(_) if confirmed => Ok(()),
-        RdbmsTransactionState::Reconstructed(ref id) if pre => {
-            let status = ctx
-                .state
-                .rdbms_service
-                .rdbms_type_service()
-                .get_transaction_status(&tx.pool_key, &ctx.state.owned_agent_id.agent_id, id)
-                .await;
-            match status {
-                Err(error) => {
-                    return retry_transaction_resolution(ctx, begin, &tx.pool_key, error).await;
+    let retained_result = tx.progress.result.lock().unwrap().clone();
+    let result = if let Some(result) = retained_result {
+        result
+    } else {
+        let result = match tx.state {
+            RdbmsTransactionState::Reconstructed(_) if confirmed => Ok(()),
+            RdbmsTransactionState::Reconstructed(ref id) if pre => {
+                // Never-live replay ends before an incomplete terminal queries the database.
+                if access.with_ctx(|ctx| ctx.state.never_live()) {
+                    access.publish_direct_replay_tail(begin).await?;
                 }
-                Ok(RdbmsTransactionStatus::InProgress) | Ok(RdbmsTransactionStatus::NotFound)
-                    if terminal == TransactionTerminal::Commit =>
-                {
-                    return retry_transaction_resolution(
-                        ctx,
-                        begin,
-                        &tx.pool_key,
-                        RdbmsError::ConnectionFailure(
-                            "Database transaction outcome is not known".to_string(),
-                        ),
-                    )
+                let status = service
+                    .get_transaction_status(&tx.pool_key, &agent_id, id)
                     .await;
-                }
-                Ok(RdbmsTransactionStatus::InProgress) => {
-                    return retry_transaction_resolution(
-                        ctx,
-                        begin,
-                        &tx.pool_key,
-                        RdbmsError::ConnectionFailure(
-                            "Database transaction outcome is still pending".to_string(),
-                        ),
-                    )
-                    .await;
-                }
-                Ok(RdbmsTransactionStatus::Committed)
-                    if terminal == TransactionTerminal::Commit =>
-                {
-                    Ok(())
-                }
-                Ok(RdbmsTransactionStatus::RolledBack | RdbmsTransactionStatus::NotFound)
-                    if terminal != TransactionTerminal::Commit =>
-                {
-                    Ok(())
-                }
-                _ => Err(rdbms_transaction_lost()),
-            }
-        }
-        RdbmsTransactionState::Reconstructed(_) => Err(rdbms_transaction_lost()),
-        RdbmsTransactionState::Open(ref transaction) => {
-            let prepared = if terminal == TransactionTerminal::Commit {
-                transaction.pre_commit().await
-            } else {
-                transaction.pre_rollback().await
-            };
-            match prepared {
-                Err(error) => Err(error),
-                Ok(()) => {
-                    if terminal == TransactionTerminal::Commit {
-                        ctx.pre_commit_transaction_function(begin).await?;
-                        match transaction.commit().await {
-                            Ok(()) => Ok(()),
-                            Err(error) => {
-                                return retry_transaction_resolution(
-                                    ctx,
-                                    begin,
-                                    &tx.pool_key,
-                                    error,
-                                )
-                                .await;
-                            }
-                        }
-                    } else {
-                        ctx.pre_rollback_transaction_function(begin).await?;
-                        transaction.rollback().await
+                match status {
+                    Err(error) => {
+                        return retry_transaction_resolution(access, begin, &tx.pool_key, error)
+                            .await;
                     }
+                    Ok(RdbmsTransactionStatus::InProgress)
+                    | Ok(RdbmsTransactionStatus::NotFound)
+                        if terminal == TransactionTerminal::Commit =>
+                    {
+                        return retry_transaction_resolution(
+                            access,
+                            begin,
+                            &tx.pool_key,
+                            RdbmsError::ConnectionFailure(
+                                "Database transaction outcome is not known".to_string(),
+                            ),
+                        )
+                        .await;
+                    }
+                    Ok(RdbmsTransactionStatus::InProgress) => {
+                        return retry_transaction_resolution(
+                            access,
+                            begin,
+                            &tx.pool_key,
+                            RdbmsError::ConnectionFailure(
+                                "Database transaction outcome is still pending".to_string(),
+                            ),
+                        )
+                        .await;
+                    }
+                    Ok(RdbmsTransactionStatus::Committed)
+                        if terminal == TransactionTerminal::Commit =>
+                    {
+                        Ok(())
+                    }
+                    Ok(RdbmsTransactionStatus::RolledBack | RdbmsTransactionStatus::NotFound)
+                        if terminal != TransactionTerminal::Commit =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(rdbms_transaction_lost()),
                 }
             }
-        }
-        RdbmsTransactionState::Closed(_) => unreachable!(),
+            RdbmsTransactionState::Reconstructed(_) => Err(rdbms_transaction_lost()),
+            RdbmsTransactionState::Open(ref transaction) => {
+                let commit = terminal == TransactionTerminal::Commit;
+                let retained = tx.progress.native.lock().unwrap().clone();
+                let completion = if let Some(retained) = retained {
+                    retained
+                } else {
+                    let transaction = transaction.clone();
+                    let prepare = calls::prepare_transaction_terminal(access, begin, commit);
+                    let completion = calls::retain_transaction_future(begin, async move {
+                        let prepared = if commit {
+                            transaction.pre_commit().await
+                        } else {
+                            transaction.pre_rollback().await
+                        };
+                        let result = match prepared {
+                            Err(error) => return Ok((Err(error), false)),
+                            Ok(()) => {
+                                prepare.await?;
+                                if commit {
+                                    transaction.commit().await
+                                } else {
+                                    transaction.rollback().await
+                                }
+                            }
+                        };
+                        let resolve = commit && result.is_err();
+                        Ok((result, resolve))
+                    });
+                    *tx.progress.native.lock().unwrap() = Some(completion.clone());
+                    completion
+                };
+                let (result, resolve) = completion.await?;
+                if resolve {
+                    return retry_transaction_resolution(
+                        access,
+                        begin,
+                        &tx.pool_key,
+                        result.unwrap_err(),
+                    )
+                    .await;
+                }
+                result
+            }
+            RdbmsTransactionState::Closed(_) => unreachable!(),
+        };
+        *tx.progress.result.lock().unwrap() = Some(result.clone());
+        result
     };
     let marker = if result.is_ok() && !confirmed {
         Some(if terminal == TransactionTerminal::Commit {
@@ -1699,40 +652,99 @@ where
         TransactionTerminal::Rollback => Outcome::Rollback(recorded),
         TransactionTerminal::Drop => Outcome::Drop(recorded),
     };
-    ctx.finish_transaction_terminal(begin, outcome, marker)
-        .await?;
-    ctx.table().get_mut(entry)?.set_closed();
-    let _ = db_transaction_cleanup(ctx, entry).await;
-    Ok(result.map_err(Into::into))
+    let delivery = calls::finish_transaction_terminal_retained(
+        access,
+        begin,
+        outcome,
+        marker,
+        deliver,
+        &tx.progress.terminal,
+    )
+    .await?;
+    access.with_ctx(|ctx| {
+        ctx.table()
+            .get_mut(&resource)
+            .map(RdbmsTransactionEntry::set_closed)
+    })?;
+    let _ = service
+        .cleanup_transaction(&tx.pool_key, &agent_id, &tx.transaction_id())
+        .await;
+    Ok(EndedTransaction {
+        result,
+        delivery,
+        discarded: false,
+    })
+}
+
+/// The retry context of the outcome resolution of the transaction begun at `begin`.
+fn transaction_retry_context<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    begin: OplogIndex,
+    pool_key: &RdbmsPoolKey,
+) -> crate::durable_host::durability::TaskRetryContext<Ctx> {
+    crate::durable_host::durability::TaskRetryContext {
+        retry_point: begin,
+        retrying_start_index: Some(begin),
+        entity_parent_start_index: ctx.entity_parent_start_index(),
+        invocation_id: ctx.state.get_current_idempotency_key(),
+        environment_state_service: ctx.state.environment_state_service.clone(),
+        environment_id: ctx.state.owned_agent_id.environment_id,
+        default_retry_policy: golem_common::model::NamedRetryPolicy::default_from_config(
+            &ctx.state.config.retry,
+        ),
+        agent_config_retry_policies: ctx.state.agent_config_retry_policies(),
+        runtime_retry_policy_mutations: ctx.state.retry_policy_mutations(),
+        max_in_function_retry_delay: ctx.state.config.max_in_function_retry_delay,
+        durable_wait: false,
+        current_retry_policy_state: None,
+        retry_properties: rdbms_retry_properties(ctx, "transaction-status", pool_key),
+        worker: ctx.public_state.worker(),
+    }
 }
 
 async fn retry_transaction_resolution<Ctx: WorkerCtx, R>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
+    access: &mut impl crate::durable_host::concurrent::DurableContext<Ctx>,
     begin: OplogIndex,
     pool_key: &RdbmsPoolKey,
     error: RdbmsError,
 ) -> anyhow::Result<R> {
     // A failed status observation is not a transaction outcome. Leave the scope incomplete,
     // even if policy gives up, so another recovery can still discover a committed transaction.
-    ctx.state.invocation_state_mut().retry_point = begin;
-    let properties = rdbms_retry_properties(ctx, "transaction-status", pool_key);
-    match ctx
-        .try_trigger_retry(anyhow!(error.clone()), properties)
+    let mut retry = access.with_ctx(|ctx| {
+        ctx.state.invocation_state_mut().retry_point = begin;
+        transaction_retry_context(ctx, begin, pool_key)
+    });
+    retry.current_retry_policy_state = retry
+        .worker
+        .get_last_known_status()
         .await
-    {
+        .current_retry_state
+        .get(&begin)
+        .cloned();
+    let properties = retry.retry_properties.clone();
+    let retried = crate::durable_host::durability::try_trigger_host_trap_retry(
+        &mut retry,
+        anyhow!(error.clone()),
+        properties,
+    )
+    .await;
+    let (live, replay_state) =
+        access.with_ctx(|ctx| (ctx.is_live(), ctx.state.replay_state.clone()));
+    match retried {
         Err(retry) => {
-            if !ctx.is_live() {
-                use crate::durable_host::concurrent::DurableContext;
-                ctx.publish_direct_replay_tail(begin).await?;
+            if !live {
+                access.publish_direct_replay_tail(begin).await?;
             }
             Err(retry)
         }
         Ok(()) => {
-            if !ctx.is_live() {
-                ctx.state.replay_state.abandon_replay_for_failure().await?;
-                ctx.state
-                    .authoritative_replay_failure
-                    .store(true, std::sync::atomic::Ordering::Release);
+            if !live {
+                replay_state.abandon_replay_for_failure().await?;
+                access.with_ctx(|ctx| {
+                    ctx.state
+                        .authoritative_replay_failure
+                        .store(true, std::sync::atomic::Ordering::Release)
+                });
             }
             Err(anyhow!(ClassifiedHostError {
                 kind: HostFailureKind::Permanent,
@@ -1744,6 +756,7 @@ async fn retry_transaction_resolution<Ctx: WorkerCtx, R>(
     }
 }
 
+/// Drops a transaction while the Store is held, for trapped-Store cleanup.
 async fn db_transaction_drop<Ctx, T>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     entry: Resource<RdbmsTransactionEntry<T>>,
@@ -1754,8 +767,9 @@ where
     dyn RdbmsService: RdbmsTypeService<T>,
 {
     ctx.observe_function_call(T::durability_transaction_interface(), "drop");
-    let _: Result<(), RdbmsError> =
-        db_transaction_terminal(ctx, &entry, TransactionTerminal::Drop).await?;
+    let tx = ctx.table().get(&entry)?.clone();
+    let terminal = *tx.terminal.get_or_init(|| TransactionTerminal::Drop);
+    end_transaction::<Ctx, T>(ctx, tx, terminal).await?;
     ctx.table().delete(entry)?;
     Ok(())
 }
@@ -1764,7 +778,9 @@ pub struct RdbmsConnection<T: RdbmsType> {
     pool_key: RdbmsPoolKey,
     // Only the stable database identity is shared; execution namespaces can change per statement.
     database_identity: Arc<OnceCell<String>>,
-    initialized: bool,
+    /// The connection created its pool. Operations capture the flag when they are issued, so
+    /// one that finishes after the guest dropped the connection sets only its own.
+    initialized: Arc<std::sync::atomic::AtomicBool>,
     _owner: PhantomData<T>,
 }
 
@@ -1773,41 +789,39 @@ impl<T: RdbmsType> RdbmsConnection<T> {
         Self {
             pool_key,
             database_identity: Arc::new(OnceCell::new()),
-            initialized: false,
+            initialized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _owner: PhantomData,
         }
     }
+}
 
-    fn new_transaction(
-        &self,
-        state: RdbmsTransactionState<T>,
-        begin_index: OplogIndex,
-        persisted: bool,
-    ) -> RdbmsTransactionEntry<T>
-    where
-        T: 'static,
-    {
-        let mut transaction =
-            RdbmsTransactionEntry::new(self.pool_key.clone(), state, begin_index, persisted);
-        transaction.database_identity = self.database_identity.clone();
-        transaction
-    }
+type OpenedStream<T> =
+    Arc<OnceCell<Arc<dyn crate::services::rdbms::DbResultStream<T> + Send + Sync>>>;
+
+#[derive(Clone)]
+struct StreamTransaction {
+    rep: u32,
+    begin_index: OplogIndex,
 }
 
 #[derive(Clone)]
 pub struct RdbmsResultStreamEntry<T: RdbmsType + 'static> {
     request: RdbmsRequest<T>,
     executable_statement: String,
-    state: RdbmsResultStreamState<T>,
-    transaction_handle: Option<u32>,
+    /// The stream was reconstructed in replay and has no cursor.
+    lost: bool,
+    /// The cursor, opened by the stream's first read. Clones of the entry share it.
+    opened: OpenedStream<T>,
+    /// Retains the original transaction identity across table entry removal and rep reuse.
+    transaction: Option<StreamTransaction>,
     begin_index: OplogIndex,
 }
 
 impl<T: RdbmsType + 'static> RdbmsResultStreamEntry<T> {
     fn new(
         request: RdbmsRequest<T>,
-        state: RdbmsResultStreamState<T>,
-        transaction_handle: Option<u32>,
+        lost: bool,
+        transaction: Option<StreamTransaction>,
         begin_index: OplogIndex,
         engine: RdbmsEngine,
     ) -> Self {
@@ -1818,25 +832,12 @@ impl<T: RdbmsType + 'static> RdbmsResultStreamEntry<T> {
                 &request.params,
             ),
             request,
-            state,
-            transaction_handle,
+            lost,
+            opened: Arc::new(OnceCell::new()),
+            transaction,
             begin_index,
         }
     }
-
-    fn set_open(
-        &mut self,
-        value: Arc<dyn crate::services::rdbms::DbResultStream<T> + Send + Sync>,
-    ) {
-        self.state = RdbmsResultStreamState::Open(value);
-    }
-}
-
-#[derive(Clone)]
-pub enum RdbmsResultStreamState<T: RdbmsType + 'static> {
-    New,
-    Lost,
-    Open(Arc<dyn crate::services::rdbms::DbResultStream<T> + Send + Sync>),
 }
 
 fn rdbms_stream_lost() -> RdbmsError {
@@ -1844,84 +845,17 @@ fn rdbms_stream_lost() -> RdbmsError {
 }
 
 fn rdbms_transaction_lost() -> RdbmsError {
-    RdbmsError::ResourceLost("Database transaction was lost during reconstruction".to_string())
+    RdbmsError::ResourceLost("Database transaction is no longer available".to_string())
 }
 
-fn is_db_query_stream_in_transaction<Ctx, T>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsResultStreamEntry<T>>,
-) -> anyhow::Result<bool>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + 'static,
-{
-    let transaction_handle = ctx
-        .as_wasi_view()
-        .table()
-        .get::<RdbmsResultStreamEntry<T>>(entry)?
-        .transaction_handle;
-    Ok(transaction_handle.is_some())
-}
+type NativeTransactionCompletion =
+    crate::durable_host::calls::TransactionFuture<(Result<(), RdbmsError>, bool)>;
 
-async fn get_db_query_stream<Ctx, T>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsResultStreamEntry<T>>,
-) -> Result<Arc<dyn crate::services::rdbms::DbResultStream<T> + Send + Sync>, RdbmsError>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + 'static,
-    dyn RdbmsService: RdbmsTypeService<T>,
-{
-    let query_stream_entry = ctx
-        .as_wasi_view()
-        .table()
-        .get::<RdbmsResultStreamEntry<T>>(entry)
-        .map_err(RdbmsError::other_response_failure)?
-        .clone();
-
-    match query_stream_entry.state {
-        RdbmsResultStreamState::Lost => Err(rdbms_stream_lost()),
-        RdbmsResultStreamState::New => {
-            let query_stream = match query_stream_entry.transaction_handle {
-                Some(transaction_handle) => {
-                    let (_, transaction) =
-                        get_db_transaction(ctx, &Resource::new_own(transaction_handle))?;
-                    transaction
-                        .query_stream(
-                            &query_stream_entry.executable_statement,
-                            query_stream_entry.request.params,
-                        )
-                        .await
-                }
-                None => {
-                    ctx.state
-                        .rdbms_service
-                        .deref()
-                        .rdbms_type_service()
-                        .query_stream(
-                            &query_stream_entry.request.pool_key,
-                            &ctx.state.owned_agent_id.agent_id,
-                            &query_stream_entry.executable_statement,
-                            query_stream_entry.request.params,
-                        )
-                        .await
-                }
-            };
-            match query_stream {
-                Ok(query_stream) => {
-                    ctx.as_wasi_view()
-                        .table()
-                        .get_mut::<RdbmsResultStreamEntry<T>>(entry)
-                        .map_err(RdbmsError::other_response_failure)?
-                        .set_open(query_stream.clone());
-
-                    Ok(query_stream)
-                }
-                Err(error) => Err(error),
-            }
-        }
-        RdbmsResultStreamState::Open(query_stream) => Ok(query_stream),
-    }
+#[derive(Default)]
+struct TransactionProgress {
+    terminal: crate::durable_host::calls::TransactionTerminalProgress,
+    result: std::sync::Mutex<Option<Result<(), RdbmsError>>>,
+    native: std::sync::Mutex<Option<NativeTransactionCompletion>>,
 }
 
 #[derive(Clone)]
@@ -1933,6 +867,12 @@ pub struct RdbmsTransactionEntry<T: RdbmsType + 'static> {
     persisted: bool,
     replay_drop:
         Option<Arc<std::sync::Mutex<Option<crate::durable_host::concurrent::ReplayCallHandle>>>>,
+    /// Chosen before the terminal import's first await, independently of task scheduling.
+    terminal: Arc<std::sync::OnceLock<TransactionTerminal>>,
+    /// Selected waits and effects remain resumable after physical Store disposal.
+    progress: Arc<TransactionProgress>,
+    /// A detached terminal task retains the entry until cleanup can find its protocol.
+    dropped: Arc<std::sync::atomic::AtomicBool>,
     // ResourceTable iteration exposes values without handles. Retain the handle so
     // host cleanup can invoke the typed Drop path without allocating another slot.
     resource_rep: Option<u32>,
@@ -1952,6 +892,9 @@ impl<T: RdbmsType + 'static> RdbmsTransactionEntry<T> {
             begin_index,
             persisted,
             replay_drop: None,
+            terminal: Arc::new(std::sync::OnceLock::new()),
+            progress: Arc::new(TransactionProgress::default()),
+            dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resource_rep: None,
         }
     }
@@ -2019,87 +962,6 @@ where
         RdbmsTransactionState::Closed(_) => {
             Err(RdbmsError::other_response_failure("Transaction is closed"))
         }
-    }
-}
-
-fn db_connection_query_stream<Ctx, T, P>(
-    statement: String,
-    params: Vec<P>,
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsConnection<T>>,
-) -> Result<RdbmsRequest<T>, RdbmsError>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + 'static,
-    T::DbValue: FromRdbmsValue<P>,
-{
-    let pool_key = ctx
-        .as_wasi_view()
-        .table()
-        .get::<RdbmsConnection<T>>(entry)
-        .map_err(RdbmsError::other_response_failure)?
-        .pool_key
-        .clone();
-
-    match to_db_values::<T, P>(params, ctx.as_wasi_view().table()) {
-        Ok(params) => Ok(RdbmsRequest::<T>::new(pool_key, statement, params, None)),
-        Err(error) => Err(RdbmsError::QueryParameterFailure(error)),
-    }
-}
-
-fn db_transaction_query_stream<Ctx, T, P>(
-    statement: String,
-    params: Vec<P>,
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsTransactionEntry<T>>,
-) -> Result<RdbmsRequest<T>, RdbmsError>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + 'static,
-    T::DbValue: FromRdbmsValue<P>,
-{
-    match to_db_values::<T, P>(params, ctx.as_wasi_view().table()) {
-        Ok(params) => {
-            let transaction = ctx
-                .table()
-                .get(entry)
-                .map_err(RdbmsError::other_response_failure)?;
-            Ok(RdbmsRequest::<T>::new(
-                transaction.pool_key.clone(),
-                statement,
-                params,
-                Some(transaction.transaction_id()),
-            ))
-        }
-        Err(error) => Err(RdbmsError::QueryParameterFailure(error)),
-    }
-}
-
-async fn db_transaction_cleanup<Ctx, T>(
-    ctx: &mut DurableWorkerCtx<Ctx>,
-    entry: &Resource<RdbmsTransactionEntry<T>>,
-) -> Result<(), RdbmsError>
-where
-    Ctx: WorkerCtx,
-    T: RdbmsType + 'static,
-    dyn RdbmsService: RdbmsTypeService<T>,
-{
-    let result = ctx
-        .as_wasi_view()
-        .table()
-        .get::<RdbmsTransactionEntry<T>>(entry)
-        .map(|e| (e.pool_key.clone(), e.transaction_id()));
-
-    match result {
-        Ok((pool_key, transaction_id)) => {
-            let agent_id = ctx.state.owned_agent_id.agent_id;
-            ctx.state
-                .rdbms_service
-                .rdbms_type_service()
-                .cleanup_transaction(&pool_key, &agent_id, &transaction_id)
-                .await
-        }
-        Err(error) => Err(RdbmsError::other_response_failure(error)),
     }
 }
 
@@ -2221,7 +1083,7 @@ mod tests {
         );
         let stream = RdbmsResultStreamEntry::new(
             request,
-            RdbmsResultStreamState::New,
+            false,
             None,
             OplogIndex::INITIAL,
             RdbmsEngine::Postgres,
@@ -2299,7 +1161,7 @@ mod tests {
                 );
                 let stream = RdbmsResultStreamEntry::new(
                     request,
-                    RdbmsResultStreamState::New,
+                    false,
                     None,
                     OplogIndex::INITIAL,
                     RdbmsEngine::Postgres,

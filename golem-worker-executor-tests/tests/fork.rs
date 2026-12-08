@@ -151,6 +151,7 @@ pub(crate) async fn fork_worker_to(
             auth_ctx: Some(executor.auth_ctx().into()),
             caller: Some(callers::anonymous().into()),
             expected_fingerprint: None,
+            never_live: false,
         })
         .await?
         .into_inner();
@@ -206,8 +207,11 @@ pub(crate) async fn start_with_remote_streaming_rpc(
             move |inner| {
                 Arc::new(StreamingRemoteRpc {
                     inner,
-                    remote: worker_service
-                        .remote_rpc(shard.get().expect("shard service initialized").clone()),
+                    remote: Some(
+                        worker_service
+                            .remote_rpc(shard.get().expect("shard service initialized").clone()),
+                    ),
+                    stream_controls: None,
                 })
             }
         })),
@@ -221,13 +225,36 @@ pub(crate) async fn start_with_remote_streaming_rpc(
     })
 }
 
+/// Forwards to `inner`, except durable streaming invocations, which go to `remote` when it is
+/// set. Counts the durable stream attachment controls in `stream_controls` when it is set.
 struct StreamingRemoteRpc {
     inner: Arc<dyn Rpc>,
-    remote: RemoteInvocationRpc,
+    remote: Option<RemoteInvocationRpc>,
+    stream_controls: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+/// Wraps `inner` so that `stream_controls` counts every durable stream attachment control that
+/// reaches it: a prepare, cancellation or finalization sent to a stream producer.
+pub(crate) fn counting_stream_controls(
+    inner: Arc<dyn Rpc>,
+    stream_controls: Arc<std::sync::atomic::AtomicUsize>,
+) -> Arc<dyn Rpc> {
+    Arc::new(StreamingRemoteRpc {
+        inner,
+        remote: None,
+        stream_controls: Some(stream_controls),
+    })
 }
 
 #[async_trait]
 impl Rpc for StreamingRemoteRpc {
+    async fn wake_waiter(
+        &self,
+        waiter: &golem_worker_executor::services::rpc_waiters::RpcWaiter,
+    ) -> Result<(), golem_service_base::error::worker_executor::WorkerExecutorError> {
+        self.inner.wake_waiter(waiter).await
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
@@ -385,7 +412,31 @@ impl Rpc for StreamingRemoteRpc {
         auth: &AuthCtx,
         card: Option<ScopeCard>,
     ) -> Result<DurableRpcInvocationResult, RpcError> {
-        self.remote
+        let Some(remote) = &self.remote else {
+            return self
+                .inner
+                .invoke_and_await_streaming(
+                    agent,
+                    key,
+                    method,
+                    input,
+                    mappings,
+                    fingerprint,
+                    attempt,
+                    origin,
+                    accepted,
+                    created_by,
+                    caller,
+                    env,
+                    stack,
+                    callee_caller,
+                    config,
+                    auth,
+                    card,
+                )
+                .await;
+        };
+        remote
             .invoke_and_await_streaming(
                 agent,
                 key,
@@ -413,6 +464,9 @@ impl Rpc for StreamingRemoteRpc {
         request: StreamAttachmentControlRequest,
         auth: &AuthCtx,
     ) -> Result<bool, DurableStreamRemoteError<RpcError>> {
+        if let Some(stream_controls) = &self.stream_controls {
+            stream_controls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.inner
             .control_durable_stream_attachment(request, auth)
             .await

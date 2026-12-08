@@ -106,6 +106,7 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         ephemeral_execution_begun: status.ephemeral_execution_begun,
         never_live: status.never_live,
         running: status.running.clone(),
+        rpc_waiters: status.rpc_waiters.clone(),
         withdrawn_again: status.withdrawn_again,
         component_revision: status.component_revision,
         component_size: status.component_size,
@@ -124,6 +125,7 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         authoritative_snapshot: status.authoritative_snapshot.clone(),
         last_automatic_snapshot: status.last_automatic_snapshot.clone(),
         previous_usable_automatic_snapshot: status.previous_usable_automatic_snapshot.clone(),
+        invocations_since_snapshot: status.invocations_since_snapshot,
         agent_mode: status.agent_mode,
         export_fork_admissions: status.export_fork_admissions.clone(),
     }

@@ -291,7 +291,9 @@ impl<Out: Send + 'static> CallOnExecutor<Out> for RandomExecutor {
     }
 }
 
-pub struct AllExecutors;
+pub struct AllExecutors {
+    pub replayable: bool,
+}
 
 #[async_trait]
 impl<Out: Send + 'static> CallOnExecutor<Out> for AllExecutors {
@@ -327,16 +329,19 @@ impl<Out: Send + 'static> CallOnExecutor<Out> for AllExecutors {
             let mut fibers = JoinSet::new();
             for pod in pods {
                 let worker_executor_clients = context.worker_executor_clients().clone();
+                let replayable = self.replayable;
                 let _ = fibers.spawn(
                     {
                         let pod = *pod;
                         let f = f.clone();
                         let description = description.clone();
                         async move {
-                            worker_executor_clients
-                                .call(description, pod.uri(worker_executor_clients.uses_tls()), f)
-                                .await
-                                .map_err(|err| (err, pod))
+                            let uri = pod.uri(worker_executor_clients.uses_tls());
+                            if replayable {
+                                worker_executor_clients.call(description, uri, f).await.map_err(|err| CallWorkerExecutorErrorWithContext::failed_to_connect_to_pod(err, pod))
+                            } else {
+                                worker_executor_clients.call_without_retry(description, uri, f).await.map_err(|err| CallWorkerExecutorErrorWithContext::failed_without_replay(err, pod))
+                            }
                         }
                     }
                     .in_current_span(),
@@ -346,12 +351,7 @@ impl<Out: Send + 'static> CallOnExecutor<Out> for AllExecutors {
             while let Some(result) = fibers.join_next().await {
                 results.push(result.expect("Join error"));
             }
-            let results = results
-                .into_iter()
-                .collect::<Result<Vec<Out>, _>>()
-                .map_err(|(err, pod)| {
-                    CallWorkerExecutorErrorWithContext::failed_to_connect_to_pod(err, pod)
-                })?;
+            let results = results.into_iter().collect::<Result<Vec<Out>, _>>()?;
 
             Ok((Some(results), None))
         }
@@ -359,6 +359,10 @@ impl<Out: Send + 'static> CallOnExecutor<Out> for AllExecutors {
 
     fn tracing_kind(&self) -> &'static str {
         "AllExecutors"
+    }
+
+    fn retried(&self) -> bool {
+        self.replayable
     }
 }
 
@@ -395,6 +399,7 @@ impl From<WorkerExecutorError> for ResponseMapResult {
             WorkerExecutorError::ShardingNotReady => ResponseMapResult::ShardingNotReady,
             WorkerExecutorError::AgentNotFound { .. }
             | WorkerExecutorError::AgentAlreadyExists { .. }
+            | WorkerExecutorError::AgentNeverLive { .. }
             | WorkerExecutorError::CreateIdempotencyKeyConflict { .. }
             | WorkerExecutorError::InvocationCancelled
             | WorkerExecutorError::CannotCancelRunningInvocation

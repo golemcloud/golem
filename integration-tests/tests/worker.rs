@@ -587,24 +587,30 @@ pub(crate) async fn counter_resource_test_1(
         )
         .fetch_all(&sessions)
         .await?;
-        assert_eq!(tables, vec!["mcp_session", "oidc_session"]);
+        assert_eq!(
+            tables,
+            vec!["oidc_session"],
+            "the SQLite gateway store must retain oidc_session and must not create mcp_session"
+        );
         sessions.close().await;
     }
 
     let user = deps.user().await?;
     let (_, env) = user.app_and_env().await?;
     // A unique custom section prevents a cache hit from hiding the compiler's write.
+    const RPC_FIXTURE: &str = "golem_it_agent_rpc_rust_release";
     let fixture = deps.temp_directory().join(format!("counter-{}", env.id));
     let mut wasm = tokio::fs::read(
         deps.component_directory()
-            .join("golem_it_agent_rpc_rust_release.wasm"),
+            .join(format!("{RPC_FIXTURE}.wasm")),
     )
     .await?;
     wasm.extend_from_slice(&[0, 18, 1, b'x']);
     wasm.extend_from_slice(Uuid::new_v4().as_bytes());
     tokio::fs::write(fixture.with_extension("wasm"), wasm).await?;
     let component = user
-        .component(&env.id, fixture.to_str().context("fixture path")?)
+        .component(&env.id, RPC_FIXTURE)
+        .wasm_name(fixture.to_str().context("fixture path")?)
         .name("golem-it:agent-rpc-rust")
         .unique()
         .store()

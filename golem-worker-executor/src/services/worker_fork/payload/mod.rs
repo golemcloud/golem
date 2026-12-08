@@ -126,7 +126,9 @@ where
         | OplogEntry::ToolAttachmentControl { .. }
         | OplogEntry::SnapshotConfirmed { .. }
         | OplogEntry::SecretStandInCreated { .. }
-        | OplogEntry::SpanClosed { .. } => {}
+        | OplogEntry::SpanClosed { .. }
+        | OplogEntry::RpcWaiterRegistered { .. }
+        | OplogEntry::RpcWaitersWoken { .. } => {}
     }
     if let OplogEntry::AgentInvocationFinished {
         invocation_id,

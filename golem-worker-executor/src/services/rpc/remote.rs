@@ -51,6 +51,24 @@ impl Rpc for RemoteInvocationRpc {
             .map_err(Into::into)
     }
 
+    async fn wake_waiter(
+        &self,
+        waiter: &crate::services::rpc_waiters::RpcWaiter,
+    ) -> Result<(), WorkerExecutorError> {
+        match self
+            .worker_proxy
+            .wake_rpc_waiter(&waiter.owned_agent_id, waiter.fingerprint)
+            .await
+        {
+            // A waiter deleted, or replaced by another incarnation, no longer waits.
+            Err(WorkerProxyError::NotFound(_))
+            | Err(WorkerProxyError::InternalError(WorkerExecutorError::AgentNotFound { .. })) => {
+                Ok(())
+            }
+            result => result.map_err(Into::into),
+        }
+    }
+
     async fn schedule_invocation(
         &self,
         owned_agent_id: &OwnedAgentId,

@@ -4544,6 +4544,7 @@ dependencies = [
  "itertools 0.14.0",
  "jiff 1.0.3",
  "lazy_static",
+ "libsqlite3-sys",
  "mime",
  "oauth2",
  "openidconnect",
@@ -4560,6 +4561,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2 0.10.9",
  "sqlx",
  "strum 0.27.2",
@@ -4615,6 +4617,7 @@ dependencies = [
  "golem-schema-derive",
  "http",
  "jiff 1.0.3",
+ "jsonschema",
  "mac_address",
  "miette",
  "nonempty-collections",
@@ -5118,6 +5121,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "httparse",
  "jiff 1.0.3",
  "libc",
  "log",
@@ -5214,7 +5218,6 @@ dependencies = [
  "proptest",
  "prost",
  "prost-types",
- "rand 0.9.5",
  "redis",
  "regex",
  "reqwest 0.13.5",
@@ -6227,6 +6230,7 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "wasmtime",
 ]
 
 [[package]]

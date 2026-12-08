@@ -849,14 +849,14 @@ fn concrete_card(
     })
 }
 
-/// A string agent secret at the path `secretPath`.
+/// A string agent secret at the path `secret_path`.
 fn string_secret(environment_id: EnvironmentId, value: &str) -> AgentSecret {
     AgentSecret {
         owner: AgentSecretOwner::Environment,
         destinations: vec![],
         id: AgentSecretId::new(),
         environment_id,
-        path: CanonicalAgentSecretPath(vec!["secretPath".to_string()]),
+        path: CanonicalAgentSecretPath(vec!["secret_path".to_string()]),
         revision: AgentSecretRevision::INITIAL,
         secret_type: SchemaGraph::anonymous(SchemaType::string()),
         secret_value: Some(SchemaValue::String(value.to_string())),
@@ -9085,7 +9085,7 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
             [
                 config_permission("*"),
                 secret_permission("hold", "*"),
-                secret_permission("reveal", "secretPath"),
+                secret_permission("reveal", "secret_path"),
             ],
         )
         .store()
@@ -9383,7 +9383,7 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
             [
                 config_permission("*"),
                 secret_permission("hold", "*"),
-                secret_permission("reveal", "secretPath"),
+                secret_permission("reveal", "secret_path"),
             ],
         )
         .store()
@@ -9705,7 +9705,7 @@ fn is_stand_in_created(entry: &OplogEntry) -> bool {
     matches!(entry, OplogEntry::SecretStandInCreated { .. })
 }
 
-/// A `SecretHandleAgent` that may hold, but not reveal, the secret at `secretPath`. The card
+/// A `SecretHandleAgent` that may hold, but not reveal, the secret at `secret_path`. The card
 /// service answers from `authority`. The executor never commits by operation count and does not
 /// flush the agent status, so a gated commit holds the stand-in mapping.
 struct SecretDisguiseFixture {
@@ -10900,14 +10900,14 @@ async fn secret_disguise_public_history_redacts_tokens_and_retained_hint_repairs
     assert_eq!(direct.len(), 2);
     let rendered = serde_json::to_string(&direct)?;
     assert!(!rendered.contains(&token));
-    assert!(rendered.contains("‹secret secretPath›"));
+    assert!(rendered.contains("‹secret secret_path›"));
     assert!(!serde_json::to_string(&history)?.contains(DISGUISED_SECRET_VALUE));
 
     // Oplog search finds the hint by its kind and path, without the token.
     for query in [
         "secretstandincreated",
         "secret-stand-in-created",
-        "secret:secretPath",
+        "secret:secret_path",
     ] {
         let found = fixture
             .executor
@@ -12127,6 +12127,73 @@ async fn template_transfer_repaired_after_its_derived_child_reuses_the_child(
         )
         .await?;
     assert_eq!(installed.len(), 1);
+    Ok(())
+}
+
+/// A source revokes a card of its wallet through the registry. A never-live fork cut after
+/// the revoke, updated to its own revision, reproduces the recorded revoke result: the registry
+/// sees no further revoke and no card creation, and the update succeeds. Recording the revoked
+/// cards in the local card cache is allowed, since it reaches no peer.
+#[test]
+#[timeout("4m")]
+#[tracing::instrument]
+async fn a_completed_revoke_replays_on_a_never_live_fork_without_a_registry_mutation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        scope_card_overrides(&authority).with_agent_sockets(),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .update_agent_provision_config("ScopeCardAgent", |config| {
+            let positive = &mut config.initial_permissions.lower_bound.positive;
+            positive.extend(scope_card_initial_permissions());
+            positive.push(parse_polymorphic_permission("card(*) @ * : revoke : *").unwrap());
+        })
+        .store()
+        .await?;
+    let source = agent_key!("ScopeCardAgent", "never-live-revoke");
+    configure_scope_card_root(&authority, &component, &source)?;
+    let source_id = executor.start_agent(&component.id, source.clone()).await?;
+    let target_card = registry_test_card();
+    let target_card_id = target_card.card_id();
+    authority.add_card(target_card.clone());
+    executor
+        .queue_card_install(&source_id.agent_id, target_card)
+        .await?;
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &source,
+            "revoke_card_by_id",
+            data_value!(SchemaCardId::from(target_card_id.0)),
+        )
+        .await?;
+    assert_eq!(authority.revoke_card_count(), 1);
+    let created = authority.create_card_count.load(Ordering::SeqCst);
+    let cut = crate::never_live::tip(&executor, &source_id).await?;
+
+    let fork = executor.fork_worker_never_live(&source_id, cut).await?;
+    executor
+        .auto_update_worker(&fork, component.revision, false)
+        .await?;
+    let outcomes =
+        crate::never_live::settled_update_outcomes(&executor, &fork, OplogIndex::NONE).await?;
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert!(
+        matches!(outcomes[0].entry, PublicOplogEntry::SuccessfulUpdate(_)),
+        "{outcomes:?}"
+    );
+    assert_eq!(authority.revoke_card_count(), 1);
+    assert_eq!(authority.create_card_count.load(Ordering::SeqCst), created);
     Ok(())
 }
 

@@ -74,6 +74,10 @@ type Field struct {
 // StructFields returns the exported fields of a struct type in declaration
 // order. Non-structs (e.g. Unit) yield no fields.
 func (d *Engine) StructFields(t reflect.Type) []Field {
+	return d.structFields(t, true)
+}
+
+func (d *Engine) structFields(t reflect.Type, checkNames bool) []Field {
 	var out []Field
 	if t == nil || t.Kind() != reflect.Struct {
 		return out
@@ -85,7 +89,7 @@ func (d *Engine) StructFields(t reflect.Type) []Field {
 			continue
 		}
 		name := SchemaName(f.Name)
-		if other, ok := byName[name]; ok {
+		if other, ok := byName[name]; ok && checkNames {
 			d.reportNameClash(t, other, f.Name, name)
 		}
 		byName[name] = f.Name

@@ -90,6 +90,7 @@ pub suberror SchemaError {
   MisplacedRole(String)
   TextLengthRangeInverted
   BinaryByteRangeInverted
+  InvalidExample
   NullableNesting(inner~ : String)
 }
 pub fn SchemaError::equal(Self, Self) -> Bool

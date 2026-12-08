@@ -92,7 +92,7 @@ use prost::Message;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio_stream::wrappers::ReceiverStream;
@@ -111,6 +111,7 @@ mod kept_handle_deleting_child;
 mod replay_barrier_probe;
 mod task_updates;
 mod transient_remote_failures;
+mod wake_rpc_waiters;
 mod websocket_crash_probe;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -169,7 +170,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Suspends an RPC caller after 1 s and resumes it after 3 s, checking every 100 ms.
 fn fast_rpc_suspension(config: &mut GolemConfig) {
     config.suspend.rpc_suspend_after = Duration::from_secs(1);
-    config.suspend.rpc_resume_after = Duration::from_secs(3);
+    config.suspend.rpc_poll_after = Duration::from_secs(3);
     config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
 }
 
@@ -791,7 +792,7 @@ async fn raw_rpc_suspension_case(
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(|config| {
             config.suspend.rpc_suspend_after = Duration::from_secs(2);
-            config.suspend.rpc_resume_after = Duration::from_secs(1);
+            config.suspend.rpc_poll_after = Duration::from_secs(1);
         })),
         wrap_rpc: Some(
             Arc::new(RecordingRpc::new(
@@ -4937,6 +4938,9 @@ async fn session_failure_causes_survive_executor_restart(
                     .await?
             }
             "recovery-exit" => {
+                // Takeover requires an attached session. Stop the executor while the client
+                // is still connected so it cannot first journal a client-initiated detach.
+                executor.shutdown_and_wait_for_invocation_loops().await?;
                 drop(requests);
                 drop(responses);
                 drop(executor);
@@ -8774,6 +8778,7 @@ async fn typescript_streaming_guest_abi_e2e(
 }
 
 #[test]
+#[test_r::tag(latency)]
 #[timeout("3 minutes")]
 async fn effect_concurrent_stream_with_pending_websocket_readers(
     last_unique_id: &LastUniqueId,
@@ -8781,11 +8786,18 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
     #[tagged_as("tool_streaming_effect_caller")] effect: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    let test_started = Instant::now();
+    tracing::info!(phase = "executor setup", "Concurrent stream probe phase");
     let ExecutorTest {
         executor,
         component,
         ..
     } = ExecutorTest::start(deps, last_unique_id, effect).await?;
+    tracing::info!(
+        phase = "peer setup",
+        elapsed = ?test_started.elapsed(),
+        "Concurrent stream probe phase"
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let (connected_tx, mut connected_rx) = mpsc::unbounded_channel();
@@ -8830,13 +8842,37 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
         }
     });
 
+    let mut completed = 0;
+    let mut setup_elapsed = Duration::ZERO;
+    let mut stream_elapsed = Duration::ZERO;
     // Warm up without readers, then repeat both contended variants with fresh agents.
     for (readers, runs) in [(0, 1), (1, 10), (2, 20)] {
         for run in 0..runs {
+            let iteration_started = Instant::now();
+            let mut phase = "iteration setup";
+            let mut phase_started = iteration_started;
+            let mut record_phase = |next: &'static str| {
+                let now = Instant::now();
+                tracing::info!(
+                    readers,
+                    run,
+                    completed,
+                    phase = next,
+                    previous_phase = phase,
+                    previous_phase_elapsed = ?now.duration_since(phase_started),
+                    iteration_elapsed = ?now.duration_since(iteration_started),
+                    elapsed = ?now.duration_since(test_started),
+                    "Concurrent stream probe phase"
+                );
+                phase = next;
+                phase_started = now;
+            };
             let name = format!("stream-probe-{readers}-{run}");
             let expected = format!("hello-{readers}-{run}");
             let agent_id = agent_key!("ConcurrentStreamProbe", name, readers as f64, port as f64);
+            record_phase("start agent");
             let worker_id = executor.start_agent(&component.id, agent_id).await?;
+            record_phase("worker metadata");
             let metadata = executor.get_worker_metadata(&worker_id).await?;
             let start_key = IdempotencyKey::fresh();
             let start = executor
@@ -8849,17 +8885,26 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                 .expect_fingerprint(metadata.fingerprint.0)
                 .input_record(vec![stream_reference(1)])
                 .build()?;
+            record_phase("open session");
             let mut session = executor.open_session(start).await?;
+            let stream_started = Instant::now();
+            setup_elapsed += stream_started.duration_since(iteration_started);
             // The warm-up run may compile the component; a contended run must not stall.
             let budget = if readers == 0 {
                 RECOVERY_TIMEOUT
             } else {
                 GATE_TIMEOUT
             };
+            let mut ledger = OutputLedger::default();
+            let mut output_stream_id = None;
+            let mut values = Vec::new();
+            let mut ends = 0;
+            let mut finished = false;
             within(
                 budget,
                 format!("the stream with {readers} readers in run {run}"),
                 async {
+                    record_phase("session acceptance");
                     let accepted = session.accepted().await?;
                     let [mapping] = accepted.stream_mappings.as_slice() else {
                         anyhow::bail!("expected one input stream mapping");
@@ -8872,20 +8917,21 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                             .and_then(|handle| handle.stream_id)
                             .is_some()
                     );
+                    record_phase("send input");
                     session
                         .send_input(1, 0, SchemaValue::String(expected.clone()))
                         .await?;
+                    record_phase("finish input");
                     session.finish_input(1, 1).await?;
 
-                    let mut ledger = OutputLedger::default();
-                    let mut output_stream_id = None;
-                    let mut values = Vec::new();
-                    let mut ends = 0;
-                    let mut finished = false;
+                    record_phase("session response");
                     while let Some(response) = session.message().await? {
                         match response.response {
-                            Some(invocation_response::Response::InputAck(_)) => {}
+                            Some(invocation_response::Response::InputAck(_)) => {
+                                record_phase("received input acknowledgement");
+                            }
                             Some(invocation_response::Response::Result(result)) => {
+                                record_phase("received method result");
                                 let Some(invocation_session_result::Result::MethodResult(value)) =
                                     result.result
                                 else {
@@ -8900,6 +8946,7 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                                 output_stream_id = Some(reference.stream_id);
                             }
                             Some(invocation_response::Response::OutputItem(item)) => {
+                                record_phase("received output item");
                                 assert_eq!(Some(item.transport_stream_id), output_stream_id);
                                 ledger.item(&item)?;
                                 let Some(schema_value::Value::StringValue(value)) =
@@ -8910,6 +8957,7 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                                 values.push(value);
                             }
                             Some(invocation_response::Response::StreamEnd(end)) => {
+                                record_phase("received stream end");
                                 ledger.end(&end)?;
                                 assert!(matches!(
                                     end.outcome.and_then(|outcome| outcome.terminal),
@@ -8919,6 +8967,7 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                                 ends += 1;
                             }
                             Some(invocation_response::Response::Finished(completion)) => {
+                                record_phase("received invocation completion");
                                 assert!(matches!(
                                     completion.outcome,
                                     Some(invocation_session_completion::Outcome::Success(_))
@@ -8927,7 +8976,9 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                             }
                             other => anyhow::bail!("unexpected streaming response: {other:?}"),
                         }
+                        record_phase("session response");
                     }
+                    record_phase("session EOF checks");
                     // The echo completes, and each reader connected and the writer sent the input.
                     ledger.ensure_complete()?;
                     assert!(session.is_complete());
@@ -8936,11 +8987,13 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                     assert_eq!(ends, 1);
                     let mut paths = Vec::new();
                     for _ in 0..readers {
+                        record_phase("peer connection");
                         paths.push(connected_rx.recv().await.expect("WebSocket peer stopped"));
                     }
                     paths.sort();
                     assert_eq!(paths, ["/first", "/second"][..readers as usize]);
                     if readers > 0 {
+                        record_phase("peer write");
                         assert_eq!(
                             written_rx.recv().await.expect("WebSocket peer stopped"),
                             expected.as_bytes()
@@ -8949,9 +9002,41 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                     Ok::<_, anyhow::Error>(())
                 },
             )
-            .await??;
+            .await
+            .and_then(|result| result)
+            .map_err(|error| {
+                error.context(format!(
+                    "phase={phase}, phase_elapsed={:?}, readers={readers}, run={run}, \
+                     completed={completed}, elapsed={:?}, setup_elapsed={setup_elapsed:?}, \
+                     completed_stream_elapsed={stream_elapsed:?}, current_stream_elapsed={:?}, \
+                     output_stream_id={output_stream_id:?}, output_items={}, \
+                     output_ends={ends}, invocation_finished={finished}",
+                    phase_started.elapsed(),
+                    test_started.elapsed(),
+                    stream_started.elapsed(),
+                    values.len(),
+                ))
+            })?;
+            stream_elapsed += stream_started.elapsed();
+            completed += 1;
+            tracing::info!(
+                readers,
+                run,
+                completed,
+                iteration_elapsed = ?iteration_started.elapsed(),
+                elapsed = ?test_started.elapsed(),
+                setup_elapsed = ?setup_elapsed,
+                stream_elapsed = ?stream_elapsed,
+                "Concurrent stream probe iteration complete"
+            );
         }
     }
+    tracing::info!(
+        phase = "peer cleanup",
+        completed,
+        elapsed = ?test_started.elapsed(),
+        "Concurrent stream probe phase"
+    );
     if let Some(result) = peer.try_join_next() {
         result??;
     }
@@ -9769,7 +9854,7 @@ async fn durable_read_case(
         TestExecutorOverrides::configured(|config| {
             config.suspend.wait_suspend_grace = Duration::from_millis(100);
             config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
-            config.suspend.rpc_resume_after = Duration::from_secs(2);
+            config.suspend.rpc_poll_after = Duration::from_secs(2);
         }),
     )
     .await?;

@@ -272,6 +272,16 @@ fn render_oplog_attribution_lines(attribution: &PublicOplogEntryAttribution) -> 
                 lines.push(format_entity_invocation(pad, ancestor, false));
             }
             lines.push(format_entity_invocation(pad, &context.invocation, true));
+            if let Some(env_overlay) = &context.invocation.env_overlay {
+                lines.push(format!(
+                    "{pad}env overlay:       {}",
+                    env_overlay
+                        .iter()
+                        .map(|(name, value)| format!("{name}={value}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
+            }
             if let Some(PublicEntityInvocationOperation::Tool(tool)) = &context.invocation.operation
             {
                 lines.push(format!(
@@ -887,6 +897,40 @@ impl TextOutput for PublicOplogEntry {
                 logln(format!(
                     "{pad}span finished:     {:?}",
                     params.span_finished
+                ));
+            }
+            PublicOplogEntry::RpcWaiterRegistered(params) => {
+                logln(format_message_highlight("RPC WAITER REGISTERED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id)
+                ));
+                logln(format!(
+                    "{pad}waiter:            {}",
+                    format_id(&params.waiter_agent_id)
+                ));
+                logln(format!(
+                    "{pad}waiter env:        {}",
+                    format_id(&params.waiter_environment_id)
+                ));
+                logln(format!(
+                    "{pad}waiter fingerprint: {}",
+                    format_id(&params.waiter_fingerprint)
+                ));
+            }
+            PublicOplogEntry::RpcWaitersWoken(params) => {
+                logln(format_message_highlight("RPC WAITERS WOKEN"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id)
                 ));
             }
             PublicOplogEntry::OplogProcessorCheckpoint(params) => {
@@ -2102,6 +2146,7 @@ mod tests {
                 name: "authorize".to_string(),
             },
             start_index: golem_common::model::OplogIndex::from_u64(7),
+            env_overlay: None,
             call_mode: PublicEntityCallMode::Synchronous,
             operation: None,
         };
@@ -2111,6 +2156,10 @@ mod tests {
                 name: "filesystem".to_string(),
             },
             start_index: golem_common::model::OplogIndex::from_u64(11),
+            env_overlay: Some(std::collections::BTreeMap::from([
+                ("COLUMNS".to_string(), "132".to_string()),
+                ("TERM".to_string(), "xterm".to_string()),
+            ])),
             call_mode: PublicEntityCallMode::Asynchronous,
             operation: Some(PublicEntityInvocationOperation::Tool(
                 PublicToolInvocationOperation {
@@ -2139,6 +2188,7 @@ mod tests {
                 "entity chain:",
                 "tool middleware authorize (start #7, synchronous)",
                 "tool filesystem (start #11, asynchronous) [current]",
+                "env overlay:       COLUMNS=132 TERM=xterm",
                 "tool command:      files lookup",
                 "stdin requested:   true",
                 "stdout requested:  false",

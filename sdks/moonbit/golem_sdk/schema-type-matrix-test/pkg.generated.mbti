@@ -1,0 +1,145 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "golemcloud/golem_sdk/schema-type-matrix-test"
+
+import {
+  "golemcloud/golem_sdk/schema",
+  "golemcloud/golem_sdk/schema_model",
+  "moonbitlang/core/debug",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+type Address
+pub impl @schema.FromSchema for Address
+pub impl @schema.FromWire for Address
+pub impl @schema.IntoSchema for Address
+pub impl @schema.IntoWire for Address
+pub impl @schema.WireSchema for Address
+
+#derive(Eq, @debug.Debug)
+type ContainsUnion
+pub impl @schema.FromSchema for ContainsUnion
+pub impl @schema.FromWire for ContainsUnion
+pub impl @schema.IntoSchema for ContainsUnion
+pub impl @schema.IntoWire for ContainsUnion
+pub impl @schema.WireSchema for ContainsUnion
+
+#derive(Eq, @debug.Debug)
+type Delivery
+pub impl @schema.FromSchema for Delivery
+pub impl @schema.FromWire for Delivery
+pub impl @schema.IntoSchema for Delivery
+pub impl @schema.IntoWire for Delivery
+pub impl @schema.WireSchema for Delivery
+
+#derive(Eq, @debug.Debug)
+type DeliveryUnion
+pub impl @schema.FromSchema for DeliveryUnion
+pub impl @schema.FromWire for DeliveryUnion
+pub impl @schema.IntoSchema for DeliveryUnion
+pub impl @schema.IntoWire for DeliveryUnion
+pub impl @schema.WireSchema for DeliveryUnion
+
+#derive(Eq, @debug.Debug)
+type EmptyRecord
+pub impl @schema.FromSchema for EmptyRecord
+pub impl @schema.FromWire for EmptyRecord
+pub impl @schema.IntoSchema for EmptyRecord
+pub impl @schema.IntoWire for EmptyRecord
+pub impl @schema.WireSchema for EmptyRecord
+
+#derive(Eq, @debug.Debug)
+type Mode
+pub impl @schema.FromSchema for Mode
+pub impl @schema.FromWire for Mode
+pub impl @schema.IntoSchema for Mode
+pub impl @schema.IntoWire for Mode
+pub impl @schema.WireSchema for Mode
+
+#derive(Eq, @debug.Debug)
+type NestedUnion
+pub impl @schema.FromSchema for NestedUnion
+pub impl @schema.FromWire for NestedUnion
+pub impl @schema.IntoSchema for NestedUnion
+pub impl @schema.IntoWire for NestedUnion
+pub impl @schema.WireSchema for NestedUnion
+
+#derive(Eq, @debug.Debug)
+type Node
+pub impl @schema.FromSchema for Node
+pub impl @schema.FromWire for Node
+pub impl @schema.IntoSchema for Node
+pub impl @schema.IntoWire for Node
+pub impl @schema.WireSchema for Node
+
+#derive(Eq, @debug.Debug)
+type OverlapUnion
+pub impl @schema.FromSchema for OverlapUnion
+pub impl @schema.FromWire for OverlapUnion
+pub impl @schema.IntoSchema for OverlapUnion
+pub impl @schema.IntoWire for OverlapUnion
+pub impl @schema.WireSchema for OverlapUnion
+
+#derive(Eq, @debug.Debug)
+type PayloadVariant
+pub impl @schema.FromSchema for PayloadVariant
+pub impl @schema.FromWire for PayloadVariant
+pub impl @schema.IntoSchema for PayloadVariant
+pub impl @schema.IntoWire for PayloadVariant
+pub impl @schema.WireSchema for PayloadVariant
+
+#derive(Eq, @debug.Debug)
+type PrefixUnion
+pub impl @schema.FromSchema for PrefixUnion
+pub impl @schema.FromWire for PrefixUnion
+pub impl @schema.IntoSchema for PrefixUnion
+pub impl @schema.IntoWire for PrefixUnion
+pub impl @schema.WireSchema for PrefixUnion
+
+#derive(Eq, @debug.Debug)
+type PresenceUnion
+pub impl @schema.FromSchema for PresenceUnion
+pub impl @schema.FromWire for PresenceUnion
+pub impl @schema.IntoSchema for PresenceUnion
+pub impl @schema.IntoWire for PresenceUnion
+pub impl @schema.WireSchema for PresenceUnion
+
+#derive(Eq, @debug.Debug)
+type RegexUnion
+pub impl @schema.FromSchema for RegexUnion
+pub impl @schema.FromWire for RegexUnion
+pub impl @schema.IntoSchema for RegexUnion
+pub impl @schema.IntoWire for RegexUnion
+pub impl @schema.WireSchema for RegexUnion
+
+#derive(Eq, @debug.Debug)
+type Settings
+pub impl @schema.FromSchema for Settings
+pub impl @schema.FromWire for Settings
+pub impl @schema.IntoSchema for Settings
+pub impl @schema.IntoWire for Settings
+pub impl @schema.WireSchema for Settings
+
+#derive(Eq, @debug.Debug)
+type SuffixUnion
+pub impl @schema.FromSchema for SuffixUnion
+pub impl @schema.FromWire for SuffixUnion
+pub impl @schema.IntoSchema for SuffixUnion
+pub impl @schema.IntoWire for SuffixUnion
+pub impl @schema.WireSchema for SuffixUnion
+
+#derive(Eq, @debug.Debug)
+type UnitVariant
+pub impl @schema.FromSchema for UnitVariant
+pub impl @schema.FromWire for UnitVariant
+pub impl @schema.IntoSchema for UnitVariant
+pub impl @schema.IntoWire for UnitVariant
+pub impl @schema.WireSchema for UnitVariant
+
+// Type aliases
+
+// Traits

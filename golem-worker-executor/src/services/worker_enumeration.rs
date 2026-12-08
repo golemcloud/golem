@@ -4,10 +4,7 @@ use crate::services::golem_config::GolemConfig;
 use crate::services::golem_config::{Limits, ScanBudget};
 use crate::services::oplog::OplogService;
 use crate::services::worker::WorkerService;
-use crate::services::{
-    HasComponentService, HasConfig, HasOplogService, HasWorkerService, UsesAllDeps,
-};
-use crate::worker::Worker;
+use crate::services::{HasComponentService, HasConfig, HasOplogService, HasWorkerService};
 use crate::worker::status::calculate_last_known_status_with_checkpoint;
 use crate::workerctx::WorkerCtx;
 use async_trait::async_trait;
@@ -140,18 +137,20 @@ impl<Ctx: WorkerCtx> RunningWorkerEnumerationService
 
         let mut workers: Vec<AgentMetadata> = vec![];
         for (agent_id, worker) in active_agents {
-            let initial = worker.get_initial_worker_metadata();
-            let owned_agent_id =
-                golem_common::model::OwnedAgentId::new(initial.environment_id, &agent_id);
-            let Some(metadata) = Worker::get_latest_metadata(worker.all(), &owned_agent_id).await?
-            else {
+            if agent_id.type_id() != Some(type_id)
+                || worker.owned_agent_id().environment_id != *environment_id
+            {
+                continue;
+            }
+            let Some(status) = worker.resident_listing_status().await? else {
                 continue;
             };
-            if metadata.environment_id == *environment_id
-                && metadata.agent_id.type_id() == Some(type_id)
-                && (metadata.last_known_status.reported_status() == AgentStatus::Running)
-                && filter.clone().is_none_or(|f| f.matches(&metadata))
-            {
+            if status.reported_status() != AgentStatus::Running {
+                continue;
+            }
+            let mut metadata = worker.get_initial_worker_metadata();
+            metadata.last_known_status = status.as_ref().clone();
+            if filter.as_ref().is_none_or(|f| f.matches(&metadata)) {
                 workers.push(metadata);
             }
         }

@@ -83,6 +83,7 @@ impl TestWorkerExecutor {
             .await
     }
 
+    #[tracing::instrument(level = "debug", skip_all)]
     async fn open_session_with(
         &self,
         first: invocation_request::Request,

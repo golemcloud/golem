@@ -110,6 +110,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       js.Dynamic.literal(
         timestamp = ts(),
         agentId = golem.host.js.JsAgentId(golem.host.js.JsUuid.fromUuid(invocationUuid)),
+        agentTypeName = "ConfiguredAgent",
         ownerKind = "component-agent",
         componentRevision = js.BigInt("3"),
         env = js.Array[js.Any](),
@@ -118,7 +119,6 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         componentSize = js.BigInt("1024"),
         initialTotalLinearMemorySize = js.BigInt("65536"),
         initialActivePlugins = js.Array[js.Any](),
-        localAgentConfig = js.Array[js.Any](),
         neverLive = neverLive
       )
     )
@@ -130,6 +130,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       assertTrue(
         marked.asInstanceOf[OplogEntry.Create].params.neverLive,
         !unmarked.asInstanceOf[OplogEntry.Create].params.neverLive,
+        marked.asInstanceOf[OplogEntry.Create].params.agentId == golem.AgentId(invocationUuid),
+        marked.asInstanceOf[OplogEntry.Create].params.agentTypeName.contains("ConfiguredAgent"),
         marked.asInstanceOf[OplogEntry.Create].params.componentRevision == BigInt(3)
       )
     },
@@ -948,6 +950,39 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       )
       val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.SpanClosed]
       assertTrue(parsed.resourceStartIndex.isEmpty, parsed.spanFinished.outcome == SpanOutcome.Failed)
+    },
+    test("RpcWaiterRegistered from dynamic") {
+      val raw = wrapEntry(
+        "rpc-waiter-registered",
+        js.Dynamic.literal(
+          timestamp = ts(1700000010, 100),
+          invocationId = js.Dynamic.literal(highBits = js.BigInt("1"), lowBits = js.BigInt("2")),
+          waiterAgentId =
+            js.Dynamic.literal(uuid = js.Dynamic.literal(highBits = js.BigInt("3"), lowBits = js.BigInt("4"))),
+          waiterEnvironmentId =
+            js.Dynamic.literal(uuid = js.Dynamic.literal(highBits = js.BigInt("5"), lowBits = js.BigInt("6"))),
+          waiterFingerprint = js.Dynamic.literal(highBits = js.BigInt("7"), lowBits = js.BigInt("8"))
+        )
+      )
+      val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.RpcWaiterRegistered]
+      assertTrue(
+        parsed.timestamp == ContextApi.DateTime(BigInt(1700000010), 100),
+        parsed.invocationId == new java.util.UUID(1L, 2L),
+        parsed.waiterAgentId == golem.AgentId(new java.util.UUID(3L, 4L)),
+        parsed.waiterEnvironmentId == new java.util.UUID(5L, 6L),
+        parsed.waiterFingerprint == new java.util.UUID(7L, 8L)
+      )
+    },
+    test("RpcWaitersWoken from dynamic") {
+      val raw = wrapEntry(
+        "rpc-waiters-woken",
+        js.Dynamic.literal(
+          timestamp = ts(),
+          invocationId = js.Dynamic.literal(highBits = js.BigInt("9"), lowBits = js.BigInt("10"))
+        )
+      )
+      val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.RpcWaitersWoken]
+      assertTrue(parsed.invocationId == new java.util.UUID(9L, 10L))
     },
     test("FilesystemOrderingPoint from dynamic") {
       val raw = wrapEntry(

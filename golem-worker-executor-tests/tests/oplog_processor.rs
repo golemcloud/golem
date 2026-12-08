@@ -258,7 +258,7 @@ async fn processor_foreign_secret_results_require_cards_including_mixed_batches(
             },
             environment_id: id,
             owner: AgentSecretOwner::Environment,
-            path: CanonicalAgentSecretPath(vec!["secretPath".into()]),
+            path: CanonicalAgentSecretPath(vec!["secret_path".into()]),
             revision: AgentSecretRevision::INITIAL,
             destinations: vec![],
             secret_type: SchemaGraph::anonymous(SchemaType::string()),
@@ -291,7 +291,7 @@ async fn processor_foreign_secret_results_require_cards_including_mixed_batches(
     )
     .await?;
     let foreign_grant = parse_polymorphic_permission(
-        "secret(test@golem/test-app/foreign-env) @ * : * : secretPath",
+        "secret(test@golem/test-app/foreign-env) @ * : * : secret_path",
     )?;
     let mut providers = Vec::new();
     let mut provider_bindings = Vec::new();
@@ -306,7 +306,7 @@ async fn processor_foreign_secret_results_require_cards_including_mixed_batches(
                 config.initial_permissions.lower_bound.positive.extend([
                     foreign_grant.clone(),
                     parse_polymorphic_permission(
-                        "secret(test@golem/test-app/test-env) @ * : hold : secretPath",
+                        "secret(test@golem/test-app/test-env) @ * : hold : secret_path",
                     )
                     .unwrap(),
                 ]);
@@ -393,7 +393,7 @@ async fn processor_foreign_secret_results_require_cards_including_mixed_batches(
                                 },
                                 environment_id: environment.0.into(),
                                 owner: golem_common::schema::schema_value::SecretOwner::Environment,
-                                config_key: Some(vec!["secretPath".into()]),
+                                config_key: Some(vec!["secret_path".into()]),
                                 resolved_at: jiff::Timestamp::UNIX_EPOCH,
                                 category: None,
                             })],
@@ -429,7 +429,7 @@ async fn processor_foreign_secret_results_require_cards_including_mixed_batches(
                 .initial_permissions
                 .lower_positive
                 .push(parse_polymorphic_permission(
-                    "secret(?env) @ * : * : secretPath",
+                    "secret(?env) @ * : * : secret_path",
                 )?);
         }
         authority.add_card(StoredCard::Polymorphic(config.initial_permissions.clone()));
@@ -734,6 +734,7 @@ async fn recover_accepted_batch(
             auth_ctx: Some(executor.auth_ctx().into()),
             caller: Some(callers::anonymous().into()),
             expected_fingerprint: None,
+            never_live: false,
         })
         .await?
         .into_inner();

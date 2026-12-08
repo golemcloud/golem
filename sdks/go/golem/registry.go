@@ -71,12 +71,8 @@ type agentEntry struct {
 // many agent types, but a worker is initialized as exactly one of them — so the
 // live state is held here rather than on the (shared, immutable) type entry.
 type instance struct {
-	def   *agentEntry
-	state any
-	// config is the agent's materialized config (its Cfg value), cached for the
-	// worker's life on first read. Its local fields are read from the host once;
-	// its secret fields are lazy handles that re-read on Secret.Get(). nil until
-	// the first Config/InitContext.Config call.
+	def    *agentEntry
+	state  any
 	config any
 }
 
