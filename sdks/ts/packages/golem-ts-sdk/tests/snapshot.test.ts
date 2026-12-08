@@ -456,15 +456,9 @@ describe('snapshot — typed state', () => {
     }
   });
 
-  it('keeps an absent, a null and a present nullable optional field next to a marker', async () => {
+  it('restores an absent and a present nullable optional field next to a marker, and refuses null at save', async () => {
     const creator = new PrincipalRef('https://login.example/', 'Subject-1');
-    for (const [label, note, json] of [
-      ['Absent', undefined, {}],
-      ['Null', null, { note: null }],
-      ['Present', 'x', { note: 'x' }],
-    ] as const) {
-      const name = `PrincipalSnapshotNullable${label}`;
-      let seen: { hasNote: boolean; note: unknown } | undefined;
+    const define = (name: string, note: string | null | undefined, seen: { note?: unknown }) =>
       defineAgent({
         name,
         id: { name: z.string() },
@@ -476,19 +470,30 @@ describe('snapshot — typed state', () => {
         init: () => (note === undefined ? { creator } : { creator, note }),
         methods: {
           check() {
-            seen = { hasNote: this.note !== undefined, note: this.note };
+            seen.note = this.note;
           },
         },
       });
+    for (const [label, note] of [
+      ['Absent', undefined],
+      ['Present', 'x'],
+    ] as const) {
+      const name = `PrincipalSnapshotNullable${label}`;
+      const seen: { note?: unknown } = { note: 'unset' };
+      define(name, note, seen);
       const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
       expect(jsonOf(snapshot.data)).toEqual({
         creator: { issuer: 'https://login.example/', subject: 'Subject-1' },
-        ...json,
+        note: note ?? null,
       });
       const restored = await restore(name, snapshot.data);
       await restored.invoke('check', schemaValueToWit(v.record([])), anonymousContext);
-      expect(seen).toEqual({ hasNote: note !== undefined, note });
+      expect(seen.note).toBe(note);
     }
+    define('PrincipalSnapshotNullableNull', null, {});
+    await expect(
+      (await initiate('PrincipalSnapshotNullableNull')).saveSnapshot(),
+    ).rejects.toContain('the restored state differs at note');
   });
 
   it('restores a PrincipalRef inside a tagged union member', async () => {
