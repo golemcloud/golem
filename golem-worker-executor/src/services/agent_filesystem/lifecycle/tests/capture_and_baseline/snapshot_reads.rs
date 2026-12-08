@@ -19,8 +19,9 @@ use golem_common::model::filesystem::{
 };
 use golem_common::model::oplog::OplogIndex;
 use golem_service_base::model::FileReadResponse;
+use std::time::Duration;
 use test_r::test;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 /// The restore of the files of a capture directory, with its own slots of the reads.
 struct CaptureRestore {
@@ -28,16 +29,44 @@ struct CaptureRestore {
     slots: Arc<Semaphore>,
     /// The paths of the capture directory that the restores of one file wrote, in order.
     restored: std::sync::Mutex<Vec<PathBuf>>,
+    /// The hold of the next restore of one file.
+    held: std::sync::Mutex<Option<RestoreHold>>,
+}
+
+/// What a held restore of one file waits on: it says that it started, and it writes the file when
+/// the test releases it.
+struct RestoreHold {
+    started: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+/// The test side of a held restore of one file.
+struct HeldRestore {
+    started: oneshot::Receiver<()>,
+    release: oneshot::Sender<()>,
 }
 
 impl CaptureRestore {
-    fn new(files: &[(&str, &[u8])], record: &serde_json::Value, slots: usize) -> Self {
+    fn new(files: &[(&str, &[u8])], record: &serde_json::Value, slots: usize) -> Arc<Self> {
         let capture = tempfile::tempdir().unwrap();
         write_capture_directory(capture.path(), files, record);
-        Self {
+        Arc::new(Self {
             capture,
             slots: Arc::new(Semaphore::new(slots)),
             restored: std::sync::Mutex::default(),
+            held: std::sync::Mutex::default(),
+        })
+    }
+
+    /// Holds the next restore of one file. The held restore runs as a job of its own, as a
+    /// blocking task of the store does, so it runs on when its caller drops.
+    fn hold_next_restore(&self) -> HeldRestore {
+        let (started, started_receiver) = oneshot::channel();
+        let (release_sender, release) = oneshot::channel();
+        *self.held.lock().unwrap() = Some(RestoreHold { started, release });
+        HeldRestore {
+            started: started_receiver,
+            release: release_sender,
         }
     }
 }
@@ -50,16 +79,31 @@ impl RestoreFile for CaptureRestore {
     async fn restore_file(&self, path: &Path, into: &Path) -> Result<SavedEntry, anyhow::Error> {
         self.restored.lock().unwrap().push(path.to_path_buf());
         let source = self.capture.path().join(path);
-        Ok(match std::fs::symlink_metadata(&source) {
-            Ok(metadata) if metadata.is_file() => {
-                std::fs::copy(&source, into.join(path.file_name().unwrap()))?;
-                SavedEntry::File
+        let into = into.join(path.file_name().unwrap());
+        let restore = move || {
+            anyhow::Ok(match std::fs::symlink_metadata(&source) {
+                Ok(metadata) if metadata.is_file() => {
+                    std::fs::copy(&source, &into)?;
+                    SavedEntry::File
+                }
+                Ok(metadata) if metadata.is_symlink() => SavedEntry::Symlink,
+                Ok(_) => SavedEntry::NotRegular,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => SavedEntry::Absent,
+                Err(_) => SavedEntry::NotRegular,
+            })
+        };
+        let held = self.held.lock().unwrap().take();
+        match held {
+            None => restore(),
+            Some(RestoreHold { started, release }) => {
+                tokio::spawn(async move {
+                    let _ = started.send(());
+                    let _ = release.await;
+                    restore()
+                })
+                .await?
             }
-            Ok(metadata) if metadata.is_symlink() => SavedEntry::Symlink,
-            Ok(_) => SavedEntry::NotRegular,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => SavedEntry::Absent,
-            Err(_) => SavedEntry::NotRegular,
-        })
+        }
     }
 }
 
@@ -67,14 +111,14 @@ impl RestoreFile for CaptureRestore {
 async fn read(
     store: &InitialFileStore,
     scratch: &HostDirectory,
-    restore: &CaptureRestore,
+    restore: &Arc<CaptureRestore>,
     path: &str,
 ) -> Result<FileReadResponse, SnapshotReadFailure> {
     read_snapshot_file(
         scratch.path(),
-        &store.loader,
+        Arc::clone(&store.loader),
         store.environment_id,
-        restore,
+        Arc::clone(restore),
         FileReadSource::Snapshot {
             index: OplogIndex::from_u64(7),
         },
@@ -195,4 +239,45 @@ async fn a_record_that_a_start_cannot_use_is_a_failed_restore() {
             Err(SnapshotReadFailure::Restore)
         );
     }
+}
+
+#[test]
+async fn a_read_dropped_before_its_head_keeps_its_slot_until_its_restore_ends() {
+    let store = InitialFileStore::new().await;
+    let scratch = scratch_directory().await;
+    let restore = CaptureRestore::new(
+        &[("a.txt", b"saved")],
+        &record(&[], serde_json::json!([]), serde_json::json!([])),
+        1,
+    );
+    let held = restore.hold_next_restore();
+
+    {
+        let dropped = read(&store, &scratch, &restore, "/a.txt");
+        tokio::pin!(dropped);
+        tokio::select! {
+            result = &mut dropped => panic!("the held read ended: {:?}", result.map(drop)),
+            started = held.started => started.unwrap(),
+        }
+    }
+    let while_held = read(&store, &scratch, &restore, "/a.txt").await.map(drop);
+    held.release.send(()).unwrap();
+    let mut after_release = read(&store, &scratch, &restore, "/a.txt").await;
+    for _ in 0..500 {
+        if !matches!(
+            after_release,
+            Err(SnapshotReadFailure::Read(FileReadError::Busy))
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        after_release = read(&store, &scratch, &restore, "/a.txt").await;
+    }
+
+    // The restore of the dropped read still writes into its directory, so the read keeps its slot.
+    assert_eq!(
+        while_held,
+        Err(SnapshotReadFailure::Read(FileReadError::Busy))
+    );
+    assert_eq!(content(after_release.unwrap()).await, Ok(b"saved".to_vec()));
 }

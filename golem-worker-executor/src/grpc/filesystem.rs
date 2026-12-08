@@ -23,6 +23,7 @@ use crate::services::agent_filesystem::SnapshotReadFailure;
 use crate::worker::Worker;
 use golem_common::base_model::RESERVED_TYPE_TAG;
 use golem_common::model::filesystem::{FileReadMode, FileReadSource};
+use std::sync::Arc;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
@@ -207,7 +208,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 .agent_filesystems()
                 .read_snapshot_file(
                     owned_agent_id.environment_id,
-                    &snapshot.restore,
+                    Arc::new(snapshot.restore),
                     FileReadSource::Snapshot {
                         index: snapshot.index,
                     },

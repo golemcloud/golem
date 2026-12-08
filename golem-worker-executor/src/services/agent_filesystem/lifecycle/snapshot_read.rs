@@ -31,6 +31,7 @@ use golem_service_base::model::FileReadResponse;
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -76,13 +77,15 @@ impl From<FileReadError> for SnapshotReadFailure {
 ///
 /// The read takes a slot of the reads first, and gives `Busy` when every slot is taken. The read
 /// writes into a new directory below `scratch`. The slot and the directory go away when the body
-/// ends or drops. A failure of the store, and a record that a start cannot use, give `Restore`. A
-/// failure of the cache or of the scratch directory gives `Storage`.
-pub(crate) async fn read_snapshot_file(
+/// ends or drops. A restore of the store runs on when its caller drops, so a task of its own finds
+/// the file and holds the slot and the directory until then, also when the caller of the read
+/// drops before the head. A failure of the store, and a record that a start cannot use, give
+/// `Restore`. A failure of the cache or of the scratch directory gives `Storage`.
+pub(crate) async fn read_snapshot_file<Restore: RestoreFile + 'static>(
     scratch: &HostPath,
-    loader: &FileLoader,
+    loader: Arc<FileLoader>,
     environment_id: EnvironmentId,
-    snapshot: &impl RestoreFile,
+    snapshot: Arc<Restore>,
     source: FileReadSource,
     path: &str,
     selection: FileByteSelection,
@@ -91,12 +94,36 @@ pub(crate) async fn read_snapshot_file(
     selection.validate()?;
     let slot = snapshot.try_read_slot().ok_or(FileReadError::Busy)?;
     let relative = PathBuf::from(&path[1..]);
-    let directory = ScratchDirectory(Some(
-        HostDirectory::create_in(scratch, OsStr::new(&uuid::Uuid::new_v4().to_string()))
-            .await
-            .map_err(|error| storage("make the directory of a snapshot read", error))?,
-    ));
-    let found = find(&directory, loader, environment_id, snapshot, &relative).await?;
+    let scratch = scratch.clone();
+    tokio::spawn(async move {
+        let directory = ScratchDirectory(Some(
+            HostDirectory::create_in(&scratch, OsStr::new(&uuid::Uuid::new_v4().to_string()))
+                .await
+                .map_err(|error| storage("make the directory of a snapshot read", error))?,
+        ));
+        let found = find(&directory, &loader, environment_id, &*snapshot, &relative).await?;
+        respond(
+            found,
+            source,
+            selection,
+            ReadHold {
+                _directory: directory,
+                _slot: slot,
+            },
+        )
+        .await
+    })
+    .await
+    .map_err(|error| storage("find the file of a snapshot read", error))?
+}
+
+/// The response of a read that found `found`. The body holds `hold` until it ends or drops.
+async fn respond(
+    found: Found,
+    source: FileReadSource,
+    selection: FileByteSelection,
+    hold: ReadHold,
+) -> Result<FileReadResponse, SnapshotReadFailure> {
     let (file, modified) = match found {
         Found::Rejected(head) => {
             return Ok(FileReadResponse {
@@ -131,15 +158,7 @@ pub(crate) async fn read_snapshot_file(
     Ok(FileReadResponse {
         head: FileReadHead::File(head),
         source,
-        body: body(
-            file,
-            offset,
-            length,
-            ReadHold {
-                _directory: directory,
-                _slot: slot,
-            },
-        ),
+        body: body(file, offset, length, hold),
     })
 }
 

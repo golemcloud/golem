@@ -242,7 +242,7 @@ impl AgentFilesystems {
     pub(crate) async fn read_snapshot_file(
         &self,
         environment_id: golem_common::model::environment::EnvironmentId,
-        snapshot: &impl RestoreFile,
+        snapshot: Arc<impl RestoreFile + 'static>,
         source: golem_common::model::filesystem::FileReadSource,
         path: &str,
         selection: golem_common::model::filesystem::FileByteSelection,
@@ -253,7 +253,7 @@ impl AgentFilesystems {
             .ok_or(golem_common::model::filesystem::FileReadError::Lifecycle)?;
         read_snapshot_file(
             self.scratch.path(),
-            &self.file_loader,
+            Arc::clone(&self.file_loader),
             environment_id,
             snapshot,
             source,
