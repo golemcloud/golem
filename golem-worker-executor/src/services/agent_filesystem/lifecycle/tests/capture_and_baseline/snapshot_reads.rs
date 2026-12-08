@@ -33,17 +33,19 @@ struct CaptureRestore {
     held: std::sync::Mutex<Option<RestoreHold>>,
 }
 
-/// What a held restore of one file waits on: it says that it started, and it writes the file when
-/// the test releases it.
+/// What a held restore of one file waits on: it says that it started, it writes the file when the
+/// test releases it, and it tells how the write ended.
 struct RestoreHold {
     started: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
+    written: oneshot::Sender<Result<SavedEntry, String>>,
 }
 
 /// The test side of a held restore of one file.
 struct HeldRestore {
     started: oneshot::Receiver<()>,
     release: oneshot::Sender<()>,
+    written: oneshot::Receiver<Result<SavedEntry, String>>,
 }
 
 impl CaptureRestore {
@@ -63,10 +65,16 @@ impl CaptureRestore {
     fn hold_next_restore(&self) -> HeldRestore {
         let (started, started_receiver) = oneshot::channel();
         let (release_sender, release) = oneshot::channel();
-        *self.held.lock().unwrap() = Some(RestoreHold { started, release });
+        let (written, written_receiver) = oneshot::channel();
+        *self.held.lock().unwrap() = Some(RestoreHold {
+            started,
+            release,
+            written,
+        });
         HeldRestore {
             started: started_receiver,
             release: release_sender,
+            written: written_receiver,
         }
     }
 }
@@ -95,16 +103,35 @@ impl RestoreFile for CaptureRestore {
         let held = self.held.lock().unwrap().take();
         match held {
             None => restore(),
-            Some(RestoreHold { started, release }) => {
+            Some(RestoreHold {
+                started,
+                release,
+                written,
+            }) => {
                 tokio::spawn(async move {
                     let _ = started.send(());
                     let _ = release.await;
-                    restore()
+                    let result = restore();
+                    let _ = written.send(
+                        result
+                            .as_ref()
+                            .map(|entry| *entry)
+                            .map_err(|error| format!("{error:#}")),
+                    );
+                    result
                 })
                 .await?
             }
         }
     }
+}
+
+/// The names in the directory `scratch`.
+fn entries(scratch: &HostDirectory) -> Vec<std::ffi::OsString> {
+    std::fs::read_dir(scratch.path().as_path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect()
 }
 
 /// Reads `path` from the snapshot that `restore` gives.
@@ -242,7 +269,7 @@ async fn a_record_that_a_start_cannot_use_is_a_failed_restore() {
 }
 
 #[test]
-async fn a_read_dropped_before_its_head_keeps_its_slot_until_its_restore_ends() {
+async fn a_read_dropped_before_its_head_keeps_its_slot_and_directory_until_its_restore_ends() {
     let store = InitialFileStore::new().await;
     let scratch = scratch_directory().await;
     let restore = CaptureRestore::new(
@@ -261,7 +288,11 @@ async fn a_read_dropped_before_its_head_keeps_its_slot_until_its_restore_ends() 
         }
     }
     let while_held = read(&store, &scratch, &restore, "/a.txt").await.map(drop);
+    // A directory that went with the caller would go away in this time.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let directories_while_held = entries(&scratch).len();
     held.release.send(()).unwrap();
+    let written = held.written.await.unwrap();
     let mut after_release = read(&store, &scratch, &restore, "/a.txt").await;
     for _ in 0..500 {
         if !matches!(
@@ -273,11 +304,24 @@ async fn a_read_dropped_before_its_head_keeps_its_slot_until_its_restore_ends() 
         tokio::time::sleep(Duration::from_millis(10)).await;
         after_release = read(&store, &scratch, &restore, "/a.txt").await;
     }
+    let after_release = content(after_release.unwrap()).await;
+    let mut left = Vec::new();
+    for _ in 0..500 {
+        left = entries(&scratch);
+        if left.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
-    // The restore of the dropped read still writes into its directory, so the read keeps its slot.
+    // The restore of the dropped read still writes into its directory, so the read keeps its slot
+    // and its directory until the restore ends, and then removes the directory.
     assert_eq!(
         while_held,
         Err(SnapshotReadFailure::Read(FileReadError::Busy))
     );
-    assert_eq!(content(after_release.unwrap()).await, Ok(b"saved".to_vec()));
+    assert_eq!(directories_while_held, 1);
+    assert_eq!(written, Ok(SavedEntry::File));
+    assert_eq!(after_release, Ok(b"saved".to_vec()));
+    assert_eq!(left, Vec::<std::ffi::OsString>::new());
 }
