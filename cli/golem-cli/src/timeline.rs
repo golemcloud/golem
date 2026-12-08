@@ -30,8 +30,7 @@ use golem_common::base_model::api::error_code;
 use golem_common::model::caller::PublicCaller;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{
-    ControlAction, OplogCursor, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
-    PublicOplogPageEntry,
+    OplogCursor, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogPageEntry,
 };
 use golem_common::model::{AgentId, InvocationId, OwnedInvocationId, Timestamp};
 use serde::Serialize;
@@ -73,15 +72,20 @@ const KINDS: &[&str] = &[
     "AgentInvocationSettled",
     "CancelPendingInvocation",
     "Error",
-    "Control",
+    "SimulatedCrash",
     "PendingUpdate",
     "Revert",
     "ActivatePlugin",
     "DeactivatePlugin",
 ];
 
-/// The oplog query of a timeline: the entries whose type is in [`KINDS`], and the `Start` entries
-/// whose function is in [`WAITS`], [`CALLS`] or [`REJECTED_CALLS`]. A custom durable function with one of these names
+/// The entry types that a timeline shows only when they have a requester. Without a requester, the
+/// executor wrote them for itself, for example at a suspend.
+const REQUESTED_KINDS: &[&str] = &["Interrupted", "Resumed"];
+
+/// The oplog query of a timeline: the entries whose type is in [`KINDS`], the entries whose type is
+/// in [`REQUESTED_KINDS`] and that have a requester, and the `Start` entries whose function is in
+/// [`WAITS`], [`CALLS`] or [`REJECTED_CALLS`]. A custom durable function with one of these names
 /// also matches.
 pub fn timeline_query() -> String {
     let exactly = |names: &mut dyn Iterator<Item = &&str>| {
@@ -89,8 +93,9 @@ pub fn timeline_query() -> String {
         format!("/^({})$/", names.collect::<Vec<_>>().join("|"))
     };
     format!(
-        "entry-type:{} OR function-name:{}",
+        "entry-type:{} OR (entry-type:{} AND requester:/.+/) OR function-name:{}",
         exactly(&mut KINDS.iter()),
+        exactly(&mut REQUESTED_KINDS.iter()),
         exactly(&mut WAITS.iter().chain(CALLS).chain(REJECTED_CALLS))
     )
 }
@@ -151,7 +156,8 @@ pub enum TimelineEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         denial: Option<String>,
     },
-    /// A control of the agent or of an invocation, with the principal that asked for it.
+    /// A control of the agent or of an invocation, with the principal that asked for it. The
+    /// entry that records the effect of the control names its requester.
     Control { action: String, actor: PublicCaller },
     /// A failure of the agent, or of the invocation that the entry names.
     Error { error: String },
@@ -235,9 +241,15 @@ fn classify(entry: &PublicOplogEntry) -> Option<(TimelineEvent, Owner)> {
         E::AgentInvocationSettled(params) => {
             invocation(InvocationPhase::Settled, params.invocation_id)
         }
-        E::CancelPendingInvocation(params) => {
-            invocation(InvocationPhase::Cancelled, params.invocation_id)
-        }
+        // The cancel of a pending invocation with a requester is a control of that invocation.
+        E::CancelPendingInvocation(params) => match &params.requester {
+            Some(requester) => control(
+                "cancel-invocation",
+                requester,
+                Owner::Invocation(params.invocation_id),
+            ),
+            None => invocation(InvocationPhase::Cancelled, params.invocation_id),
+        },
         E::Error(params) => (
             TimelineEvent::Error {
                 error: params.error.clone(),
@@ -261,14 +273,9 @@ fn classify(entry: &PublicOplogEntry) -> Option<(TimelineEvent, Owner)> {
                 .map_or(Owner::Agent, |id| Owner::Anchor(id.anchor));
             (event, owner)
         }
-        E::Control(params) => {
-            // The cancel of a pending invocation is a control of that invocation.
-            let owner = match &params.action {
-                ControlAction::CancelInvocation(cancel) => Owner::Invocation(cancel.invocation_id),
-                _ => Owner::Agent,
-            };
-            control(params.action.name(), &params.requester, owner)
-        }
+        E::Interrupted(params) => control("interrupt", params.requester.as_ref()?, Owner::Agent),
+        E::Resumed(params) => control("resume", params.requester.as_ref()?, Owner::Agent),
+        E::SimulatedCrash(params) => control("simulate-crash", &params.requester, Owner::Agent),
         E::PendingUpdate(params) => control("update", &params.requester, Owner::Agent),
         E::Revert(params) => control("revert", &params.requester, Owner::Agent),
         E::ActivatePlugin(params) => control("activate-processor", &params.requester, Owner::Agent),
@@ -537,8 +544,7 @@ mod tests {
     use golem_common::model::oplog::host_functions::HostFunctionName;
     use golem_common::model::oplog::public_oplog_entry::*;
     use golem_common::model::oplog::{
-        AgentMethodInvocationParameters, CancelInvocationControl, DurableInvocationId, LogLevel,
-        PublicDurableFunctionType,
+        AgentMethodInvocationParameters, DurableInvocationId, LogLevel, PublicDurableFunctionType,
     };
     use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
     use golem_schema::Empty;
@@ -645,13 +651,44 @@ mod tests {
         (at(index), entry)
     }
 
-    fn control(index: u64, action: ControlAction, actor: u128) -> (OplogIndex, PublicOplogEntry) {
-        let entry = PublicOplogEntry::Control(ControlParams {
+    fn interrupted(index: u64, actor: Option<u128>) -> (OplogIndex, PublicOplogEntry) {
+        let entry = PublicOplogEntry::Interrupted(InterruptedParams {
             timestamp: timestamp(index),
-            requester: account(actor),
-            action,
+            requester: actor.map(account),
         });
         (at(index), entry)
+    }
+
+    fn resumed(index: u64, actor: Option<u128>) -> (OplogIndex, PublicOplogEntry) {
+        let entry = PublicOplogEntry::Resumed(ResumedParams {
+            timestamp: timestamp(index),
+            requester: actor.map(account),
+        });
+        (at(index), entry)
+    }
+
+    fn crashed(index: u64, actor: u128) -> (OplogIndex, PublicOplogEntry) {
+        let entry = PublicOplogEntry::SimulatedCrash(SimulatedCrashParams {
+            timestamp: timestamp(index),
+            requester: account(actor),
+        });
+        (at(index), entry)
+    }
+
+    fn cancelled(index: u64, id: u128, actor: Option<u128>) -> (OplogIndex, PublicOplogEntry) {
+        let entry = PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
+            timestamp: timestamp(index),
+            invocation_id: invocation(id),
+            requester: actor.map(account),
+        });
+        (at(index), entry)
+    }
+
+    fn control(action: &str, actor: u128) -> TimelineEvent {
+        TimelineEvent::Control {
+            action: action.to_string(),
+            actor: account(actor),
+        }
     }
 
     fn entry(index: u64, invocation_id: Option<u128>, event: TimelineEvent) -> TimelineEntry {
@@ -845,29 +882,28 @@ mod tests {
         );
     }
 
-    /// The timeline of an invocation has the entries of that invocation, with the cancel of it
-    /// and its actor; an interrupt of the agent is the agent's own entry.
+    /// A control is the entry of its effect with a requester. The timeline of an invocation has
+    /// the entries of that invocation, with the cancel of it and its actor; an interrupt, a resume
+    /// and a crash of the agent are the agent's own entries. The executor's own interrupt, resume
+    /// and cancel have no requester: the interrupt and the resume are not on the timeline, and the
+    /// cancel is a step of its invocation.
     #[test]
     async fn the_cancel_of_an_invocation_is_on_its_timeline_with_its_actor() {
-        let cancel = ControlAction::CancelInvocation(CancelInvocationControl {
-            invocation_id: invocation(0xd),
-        });
         let page = vec![
             started(1, 0xa, "first"),
             scheduled(2, 0xd, "later"),
-            control(3, ControlAction::Interrupt(Empty {}), 7),
-            control(4, cancel, 8),
+            scheduled(3, 0xe, "other"),
+            interrupted(4, Some(7)),
+            interrupted(5, None),
+            resumed(6, Some(9)),
+            resumed(7, None),
+            crashed(8, 6),
+            cancelled(9, 0xd, Some(8)),
+            cancelled(10, 0xe, None),
             (
-                at(5),
-                PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
-                    timestamp: timestamp(5),
-                    invocation_id: invocation(0xd),
-                }),
-            ),
-            (
-                at(6),
+                at(11),
                 PublicOplogEntry::Log(LogParams {
-                    timestamp: timestamp(6),
+                    timestamp: timestamp(11),
                     level: LogLevel::Info,
                     context: String::new(),
                     message: "control".to_string(),
@@ -879,41 +915,30 @@ mod tests {
         let (agent, _) = build(None, page.clone(), vec![]).await;
         let (of_invocation, _) = build(Some(invocation(0xd)), page, vec![]).await;
 
-        let interrupt = entry(
-            3,
-            None,
-            TimelineEvent::Control {
-                action: "interrupt".to_string(),
-                actor: account(7),
-            },
-        );
         let invocation_entries = vec![
             entry(
                 2,
                 Some(0xd),
                 step(InvocationPhase::Scheduled, Some("later")),
             ),
-            entry(
-                4,
-                Some(0xd),
-                TimelineEvent::Control {
-                    action: "cancel-invocation".to_string(),
-                    actor: account(8),
-                },
-            ),
-            entry(5, Some(0xd), step(InvocationPhase::Cancelled, None)),
+            entry(9, Some(0xd), control("cancel-invocation", 8)),
         ];
         assert_eq!(
             agent,
-            [
-                vec![
-                    entry(1, Some(0xa), step(InvocationPhase::Started, Some("first"))),
-                    invocation_entries[0].clone(),
-                    interrupt,
-                ],
-                invocation_entries[1..].to_vec(),
+            vec![
+                entry(1, Some(0xa), step(InvocationPhase::Started, Some("first"))),
+                invocation_entries[0].clone(),
+                entry(
+                    3,
+                    Some(0xe),
+                    step(InvocationPhase::Scheduled, Some("other"))
+                ),
+                entry(4, None, control("interrupt", 7)),
+                entry(6, None, control("resume", 9)),
+                entry(8, None, control("simulate-crash", 6)),
+                invocation_entries[1].clone(),
+                entry(10, Some(0xe), step(InvocationPhase::Cancelled, None)),
             ]
-            .concat()
         );
         assert_eq!(of_invocation, invocation_entries);
     }
@@ -989,7 +1014,11 @@ mod tests {
             started(1, 0xa, "first").1,
             scheduled(2, 0xd, "later").1,
             finished(3, 0xa).1,
-            control(4, ControlAction::Interrupt(Empty {}), 7).1,
+            interrupted(4, Some(7)).1,
+            resumed(4, Some(7)).1,
+            crashed(4, 7).1,
+            cancelled(4, 0xd, Some(7)).1,
+            cancelled(4, 0xd, None).1,
             start(5, "golem::api::get_promise_result", Some(1)).1,
             start(6, "http::client::send", Some(1)).1,
         ];
@@ -1009,6 +1038,8 @@ mod tests {
             start(7, "golem::api::get_promise_result_of_other", Some(1)).1,
             log("golem::api::get_promise_result"),
             log("control"),
+            interrupted(8, None).1,
+            resumed(8, None).1,
         ];
         for entry in &hidden {
             assert!(!entry.matches(&query), "{entry:?}");
