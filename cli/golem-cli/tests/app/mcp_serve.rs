@@ -68,7 +68,7 @@ fn write_manifest(ctx: &TestContext, component: &str, local: &str) {
 }
 
 /// A local server with the counters component deployed to each of `environments`.
-async fn counters_context(environments: &[&str]) -> TestContext {
+pub(super) async fn counters_context(environments: &[&str]) -> TestContext {
     counters_context_with(environments, "", &[]).await
 }
 
@@ -99,7 +99,7 @@ async fn counters_context_with(
     ctx
 }
 
-async fn invoke(ctx: &TestContext, environment: &str, agent: &str) {
+pub(super) async fn invoke(ctx: &TestContext, environment: &str, agent: &str) {
     let outputs = ctx
         .cli([
             "-E",
