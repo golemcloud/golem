@@ -635,6 +635,97 @@ async fn a_read_after_a_manual_update_gives_the_saved_files_and_not_the_target_r
     .await
 }
 
+/// An unloaded agent that did not fail, with a manual update that waits in its queue without a
+/// wakeup, gives the files of its newest snapshot as the agent saved them, with the index of the
+/// snapshot record: the initial file of the source revision, and no file that only the target
+/// revision declares. The read does not start the agent, and the update stays queued.
+#[test]
+#[timeout("4m")]
+async fn an_unloaded_agent_with_a_queued_manual_update_gives_the_saved_files(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor = start_snapshotting(deps, &context, &store, CONFIRMATION_WAIT, None).await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "queued-manual-update",
+            &[entry(
+                "foo.txt",
+                "/replaced.txt",
+                AgentFilePermissions::ReadOnly,
+            )],
+        )
+        .await?;
+        let (index, _) = agent.apply_and_confirm(&executor, write("a.txt")).await?;
+        let updated = executor
+            .update_component_with_files(
+                &agent.component.id,
+                AGENT_TYPE,
+                "it_initial_file_system_release",
+                vec![
+                    entry("bar.txt", "/replaced.txt", AgentFilePermissions::ReadOnly),
+                    entry("baz.txt", "/added.txt", AgentFilePermissions::ReadOnly),
+                ],
+            )
+            .await?;
+        agent.stop(&executor, &context).await?;
+        executor
+            .manual_update_worker(&agent.worker_id, updated.revision, true)
+            .await?;
+        let pending_update = || async {
+            anyhow::Ok(
+                executor
+                    .get_worker_metadata(&agent.worker_id)
+                    .await?
+                    .updates
+                    .iter()
+                    .any(|update| matches!(update, UpdateRecord::PendingUpdate(_))),
+            )
+        };
+        assert!(pending_update().await?, "the manual update is not queued");
+        let loads = executor.instance_load_count(&agent.worker_id.agent_id);
+
+        let (source, bytes) = executor
+            .read_file(&agent.worker_id, "/replaced.txt", false)
+            .await?;
+        let added = crate::filesystem_inspection::read_head(
+            &executor,
+            &agent.worker_id,
+            "/added.txt",
+            FileReadMode::NewestSnapshot,
+        )
+        .await?;
+
+        assert_eq!(
+            (source, bytes.as_ref()),
+            (FileReadSource::Snapshot { index }, b"foo\n".as_slice())
+        );
+        assert_eq!(added, FileReadHead::Absent);
+        assert_eq!(store.restored_names(), Vec::<String>::new());
+        assert_eq!(
+            executor.instance_load_count(&agent.worker_id.agent_id),
+            loads
+        );
+        assert!(!executor.worker_is_loaded(&agent.worker_id).await);
+        assert!(pending_update().await?, "a read ran the manual update");
+        assert_eq!(
+            executor
+                .get_worker_metadata(&agent.worker_id)
+                .await?
+                .component_revision,
+            agent.component.revision
+        );
+        Ok(())
+    })
+    .await
+}
+
 /// A failed ephemeral agent takes no snapshots, so it has no readable files in either mode: while
 /// its failed instance stays resident, and after a restart of the executor reconstructs it.
 #[test]
