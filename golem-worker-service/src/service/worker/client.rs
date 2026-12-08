@@ -710,7 +710,7 @@ pub trait WorkerClient: Send + Sync {
         recover_immediately: bool,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
-        requester: Caller,
+        requester: Option<Caller>,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -890,7 +890,7 @@ pub trait WorkerClient: Send + Sync {
         agent_id: &AgentId,
         idempotency_key: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
-        requester: Caller,
+        requester: Option<Caller>,
         auth_ctx: AuthCtx,
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<bool>;
@@ -1667,7 +1667,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         recover_immediately: bool,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
-        requester: Caller,
+        requester: Option<Caller>,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
         let agent_id = *agent_id;
@@ -1683,7 +1683,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         environment_id: Some(environment_id.into()),
                         expected_fingerprint: Some(expected_fingerprint.0.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        caller: Some(requester.clone().into()),
+                        caller: requester.clone().map(Into::into),
                     }),
                 )
             },
@@ -2616,7 +2616,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         idempotency_key: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
-        requester: Caller,
+        requester: Option<Caller>,
         auth_ctx: AuthCtx,
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<bool> {
@@ -2633,7 +2633,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     environment_id: Some(environment_id.into()),
                     expected_fingerprint: expected_fingerprint.map(|fingerprint| fingerprint.0.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
-                    caller: Some(requester.clone().into()),
+                    caller: requester.clone().map(Into::into),
                 }))
             },
             |response| match response.into_inner() {
@@ -5788,7 +5788,7 @@ mod rejection_mapping_tests {
                 &agent_id,
                 &golem_common::model::InvocationId(uuid::Uuid::new_v4()),
                 EnvironmentId::new(),
-                Caller::anonymous(),
+                Some(Caller::anonymous()),
                 AuthCtx::system(),
                 Some(golem_common::model::AgentFingerprint(uuid::Uuid::new_v4())),
             )

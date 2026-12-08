@@ -550,7 +550,7 @@ impl WorkerService {
                 &agent_id,
                 &invocation_id.id(),
                 environment_id,
-                agent.requester,
+                Some(agent.requester),
                 auth_ctx.clone(),
                 Some(agent.metadata.fingerprint),
             )

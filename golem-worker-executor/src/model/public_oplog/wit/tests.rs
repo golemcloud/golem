@@ -1561,8 +1561,10 @@ fn rpc_waiter_entries_survive_raw_wit_roundtrip_and_encode_publicly() {
 fn wit_control_records_keep_their_requester() {
     use golem_common::model::InvocationId;
     use golem_common::model::component::PluginInstallationId;
+    use golem_common::model::component::PluginPriority;
     use golem_common::model::oplog::public_oplog_entry::{
-        CancelPendingInvocationParams, InterruptedParams, ResumedParams, RevertParams,
+        ActivatePluginParams, CancelPendingInvocationParams, DeactivatePluginParams,
+        InterruptedParams, PluginInstallationDescription, ResumedParams, RevertParams,
         SimulatedCrashParams,
     };
 
@@ -1721,7 +1723,7 @@ fn wit_control_records_keep_their_requester() {
         timestamp,
         dropped_region: region,
         restored_revision: ComponentRevision::new(4).unwrap(),
-        requester: public,
+        requester: public.clone(),
     });
     let oplog::PublicOplogEntry::Revert(params) =
         oplog::PublicOplogEntry::try_from(revert).unwrap()
@@ -1729,5 +1731,35 @@ fn wit_control_records_keep_their_requester() {
         panic!("expected a public WIT revert");
     };
     assert_eq!(params.restored_revision, 4);
+    assert_eq!(format!("{:?}", params.requester), expected);
+    let plugin = PluginInstallationDescription {
+        installation_id: PluginInstallationId::new(),
+        installation_name: "installation".to_string(),
+        plugin_priority: PluginPriority(1),
+        plugin_name: "plugin".to_string(),
+        plugin_version: "1.0.0".to_string(),
+        parameters: BTreeMap::new(),
+    };
+    let activate = PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
+        timestamp,
+        plugin: plugin.clone(),
+        requester: public.clone(),
+    });
+    let oplog::PublicOplogEntry::ActivatePlugin(params) =
+        oplog::PublicOplogEntry::try_from(activate).unwrap()
+    else {
+        panic!("expected a public WIT plugin activation");
+    };
+    assert_eq!(format!("{:?}", params.requester), expected);
+    let deactivate = PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
+        timestamp,
+        plugin,
+        requester: public,
+    });
+    let oplog::PublicOplogEntry::DeactivatePlugin(params) =
+        oplog::PublicOplogEntry::try_from(deactivate).unwrap()
+    else {
+        panic!("expected a public WIT plugin deactivation");
+    };
     assert_eq!(format!("{:?}", params.requester), expected);
 }

@@ -954,6 +954,13 @@ pub enum AgentBinding {
     Id(AgentId),
 }
 
+/// The requester that an interrupt or a cancel gives to its effect. The worker service's own
+/// work, which asks as `AuthCtx::System` and names no caller, such as the cleanup of an
+/// unfinished HTTP session, gives none.
+fn effect_requester(auth: &AuthCtx, named: bool, requester: Caller) -> Option<Caller> {
+    (named || !matches!(auth, AuthCtx::System)).then_some(requester)
+}
+
 /// An existing agent that a request names by its ID, with the component of its Create entry.
 pub struct ManagedAgent {
     pub agent_id: OwnedAgentId,
@@ -2080,7 +2087,7 @@ impl WorkerService {
                 recover_immediately,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
-                agent.requester,
+                effect_requester(&auth_ctx, false, agent.requester),
                 auth_ctx,
             )
             .await?;
@@ -3067,6 +3074,7 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<bool> {
+        let named = caller.is_some();
         let accepted_id = parse_final_invocation_id(&idempotency_key.value)?;
         let invocation_id = AgentInvocationIdPattern::Uuid(accepted_id.0);
         let agent = self
@@ -3092,7 +3100,7 @@ impl WorkerService {
                 &agent_id.agent_id,
                 &accepted_id,
                 agent_id.environment_id,
-                agent.requester,
+                effect_requester(&auth_ctx, named, agent.requester),
                 auth_ctx,
                 Some(agent.metadata.fingerprint),
             )
@@ -7013,15 +7021,17 @@ mod tests {
             _: bool,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
-            requester: Caller,
+            requester: Option<Caller>,
             _: AuthCtx,
         ) -> WorkerResult<()> {
             assert_eq!(expected_fingerprint, self.fingerprint);
             self.effects.lock().unwrap().push("interrupt");
-            self.control_requesters
-                .lock()
-                .unwrap()
-                .push(("interrupt", requester));
+            if let Some(requester) = requester {
+                self.control_requesters
+                    .lock()
+                    .unwrap()
+                    .push(("interrupt", requester));
+            }
             Ok(())
         }
 
@@ -7401,16 +7411,18 @@ mod tests {
             _: &AgentId,
             _: &golem_common::model::InvocationId,
             _: EnvironmentId,
-            requester: Caller,
+            requester: Option<Caller>,
             _: AuthCtx,
             expected_fingerprint: Option<AgentFingerprint>,
         ) -> WorkerResult<bool> {
             assert_eq!(expected_fingerprint, Some(self.fingerprint));
             self.effects.lock().unwrap().push("cancel-invocation");
-            self.control_requesters
-                .lock()
-                .unwrap()
-                .push(("cancel-invocation", requester));
+            if let Some(requester) = requester {
+                self.control_requesters
+                    .lock()
+                    .unwrap()
+                    .push(("cancel-invocation", requester));
+            }
             Ok(true)
         }
 
@@ -10165,6 +10177,42 @@ mod tests {
     /// The controls that reached the executor since the last call, with their requesters.
     fn take_control_requesters(harness: &RestHarness) -> Vec<(&'static str, Caller)> {
         std::mem::take(&mut *harness.worker_client.control_requesters.lock().unwrap())
+    }
+
+    /// The worker service's own interrupt and cancel ask as `AuthCtx::System` and name no
+    /// caller, as the cleanup of an unfinished HTTP session does. They reach the executor
+    /// without a requester, so their effects name none.
+    #[test]
+    async fn the_services_own_interrupt_and_cancel_send_no_requester() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let owned = harness.owned(&harness.keyed_agent_id());
+        let service = &harness.worker_service;
+        harness.worker_client.effects.lock().unwrap().clear();
+
+        service
+            .interrupt(&owned, false, None, AuthCtx::System, Surface::HttpRoute)
+            .await
+            .unwrap();
+        service
+            .cancel_invocation(
+                &owned,
+                &IdempotencyKey::new(Uuid::new_v4().to_string()),
+                None,
+                None,
+                AuthCtx::System,
+                Surface::HttpRoute,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *harness.worker_client.effects.lock().unwrap(),
+            vec!["interrupt", "cancel-invocation"]
+        );
+        assert!(take_control_requesters(&harness).is_empty());
     }
 
     /// Every control carries the acting account to the executor: the user's own account, and

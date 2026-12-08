@@ -2205,6 +2205,21 @@ async fn deactivating_a_processor_stops_delivery_for_one_agent_only(
     let deactivated_at = index_of(&|e| matches!(e, PublicOplogEntry::DeactivatePlugin(_)));
     let activated_at = index_of(&|e| matches!(e, PublicOplogEntry::ActivatePlugin(_)));
     assert!(deactivated_at < activated_at);
+    // Both entries name the user who sent the request, in both roles.
+    for entry in &oplog {
+        let requester = match &entry.entry {
+            PublicOplogEntry::DeactivatePlugin(params) => &params.requester,
+            PublicOplogEntry::ActivatePlugin(params) => &params.requester,
+            _ => continue,
+        };
+        assert!(
+            matches!(&requester.original,
+                golem_common::model::caller::PublicPrincipal::Account(account)
+                    if account.account_id == user.account_id),
+            "{requester:?}"
+        );
+        assert_eq!(requester.immediate, requester.original);
+    }
     let finished_during = oplog
         .iter()
         .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))

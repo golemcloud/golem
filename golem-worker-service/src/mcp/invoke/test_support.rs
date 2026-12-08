@@ -634,7 +634,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: bool,
         _: EnvironmentId,
         _: AgentFingerprint,
-        _: Caller,
+        _: Option<Caller>,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -861,7 +861,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: &AgentId,
         _: &golem_common::model::InvocationId,
         _: EnvironmentId,
-        _: Caller,
+        _: Option<Caller>,
         _: AuthCtx,
         _: Option<AgentFingerprint>,
     ) -> WorkerResult<bool> {

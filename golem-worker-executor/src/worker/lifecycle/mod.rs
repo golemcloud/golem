@@ -17,6 +17,7 @@ use golem_common::model::caller::Caller;
 
 use super::Worker;
 use super::invocation_loop::{EphemeralStart, ephemeral_start_decision};
+use super::state_actor::StoredAppend;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::{HasAll, HasOplogService, HasWorkerService};
 use crate::workerctx::WorkerCtx;
@@ -202,12 +203,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
+    /// Interrupts the agent, or with `recover_immediately` simulates its crash. An interrupt
+    /// without a `requester` is internal work, whose `Interrupted` names no requester. A simulated
+    /// crash always names its requester.
     pub async fn interrupt<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
         recover_immediately: bool,
         expected_fingerprint: Option<AgentFingerprint>,
-        requester: Caller,
+        requester: Option<Caller>,
     ) -> Result<(), WorkerExecutorError>
     where
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
@@ -270,12 +274,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if decision == InterruptDecision::Interrupt {
             // The `Interrupted` that records this interrupt's stop reads its requester from the
             // shell's retirement.
-            worker.record_requested_retirement(interrupt_kind, requester);
+            if let Some(requester) = requester {
+                worker.record_requested_retirement(interrupt_kind, requester);
+            }
             worker
                 .interrupt_and_drain_projections(interrupt_kind)
                 .await?;
-        } else if let Some(mut await_interruption) = worker.simulate_crash(requester).await? {
-            await_interruption.recv().await.unwrap();
+        } else {
+            let Some(requester) = requester else {
+                return Err(WorkerExecutorError::invalid_request("caller is missing"));
+            };
+            if let Some(mut await_interruption) = worker.simulate_crash(requester).await? {
+                await_interruption.recv().await.unwrap();
+            }
         }
         Ok(())
     }
@@ -283,12 +294,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Registers the `Restart` of a simulated crash and records it as `SimulatedCrash` by
     /// `requester`, both under the instance lock and the interrupt lock, as `queue_interrupt`
     /// takes them. A `Restart` that the interrupt queue refuses is not recorded.
-    async fn simulate_crash(
+    ///
+    /// A stored `SimulatedCrash` always gets its `Restart`. When the status after the commit does
+    /// not read, the restart still goes ahead and the read error is returned after it.
+    pub(in crate::worker) async fn simulate_crash(
         self: &Arc<Self>,
         requester: Caller,
     ) -> Result<Option<tokio::sync::broadcast::Receiver<()>>, WorkerExecutorError> {
         let kind = InterruptKind::Restart;
-        let (pending, was_running) = loop {
+        let (pending, was_running, stored) = loop {
             let lifecycle = self.instance.lock().await;
             if lifecycle.ensure_not_deleting().is_err() {
                 return Ok(None);
@@ -302,12 +316,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 warn!("Attempted simulating a crash of a worker that is already stopping");
                 return Ok(None);
             }
-            self.add_and_commit_oplog_internal(
-                &lifecycle,
-                OplogEntry::simulated_crash(Box::new(requester)),
-                None,
-            )
-            .await?;
+            let stored = self
+                .add_and_commit_stored(
+                    &lifecycle,
+                    OplogEntry::simulated_crash(Box::new(requester)),
+                    None,
+                )
+                .await?;
             let pending = register_interrupt_request(
                 &mut interrupts,
                 &self.interrupt_establishment_tail,
@@ -316,11 +331,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 UnloadRequest::ordinary(UnloadReason::from_interrupt(kind)),
             )
             .expect("the interrupt queue accepted the restart");
-            break (pending, lifecycle.running_runtime().is_some());
+            break (pending, lifecycle.running_runtime().is_some(), stored);
         };
-        self.start_interrupt_establishment(pending, was_running)
+        let established = self
+            .start_interrupt_establishment(pending, was_running)
             .await
-            .expect("worker interruption establishment task failed")
+            .expect("worker interruption establishment task failed");
+        match stored {
+            StoredAppend::Reported(_) => established,
+            StoredAppend::Unreported(unreadable) => Err(unreadable.into()),
+        }
     }
 
     pub async fn resume<T>(

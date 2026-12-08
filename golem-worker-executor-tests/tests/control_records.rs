@@ -330,7 +330,8 @@ async fn each_interrupt_writer_names_the_requester(
     Ok(())
 }
 
-/// The interrupt of an environment deletion is internal: its `Interrupted` names nobody.
+/// Internal interrupts and cancels name nobody: the interrupt of an environment deletion, and
+/// the interrupt and the cancel that the worker service sends without a caller for its own work.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -340,12 +341,87 @@ async fn an_internal_interrupt_names_no_requester(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        CancelInvocationRequest, InterruptWorkerRequest, cancel_invocation_response,
+        interrupt_worker_response,
+    };
+    use golem_service_base::model::auth::AuthCtx;
+
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
+
+    let agent = agent_key!("Counter", "service-cleanup");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let call = start_long_call(&executor, &component, &agent, &worker_id, 3_000).await?;
+    let queued_key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(&component, &agent, &queued_key, "increment", data_value!())
+        .await?;
+    let queued = executor
+        .external_invocation_key(&worker_id.agent_id, &queued_key, "increment")
+        .await?;
+    let cancel = executor
+        .client
+        .clone()
+        .cancel_invocation(CancelInvocationRequest {
+            agent_id: Some(worker_id.agent_id.into()),
+            idempotency_key: Some(queued.into()),
+            environment_id: Some(worker_id.environment_id.into()),
+            auth_ctx: Some(AuthCtx::System.into()),
+            caller: None,
+            expected_fingerprint: None,
+        })
+        .await?
+        .into_inner();
+    assert!(
+        matches!(
+            cancel.result,
+            Some(cancel_invocation_response::Result::Success(true))
+        ),
+        "{cancel:?}"
+    );
+    let interrupt = executor
+        .client
+        .clone()
+        .interrupt_worker(InterruptWorkerRequest {
+            agent_id: Some(worker_id.agent_id.into()),
+            environment_id: Some(worker_id.environment_id.into()),
+            recover_immediately: false,
+            auth_ctx: Some(AuthCtx::System.into()),
+            caller: None,
+            expected_fingerprint: None,
+        })
+        .await?
+        .into_inner();
+    assert!(
+        matches!(
+            interrupt.result,
+            Some(interrupt_worker_response::Result::Success(_))
+        ),
+        "{interrupt:?}"
+    );
+    assert!(call.await?.is_err());
+    executor
+        .wait_for_status(
+            &worker_id,
+            AgentStatus::Interrupted,
+            Duration::from_secs(20),
+        )
+        .await?;
+    let oplog = executor.stored_oplog(&worker_id.agent_id).await;
+    assert_eq!(
+        requesters(&oplog)
+            .into_iter()
+            .map(|(_, name, requester)| (name, requester))
+            .collect::<Vec<_>>(),
+        vec![("CancelPendingInvocation", None), ("Interrupted", None)],
+        "{oplog:#?}"
+    );
+
     let agent = agent_key!("Counter", "internal-interrupt");
     let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
     let call = start_long_call(&executor, &component, &agent, &worker_id, 3_000).await?;
