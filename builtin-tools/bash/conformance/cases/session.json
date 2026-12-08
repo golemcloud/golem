@@ -133,8 +133,48 @@
       }
     },
     {
+      "name": "session: a failed exec ends its command, not the session",
+      "script": "exec nosuch-cmd\necho alive $?\nexec nosuch-cmd; echo same $?\nexec /tmp\necho dir $?\nshopt execfail\n( exec nosuch-cmd; echo no ); echo sub $?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
       "name": "session: exec redirections stay from one line to the next",
       "script": "exec 3>/tmp/s.log\necho hi >&3\nexec 3>&-\ncat /tmp/s.log\nexec 4>&1 >/tmp/o\necho into\nexec 1>&4 4>&-\ncat /tmp/o\nexec 4>&1 1>&-\necho lost\nexec 1>&4 4>&-\necho back\nexec 5</tmp/s.log\nread -r l <&5; echo \"read $l\"\nexec 6>&2 2>&1\nls /nosuch\nexec 2>&6 6>&-\necho restored >&2\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a fatal error in a function ends the rest of its line",
+      "script": "f() { echo ${q:?m}; }\nf; echo same\necho next $?\nfor i in 1 2; do echo $i ${q:?loop}; done; echo after-loop\necho status $?\n( echo ${q:?sub}; echo in-sub ); echo sub $?\ng() { echo \"${BASH_SOURCE[0]} $FUNCNAME\"; }; g\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a diagnostic names the shell, also in a function or a sourced file",
+      "script": "printf 'echo ${q:?s}\\necho in-src\\ncd /nosuch\\n' > /tmp/src.sh\n. /tmp/src.sh; echo after-src $?\nh() { cd /nosuch; echo in-h; }; h; echo after-h\nk() { local -i n; n='1 +'; }; k; echo after-k $?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a fatal error in a function leaves no loop or local option behind",
+      "script": "f() { echo ${q:?m}; }\nfor i in 1; do f; done; echo no\nbreak; echo b $?\ng() { local -; set -u; echo ${q:?m}; }; g\n[[ $- == *u* ]] && echo u-on || echo u-off\nwhile true; do f; done; echo no2\necho end\n",
       "tags": [
         "state.session"
       ],
