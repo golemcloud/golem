@@ -394,6 +394,8 @@ Rules that follow from it:
 
 ## Worker lifecycle and reconstruction
 
+Static config defaults are native `SchemaValue` values in each owner declaration's optional `default_value`. Missing metadata differs from a present `SchemaValue::Option { inner: None }`. Validation checks defaults against the owner's shared schema graph and rejects managed defaults. Staging captures defaults below supplied values in ordinary revisioned provisioning config, including direct API staging. `worker/agent_config.rs::effective_agent_config` overlays creation overrides on these stored captures; it never supplies a missing capture from code metadata. Construction and reconstruction use the selected owner component revision; entity Stores use the owner's captured values, not their executable's defaults. Revision updates use the new owner revision's provisioned captures and ignore captures for removed declarations. Retained creation overrides must have equivalent schemas, including absent optional payloads; a value that happens to fit the new type does not make a retype compatible. SDK metadata/reflection must retain defaults, but config reads still use the existing recorded host call and authorization boundary, not an SDK-local fallback.
+
 `WorkerLifecycle` (`worker/lifecycle/state.rs`) owns the private `WorkerInstance` phase under the existing lifecycle mutex. Callers inspect `state()` and use named transitions for initialization, permit admission, Store attempts, stop and deletion; they cannot replace the phase directly. `transition()` lends a phase-specific handle that borrows the lifecycle exclusively. Initialization and permit-admission transitions consume these handles, so callers cannot use a transition from the wrong phase or reuse a completed handle. After releasing and reacquiring the lock, asynchronous permit callbacks still check their attempt identity. Initialization publishes `resolved` only after installing the unloaded outcome and clearing creation provenance. The cell is the lock-free completion boundary; `initialization_request` remains available across construction failures. `Running` owns an invocation loop, not a particular Store: one loop can make several Store attempts. Waiting and running phases each own a required task handle. A failed start leaves a durable agent `Unloaded` with its `startup_failure`: admission returns that error until the next start runs the agent again. An ephemeral agent goes to the separate `Inactive` phase instead (`StartupFailure::new` chooses by agent mode). A reconstructed observation-only agent and every failed ephemeral start enter it; every start and admission returns its error, and only deletion or a cleanup failure replaces it. `EphemeralInvocationState` stays separate: it records which invocation was accepted, so a same-key retry or a result lookup is not permission to execute again.
 
 Stopping retains the existing lock/effect split. `begin_stop` returns an active `StopPhase` containing a consuming phase-specific capability that owns its extracted payload and exclusively borrows its runtime slot. Running and stopping capabilities distinguish invocation-loop and external origins; their methods expose only the corresponding completion or external-stop operation. The private `StopTransition` is not available to callers. Waiting and loop-running completion return `StopCompletion`, which retains task resources through resident waiter resolution. The fallback is installed before awaited effects; cancellation or unwind leaves cleanup failure retained when known, and an `Inactive` agent stays inactive. Phases without a runtime are left unchanged. An invocation-loop stop completes without joining itself. An external stop consumes the running handle, installs `Stopping` and returns `StopResult`; its caller releases the lifecycle lock before joining. Overlapping stops merge cleanup failure before deletion before inactivity before unload, and failing pending live invocations wins over preserving them. Finalization reacquires the lock, resolves resident waiters and then notifies stop waiters. `Deleting` retains its runtime phase and deletion progress. `UnloadCleanup` stays separate because a bounded unload result does not prove final physical cleanup.
@@ -1633,7 +1635,7 @@ carries no caller or context. Tests:
 `tests/rpc/held_response_restart.rs`.
 
 `CreateParameters.never_live` is the never-live mark of a sandbox agent. Agent creation writes
-`false`, and nothing sets it yet. The status fold copies it into `AgentStatusRecord.never_live`
+`false`; only a fork sets it, from `ForkWorkerRequest.never_live` or from a marked source. The status fold copies it into `AgentStatusRecord.never_live`
 and never changes it. `AgentStatusRecord::reported_status()` gives `Sandboxed` for a marked agent
 and the folded `status` otherwise; the folded `status` never holds `Sandboxed`, and control code
 decides by it, never by the reported status. Every outward view reads the reported status: the
@@ -1642,6 +1644,28 @@ guest's metadata and enumeration (`AgentMetadataForGuests`), the running-agent f
 status metrics. Tests: `the_never_live_mark_survives_folds_and_reports_sandboxed_over_the_folded_status`
 in `worker/status/tests.rs` and `ordinary_agent_is_not_never_live_after_restart` in
 `tests/observability.rs`.
+
+A marked agent never runs guest code live and never reaches a peer. It starts only for a pending
+update: `start_if_needed`, the recovery rules and generation admission at the top of the outer
+loop refuse it otherwise, and `Worker::stop_marked_unless_update_pending` is the one locked
+recheck-and-stop for it. An activated automatic update, also to its current revision, replays
+the history and writes one `SuccessfulUpdate` or `FailedUpdate`; an exited agent refuses it, and
+`disable_wakeup` only queues it. Ingress refuses new work and update dispatch refuses a manual
+update with `AgentNeverLive`, because a manual update runs the save hook as a live invocation.
+Its replay cursor never publishes Live: settling
+ends in `ReplayTransitionPhase::Ended`, which releases the replay events, and every consumer of
+`FinishReplayToLive::Ended` stops with `InterruptKind::NeverLive`, which writes nothing. Ordinary
+replay executes no new call: a call without a recorded result executes only in the snapshot load
+hook of the update's baseline, and there it is admitted only if it is `ReadLocal` and not `Custom`
+(`durable_host/never_live/mod.rs::admits`), at the five bootstrap-refusal sites, before
+read-only strictness; a refused call traps with `NeverLiveEffectRefused`, which every classifier
+keeps typed up to the outcome table, where it is `NotReplayable` / `UPDATE_NOT_REPLAYABLE`.
+Native peer boundaries (P2 TCP connect, a native DNS lookup, a P3 HTTP send, an incomplete
+transaction terminal, a quota throttle, whose `Resume` and suspension a recorded throttle
+reaches on replay) are refused before the native call. Stream maintenance, the oplog processors and the constructor
+re-enqueue do not run for a marked agent. Tests: `durable_host/never_live/mod.rs` and
+`tests/never_live.rs`, and the `*_load_hook*_replay*_on_a_never_live_fork` cases in
+`tests/filesystem_snapshots.rs`.
 
 Lifecycle operations acquire the cached or persisted `Worker` through an existing-only path, so
 interrupt, delete, resume, update, revert, plugin changes, file reads and listings, wallet
@@ -3515,6 +3539,8 @@ supported"); an entity body's synchronous call into its owner must pass
 
 ## Snapshots and updates
 
+`EveryNInvocation` counts per agent, not per residency. The status fold keeps `invocations_since_snapshot`: `AgentInvocationFinished`, agent-level `AgentInvocationFailed` and pre-execution invocation rejections add one, including constructors and returned method errors; entity-body failures and traps do not count. The invocation-result fold decides which rejections count, so a rejection after user cancellation does not count. The counter is serialized in `AgentStatusRecord` with its oplog index, in both the status cache and checkpoints. A written `Snapshot` resets it. The loop reads the folded status after completion, so a rebuild, unload or executor restart cannot reset the count. A declined, blocked or failed save writes no `Snapshot` and retries after the next completed invocation, not immediately in an idle loop. A trapped save reconstructs the Store before the next invocation; a decline does not.
+
 Snapshot save/load runs guest code in a third mode: it neither appends nor consumes durable-call
 oplog entries (`DurableCallSession` executes with `CallRecording::Unrecorded`; `durability_is_suppressed`
 is exactly `snapshotting_mode`).
@@ -3692,6 +3718,11 @@ update. The codes are `pub(crate) const` items of `start_outcome`:
   (`SnapshotFault::Incompatible`; `S` is not rejected, and the next request for the same target
   from the same source is a full replay).
 - `UPDATE_REPLAY_FAILED`: a plain automatic update (full replay) failed in the load or the replay.
+- `UPDATE_NOT_REPLAYABLE`: the update of a never-live agent cannot finish its replay, because it
+  needs an effect that the mark refuses (`NeverLiveEffectRefused`) or would continue live before
+  its replay ends, for example in a load hook or the core initializer
+  (`Interrupted { kind: NeverLive }`); see `is_never_live_refusal`. The failure class is
+  `NotReplayable`.
 - `UPDATE_RESTORE_NEEDS_FILESYSTEM_SNAPSHOTS`, `UPDATE_SNAPSHOT_RESTORE_FAILED` (also for a full
   local disk, `RestoreClass::DiskFull`): the filesystem snapshot of a pending manual or assisted
   update cannot come back on this executor.
@@ -4248,8 +4279,9 @@ checks the policy before appending its `Start`. P3 imports that await before the
 (`reserve_invocation_id_before_await`). Test:
 `tests/scope_cards.rs::denied_filesystem_imports_are_recorded_and_replayed_after_restart`.
 
-RDBMS connection query-stream and transaction query, execute and query-stream authorize through
-`start_with_options_and_authorize`, after replay and protocol readiness resolve but before `Start`.
+RDBMS operations authorize through the `permission_check` of `start_access_with_options`
+(`rdbms/access.rs`); the SQL targets are computed outside the Store, and the denial is recorded on
+the `Start` with the `RDBMS permission denied` wording.
 Their denial builders record the same query-execution failure for all database engines.
 SQL authorization analyzes the statement first and checks every extracted table target. A denied
 table check never falls back. Only unsupported analysis checks the explicit `rdbms` verb
@@ -4626,6 +4658,18 @@ threads, so a second connection of the same Store gets `SQLITE_BUSY` at once.
 
 Tests: `tool_streaming::file_locks`, and the units in `worker::file_locks`.
 
+### RDBMS concurrency
+
+Every `golem:rdbms` function except the `get` methods of `lazy-db-value` and
+`lazy-db-column-type` is an `async func`, implemented as an
+accessor import using the shared durable async helpers (`durable_host/rdbms/access.rs`, `ops.rs`).
+
+- **Overlap.** Pool calls on one connection handle may overlap. There is no issue-order guarantee for overlapping operations and no host FIFO. The adapters' existing locks serialize transaction connection and cursor access. Resource identity checks remain in place.
+- **Dispatch and cancellation.** Dispatched database work remains Store-owned through its `End`, even if the guest discards the future. Cancellation before dispatch uses the shared helpers. Cancellation does not promise to withdraw driver-blocked SQL after dispatch, and one operation does not persist another operation's cancellation before its own effect.
+- **Streams.** PostgreSQL and MySQL transaction cursors retain the physical SQLx connection until exhaustion or drop. Their existing cursor mutex and `OnceCell` remain. Read or drop such a stream before awaiting another statement on that transaction from the same task. On Ignite, another statement may run between `get-next` calls. Connection-level streams do not block other pool calls on the connection handle.
+- **Transaction terminals.** A sticky closer selection before the first await gives one commit, rollback or drop operation protocol ownership. Duplicate terminal calls receive a typed refusal after selection. SQLx closes application statement admission under its existing connection lock during precommit or pre-rollback preparation; native finalization is still permitted. No application statement runs after closure. There is no active-operation counter or child-`End` drain: a transaction terminal may record before an already-executed child statement's `End`. Replay resolves each call by its own `Start`.
+- **Recovery.** Resource-loss handling and transaction protocol/status recovery are unchanged. Removing host ordering does not reopen lost streams or transactions or repeat completed effects.
+
 ## Streaming invocations
 
 A streaming RPC is an ordinary durable RPC whose method carries input or output streams
@@ -4897,8 +4941,9 @@ Processor batches use the ordinary committed invocation queue, durable results, 
 index and outer-loop reconstruction. Scheduler activation reconstructs only an existing
 incarnation; it cannot recreate a deleted processor through agent admission. Processor owners
 accept `ProcessOplogEntries`, not agent initialization, methods or external-tool invocations.
-They retain component-level config, environment defaults, files and permissions, and have no
-attached forwarding plugins. With both snapshot exports they use `oplog_processor_snapshotting`;
+They retain component-level environment defaults, files and permissions, and have no
+typed config declarations or bindings and no attached forwarding plugins. Plugin installation
+parameters remain inputs to the processor invocation. With both snapshot exports they use `oplog_processor_snapshotting`;
 otherwise they use `default_snapshotting`. Snapshot lowering branches on the resolved owner:
 a processor passes an empty constructor record to load-snapshot, while an agent passes its
 recorded constructor parameters. A component agent missing those parameters fails owner

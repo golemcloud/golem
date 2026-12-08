@@ -76,11 +76,13 @@ use golem_common::model::component::{
     CanonicalFilePath, ComponentId, ComponentRevision, PluginPriority,
 };
 use golem_common::model::deployment::DeploymentRevision;
+use golem_common::model::entity::EnvOverlay;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::model::filesystem::{
     FileByteSelection, FileReadError, FileReadHead, validate_file_read_path,
 };
 use golem_common::model::golem_issuer::GolemIssuer;
+use golem_common::model::invocation_session_public::validate_env_overlay;
 use golem_common::model::invocation_session_public::{
     InvocationSelector, JsonMethodInput, PublicAgentTarget, PublicConfigEntry, PublicErrorCode,
     PublicNativeToolTarget, PublicTypedValue,
@@ -980,6 +982,7 @@ pub struct PublicToolSessionStart {
     pub idempotency_key: String,
     pub attempt_id: uuid::Uuid,
     pub expected_deployment_revision: Option<DeploymentRevision>,
+    pub env_overlay: EnvOverlay,
 }
 
 pub struct StartedPublicAgentSession {
@@ -2195,6 +2198,7 @@ impl WorkerService {
         &self,
         agent_id: &OwnedAgentId,
         force: bool,
+        wake: bool,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
         surface: Surface,
@@ -2217,6 +2221,7 @@ impl WorkerService {
             .resume(
                 &agent_id.agent_id,
                 force,
+                wake,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
                 auth_ctx,
@@ -4357,6 +4362,7 @@ impl WorkerService {
                 expected_deployment_revision: start
                     .expected_deployment_revision
                     .map(DeploymentRevision::get),
+                env_overlay: start.env_overlay.into_iter().collect(),
             }),
         };
         routed.apply(&mut trusted_start);
@@ -4992,6 +4998,7 @@ impl WorkerService {
                 "external tool input is required".to_string(),
             ));
         }
+        validate_env_overlay(&request.env_overlay).map_err(WorkerServiceError::TypeChecker)?;
         if request.schedule_at.is_some()
             && !matches!(request.mode, NativeToolInvocationMode::Schedule)
         {
@@ -5084,6 +5091,7 @@ impl WorkerService {
                 stderr: false,
                 fresh_owner,
                 expected_deployment_revision: None,
+                env_overlay: request.env_overlay.into_iter().collect(),
             }),
         };
         target.apply(&mut start);
@@ -5809,11 +5817,13 @@ mod tests {
         let declarations = vec![
             AgentConfigDeclarationSchema {
                 source: AgentConfigSource::Local,
+                default_value: None,
                 path: vec!["optional".to_string()],
                 value_type: SchemaType::option(SchemaType::string()),
             },
             AgentConfigDeclarationSchema {
                 source: AgentConfigSource::Local,
+                default_value: None,
                 path: vec!["result".to_string()],
                 value_type: SchemaType::result(golem_common::schema::ResultSpec {
                     ok: Some(Box::new(SchemaType::string())),
@@ -5822,6 +5832,7 @@ mod tests {
             },
             AgentConfigDeclarationSchema {
                 source: AgentConfigSource::Local,
+                default_value: None,
                 path: vec!["variant".to_string()],
                 value_type: SchemaType::variant(vec![golem_common::schema::VariantCaseType {
                     name: "payload".to_string(),
@@ -5831,6 +5842,7 @@ mod tests {
             },
             AgentConfigDeclarationSchema {
                 source: AgentConfigSource::Local,
+                default_value: None,
                 path: vec!["union".to_string()],
                 value_type: SchemaType::union(golem_common::schema::UnionSpec {
                     branches: vec![golem_common::schema::UnionBranch {
@@ -6705,6 +6717,7 @@ mod tests {
             &self,
             _: &AgentId,
             _: bool,
+            _: bool,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
             _: AuthCtx,
@@ -7568,6 +7581,7 @@ mod tests {
                 input: Some(empty_constructor_parameters().try_into().unwrap()),
                 mode: NativeToolInvocationMode::Await,
                 schedule_at: None,
+                env_overlay: Default::default(),
             }
         }
 
@@ -7688,7 +7702,7 @@ mod tests {
                 system_card: false,
             },
             env: BTreeMap::new(),
-            config: Vec::new(),
+            config: Default::default(),
             plugins: vec![InstalledPlugin {
                 installation_id: Default::default(),
                 installation_name: "test-installation".to_string(),
@@ -8489,7 +8503,7 @@ mod tests {
             .unwrap();
         harness
             .worker_service
-            .resume(&owned, false, None, auth_ctx.clone(), Surface::Rest)
+            .resume(&owned, false, false, None, auth_ctx.clone(), Surface::Rest)
             .await
             .unwrap();
         harness

@@ -100,24 +100,24 @@ impl ComponentService for BaselineOwnerComponentService {
                 .unwrap()
                 .initial_permissions
                 .clone();
-            component.metadata = component.metadata.with_component_config(
-                Default::default(),
-                ComponentProvisionConfig {
-                    initial_permissions: permissions,
-                    plugins: self.plugins.read().unwrap().baseline.clone(),
-                    env: BTreeMap::from([
-                        (
-                            "NATIVE_ORDER_HTTP_PORT".to_string(),
-                            self.http_port.to_string(),
-                        ),
-                        ("FORBID_AGENT_CONSTRUCTION".to_string(), "true".to_string()),
-                    ])
-                    .into_iter()
-                    .chain(self.extra_env.clone())
-                    .collect(),
-                    ..Default::default()
-                },
-            );
+            component.metadata =
+                component
+                    .metadata
+                    .with_component_provision_config(ComponentProvisionConfig {
+                        initial_permissions: permissions,
+                        plugins: self.plugins.read().unwrap().baseline.clone(),
+                        env: BTreeMap::from([
+                            (
+                                "NATIVE_ORDER_HTTP_PORT".to_string(),
+                                self.http_port.to_string(),
+                            ),
+                            ("FORBID_AGENT_CONSTRUCTION".to_string(), "true".to_string()),
+                        ])
+                        .into_iter()
+                        .chain(self.extra_env.clone())
+                        .collect(),
+                        ..Default::default()
+                    });
             let mut provisions = component.metadata.agent_type_provision_configs().clone();
             provisions
                 .get_mut(&AgentTypeName("ToolStreamingCaller".into()))

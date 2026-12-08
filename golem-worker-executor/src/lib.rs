@@ -1428,6 +1428,15 @@ pub async fn bootstrap_and_run_worker_executor<
         join_set,
     );
 
+    // Expose a zero observation count even when every component loads from cache.
+    lazy_static::initialize(&crate::metrics::component::COMPILATION_TIME_SECONDS);
+    if matches!(
+        golem_config.filesystem_snapshots,
+        services::golem_config::FilesystemSnapshotsConfig::Enabled(_)
+    ) {
+        crate::metrics::filesystem_snapshots::initialize_restore_counts();
+    }
+
     let started: Result<(), anyhow::Error> = async {
         run_details.grpc_port = run_grpc_server(
             worker_executor_impl,

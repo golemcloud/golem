@@ -214,6 +214,8 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::PeriodicSnapshotRejections { .. } => {}
             OplogEntry::SpanClosed { .. } => {}
             OplogEntry::SecretStandInCreated { .. } => {}
+            OplogEntry::RpcWaiterRegistered { .. } => {}
+            OplogEntry::RpcWaitersWoken { .. } => {}
             OplogEntry::OplogProcessorCheckpoint { .. } => {}
             OplogEntry::CardEventQueued { .. } => {}
             OplogEntry::CardInstalled { .. } => {}

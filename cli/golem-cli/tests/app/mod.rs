@@ -42,6 +42,7 @@ mod mcp_import;
 #[cfg(target_os = "linux")]
 mod mcp_oauth;
 mod mcp_serve;
+mod moonbit_config;
 mod moonbit_guest_streams;
 mod moonbit_http_router;
 mod moonbit_mcp_import;
@@ -73,6 +74,7 @@ mod server_restart;
 mod service_config_failure;
 mod size_fixtures;
 mod ssh;
+mod volumes;
 // The platform TLS verifier honours SSL_CERT_FILE on Linux.
 #[cfg(target_os = "linux")]
 mod tls_endpoint;

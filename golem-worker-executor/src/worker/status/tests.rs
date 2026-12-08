@@ -642,6 +642,176 @@ fn only_a_settlement_leaves_the_state_index() {
     assert_eq!(after_settled.state_oplog_idx, idx(14));
 }
 
+fn rpc_waiter(n: u128) -> golem_common::model::agent::RpcWaiter {
+    golem_common::model::agent::RpcWaiter {
+        owned_agent_id: OwnedAgentId::new(
+            EnvironmentId(Uuid::from_u128(n)),
+            &AgentId::from_parts(7, n),
+        ),
+        fingerprint: AgentFingerprint(Uuid::from_u128(n + 1000)),
+    }
+}
+
+fn rpc_waiter_registered(
+    key: &InvocationId,
+    waiter: &golem_common::model::agent::RpcWaiter,
+) -> OplogEntry {
+    OplogEntry::RpcWaiterRegistered {
+        timestamp: Timestamp::now_utc(),
+        invocation_id: *key,
+        waiter_agent_id: waiter.owned_agent_id.agent_id(),
+        waiter_environment_id: waiter.owned_agent_id.environment_id,
+        waiter_fingerprint: waiter.fingerprint,
+    }
+}
+
+fn rpc_waiters_woken(key: &InvocationId) -> OplogEntry {
+    OplogEntry::RpcWaitersWoken {
+        timestamp: Timestamp::now_utc(),
+        invocation_id: *key,
+    }
+}
+
+/// A registration stays after the invocation's result until the agent records the wake, once per
+/// waiter incarnation, in one fold and in incremental folds of these entries. Neither waiter entry
+/// moves the state index.
+#[test]
+fn rpc_waiters_stay_registered_until_woken() {
+    let retry = RetryConfig::default();
+    let idx = OplogIndex::from_u64;
+    let key = InvocationId(Uuid::new_v4());
+    let other = InvocationId(Uuid::new_v4());
+    let (first, second) = (rpc_waiter(1), rpc_waiter(2));
+    let fold = |baseline: &AgentStatusRecord, entries: Vec<(u64, OplogEntry)>| {
+        update_status_with_new_entries(
+            AgentMode::Durable,
+            baseline.clone(),
+            entries.into_iter().map(|(i, e)| (idx(i), e)).collect(),
+            &retry,
+        )
+        .unwrap()
+    };
+    let baseline = AgentStatusRecord {
+        oplog_idx: idx(10),
+        state_oplog_idx: idx(10),
+        ..AgentStatusRecord::default()
+    };
+    let registered = vec![
+        (11, started_invocation(&key)),
+        (12, rpc_waiter_registered(&key, &first)),
+        (13, rpc_waiter_registered(&key, &first)),
+        (14, rpc_waiter_registered(&key, &second)),
+        (15, rpc_waiter_registered(&other, &first)),
+    ];
+    let partial = fold(&baseline, registered.clone());
+    assert_eq!(partial.state_oplog_idx, idx(11));
+    assert_eq!(
+        partial.rpc_waiters[&key],
+        vec![first.clone(), second.clone()]
+    );
+
+    let finished = fold(&partial, vec![(16, finished_invocation(&key))]);
+    let whole = fold(
+        &baseline,
+        registered
+            .iter()
+            .cloned()
+            .chain([(16, finished_invocation(&key))])
+            .collect(),
+    );
+    assert_eq!(finished.rpc_waiters, whole.rpc_waiters);
+    assert_eq!(finished.rpc_waiters[&key], vec![first.clone(), second]);
+
+    let woken = fold(&finished, vec![(17, rpc_waiters_woken(&key))]);
+    assert_eq!(woken.rpc_waiters, HashMap::from([(other, vec![first])]));
+    assert_eq!((woken.oplog_idx, woken.state_oplog_idx), (idx(17), idx(16)));
+}
+
+/// A registration recorded after the invocation's result is not added, also when the result is in
+/// the same fold; a registration recorded before it is.
+#[test]
+fn rpc_waiter_registered_after_the_result_is_not_added() {
+    let retry = RetryConfig::default();
+    let idx = OplogIndex::from_u64;
+    let key = InvocationId(Uuid::new_v4());
+    let waiter = rpc_waiter(1);
+    let fold = |baseline: &AgentStatusRecord, entries: Vec<(u64, OplogEntry)>| {
+        update_status_with_new_entries(
+            AgentMode::Durable,
+            baseline.clone(),
+            entries.into_iter().map(|(i, e)| (idx(i), e)).collect(),
+            &retry,
+        )
+        .unwrap()
+    };
+    let baseline = AgentStatusRecord {
+        oplog_idx: idx(10),
+        ..AgentStatusRecord::default()
+    };
+    let finished = fold(
+        &baseline,
+        vec![
+            (11, started_invocation(&key)),
+            (12, finished_invocation(&key)),
+        ],
+    );
+
+    let late = fold(&finished, vec![(13, rpc_waiter_registered(&key, &waiter))]);
+    assert!(late.rpc_waiters.is_empty());
+
+    let same_fold = fold(
+        &baseline,
+        vec![
+            (11, started_invocation(&key)),
+            (12, finished_invocation(&key)),
+            (13, rpc_waiter_registered(&key, &waiter)),
+        ],
+    );
+    assert!(same_fold.rpc_waiters.is_empty());
+
+    let early = fold(
+        &baseline,
+        vec![
+            (11, started_invocation(&key)),
+            (12, rpc_waiter_registered(&key, &waiter)),
+            (13, finished_invocation(&key)),
+        ],
+    );
+    assert_eq!(early.rpc_waiters[&key], vec![waiter]);
+}
+
+/// A revert does not drop a registration: it is another agent's wait, not agent state.
+#[test]
+fn rpc_waiter_registration_survives_a_revert_of_its_region() {
+    let retry = RetryConfig::default();
+    let idx = OplogIndex::from_u64;
+    let key = InvocationId(Uuid::new_v4());
+    let waiter = rpc_waiter(1);
+    let entries: BTreeMap<OplogIndex, OplogEntry> = [
+        (11, started_invocation(&key)),
+        (12, rpc_waiter_registered(&key, &waiter)),
+        (
+            13,
+            OplogEntry::revert(OplogRegion::from_range(11..=12), ComponentRevision::INITIAL),
+        ),
+    ]
+    .into_iter()
+    .map(|(i, e)| (idx(i), e))
+    .collect();
+    let reverted = update_status_with_new_entries(
+        AgentMode::Durable,
+        AgentStatusRecord {
+            oplog_idx: idx(10),
+            ..AgentStatusRecord::default()
+        },
+        entries,
+        &retry,
+    )
+    .unwrap();
+
+    assert_eq!(reverted.rpc_waiters[&key], vec![waiter]);
+}
+
 /// The execution-begun bit is set by a `Restart` and survives later folds without one.
 #[test]
 fn restart_sets_ephemeral_execution_begun_permanently() {
@@ -1691,6 +1861,7 @@ async fn incomplete_invocation_replay_does_not_hide_recovery_failure() {
                         InvocationEnd::Completed,
                         timestamp,
                     );
+                    status.invocations_since_snapshot += 1;
                     status
                 }
             },
@@ -2082,6 +2253,7 @@ async fn invocation_local_failure_finishes_only_its_key_and_keeps_the_agent_idle
             ),
             move |mut status, timestamp| {
                 expect_ended(&mut status, failed, InvocationEnd::Failed, timestamp);
+                status.invocations_since_snapshot += 1;
                 status.status = AgentStatus::Idle;
                 status
             },
@@ -4429,6 +4601,7 @@ async fn permission_denied_rejection_survives_status_reconstruction() {
     assert_eq!(from_start, expected);
     assert_eq!(from_pending_baseline, expected);
     assert_eq!(expected.status, AgentStatus::Idle);
+    assert_eq!(expected.invocations_since_snapshot, 1);
     assert!(expected.pending_invocations.is_empty());
     assert!(expected.running.is_empty());
     assert_eq!(
@@ -4471,6 +4644,7 @@ async fn invalid_request_rejection_survives_status_reconstruction() {
         .unwrap();
         assert_eq!(actual, expected);
         assert_eq!(actual.status, AgentStatus::Idle);
+        assert_eq!(actual.invocations_since_snapshot, 1);
         assert!(actual.pending_invocations.is_empty());
         assert!(actual.running.is_empty());
         assert_eq!(
@@ -6195,6 +6369,7 @@ impl TestCaseBuilder {
                     InvocationEnd::Completed,
                     timestamp,
                 );
+                status.invocations_since_snapshot += 1;
                 if awaits_settlement {
                     let result = status
                         .invocation_results
@@ -6324,6 +6499,7 @@ impl TestCaseBuilder {
                     files: SnapshotFiles::named(filesystem_snapshot.clone()),
                     bootstrap: None,
                 });
+                status.invocations_since_snapshot = 0;
                 status
             },
         )
@@ -6394,6 +6570,7 @@ impl TestCaseBuilder {
                 status.component_revision_start_index = old_status.component_revision_start_index;
                 status.authoritative_snapshot = old_status.authoritative_snapshot;
                 status.last_automatic_snapshot = old_status.last_automatic_snapshot;
+                status.invocations_since_snapshot = old_status.invocations_since_snapshot;
                 status.previous_usable_automatic_snapshot =
                     old_status.previous_usable_automatic_snapshot;
                 status.secret_stand_ins = old_status.secret_stand_ins;
@@ -6504,6 +6681,7 @@ impl TestCaseBuilder {
                 );
                 status.status = AgentStatus::Idle;
                 status.current_retry_state.clear();
+                status.invocations_since_snapshot += 1;
                 status
             },
         )
@@ -11395,6 +11573,7 @@ fn withdrawing_a_queued_duplicate_keeps_the_finished_result() {
             requests,
             &DeletedRegions::default(),
             &BTreeMap::from([(index, entry)]),
+            &mut 0,
         );
     }
 
@@ -11426,6 +11605,7 @@ fn a_split_status_fold_keeps_the_user_cancellation_over_a_late_rejection() {
     .collect();
     let baseline = AgentStatusRecord {
         oplog_idx: OplogIndex::INITIAL,
+        invocations_since_snapshot: 1,
         ..AgentStatusRecord::default()
     };
 
@@ -11439,6 +11619,10 @@ fn a_split_status_fold_keeps_the_user_cancellation_over_a_late_rejection() {
     assert_eq!(
         whole.invocation_results.get(&cancelled),
         Some(&OplogIndex::from_u64(3))
+    );
+    assert_eq!(
+        whole.invocations_since_snapshot, 1,
+        "a rejection after user cancellation must not count as a completion"
     );
 
     // The chunk boundary falls between the two entries of the rejection pair.
@@ -11461,6 +11645,52 @@ fn a_split_status_fold_keeps_the_user_cancellation_over_a_late_rejection() {
         Some(&OplogIndex::from_u64(3)),
         "the user cancellation at 3 must stay the result; the late rejection at 5 replaced it"
     );
+    assert_eq!(
+        split.invocations_since_snapshot, 1,
+        "splitting the rejection pair must not change the completion count"
+    );
+}
+
+#[test]
+fn a_background_give_up_does_not_count_a_settling_invocation_twice() {
+    for give_up in [
+        background_error(RetryPolicyState::Terminal),
+        OplogEntry::exited(),
+    ] {
+        let key = InvocationId(Uuid::new_v4());
+        let entries: BTreeMap<OplogIndex, OplogEntry> =
+            [started_invocation(&key), finished_awaiting(&key), give_up]
+                .into_iter()
+                .enumerate()
+                .map(|(offset, entry)| (OplogIndex::from_u64(offset as u64 + 2), entry))
+                .collect();
+        let baseline = AgentStatusRecord {
+            oplog_idx: OplogIndex::INITIAL,
+            invocations_since_snapshot: 1,
+            ..AgentStatusRecord::default()
+        };
+
+        let whole = update_status_with_new_entries(
+            AgentMode::Durable,
+            baseline.clone(),
+            entries.clone(),
+            &RetryConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(whole.invocations_since_snapshot, 2);
+
+        let mut split = baseline;
+        for (index, entry) in entries {
+            split = update_status_with_new_entries(
+                AgentMode::Durable,
+                split,
+                BTreeMap::from([(index, entry)]),
+                &RetryConfig::default(),
+            )
+            .unwrap();
+        }
+        assert_eq!(split.invocations_since_snapshot, 2);
+    }
 }
 
 /// The expected running invocation after its `AgentInvocationStarted` entry: it takes the

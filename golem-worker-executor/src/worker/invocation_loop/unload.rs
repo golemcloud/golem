@@ -22,7 +22,10 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 }
                 InterruptKind::Suspend(_) => Some(OplogEntry::suspend()),
                 InterruptKind::Interrupt(_) => Some(OplogEntry::interrupted()),
-                InterruptKind::Restart | InterruptKind::Jump | InterruptKind::ShardLost => None,
+                InterruptKind::Restart
+                | InterruptKind::Jump
+                | InterruptKind::ShardLost
+                | InterruptKind::NeverLive => None,
             };
             let recorded = match marker {
                 Some(entry) => self
@@ -106,9 +109,8 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     self.release_terminal_interrupt().await;
                     false
                 } else {
-                    self.stop_closed(
-                        None,
-                        None,
+                    self.stop_suspended(
+                        timestamp,
                         resident_work_disposition(interrupt.unload_request.reason),
                     )
                     .await;
@@ -189,6 +191,31 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 PendingLiveInvocationDisposition::Fail,
             )
             .await;
+    }
+
+    /// Stops the worker for a suspension requested at `requested_at`. A resume requested after
+    /// it, such as an RPC waiter's wake, could have found the worker still running before it
+    /// stopped, and did not start it; such a resume is repeated once the worker has stopped, with
+    /// the wake's own filter, so the worker does not wait for its next timed wake-up.
+    pub(super) async fn stop_suspended(
+        &self,
+        requested_at: Timestamp,
+        pending_live_invocations: PendingLiveInvocationDisposition,
+    ) {
+        self.stop_closed(None, None, pending_live_invocations).await;
+        if requested_at < *self.parent.last_resume_request.lock().await {
+            let deps = crate::services::UsesAllDeps::all(self.parent.as_ref()).clone();
+            let waiter = crate::services::rpc_waiters::RpcWaiter {
+                owned_agent_id: self.parent.owned_agent_id.clone(),
+                fingerprint: self.parent.get_initial_worker_metadata().fingerprint,
+            };
+            tokio::spawn(async move {
+                if let Err(error) = crate::services::rpc_waiters::wake_locally(&deps, &waiter).await
+                {
+                    debug!(%error, "Resuming the agent after its suspension failed");
+                }
+            });
+        }
     }
 
     pub(super) async fn stop_closed(

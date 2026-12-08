@@ -911,6 +911,24 @@ interface oplog {
         span-finished: span-finished,
     }
 
+    /// An agent waiting on the result of `invocation-id` asked to be woken when it is committed.
+    /// `waiter-fingerprint` names the waiter's incarnation.
+    record rpc-waiter-registered-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        waiter-agent-id: agent-id,
+        waiter-environment-id: environment-id,
+        waiter-fingerprint: uuid,
+    }
+
+    /// The waiters registered on `invocation-id` before this entry are no longer registered: they
+    /// were woken after its result was committed, or the entry replaces a registration that a fork
+    /// copied.
+    record rpc-waiters-woken-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+    }
+
     record oplog-processor-checkpoint-parameters {
         timestamp: datetime,
         plugin: plugin-installation-description,
@@ -1442,6 +1460,10 @@ interface oplog {
         /// An ordering point of a filesystem operation took place at this point in the recorded execution
         filesystem-ordering-point(raw-filesystem-ordering-point-parameters),
         secret-stand-in-created(raw-secret-stand-in-created-parameters),
+        /// An agent waiting on one of this agent's invocations asked to be woken when its result is committed
+        rpc-waiter-registered(rpc-waiter-registered-parameters),
+        /// The waiters of an invocation are no longer registered: they were woken, or a fork dropped them
+        rpc-waiters-woken(rpc-waiters-woken-parameters),
         periodic-snapshot-rejections(raw-periodic-snapshot-rejections-parameters)
     }
 
@@ -1558,6 +1580,10 @@ interface oplog {
         /// An ordering point of a filesystem operation took place at this point in the recorded execution
         filesystem-ordering-point(filesystem-ordering-point-parameters),
         secret-stand-in-created(secret-stand-in-created-parameters),
+        /// An agent waiting on one of this agent's invocations asked to be woken when its result is committed
+        rpc-waiter-registered(rpc-waiter-registered-parameters),
+        /// The waiters of an invocation are no longer registered: they were woken, or a fork dropped them
+        rpc-waiters-woken(rpc-waiters-woken-parameters),
         periodic-snapshot-rejections(periodic-snapshot-rejections-parameters)
     }
 

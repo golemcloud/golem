@@ -1090,6 +1090,28 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     filesystem_snapshot: filesystem_snapshot.into(),
                 },
             )),
+            OplogEntry::RpcWaiterRegistered {
+                timestamp,
+                invocation_id,
+                waiter_agent_id,
+                waiter_environment_id,
+                waiter_fingerprint,
+            } => Ok(PublicOplogEntry::RpcWaiterRegistered(
+                RpcWaiterRegisteredParams {
+                    timestamp,
+                    invocation_id,
+                    waiter_agent_id,
+                    waiter_environment_id,
+                    waiter_fingerprint,
+                },
+            )),
+            OplogEntry::RpcWaitersWoken {
+                timestamp,
+                invocation_id,
+            } => Ok(PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+                timestamp,
+                invocation_id,
+            })),
             OplogEntry::PeriodicSnapshotRejections {
                 timestamp, indexes, ..
             } => Ok(PublicOplogEntry::PeriodicSnapshotRejections(

@@ -127,6 +127,17 @@ fn update_decision(status: &AgentStatus, mode: UpdateMode, disable_wakeup: bool)
     }
 }
 
+/// The automatic update decision for a never-live agent. Its folded status says only where its
+/// history stops; it runs no live work to interrupt. So every update queues and starts a replay,
+/// except for an exited agent and with `disable_wakeup`.
+fn never_live_update_decision(status: &AgentStatus, disable_wakeup: bool) -> UpdateDecision {
+    match status {
+        AgentStatus::Exited => UpdateDecision::Ignore,
+        _ if disable_wakeup => UpdateDecision::Queue,
+        _ => UpdateDecision::QueueAndStart,
+    }
+}
+
 pub(super) fn has_duplicate_pending_update(
     status: &golem_common::model::AgentStatusRecord,
     target_revision: ComponentRevision,
@@ -367,11 +378,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ));
         }
 
+        let never_live = metadata.last_known_status.never_live;
+        // A never-live agent replays its history on its current revision too. A manual update is
+        // refused as never-live: it runs the save hook as a live invocation of the current
+        // instance, and a never-live agent runs no guest code live, also not a read-only hook.
+        if never_live && mode == UpdateMode::Manual {
+            return Err(WorkerExecutorError::AgentNeverLive {
+                agent_id: owned_agent_id.agent_id,
+            });
+        }
         // A request that stored its update and then failed to read the status after it is
         // retried by its caller. The duplicate checks and the decision read a repaired status, so
         // the retry finds the stored update instead of a status that lags behind it.
         let status = worker.try_get_repaired_status().await?;
-        if status.component_revision == target_revision {
+        if !never_live && status.component_revision == target_revision {
             return Err(WorkerExecutorError::invalid_request(
                 "Worker is already at the target version",
             ));
@@ -439,7 +459,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
 
-        let decision = update_decision(&status.status, mode, disable_wakeup);
+        let decision = if never_live {
+            never_live_update_decision(&status.status, disable_wakeup)
+        } else {
+            update_decision(&status.status, mode, disable_wakeup)
+        };
         match (mode, decision) {
             (UpdateMode::Automatic, UpdateDecision::Ignore) => Err(
                 WorkerExecutorError::invalid_request("Cannot update an exited worker"),
@@ -456,7 +480,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     }
                     UpdateDecision::QueueAndStart => {
                         debug!("Resuming initialization to perform the update");
-                        Self::start_if_needed(worker).await?;
+                        Self::activate_admitted_update(worker, update_attempt_index).await?;
                     }
                     UpdateDecision::QueueAndRestart => {
                         debug!("Enqueued update for running worker");
@@ -843,6 +867,52 @@ mod tests {
 use crate::worker::*;
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
+    /// Starts the worker for the automatic update that the `PendingUpdate` at `admission_index`
+    /// admitted. Unlike an ordinary start, the admitted update may already be applied: a
+    /// never-live generation that was already running can apply it and stop before this start
+    /// takes the instance lock. The start then finds no pending update and refuses with
+    /// `AgentNeverLive`, and the activation succeeds when the outcome of exactly this admission
+    /// is recorded.
+    pub async fn activate_admitted_update(
+        this: Arc<Self>,
+        admission_index: OplogIndex,
+    ) -> Result<(), WorkerExecutorError> {
+        match Self::start_if_needed(this.clone()).await {
+            Ok(_) => Ok(()),
+            Err(error @ WorkerExecutorError::AgentNeverLive { .. }) => {
+                if this.update_outcome_recorded(admission_index).await? {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether the status records an outcome of the update that the `PendingUpdate` at
+    /// `update_attempt_index` admitted. The read fails instead of panicking when a deletion
+    /// retired the generation after the activation released the instance lock.
+    async fn update_outcome_recorded(
+        &self,
+        update_attempt_index: OplogIndex,
+    ) -> Result<bool, WorkerExecutorError> {
+        let status = self.try_get_last_known_status().await?;
+        let admitted = |update: &Option<PendingUpdateRef>| {
+            update
+                .as_ref()
+                .is_some_and(|update| update.admission_index == update_attempt_index)
+        };
+        Ok(status
+            .successful_updates
+            .iter()
+            .any(|outcome| admitted(&outcome.pending_update))
+            || status
+                .failed_updates
+                .iter()
+                .any(|outcome| admitted(&outcome.pending_update)))
+    }
+
     /// Enqueue attempting an update.
     ///
     /// The update itself is not performed by the invocation queue's processing loop,

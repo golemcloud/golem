@@ -593,6 +593,18 @@ object OplogApi {
         extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
+    final case class RpcWaiterRegistered(
+      ts: ContextApi.DateTime,
+      invocationId: UUID,
+      waiterAgentId: AgentId,
+      waiterEnvironmentId: UUID,
+      waiterFingerprint: UUID
+    ) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
+    final case class RpcWaitersWoken(ts: ContextApi.DateTime, invocationId: UUID) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class OplogProcessorCheckpoint(params: OplogProcessorCheckpointParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
@@ -755,6 +767,18 @@ object OplogApi {
             anchor = BigInt(fp.anchor.toString),
             point = BigInt(fp.point.toString)
           )
+        case "rpc-waiter-registered" =>
+          val rw = v.asInstanceOf[JsRpcWaiterRegisteredParameters]
+          RpcWaiterRegistered(
+            ts = parseDateTime(rw.timestamp),
+            invocationId = JsUuid.toUuid(rw.invocationId),
+            waiterAgentId = parseAgentId(rw.waiterAgentId),
+            waiterEnvironmentId = JsUuid.toUuid(rw.waiterEnvironmentId.uuid),
+            waiterFingerprint = JsUuid.toUuid(rw.waiterFingerprint)
+          )
+        case "rpc-waiters-woken" =>
+          val ww = v.asInstanceOf[JsRpcWaitersWokenParameters]
+          RpcWaitersWoken(ts = parseDateTime(ww.timestamp), invocationId = JsUuid.toUuid(ww.invocationId))
         case "oplog-processor-checkpoint" =>
           val cp = v.asInstanceOf[JsOplogProcessorCheckpointParameters]
           OplogProcessorCheckpoint(

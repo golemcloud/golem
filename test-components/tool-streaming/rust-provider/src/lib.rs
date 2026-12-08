@@ -822,11 +822,7 @@ fn matrix_resource_evidence(caller: &golem_rust::agentic::Caller) -> (String, St
         .agent_id
         .uuid
         .to_string();
-    (
-        "rust".to_string(),
-        matrix_principal(caller),
-        owner_agent_id,
-    )
+    ("rust".to_string(), matrix_principal(caller), owner_agent_id)
 }
 
 #[tool_definition]
@@ -847,8 +843,7 @@ impl Secret for SecretImpl {
         secret: GuestSecretHandle,
         context: InvocationContext,
     ) -> SecretExchange {
-        let (provider, principal, owner_agent_id) =
-            matrix_resource_evidence(context.caller());
+        let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
         let revealed = reveal_string(&secret)
             .map(|value| value == "matrix-secret-value")
             .unwrap_or(false);
@@ -880,8 +875,7 @@ impl Quota for QuotaImpl {
         token: MatrixCapacityToken,
         context: InvocationContext,
     ) -> QuotaExchange {
-        let (provider, principal, owner_agent_id) =
-            matrix_resource_evidence(context.caller());
+        let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
         let reserved = token
             .0
             .reserve(1)
@@ -917,8 +911,7 @@ impl Permissions for PermissionsImpl {
     ) -> PermissionExchange {
         // Panics unless the received card is present and known to the host.
         let _ = card.id();
-        let (provider, principal, owner_agent_id) =
-            matrix_resource_evidence(context.caller());
+        let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
         PermissionExchange {
             provider,
             principal,
@@ -1012,6 +1005,34 @@ impl EnvironmentProbe for EnvironmentProbeImpl {
             marker,
             secret,
             reserved,
+        }
+    }
+}
+
+#[derive(Debug, Clone, IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub struct EnvOverlayObservation {
+    pub term: Option<String>,
+    pub columns: Option<String>,
+    pub lines: Option<String>,
+    pub golem_agent_id: Option<String>,
+}
+
+/// Reports the environment variables that an env overlay sets or must not replace.
+#[tool_definition(version = "1.0.0")]
+pub trait EnvOverlayProbe {
+    async fn observe(&self) -> EnvOverlayObservation;
+}
+
+struct EnvOverlayProbeImpl;
+
+#[tool_implementation]
+impl EnvOverlayProbe for EnvOverlayProbeImpl {
+    async fn observe(&self) -> EnvOverlayObservation {
+        EnvOverlayObservation {
+            term: std::env::var("TERM").ok(),
+            columns: std::env::var("COLUMNS").ok(),
+            lines: std::env::var("LINES").ok(),
+            golem_agent_id: std::env::var("GOLEM_AGENT_ID").ok(),
         }
     }
 }
@@ -1370,7 +1391,10 @@ async fn run_bash(script: &str) -> String {
 }
 
 /// Writes `text` to stdout and finishes it.
-async fn write_text(mut stdout: OutputStream, text: String) -> Result<StreamSummary, StreamingError> {
+async fn write_text(
+    mut stdout: OutputStream,
+    text: String,
+) -> Result<StreamSummary, StreamingError> {
     let output_closed = !write_chunk(&mut stdout, text.into_bytes()).await;
     let _ = stdout.finish().await;
     Ok(StreamSummary {
@@ -2316,26 +2340,80 @@ impl Streaming for StreamingImpl {
         }
         if let Some(arguments) = mode.strip_prefix("rdbms-drop-trap:") {
             use golem_rust::bindings::golem::rdbms::postgres::DbConnection;
+            let (behavior, arguments) = arguments.split_once('|').expect("behavior and database");
             let (address, table) = arguments.split_once('|').expect("database and table");
-            let connection = DbConnection::open(address).expect("open postgres");
-            let transaction = connection.begin_transaction().expect("begin transaction");
+            let connection = DbConnection::open(address.to_string())
+                .await
+                .expect("open postgres");
+            let transaction = connection
+                .begin_transaction()
+                .await
+                .expect("begin transaction");
             transaction
                 .execute(
-                    &format!("INSERT INTO {table} VALUES (nextval('{table}_effects'))"),
+                    format!("INSERT INTO {table} VALUES (nextval('{table}_effects'))"),
                     vec![],
                 )
+                .await
                 .expect("insert uncommitted row");
             let schedule = unsafe { std::ptr::read_volatile(&DISPOSAL_SCHEDULE[24]) };
+            let cursor = if behavior.starts_with("cursor-") {
+                let cursor = transaction
+                    .query_stream("SELECT generate_series(1, 101)".to_string(), vec![])
+                    .await
+                    .expect("open transaction cursor larger than one batch");
+                let first = cursor
+                    .get_next()
+                    .await
+                    .expect("read first cursor batch")
+                    .expect("nonempty cursor");
+                assert_eq!(first.len(), 2, "configured cursor batch size");
+                Some(cursor)
+            } else {
+                assert_eq!(behavior, "drop");
+                None
+            };
+            if behavior == "cursor-commit" {
+                let mut commit = Box::pin(transaction.commit());
+                std::future::poll_fn(|cx| {
+                    assert!(commit.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                if schedule == b'1' {
+                    drop(commit);
+                } else {
+                    std::mem::forget(commit);
+                }
+                connection
+                    .query("SELECT 1".to_string(), vec![])
+                    .await
+                    .expect("recorded query after selecting commit");
+                // Keep the SQLx cursor's transaction mutex held until trapped Store cleanup.
+                std::mem::forget(cursor);
+                stdout
+                    .write(b"transaction-ready".to_vec())
+                    .await
+                    .expect("ready marker");
+                stdout.finish().await.expect("finish ready marker");
+                panic!("selected commit blocked on cursor followed by isolated tool trap");
+            }
             let mut transaction = Some(transaction);
             if schedule == b'1' {
                 drop(transaction.take());
             }
             connection
-                .query("SELECT 1", vec![])
+                .query("SELECT 1".to_string(), vec![])
+                .await
                 .expect("intervening recorded query");
             // The live trapped Store owns the handle until disposal. Replay can collect it
             // earlier, but must retain the same rollback terminal through Store destruction.
-            std::mem::forget(transaction);
+            std::mem::forget((transaction, cursor));
+            stdout
+                .write(b"transaction-ready".to_vec())
+                .await
+                .expect("ready marker");
+            stdout.finish().await.expect("finish ready marker");
             panic!("transaction drop followed by isolated tool trap");
         }
         if mode.starts_with("http-") {

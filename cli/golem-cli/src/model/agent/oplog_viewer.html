@@ -276,6 +276,7 @@ const KINDS = {
   Snapshot: ['SNAPSHOT', 'snapshot', 1], SnapshotConfirmed: ['SNAPSHOT CONFIRMED', 'snapshot', 1],
   PeriodicSnapshotRejections: ['PERIODIC SNAPSHOT REJECTIONS', 'snapshot', 1],
   SpanClosed: ['SPAN CLOSED', 'resource', 1],
+  RpcWaiterRegistered: ['RPC WAITER REGISTERED', 'invocation', 1], RpcWaitersWoken: ['RPC WAITERS WOKEN', 'invocation', 1],
   SetRetryPolicy: ['SET RETRY POLICY', 'retry'], RemoveRetryPolicy: ['REMOVE RETRY POLICY', 'retry'],
   CardEventQueued: ['CARD EVENT QUEUED', 'card', 1], CardInstalled: ['CARD INSTALLED', 'card', 1],
   CardInstallFailed: ['CARD INSTALL FAILED', 'card', 1], CardRevoked: ['CARD REVOKED', 'card', 1],
@@ -787,6 +788,8 @@ function summary(e) {
     case 'SnapshotConfirmed': return [span('val', 'fs snapshot ' + fieldText(p.filesystemSnapshot))];
     case 'PeriodicSnapshotRejections': return [span('val', 'indexes ' + (Array.isArray(p.indexes) ? p.indexes.map(idxOf).join(', ') : fieldText(p.indexes)))];
     case 'SpanClosed': return [span('val', 'span ' + fieldText(p.spanFinished.spanId) + ' closed' + (p.resourceStartIndex != null ? ' · opened at #' + idxOf(p.resourceStartIndex) : ''))];
+    case 'RpcWaiterRegistered': return [span('val', 'invocation ' + fieldText(p.invocationId) + ' · waiter ' + (EXPORT ? fieldText(p.waiterAgentId) : (p.waiterAgentId.agentId || '')))];
+    case 'RpcWaitersWoken': return [span('val', 'invocation ' + fieldText(p.invocationId))];
     case 'SetRetryPolicy': return [span('fn', fieldText(p.policy.name)), span('val', ` · priority ${fieldText(p.policy.priority)}`)];
     case 'RemoveRetryPolicy': return [span('fn', fieldText(p.name))];
     case 'StreamRegistered': case 'StreamItems': case 'StreamTerminal': case 'StreamSession': return [span('val', typedText(p.record, 160))];

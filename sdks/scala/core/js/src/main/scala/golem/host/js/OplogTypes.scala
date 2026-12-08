@@ -741,6 +741,25 @@ sealed trait JsFilesystemOrderingPointParameters extends js.Object {
   def point: js.BigInt      = js.native
 }
 
+// --- RpcWaiterRegisteredParameters ---
+
+@js.native
+sealed trait JsRpcWaiterRegisteredParameters extends js.Object {
+  def timestamp: JsDatetime                = js.native
+  def invocationId: JsUuid                 = js.native
+  def waiterAgentId: JsAgentId             = js.native
+  def waiterEnvironmentId: JsEnvironmentId = js.native
+  def waiterFingerprint: JsUuid            = js.native
+}
+
+// --- RpcWaitersWokenParameters ---
+
+@js.native
+sealed trait JsRpcWaitersWokenParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def invocationId: JsUuid  = js.native
+}
+
 // --- OplogProcessorCheckpointParameters ---
 
 @js.native

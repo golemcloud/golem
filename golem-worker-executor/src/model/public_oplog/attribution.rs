@@ -335,6 +335,8 @@ impl<'a> PublicOplogAttributionResolver<'a> {
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::PeriodicSnapshotRejections { .. }
             | OplogEntry::SecretStandInCreated { .. }
+            | OplogEntry::RpcWaiterRegistered { .. }
+            | OplogEntry::RpcWaitersWoken { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. } => None,
         };
 

@@ -74,6 +74,8 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         | OplogEntry::PeriodicSnapshotRejections { .. }
         | OplogEntry::SpanClosed { .. }
         | OplogEntry::SecretStandInCreated { .. }
+        | OplogEntry::RpcWaiterRegistered { .. }
+        | OplogEntry::RpcWaitersWoken { .. }
         | OplogEntry::OplogProcessorCheckpoint { .. }
         | OplogEntry::SetRetryPolicy { .. }
         | OplogEntry::RemoveRetryPolicy { .. }
@@ -153,6 +155,8 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::PeriodicSnapshotRejections { .. }
         | OplogEntry::SpanClosed { .. }
         | OplogEntry::SecretStandInCreated { .. }
+        | OplogEntry::RpcWaiterRegistered { .. }
+        | OplogEntry::RpcWaitersWoken { .. }
         | OplogEntry::OplogProcessorCheckpoint { .. }
         | OplogEntry::SetRetryPolicy { .. }
         | OplogEntry::RemoveRetryPolicy { .. }

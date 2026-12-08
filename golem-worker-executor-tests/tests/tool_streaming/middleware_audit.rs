@@ -150,7 +150,7 @@ struct AuditChain {
 }
 
 impl AuditChain {
-    /// Starts the executor, with the `toolSecret` environment secret of `secret_before_start`
+    /// Starts the executor, with the `tool_secret` environment secret of `secret_before_start`
     /// already set, stores provider, caller and audit middleware in this order, and installs one
     /// audit occurrence per `(label, sink_url)` of `occurrences`, outermost first.
     #[allow(clippy::too_many_arguments)]
@@ -170,7 +170,7 @@ impl AuditChain {
         if let Some(plaintext) = secret_before_start {
             environment.set_agent_secret(environment_string_secret(
                 context.default_environment_id,
-                "toolSecret",
+                "tool_secret",
                 plaintext,
             ));
         }
@@ -695,7 +695,7 @@ async fn audit_2_deployed_duplicate_occurrences_use_distinct_keys_and_pass_opaqu
         .environment
         .set_agent_secret(environment_string_secret(
             chain.context.default_environment_id,
-            "toolSecret",
+            "tool_secret",
             plaintext,
         ));
     for occurrence in chain.occurrences_mut().iter_mut() {
@@ -748,7 +748,7 @@ async fn audit_2_deployed_duplicate_occurrences_use_distinct_keys_and_pass_opaqu
         assert_eq!(record["outcome"]["kind"], "success");
         assert_eq!(record["principal"]["kind"], "agent");
         assert!(!record.to_string().contains(plaintext));
-        assert!(!record.to_string().contains("toolSecret"));
+        assert!(!record.to_string().contains("tool_secret"));
     }
     drop(committed);
     assert_eq!(sink.attempts.lock().unwrap().len(), 2);

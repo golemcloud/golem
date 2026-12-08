@@ -135,7 +135,9 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
         | OplogEntry::FilesystemOrderingPoint { .. }
         | OplogEntry::SnapshotConfirmed { .. }
         | OplogEntry::PeriodicSnapshotRejections { .. }
-        | OplogEntry::SpanClosed { .. } => Ok(false),
+        | OplogEntry::SpanClosed { .. }
+        | OplogEntry::RpcWaiterRegistered { .. }
+        | OplogEntry::RpcWaitersWoken { .. } => Ok(false),
     }
 }
 

@@ -122,7 +122,7 @@ Scala `SchemaRef.toJsonSchema`, Go `core/schema/jsonschema.go`, MoonBit
 `reflection/json_schema.mbt`), with no host import (plan D10). Local tools go through the same
 renderer from their SDK schemas.
 
-The check is the reflection conformance corpus `test-data/reflection-conformance/v1.json`: P3's
+The check is the reflection conformance corpus `test-data/schema-conformance/model-v1.json`: P3's
 vectors join it (GOL-1359 writes interim vectors, GOL-1599 replaces them), and every SDK's existing
 corpus run then checks Golem AI's projection against the same expectations as MCP. The host
 projection is `golem-service-base/src/mcp/native_tool/`. Its names, reserved arguments and error

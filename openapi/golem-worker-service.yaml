@@ -7220,6 +7220,14 @@ components:
         scheduleAt:
           type: string
           format: date-time
+        envOverlay:
+          type: object
+          description: |-
+            Environment variables for the invocation and every tool call it makes. They apply over
+            the owner's `env` and never replace Golem's own variables.
+          default: {}
+          additionalProperties:
+            type: string
     NativeToolInvocationResponse:
       type: object
       title: NativeToolInvocationResponse
@@ -8230,6 +8238,11 @@ components:
           $ref: '#/components/schemas/PublicEntityCallMode'
         operation:
           $ref: '#/components/schemas/PublicEntityInvocationOperation'
+        envOverlay:
+          type: object
+          description: The env overlay its starter supplied; absent when the overlay is empty.
+          additionalProperties:
+            type: string
     PublicEntityInvocationContext:
       type: object
       title: PublicEntityInvocationContext
@@ -8456,6 +8469,8 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#RpcWaiterRegisteredParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#RpcWaitersWokenParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#PeriodicSnapshotRejectionsParams'
       discriminator:
         propertyName: type
@@ -8521,6 +8536,8 @@ components:
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
           SecretStandInCreated: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
+          RpcWaiterRegistered: '#/components/schemas/PublicOplogEntry_r#RpcWaiterRegisteredParams'
+          RpcWaitersWoken: '#/components/schemas/PublicOplogEntry_r#RpcWaitersWokenParams'
           PeriodicSnapshotRejections: '#/components/schemas/PublicOplogEntry_r#PeriodicSnapshotRejectionsParams'
     PublicOplogEntryAttribution:
       type: object
@@ -9147,6 +9164,30 @@ components:
             - RolledBackRemoteTransaction
             example: RolledBackRemoteTransaction
       - $ref: '#/components/schemas/r#RolledBackRemoteTransactionParams'
+    PublicOplogEntry_r#RpcWaiterRegisteredParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - RpcWaiterRegistered
+            example: RpcWaiterRegistered
+      - $ref: '#/components/schemas/r#RpcWaiterRegisteredParams'
+    PublicOplogEntry_r#RpcWaitersWokenParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - RpcWaitersWoken
+            example: RpcWaitersWoken
+      - $ref: '#/components/schemas/r#RpcWaitersWokenParams'
     PublicOplogEntry_r#SecretStandInCreatedParams:
       allOf:
       - type: object
@@ -13558,6 +13599,44 @@ components:
         beginIndex:
           type: integer
           format: uint64
+    r#RpcWaiterRegisteredParams:
+      type: object
+      title: r#RpcWaiterRegisteredParams
+      required:
+      - timestamp
+      - invocationId
+      - waiterAgentId
+      - waiterEnvironmentId
+      - waiterFingerprint
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+        waiterAgentId:
+          type: string
+          format: uuid
+        waiterEnvironmentId:
+          type: string
+          format: uuid
+        waiterFingerprint:
+          type: string
+          format: uuid
+    r#RpcWaitersWokenParams:
+      type: object
+      title: r#RpcWaitersWokenParams
+      required:
+      - timestamp
+      - invocationId
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
     r#SecretStandInCreatedParams:
       type: object
       title: r#SecretStandInCreatedParams

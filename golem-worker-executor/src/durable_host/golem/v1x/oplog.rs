@@ -405,6 +405,8 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         | PublicOplogEntry::SnapshotConfirmed(_)
         | PublicOplogEntry::PeriodicSnapshotRejections(_)
         | PublicOplogEntry::SpanClosed(_)
+        | PublicOplogEntry::RpcWaiterRegistered(_)
+        | PublicOplogEntry::RpcWaitersWoken(_)
         | PublicOplogEntry::Start(_)
         | PublicOplogEntry::StreamItems(_)
         | PublicOplogEntry::StreamRegistered(_)

@@ -689,6 +689,25 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 invocation_id: Some(invocation_id.into()),
                 consumed_fuel,
             }),
+            OplogEntry::RpcWaiterRegistered {
+                invocation_id,
+                waiter_agent_id,
+                waiter_environment_id,
+                waiter_fingerprint,
+                ..
+            } => Entry::RpcWaiterRegistered(
+                golem_api_grpc::proto::golem::worker::RawRpcWaiterRegisteredParameters {
+                    invocation_id: Some(invocation_id.into()),
+                    waiter_agent_id: Some(waiter_agent_id.into()),
+                    waiter_environment_id: Some(waiter_environment_id.into()),
+                    waiter_fingerprint: Some(waiter_fingerprint.0.into()),
+                },
+            ),
+            OplogEntry::RpcWaitersWoken { invocation_id, .. } => Entry::RpcWaitersWoken(
+                golem_api_grpc::proto::golem::worker::RawRpcWaitersWokenParameters {
+                    invocation_id: Some(invocation_id.into()),
+                },
+            ),
             OplogEntry::Suspend { .. } => Entry::Suspend(RawTimestampOnly {}),
             OplogEntry::Error {
                 kind,
@@ -1415,6 +1434,27 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 timestamp,
                 invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
                 consumed_fuel: p.consumed_fuel,
+            }),
+            Entry::RpcWaiterRegistered(p) => Ok(OplogEntry::RpcWaiterRegistered {
+                timestamp,
+                invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
+                waiter_agent_id: p
+                    .waiter_agent_id
+                    .ok_or("Missing waiter_agent_id")?
+                    .try_into()?,
+                waiter_environment_id: p
+                    .waiter_environment_id
+                    .ok_or("Missing waiter_environment_id")?
+                    .try_into()?,
+                waiter_fingerprint: crate::base_model::AgentFingerprint(
+                    p.waiter_fingerprint
+                        .ok_or("Missing waiter_fingerprint")?
+                        .into(),
+                ),
+            }),
+            Entry::RpcWaitersWoken(p) => Ok(OplogEntry::RpcWaitersWoken {
+                timestamp,
+                invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
             }),
             Entry::Suspend(_) => Ok(OplogEntry::Suspend { timestamp }),
             Entry::Error(p) => {

@@ -68,9 +68,10 @@ use golem_common::model::oplog::public_oplog_entry::{
     PeriodicSnapshotRejectionsParams, PreCommitRemoteTransactionParams,
     PreRollbackRemoteTransactionParams, RecoverySucceededParams, RemoveRetryPolicyParams,
     RestartParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
-    SecretStandInCreatedParams, SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams,
-    SpanClosedParams, StartParams, StreamItemsParams, StreamRegisteredParams, StreamSessionParams,
-    StreamTerminalParams, SuccessfulUpdateParams, SuspendParams,
+    RpcWaiterRegisteredParams, RpcWaitersWokenParams, SecretStandInCreatedParams,
+    SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams,
+    StreamItemsParams, StreamRegisteredParams, StreamSessionParams, StreamTerminalParams,
+    SuccessfulUpdateParams, SuspendParams,
 };
 use golem_common::model::oplog::public_oplog_entry::{
     PublicSpanAttributes, PublicSpanFinished, PublicSpanKind, PublicSpanLink, PublicSpanOutcome,
@@ -289,5 +290,6 @@ fn public_entity_invocation(
         start_index,
         call_mode,
         operation,
+        env_overlay: (!request.env_overlay.is_empty()).then_some(request.env_overlay),
     }
 }

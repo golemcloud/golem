@@ -44,8 +44,8 @@ pub use status::{
     InvocationRequestRef, InvocationResultBloom, InvocationResultMembership,
     InvocationResultPosition, MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope,
     OplogProcessorCheckpointState, PendingCardEventRef, PendingUpdateKind, PendingUpdateRef,
-    RunningInvocation, RunningInvocations, RunningPhase, SnapshotFiles, SuccessfulUpdateRecord,
-    UsableAutomaticSnapshot,
+    RpcWaiter, RunningInvocation, RunningInvocations, RunningPhase, SnapshotFiles,
+    SuccessfulUpdateRecord, UsableAutomaticSnapshot,
 };
 
 #[cfg(test)]
