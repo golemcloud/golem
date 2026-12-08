@@ -196,11 +196,12 @@ are copied unchanged from it.
   `node:sqlite` and `node:fs` typed by
   the SDK's `@types/node`.
 - `stubs/bash-tool-guest-client.ts` (import path `bash-tool-guest-client`):
-  declared `BashClient.newClient().run(script, cwd, timeout)` returning
-  `{ exitCode, stdout, stderr }`, standing in for the client `golem build`
-  generates for the built-in `bash@0.2.1` release, shaped after
-  `docs/src/content/v1.6/how-to-guides/common/golem-generating-tool-clients.mdx`. Needed because the real one
-  only exists inside a built application.
+  declared `BashClient.newClient().run(script, cwd, timeout)`
+  returning a `StartedToolInvocation<{ exitCode, cwd }>` (`collect()`
+  settles the result, stdout and stderr), standing in for the client
+  `golem build` generates for the built-in `bash@0.4.0` release, shaped
+  after `cli/golem-cli/src/bridge_gen/typescript/tool.rs`. Needed because
+  the real one only exists inside a built application.
 - `stubs/crm-find-customer-tool-guest-client.ts` (import path
   `crm-find-customer-tool-guest-client`), labelled in the file as a stand-in:
   declared `CrmFindCustomerClient.newClient().crm_find_customer(email)`

@@ -362,6 +362,8 @@ async fn ssh_runs_commands_in_order_and_idles_without_holding_the_owner() {
             "invoke",
             "--agent",
             OWNER,
+            "--stdout",
+            "--stderr",
             "bash",
             "--",
             "run",
@@ -992,8 +994,8 @@ mod interruption_tests {
             let mut busy = runtime.spawn_blocking(move || {
                 let script = format!("fixture checkpoint /ssh-stop-queued {address}");
                 cli.run(&[
-                    "--yes", "tool", "invoke", "--agent", QUEUED, "bash", "--", "run", "--",
-                    &script,
+                    "--yes", "tool", "invoke", "--agent", QUEUED, "--stdout", "--stderr", "bash",
+                    "--", "run", "--", &script,
                 ])
             });
             let checkpoint = runtime.block_on(async {

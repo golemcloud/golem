@@ -24,7 +24,8 @@ pub async fn BuildAgent::build(self : Self) -> Array[String] {
     "git pull && npm install && tsc && node dist/build.js", //@
     "/workspace/site", 600,
   ).unwrap()
-  if run.exit_code != 0 { fail(run.stderr) }
+  let done = run.collect().result.unwrap()
+  if done.exit_code != 0 { fail("build failed") }
   let file = "/workspace/site/dist/report.md"
   OutlineClient::new().outline(file).unwrap()
 }

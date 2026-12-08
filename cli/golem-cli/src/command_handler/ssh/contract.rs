@@ -45,11 +45,10 @@ pub const NOT_RUN_EXIT: u8 = 255;
 /// that Ctrl+C stopped.
 pub const INTERRUPTED_EXIT: u8 = 130;
 
-/// The result of one `run` call. Fields beyond these four are ignored.
+/// The result of one `run` call. Its output arrives on the stdout and stderr streams while it
+/// runs. Fields beyond these two are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct BashResult {
-    pub stdout: String,
-    pub stderr: String,
     pub exit_code: u8,
     pub cwd: String,
 }
@@ -117,14 +116,19 @@ pub fn run_can_be_stopped(tool: &Tool) -> bool {
 
 /// Checks that `tool` offers the `run` command `golem ssh` submits to, before anything is
 /// submitted: a `--cwd` string option, a `script` string positional, a `--timeout` integer option
-/// when one will be passed, and a record result with `stdout`, `stderr` and `cwd` strings and an
-/// 8-bit unsigned `exit_code`, as a process status is. Every other input must have a default, and
-/// an input stream must be one a caller may leave out.
+/// when one will be passed, stdout and stderr streams, and a record result with a `cwd` string
+/// and an 8-bit unsigned `exit_code`, as a process status is. Every other input must have a
+/// default, and an input stream must be one a caller may leave out.
 pub fn check_run_contract(tool: &Tool, with_timeout: bool) -> Result<(), String> {
     let schema = &tool.schema;
     let run = run_command(tool).ok_or_else(|| format!("it has no `{RUN}` command"))?;
     if run.stdin.as_ref().is_some_and(|stdin| stdin.required) {
         return Err(format!("`{RUN}` needs an input stream"));
+    }
+    for (name, stream) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+        if stream.is_none() {
+            return Err(format!("`{RUN}` has no {name} stream"));
+        }
     }
     let scalar_option = |long: &str| {
         run.options
@@ -175,9 +179,7 @@ pub fn check_run_contract(tool: &Tool, with_timeout: bool) -> Result<(), String>
 /// A result field `golem ssh` reads: its name, the kind named in diagnostics, and its type check.
 type ResultField = (&'static str, &'static str, fn(&SchemaType) -> bool);
 
-const RESULT_FIELDS: [ResultField; 4] = [
-    ("stdout", "string", is_string),
-    ("stderr", "string", is_string),
+const RESULT_FIELDS: [ResultField; 2] = [
     ("exit_code", "8-bit unsigned integer", is_u8),
     ("cwd", "string", is_string),
 ];
@@ -804,17 +806,17 @@ pub fn tools_listing(tools: &[(String, String)]) -> String {
     listing
 }
 
-/// Dims a command's stderr at the prompt so it reads apart from stdout. Text that carries its
-/// own styling is left alone.
-pub fn dimmed(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.is_empty() || text.contains('\x1b') {
-        return std::borrow::Cow::Borrowed(text);
+/// Dims one chunk of a command's stderr at the prompt so it reads apart from stdout. A chunk
+/// that carries its own styling is left alone.
+pub fn dimmed(chunk: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if chunk.is_empty() || chunk.contains(&0x1b) {
+        return std::borrow::Cow::Borrowed(chunk);
     }
-    let (body, newline) = match text.strip_suffix('\n') {
-        Some(body) => (body, "\n"),
-        None => (text, ""),
+    let (body, newline): (&[u8], &[u8]) = match chunk.strip_suffix(b"\n") {
+        Some(body) => (body, b"\n"),
+        None => (chunk, b""),
     };
-    std::borrow::Cow::Owned(format!("\x1b[2m{body}\x1b[0m{newline}"))
+    std::borrow::Cow::Owned([b"\x1b[2m", body, b"\x1b[0m", newline].concat())
 }
 
 #[cfg(test)]
@@ -850,9 +852,10 @@ mod tests {
         values.iter().map(|value| value.to_string()).collect()
     }
 
-    /// The effective definition of the bash 0.2.0 release, as `describe_tool` returns it.
+    /// The effective definition of the bash 0.4.0 release, as `describe_tool` returns it: `run`
+    /// streams stdout and stderr and declares no input stream.
     fn pinned() -> Value {
-        serde_json::from_str(include_str!("bash-0.2.0.json")).unwrap()
+        serde_json::from_str(include_str!("bash-0.4.0.json")).unwrap()
     }
 
     fn check(definition: Value, with_timeout: bool) -> Result<(), String> {
@@ -980,31 +983,47 @@ mod tests {
         rejected(definition, false, "user");
     }
 
-    /// The effective definition of the bash 0.3.0 release, as `describe_tool` returns it: `run`
-    /// declares an input stream that a caller may leave out.
-    fn with_input_stream() -> Value {
-        serde_json::from_str(include_str!("bash-0.3.0.json")).unwrap()
-    }
-
     fn can_be_stopped(definition: Value) -> bool {
         run_can_be_stopped(&serde_json::from_value(definition).unwrap())
+    }
+
+    /// An input stream that `run` declares, with whether a caller must attach it.
+    fn stdin(required: bool) -> Value {
+        json!({
+            "doc": {"description": "", "examples": [], "summary": ""},
+            "mime": [],
+            "required": required,
+        })
     }
 
     #[test]
     fn a_run_with_an_input_stream_that_may_be_left_out_can_be_stopped() {
         assert!(!can_be_stopped(pinned()));
-        assert!(can_be_stopped(with_input_stream()));
-        // With the stream or without it, the release is one a session can use.
-        assert_eq!(check(with_input_stream(), false), Ok(()));
-        assert_eq!(check(with_input_stream(), true), Ok(()));
+        let mut definition = pinned();
+        run_body(&mut definition)["stdin"] = stdin(false);
+        assert!(can_be_stopped(definition.clone()));
+        // With the stream or without it, the tool is one a session can use.
+        assert_eq!(check(definition.clone(), false), Ok(()));
+        assert_eq!(check(definition, true), Ok(()));
     }
 
     #[test]
     fn a_run_that_needs_an_input_stream_is_rejected() {
-        let mut definition = with_input_stream();
-        run_body(&mut definition)["stdin"]["required"] = json!(true);
+        let mut definition = pinned();
+        run_body(&mut definition)["stdin"] = stdin(true);
         assert!(!can_be_stopped(definition.clone()));
         rejected(definition, false, "`run` needs an input stream");
+    }
+
+    #[test]
+    fn a_run_without_an_output_stream_is_rejected() {
+        // A `run` that returns its output in the result, as bash before 0.4.0 does, has no
+        // streams: the session would show nothing.
+        for channel in ["stdout", "stderr"] {
+            let mut definition = pinned();
+            run_body(&mut definition)[channel] = Value::Null;
+            rejected(definition, false, &format!("`run` has no {channel} stream"));
+        }
     }
 
     fn record(fields: Vec<(&str, SchemaType, SchemaValue)>) -> TypedSchemaValue {
@@ -1039,16 +1058,6 @@ mod tests {
 
     fn bash_result(cwd: &str, exit_code: u8) -> TypedSchemaValue {
         record(vec![
-            (
-                "stdout",
-                SchemaType::string(),
-                SchemaValue::String("out".to_string()),
-            ),
-            (
-                "stderr",
-                SchemaType::string(),
-                SchemaValue::String("err".to_string()),
-            ),
             ("exit_code", SchemaType::u8(), SchemaValue::U8(exit_code)),
             (
                 "cwd",
@@ -1356,8 +1365,6 @@ mod tests {
         assert_eq!(
             decode_result(success(bash_result("/tmp", 7))),
             Ok(BashResult {
-                stdout: "out".to_string(),
-                stderr: "err".to_string(),
                 exit_code: 7,
                 cwd: "/tmp".to_string(),
             })
@@ -1391,19 +1398,7 @@ mod tests {
 
     #[test]
     fn a_result_without_a_directory_is_undecodable() {
-        let value = record(vec![
-            (
-                "stdout",
-                SchemaType::string(),
-                SchemaValue::String(String::new()),
-            ),
-            (
-                "stderr",
-                SchemaType::string(),
-                SchemaValue::String(String::new()),
-            ),
-            ("exit_code", SchemaType::u8(), SchemaValue::U8(0)),
-        ]);
+        let value = record(vec![("exit_code", SchemaType::u8(), SchemaValue::U8(0))]);
         assert!(matches!(
             decode_result(success(value)),
             Err(CallFailure::Undecodable(_))
@@ -1505,8 +1500,6 @@ mod tests {
         assert_eq!(
             decode_live_result(live_success(bash_result("/tmp", 130))),
             Ok(BashResult {
-                stdout: "out".to_string(),
-                stderr: "err".to_string(),
                 exit_code: 130,
                 cwd: "/tmp".to_string(),
             })
@@ -1854,9 +1847,11 @@ mod tests {
 
     #[test]
     fn stderr_is_dimmed_unless_it_is_already_styled() {
-        assert_eq!(dimmed(""), "");
-        assert_eq!(dimmed("warn\n"), "\x1b[2mwarn\x1b[0m\n");
-        assert_eq!(dimmed("a\nb"), "\x1b[2ma\nb\x1b[0m");
-        assert_eq!(dimmed("\x1b[31mred\x1b[0m\n"), "\x1b[31mred\x1b[0m\n");
+        assert_eq!(&*dimmed(b""), b"");
+        assert_eq!(&*dimmed(b"warn\n"), b"\x1b[2mwarn\x1b[0m\n");
+        assert_eq!(&*dimmed(b"a\nb"), b"\x1b[2ma\nb\x1b[0m");
+        assert_eq!(&*dimmed(b"\x1b[31mred\x1b[0m\n"), b"\x1b[31mred\x1b[0m\n");
+        // Bytes that are not UTF-8 pass through inside the dim.
+        assert_eq!(&*dimmed(b"\xff\n"), b"\x1b[2m\xff\x1b[0m\n");
     }
 }

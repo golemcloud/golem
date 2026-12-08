@@ -145,12 +145,13 @@ use crate::storage::scheduler::memory::InMemorySchedulerStorage;
 use crate::storage::scheduler::postgres::PostgresSchedulerStorage;
 use crate::storage::scheduler::sqlite::SqliteSchedulerStorage;
 use crate::workerctx::WorkerCtx;
-use anyhow::{Context, anyhow};
+use anyhow::anyhow;
 use async_trait::async_trait;
 use futures::TryFutureExt;
 use golem_api_grpc::proto;
 use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_server::WorkerExecutorServer;
 use golem_common::config::DbSqliteConfig;
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::redis::RedisPool;
 use golem_service_base::clients::registry::{GrpcRegistryService, RegistryService};
 use golem_service_base::clients::shard_manager::ExecutorEndpoint;
@@ -168,7 +169,7 @@ use log::debug;
 use nonempty_collections::NEVec;
 use prometheus::Registry;
 use services::file_loader::FileLoader;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use storage::keyvalue::sqlite::SqliteKeyValueStorage;
 use tokio::runtime::Handle;
 use tokio::task::JoinSet;
@@ -307,11 +308,13 @@ pub trait Bootstrap<Ctx: WorkerCtx> {
         shard_manager_client: Arc<dyn golem_service_base::clients::shard_manager::ShardManager>,
         shard_service: Arc<dyn ShardService>,
         shutdown: services::shutdown::Shutdown,
+        golem_issuer: Arc<OnceLock<GolemIssuer>>,
     ) -> Arc<dyn ShardManagerService> {
         crate::services::shard_manager::GrpcShardManagerService::new(
             shard_manager_client,
             shard_service,
             shutdown,
+            golem_issuer,
         )
     }
 
@@ -1063,7 +1066,23 @@ async fn create_worker_executor_impl<
         shard_manager_client.clone(),
         shard_service.clone(),
         shutdown.clone(),
+        golem_config.golem_issuer.clone(),
     );
+    join_set.spawn({
+        let service = shard_manager_service.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            let token = shutdown.token();
+            tokio::select! {
+                biased;
+                error = service.registration_failure() => {
+                    shutdown.cancel_and_wait_for_tracked(SHUTDOWN_GRACE).await;
+                    Err(anyhow!(error))
+                }
+                _ = token.cancelled() => Ok(()),
+            }
+        }
+    });
 
     let quota_service = bootstrap.create_quota_service(
         shard_manager_client,
@@ -1099,7 +1118,7 @@ async fn create_worker_executor_impl<
         shard_service.clone(),
         lazy_worker_activator.clone(),
         worker_proxy.clone(),
-        golem_config.resolved_golem_issuer().clone(),
+        golem_config.golem_issuer.clone(),
     ));
 
     let resource_limits = bootstrap.create_resource_limits(
@@ -1306,18 +1325,6 @@ pub async fn bootstrap_and_run_worker_executor<
 ) -> anyhow::Result<RunDetails> {
     debug!("Initializing worker executor");
     golem_config.validate()?;
-    // The installation's Golem issuer lives in the registry database; every service of the
-    // installation asks the registry for it. No configuration sets the field, so it is already
-    // set only by code that embeds the executor and gives the issuer itself (the tests).
-    if golem_config.golem_issuer.is_none() {
-        let golem_issuer = GrpcRegistryService::new(&golem_config.registry_service)
-            .get_golem_issuer()
-            .await
-            .context(
-                "Failed to get the Golem issuer of the installation from the registry service",
-            )?;
-        golem_config.set_golem_issuer(golem_issuer);
-    }
     // The agent socket policy refuses connects to these ports. They are bound before any agent
     // runs, so the configuration carries the bound ports also when it asks for port 0.
     let grpc_listener = golem_service_base::net::bind_tcp_listener(golem_config.grpc_addr())?;

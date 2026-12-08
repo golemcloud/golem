@@ -36,11 +36,13 @@ impl Session {
     }
 
     /// Runs the session until its shell exits or its input ends: writes the prompt, reads a
-    /// command (with the continuation prompt for each further line it needs), runs it, and writes
-    /// its output. The command that runs reads what follows it on `input`. At the end of the
-    /// input, or at an end of input on an empty line, the shell exits with the last command's
-    /// status, after `exit` on stderr, as bash does. Control items (see [`Session::set_control`])
-    /// act on the session from start to end. Returns the status the shell exits with.
+    /// command (with the continuation prompt for each further line it needs), and runs it, which
+    /// writes its output as it runs. The command that runs reads what follows it on `input`. At
+    /// the end of the input, or at an end of input on an empty line, the shell exits with the last
+    /// command's status, after `exit` on stderr, as bash does. Control items (see
+    /// [`Session::set_control`]) act on the session from start to end. Returns the status the
+    /// shell exits with. Once a reader has gone, the session goes on without writing to it, as
+    /// bash does when its terminal has gone.
     pub async fn interact(
         &mut self,
         input: SessionInput,
@@ -71,9 +73,8 @@ impl Session {
     ) -> u8 {
         let _ = self.shell.start_interactive_session();
         loop {
-            output
-                .stdout(self.prompt(identity).await.into_bytes())
-                .await;
+            let prompt = self.prompt(identity).await;
+            let _ = output.stdout(prompt.into_bytes()).await;
             let mut command = String::new();
             let mut at_end = false;
             loop {
@@ -86,28 +87,23 @@ impl Session {
                     break;
                 }
                 let continuation = self.shell.compose_continuation_prompt().await;
-                output
+                let _ = output
                     .stdout(continuation.unwrap_or_default().into_bytes())
                     .await;
             }
             if !command.is_empty() {
                 let _ = self.shell.add_to_history(&command);
                 let lines = command.lines().count().max(1);
-                let result = self.run(&command).await;
+                let exit_code = self.run_with_output(&command, output).await;
                 self.shell.increment_interactive_line_offset(lines);
-                output.stdout(result.stdout).await;
-                output.stderr(result.stderr).await;
                 if self.ended {
-                    return result.exit_code;
+                    return exit_code;
                 }
             }
             if at_end {
-                output.stderr(b"exit\n".to_vec()).await;
+                let _ = output.stderr(b"exit\n".to_vec()).await;
                 self.ended = true;
-                let result = self.run("").await;
-                output.stdout(result.stdout).await;
-                output.stderr(result.stderr).await;
-                return result.exit_code;
+                return self.run_with_output("", output).await;
             }
         }
     }

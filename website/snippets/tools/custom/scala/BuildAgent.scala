@@ -23,8 +23,9 @@ final class BuildAgentImpl(project: String) extends BuildAgent:
       // bash calls the bound git, npm, tsc and node tools:
       run <- BashClient.newClient().run( //@
         "git pull && npm install && tsc && node dist/build.js", //@
-        "/workspace/site", UInt(600)).map(_.orThrow)
-      _ = if run.exitCode.value != 0 then sys.error(run.stderr)
+        "/workspace/site", UInt(600)).orThrow.collect()
+      result = run.result.orThrow
+      _ = if result.exitCode.value != 0 then sys.error("failed")
       file = "/workspace/site/dist/report.md"
       headings <- OutlineClient().outline(file).map(_.orThrow)
     yield headings

@@ -927,17 +927,31 @@ fn the_golem_issuer_is_not_a_configuration_key_of_the_executor() {
             "https://id.acme.example",
         );
         let config = super::make_config_loader().load()?;
-        // The registry service gives the issuer at start, whatever the environment says.
-        assert_eq!(config.golem_issuer, None);
+        // Registration supplies the issuer, whatever the environment says.
+        assert!(config.golem_issuer.get().is_none());
         Ok(())
     });
 }
 
 #[test]
-fn set_golem_issuer_keeps_the_value_that_the_registry_gave() {
+fn set_golem_issuer_pins_the_issuer_that_the_embedder_supplies() {
     let issuer: golem_common::model::golem_issuer::GolemIssuer =
         "https://id.acme.example".parse().unwrap();
     let mut config = GolemConfig::default();
     config.set_golem_issuer(issuer.clone());
     assert_eq!(config.resolved_golem_issuer(), &issuer);
+}
+
+#[test]
+fn an_embedder_issuer_reaches_configuration_cloned_before_it_was_set() {
+    let issuer = "https://issuer.golem-test.example".parse().unwrap();
+    let mut config = GolemConfig::default();
+    let services_config = config.clone();
+
+    config.set_golem_issuer(issuer);
+
+    assert_eq!(
+        services_config.resolved_golem_issuer(),
+        config.resolved_golem_issuer()
+    );
 }

@@ -56,7 +56,8 @@ mod tests {
 
     use super::ControlItem;
     use crate::commands::{
-        CommandDescriptor, CommandFuture, CommandInvoker, CommandOutput, PreparedCommand,
+        CommandDescriptor, CommandFuture, CommandInvoker, CommandOutput, OutputWriter,
+        PreparedCommand,
     };
     use crate::session::{AgentIdentity, Session, SessionInput, SessionOutput};
 
@@ -78,11 +79,13 @@ mod tests {
     }
 
     impl SessionOutput for Collected {
-        async fn stdout(&mut self, bytes: Vec<u8>) {
+        async fn stdout(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
             self.stdout.push(bytes);
+            Ok(())
         }
-        async fn stderr(&mut self, bytes: Vec<u8>) {
+        async fn stderr(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
             self.stderr.extend(bytes);
+            Ok(())
         }
     }
 
@@ -207,7 +210,12 @@ mod tests {
         fn takes_stdin(&self) -> bool {
             false
         }
-        fn invoke(&self, _: Option<Vec<u8>>) -> CommandFuture<'_> {
+        fn invoke<'a>(
+            &'a self,
+            _: Option<Vec<u8>>,
+            _: OutputWriter<'a>,
+            _: OutputWriter<'a>,
+        ) -> CommandFuture<'a> {
             let dropped = Dropped(self.0.clone());
             Box::pin(async move {
                 let _dropped = dropped;

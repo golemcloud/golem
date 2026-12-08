@@ -23,7 +23,8 @@ impl BuildAgent for BuildAgentImpl {
     let run = BashClient::new().run( //@
       "git pull && npm install && tsc && node dist/build.js".into(), //@
       "/workspace/site".into(), 600).await?;
-    if run.exit_code != 0 { return Err(run.stderr.into()); }
+    let done = run.collect().await.result?;
+    if done.exit_code != 0 { return Err("build failed".into()); }
     let file = "/workspace/site/dist/report.md".to_string();
     Ok(OutlineClient::default().outline(file).await?)
   }

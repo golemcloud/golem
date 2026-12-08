@@ -1,7 +1,10 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use bash_shell::{
-    commands::{CommandDescriptor, CommandFuture, CommandInvoker, CommandOutput, PreparedCommand},
+    commands::{
+        CommandDescriptor, CommandFuture, CommandInvoker, CommandOutput, OutputWriter,
+        PreparedCommand,
+    },
     session::{AgentIdentity, Session, SessionInput, SessionOutput},
 };
 use std::collections::HashMap;
@@ -133,13 +136,18 @@ impl PreparedCommand for Prepared {
     fn takes_stdin(&self) -> bool {
         self.input
     }
-    fn invoke(&self, stdin: Option<Vec<u8>>) -> CommandFuture<'_> {
+    fn invoke<'a>(
+        &'a self,
+        stdin: Option<Vec<u8>>,
+        _: OutputWriter<'a>,
+        _: OutputWriter<'a>,
+    ) -> CommandFuture<'a> {
         Box::pin(async move {
             self.count.fetch_add(1, Ordering::SeqCst);
-            CommandOutput {
+            Ok(CommandOutput {
                 stdout: stdin.unwrap_or_else(|| self.args.join("|").into_bytes()),
                 ..Default::default()
-            }
+            })
         })
     }
 }
@@ -728,12 +736,17 @@ impl PreparedCommand for Printed {
     fn takes_stdin(&self) -> bool {
         false
     }
-    fn invoke(&self, _: Option<Vec<u8>>) -> CommandFuture<'_> {
+    fn invoke<'a>(
+        &'a self,
+        _: Option<Vec<u8>>,
+        _: OutputWriter<'a>,
+        _: OutputWriter<'a>,
+    ) -> CommandFuture<'a> {
         Box::pin(async move {
-            CommandOutput {
+            Ok(CommandOutput {
                 stdout: self.0.clone(),
                 ..Default::default()
-            }
+            })
         })
     }
 }
@@ -809,10 +822,15 @@ impl PreparedCommand for ScriptedCall {
     fn takes_stdin(&self) -> bool {
         false
     }
-    fn invoke(&self, _: Option<Vec<u8>>) -> CommandFuture<'_> {
+    fn invoke<'a>(
+        &'a self,
+        _: Option<Vec<u8>>,
+        _: OutputWriter<'a>,
+        _: OutputWriter<'a>,
+    ) -> CommandFuture<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            match self.args.first().map(String::as_str) {
+            Ok(match self.args.first().map(String::as_str) {
                 Some("fail") => CommandOutput {
                     stderr: b"tool error: boom\n".to_vec(),
                     exit_code: 7,
@@ -831,7 +849,7 @@ impl PreparedCommand for ScriptedCall {
                     stdout: format!("{}\n", self.args.join(" ")).into_bytes(),
                     ..Default::default()
                 },
-            }
+            })
         })
     }
 }
@@ -910,11 +928,13 @@ struct Transcript {
 }
 
 impl SessionOutput for Transcript {
-    async fn stdout(&mut self, bytes: Vec<u8>) {
+    async fn stdout(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
         self.stdout.extend(bytes);
+        Ok(())
     }
-    async fn stderr(&mut self, bytes: Vec<u8>) {
+    async fn stderr(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
         self.stderr.extend(bytes);
+        Ok(())
     }
 }
 
@@ -1102,5 +1122,78 @@ fn a_script_cannot_start_a_session() {
             result.stderr,
             b"bash: session: an interactive session is unsupported in bash-tool\n"
         );
+    });
+}
+
+/// A bound tool that writes its output in chunks as it runs, then leaves a diagnostic for the
+/// shell to write after it ends.
+struct Chunked;
+struct ChunkedCall;
+impl CommandInvoker for Chunked {
+    fn prepare(
+        &self,
+        _: &str,
+        _: &[String],
+        _: &HashMap<String, String>,
+    ) -> Result<Box<dyn PreparedCommand>, CommandOutput> {
+        Ok(Box::new(ChunkedCall))
+    }
+}
+impl PreparedCommand for ChunkedCall {
+    fn takes_stdin(&self) -> bool {
+        false
+    }
+    fn invoke<'a>(
+        &'a self,
+        _: Option<Vec<u8>>,
+        stdout: OutputWriter<'a>,
+        stderr: OutputWriter<'a>,
+    ) -> CommandFuture<'a> {
+        Box::pin(async move {
+            use futures::io::AsyncWriteExt;
+            // A colour escape split across chunks, and a byte that is not UTF-8.
+            stdout.write_all(b"\x1b[3").await?;
+            stderr.write_all(b"warn \xff\n").await?;
+            stdout.write_all(b"1mred\x1b[0m \xfe\n").await?;
+            Ok(CommandOutput {
+                stderr: b"chunked: note\n".to_vec(),
+                exit_code: 4,
+                ..Default::default()
+            })
+        })
+    }
+}
+
+#[test]
+fn a_bound_commands_streamed_output_reaches_the_script_byte_for_byte() {
+    run(async {
+        let mut shell = Session::new().await.unwrap();
+        shell
+            .register_commands(
+                vec![CommandDescriptor {
+                    name: "chunked".into(),
+                    help: String::new(),
+                }],
+                Arc::new(Chunked),
+            )
+            .unwrap();
+        let result = shell.run("chunked; echo \"status=$?\"").await;
+        assert_eq!(result.stdout, b"\x1b[31mred\x1b[0m \xfe\nstatus=4\n");
+        // The tool's own stderr comes first, then what the shell writes after the call.
+        assert_eq!(result.stderr, b"warn \xff\nchunked: note\n");
+        // Merged into one pipe, the chunks keep the order the tool wrote them in.
+        let result = shell.run("chunked 2>&1 | od -An -tx1 | tr -d ' \\n'").await;
+        let expected: &[&[u8]] = &[
+            b"\x1b[3",
+            b"warn \xff\n",
+            b"1mred\x1b[0m \xfe\n",
+            b"chunked: note\n",
+        ];
+        let hex = expected
+            .concat()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(String::from_utf8_lossy(&result.stdout), hex);
     });
 }

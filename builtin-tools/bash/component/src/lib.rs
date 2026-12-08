@@ -13,7 +13,6 @@ use golem_rust::{
     FromSchema, FromWire, IntoSchema, IntoWire, ToolError, WireSchema, tool_definition,
     tool_implementation,
 };
-use std::fmt::Write as _;
 
 #[cfg(any(target_arch = "wasm32", test))]
 mod adapter;
@@ -51,8 +50,6 @@ fn random_u64() -> u64 {
 
 #[derive(Debug, Clone, IntoSchema, FromSchema, FromWire, IntoWire, WireSchema)]
 pub struct BashResult {
-    pub stdout: String,
-    pub stderr: String,
     pub exit_code: u8,
     /// Where the script ended; pass it as `cwd` to continue there.
     pub cwd: String,
@@ -75,7 +72,8 @@ pub enum BashError {
 /// between calls. Filesystem changes do persist. `session` is an interactive shell for a person.
 #[tool_definition(version = "0.4.0")]
 pub trait Bash {
-    /// Execute a Bash script and return stdout, stderr, exit code and the final working directory.
+    /// Execute a Bash script, stream its stdout and stderr, and return its exit code and the final
+    /// working directory.
     ///
     /// Each call starts a fresh shell in the agent's filesystem and tool context. Pass an absolute
     /// `cwd`, or leave it empty to use the default directory. Pass a previous result's `cwd` to
@@ -83,19 +81,30 @@ pub trait Bash {
     /// `timeout` defaults to 600 seconds and must be between 1 and 3600 seconds.
     /// A script still running after `timeout` seconds is stopped with TERM, then
     /// KILL a second later, and the call returns exit code 124. The script reads empty input.
+    ///
+    /// The script's output reaches `stdout` and `stderr` as the script writes it, byte for byte.
+    /// A caller that stops reading a stream makes the script's later writes to it fail, as writes
+    /// to a closed pipe do.
     #[arg(cwd = "option", default = "")]
     #[arg(script = "positional")]
     #[arg(timeout = "option", default = 600)]
-    async fn run(&self, cwd: String, script: String, timeout: u32)
-    -> Result<BashResult, BashError>;
+    #[arg(stderr, channel = "stderr")]
+    async fn run(
+        &self,
+        cwd: String,
+        script: String,
+        timeout: u32,
+        stdout: OutputStream,
+        stderr: OutputStream,
+    ) -> Result<BashResult, BashError>;
 
     /// Run an interactive shell that reads its commands from `stdin`, as `bash -i` does.
     ///
     /// The shell keeps its directory, variables, functions, aliases, options and history from one
     /// command to the next. Before it reads a command it writes its prompt to stdout: `PS1`, or by
     /// default the agent's key and the directory, such as `Report("q3"):/data$ `. A command reads
-    /// the input that follows it on `stdin`. Each command's output is written when the command
-    /// ends. The shell exits on `exit` or at the end of `stdin`, and the call returns its exit
+    /// the input that follows it on `stdin`. Each command's output is written as the command writes
+    /// it. The shell exits on `exit` or at the end of `stdin`, and the call returns its exit
     /// status. History stays in memory. Commands see no terminal.
     #[arg(stderr, channel = "stderr")]
     async fn session(
@@ -115,8 +124,11 @@ impl Bash for BashImpl {
         cwd: String,
         script: String,
         timeout: u32,
+        stdout: OutputStream,
+        stderr: OutputStream,
     ) -> Result<BashResult, BashError> {
-        run_script(&cwd, &script, timeout).await
+        let mut output = CallOutput { stdout, stderr };
+        run_script(&cwd, &script, timeout, &mut output).await
     }
 
     async fn session(
@@ -129,25 +141,27 @@ impl Bash for BashImpl {
     }
 }
 
-/// Where a session's prompts and output go: the call's output streams. A caller that stopped
-/// reading loses what follows; the shell runs on to its end.
+/// Where a call's output goes: its output streams. A stream the caller stopped reading fails
+/// the write, as a closed pipe does.
 struct CallOutput {
     stdout: OutputStream,
     stderr: OutputStream,
 }
 
 impl SessionOutput for CallOutput {
-    async fn stdout(&mut self, bytes: Vec<u8>) {
-        if let Err(error) = self.stdout.write(bytes).await {
-            log::warn!("session stdout: {error:?}");
-        }
+    async fn stdout(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+        self.stdout.write(bytes).await.map_err(closed)
     }
 
-    async fn stderr(&mut self, bytes: Vec<u8>) {
-        if let Err(error) = self.stderr.write(bytes).await {
-            log::warn!("session stderr: {error:?}");
-        }
+    async fn stderr(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+        self.stderr.write(bytes).await.map_err(closed)
     }
+}
+
+fn closed(
+    error: golem_rust::golem_agentic::golem::tool::streams::StreamWriteError,
+) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, format!("{error:?}"))
 }
 
 /// Copies the call's `stdin` into the session's input; its end, however it ends, ends the input.
@@ -187,14 +201,7 @@ pub async fn run_session(
     let shell_pid = new_shell_pid(random_u64());
     session.seed_process_ids(shell_pid, shell_pid + 1);
     let mut output = CallOutput { stdout, stderr };
-    for name in shadowed {
-        log::warn!("bound tool {name:?} is shadowed by a local command");
-        output
-            .stderr(
-                format!("bash: bound tool {name:?} is shadowed by a local command\n").into_bytes(),
-            )
-            .await;
-    }
+    warn_of_shadowed_tools(shadowed, &mut output).await;
     let identity = AgentIdentity::from_env(|name| std::env::var(name).ok());
     let input = SessionInput::default();
     // The shell ends the call; the end of the input only ends what the shell reads.
@@ -217,7 +224,12 @@ pub async fn run_session(
     Ok(ProcessExitStatus { exit_code })
 }
 
-pub async fn run_script(cwd: &str, script: &str, timeout: u32) -> Result<BashResult, BashError> {
+pub async fn run_script(
+    cwd: &str,
+    script: &str,
+    timeout: u32,
+    output: &mut impl SessionOutput,
+) -> Result<BashResult, BashError> {
     #[cfg(target_arch = "wasm32")]
     {
         // golem-rust installs its logger only in an agent's constructor; a tool component has
@@ -259,23 +271,23 @@ pub async fn run_script(cwd: &str, script: &str, timeout: u32) -> Result<BashRes
     }
     session.set_time_limit(std::time::Duration::from_secs(u64::from(timeout)));
 
-    let result = session.run(script).await;
-    let cwd = session.cwd().display().to_string();
-    let mut stderr = String::new();
+    warn_of_shadowed_tools(shadowed, output).await;
+    let exit_code = session.run_with_output(script, output).await;
+    Ok(BashResult {
+        exit_code,
+        cwd: session.cwd().display().to_string(),
+    })
+}
+
+/// Says on stderr which bound tools a local command of the same name hides.
+async fn warn_of_shadowed_tools(shadowed: Vec<String>, output: &mut impl SessionOutput) {
     for name in shadowed {
         log::warn!("bound tool {name:?} is shadowed by a local command");
-        let _ = writeln!(
-            stderr,
-            "bash: bound tool {name:?} is shadowed by a local command"
-        );
+        let note = format!("bash: bound tool {name:?} is shadowed by a local command\n");
+        if let Err(error) = output.stderr(note.into_bytes()).await {
+            log::warn!("stderr: {error}");
+        }
     }
-    stderr.push_str(&String::from_utf8_lossy(&result.stderr));
-    Ok(BashResult {
-        stdout: String::from_utf8_lossy(&result.stdout).into_owned(),
-        stderr,
-        exit_code: result.exit_code,
-        cwd,
-    })
 }
 
 fn rejected_cwd(reason: String) -> BashError {

@@ -24,13 +24,18 @@ var agent = Agent.Implement(func(ID) *state { return &state{} })
 
 func init() {
 	agent.Handle(RunScript, func(_ *golem.Context[state], in RunScriptIn) string {
-		result, err := bash.Run.Call(func(a *bash.RunArgs) { a.Script = in.Script })
+		invocation, err := bash.Run.Call(func(a *bash.RunArgs) { a.Script = in.Script })
 		if err != nil {
 			panic(err)
 		}
-		if result.ExitCode != 0 {
-			panic(fmt.Sprintf("the script exited with %d: %s", result.ExitCode, result.Stderr))
+		// The script's output streams while it runs; Collect reads both streams to their end.
+		collected := invocation.Collect()
+		if collected.Err != nil {
+			panic(collected.Err)
 		}
-		return result.Stdout
+		if collected.Result.ExitCode != 0 {
+			panic(fmt.Sprintf("the script exited with %d: %s", collected.Result.ExitCode, collected.Stderr))
+		}
+		return string(collected.Stdout)
 	})
 }
