@@ -53,8 +53,13 @@ reads blob storage without activating an agent. Directory listing remains a sepa
    `AgentNotFound` for a missing or deleting agent; cancel and connect still reject reserved
    owners. Shared `ActiveAgents` activation survives an individual waiter's
    cancellation. Existing initialization, replay, failure, update and ephemeral lifecycle rules
-   apply. There is no
-   filesystem-read-specific admission limit, semaphore, timeout or error.
+   apply. A read of the live files has no
+   filesystem-read-specific admission limit, semaphore, timeout or error. A read from a
+   filesystem snapshot, of an unloaded or failed agent (`read_file_without_start` in
+   `grpc/filesystem.rs`), does not start the agent: it takes one of its own
+   `max_concurrent_restores` read slots (`StoreRestore::try_read_slot`), holds it until its body
+   ends, and gives `FileReadError::Busy` (`AGENT_FILE_READS_BUSY`, HTTP 429) at once when every
+   slot is taken.
 2. Reads and listings run beside invocations, never in the invocation queue. While the agent is
    resident and initialized, the invocation loop publishes its filesystem generation in
    `worker/external_reads.rs::ExternalReads` (`InnerInvocationLoop::publish_residency_once_initialized`),
