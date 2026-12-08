@@ -15,7 +15,9 @@
 //! A directory tree as a value, and the two functions that read it from a disk and write it to
 //! a disk. Both functions block, so they run on the blocking pool.
 
-use crate::filesystem_snapshot::{SavedEntry, SnapshotInfo};
+use crate::filesystem_snapshot::{
+    SavedEntry, SavedListing, SavedNode, SavedNodeKind, SnapshotInfo,
+};
 use golem_common::model::Timestamp;
 use std::ffi::OsString;
 use std::fs::{OpenOptions, Permissions};
@@ -190,6 +192,48 @@ pub(super) fn find_file<'a>(
         }
     }
     Err(SavedEntry::NotRegular)
+}
+
+/// Tells what `path` names in the tree, as [`FilesystemSnapshotStore::list_directory`] says. The
+/// walk follows no symlink.
+///
+/// [`FilesystemSnapshotStore::list_directory`]: crate::filesystem_snapshot::FilesystemSnapshotStore::list_directory
+pub(super) fn list_path(tree: &[TreeEntry], path: &Path) -> SavedListing {
+    let components = path.components().collect::<Vec<_>>();
+    let mut walked = PathBuf::new();
+    for (index, component) in components.iter().enumerate() {
+        walked.push(component);
+        let Some(entry) = tree.iter().find(|entry| *entry.path == *walked) else {
+            return SavedListing::Absent;
+        };
+        match (&entry.node, index + 1 == components.len()) {
+            (TreeNode::Symlink(_), _) => return SavedListing::Symlink,
+            (TreeNode::File(_), true) => return SavedListing::File(saved_node(entry)),
+            (TreeNode::File(_), false) => return SavedListing::NotRegular,
+            (TreeNode::Directory, _) => {}
+        }
+    }
+    SavedListing::Directory(
+        tree.iter()
+            .filter(|entry| entry.path.parent() == Some(walked.as_path()))
+            .map(saved_node)
+            .collect(),
+    )
+}
+
+fn saved_node(entry: &TreeEntry) -> SavedNode {
+    SavedNode {
+        name: entry.path.file_name().unwrap_or_default().into(),
+        kind: match &entry.node {
+            TreeNode::Directory => SavedNodeKind::Directory,
+            TreeNode::File(content) => SavedNodeKind::File {
+                size: content.len() as u64,
+            },
+            TreeNode::Symlink(_) => SavedNodeKind::Symlink,
+        },
+        modified: Some(entry.modified),
+        read_only: entry.permissions.readonly(),
+    }
 }
 
 /// Writes the regular file `entry` of a tree as the file of the same name in the empty directory

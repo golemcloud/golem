@@ -29,7 +29,9 @@ use super::run_outcome::{Ended, Ran, RunEnd, RunResult};
 use super::snapshot_catalog::{Lookup, lookup, repository_snapshots};
 use crate::filesystem_snapshot::errors::RestoreFailure;
 use crate::filesystem_snapshot::snapshot_name::SnapshotName;
-use crate::filesystem_snapshot::{SavedEntry, SnapshotInfo};
+use crate::filesystem_snapshot::{
+    SavedEntry, SavedListing, SavedNode, SavedNodeKind, SnapshotInfo,
+};
 #[cfg(test)]
 use destination::ClearHook;
 use golem_service_base::storage::blob::BlobRangeError;
@@ -71,13 +73,39 @@ struct RestoreRun {
     backend: Arc<BlobBackend>,
     key: RepositoryKey,
     name: SnapshotName,
-    /// The path of the one file to write, relative to the root of the tree, or `None` for the
-    /// whole tree.
-    file: Option<Box<Path>>,
-    into: Box<Path>,
+    target: Target,
     options: RestoreOptions,
     #[cfg(test)]
     hook: Arc<dyn ClearHook>,
+}
+
+/// What a run of a restore does once it found the name.
+pub(super) enum Target {
+    /// Writes the whole tree into `into`.
+    Tree { into: Box<Path> },
+    /// Writes the regular file at `path`, relative to the root of the tree, as the file of the
+    /// same name in `into`.
+    File { path: Box<Path>, into: Box<Path> },
+    /// Lists what `path` names, and writes nothing.
+    List { path: Box<Path> },
+}
+
+impl Target {
+    /// The directory that the run writes into.
+    fn directory(&self) -> Option<&Path> {
+        match self {
+            Self::Tree { into } | Self::File { into, .. } => Some(into),
+            Self::List { .. } => None,
+        }
+    }
+}
+
+/// What a run of a restore gives for the name that it found.
+#[derive(Debug)]
+pub(super) enum Restored {
+    /// What the path of the file names, after the run wrote the tree or the file.
+    Entry(SavedEntry),
+    Listing(SavedListing),
 }
 
 /// What a run of a restore holds between its steps.
@@ -98,19 +126,19 @@ struct Restoring {
     written: bool,
     /// The I/O error of a write into the directory.
     destination: Option<std::io::Error>,
-    /// The info of a run that wrote what it restores, and what the path of the file names.
-    restored: Option<(SnapshotInfo, SavedEntry)>,
+    /// The info of a run that ended with what it restores.
+    restored: Option<(SnapshotInfo, Restored)>,
 }
 
 /// The result of one step of a run of a restore.
 enum Stepped {
     Observed(Observed),
-    Restored(SnapshotInfo, SavedEntry),
+    Restored(SnapshotInfo, Restored),
 }
 
 impl RestoreRun {
     /// Runs the steps of the restore until one gives the end of the run.
-    fn run(self) -> RunResult<Result<(SnapshotInfo, SavedEntry), RestoreFailure>> {
+    fn run(self) -> RunResult<Result<(SnapshotInfo, Restored), RestoreFailure>> {
         // Remove an earlier run's output and validate the opened Windows root even when empty.
         self.clear()?;
         let mut restoring = Restoring {
@@ -178,10 +206,13 @@ impl RestoreRun {
 
     /// Removes every entry of the directory, as [`destination::clear`] says.
     fn clear(&self) -> Result<(), Ended> {
+        let Some(into) = self.target.directory() else {
+            return Ok(());
+        };
         #[cfg(test)]
-        let cleared = destination::clear_with(&self.into, &*self.hook);
+        let cleared = destination::clear_with(into, &*self.hook);
         #[cfg(not(test))]
-        let cleared = destination::clear(&self.into);
+        let cleared = destination::clear(into);
         cleared.map_err(|error| {
             let end = if error.kind() == std::io::ErrorKind::Unsupported {
                 RunEnd::Permanent
@@ -247,22 +278,35 @@ impl RestoreRun {
             });
         };
         let checked = (|| {
-            let into = self.into.to_str().ok_or_else(|| {
+            let (into, node) = match &self.target {
+                Target::Tree { into } => (
+                    into,
+                    Ok(repository.node_from_snapshot_and_path(&snapshot, "")?),
+                ),
+                Target::File { path, into } => (
+                    into,
+                    find_file(&repository, &snapshot, path)?.map_err(Restored::Entry),
+                ),
+                Target::List { path } => {
+                    return Ok(Err(Restored::Listing(list_path(
+                        &repository,
+                        &snapshot,
+                        path,
+                    )?)));
+                }
+            };
+            let into = into.to_str().ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "the directory of a restore must have a UTF-8 path",
                 )
             })?;
             let destination = LocalDestination::new(into, false, false)?;
-            let node = match &self.file {
-                None => Ok(repository.node_from_snapshot_and_path(&snapshot, "")?),
-                Some(file) => find_file(&repository, &snapshot, file)?,
-            };
-            anyhow::Ok((destination, node))
+            anyhow::Ok(node.map(|node| (destination, node)))
         })();
         let (destination, node) = match checked {
-            Ok((destination, Ok(node))) => (destination, node),
-            Ok((_, Err(entry))) => return Stepped::Restored(info, entry),
+            Ok(Ok(found)) => found,
+            Ok(Err(restored)) => return Stepped::Restored(info, restored),
             Err(error) => return Stepped::Observed(self.observed_check_error(restoring, error)),
         };
         let entries = match repository.ls(&node, &LsOptions::default()) {
@@ -285,7 +329,7 @@ impl RestoreRun {
             .prepare_restore(&self.options, entries.clone(), &destination, false)
             .and_then(|plan| repository.restore(plan, &self.options, entries, &destination));
         match written {
-            Ok(()) => Stepped::Restored(info, SavedEntry::File),
+            Ok(()) => Stepped::Restored(info, Restored::Entry(SavedEntry::File)),
             Err(error) => {
                 Stepped::Observed(self.observed_write_error(restoring, anyhow::Error::from(error)))
             }
@@ -464,14 +508,72 @@ fn find_file(
     Ok(Err(SavedEntry::NotRegular))
 }
 
-/// One run of a restore, as [`revalidation::next_step`] decides each step. With `file`, the run
-/// writes only the regular file at that path of the tree, as the file of the same name in `into`.
+/// Tells what `path` names in the tree of `snapshot`, as
+/// [`FilesystemSnapshotStore::list_directory`] says. The walk reads each directory on the path and
+/// follows no symlink.
+///
+/// [`FilesystemSnapshotStore::list_directory`]: crate::filesystem_snapshot::FilesystemSnapshotStore::list_directory
+fn list_path(
+    repository: &RusticRepository<IndexedFullStatus>,
+    snapshot: &SnapshotFile,
+    path: &Path,
+) -> anyhow::Result<SavedListing> {
+    let components = path.components().collect::<Vec<_>>();
+    let mut tree = snapshot.tree;
+    for (index, component) in components.iter().enumerate() {
+        let Some(node) = repository
+            .get_tree(&tree)?
+            .nodes
+            .into_iter()
+            .find(|node| node.name() == component.as_os_str())
+        else {
+            return Ok(SavedListing::Absent);
+        };
+        let last = index + 1 == components.len();
+        match node.subtree {
+            _ if node.is_symlink() => return Ok(SavedListing::Symlink),
+            _ if last && node.is_file() => return Ok(SavedListing::File(saved_node(&node))),
+            Some(subtree) if node.is_dir() => tree = subtree,
+            _ => return Ok(SavedListing::NotRegular),
+        }
+    }
+    let mut nodes = repository
+        .get_tree(&tree)?
+        .nodes
+        .iter()
+        .map(saved_node)
+        .collect::<Vec<_>>();
+    nodes.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(SavedListing::Directory(nodes.into_boxed_slice()))
+}
+
+/// The entry of a listing for `node`. The mode of a node keeps the permission bits of unix in its
+/// low bits.
+fn saved_node(node: &Node) -> SavedNode {
+    SavedNode {
+        name: node.name().into_owned().into_boxed_os_str(),
+        kind: if node.is_file() {
+            SavedNodeKind::File {
+                size: node.meta.size,
+            }
+        } else if node.is_dir() {
+            SavedNodeKind::Directory
+        } else if node.is_symlink() {
+            SavedNodeKind::Symlink
+        } else {
+            SavedNodeKind::Other
+        },
+        modified: node.meta.mtime.map(std::time::SystemTime::from),
+        read_only: node.meta.mode.is_some_and(|mode| mode & 0o222 == 0),
+    }
+}
+
+/// One run of a restore, as [`revalidation::next_step`] decides each step for `target`.
 pub(super) async fn run(
     restore: Restore<'_>,
     name: &SnapshotName,
-    file: Option<&Path>,
-    into: &Path,
-) -> RunResult<Result<(SnapshotInfo, SavedEntry), RestoreFailure>> {
+    target: Target,
+) -> RunResult<Result<(SnapshotInfo, Restored), RestoreFailure>> {
     let operation = restore.operation;
     let settings = restore.settings;
     let mut run_guard = operation.begin_run()?;
@@ -480,8 +582,7 @@ pub(super) async fn run(
         backend,
         key: operation.key().clone(),
         name: name.clone(),
-        file: file.map(Box::from),
-        into: into.into(),
+        target,
         options: restore_options(settings.reader_threads),
         #[cfg(test)]
         hook: Arc::clone(restore.hook),

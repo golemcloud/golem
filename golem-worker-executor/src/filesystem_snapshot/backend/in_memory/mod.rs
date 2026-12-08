@@ -33,7 +33,8 @@ use crate::filesystem_snapshot::operation_drain::OperationDrain;
 use crate::filesystem_snapshot::run_admission::{RunSlots, Slot, Withdrawal};
 use crate::filesystem_snapshot::snapshot_name::SnapshotName;
 use crate::filesystem_snapshot::{
-    ChangeDetection, FilesystemSnapshotStore, SavedEntry, SnapshotInfo, newest_first, snapshot_time,
+    ChangeDetection, FilesystemSnapshotStore, SavedEntry, SavedListing, SnapshotInfo, newest_first,
+    snapshot_time,
 };
 use async_trait::async_trait;
 use golem_common::model::Timestamp;
@@ -41,7 +42,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio_util::sync::CancellationToken;
-use tree::{TreeEntry, find_file, read_tree, tree_info, write_file, write_tree};
+use tree::{TreeEntry, find_file, list_path, read_tree, tree_info, write_file, write_tree};
 
 /// A filesystem snapshot store that keeps each snapshot in the memory of the process.
 ///
@@ -328,6 +329,20 @@ impl FilesystemSnapshotStore for InMemorySnapshotStore {
         .await
         .map_err(RestoreFailure::Failed)?
         .map_err(RestoreFailure::Destination)
+    }
+
+    async fn list_directory(
+        &self,
+        agent: &AgentSnapshots,
+        name: &SnapshotName,
+        path: &Path,
+        slots: &dyn RunSlots,
+    ) -> Result<SavedListing, RestoreFailure> {
+        let _work = self.operations.begin(agent);
+        let _slot = self.slot(slots).await.map_err(RestoreFailure::Stopped)?;
+        let snapshots = self.snapshots_of(agent);
+        let stored = found(&snapshots, name).ok_or(RestoreFailure::NotFound)?;
+        Ok(list_path(&stored.tree, path))
     }
 
     async fn stat(

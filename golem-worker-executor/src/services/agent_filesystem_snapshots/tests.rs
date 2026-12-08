@@ -18,7 +18,7 @@ use super::*;
 use crate::filesystem_snapshot::test_support::SpacedTimes;
 use crate::filesystem_snapshot::{
     CallError, Failed, FilesystemSnapshotStore, InMemorySnapshotStore, ReadError, RestoreFailure,
-    RunSlots, SavedEntry, Unlimited, Withdrawal,
+    RunSlots, SavedEntry, SavedListing, Unlimited, Withdrawal,
 };
 use crate::services::agent_filesystem::{RestoreClass, RestoreFile, RestoreTree};
 use crate::services::golem_config::FilesystemSnapshotUploadValues;
@@ -484,6 +484,16 @@ impl FilesystemSnapshotStore for ScriptedStore {
         self.memory
             .restore_file(agent, name, path, into, slots)
             .await
+    }
+
+    async fn list_directory(
+        &self,
+        agent: &AgentSnapshots,
+        name: &SnapshotName,
+        path: &Path,
+        slots: &dyn RunSlots,
+    ) -> Result<SavedListing, RestoreFailure> {
+        self.memory.list_directory(agent, name, path, slots).await
     }
 
     async fn stat(

@@ -39,11 +39,11 @@ mod tracked_tasks;
 
 use crate::filesystem_snapshot::agent_snapshots::AgentSnapshots;
 use crate::filesystem_snapshot::clock::{Clock, SystemClock};
-use crate::filesystem_snapshot::errors::{CallError, ReadError, RestoreFailure, SaveError};
+use crate::filesystem_snapshot::errors::{CallError, Failed, ReadError, RestoreFailure, SaveError};
 use crate::filesystem_snapshot::operation_drain::{OperationDrain, OperationLease};
 use crate::filesystem_snapshot::snapshot_name::SnapshotName;
 use crate::filesystem_snapshot::{
-    ChangeDetection, FilesystemSnapshotStore, SavedEntry, SnapshotInfo,
+    ChangeDetection, FilesystemSnapshotStore, SavedEntry, SavedListing, SnapshotInfo,
 };
 use crate::filesystem_snapshot::{RunSlots, Unlimited, Withdrawal};
 use crate::services::golem_config::FilesystemSnapshotStoreConfig;
@@ -344,8 +344,7 @@ impl FilesystemSnapshotStore for RusticSnapshotStore {
                         hook: &self.clear_hook,
                     },
                     name,
-                    None,
-                    into,
+                    restore::Target::Tree { into: into.into() },
                 )
             })
             .await
@@ -380,12 +379,55 @@ impl FilesystemSnapshotStore for RusticSnapshotStore {
                         hook: &self.clear_hook,
                     },
                     name,
-                    Some(path),
-                    into,
+                    restore::Target::File {
+                        path: path.into(),
+                        into: into.into(),
+                    },
                 )
             })
             .await
-            .map(|(_, entry)| entry)
+            .and_then(|(_, restored)| match restored {
+                restore::Restored::Entry(entry) => Ok(entry),
+                restore::Restored::Listing(_) => Err(RestoreFailure::Failed(Failed::new(
+                    anyhow::anyhow!("a file restore gave a listing"),
+                ))),
+            })
+    }
+
+    async fn list_directory(
+        &self,
+        agent: &AgentSnapshots,
+        name: &SnapshotName,
+        path: &Path,
+        slots: &dyn RunSlots,
+    ) -> Result<SavedListing, RestoreFailure> {
+        // The call takes its share of the work of the incarnation first, so a later delete of all
+        // snapshots waits for it.
+        let lease = &self.begin_operation(agent);
+        let operation = self.operation(lease);
+        if self.root.is_cancelled() {
+            return Err(RestoreFailure::Stopped(Withdrawal::Stopped));
+        }
+        self.driver(CallMethod::Restore, slots, None)
+            .call(restore_answers(), |_| {
+                restore::run(
+                    restore::Restore {
+                        operation: &operation,
+                        settings: self.policy.restore_settings(),
+                        #[cfg(test)]
+                        hook: &self.clear_hook,
+                    },
+                    name,
+                    restore::Target::List { path: path.into() },
+                )
+            })
+            .await
+            .and_then(|(_, restored)| match restored {
+                restore::Restored::Listing(listing) => Ok(listing),
+                restore::Restored::Entry(_) => Err(RestoreFailure::Failed(Failed::new(
+                    anyhow::anyhow!("a listing gave a restored entry"),
+                ))),
+            })
     }
 
     async fn stat(

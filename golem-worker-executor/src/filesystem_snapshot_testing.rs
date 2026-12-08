@@ -22,7 +22,7 @@
 use crate::filesystem_snapshot::{
     AgentSnapshots, CallError, ChangeDetection, Failed, FilesystemSnapshotStore,
     InMemorySnapshotStore, ReadError, RestoreFailure, RunSlots, SaveError, SavedEntry,
-    SnapshotInfo, SnapshotName, Unlimited, WithdrawnCall, run_delay, withdrawn_call,
+    SavedListing, SnapshotInfo, SnapshotName, Unlimited, WithdrawnCall, run_delay, withdrawn_call,
 };
 use crate::services::agent_filesystem_snapshots::StoreSource;
 use crate::services::golem_config::FilesystemSnapshotUploadConfig;
@@ -692,6 +692,32 @@ impl FilesystemSnapshotStore for TestFilesystemSnapshotStore {
         self.inner
             .restore_file(agent, name, path, into, slots)
             .await
+    }
+
+    async fn list_directory(
+        &self,
+        agent: &AgentSnapshots,
+        name: &SnapshotName,
+        path: &Path,
+        slots: &dyn RunSlots,
+    ) -> Result<SavedListing, RestoreFailure> {
+        self.faults
+            .file_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Box::from(name.as_str()));
+        if self
+            .faults
+            .failing_restore_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(name.as_str())
+        {
+            return Err(RestoreFailure::Corrupt(anyhow::anyhow!(
+                "an injected restore failure"
+            )));
+        }
+        self.inner.list_directory(agent, name, path, slots).await
     }
 
     async fn stat(

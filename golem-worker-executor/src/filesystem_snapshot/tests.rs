@@ -43,7 +43,8 @@ use super::test_support::fixture::{
 use super::test_support::{OpenStore, new_scope};
 use super::{
     AgentSnapshots, CallError, ChangeDetection, FilesystemSnapshotStore, RestoreFailure, SaveError,
-    SavedEntry, SnapshotInfo, SnapshotName, Withdrawal, newest_first, snapshot_time,
+    SavedEntry, SavedListing, SavedNode, SavedNodeKind, SnapshotInfo, SnapshotName, Withdrawal,
+    newest_first, snapshot_time,
 };
 use crate::filesystem_snapshot::{RunSlots, Slot};
 use futures::future::BoxFuture;
@@ -290,6 +291,13 @@ const CASES: &[(&str, Case)] = &[
         |open| {
             a_file_restore_of_an_unknown_name_or_into_a_busy_directory_writes_nothing(open).boxed()
         },
+    ),
+    ("a_listed_directory_has_the_saved_entries", |open| {
+        a_listed_directory_has_the_saved_entries(open).boxed()
+    }),
+    (
+        "a_listed_path_that_is_not_a_directory_tells_what_it_is",
+        |open| a_listed_path_that_is_not_a_directory_tells_what_it_is(open).boxed(),
     ),
 ];
 
@@ -1004,6 +1012,157 @@ async fn a_file_restore_of_an_unknown_name_or_into_a_busy_directory_writes_nothi
         (listing(empty.path()), listing(busy.path())),
         (Vec::new(), before)
     );
+}
+
+/// [`tree_of_paths`] with a read-only file.
+fn tree_of_paths_with_a_read_only_file() -> Vec<(&'static str, Spec)> {
+    let mut entries = tree_of_paths();
+    entries.push((
+        "logs/frozen.txt",
+        Spec::File {
+            content: Box::from(b"frozen".as_slice()),
+            mode: 0o444,
+        },
+    ));
+    entries
+}
+
+/// Whether the mode that the fixture listing gives has no write permission.
+fn read_only_mode(mode: u32) -> bool {
+    if cfg!(unix) {
+        mode & 0o222 == 0
+    } else {
+        mode == 1
+    }
+}
+
+/// The node of a listing for the saved entry `listed`, as the fixture read it.
+fn saved_node_of(listed: &Listed) -> SavedNode {
+    SavedNode {
+        name: listed.path.file_name().unwrap().into(),
+        kind: match &listed.kind {
+            ListedKind::File { size, .. } => SavedNodeKind::File { size: *size },
+            ListedKind::Directory => SavedNodeKind::Directory,
+            ListedKind::Symlink(_) => SavedNodeKind::Symlink,
+        },
+        modified: Some(listed.modified),
+        read_only: read_only_mode(listed.mode),
+    }
+}
+
+async fn a_listed_directory_has_the_saved_entries(open: OpenStore) {
+    // Each directory gives its own entries, and not the entries below them, at each depth. A
+    // read-only file is read-only in the listing, and the others are not.
+    let (store, scope, saved) =
+        saved_paths(&open, "p-dirs", &tree_of_paths_with_a_read_only_file()).await;
+    let directories = ["", "logs", "logs/deep"];
+
+    let listed = futures::stream::iter(directories)
+        .then(|path| {
+            let store = store.clone();
+            let scope = scope.clone();
+            async move {
+                store
+                    .list_directory(
+                        &scope,
+                        &name("p-dirs"),
+                        std::path::Path::new(path),
+                        &slots(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        })
+        .collect::<Vec<_>>()
+        .await;
+
+    let expected = directories
+        .into_iter()
+        .map(|path| {
+            SavedListing::Directory(
+                saved
+                    .iter()
+                    .filter(|listed| listed.path.parent() == Some(std::path::Path::new(path)))
+                    .map(saved_node_of)
+                    .collect(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(listed, expected);
+    assert!(
+        matches!(
+            &listed[1],
+            SavedListing::Directory(nodes)
+                if nodes.iter().any(|node| &*node.name == "frozen.txt" && node.read_only)
+                    && nodes.iter().any(|node| &*node.name == "deep" && !node.read_only)
+        ),
+        "{listed:?}"
+    );
+}
+
+async fn a_listed_path_that_is_not_a_directory_tells_what_it_is(open: OpenStore) {
+    // A store that follows a symlink lists the directory behind `logs-link`, and one that walks a
+    // file as a directory gives what it finds below it.
+    let (store, scope, saved) =
+        saved_paths(&open, "p-nodes", &tree_of_paths_with_a_read_only_file()).await;
+    let file = |path: &str| {
+        SavedListing::File(saved_node_of(
+            saved
+                .iter()
+                .find(|listed| &*listed.path == std::path::Path::new(path))
+                .unwrap(),
+        ))
+    };
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut cases = vec![
+        ("top.txt", file("top.txt")),
+        ("logs/frozen.txt", file("logs/frozen.txt")),
+        ("logs/deep/app.log", file("logs/deep/app.log")),
+        ("missing", SavedListing::Absent),
+        ("logs/missing", SavedListing::Absent),
+        ("missing/app.log", SavedListing::Absent),
+        ("top.txt/below", SavedListing::NotRegular),
+    ];
+    #[cfg(unix)]
+    cases.extend([
+        ("logs/link-to-top", SavedListing::Symlink),
+        ("logs-link", SavedListing::Symlink),
+        ("logs-link/deep", SavedListing::Symlink),
+    ]);
+
+    let answers = futures::stream::iter(cases.clone())
+        .then(|(path, _)| {
+            let store = store.clone();
+            let scope = scope.clone();
+            async move {
+                let listing = store
+                    .list_directory(
+                        &scope,
+                        &name("p-nodes"),
+                        std::path::Path::new(path),
+                        &slots(),
+                    )
+                    .await;
+                (path, listing.ok())
+            }
+        })
+        .collect::<Vec<_>>()
+        .await;
+    let unknown = store
+        .list_directory(
+            &scope,
+            &name("p-unknown"),
+            std::path::Path::new(""),
+            &slots(),
+        )
+        .await;
+
+    let expected = cases
+        .into_iter()
+        .map(|(path, listing)| (path, Some(listing)))
+        .collect::<Vec<_>>();
+    assert_eq!(answers, expected);
+    assert!(is_not_found(&unknown), "{unknown:?}");
 }
 
 async fn a_restore_into_a_directory_that_is_not_empty_writes_nothing(open: OpenStore) {

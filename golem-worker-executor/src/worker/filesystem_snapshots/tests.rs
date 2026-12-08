@@ -1814,6 +1814,17 @@ impl crate::filesystem_snapshot::FilesystemSnapshotStore for SpacedStore {
             .await
     }
 
+    async fn list_directory(
+        &self,
+        agent: &AgentSnapshots,
+        name: &crate::filesystem_snapshot::SnapshotName,
+        path: &Path,
+        slots: &dyn crate::filesystem_snapshot::RunSlots,
+    ) -> Result<crate::filesystem_snapshot::SavedListing, crate::filesystem_snapshot::RestoreFailure>
+    {
+        self.memory.list_directory(agent, name, path, slots).await
+    }
+
     async fn stat(
         &self,
         agent: &AgentSnapshots,
