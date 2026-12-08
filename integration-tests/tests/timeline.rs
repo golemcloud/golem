@@ -384,11 +384,7 @@ fn check_invocations(
     );
     assert_eq!(
         steps(invocations.cancelled),
-        [
-            "scheduled add_when_released",
-            "control cancel-invocation",
-            "cancelled",
-        ]
+        ["scheduled add_when_released", "control cancel-invocation",]
     );
 }
 

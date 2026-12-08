@@ -290,7 +290,7 @@ Unquoted terms match substrings: `start` also matches `agent-invocation-started`
 
 Two fields match the metadata of an entry and nothing else, so a payload value or a field with the same name cannot match them:
 
-- `entry-type` matches the type of the entry, as the first column of the table above names it, for example `entry-type:/^(Control|Revert)$/`.
+- `entry-type` matches the type of the entry, as the first column of the table above names it, for example `entry-type:/^(Interrupted|Resumed)$/ AND requester:/.+/` finds the interrupts and the resumes that a principal requested.
 - `function-name` matches the name of the host function of a `Start` entry, for example `function-name:/^http::client::send$/`. A `/` in a regular expression is written as `\/`, for example `function-name:/^golem:websocket\/client::receive$/`.
 
 Search does not inspect every displayed field. Displayed metadata such as timestamps and indices does not provide a field qualifier. Search a host function name with `function-name:` or a bare term, and an agent method name with a bare term. Invocation arguments and results are not searched by the invocation entries above.
