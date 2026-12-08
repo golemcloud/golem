@@ -29,6 +29,7 @@ use golem_common::model::card::{
 };
 use golem_common::model::component::{ComponentDto, ComponentName};
 use golem_common::model::environment::Environment;
+use golem_common::model::filesystem::FileReadSource;
 use golem_common::model::{AgentStatus, IdempotencyKey, PromiseId};
 use golem_common::schema::{FromSchema, FromSchemaError, SchemaValue};
 use golem_common::{agent_key, data_value};
@@ -708,13 +709,16 @@ async fn file_reads_and_listings_need_a_filesystem_permission_for_the_path(
     assert!(is_unknown_agent(&denied), "{denied:#}");
 
     // A filesystem grant lists only the directories that it names.
-    let listed = reader.get_file_system_node(&worker, "/logs").await?;
+    let (source, listed) = reader.list_files(&worker, "/logs", false).await?;
     assert_eq!(
-        listed
-            .iter()
-            .map(|node| node.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["a.txt"]
+        (
+            source,
+            listed
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>()
+        ),
+        (FileReadSource::Live, vec!["a.txt"])
     );
     let outside = reader
         .get_file_system_node(&worker, "/")
