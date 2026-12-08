@@ -378,7 +378,8 @@ async fn list(
     }
     let mut saved = SavedFiles::new(record, snapshot);
     if let Some((_, first)) = named.iter().find(|(path, _)| *path == relative) {
-        return Ok(match saved.named_node(relative, *first).await? {
+        saved.find_firsts(*first, None).await?;
+        return Ok(match saved.named_node(relative, *first)? {
             Some(node) => GetFileSystemNodeResult::File(node),
             None => GetFileSystemNodeResult::NotFound,
         });
@@ -387,14 +388,19 @@ async fn list(
         .iter()
         .filter(|(path, _)| path.starts_with(relative) && *path != relative)
         .collect::<Vec<_>>();
+    let firsts = below
+        .iter()
+        .filter(|(path, _)| path.parent() == Some(relative))
+        .filter_map(|(_, first)| *first);
     let mut nodes = match tree_listing(snapshot, relative).await? {
         SavedListing::Directory(entries) => {
-            let nodes = entries
+            saved
+                .find_firsts(firsts, Some((relative, &entries[..])))
+                .await?;
+            entries
                 .iter()
                 .filter_map(|node| component_node(node, &node.name))
-                .collect::<Vec<_>>();
-            saved.add_directory(relative, entries);
-            nodes
+                .collect::<Vec<_>>()
         }
         SavedListing::File(node) => {
             return Ok(
@@ -403,7 +409,10 @@ async fn list(
                     .unwrap_or(GetFileSystemNodeResult::NotFound),
             );
         }
-        SavedListing::Absent if !below.is_empty() => Vec::new(),
+        SavedListing::Absent if !below.is_empty() => {
+            saved.find_firsts(firsts, None).await?;
+            Vec::new()
+        }
         SavedListing::Absent | SavedListing::Symlink | SavedListing::NotRegular => {
             return Ok(GetFileSystemNodeResult::NotFound);
         }
@@ -425,7 +434,7 @@ async fn list(
             continue;
         }
         let node = if path.parent() == Some(relative) {
-            saved.named_node(path, *first).await?
+            saved.named_node(path, *first)?
         } else {
             Some(ComponentFileSystemNode {
                 name: child,
@@ -442,13 +451,12 @@ async fn list(
     Ok(GetFileSystemNodeResult::Ok(nodes))
 }
 
-/// What a listing found of the saved files: the read-only declarations of the record by path, and
-/// the entries of each directory of `tree/` that the listing looked at, so that it asks the store
-/// once for each directory.
+/// What a listing found of the saved files: the read-only declarations of the record by path,
+/// and the saved entries of the first names of the link groups that it lists.
 struct SavedFiles<'a, Restore> {
     snapshot: &'a Restore,
     declarations: HashMap<PathBuf, u64>,
-    directories: HashMap<PathBuf, HashMap<Box<OsStr>, SavedNode>>,
+    firsts: HashMap<PathBuf, SavedNode>,
 }
 
 impl<'a, Restore: RestoreFile> SavedFiles<'a, Restore> {
@@ -467,25 +475,49 @@ impl<'a, Restore: RestoreFile> SavedFiles<'a, Restore> {
         Self {
             snapshot,
             declarations,
-            directories: HashMap::new(),
+            firsts: HashMap::new(),
         }
     }
 
-    fn add_directory(&mut self, path: &Path, entries: Box<[SavedNode]>) {
-        self.directories.insert(
-            path.to_path_buf(),
-            entries
-                .into_iter()
-                .map(|node| (node.name.clone(), node))
-                .collect(),
-        );
+    /// Finds the saved entries of the first names `firsts` with one listing of each of their
+    /// directories, and keeps only those entries. `listed` is a directory that the listing has
+    /// already listed, with its entries.
+    async fn find_firsts(
+        &mut self,
+        firsts: impl IntoIterator<Item = &Path>,
+        listed: Option<(&Path, &[SavedNode])>,
+    ) -> Result<(), SnapshotReadFailure> {
+        let mut by_directory = HashMap::<&Path, HashSet<&OsStr>>::new();
+        for first in firsts {
+            if let (Some(directory), Some(name)) = (first.parent(), first.file_name()) {
+                by_directory.entry(directory).or_default().insert(name);
+            }
+        }
+        for (directory, names) in by_directory {
+            let fetched;
+            let entries = match listed {
+                Some((listed, entries)) if listed == directory => entries,
+                _ => {
+                    fetched = match tree_listing(self.snapshot, directory).await? {
+                        SavedListing::Directory(entries) => entries,
+                        _ => Box::default(),
+                    };
+                    &*fetched
+                }
+            };
+            for node in entries.iter().filter(|node| names.contains(&*node.name)) {
+                self.firsts
+                    .insert(directory.join(&*node.name), node.clone());
+            }
+        }
+        Ok(())
     }
 
     /// The node of the name `path` that the record gives: a left-out file, from its read-only
-    /// declaration, or the other name of the saved file `first`. `None` when the saved file is no
-    /// regular file.
-    async fn named_node(
-        &mut self,
+    /// declaration, or the other name of the saved file `first`, which
+    /// [`Self::find_firsts`] found. `None` when the saved file is no regular file.
+    fn named_node(
+        &self,
         path: &Path,
         first: Option<&Path>,
     ) -> Result<Option<ComponentFileSystemNode>, SnapshotReadFailure> {
@@ -506,23 +538,11 @@ impl<'a, Restore: RestoreFile> SavedFiles<'a, Restore> {
                     },
                 }))
             }
-            Some(first) => {
-                let (Some(directory), Some(first_name)) = (first.parent(), first.file_name())
-                else {
-                    return Ok(None);
-                };
-                if !self.directories.contains_key(directory) {
-                    let entries = match tree_listing(self.snapshot, directory).await? {
-                        SavedListing::Directory(entries) => entries,
-                        _ => Box::default(),
-                    };
-                    self.add_directory(directory, entries);
-                }
-                Ok(self.directories[directory]
-                    .get(first_name)
-                    .filter(|node| matches!(node.kind, SavedNodeKind::File { .. }))
-                    .and_then(|node| component_node(node, name)))
-            }
+            Some(first) => Ok(self
+                .firsts
+                .get(first)
+                .filter(|node| matches!(node.kind, SavedNodeKind::File { .. }))
+                .and_then(|node| component_node(node, name))),
         }
     }
 }
