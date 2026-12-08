@@ -721,7 +721,7 @@ async fn a_listing_asks_the_store_once_for_each_directory() {
         .map(|index| format!("linked/{index:02}.txt"))
         .collect::<Vec<_>>();
     let restore = CaptureRestore::new(
-        &[("a.txt", b"saved"), ("b.txt", b"other")],
+        &[("a.txt", b"saved"), ("b.txt", b"other content")],
         &record(
             &[],
             serde_json::json!([]),
@@ -746,9 +746,14 @@ async fn a_listing_asks_the_store_once_for_each_directory() {
             .collect::<Vec<_>>(),
         others
             .iter()
-            .map(|other| (
+            .enumerate()
+            .map(|(index, other)| (
                 other.strip_prefix("linked/").unwrap(),
-                Some((5, AgentFilePermissions::ReadWrite))
+                // Each other name has the size of its own first name.
+                Some((
+                    if index < 10 { 5 } else { 13 },
+                    AgentFilePermissions::ReadWrite
+                ))
             ))
             .collect::<Vec<_>>()
     );
