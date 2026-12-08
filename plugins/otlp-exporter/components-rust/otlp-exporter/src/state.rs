@@ -48,6 +48,8 @@ pub(crate) struct ResourceIdentity {
     pub(crate) environment_id: (u64, u64),
     pub(crate) agent_mode: &'static str,
     pub(crate) owner_kind: &'static str,
+    /// The tool of a standalone tool invocation, which is the owner's public target.
+    pub(crate) tool_name: Option<String>,
 }
 
 #[derive(Clone)]

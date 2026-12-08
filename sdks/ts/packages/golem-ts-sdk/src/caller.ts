@@ -379,7 +379,7 @@ export class Caller {
  * tool middleware.
  */
 export interface InvocationContext {
-  /** Who caused the running invocation. Read from the host on first use, during the call: a context whose call has ended refuses a first read. */
+  /** Who caused the invocation. The context keeps it after the call returned. */
   readonly caller: Caller;
 }
 
@@ -411,44 +411,14 @@ export function callerFromHost(host: HostCaller): Caller {
   );
 }
 
-/** An invocation context that the SDK ends when its call returns. */
-export interface EndableInvocationContext extends InvocationContext {
-  /**
-   * Marks the call as over. A first read of the caller after this throws, unless the call
-   * returned a stream: its producer runs after the return, so the caller is read from the host
-   * now, while the call still holds it, and kept for the producer.
-   */
-  end(returnedStream?: boolean): void;
-}
-
 /**
- * The context of the running invocation. The host is asked for the caller on first use, and the
- * answer is kept for the rest of the invocation. Once the call has ended the host holds another
- * invocation's caller, so a context that has not read it by then refuses to, and a context that
- * has keeps the value it read.
+ * The context of the running invocation. The caller is read from the host when the context is
+ * created, so the context keeps its own invocation's caller wherever it is read later: after the
+ * call returned, in a returned stream's producer, and from an overlapping invocation of a
+ * `serial: false` agent that reached it through shared state.
  */
-export function currentInvocationContext(): EndableInvocationContext {
-  let caller: Caller | undefined;
-  let ended = false;
-  return {
-    get caller(): Caller {
-      if (caller === undefined) {
-        if (ended) {
-          throw new Error(
-            'this InvocationContext belongs to a call that has ended; store ctx.caller.original.ref instead',
-          );
-        }
-        caller = callerFromHost(hostCaller());
-      }
-      return caller;
-    },
-    end(returnedStream = false): void {
-      if (returnedStream && caller === undefined && !ended) {
-        caller = callerFromHost(hostCaller());
-      }
-      ended = true;
-    },
-  };
+export function currentInvocationContext(): InvocationContext {
+  return invocationContextOf(callerFromHost(hostCaller()));
 }
 
 /** The context of an invocation made by `caller`. */

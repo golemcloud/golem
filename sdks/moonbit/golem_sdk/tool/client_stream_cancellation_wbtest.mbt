@@ -87,7 +87,8 @@ fn start_output_invocation(
 }
 
 ///|
-priv suberror UnknownCollectedFailure derive(Debug)
+#derive(Debug)
+priv suberror UnknownCollectedFailure
 
 ///|
 test "collection maps unknown channel errors without hiding sibling outcomes" {

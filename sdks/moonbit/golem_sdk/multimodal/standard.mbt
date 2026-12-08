@@ -6,11 +6,12 @@
 ///|
 /// Optional fields every standard part carries. `metadata` keeps an absent map
 /// apart from an empty one.
+#derive(Debug, Eq)
 pub(all) struct PartAnnotations {
   media_type : String?
   filename : String?
   metadata : Map[String, Json]?
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn PartAnnotations::new(
@@ -23,18 +24,20 @@ pub fn PartAnnotations::new(
 
 ///|
 /// The content of a binary part: inline bytes or a URL reference.
+#derive(Debug, Eq)
 pub(all) enum BinaryContent {
   Inline(Bytes)
   Url(String)
-} derive(Debug, Eq)
+}
 
 ///|
 /// One part of the standard multimodal value.
+#derive(Debug, Eq)
 pub(all) enum Part {
   Text(text~ : String, annotations~ : PartAnnotations)
   Binary(content~ : BinaryContent, annotations~ : PartAnnotations)
   Data(data~ : Json, annotations~ : PartAnnotations)
-} derive(Debug, Eq)
+}
 
 ///|
 /// A text part.
@@ -89,9 +92,10 @@ pub fn Part::data(
 /// value that A2A, MCP and the other Golem protocols share, and the only input
 /// an A2A handler accepts. Its schema is a list of parts with the
 /// `standard-multimodal` role.
+#derive(Debug, Eq)
 pub(all) struct Standard {
   parts : Array[Part]
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn Standard::new(parts : Array[Part]) -> Standard {
@@ -102,10 +106,11 @@ pub fn Standard::new(parts : Array[Part]) -> Standard {
 /// A progress or artifact update that an A2A handler streams. Its schema is
 /// `variant { progress(parts), artifact({ id, parts, append, last }) }` with
 /// the `task-update` role.
+#derive(Debug, Eq)
 pub(all) enum TaskUpdate {
   Progress(Standard)
   Artifact(id~ : String, parts~ : Standard, append~ : Bool, last~ : Bool)
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn TaskUpdate::progress(parts : Array[Part]) -> TaskUpdate {
@@ -271,7 +276,7 @@ fn part_from_value(
   guard value
     is @model.SchemaValue::Variant(
       index,
-      Some(@model.SchemaValue::Record([first, media_type, filename, metadata]))
+      Some(@model.SchemaValue::Record([first, media_type, filename, metadata])),
     ) else {
     raise shape_error("standard multimodal part", value)
   }
@@ -320,9 +325,9 @@ fn task_update_from_value(
             parts,
             @model.SchemaValue::Bool(append),
             @model.SchemaValue::Bool(last),
-          ]
-        )
-      )
+          ],
+        ),
+      ),
     ) => Artifact(id~, parts=standard_from_value(parts), append~, last~)
     other => raise shape_error("task update", other)
   }

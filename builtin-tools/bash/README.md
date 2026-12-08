@@ -659,7 +659,7 @@ the revision, and the revision stays the pin.
 
 | Dependency | Repository | Tag | Revision |
 |---|---|---|---|
-| Brush | `golemcloud/brush` | `golem-v3` | `abbc44eacb30fd9b5f6dc9c6b8a620a3856780ea` |
+| Brush | `golemcloud/brush` | `golem-v4` | `5e85191c29f06a10c3d3f3ed2fffc1fdd3d0cbc7` |
 | Coreutils | `golemcloud/coreutils` | `golem-v2` | `a90e83807f50171501d5d8f7da29469543b42e83` |
 | sed | `golemcloud/sed` | `golem-v1` | `794cb2bc9b00ba17432fda74f1bc74d0965e46dc` |
 | jaq-json, jaq-core, jaq-std | `golemcloud/jaq` | `golem-v1` | `c26f142e19128acda39f0c6668b38a581193b388` |

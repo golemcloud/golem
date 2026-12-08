@@ -34,6 +34,7 @@ use crate::command::shared_args::{
     BuildArgs, ForceBuildArg, OptionalComponentName, OptionalComponentNames, PostDeployArgs,
 };
 use crate::command::tool::ToolSubcommand;
+use crate::command::volume::VolumeSubcommand;
 use crate::command::worker::AgentSubcommand;
 use crate::config::ProfileName;
 use crate::error::ShowClapHelpTarget;
@@ -1016,6 +1017,15 @@ pub enum GolemCliSubcommand {
     RetryPolicy {
         #[clap(subcommand)]
         subcommand: RetryPolicySubcommand,
+    },
+    /// Manage the environment's volume catalog
+    ///
+    /// With a manifest environment, volume commands can create a missing application or
+    /// environment without a deployment. Qualified environment references only look up
+    /// existing records.
+    Volume {
+        #[clap(subcommand)]
+        subcommand: VolumeSubcommand,
     },
     /// Manage quota resource definitions
     Resource {
@@ -2042,37 +2052,39 @@ pub mod worker {
             #[arg(long)]
             output: Option<String>,
         },
-        /// Activate a plugin for a specific agent instance.
+        /// Activate an oplog processor installation for a specific agent instance.
         ///
-        /// The plugin must be one of the installed plugins for the agent's current component version.
-        /// Use `golem component get` to list installed plugins with their names and priorities.
-        #[command(after_help = crate::command_examples::AGENT_ACTIVATE_PLUGIN)]
-        ActivatePlugin {
+        /// The processor must be one of the processor installations of the agent's type in its
+        /// current component revision. Delivery starts again at the activation: the processor
+        /// receives the entries that the agent records from now on. It does not receive the
+        /// entries that the agent recorded while the installation was deactivated, unless a batch
+        /// was still outstanding at the deactivation and the installation is activated before the
+        /// processor confirms it: delivery then continues after that batch and includes those
+        /// entries. Use `golem component get` to list the installations.
+        #[command(after_help = crate::command_examples::AGENT_ACTIVATE_PROCESSOR)]
+        ActivateProcessor {
             #[command(flatten)]
             agent_id: AgentIdArgs,
-            /// Name of the plugin to activate
+            /// Installation name of the processor to activate
             #[arg(long)]
-            plugin_name: String,
-            /// Priority of the plugin installation to activate.
-            /// Only required when multiple installations of the same plugin exist.
-            #[arg(long)]
-            plugin_priority: Option<i32>,
+            processor_name: String,
         },
-        /// Deactivate a plugin for a specific agent instance.
+        /// Deactivate an oplog processor installation for a specific agent instance.
         ///
-        /// The plugin must be one of the installed plugins for the agent's current component version.
-        /// Use `golem component get` to list installed plugins with their names and priorities.
-        #[command(after_help = crate::command_examples::AGENT_DEACTIVATE_PLUGIN)]
-        DeactivatePlugin {
+        /// The processor must be one of the processor installations of the agent's type in its
+        /// current component revision. The processor stops receiving this agent's entries; the
+        /// entries that the agent records until the next activation are not delivered to it,
+        /// except when a batch is still outstanding at the deactivation and the installation is
+        /// activated before the processor confirms it. Other agents of the type keep their
+        /// delivery. Use `golem component get` to list the
+        /// installations.
+        #[command(after_help = crate::command_examples::AGENT_DEACTIVATE_PROCESSOR)]
+        DeactivateProcessor {
             #[command(flatten)]
             agent_id: AgentIdArgs,
-            /// Name of the plugin to deactivate
+            /// Installation name of the processor to deactivate
             #[arg(long)]
-            plugin_name: String,
-            /// Priority of the plugin installation to deactivate.
-            /// Only required when multiple installations of the same plugin exist.
-            #[arg(long)]
-            plugin_priority: Option<i32>,
+            processor_name: String,
         },
     }
 }
@@ -2732,6 +2744,9 @@ pub mod invocation {
         Get {
             #[command(flatten)]
             selector: InvocationSelector,
+            /// Show verified caller claims; requires oplog read permission for the request entry
+            #[arg(long)]
+            show_claims: bool,
         },
         /// List the invocations of an agent, newest change first
         #[command(after_help = crate::command_examples::INVOCATION_LIST)]
@@ -2830,6 +2845,62 @@ pub mod invocation {
         Method,
         Constructor,
         Tool,
+    }
+}
+
+pub mod volume {
+    #[derive(Debug, Clone, clap::Subcommand)]
+    pub enum VolumeSubcommand {
+        /// Register an S3 volume
+        Create {
+            /// Name of the volume in the environment's volume catalog
+            name: String,
+            #[clap(flatten)]
+            target: VolumeTargetArgs,
+        },
+        /// Replace the full storage target. Omit --prefix for the bucket root and --endpoint to remove the custom endpoint.
+        Update {
+            /// Name of the volume in the environment's volume catalog
+            name: String,
+            #[clap(flatten)]
+            target: VolumeTargetArgs,
+        },
+        /// Retire the name without deleting files or entry revisions
+        Delete {
+            /// Name of the volume in the environment's volume catalog
+            name: String,
+        },
+        /// List active catalog entries
+        List,
+    }
+
+    #[derive(Clone, clap::Args)]
+    pub struct VolumeTargetArgs {
+        /// S3 bucket name
+        #[clap(long)]
+        pub bucket: String,
+        /// Empty for the bucket root, or a relative directory path ending in '/' (at most 1024 bytes)
+        #[clap(long, default_value = "")]
+        pub prefix: String,
+        /// AWS signing region
+        #[clap(long)]
+        pub region: String,
+        /// S3-compatible endpoint, if different from AWS
+        #[clap(long)]
+        pub endpoint: Option<String>,
+        /// Exact dot-separated environment secret path, for example aws.corpus-reader
+        #[clap(long, allow_hyphen_values = true)]
+        pub auth: String,
+    }
+
+    impl std::fmt::Debug for VolumeTargetArgs {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("VolumeTargetArgs")
+                .field("bucket", &self.bucket)
+                .field("prefix", &self.prefix)
+                .field("region", &self.region)
+                .finish_non_exhaustive()
+        }
     }
 }
 
@@ -3672,6 +3743,21 @@ mod test {
         ] {
             assert!(parse_oplog(&allowed).is_ok(), "{allowed:?}");
         }
+    }
+
+    #[test]
+    fn invocation_get_accepts_claims_but_not_obfuscation() {
+        let args = [
+            "golem",
+            "invocation",
+            "get",
+            "report.00000000-0000-0000-0000-000000000001",
+            "--show-claims",
+        ];
+        assert!(GolemCliCommand::try_parse_from(args).is_ok());
+        let error =
+            GolemCliCommand::try_parse_from(args.into_iter().chain(["--obfuscate"])).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]

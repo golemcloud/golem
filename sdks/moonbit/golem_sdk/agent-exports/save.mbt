@@ -1,7 +1,8 @@
 ///|
+#derive(Debug)
 priv suberror SnapshotSaveError {
   SnapshotSaveError(String)
-} derive(Debug)
+}
 
 ///|
 /// The version 2 JSON envelope: {"version":2,"state":<state>}.
@@ -32,45 +33,49 @@ fn binary_snapshot_envelope(state_bytes : Bytes) -> FixedArray[Byte] {
 #warnings("-unused_async")
 pub async fn save(
   _background_group : @async-core.TaskGroup[Unit],
-) -> @host.Snapshot {
-  match @agents.get_agent_instance() {
-    Some(instance) => {
-      if instance.multipart_snapshottable is Some(saver) {
-        let parts = match saver.save_snapshot_parts() {
-          Ok(parts) => parts
-          Err(message) => raise SnapshotSaveError(message)
+) -> Result[@host.Snapshot, String] {
+  Ok(
+    match @agents.get_agent_instance() {
+      Some(instance) => {
+        if instance.multipart_snapshottable is Some(saver) {
+          let parts = match saver.save_snapshot_parts() {
+            Ok(parts) => parts
+            Err(message) => raise SnapshotSaveError(message)
+          }
+          return Ok(
+            match @agents.encode_multipart_snapshot(parts) {
+              Ok((bytes, mime_type)) =>
+                { payload: bytes.to_fixedarray(), mime_type, }
+              Err(message) => raise SnapshotSaveError(message)
+            },
+          )
         }
-        return match @agents.encode_multipart_snapshot(parts) {
-          Ok((bytes, mime_type)) =>
-            { payload: bytes.to_fixedarray(), mime_type, }
-          Err(message) => raise SnapshotSaveError(message)
+        match (instance.snapshottable, instance.snapshot_format) {
+          (Some(s), Some(@agents.SnapshotFormat::Json)) => {
+            let state_bytes = s.save_snapshot()
+            {
+              payload: json_snapshot_envelope(state_bytes),
+              mime_type: "application/json",
+            }
+          }
+          (Some(s), Some(@agents.SnapshotFormat::Binary)) => {
+            let state_bytes = s.save_snapshot()
+            {
+              payload: binary_snapshot_envelope(state_bytes),
+              mime_type: "application/octet-stream",
+            }
+          }
+          (Some(s), None) => {
+            let data = s.save_snapshot()
+            {
+              payload: data.to_fixedarray(),
+              mime_type: "application/octet-stream",
+            }
+          }
+          _ => { payload: [], mime_type: "application/octet-stream", }
         }
       }
-      match (instance.snapshottable, instance.snapshot_format) {
-        (Some(s), Some(@agents.SnapshotFormat::Json)) => {
-          let state_bytes = s.save_snapshot()
-          {
-            payload: json_snapshot_envelope(state_bytes),
-            mime_type: "application/json",
-          }
-        }
-        (Some(s), Some(@agents.SnapshotFormat::Binary)) => {
-          let state_bytes = s.save_snapshot()
-          {
-            payload: binary_snapshot_envelope(state_bytes),
-            mime_type: "application/octet-stream",
-          }
-        }
-        (Some(s), None) => {
-          let data = s.save_snapshot()
-          {
-            payload: data.to_fixedarray(),
-            mime_type: "application/octet-stream",
-          }
-        }
-        _ => { payload: [], mime_type: "application/octet-stream", }
-      }
-    }
-    None => { payload: [], mime_type: "application/octet-stream", }
-  }
+      None => { payload: [], mime_type: "application/octet-stream", }
+    },
+  )
 }

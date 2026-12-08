@@ -261,6 +261,7 @@ async fn reconstruct_write(
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         oplog.current_oplog_index().await,
         None,
+        false,
         crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await?;

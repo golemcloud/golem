@@ -162,14 +162,47 @@ impl PublicPrincipal {
     }
 }
 
-/// `<kind> <pair text>`, for example `user ("https://idp.example","bob")`, or `anonymous`. The text
-/// never holds claims.
+/// A human-readable identity from recorded fields, without claims or name lookups.
 impl Display for PublicPrincipal {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self.pair() {
-            Some(pair) => write!(f, "{} {pair}", self.kind()),
-            None => write!(f, "{}", self.kind()),
+        match self {
+            Self::User(user) => write!(
+                f,
+                "user {} ({})",
+                user_display_text(&user.pair.subject),
+                user_display_text(&user.pair.issuer)
+            ),
+            Self::Account(account) => {
+                let authentication = match account.authentication {
+                    AccountAuthentication::ApiToken => "api token",
+                    AccountAuthentication::BootstrapToken => "bootstrap token",
+                    AccountAuthentication::SignIn => "sign-in",
+                };
+                write!(f, "account {} ({authentication})", account.account_id)
+            }
+            Self::Agent(agent) => write!(
+                f,
+                "agent {} {} (env {})",
+                agent.agent_type.escape_debug(),
+                agent.agent_id,
+                agent.environment_id
+            ),
+            Self::Tool(tool) => write!(f, "tool {} (env {})", tool.tool_name, tool.environment_id),
+            Self::Anonymous(_) => write!(f, "anonymous"),
         }
+    }
+}
+
+/// A user's subject or issuer in the display form. A value with whitespace, a parenthesis or a
+/// quote is quoted, so that it cannot imitate the other part of the form.
+fn user_display_text(value: &str) -> String {
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '"'))
+    {
+        format!("{value:?}")
+    } else {
+        value.escape_debug().to_string()
     }
 }
 

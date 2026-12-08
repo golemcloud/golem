@@ -10,6 +10,9 @@ use brush_core::{
 
 use super::{AgentIdentity, Session, SessionInput, SessionOutput, prompt, stateless};
 
+/// The status of a session whose input hung up: a shell that SIGHUP ended.
+const HUNG_UP: u8 = 128 + 1;
+
 /// The `exit` builtin as Brush runs it.
 static EXIT: LazyLock<CommandExecuteFunc<brush_core::extensions::DefaultShellExtensions>> =
     LazyLock::new(|| {
@@ -39,10 +42,10 @@ impl Session {
     /// command (with the continuation prompt for each further line it needs), and runs it, which
     /// writes its output as it runs. The command that runs reads what follows it on `input`. At
     /// the end of the input, or at an end of input on an empty line, the shell exits with the last
-    /// command's status, after `exit` on stderr, as bash does. Control items (see
-    /// [`Session::set_control`]) act on the session from start to end. Returns the status the
-    /// shell exits with. Once a reader has gone, the session goes on without writing to it, as
-    /// bash does when its terminal has gone.
+    /// command's status, after `exit` on stderr, as bash does; when the input hung up, it exits as
+    /// bash does on SIGHUP. Control items (see [`Session::set_control`]) act on the session from
+    /// start to end. Returns the status the shell exits with. Once a reader has gone, the session
+    /// goes on without writing to it, as bash does when its terminal has gone.
     pub async fn interact(
         &mut self,
         input: SessionInput,
@@ -101,9 +104,15 @@ impl Session {
                 }
             }
             if at_end {
-                let _ = output.stderr(b"exit\n".to_vec()).await;
+                // A hang-up ends bash -i without `exit` on stderr: it runs the EXIT trap and dies
+                // of SIGHUP.
+                let hung_up = input.hung_up();
+                if !hung_up {
+                    let _ = output.stderr(b"exit\n".to_vec()).await;
+                }
                 self.ended = true;
-                return self.run_with_output("", output).await;
+                let exit_code = self.run_with_output("", output).await;
+                return if hung_up { HUNG_UP } else { exit_code };
             }
         }
     }

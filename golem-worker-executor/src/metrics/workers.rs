@@ -56,6 +56,8 @@ lazy_static! {
     static ref AGENT_STATUS_FLUSH_TOTAL: CounterVec = catalog::AGENT_STATUS_FLUSH_TOTAL.register();
     static ref AGENT_STATUS_FLUSH_FAILED_TOTAL: CounterVec =
         catalog::AGENT_STATUS_FLUSH_FAILED_TOTAL.register();
+    static ref AGENT_SNAPSHOT_DECLINED_TOTAL: Counter =
+        catalog::AGENT_SNAPSHOT_DECLINED_TOTAL.register();
     static ref REPLAY_METADATA_SCAN_ENTRIES_TOTAL: CounterVec =
         catalog::REPLAY_METADATA_SCAN_ENTRIES_TOTAL.register();
     static ref AGENT_STATUS_RECOMPUTE_TOTAL: CounterVec =
@@ -120,6 +122,10 @@ pub fn record_worker_admission_rss(bytes: u64) {
 
 pub fn record_agent_status_flush(reason: &'static str) {
     AGENT_STATUS_FLUSH_TOTAL.with_label_values(&[reason]).inc();
+}
+
+pub fn record_agent_snapshot_declined() {
+    AGENT_SNAPSHOT_DECLINED_TOTAL.inc();
 }
 
 pub fn record_agent_status_flush_failed(reason: &'static str) {

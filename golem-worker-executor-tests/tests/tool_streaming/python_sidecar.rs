@@ -1,107 +1,106 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::support::{
+    CALLER_AGENT_TYPE, ENTITY_INVOKE_FN, ToolCallerFixture, set_filesystem_access, string_input,
+};
 use super::*;
-use golem_worker_executor_test_utils::callers;
+use golem_api_grpc::proto::golem::worker::{ExternalToolInvocation, stream_terminal};
+use golem_common::model::component::ComponentDto;
+use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogView, Terminals};
+use golem_worker_executor_test_utils::Teardown;
 use test_r::test;
 
-async fn exercise_python_sidecar(
+/// The caller with the Python tool bound to [`CALLER_AGENT_TYPE`], with filesystem access.
+async fn start_python_owner(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     caller: &PrecompiledComponent,
     python: &PrecompiledComponent,
-    reconstruct: bool,
+) -> anyhow::Result<ToolCallerFixture> {
+    let fixture =
+        ToolCallerFixture::start(deps, last_unique_id, caller, Default::default()).await?;
+    let provider = fixture.store_provider(deps, python).await?;
+    let mut deployment = provider.deployment(fixture.context.account_id, CALLER_AGENT_TYPE);
+    set_filesystem_access(&mut deployment, ToolFilesystemAccess::Allowed);
+    fixture.deploy(deployment);
+    Ok(fixture)
+}
+
+/// Streams through Python sessions and one-shot calls on one executor: echo, a large output
+/// with a non-zero exit, a cancelled stdin, a fresh call after it, and an interrupt.
+async fn streams_handshake_input_close_and_interrupt(
+    fixture: &ToolCallerFixture,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
-    let overrides = TestExecutorOverrides {
-        environment_state_service: Some(environment_state.clone()),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .store()
-        .await?;
-    let provider = executor
-        .component_dep(&context.default_environment_id, python)
-        .store()
-        .await?;
-    let metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", python.wasm_name)),
-        false,
-        true,
+    let executor = &fixture.executor;
+    let context = &fixture.context;
+    let caller_component = &fixture.caller;
+    exercise_python_session(executor, context, caller_component, PythonSession::Echo).await?;
+
+    let large = invoke_cli_tool(
+        executor, caller_component, "python-large", "python", "/",
+        vec!["-c", "import sys; sys.stdout.buffer.write(b'A' * 131089); sys.stderr.buffer.write(b'B' * 65553); sys.exit(9)"],
+    ).await?;
+    assert_eq!(large.exit_code, 9);
+    assert_eq!(large.stdout, vec![b'A'; 131089]);
+    assert_eq!(large.stderr, vec![b'B'; 65553]);
+
+    exercise_python_session(
+        executor,
+        context,
+        caller_component,
+        PythonSession::CloseInput,
     )
     .await?;
-    let mut deployment = deployment_state(
-        context.account_id,
-        provider.id,
-        provider.revision,
-        "golem:python",
-        "ToolStreamingCaller",
-        metadata.tools,
-    );
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
-    }
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        caller_component.id,
-        caller_component.revision,
-        Some(deployment),
-    );
+    // A fresh call on the same owner must still acquire the filesystem lane.
+    let next = invoke_cli_tool(
+        executor,
+        caller_component,
+        "python-cancel",
+        "python",
+        "/",
+        vec!["-c", "print('after-cancel')"],
+    )
+    .await?;
+    assert_eq!(next.exit_code, 0);
+    assert_eq!(next.stdout, b"after-cancel\n");
+    assert!(next.stderr.is_empty());
+    exercise_python_session(
+        executor,
+        context,
+        caller_component,
+        PythonSession::Interrupt,
+    )
+    .await?;
+    Ok(())
+}
 
-    if !reconstruct {
-        exercise_python_session(&executor, &context, &caller_component, PythonSession::Echo)
-            .await?;
-
-        let large = invoke_cli_tool(
-            &executor, &caller_component, "python-large", "python", "/",
-            vec!["-c", "import sys; sys.stdout.buffer.write(b'A' * 131089); sys.stderr.buffer.write(b'B' * 65553); sys.exit(9)"],
-        ).await?;
-        assert_eq!(large.exit_code, 9);
-        assert_eq!(large.stdout, vec![b'A'; 131089]);
-        assert_eq!(large.stderr, vec![b'B'; 65553]);
-
-        exercise_python_session(
-            &executor,
-            &context,
-            &caller_component,
-            PythonSession::CloseInput,
-        )
-        .await?;
-        // A fresh call on the same owner must still acquire the filesystem lane.
-        let next = invoke_cli_tool(
-            &executor,
-            &caller_component,
-            "python-cancel",
-            "python",
-            "/",
-            vec!["-c", "print('after-cancel')"],
-        )
-        .await?;
-        assert_eq!(next.exit_code, 0);
-        assert_eq!(next.stdout, b"after-cancel\n");
-        assert!(next.stderr.is_empty());
-        exercise_python_session(
-            &executor,
-            &context,
-            &caller_component,
-            PythonSession::Interrupt,
-        )
-        .await?;
-        return Ok(());
-    }
-
-    let worker_id = executor
+/// The owner's files and working directory survive a restart, and completed replay records no
+/// owner invocation or entity again.
+async fn owner_filesystem_survives_reconstruction(
+    mut fixture: ToolCallerFixture,
+) -> anyhow::Result<()> {
+    let caller_component = fixture.caller.clone();
+    let worker_id = fixture
+        .executor
         .start_agent(
             &caller_component.id,
-            agent_key!("ToolStreamingCaller", "python-files"),
+            agent_key!(CALLER_AGENT_TYPE, "python-files"),
         )
         .await?;
     let setup = invoke_cli_tool(
-        &executor, &caller_component, "python-files", "python", "/",
+        &fixture.executor, &caller_component, "python-files", "python", "/",
         vec!["-c", "import os; os.mkdir('python-probe'); open('python-probe/value', 'wb').write(b'owner-data'); interpreter_only = 42"],
     ).await?;
     assert_eq!(setup.exit_code, 0, "{setup:?}");
@@ -109,7 +108,7 @@ async fn exercise_python_sidecar(
     assert!(setup.stderr.is_empty());
     let source = "import os; print(os.getcwd()); print(open('value', 'rb').read().decode()); print('interpreter_only' in globals())";
     let before = invoke_cli_tool(
-        &executor,
+        &fixture.executor,
         &caller_component,
         "python-files",
         "python",
@@ -120,10 +119,11 @@ async fn exercise_python_sidecar(
     assert_eq!(before.exit_code, 0, "{before:?}");
     assert_eq!(before.stdout, b"/python-probe\nowner-data\nFalse\n");
     assert!(before.stderr.is_empty());
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+
+    fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+    let executor = &fixture.executor;
     let after = invoke_cli_tool(
-        &executor,
+        executor,
         &caller_component,
         "python-files",
         "python",
@@ -134,6 +134,7 @@ async fn exercise_python_sidecar(
     assert_eq!(after.exit_code, 0, "{after:?}");
     assert_eq!(after.stdout, before.stdout);
     assert!(after.stderr.is_empty());
+
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let invocation_starts: Vec<_> = oplog
         .iter()
@@ -149,30 +150,27 @@ async fn exercise_python_sidecar(
         3,
         "completed replay must not record another owner invocation"
     );
-    for (index, start) in invocation_starts.iter().enumerate() {
-        let next = invocation_starts.get(index + 1);
-        assert_eq!(
-            oplog
-                .iter()
-                .filter(|entry| {
-                    entry.oplog_index > *start
-                        && next.is_none_or(|next| entry.oplog_index < *next)
+    invocation_starts
+        .iter()
+        .enumerate()
+        .fold(OplogRules::of(&oplog), |rules, (index, start)| {
+            let (start, next) = (*start, invocation_starts.get(index + 1).copied());
+            rules.count_indexed(
+                format!("AgentInvocationFinished of the owner invocation started at {start}"),
+                Count::exactly(1),
+                move |entry| {
+                    entry.oplog_index > start
+                        && next.is_none_or(|next| entry.oplog_index < next)
                         && matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
-                })
-                .count(),
-            1,
-            "each owner invocation must finish once"
-        );
-    }
-    let entity_starts: Vec<_> = oplog.iter().filter(|entry| {
-        matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::entity::invoke")
-    }).collect();
-    assert_eq!(entity_starts.len(), 3);
-    for start in entity_starts {
-        assert_eq!(oplog.iter().filter(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start.oplog_index)
-        }).count(), 1, "each Python entity must settle once");
-    }
+                },
+            )
+        })
+        .check();
+    assert_eq!(oplog.starts_of(ENTITY_INVOKE_FN).len(), 3);
+    OplogRules::of(&oplog)
+        .calls(Calls::named(ENTITY_INVOKE_FN))
+        .each_has(Terminals::exactly(1).ends_only())
+        .check();
     Ok(())
 }
 
@@ -185,17 +183,9 @@ enum PythonSession {
 async fn exercise_python_session(
     executor: &TestWorkerExecutor,
     context: &TestContext,
-    caller: &golem_common::model::component::ComponentDto,
+    caller: &ComponentDto,
     mode: PythonSession,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::worker::{
-        ExternalToolInvocation, InputStreamItem, InvocationRequest, InvocationStart,
-        StreamDirection, StreamEnd, StreamTerminalAuthor, ToolByteStreamRole, input_stream_item,
-        invocation_request, invocation_response, invocation_session_completion,
-        invocation_session_result, stream_terminal,
-    };
-    use golem_common::model::oplog::PublicExternalToolResult;
-
     let cancel_input = matches!(mode, PythonSession::CloseInput);
     let name = match mode {
         PythonSession::Echo => "python-stream",
@@ -203,41 +193,29 @@ async fn exercise_python_session(
         PythonSession::Interrupt => "python-interrupt",
     };
     let worker_id = executor
-        .start_agent(&caller.id, agent_key!("ToolStreamingCaller", name))
+        .start_agent(&caller.id, agent_key!(CALLER_AGENT_TYPE, name))
         .await?;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     let source = "import sys; sys.stdout.buffer.write(b'ready:'); sys.stdout.flush(); data = sys.stdin.buffer.read(); sys.stdout.buffer.write(data); sys.stderr.buffer.write(b'error:\\x00\\xff'); sys.exit(23)";
-    let input = TypedSchemaValue::new(
-        SchemaGraph::anonymous(SchemaType::record(vec![
-            golem_common::schema::NamedFieldType {
-                name: "args".into(),
-                body: SchemaType::list(SchemaType::string()),
-                metadata: Default::default(),
+    let input = filesystem_tool_input(vec![
+        (
+            "args",
+            SchemaType::list(SchemaType::string()),
+            SchemaValue::List {
+                elements: vec![
+                    SchemaValue::String("-c".into()),
+                    SchemaValue::String(source.into()),
+                ],
             },
-            golem_common::schema::NamedFieldType {
-                name: "cwd".into(),
-                body: SchemaType::string(),
-                metadata: Default::default(),
-            },
-        ])),
-        SchemaValue::Record {
-            fields: vec![
-                SchemaValue::List {
-                    elements: vec![
-                        SchemaValue::String("-c".into()),
-                        SchemaValue::String(source.into()),
-                    ],
-                },
-                SchemaValue::String("/".into()),
-            ],
-        },
-    );
+        ),
+        string_input("cwd", "/"),
+    ]);
     let key = IdempotencyKey::fresh();
     let (sender, receiver) = tokio::sync::mpsc::channel(8);
     sender
         .send(InvocationRequest {
             request: Some(invocation_request::Request::Start(InvocationStart {
-                target: Some(crate::agent::id_target(&worker_id)),
+                target: Some(id_target(&worker_id)),
                 idempotency_key: Some(key.clone().into()),
                 auth_ctx: Some(executor.auth_ctx().into()),
                 caller: Some(callers::account(context.account_id).into()),
@@ -254,13 +232,10 @@ async fn exercise_python_session(
                     stderr: true,
                     fresh_owner: false,
                     expected_deployment_revision: None,
+                    env_overlay: Default::default(),
                 }),
                 request_key: Some(
-                    golem_common::model::InvocationRequestKey::external(
-                        executor.idempotency_scope(),
-                        Some(&key),
-                    )
-                    .into(),
+                    InvocationRequestKey::external(executor.idempotency_scope(), Some(&key)).into(),
                 ),
                 ..Default::default()
             })),
@@ -290,7 +265,7 @@ async fn exercise_python_session(
     let stdout_id = mapping(ToolByteStreamRole::Stdout).transport_stream_id;
     let stderr_id = mapping(ToolByteStreamRole::Stderr).transport_stream_id;
     let mut output = Vec::new();
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    within(SETTLE_TIMEOUT, "the Python handshake output", async {
         while output.len() < b"ready:".len() {
             let response = responses
                 .message()
@@ -329,11 +304,9 @@ async fn exercise_python_session(
                         direction: StreamDirection::Input as i32,
                         authored_by: StreamTerminalAuthor::Guest as i32,
                         outcome: Some(
-                            golem_common::base_model::durable_stream::StreamTerminal::Failed(
-                                golem_common::base_model::durable_stream::StreamError::Cancelled,
-                            )
-                            .try_into()
-                            .map_err(anyhow::Error::msg)?,
+                            StreamTerminal::Failed(StreamError::Cancelled)
+                                .try_into()
+                                .map_err(anyhow::Error::msg)?,
                         ),
                         durable_stream_id: stdin.handle.as_ref().unwrap().stream_id,
                         epoch: accepted.epoch,
@@ -363,7 +336,7 @@ async fn exercise_python_session(
                         direction: StreamDirection::Input as i32,
                         authored_by: StreamTerminalAuthor::Guest as i32,
                         outcome: Some(
-                            golem_common::base_model::durable_stream::StreamTerminal::Finished
+                            StreamTerminal::Finished
                                 .try_into()
                                 .map_err(anyhow::Error::msg)?,
                         ),
@@ -475,7 +448,8 @@ async fn builtin_python_streams_handshake_input_close_and_interrupt(
     #[tagged_as("python")] python: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    exercise_python_sidecar(last_unique_id, deps, caller, python, false).await
+    let fixture = start_python_owner(last_unique_id, deps, caller, python).await?;
+    streams_handshake_input_close_and_interrupt(&fixture).await
 }
 
 #[test]
@@ -487,5 +461,6 @@ async fn builtin_python_owner_filesystem_cwd_and_completed_reconstruction(
     #[tagged_as("python")] python: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    exercise_python_sidecar(last_unique_id, deps, caller, python, true).await
+    let fixture = start_python_owner(last_unique_id, deps, caller, python).await?;
+    owner_filesystem_survives_reconstruction(fixture).await
 }

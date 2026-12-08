@@ -1,8 +1,9 @@
 ///|
+#derive(Debug, Eq)
 pub(all) struct SnapshotPart {
   bytes : Bytes
   content_type : String
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SnapshotPart with Debug::{to_repr}
@@ -11,10 +12,11 @@ pub extend SnapshotPart with Debug::{to_repr}
 pub extend SnapshotPart with Eq::{equal, not_equal}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct MultipartSnapshot {
   state : Json
   parts : Map[String, SnapshotPart]
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend MultipartSnapshot with Debug::{to_repr}
@@ -64,9 +66,10 @@ pub fn MultipartSnapshot::require_part(
 }
 
 ///|
+#derive(Debug)
 priv suberror SnapshotCodecError {
   SnapshotCodecError(String)
-} derive(Debug)
+}
 
 ///|
 fn snapshot_check(
@@ -401,8 +404,8 @@ pub fn encode_multipart_snapshot(
       out.write_string_utf8(
         "--\{boundary}\r\nContent-Disposition: attachment; name=\"\{name}\"\r\nContent-Type: \{part.content_type}\r\n\r\n",
       )
-      out.write_bytes(part.bytes)
-      out.write_bytes(b"\r\n")
+      out.write_bytesview(part.bytes[:])
+      out.write_bytesview(b"\r\n"[:])
     }
     out.write_string_utf8("--\{boundary}--\r\n")
     Ok((out.to_bytes(), "multipart/mixed; boundary=\{boundary}"))

@@ -2,7 +2,7 @@ import {
   "golemcloud/golem_sdk/async-core",
 }
 
-warnings = "-44-unused_value-declaration_unimplemented"
+warnings = "-44-unused_value-declaration_unimplemented-deprecated_syntax"
 
 supported_targets = "+wasm+wasm-gc"
 

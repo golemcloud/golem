@@ -364,7 +364,10 @@ impl ForwardingOplogState {
             s.send_in_progress = true;
         }
 
-        let entries = match self.read_batch(batch_start, batch.count as usize).await {
+        let entries = match self
+            .read_processor_batch(batch_start, batch.count as usize)
+            .await
+        {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::error!(
@@ -656,6 +659,24 @@ impl ForwardingOplogState {
                 }
             }
         }
+    }
+
+    /// Keeps recovery records intact while withholding stand-ins from processor guests.
+    async fn read_processor_batch(
+        &self,
+        start: OplogIndex,
+        count: usize,
+    ) -> Result<Vec<OplogEntry>, String> {
+        let mut entries = self
+            .read_batch(start, count)
+            .await
+            .map_err(|error| error.to_string())?;
+        for entry in &mut entries {
+            if let OplogEntry::SecretStandInCreated { mapping, .. } = entry {
+                mapping.redact_stand_in();
+            }
+        }
+        Ok(entries)
     }
 
     /// Read `count` entries starting at `start` from the buffer if available,

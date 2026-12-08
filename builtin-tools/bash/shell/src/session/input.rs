@@ -15,11 +15,12 @@ struct Shared {
     /// Where each end of input waits: the number of buffered bytes before it.
     ends_of_input: VecDeque<usize>,
     ended: bool,
+    hung_up: bool,
     readers: Vec<Waker>,
 }
 
-/// The session's input. A clone is the same input; [`SessionInput::push`] and
-/// [`SessionInput::end`] are its writing side.
+/// The session's input. A clone is the same input; [`SessionInput::push`],
+/// [`SessionInput::end`] and [`SessionInput::hang_up`] are its writing side.
 #[derive(Clone, Default)]
 pub struct SessionInput(Arc<Mutex<Shared>>);
 
@@ -71,8 +72,24 @@ impl SessionInput {
 
     /// Marks the end of the caller's input: reads return what is left, then end of file.
     pub fn end(&self) {
+        self.close(false);
+    }
+
+    /// Marks the caller's input as failed, as a terminal that goes away: reads return what is
+    /// left, then end of file, and the session then ends as bash does on a hang-up.
+    pub fn hang_up(&self) {
+        self.close(true);
+    }
+
+    /// Whether the input ended by [`SessionInput::hang_up`].
+    pub(crate) fn hung_up(&self) -> bool {
+        self.with(|shared| shared.hung_up)
+    }
+
+    fn close(&self, hung_up: bool) {
         let readers = self.with(|shared| {
             shared.ended = true;
+            shared.hung_up = hung_up;
             std::mem::take(&mut shared.readers)
         });
         Self::wake(readers);

@@ -20,26 +20,37 @@
 //! oplog. A restart then replays those interleaved records before a fresh
 //! invocation runs live.
 
+use super::go_agent;
 use crate::Tracing;
 use axum::Router;
 use axum::body::Bytes;
 use axum::http::HeaderMap;
 use axum::routing::post;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
-use golem_common::schema::SchemaValue;
-use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
-use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+use golem_common::data_value;
+use golem_common::model::IdempotencyKey;
+use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::payload::types::SerializableP3HttpWriteOutcome;
+use golem_common::model::oplog::{
+    HostRequestP3HttpRequestBodyWrite, OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
-use std::collections::HashMap;
+use golem_common::schema::FromSchema;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until, within};
+use golem_test_framework::local_http::{LocalHttpServer, RawHttpServer};
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor_test_utils::{
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, WorkerExecutorTestDependencies,
+};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::spawn;
+use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
-use tokio::time::timeout;
+use tokio::task::JoinHandle;
 use tracing::Instrument;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -50,22 +61,202 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 
-/// The Start indexes of the `function_name` durable calls that ended.
-fn ended_starts(oplog: &[PublicOplogEntryWithIndex], function_name: &str) -> Vec<OplogIndex> {
-    oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params) if params.function_name == function_name => {
-                Some(entry.oplog_index)
+/// The goroutines of one `run-parallel` invocation, each posting one request.
+const CONCURRENT_SENDS: u16 = 16;
+/// The host function of an outbound HTTP call.
+const HTTP_SEND: &str = "http::client::send";
+/// How often the releaser checks whether every held request has arrived.
+const ARRIVAL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// The pause between two releases, so that the completions land in the oplog in release order.
+const RELEASE_PACING: Duration = Duration::from_millis(50);
+/// How long the first parallel invocation may take, held responses included.
+const FIRST_INVOCATION_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the invocation that repairs an incomplete body write may take.
+const REPAIR_INVOCATION_TIMEOUT: Duration = Duration::from_secs(60);
+/// The host function that writes a chunk of an outgoing request body.
+const CONTENTS_WRITE: &str = "http::types::request::contents-write";
+/// How long a raw server connection waits for more request bytes before it answers.
+const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+type ReleaseChannels = Arc<Mutex<HashMap<u16, oneshot::Sender<()>>>>;
+
+/// A `/post-example` server that records every request body and holds the responses of the
+/// first [`CONCURRENT_SENDS`] requests until the test releases them by their `X-Test` id.
+///
+/// Each held handler registers a release channel keyed by the guest-assigned `X-Test` request
+/// id (0..16), so the release order is tied to request identity rather than network arrival
+/// order. Later requests (the post-restart invocation) respond immediately, as does everything
+/// once `holding` is cleared (the releaser gave up), so a straggler cannot block forever after
+/// a release timeout.
+struct HeldResponses {
+    server: LocalHttpServer,
+    held: ReleaseChannels,
+    arrivals: Arc<AtomicUsize>,
+    holding: Arc<AtomicBool>,
+    captured_body: Arc<Mutex<Vec<String>>>,
+}
+
+impl HeldResponses {
+    async fn serve() -> anyhow::Result<Self> {
+        let held: ReleaseChannels = Arc::new(Mutex::new(HashMap::new()));
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        let holding = Arc::new(AtomicBool::new(true));
+        let captured_body: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let held_in_server = held.clone();
+        let arrivals_in_server = arrivals.clone();
+        let holding_in_server = holding.clone();
+        let captured_body_in_server = captured_body.clone();
+        let route = Router::new().route(
+            "/post-example",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let held = held_in_server.clone();
+                let arrivals = arrivals_in_server.clone();
+                let holding = holding_in_server.clone();
+                let captured_body = captured_body_in_server.clone();
+                async move {
+                    let header = headers
+                        .get("X-Test")
+                        .map(|h| h.to_str().unwrap().to_string())
+                        .unwrap_or("no X-Test header".to_string());
+                    let body = String::from_utf8(body.to_vec()).unwrap();
+                    {
+                        let mut capture = captured_body.lock().unwrap();
+                        capture.push(body.clone());
+                    }
+                    if arrivals.fetch_add(1, Ordering::SeqCst) < CONCURRENT_SENDS as usize
+                        && holding.load(Ordering::SeqCst)
+                    {
+                        let id: u16 = header
+                            .parse()
+                            .expect("the first invocation's requests carry numeric X-Test ids");
+                        let (release_tx, release_rx) = oneshot::channel();
+                        let previous = held.lock().unwrap().insert(id, release_tx);
+                        assert!(
+                            previous.is_none(),
+                            "request id {id} must arrive exactly once while responses are held"
+                        );
+                        let _ = release_rx.await;
+                    }
+                    format!(
+                        "{{ \"percentage\" : 0.25, \"message\": \"response message {header}\" }}"
+                    )
+                }
+            }),
+        );
+        let server = LocalHttpServer::serve(route).await?;
+        Ok(Self {
+            server,
+            held,
+            arrivals,
+            holding,
+            captured_body,
+        })
+    }
+
+    fn captured_count(&self) -> usize {
+        self.captured_body.lock().unwrap().len()
+    }
+
+    /// Releases the held responses once all [`CONCURRENT_SENDS`] requests are in flight, in
+    /// reverse request-id order, [`RELEASE_PACING`] apart, so the completions land in the oplog
+    /// out of initiation order. When they do not all arrive in time, it first stops the holding
+    /// and drops every held channel so the blocked handlers answer and the invocation cannot
+    /// hang the test.
+    fn spawn_reverse_releaser(&self) -> JoinHandle<()> {
+        let held = self.held.clone();
+        let arrivals = self.arrivals.clone();
+        let holding = self.holding.clone();
+        spawn(
+            async move {
+                let all_arrived = poll_until(
+                    SETTLE_TIMEOUT,
+                    ARRIVAL_POLL_INTERVAL,
+                    "every held request to arrive",
+                    || {
+                        let held = &held;
+                        async move {
+                            let held = held.lock().unwrap();
+                            Ok(if (0..CONCURRENT_SENDS).all(|id| held.contains_key(&id)) {
+                                Ok(())
+                            } else {
+                                Err(format!("{} held", held.len()))
+                            })
+                        }
+                    },
+                )
+                .await;
+                if all_arrived.is_err() {
+                    holding.store(false, Ordering::SeqCst);
+                    held.lock().unwrap().clear();
+                    panic!(
+                        "all 16 concurrent requests (distinct X-Test ids 0..16) must arrive while \
+                         every response is held; {} arrived",
+                        arrivals.load(Ordering::SeqCst)
+                    );
+                }
+                for id in (0..CONCURRENT_SENDS).rev() {
+                    let release_tx = held
+                        .lock()
+                        .unwrap()
+                        .remove(&id)
+                        .expect("a held release channel exists for every request id");
+                    let _ = release_tx.send(());
+                    tokio::time::sleep(RELEASE_PACING).await;
+                }
             }
-            _ => None,
-        })
-        .filter(|start| {
+            .in_current_span(),
+        )
+    }
+}
+
+/// The durable record proves both the overlap and the out-of-order completion the server
+/// enforced: all 16 send `Start` entries precede every send `End` entry, and the `End` order is
+/// not the `Start` order.
+fn assert_sends_overlap_and_complete_out_of_order(oplog: &[PublicOplogEntryWithIndex]) {
+    let ended: Vec<OplogIndex> = oplog
+        .starts_of(HTTP_SEND)
+        .into_iter()
+        .map(|start| start.oplog_index)
+        .filter(|start| !oplog.call(*start).ends.is_empty())
+        .collect();
+    assert_eq!(
+        ended.len(),
+        CONCURRENT_SENDS as usize,
+        "all 16 concurrent sends must complete with an End"
+    );
+    let send_starts: HashSet<_> = ended.iter().copied().collect();
+    let max_start_index = *ended.iter().max().unwrap();
+    let mut ends_in_oplog_order: Vec<(OplogIndex, OplogIndex)> = send_starts
+        .iter()
+        .flat_map(|start| {
             oplog
-                .iter()
-                .any(|e| matches!(&e.entry, PublicOplogEntry::End(p) if p.start_index == *start))
+                .call(*start)
+                .ends
+                .into_iter()
+                .map(move |end| (end.oplog_index, *start))
         })
-        .collect()
+        .collect();
+    ends_in_oplog_order.sort_by_key(|(idx, _)| *idx);
+    let min_end_entry_index = ends_in_oplog_order
+        .iter()
+        .map(|(idx, _)| *idx)
+        .min()
+        .unwrap();
+    assert!(
+        min_end_entry_index > max_start_index,
+        "all 16 sends must overlap: every send Start (last at {max_start_index}) must \
+         precede every send End (first at {min_end_entry_index})"
+    );
+    let ends_by_start: Vec<_> = ends_in_oplog_order
+        .iter()
+        .map(|(_, start_index)| *start_index)
+        .collect();
+    assert!(
+        !ends_by_start.is_sorted(),
+        "the reverse-order releases must complete the sends out of initiation order, but \
+         the End entries follow the Start order exactly: {ends_by_start:?}"
+    );
 }
 
 #[test]
@@ -77,213 +268,95 @@ async fn go_parallel_http_from_goroutines_replays(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let captured_body: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let captured_body_clone = captured_body.clone();
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let responses = HeldResponses::serve().await?;
+    let response_releaser = responses.spawn_reverse_releaser();
+    let http = go_agent(&test, "HttpAgent", "go-parallel-1", responses.server.env()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
-    // The first 16 requests (the first invocation) are held: each handler
-    // registers a release channel keyed by the guest-assigned `X-Test` request
-    // id (0..16) and answers only when the test releases it, so the release
-    // order is tied to request identity rather than network arrival order.
-    // Later requests (the post-restart invocation) respond immediately, as
-    // does everything once `holding` is cleared (the releaser gave up), so a
-    // straggler cannot block forever after a release timeout.
-    let held: Arc<Mutex<std::collections::HashMap<u16, oneshot::Sender<()>>>> =
-        Arc::new(Mutex::new(std::collections::HashMap::new()));
-    let held_in_server = held.clone();
-    let arrivals = Arc::new(AtomicUsize::new(0));
-    let arrivals_in_server = arrivals.clone();
-    let holding = Arc::new(AtomicBool::new(true));
-    let holding_in_server = holding.clone();
-
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let host_http_port = listener.local_addr().unwrap().port();
-
-    let http_server = spawn(
-        async move {
-            let route = Router::new().route(
-                "/post-example",
-                post(move |headers: HeaderMap, body: Bytes| {
-                    let held = held_in_server.clone();
-                    let arrivals = arrivals_in_server.clone();
-                    let holding = holding_in_server.clone();
-                    let captured_body = captured_body_clone.clone();
-                    async move {
-                        let header = headers
-                            .get("X-Test")
-                            .map(|h| h.to_str().unwrap().to_string())
-                            .unwrap_or("no X-Test header".to_string());
-                        let body = String::from_utf8(body.to_vec()).unwrap();
-                        {
-                            let mut capture = captured_body.lock().unwrap();
-                            capture.push(body.clone());
-                        }
-                        if arrivals.fetch_add(1, Ordering::SeqCst) < 16
-                            && holding.load(Ordering::SeqCst)
-                        {
-                            let id: u16 = header
-                                .parse()
-                                .expect("the first invocation's requests carry numeric X-Test ids");
-                            let (release_tx, release_rx) = oneshot::channel();
-                            let previous = held.lock().unwrap().insert(id, release_tx);
-                            assert!(
-                                previous.is_none(),
-                                "request id {id} must arrive exactly once while responses are held"
-                            );
-                            let _ = release_rx.await;
-                        }
-                        format!(
-                            "{{ \"percentage\" : 0.25, \"message\": \"response message {header}\" }}"
-                        )
-                    }
-                }),
-            );
-
-            axum::serve(listener, route).await.unwrap();
-        }
-        .in_current_span(),
-    );
-
-    // Releases the held responses once all 16 concurrent requests (ids 0..16)
-    // are in flight, in reverse request-id order, pacing the releases so the
-    // completions land in the oplog out of initiation order. On timeout it
-    // first stops the holding and drops every held channel so the blocked
-    // handlers answer and the invocation cannot hang the test.
-    let held_in_releaser = held.clone();
-    let arrivals_in_releaser = arrivals.clone();
-    let holding_in_releaser = holding.clone();
-    let response_releaser = spawn(
-        async move {
-            let all_arrived = timeout(Duration::from_secs(30), async {
-                loop {
-                    if (0..16u16).all(|id| held_in_releaser.lock().unwrap().contains_key(&id)) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await;
-            if all_arrived.is_err() {
-                holding_in_releaser.store(false, Ordering::SeqCst);
-                held_in_releaser.lock().unwrap().clear();
-                panic!(
-                    "all 16 concurrent requests (distinct X-Test ids 0..16) must arrive while \
-                     every response is held; {} arrived",
-                    arrivals_in_releaser.load(Ordering::SeqCst)
-                );
-            }
-            for id in (0..16u16).rev() {
-                let release_tx = held_in_releaser
-                    .lock()
-                    .unwrap()
-                    .remove(&id)
-                    .expect("a held release channel exists for every request id");
-                let _ = release_tx.send(());
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-        .in_current_span(),
-    );
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), host_http_port.to_string());
-
-    let agent_id = agent_key!("HttpAgent", "go-parallel-1");
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
-
-    let result = timeout(
-        Duration::from_secs(120),
-        executor.invoke_and_await_agent(&component, &agent_id, "run-parallel", data_value!(16u16)),
+    let first = within(
+        FIRST_INVOCATION_TIMEOUT,
+        "the first parallel invocation to complete once the held responses are released",
+        executor.invoke_and_await_typed::<Vec<String>>(
+            &component,
+            &http.key,
+            "run-parallel",
+            data_value!(CONCURRENT_SENDS),
+        ),
     )
-    .await
-    .expect("the first parallel invocation must complete once the held responses are released")?;
-    let return_value = result.into_return_value().expect("Expected a return value");
-    let SchemaValue::List { elements: lst } = &return_value else {
-        panic!("Expected List, got {return_value:?}")
-    };
-    assert_eq!(lst.len(), 16);
-    assert_eq!(captured_body.lock().unwrap().len(), 16);
+    .await??;
+    assert_eq!(first.len(), CONCURRENT_SENDS as usize);
+    assert_eq!(responses.captured_count(), CONCURRENT_SENDS as usize);
     response_releaser.await?;
 
-    // The durable record must prove both the overlap and the out-of-order
-    // completion the server enforced: all 16 send `Start` entries precede
-    // every send `End` entry, and the `End` order is not the `Start` order.
-    {
-        let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-        let ended = ended_starts(&oplog, "http::client::send");
-        assert_eq!(
-            ended.len(),
-            16,
-            "all 16 concurrent sends must complete with an End"
-        );
-        let send_starts: std::collections::HashSet<_> = ended.iter().copied().collect();
-        let max_start_index = *ended.iter().max().unwrap();
-        let ends_in_oplog_order: Vec<_> = oplog
-            .iter()
-            .filter_map(|e| match &e.entry {
-                PublicOplogEntry::End(p) if send_starts.contains(&p.start_index) => {
-                    Some((e.oplog_index, p.start_index))
-                }
-                _ => None,
-            })
-            .collect();
-        let min_end_entry_index = ends_in_oplog_order
-            .iter()
-            .map(|(idx, _)| *idx)
-            .min()
-            .unwrap();
-        assert!(
-            min_end_entry_index > max_start_index,
-            "all 16 sends must overlap: every send Start (last at {max_start_index}) must \
-             precede every send End (first at {min_end_entry_index})"
-        );
-        let ends_by_start: Vec<_> = ends_in_oplog_order
-            .iter()
-            .map(|(_, start_index)| *start_index)
-            .collect();
-        assert!(
-            !ends_by_start.is_sorted(),
-            "the reverse-order releases must complete the sends out of initiation order, but \
-             the End entries follow the Start order exactly: {ends_by_start:?}"
-        );
-    }
+    assert_sends_overlap_and_complete_out_of_order(
+        &executor.get_oplog(&http.id, OplogIndex::INITIAL).await?,
+    );
 
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.check_oplog_is_queryable(&http.id).await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     // The fresh invocation first forces a full replay of the previous
     // invocation's interleaved concurrent-send records, then runs live.
-    let result2 = executor
-        .invoke_and_await_agent(&component, &agent_id, "run-parallel", data_value!(16u16))
+    let second = executor
+        .invoke_and_await_typed::<Vec<String>>(
+            &component,
+            &http.key,
+            "run-parallel",
+            data_value!(CONCURRENT_SENDS),
+        )
         .await?;
-    let return_value2 = result2
-        .into_return_value()
-        .expect("Expected a return value");
-    let SchemaValue::List { elements: lst2 } = &return_value2 else {
-        panic!("Expected List, got {return_value2:?}")
-    };
-    assert_eq!(lst2.len(), 16);
-    // The replayed sends must be served from the oplog, not re-issued: only
-    // the fresh invocation's 16 requests reach the server.
-    assert_eq!(captured_body.lock().unwrap().len(), 32);
+    assert_eq!(second.len(), CONCURRENT_SENDS as usize);
+    assert_eq!(
+        responses.captured_count(),
+        2 * CONCURRENT_SENDS as usize,
+        "the replayed sends must be served from the oplog, not re-issued: only the fresh \
+         invocation's requests reach the server"
+    );
 
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.check_oplog_is_queryable(&http.id).await?;
 
     drop(executor);
-    http_server.abort();
+    drop(responses);
 
     Ok(())
 }
 
+/// The `/post-example` route of [`go_http_write_acknowledgement_repairs_an_incomplete_start`]. It
+/// records each request body and answers `repaired response`.
+struct UploadServer {
+    server: LocalHttpServer,
+    uploads: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl UploadServer {
+    async fn serve() -> anyhow::Result<Self> {
+        let uploads = Arc::new(Mutex::new(Vec::new()));
+        let captured = uploads.clone();
+        let route = Router::new().route(
+            "/post-example",
+            post(move |body: Bytes| {
+                captured.lock().unwrap().push(body.to_vec());
+                async { "repaired response" }
+            }),
+        );
+        let server = LocalHttpServer::serve(route).await?;
+        Ok(Self { server, uploads })
+    }
+
+    fn uploads(&self) -> Vec<Vec<u8>> {
+        self.uploads.lock().unwrap().clone()
+    }
+}
+
+/// A crash after the native consumer accepted a request-body write and its `Start` recorded the
+/// outcome, but before its `End`, leaves the `Start` incomplete. The keyed invocation after the
+/// crash repairs it with one `End` and one delivery.
 #[test]
 #[timeout("5m")]
 async fn go_http_write_acknowledgement_repairs_an_incomplete_start(
@@ -292,155 +365,148 @@ async fn go_http_write_acknowledgement_repairs_an_incomplete_start(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::IdempotencyKey;
-    use golem_common::model::oplog::HostRequestP3HttpRequestBodyWrite;
-    use golem_common::model::oplog::host_functions::HostFunctionName;
-    use golem_common::model::oplog::payload::types::SerializableP3HttpWriteOutcome;
-    use golem_common::schema::FromSchema;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let server = UploadServer::serve().await?;
+    let http = go_agent(
+        &test,
+        "HttpAgent",
+        "incomplete-write-ack",
+        server.server.env(),
+    )
+    .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let uploads = Arc::new(Mutex::new(Vec::new()));
-    let captured = uploads.clone();
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
-    let port = listener.local_addr()?.port();
-    let server = spawn(async move {
-        let router = Router::new().route(
-            "/post-example",
-            post(move |body: Bytes| {
-                captured.lock().unwrap().push(body.to_vec());
-                async { "repaired response" }
-            }),
-        );
-        axum::serve(listener, router).await.unwrap();
-    });
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent = agent_key!("HttpAgent", "incomplete-write-ack");
-    let worker = executor
-        .start_agent_with(
-            &component.id,
-            agent.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
-        )
-        .await?;
+    // Hold the End of the first accepted body write.
     let (accepted, release) = executor.gate_next_oplog_function_end(
-        &worker.agent_id,
+        &http.id.agent_id,
         HostFunctionName::P3HttpRequestContentsWrite,
         true,
     );
     let key = IdempotencyKey::fresh();
     executor
-        .invoke_agent_with_key(&component, &agent, &key, "run-parallel", data_value!(1u16))
+        .invoke_agent_with_key(
+            &component,
+            &http.key,
+            &key,
+            "run-parallel",
+            data_value!(1u16),
+        )
         .await?;
-    timeout(Duration::from_secs(30), accepted).await??;
-    executor.commit_oplog(&worker.agent_id).await?;
-    let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    let (write_index, recorded) = before
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name == "http::types::request::contents-write" =>
-            {
-                Some((entry.oplog_index, start.request.clone().unwrap()))
-            }
-            _ => None,
-        })
+    within(
+        SETTLE_TIMEOUT,
+        "the accepted body write to reach its End",
+        accepted,
+    )
+    .await??;
+    executor.commit_oplog(&http.id.agent_id).await?;
+    let before = executor.get_oplog(&http.id, OplogIndex::INITIAL).await?;
+
+    // The crash window: the write's Start records the completed outcome and has no End.
+    let write = *before
+        .starts_of(CONTENTS_WRITE)
+        .first()
         .expect("native acceptance must append its outcome before End");
-    let request = HostRequestP3HttpRequestBodyWrite::from_value(recorded.value())?;
+    let PublicOplogEntry::Start(write_start) = &write.entry else {
+        unreachable!("starts_of selects Start entries")
+    };
+    let request = HostRequestP3HttpRequestBodyWrite::from_value(
+        write_start
+            .request
+            .as_ref()
+            .expect("the write Start records its request")
+            .value(),
+    )?;
     assert_eq!(request.sequence, 0);
     assert_eq!(request.offered, 6);
     assert_eq!(
         request.outcome,
         SerializableP3HttpWriteOutcome::Completed(6)
     );
-    assert!(!before.iter().any(|entry| matches!(&entry.entry,
-        PublicOplogEntry::End(end) if end.start_index == write_index)));
-    let crashed = executor.signal_simulated_crash(&worker.agent_id).await?;
+    assert!(before.call(write.oplog_index).ends.is_empty());
+
+    // Crash the agent at the held End, then run the keyed invocation again.
+    let crashed = executor.signal_simulated_crash(&http.id.agent_id).await?;
     release.send(()).unwrap();
-    timeout(Duration::from_secs(30), crashed).await??;
-    let result = timeout(
-        Duration::from_secs(60),
-        executor.invoke_and_await_agent_with_key(
+    within(SETTLE_TIMEOUT, "the simulated crash", crashed).await??;
+    let result = within(
+        REPAIR_INVOCATION_TIMEOUT,
+        "the keyed invocation to repair the incomplete write",
+        executor.invoke_and_await_typed_with_key::<Vec<String>>(
             &component,
-            &agent,
+            &http.key,
             &key,
             "run-parallel",
             data_value!(1u16),
         ),
     )
-    .await??
-    .into_typed::<Vec<String>>()?;
+    .await??;
+    let after = executor.get_oplog(&http.id, OplogIndex::INITIAL).await?;
+
+    // The invocation completes, and the incomplete Start gets one End and a delivery.
     assert_eq!(result, vec!["repaired response"]);
-    let after = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        after
-            .iter()
-            .filter(|entry| matches!(&entry.entry,
-            PublicOplogEntry::End(end) if end.start_index == write_index))
-            .count(),
-        1,
-    );
-    assert!(after.iter().any(|entry| matches!(&entry.entry,
-        PublicOplogEntry::CompletionDelivered(delivery) if delivery.start_index == write_index)));
-    let uploads = uploads.lock().unwrap();
+    let repaired = after.call(write.oplog_index);
+    assert_eq!(repaired.ends.len(), 1);
+    assert!(!repaired.deliveries.is_empty());
+
+    // Every upload carries the one body of the goroutine.
+    let uploads = server.uploads();
     assert!(!uploads.is_empty());
     assert!(uploads.iter().all(|body| body == b"body 0"));
-    server.abort();
     Ok(())
 }
 
-/// Serves one raw HTTP/1.1 exchange per connection on `listener`. `respond`
-/// gets everything the client sent before it closed its side or sent a complete
-/// chunked body, and returns the bytes to write back (or nothing, to close
-/// without answering).
-fn raw_http_server(
-    listener: tokio::net::TcpListener,
+/// Serves one raw HTTP/1.1 exchange per connection. `respond` gets everything the client sent
+/// before it closed its side or sent a complete chunked body, and returns the bytes to write
+/// back (or nothing, to close without answering).
+async fn raw_http_server(
     respond: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
-) -> tokio::task::JoinHandle<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+) -> anyhow::Result<RawHttpServer> {
     let respond = Arc::new(respond);
-    spawn(
-        async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    return;
-                };
-                let respond = respond.clone();
-                spawn(async move {
-                    let mut received = Vec::new();
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        let headers_end = received.windows(4).position(|w| w == b"\r\n\r\n");
-                        let complete = match headers_end {
-                            Some(end) => {
-                                let head = String::from_utf8_lossy(&received[..end]).to_lowercase();
-                                !head.contains("transfer-encoding: chunked")
-                                    || received[end + 4..].ends_with(b"0\r\n\r\n")
-                            }
-                            None => false,
-                        };
-                        if complete {
-                            break;
-                        }
-                        match timeout(Duration::from_secs(30), socket.read(&mut buf)).await {
-                            Ok(Ok(n)) if n > 0 => received.extend_from_slice(&buf[..n]),
-                            _ => break,
-                        }
-                    }
-                    let answer = respond(&received);
-                    if !answer.is_empty() {
-                        let _ = socket.write_all(&answer).await;
-                    }
-                    let _ = socket.shutdown().await;
-                });
+    let (errors, _) = unbounded_channel::<anyhow::Result<()>>();
+    RawHttpServer::serve(errors, move |socket| {
+        let respond = respond.clone();
+        exchange(socket, move |received| respond(received))
+    })
+    .await
+}
+
+async fn exchange(mut socket: TcpStream, respond: impl Fn(&[u8]) -> Vec<u8>) -> anyhow::Result<()> {
+    let mut received = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let headers_end = received.windows(4).position(|w| w == b"\r\n\r\n");
+        let complete = match headers_end {
+            Some(end) => {
+                let head = String::from_utf8_lossy(&received[..end]).to_lowercase();
+                !head.contains("transfer-encoding: chunked")
+                    || received[end + 4..].ends_with(b"0\r\n\r\n")
             }
+            None => false,
+        };
+        if complete {
+            break;
         }
-        .in_current_span(),
-    )
+        match within(
+            CONNECTION_READ_TIMEOUT,
+            "more request bytes",
+            socket.read(&mut buf),
+        )
+        .await
+        {
+            Ok(Ok(n)) if n > 0 => received.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    let answer = respond(&received);
+    if !answer.is_empty() {
+        let _ = socket.write_all(&answer).await;
+    }
+    let _ = socket.shutdown().await;
+    Ok(())
 }
 
 /// A response that ends before its announced `Content-Length` makes reading the
@@ -455,33 +521,26 @@ async fn go_http_truncated_response_body_is_an_error(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = raw_http_server(listener, |_| {
+    let server = raw_http_server(|_| {
         b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello".to_vec()
-    });
+    })
+    .await?;
 
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("HttpAgent", "go-http-truncated-1");
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), port.to_string());
-    executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
+    let http = go_agent(&test, "HttpAgent", "go-http-truncated-1", server.env()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     let result = executor
-        .invoke_and_await_agent(&component, &agent_id, "read-truncated", data_value!())
-        .await?
-        .into_typed::<String>()?;
+        .invoke_and_await_typed::<String>(&component, &http.key, "read-truncated", data_value!())
+        .await?;
 
     drop(executor);
-    server.abort();
+    drop(server);
 
     assert!(result.starts_with("body error: "), "{result}");
     Ok(())
@@ -499,40 +558,33 @@ async fn go_http_failing_request_body_fails_the_request(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
     let complete_uploads = Arc::new(AtomicUsize::new(0));
     let complete_uploads_in_server = complete_uploads.clone();
-    let server = raw_http_server(listener, move |received| {
+    let server = raw_http_server(move |received| {
         if received.ends_with(b"0\r\n\r\n") {
             complete_uploads_in_server.fetch_add(1, Ordering::SeqCst);
             b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\ncomplete".to_vec()
         } else {
             Vec::new()
         }
-    });
+    })
+    .await?;
 
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("HttpAgent", "go-http-failing-body-1");
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), port.to_string());
-    executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
+    let http = go_agent(&test, "HttpAgent", "go-http-failing-body-1", server.env()).await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     let result = executor
-        .invoke_and_await_agent(&component, &agent_id, "post-failing-body", data_value!())
-        .await?
-        .into_typed::<String>()?;
+        .invoke_and_await_typed::<String>(&component, &http.key, "post-failing-body", data_value!())
+        .await?;
 
     drop(executor);
-    server.abort();
+    drop(server);
 
     assert!(result.starts_with("request error: "), "{result}");
     assert_eq!(complete_uploads.load(Ordering::SeqCst), 0);

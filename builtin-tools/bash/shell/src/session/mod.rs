@@ -91,7 +91,17 @@ pub struct Session {
     input: Option<SessionInput>,
     /// Whether the last line of an interactive session ended its shell.
     ended: bool,
+    /// The streams an interactive session's descriptors 1 and 2 point at. The session points its
+    /// descriptors 0–2 once, so the `exec` redirections of one line stay for the next.
+    line_output: Option<LineOutput>,
 }
+
+/// Where a run's standard output and standard error go. Natively they are collected in files and
+/// written when the run ends; on wasm32 they are read as they are written.
+#[cfg(not(target_arch = "wasm32"))]
+type LineOutput = (std::fs::File, std::fs::File);
+#[cfg(target_arch = "wasm32")]
+type LineOutput = (LiveStream, LiveStream);
 
 /// Where a script writes its output, and an interactive session its prompts, as they are written.
 /// An error means the reader has gone: the script's later writes to that stream then fail as
@@ -182,6 +192,7 @@ impl Session {
             control: None,
             input: None,
             ended: false,
+            line_output: None,
         };
         session.set_identity()?;
         session.enable_stateless_mode();
@@ -546,7 +557,8 @@ impl Session {
             .write_all(stateless::diagnostic("bash", lines).as_bytes());
     }
 
-    /// Point the shell's own descriptors 0–2 at this run's streams.
+    /// Point the shell's own descriptors 0–2 at this run's streams. A call does this for each
+    /// run; an interactive session does it once (see [`Self::line_output`]).
     ///
     /// They go in the shell's open files, not in the run's `ExecutionParameters`: a command
     /// looks up a descriptor in its parameters before the shell's table, and `exec 2>&1`
@@ -572,27 +584,38 @@ impl Session {
     ) -> u8 {
         use std::io::{Read, Seek, SeekFrom};
         let captured = async {
-            let mut stdout = tempfile::tempfile()?;
-            let mut stderr = tempfile::tempfile()?;
-            let stdin = match &self.input {
-                Some(input) => input.open_file(),
-                None => OpenFile::from(tempfile::tempfile()?),
+            let (mut stdout, mut stderr) = match &self.line_output {
+                Some((stdout, stderr)) => (stdout.try_clone()?, stderr.try_clone()?),
+                None => {
+                    let stdout = tempfile::tempfile()?;
+                    let stderr = tempfile::tempfile()?;
+                    let stdin = match &self.input {
+                        Some(input) => input.open_file(),
+                        None => OpenFile::from(tempfile::tempfile()?),
+                    };
+                    self.install_stdio(
+                        stdin,
+                        OpenFile::from(stdout.try_clone()?),
+                        OpenFile::from(stderr.try_clone()?),
+                    );
+                    if self.input.is_some() {
+                        self.line_output = Some((stdout.try_clone()?, stderr.try_clone()?));
+                    }
+                    (stdout, stderr)
+                }
             };
             let mut params = self.shell.default_exec_params();
             params.set_context(self.commands.clone());
-            self.install_stdio(
-                stdin,
-                OpenFile::from(stdout.try_clone()?),
-                OpenFile::from(stderr.try_clone()?),
-            );
             let result = self.evaluate(script, here_document_warnings, &params).await;
             drop(params);
-            stdout.seek(SeekFrom::Start(0))?;
-            stderr.seek(SeekFrom::Start(0))?;
             let mut out = Vec::new();
             let mut err = Vec::new();
-            stdout.read_to_end(&mut out)?;
-            stderr.read_to_end(&mut err)?;
+            for (file, bytes) in [(&mut stdout, &mut out), (&mut stderr, &mut err)] {
+                file.seek(SeekFrom::Start(0))?;
+                file.read_to_end(bytes)?;
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
+            }
             Ok::<_, std::io::Error>((result, out, err))
         }
         .await;
@@ -618,14 +641,40 @@ impl Session {
         here_document_warnings: &str,
         output: &mut impl SessionOutput,
     ) -> u8 {
-        let stdout = LiveStream::default();
-        let stderr = LiveStream::default();
+        let (stdout, stderr) = self.line_streams();
         let run = self.execute_live(script, here_document_warnings, &stdout, &stderr);
         let (exit_code, ()) = futures::join!(run, forward(&stdout, &stderr, output));
         exit_code
     }
 
-    /// Runs the script with its descriptors 1 and 2 on `stdout` and `stderr`, then writes the
+    /// The streams this run's descriptors 1 and 2 point at. A call gets new ones for each run. An
+    /// interactive session points its descriptors 0–2 at one pair once (see
+    /// [`Self::line_output`]) and opens the pair again for each line.
+    #[cfg(target_arch = "wasm32")]
+    fn line_streams(&mut self) -> LineOutput {
+        if let Some((stdout, stderr)) = &self.line_output {
+            stdout.reopen();
+            stderr.reopen();
+            return (stdout.clone(), stderr.clone());
+        }
+        let output = (LiveStream::default(), LiveStream::default());
+        // A script reads empty input; a session's command reads the session's input.
+        let stdin = self.input.as_ref().map_or_else(
+            || brush_core::openfiles::from_bytes(Vec::new()),
+            SessionInput::open_file,
+        );
+        self.install_stdio(
+            stdin,
+            OpenFile::Stream(Box::new(output.0.clone())),
+            OpenFile::Stream(Box::new(output.1.clone())),
+        );
+        if self.input.is_some() {
+            self.line_output = Some(output.clone());
+        }
+        output
+    }
+
+    /// Runs the script, whose descriptors 1 and 2 point at `stdout` and `stderr`, then writes the
     /// notes on how it ended to `stderr` and ends both streams.
     #[cfg(target_arch = "wasm32")]
     async fn execute_live(
@@ -637,16 +686,6 @@ impl Session {
     ) -> u8 {
         let mut params = self.shell.default_exec_params();
         params.set_context(self.commands.clone());
-        // A script reads empty input; a session's command reads the session's input.
-        let stdin = self.input.as_ref().map_or_else(
-            || brush_core::openfiles::from_bytes(Vec::new()),
-            SessionInput::open_file,
-        );
-        self.install_stdio(
-            stdin,
-            OpenFile::Stream(Box::new(stdout.clone())),
-            OpenFile::Stream(Box::new(stderr.clone())),
-        );
         // The script runs as process `$$`, so `kill $$` reaches it. Its background jobs run in
         // the call's job scope, apart from it: a job outlives the subshell, stage or child shell
         // that started it, and a signal that ends the script leaves its jobs to be stopped below.
@@ -727,8 +766,11 @@ impl Session {
             result
         };
         // The shell's descriptors close as it exits, so an output process substitution it made
-        // one of them (`exec > >(tee log)`) sees the end of its input and finishes.
-        self.shell.replace_open_files(std::iter::empty());
+        // one of them (`exec > >(tee log)`) sees the end of its input and finishes. An
+        // interactive session keeps them from one line to the next until its shell exits.
+        if self.input.is_none() || self.ended {
+            self.shell.replace_open_files(std::iter::empty());
+        }
         let notes = self.stop_leftover_jobs().await;
         jobs.cancel_and_join().await;
         drop(params);
@@ -991,6 +1033,12 @@ impl LiveStream {
         if let Some(reader) = reader {
             reader.wake();
         }
+    }
+
+    /// Opens the stream again after [`Self::end`], for the next line of an interactive session.
+    /// The reader then also takes what was written between the two lines.
+    fn reopen(&self) {
+        self.lock().ended = false;
     }
 
     /// Marks the end of the script's writes: the reader stops once it has taken the rest.
@@ -1573,5 +1621,47 @@ mod end_of_run_tests {
         let (code, Chunks { chunks, .. }) = run_live("yes; echo \"status=$?\" >&2", true);
         assert_eq!(code, 0);
         assert_eq!(chunks, [("stderr", b"status=141\n".to_vec(), false)]);
+    }
+
+    /// In a session, an `exec` redirection of one line stays for the next, and that line's
+    /// output still reaches the reader as it is written.
+    #[test]
+    fn a_session_line_after_exec_writes_live_where_exec_pointed() {
+        SLEPT.set(false);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (code, chunks) = runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+            let services = crate::ExecutionServices {
+                sleep: marking_sleep,
+                ..crate::ExecutionServices::default()
+            };
+            let mut session = Session::new_interactive_with_execution_services(services)
+                .await
+                .unwrap();
+            let input = super::SessionInput::default();
+            input.push(b"exec 2>&1\necho err >&2; sleep 0.1; echo late >&2\n");
+            input.end();
+            let mut chunks = Chunks::default();
+            let code = session
+                .interact(input, &super::AgentIdentity::default(), &mut chunks)
+                .await;
+            (code, chunks.chunks)
+        }));
+        assert_eq!(code, 0);
+        let lines: Vec<_> = chunks
+            .into_iter()
+            .map(|(stream, bytes, slept)| (stream, String::from_utf8(bytes).unwrap(), slept))
+            .filter(|(_, text, _)| text.ends_with('\n'))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("stdout", "err\n".to_owned(), false),
+                ("stdout", "late\n".to_owned(), true),
+                ("stderr", "exit\n".to_owned(), true),
+            ]
+        );
     }
 }

@@ -99,6 +99,8 @@ message ForkWorkerRequest {
   golem.component.Caller caller = 10;
   string component_owner_account_email = 8;
   optional golem.common.UUID expected_fingerprint = 9;
+  // The target is a never-live sandbox fork. A fork of a never-live source is never-live too.
+  bool never_live = 11;
 }
 
 message ForkWorkerResponse {
@@ -698,6 +700,12 @@ message GetInvocationRequest {
   golem.common.EnvironmentId environment_id = 2;
   golem.auth.AuthCtx auth_ctx = 3;
   golem.common.UUID invocation_id = 4;
+  ClaimVisibility claims = 5;
+  // A shown-claims read must name the request entry authorized by the worker service. When the
+  // invocation's request entry is another one, the answer holds no caller and names that entry.
+  optional uint64 expected_request_index = 6;
+  // Whether to read the caller from the request entry. A shown-claims read must include it.
+  bool include_caller = 7;
 }
 
 enum InvocationHandleOperation {
@@ -740,6 +748,8 @@ message InvocationHandleResponse {
 // No `invocation` when the agent has no invocation with this ID.
 message GetInvocationSuccess {
   optional InvocationSummary invocation = 1;
+  optional golem.component.PublicCaller caller = 2;
+  optional uint64 request_index = 3;
 }
 
 message GetInvocationResponse {

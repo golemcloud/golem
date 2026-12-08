@@ -2336,7 +2336,7 @@ fn generated_project_layout_is_correct(#[tagged_as("counter_agent")] pkg: &Gener
     let manifest = std::fs::read_to_string(dir.join("moon.mod")).unwrap();
     assert!(manifest.contains("name = \"counter-agent-client\""));
     assert!(manifest.contains("preferred_target = \"native\""));
-    assert!(manifest.contains("\"moonbitlang/async@0.21.2\""));
+    assert!(manifest.contains("\"moonbitlang/async@0.22.11\""));
 
     for runtime_file in [
         "schema_value.mbt",
@@ -3670,9 +3670,9 @@ fn external_rich_kinds_round_trip_check_units_and_leave_languages_to_the_server(
     let pkg = GeneratedPackage::new(rich_agent());
     let client = pkg.client_source();
     for expected in [
-        "pub(all) struct UnitKg {} derive(Debug, Eq)",
+        "#derive(Debug, Eq)\npub(all) struct UnitKg {}",
         "pub impl @runtime.QuantityUnit for UnitKg with fn allowed_suffixes() {",
-        "pub(all) struct UnitM {} derive(Debug, Eq)",
+        "#derive(Debug, Eq)\npub(all) struct UnitM {}",
         "pub impl @runtime.TextSpec for TextSpec1 with fn languages() {",
         "weight : @runtime.Quantity[UnitKg]",
         "distance : @runtime.Quantity[UnitM]",
