@@ -19,7 +19,7 @@
 use super::*;
 use golem_common::model::AgentStatus;
 use golem_common::model::RetryConfig;
-use golem_common::model::filesystem::FileReadSource;
+use golem_common::model::filesystem::{FileReadHead, FileReadMode, FileReadSource};
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -516,6 +516,114 @@ async fn a_never_live_fork_refuses_file_reads_also_with_a_snapshot(
                 );
             }
         }
+        Ok(())
+    })
+    .await
+}
+
+/// A start of an agent that failed after a manual update restores the snapshot of the update,
+/// which holds the files of the source revision, and then installs the initial files of the target
+/// revision. A read gives the files of the snapshot as the agent saved them, with the index of the
+/// update record: the initial file of the source revision, and no file that only the target
+/// revision declares.
+#[test]
+#[timeout("4m")]
+async fn a_read_after_a_manual_update_gives_the_saved_files_and_not_the_target_revision(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    with_snapshot_store(|store| async move {
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            failing_without_retries(snapshotting(&store, CONFIRMATION_WAIT, None)),
+        )
+        .await?;
+        let agent = Agent::start(
+            &executor,
+            &context,
+            initial_file_system,
+            "after-manual-update",
+            &[entry(
+                "foo.txt",
+                "/replaced.txt",
+                AgentFilePermissions::ReadOnly,
+            )],
+        )
+        .await?;
+        agent.apply_all(&executor, &[write("a.txt")]).await?;
+        agent.confirmed(&executor).await?;
+        let updated = executor
+            .update_component_with_files(
+                &agent.component.id,
+                AGENT_TYPE,
+                "it_initial_file_system_release",
+                vec![
+                    entry("bar.txt", "/replaced.txt", AgentFilePermissions::ReadOnly),
+                    entry("baz.txt", "/added.txt", AgentFilePermissions::ReadOnly),
+                ],
+            )
+            .await?;
+        executor
+            .manual_update_worker(&agent.worker_id, updated.revision, false)
+            .await?;
+        executor
+            .wait_for_component_revision(
+                &agent.worker_id,
+                updated.revision,
+                Duration::from_secs(60),
+            )
+            .await?;
+        // The failed invocation takes no snapshot, so the snapshot of the update stays the newest.
+        agent
+            .fail_after_write(&executor, "a.txt", "after the update")
+            .await?;
+        let update_index = executor
+            .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
+            .await?
+            .into_iter()
+            .find_map(|entry| {
+                matches!(entry.entry, PublicOplogEntry::PendingUpdate(_))
+                    .then_some(entry.oplog_index)
+            })
+            .ok_or_else(|| anyhow!("the oplog holds no pending update"))?;
+
+        for (latest, mode) in [
+            (false, FileReadMode::NewestSnapshot),
+            (true, FileReadMode::Latest),
+        ] {
+            let (source, bytes) = executor
+                .read_file(&agent.worker_id, "/replaced.txt", latest)
+                .await?;
+            assert_eq!(
+                (source, bytes.as_ref()),
+                (
+                    FileReadSource::Snapshot {
+                        index: update_index
+                    },
+                    b"foo\n".as_slice()
+                ),
+                "latest: {latest}"
+            );
+            assert_eq!(
+                crate::filesystem_inspection::read_head(
+                    &executor,
+                    &agent.worker_id,
+                    "/added.txt",
+                    mode
+                )
+                .await?,
+                FileReadHead::Absent,
+                "latest: {latest}"
+            );
+        }
+        assert_eq!(
+            executor.get_worker_metadata(&agent.worker_id).await?.status,
+            AgentStatus::Failed
+        );
         Ok(())
     })
     .await

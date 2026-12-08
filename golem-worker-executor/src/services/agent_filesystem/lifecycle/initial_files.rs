@@ -375,7 +375,7 @@ pub(super) async fn install<'a, Adapter: SandboxFilesystemAdapter>(
 /// Refuses `steps` that seed a file under another file that they seed: the file at the upper path
 /// leaves no directory for the file under it. The plan decides each path against the tree before
 /// the install, so it cannot see this case. The error names the first such path in path order.
-pub(super) fn refuse_nested_seeds(steps: &[Step<'_>]) -> Result<(), Error> {
+fn refuse_nested_seeds(steps: &[Step<'_>]) -> Result<(), Error> {
     let seeded = steps
         .iter()
         .filter_map(|step| match step {

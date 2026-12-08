@@ -296,33 +296,6 @@ impl RunningWorker {
             .map(|config| config.files.iter().cloned().collect())
             .unwrap_or_default())
     }
-    /// Gives the initial files that a start of the agent with the component `metadata` of its
-    /// replay revision installs.
-    pub(in crate::worker) fn start_initial_files<Ctx: WorkerCtx>(
-        parent: &Arc<Worker<Ctx>>,
-        metadata: &golem_service_base::model::component::Component,
-    ) -> Vec<golem_common::model::component::InitialAgentFile> {
-        parent
-            .parsed_agent_id
-            .as_ref()
-            .and_then(|agent_id| {
-                metadata
-                    .metadata
-                    .agent_type_provision_configs()
-                    .get(&agent_id.agent_type)
-            })
-            .map(|config| config.files.clone())
-            .unwrap_or_else(|| {
-                if matches!(
-                    parent.owner_context,
-                    ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor
-                ) {
-                    metadata.metadata.component_provision_config().files.clone()
-                } else {
-                    Vec::new()
-                }
-            })
-    }
     /// What a start does with the failure `error` of a start from `role` with the pending update
     /// `head`, as [`start_outcome::decide`] decides.
     pub(in crate::worker) fn start_action<Ctx: WorkerCtx>(
@@ -805,7 +778,30 @@ impl RunningWorker {
         };
 
         let filesystems = parent.active_agents().agent_filesystems();
-        let initial_files = Self::start_initial_files(&parent, &component_metadata_for_replay);
+        let initial_files = parent
+            .parsed_agent_id
+            .as_ref()
+            .and_then(|agent_id| {
+                component_metadata_for_replay
+                    .metadata
+                    .agent_type_provision_configs()
+                    .get(&agent_id.agent_type)
+            })
+            .map(|config| config.files.clone())
+            .unwrap_or_else(|| {
+                if matches!(
+                    parent.owner_context,
+                    ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor
+                ) {
+                    component_metadata_for_replay
+                        .metadata
+                        .component_provision_config()
+                        .files
+                        .clone()
+                } else {
+                    Vec::new()
+                }
+            });
         let limits = filesystems
             .resolved_limits(parent.resource_entry.max_disk_space_limit())
             .map_err(|error| CreateWorkerInstanceError::Failed {

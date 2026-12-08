@@ -242,7 +242,8 @@ impl AgentFilesystems {
     pub(crate) async fn read_snapshot_file(
         &self,
         environment_id: golem_common::model::environment::EnvironmentId,
-        snapshot: StartSnapshot<'_, impl RestoreFile>,
+        snapshot: &impl RestoreFile,
+        source: golem_common::model::filesystem::FileReadSource,
         path: &str,
         selection: golem_common::model::filesystem::FileByteSelection,
     ) -> Result<golem_service_base::model::FileReadResponse, SnapshotReadFailure> {
@@ -255,6 +256,7 @@ impl AgentFilesystems {
             &self.file_loader,
             environment_id,
             snapshot,
+            source,
             path,
             selection,
         )
