@@ -8,6 +8,7 @@ mod selection;
 mod settling;
 
 pub(super) use commit::is_auto_skippable_hint;
+pub(super) use metadata::recovery_metadata_floor;
 use reads::is_active_stream_observation;
 use retained::{custom_subtree_entry_is_drainable, host_internal_calls_are_replay_inert};
 pub(super) use selection::{

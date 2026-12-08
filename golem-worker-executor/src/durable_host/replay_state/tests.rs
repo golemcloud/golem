@@ -16559,6 +16559,97 @@ fn anchored_start(anchor: u64, ordinal: u64) -> OplogEntry {
     entry
 }
 
+#[test]
+async fn stopped_settlement_requires_terminals_of_the_exact_recorded_owner() {
+    let (replay, oplog) = replay_state_and_oplog_over(vec![
+        OplogEntry::RecoverySucceeded {
+            timestamp: Timestamp::now_utc(),
+        },
+        invocation_started(unpinned_wallet_pin()),
+        custom_start("scope", 1, None, 0),
+        invocation_started_for(other_invocation_id(), unpinned_wallet_pin()),
+        anchored_start(4, 0),
+        custom_end(3, 1),
+        observational_start_now(3, None),
+    ])
+    .await;
+    let anchor = OplogIndex::from_u64(2);
+    assert!(
+        replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap(),
+        "a terminal on a custom scope does not end a call observationally owned by it"
+    );
+
+    oplog.add(custom_end(7, 0)).await.unwrap();
+    assert!(
+        !replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap(),
+        "the sibling's still-open call must not hold this invocation"
+    );
+    assert!(
+        replay
+            .has_open_calls_of(OplogIndex::from_u64(4), other_invocation_id())
+            .await
+            .unwrap()
+    );
+
+    oplog.add(owned_start_now(7)).await.unwrap();
+    assert!(
+        replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap(),
+        "new buffered work keeps its historical parent's owner"
+    );
+    oplog.add(cancelled_for(9)).await.unwrap();
+    assert!(
+        !replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap()
+    );
+    assert!(
+        replay
+            .has_open_calls_of(anchor, other_invocation_id())
+            .await
+            .unwrap(),
+        "an anchor with the wrong invocation id is not a proof"
+    );
+
+    *oplog.fail_next_read_at.lock().unwrap() = Some(OplogIndex::INITIAL);
+    assert!(
+        replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .is_err(),
+        "a storage read failure is not evidence of completion"
+    );
+}
+
+#[test]
+async fn stopped_settlement_fails_closed_on_an_unknown_owner() {
+    let replay = replay_state_over(vec![
+        OplogEntry::RecoverySucceeded {
+            timestamp: Timestamp::now_utc(),
+        },
+        invocation_started(unpinned_wallet_pin()),
+        owned_start_now(1),
+        custom_end(3, 0),
+    ])
+    .await;
+    assert!(
+        replay
+            .has_open_calls_of(OplogIndex::from_u64(2), replayed_invocation_id())
+            .await
+            .unwrap(),
+        "a terminal does not make an unresolved owner safe"
+    );
+}
+
 fn anchored_claim(anchor: u64, ordinal: u64) -> StartClaim {
     StartClaim::unowned(
         &HostFunctionName::MonotonicClockNow,

@@ -5,6 +5,7 @@ use golem_worker_executor::worker::Worker;
 use golem_worker_executor::workerctx::WorkerCtx;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 /// Test conveniences over the existing execution and lifecycle APIs.
 pub trait WorkerObservations {
@@ -15,6 +16,9 @@ pub trait WorkerObservations {
     fn await_interrupt_for_test(&self) -> Pin<Box<dyn Future<Output = InterruptKind> + Send>>;
     fn raw_interrupt_for_test(&self) -> tokio::sync::broadcast::Receiver<InterruptKind>;
     fn retained_cleanup_for_test(
+        &self,
+    ) -> impl Future<Output = Result<(), WorkerExecutorError>> + Send;
+    fn wait_for_stopped_cleanup_for_test(
         &self,
     ) -> impl Future<Output = Result<(), WorkerExecutorError>> + Send;
     fn join_accepted_stops_for_test(
@@ -35,6 +39,23 @@ impl<Ctx: WorkerCtx> WorkerObservations for Worker<Ctx> {
 
     async fn retained_cleanup_for_test(&self) -> Result<(), WorkerExecutorError> {
         self.wait_for_unload_cleanup().await
+    }
+
+    async fn wait_for_stopped_cleanup_for_test(&self) -> Result<(), WorkerExecutorError> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match self.retained_cleanup_for_test().await {
+                    Err(WorkerExecutorError::Runtime { details })
+                        if details == "worker runtime has not stopped before cleanup wait" =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    result => return result,
+                }
+            }
+        })
+        .await
+        .map_err(|_| WorkerExecutorError::runtime("timed out waiting for stopped worker cleanup"))?
     }
 
     async fn join_accepted_stops_for_test(&self) -> Result<(), WorkerExecutorError> {

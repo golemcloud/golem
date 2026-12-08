@@ -163,9 +163,15 @@ stays inline.
   `background_failure`; RPC callers get the plain result. A recorded method failure stays
   `failed`, and a later `AgentInvocationSettled` of the invocation keeps `background-failed`. A rejection
   trap (`PermissionDenied`, `InvalidRequest`) after the result is an ordinary trap of the agent.
-  A stop or capacity failure that lands before `AgentInvocationSettled` stops the agent even when
-  no background work is left: a durable agent reconstructs to write `Settled`, and an ephemeral
-  agent fails (`EphemeralCannotSuspend`) while keeping the recorded result.
+  A pending interrupt, restart or suspension can settle an already-recorded live result without
+  driving the Store only when its own work ended, all its durable calls ended, no tool child is
+  registered (including provisional children), and its stream session is absent or finished.
+  Uncertain proof and unfinished sessions take ordinary reconstruction or ephemeral fail-stop.
+  Never infer natural completion from task-group retirement after a poisoned Store drive.
+  Commit the settlement before honoring the stop, without selecting new work or running the
+  serial idle gate. A completed ephemeral method archives normally. A completed ephemeral
+  constructor keeps its result, but discarding its Store fails the pending method through the
+  ordinary fail-stop path; it must not leave an executable owner for warm resume.
 - **Session failure** is decided in `on_invocation_failure` after all trap conversions. Durable suspend and restart leave the session open, including failures while recording completion. Ephemeral suspend and restart become invocation errors; session observers read the recorded failure. A user interrupt finishes with its interrupt kind. Jump and shard loss write no session terminal. Retry teardown passes no session.
 - **A trap stops every running invocation.** On an agent that is not serial, a trap stops every
   invocation in flight and all background work, and the retry policy applies to the agent: each

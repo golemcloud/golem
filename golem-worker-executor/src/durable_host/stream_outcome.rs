@@ -214,6 +214,10 @@ pub struct InvocationStreams {
 }
 
 impl InvocationStreams {
+    pub(crate) fn outputs_idle(&self) -> bool {
+        self.outputs.upgrade().is_none_or(|tasks| tasks.is_idle())
+    }
+
     /// Keeps `agent_level`'s producers, those of agent-level work, when the state of a closed
     /// invocation becomes the agent-level state: they keep their projections' trap channel, and
     /// the closed invocation's producers that did not settle join them.

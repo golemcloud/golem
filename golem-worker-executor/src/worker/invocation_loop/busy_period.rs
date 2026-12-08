@@ -207,6 +207,14 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         self.after_external_invocation(outcome, true).await
     }
 
+    pub(super) async fn stop_busy_period_without_driving(&mut self) -> CommandOutcome {
+        let invocation = self.busy.invocations.remove(0);
+        let mut store = self.store.lock().await;
+        self.invocation(&mut store)
+            .stop_busy_invocation_without_driving(invocation)
+            .await
+    }
+
     fn invocation<'s>(&'s self, store: &'s mut PrimaryStore<Ctx>) -> Invocation<'s, Ctx> {
         Invocation {
             owned_agent_id: self.owned_agent_id.clone(),

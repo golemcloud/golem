@@ -666,6 +666,12 @@ impl Invocations {
         }
     }
 
+    /// Restores the loop's saved focus after inspecting another entry. The saved invocation
+    /// may already be closed; restoring it must keep its folded agent-level fallback.
+    pub(super) fn restore_focus(&mut self, key: InvocationKey) {
+        self.loop_key = key;
+    }
+
     /// Makes the agent-level entry the one the loop acts on. Replay focuses it before it
     /// installs the scope card and opens the replay anchor of an invocation that begins while
     /// other invocations are in flight, so that their entries keep their own scope card and
@@ -814,6 +820,35 @@ mod tests {
 
     fn invocation() -> InvocationKey {
         InvocationKey::Invocation(InvocationId(uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn inspecting_another_invocation_restores_open_agent_level_and_closed_focus() {
+        for previous_kind in 0..3 {
+            let mut invocations = Invocations::default();
+            let previous = invocation();
+            let candidate = invocation();
+            invocations.begin(previous);
+            invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(3);
+            invocations.set_in_flight(previous, true);
+            invocations.begin(candidate);
+            invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(7);
+            invocations.focus(previous);
+            match previous_kind {
+                0 => {}
+                1 => invocations.focus_agent_level(),
+                _ => invocations.close(previous),
+            }
+            let saved = invocations.loop_key();
+            let fallback = invocations.get(None).retry_point;
+            invocations.focus(candidate);
+            assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(7));
+            invocations.restore_focus(saved);
+            assert_eq!(invocations.loop_key(), saved);
+            assert_eq!(invocations.get(None).retry_point, fallback);
+            assert_eq!(invocations.is_open(previous), previous_kind != 2);
+            assert!(invocations.is_open(candidate));
+        }
     }
 
     #[test]

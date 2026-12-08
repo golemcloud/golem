@@ -531,6 +531,30 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.finish_durable_streaming_session(idempotency_key, Err((cause, details)))
             .await
     }
+    /// A finished session closed every input, including nested mappings. An unfinished session
+    /// still needs ordinary protocol finalization, which may require driving the Store.
+    pub(crate) async fn stream_inputs_ended(
+        &self,
+        invocation: &InvocationId,
+    ) -> Result<bool, WorkerExecutorError> {
+        let status = self.try_get_repaired_status().await?;
+        let Some(session) = self
+            .worker_service()
+            .lookup_durable_stream_session(
+                &self.owned_agent_id,
+                self.agent_mode(),
+                self.initial_worker_metadata.fingerprint,
+                &status,
+                invocation,
+            )
+            .await
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
+        else {
+            return Ok(true);
+        };
+        Ok(session.finished.is_some())
+    }
+
     /// Records a successful terminal for the invocation's durable stream session.
     pub async fn complete_durable_streaming_session(
         &self,

@@ -839,20 +839,13 @@ impl DeadlineSelection {
             if self.success_first { 2 } else { 1 }
         );
         if self.success_first {
-            // The success is recorded at the export's return, so the late stop lands in the
-            // drain of the invocation's background work. A durable agent suspends; an ephemeral
-            // agent cannot suspend, so the stop fails the agent. Neither failure names the
-            // invocation or replaces its recorded result, and the drain does not settle.
-            if self.durable {
-                assert!(
-                    errors.is_empty(),
-                    "late monthly stop overwrote success: {errors:?}"
-                );
-            } else {
-                assert!(
-                    matches!(errors.as_slice(), [AgentError::EphemeralCannotSuspend(_)]),
-                    "late monthly stop must fail only the ephemeral agent: {errors:?}"
-                );
+            // The returned method has no remaining work. Its settlement needs no guest
+            // instruction, so the monthly stop must not turn its success into a failure.
+            assert!(
+                errors.is_empty(),
+                "late monthly stop overwrote completed work: {errors:?}"
+            );
+            if !self.durable {
                 assert_eq!(suspends, 0);
             }
             let entries = &history.entries;
@@ -883,11 +876,11 @@ impl DeadlineSelection {
                 "the method's success is recorded at its export's return"
             );
             assert!(
-                !entries.values().any(|entry| matches!(
+                entries.values().any(|entry| matches!(
                     entry,
                     OplogEntry::AgentInvocationSettled { invocation_id, .. } if invocation_id == method
                 )),
-                "the stopped drain does not settle"
+                "completed work settles without reconstructing the stopped Store"
             );
             let result = (&mut self.invocation)
                 .await??

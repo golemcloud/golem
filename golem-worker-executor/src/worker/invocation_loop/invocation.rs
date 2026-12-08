@@ -4,8 +4,8 @@ use crate::durable_host::durability::DurabilityHost;
 use crate::worker::MethodFailureSettlementError;
 use crate::worker::invocation::{
     GuestCallSettlementError, InFlightInvocation, OverlappingStart, ReturnRecorded, ReturnRecorder,
-    Stepped, Waited, record_invocation_outcome, record_result_at_return,
-    start_overlapping_invocation,
+    Stepped, Waited, is_fenced_or_recovery_failure, record_invocation_outcome,
+    record_result_at_return, start_overlapping_invocation,
 };
 use golem_common::model::{InvocationId, InvocationOwner, OwnedInvocationId};
 use std::future::Future;
@@ -21,6 +21,8 @@ enum LoopRecorded {
     },
     /// The recording of the result at the export's return, which may have failed.
     Recorded(ReturnRecorded),
+    /// The result and settlement committed without driving the stopped Store.
+    SettledBeforeStop,
 }
 
 /// Records a live result at the export's return, unless a pending interrupt claims the
@@ -28,12 +30,23 @@ enum LoopRecorded {
 struct LoopRecorder<Ctx: WorkerCtx> {
     parent: Arc<Worker<Ctx>>,
     uses_streams: bool,
+    recovered: bool,
     outcome: Option<LoopRecorded>,
 }
 
 impl<Ctx: WorkerCtx> ReturnRecorder<Ctx> for LoopRecorder<Ctx> {
     fn uses_streams(&self) -> bool {
         self.uses_streams
+    }
+
+    fn supports_stopped_settlement(&self) -> bool {
+        !self.recovered && self.outcome.as_ref().is_some_and(|outcome| {
+            matches!(outcome, LoopRecorded::Recorded(recorded) if recorded.is_recorded())
+        })
+    }
+
+    fn settled_before_stop(&mut self) {
+        self.outcome = Some(LoopRecorded::SettledBeforeStop);
     }
 
     fn record<'a>(
@@ -159,6 +172,7 @@ impl<Ctx: WorkerCtx> BusyInvocation<Ctx> {
             recorder: LoopRecorder {
                 parent,
                 uses_streams,
+                recovered: true,
                 outcome: recorded.map(LoopRecorded::Recorded),
             },
             span_ids,
@@ -484,6 +498,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         let mut recorder = LoopRecorder {
             parent: self.parent.clone(),
             uses_streams: self.uses_streams,
+            recovered: false,
             outcome: None,
         };
         let result = self
@@ -626,6 +641,58 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         .await
     }
 
+    /// Classifies an unfinished sibling only after disposing Store-owned futures and locks.
+    /// Its execution entry stays in flight so overlapping failure bookkeeping includes it.
+    pub(super) async fn stop_busy_invocation_without_driving(
+        &mut self,
+        invocation: BusyInvocation<Ctx>,
+    ) -> CommandOutcome {
+        self.uses_streams = invocation.recorder.uses_streams;
+        self.store
+            .data_mut()
+            .durable_ctx_mut()
+            .focus_invocation(invocation.key());
+        let interrupt_kind = self.store.data().check_interrupt();
+        let result = match self.store.data().durable_ctx().schema_output_failure() {
+            _ if matches!(interrupt_kind, Some(InterruptKind::ShardLost)) => {
+                Ok(InvokeResult::Interrupted {
+                    consumed_fuel: 0,
+                    interrupt_kind: InterruptKind::ShardLost,
+                })
+            }
+            Ok(Some(error)) | Err(error) => Err(error),
+            Ok(None) => match interrupt_kind {
+                Some(interrupt_kind) => Ok(InvokeResult::Interrupted {
+                    consumed_fuel: 0,
+                    interrupt_kind,
+                }),
+                None => Err(WorkerExecutorError::recovery_required(
+                    "stopped busy period lost its interrupt",
+                )),
+            },
+        };
+        self.store
+            .data()
+            .durable_ctx()
+            .begin_stream_runtime_teardown();
+        self.store.dispose();
+        self.store
+            .data_mut()
+            .durable_ctx_mut()
+            .dispose_trapped_guest_resources();
+        let outcome = self
+            .agent_invocation_failed(
+                &invocation.display_name,
+                &invocation.idempotency_key,
+                result,
+            )
+            .await;
+        match self.remove_spans(invocation.span_ids) {
+            Ok(()) => outcome,
+            Err(error) => self.invocation_failure_recovery(&error),
+        }
+    }
+
     /// Removes the resident context of the spans of an ended invocation. Invocation-owned spans
     /// are closed by `AgentInvocationFinished` in the oplog processor, so this records no
     /// transition.
@@ -648,6 +715,39 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
     ) -> CommandOutcome {
         let invocation_idempotency_key = *invocation_idempotency_key;
         match (recorded, result) {
+            (
+                Some(LoopRecorded::SettledBeforeStop),
+                Ok(InvokeResult::Succeeded { .. } | InvokeResult::MethodFailed { .. }),
+            ) => {
+                if self.parent.agent_mode() == AgentMode::Ephemeral
+                    && kind == AgentInvocationKind::AgentInitialization
+                {
+                    // Construction already used the ephemeral Store. Preserve its result,
+                    // but fail the pending method rather than reconstructing executable state.
+                    let interrupt_kind = self
+                        .store
+                        .data()
+                        .check_interrupt()
+                        .expect("stopped settlement retains its lifecycle stop");
+                    return self
+                        .agent_invocation_failed(
+                            &display_name,
+                            &invocation_idempotency_key,
+                            Ok(InvokeResult::Interrupted {
+                                consumed_fuel: 0,
+                                interrupt_kind,
+                            }),
+                        )
+                        .await;
+                }
+                CommandOutcome::BreakAfterSettlement {
+                    cleanup_ephemeral: should_cleanup_terminal_ephemeral_invocation(
+                        self.parent.agent_mode(),
+                        self.store.data().component_metadata().metadata.is_agent(),
+                        kind,
+                    ),
+                }
+            }
             (
                 Some(LoopRecorded::Interrupted {
                     consumed_fuel,
@@ -1175,7 +1275,9 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         result: Result<InvokeResult, WorkerExecutorError>,
     ) -> CommandOutcome {
         let mut result = result;
-        if let Ok(Some(error)) = self.store.data().durable_ctx().schema_output_failure() {
+        if !is_fenced_or_recovery_failure(&result)
+            && let Ok(Some(error)) = self.store.data().durable_ctx().schema_output_failure()
+        {
             result = Err(error);
         }
         if let Ok(InvokeResult::Failed {
@@ -1226,7 +1328,19 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .store
             .data()
             .durable_ctx()
-            .selected_tool_owner_failure();
+            .selected_tool_owner_failure()
+            .filter(|failure| {
+                // An ordinary stop closes admission, but cannot authorize writes after a
+                // later fence or turn failed settlement storage into a lifecycle outcome.
+                !matches!(
+                    failure,
+                    OwnerFailureWinner::Lifecycle(
+                        InterruptKind::Interrupt(_)
+                            | InterruptKind::Restart
+                            | InterruptKind::Suspend(_)
+                    )
+                ) || !is_fenced_or_recovery_failure(&result)
+            });
         debug!(
             owner_id = %self.parent.owned_agent_id(),
             owner_failure = ?owner_failure,

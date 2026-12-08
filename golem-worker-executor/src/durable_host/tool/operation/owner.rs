@@ -445,17 +445,19 @@ impl OwnerToolOperations {
         }
     }
 
+    pub(crate) fn has_children(&self, parent: &OwnerInvocationId) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .operations
+            .values()
+            .any(|operation| &operation.context.parent == parent)
+    }
+
     pub(crate) async fn wait_parent_settled(&self, parent: &OwnerInvocationId) {
         loop {
             let changed = self.changed.notified();
-            if !self
-                .state
-                .lock()
-                .unwrap()
-                .operations
-                .values()
-                .any(|operation| &operation.context.parent == parent)
-            {
+            if !self.has_children(parent) {
                 return;
             }
             changed.await;

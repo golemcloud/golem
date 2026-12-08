@@ -1046,7 +1046,8 @@ async fn a_restart_after_the_background_work_ended_repeats_nothing(
 /// keeps the recorded success, the method does not run again, and the retry policy decides what
 /// happens to the agent. A Rust panic is permanent, so the agent fails, and the invocation becomes
 /// `background-failed`. While the background work waits, the invocation is `completed` and a
-/// cancel leaves it unchanged. The release comes only after a restart, so the trap and the
+/// cancel request leaves its result unchanged: the background task does not cooperate with it.
+/// The release comes only after a restart, so the trap and the
 /// give-up happen in the reconstructed drain. A same-key retry then returns the recorded result
 /// with the background failure, before and after another reconstruction, and a fresh key is
 /// refused.
@@ -1087,13 +1088,29 @@ async fn a_trap_after_the_result_keeps_the_result(
     assert_eq!(started.len(), 1, "the method runs once");
     let invocation = started[0];
 
-    // The draining invocation is complete: a cancel finds nothing pending.
     assert!(
-        !executor
+        executor
             .cancel_invocation(&agents.worker_id, &invocation)
             .await?,
-        "a cancel of the draining invocation finds nothing pending"
+        "background work can still receive a cancellation request after the result"
     );
+    let oplog = executor
+        .get_oplog(&agents.worker_id, OplogIndex::INITIAL)
+        .await?;
+    let finished = finished_of(&oplog, &invocation).expect("the result is recorded");
+    let requested = oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::InvocationCancelRequested(params)
+                if params.invocation_id == invocation =>
+            {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(requested.len(), 1);
+    assert!(requested[0] > finished);
     let draining = executor
         .get_invocation(&agents.worker_id.agent_id, environment_id, invocation)
         .await?
@@ -1101,7 +1118,7 @@ async fn a_trap_after_the_result_keeps_the_result(
         .expect("the draining invocation");
     assert_eq!(state_of(&draining), InvocationLifecycleState::Completed);
 
-    let executor = executor.restart(Teardown::Drop).await?;
+    let executor = executor.restart(Teardown::Release).await?;
     agents.complete(&executor, &release).await?;
     executor
         .wait_for_status(&agents.worker_id, AgentStatus::Failed, SETTLE_TIMEOUT)

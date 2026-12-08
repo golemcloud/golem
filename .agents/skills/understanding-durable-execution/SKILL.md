@@ -438,7 +438,8 @@ Constructor-only replay covers restarts before the accepted invocation ran. An e
 never reconstructs in process once its Store has run: `on_invocation_failure` turns traps that
 would restart it into terminal failures and notifies the caller. Any other `Immediate`, `Delayed`,
 or `ReacquirePermits` decision reaching the outer loop becomes a terminal interruption plus archive,
-without replacing an already published outcome. An active `Suspend` also becomes a terminal
+without replacing an already published outcome. Unless the invocation qualifies for stopped
+settlement, an active `Suspend` also becomes a terminal
 `EphemeralCannotSuspend` failure after interrupt acknowledgement and monthly-exhaustion conversion,
 so a lowered memory limit or failed monthly monitor cannot leave a method suffix for constructor-only
 replay. Monthly capacity exhaustion retains its specific monthly error, and a monthly-policy outage
@@ -3345,6 +3346,22 @@ during the drain stops the agent; resuming it reconstructs the same way. An inte
 running drain and on the delayed-retry path alike. The authority of the invocation ends at the
 return (see the authority bullet in "Invocation attribution and per-invocation state");
 `invocation-id()` stays the method's.
+
+A pending interrupt, restart or suspension can write `AgentInvocationSettled` without another
+Store drive for a live result recorded in this run. All four proofs are required: its guest and
+store work ended naturally; every durable `Start` attributed to its exact invocation anchor has
+an `End` or `Cancelled`; no accepted or provisional tool child remains; and its stream session
+is absent or already finished. The call proof includes buffered entries and historical custom
+and observational ownership. Unknown ownership, storage errors and unfinished sessions are not
+completion. Recovered invocations take the ordinary replay path. A poisoned driver's task-group
+retirement is not evidence that guest work ended naturally. After cleanup awaits, recheck schema
+output failure, owner failure and the current stop before appending. Commit before honoring the
+stop; do not drive the serial idle gate or return to selection. Unfinished siblings keep ordinary
+failure and reconstruction handling after physical Store disposal. A completed ephemeral method
+archives without an `EphemeralCannotSuspend` error. A completed ephemeral constructor keeps its
+result, but discarding its Store fails the pending method through the ordinary fail-stop path;
+it cannot leave an executable owner for warm resume. The post-return capacity check is absent: the zeroed epoch deadline enforces
+capacity at the next guest instruction, not while recording completed work.
 
 Tests: `tests/background_work.rs` (`the_result_arrives_before_the_background_work_ends`, the
 restart rows `a_restart_*`, `a_trap_after_the_result_keeps_the_result`,

@@ -199,6 +199,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state.focus_invocation(invocation);
     }
 
+    pub(crate) fn restore_invocation_focus(&mut self, invocation: attribution::InvocationKey) {
+        self.state.invocations.restore_focus(invocation);
+    }
+
     /// Makes the agent-level entry the one the invocation loop acts on, before replay begins an
     /// invocation while other invocations are in flight.
     pub fn focus_agent_level(&mut self) {
@@ -297,6 +301,49 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         })
     }
 
+    pub(crate) fn stopped_settlement_failure(&self) -> Option<tool::operation::OwnerFailureWinner> {
+        self.selected_tool_owner_failure().filter(|failure| {
+            !matches!(
+                failure,
+                tool::operation::OwnerFailureWinner::Lifecycle(
+                    InterruptKind::Interrupt(_)
+                        | InterruptKind::Restart
+                        | InterruptKind::Suspend(_)
+                )
+            )
+        })
+    }
+
+    /// Whether settlement needs no dropped-call, replay or producer-disposal work. In a stopped
+    /// Store these obligations must be left to reconstruction, never driven to establish proof.
+    pub(crate) fn stopped_settlement_ready(&self) -> bool {
+        self.state.is_live()
+            && matches!(self.state.store_replay_state, StoreReplayState::Primary)
+            && !self.has_open_custom_durability_state(self.invocation_key())
+            && !self.state.replay_state.has_unclaimed_retained_starts()
+            && self.state.dropped_call_event_backlog.is_empty()
+            && self.state.dropped_call_events.1.is_empty()
+            && self
+                .producer_disposal_tasks
+                .as_ref()
+                .is_none_or(|tasks| tasks.is_idle())
+            && self.state.invocation_state().streams().outputs_idle()
+    }
+
+    pub(crate) async fn stopped_invocation_calls_ended(&self) -> Result<bool, WorkerExecutorError> {
+        let Some(anchor) = self.invocation_anchor() else {
+            return Ok(false);
+        };
+        let Some(invocation) = self.state.get_current_idempotency_key() else {
+            return Ok(false);
+        };
+        Ok(!self
+            .state
+            .replay_state
+            .has_open_calls_of(anchor, invocation)
+            .await?)
+    }
+
     /// Ends an invocation whose result was recorded at the export's return, after its
     /// background work drained, with `consumed_fuel` the fuel of the drain. `walked` is where
     /// the [`SettlementWalk`] of a replayed invocation found its end.
@@ -312,6 +359,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         &mut self,
         consumed_fuel: u64,
         walked: Option<replay_state::SettledAt>,
+        stopped: bool,
     ) -> Result<(), WorkerExecutorError> {
         let invocation_id = self.state.get_current_idempotency_key().ok_or_else(|| {
             WorkerExecutorError::runtime("agent invocation settled without a current invocation")
@@ -345,6 +393,27 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .replay_state
                 .release_retained_starts_at_live_invocation_end(self.invocation_anchor())
                 .await?;
+        }
+        if stopped {
+            let kind = self.check_interrupt();
+            if !self.is_interrupting()
+                || self.stopped_settlement_failure().is_some()
+                || !matches!(
+                    kind,
+                    Some(
+                        InterruptKind::Interrupt(_)
+                            | InterruptKind::Restart
+                            | InterruptKind::Suspend(_)
+                    )
+                )
+            {
+                return Err(WorkerExecutorError::Interrupted {
+                    kind: kind.unwrap_or(InterruptKind::Restart),
+                });
+            }
+            if let Some(error) = self.schema_output_failure()? {
+                return Err(error);
+            }
         }
         // A marker reserved before this point precedes the settlement; none follows it.
         if let Some(delivery) = self
