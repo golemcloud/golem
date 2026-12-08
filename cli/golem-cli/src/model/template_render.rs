@@ -24,16 +24,6 @@ where
     Self: Sized,
 {
     fn render(&self, env: &Environment, ctx: &C) -> Result<Self, Error>;
-
-    fn render_or_clone(&self, env: &Environment, ctx: Option<&C>) -> Result<Self, Error>
-    where
-        Self: Clone,
-    {
-        match ctx {
-            Some(ctx) => self.render(env, ctx),
-            None => Ok(self.clone()),
-        }
-    }
 }
 
 impl<C: Serialize> TemplateRender<C> for String {

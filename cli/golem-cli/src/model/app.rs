@@ -2690,8 +2690,7 @@ impl Layer for ComponentLayer {
         for (input, preset) in property_layers_to_apply {
             let properties = &input.properties;
             let template_env = ctx.template_env();
-            let template_ctx = self.id.is_template().then(|| ctx.template_context());
-            let template_ctx = template_ctx.as_ref();
+            let template_ctx = &ctx.template_context();
 
             if let (Some(current), Some(declared)) = (
                 value.guest_language.value(),
@@ -2726,7 +2725,7 @@ impl Layer for ComponentLayer {
                 properties
                     .component_wasm
                     .value()
-                    .render_or_clone(template_env, template_ctx)
+                    .render(template_env, template_ctx)
                     .map_err(|err| format!("Failed to render componentWasm: {}", err))?,
             );
 
@@ -2738,7 +2737,7 @@ impl Layer for ComponentLayer {
                     properties
                         .dependency_agents
                         .value()
-                        .render_or_clone(template_env, template_ctx)
+                        .render(template_env, template_ctx)
                         .map_err(|err| format!("Failed to render dependencies: {}", err))?,
                 ),
             );
@@ -2751,7 +2750,7 @@ impl Layer for ComponentLayer {
                     properties
                         .dependency_tools
                         .value()
-                        .render_or_clone(template_env, template_ctx)
+                        .render(template_env, template_ctx)
                         .map_err(|err| format!("Failed to render dependencies: {}", err))?,
                 ),
             );
@@ -2764,7 +2763,7 @@ impl Layer for ComponentLayer {
                     properties
                         .build
                         .value()
-                        .render_or_clone(template_env, template_ctx)
+                        .render(template_env, template_ctx)
                         .map_err(|err| format!("Failed to render build: {}", err))?,
                 ),
             );
@@ -2777,7 +2776,7 @@ impl Layer for ComponentLayer {
                     properties
                         .custom_commands
                         .value()
-                        .render_or_clone(template_env, template_ctx)
+                        .render(template_env, template_ctx)
                         .map_err(|err| format!("Failed to render customCommands: {}", err))?,
                 ),
             );
@@ -2790,7 +2789,7 @@ impl Layer for ComponentLayer {
                     properties
                         .clean
                         .value()
-                        .render_or_clone(template_env, template_ctx)
+                        .render(template_env, template_ctx)
                         .map_err(|err| format!("Failed to render clean: {}", err))?,
                 ),
             );
@@ -7340,6 +7339,50 @@ mod test {
         let component = app.component(&component_name);
 
         assert_eq!(component.wasm(), app_tmp_dir.path().join("a.wasm"));
+    }
+
+    #[test]
+    fn test_component_layers_render_template_variables() {
+        let source = indoc! { r#"
+            app: hello-app
+
+            environments:
+              local:
+                server: local
+                componentPresets: release
+
+            components:
+              app:main:
+                dir: main
+                customCommands:
+                  copy:
+                    - command: cp "{{ golemTempDir }}/{{ componentName | to_snake_case }}.wasm" "{{ appRootDir }}/out.wasm"
+                presets:
+                  release:
+                    componentWasm: "{{ componentDir }}/release.wasm"
+                    customCommands:
+                      stage:
+                        - command: cp release.wasm "{{ componentName | to_kebab_case }}.wasm"
+        "# };
+
+        let (app, app_tmp_dir) = load_app_for_env(source, "local", &["release"]);
+
+        let component_name = parse_component_name("app:main");
+        let component = app.component(&component_name);
+        let app_root = fs::path_to_str(app.app_root_dir()).unwrap();
+
+        assert_eq!(
+            component.custom_commands()["copy"][0].command,
+            format!("cp \"{app_root}/golem-temp/app_main.wasm\" \"{app_root}/out.wasm\"")
+        );
+        assert_eq!(
+            component.custom_commands()["stage"][0].command,
+            "cp release.wasm \"app-main.wasm\""
+        );
+        assert_eq!(
+            component.wasm(),
+            app_tmp_dir.path().join("main").join("release.wasm")
+        );
     }
 
     #[test]
