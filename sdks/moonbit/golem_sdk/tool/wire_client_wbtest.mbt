@@ -89,6 +89,11 @@ test "wire structural tool errors map to remote tool errors" {
     (_, _) => None,
   )
   assert_true(internal is Rpc(RemoteInternal("internal")))
+  let cancelled : ToolError[NoToolError] = map_wire_rpc_error(
+    @types.RemoteToolError(@types.ToolError::Cancelled),
+    (_, _) => None,
+  )
+  assert_true(cancelled is Rpc(Cancelled))
 }
 
 ///|

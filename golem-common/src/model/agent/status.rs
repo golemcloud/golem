@@ -1032,10 +1032,10 @@ pub struct AgentStatusRecord {
     /// A registration recorded after a result position that the invocation results still hold is
     /// not added: the waiter learns the result from its registration.
     pub rpc_waiters: HashMap<InvocationId, Vec<RpcWaiter>>,
-    /// The pending or running invocations with a recorded cancel request, with the
-    /// `InvocationCancelRequested` entry of their first request. An invocation leaves the map
-    /// when it is withdrawn, settles, or ends with a result that awaits no settlement.
-    pub cancel_requests: HashMap<InvocationId, OplogIndex>,
+    /// The first committed request of each invocation or entity body. An invocation leaves the
+    /// map when it is withdrawn, settles, or ends without settlement. An entity body leaves at
+    /// the terminal of its own Start, independently of its enclosing invocation.
+    pub cancel_requests: HashMap<InvocationCancelScope, OplogIndex>,
     /// The last invocation cancelled again while it was neither pending nor running. A rejection
     /// `Error` that follows it in a later fold does not replace its earlier cancellation.
     pub withdrawn_again: Option<InvocationId>,
@@ -1147,6 +1147,23 @@ impl Default for AgentStatusRecord {
             previous_usable_automatic_snapshot: None,
             invocations_since_snapshot: 0,
             agent_mode: AgentMode::Durable,
+        }
+    }
+}
+
+/// The invocation or entity body whose guest code can observe a cancel request. The invocation
+/// ID stays the enclosing invocation's ID; the entity Start distinguishes independent bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, BinaryCodec)]
+pub struct InvocationCancelScope {
+    pub invocation_id: InvocationId,
+    pub entity_parent_start_index: Option<OplogIndex>,
+}
+
+impl From<InvocationId> for InvocationCancelScope {
+    fn from(invocation_id: InvocationId) -> Self {
+        Self {
+            invocation_id,
+            entity_parent_start_index: None,
         }
     }
 }

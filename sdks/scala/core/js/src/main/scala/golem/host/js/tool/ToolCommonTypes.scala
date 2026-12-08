@@ -648,6 +648,7 @@ object JsToolError {
     JsShape.tagged[JsToolError]("constraint-violation", message)
   def invalidResult(message: String): JsToolError =
     JsShape.tagged[JsToolError]("invalid-result", message)
+  def cancelled: JsToolError = JsShape.tagOnly[JsToolError]("cancelled")
   def customError(name: String, payload: JsTypedSchemaValue): JsToolError =
     JsShape.tagged[JsToolError]("custom-error", js.Dynamic.literal("name" -> name, "payload" -> payload))
 }

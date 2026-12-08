@@ -452,10 +452,14 @@ impl DurableInputProducer {
                 if let Some(completion) = &mut self.completion {
                     completion.terminal(authored_by, terminal.clone(), event.offset, ordinal);
                 }
-                if let StreamTerminal::Failed(error) = &terminal
-                    && let Some(observer) = &self.producer_cancel
+                if let Some(observer) = &self.producer_cancel
+                    && let Some(error) = match &terminal {
+                        StreamTerminal::Failed(error) => Some(error.clone()),
+                        StreamTerminal::ConsumerCancelled { .. } => Some(StreamError::Cancelled),
+                        StreamTerminal::Finished => None,
+                    }
                 {
-                    let _ = observer.set(error.clone());
+                    let _ = observer.set(error);
                     return Ok(DurableInputEvent::Terminal {
                         authored_by,
                         terminal: StreamTerminal::Finished,

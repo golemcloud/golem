@@ -3292,13 +3292,15 @@ fn invocation_cancel_entries_are_hints_and_roundtrip() {
             OplogEntry::InvocationCancelRequested {
                 timestamp,
                 invocation_id,
+                entity_parent_start_index: Some(body),
             },
             PublicOplogEntry::InvocationCancelRequested(InvocationCancelRequestedParams {
                 timestamp,
                 invocation_id,
+                entity_parent_start_index: Some(body),
             }),
             "invocation-cancel-requested",
-            None,
+            Some(body),
         ),
         (
             OplogEntry::InvocationCancelDelivered {

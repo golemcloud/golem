@@ -4491,6 +4491,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         PublicOplogEntry::InvocationCancelRequested(InvocationCancelRequestedParams {
             timestamp: ts(),
             invocation_id: InvocationId(secret_uuid(111)),
+            entity_parent_start_index: Some(OplogIndex::from_u64(2)),
         }),
         PublicOplogEntry::InvocationCancelDelivered(InvocationCancelDeliveredParams {
             timestamp: ts(),

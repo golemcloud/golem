@@ -3348,6 +3348,7 @@ pub struct TestExecutorOverrides {
     pub resource_limits: Option<Arc<dyn ResourceLimits>>,
     pub native_tool_metadata: Option<golem_common::schema::tool::Tool>,
     pub native_replay_upgrade_probe: Option<Arc<NativeReplayUpgradeProbe>>,
+    pub native_cancellation_probe: Option<Arc<NativeCancellationProbe>>,
     /// Named retry policies that the executor's `EnvironmentStateService`
     /// should expose to running agents (mirrors `retryPolicyDefaults` in
     /// `golem.yaml`).  When `None`, an empty policy list is used.
@@ -4189,7 +4190,16 @@ pub struct NativeReplayUpgradeProbe {
     replay_gate_taken: std::sync::atomic::AtomicBool,
 }
 
-struct NativeTestToolImpl(Arc<AtomicUsize>, Option<Arc<NativeReplayUpgradeProbe>>);
+#[derive(Default)]
+pub struct NativeCancellationProbe {
+    pub observations: std::sync::Mutex<Vec<futures::future::BoxFuture<'static, ()>>>,
+}
+
+struct NativeTestToolImpl(
+    Arc<AtomicUsize>,
+    Option<Arc<NativeReplayUpgradeProbe>>,
+    Option<Arc<NativeCancellationProbe>>,
+);
 
 #[golem_native_tool::tool_implementation]
 impl NativeTestTool for NativeTestToolImpl {
@@ -4286,7 +4296,32 @@ impl NativeTestTool for NativeTestToolImpl {
             .map_err(|_| anyhow!("native effect counter did not reach {expected}"))?;
         }
 
+        if mode == "retain-cancel-wait" {
+            let probe = self
+                .2
+                .as_ref()
+                .expect("native cancellation probe configured");
+            let mut observation = Box::pin(async move { cancellation.cancelled().await });
+            tokio::select! {
+                biased;
+                _ = &mut observation => anyhow::bail!("unexpected cancellation"),
+                result = async {
+                    stdout.as_mut().expect("native stdout")
+                        .write(ctx, b"native:started".to_vec()).await
+                        .map_err(anyhow::Error::msg)?;
+                    let stdin = stdin.as_mut().expect("native stdin");
+                    while let Some(item) = stdin.read(ctx).await {
+                        item.map_err(anyhow::Error::msg)?;
+                    }
+                    anyhow::Ok(())
+                } => result?,
+            }
+            probe.observations.lock().unwrap().push(observation);
+            return Ok(());
+        }
+
         if mode == "wait-cancel" {
+            assert!(!cancellation.is_cancelled().await);
             if let Some(stdout) = &mut stdout {
                 stdout
                     .write(ctx, b"native:started".to_vec())
@@ -4300,6 +4335,7 @@ impl NativeTestTool for NativeTestToolImpl {
                     .map_err(anyhow::Error::msg)?;
             }
             cancellation.cancelled().await;
+            assert!(cancellation.is_cancelled().await);
             return Ok(());
         }
 
@@ -4348,7 +4384,7 @@ pub fn native_test_tool_metadata() -> golem_common::schema::tool::Tool {
 
 pub fn native_streaming_tool_metadata() -> golem_common::schema::tool::Tool {
     use golem_native_tool::NativeToolInvoker;
-    NativeTestToolImpl(Arc::new(AtomicUsize::new(0)), None)
+    NativeTestToolImpl(Arc::new(AtomicUsize::new(0)), None, None)
         .native_tool_invoker()
         .metadata()
 }
@@ -5205,6 +5241,7 @@ impl Bootstrap<TestWorkerCtx> for TestServerBootstrap {
             let native_test_tool = NativeTestToolImpl(
                 self.additional_test_deps.native_test_effects.clone(),
                 self.overrides.native_replay_upgrade_probe.clone(),
+                self.overrides.native_cancellation_probe.clone(),
             );
             registrations.push(NativeToolRegistration {
                 definition: golem_native_tool::NativeToolDefinition::new(

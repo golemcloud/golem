@@ -670,7 +670,8 @@ use crate::golem_agentic::golem::agent::invocation_context as invocation_context
 /// invocation fail instead.
 ///
 /// The signal is per invocation: it never sees the requests of other invocations of the agent.
-/// Outside an invocation and in the body of a tool, no request is ever seen. Do not keep a
+/// A tool body observes only its own request, not the enclosing invocation's. Outside an
+/// invocation, no request is ever seen. Do not keep a
 /// signal, or the context it came from, beyond its invocation: it would answer for that
 /// invocation.
 #[derive(Clone, Debug, Default)]
@@ -710,7 +711,7 @@ impl CancelSignal {
     /// first point after the request where all of the agent's guest code waits and no import
     /// holds it. Other guest tasks of the agent that keep running delay it.
     ///
-    /// It never resolves when no request arrives, outside an invocation, in the body of a tool,
+    /// It never resolves when no request arrives, outside an invocation,
     /// or when the invocation settles before the request reaches it. Race it with the work it
     /// should stop, for example with `futures::select`.
     pub async fn cancelled(&self) -> Cancelled {
@@ -807,7 +808,7 @@ pub struct MissingIsCancelled<E>(std::marker::PhantomData<E>);
 impl<E> MissingIsCancelled<E> {
     #[doc(hidden)]
     pub const REJECTED: () = panic!(
-        "The error type of this agent method implements From<Cancelled> but not IsCancelled. Implement golem_rust::agentic::IsCancelled for it, so that a cancel request ends the invocation as cancelled."
+        "The error type of this invocation implements From<Cancelled> but not IsCancelled. Implement golem_rust::agentic::IsCancelled for it, so that a cancel request ends the invocation as cancelled."
     );
 }
 

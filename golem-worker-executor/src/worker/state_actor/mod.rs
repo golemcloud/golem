@@ -386,6 +386,11 @@ enum StatusJob {
     RepairedStatus {
         done: oneshot::Sender<Result<Arc<AgentStatusRecord>, OplogRefusal>>,
     },
+    RequestEntityCancel {
+        scope: golem_common::model::InvocationCancelScope,
+        requests: Arc<super::cancel_requests::CancelRequests>,
+        done: oneshot::Sender<Result<(), WorkerExecutorError>>,
+    },
     /// Writes the confirmation record of a filesystem snapshot when the last automatic snapshot
     /// record still has the name. The check and the append run in this one job, so no other
     /// status job runs between them. The job holds the instance guard of its caller until it
@@ -801,8 +806,8 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                             } else if started {
                                 (
                                     DroppedRpcCancelDisposition::Requested,
-                                    (!status.cancel_requests.contains_key(&id))
-                                        .then(|| OplogEntry::invocation_cancel_requested(id)),
+                                    (!status.cancel_requests.contains_key(&id.into()))
+                                        .then(|| OplogEntry::invocation_cancel_requested(id, None)),
                                 )
                             } else if pending {
                                 (
@@ -1203,6 +1208,51 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                     }
                     StatusJob::Status { done } => {
                         let _ = done.send(state.last_known_status.load_full());
+                    }
+                    StatusJob::RequestEntityCancel {
+                        scope,
+                        requests,
+                        done,
+                    } => {
+                        complete_status_job(
+                            async {
+                                state
+                                    .commit_and_update_state(CommitLevel::Always, None)
+                                    .await?;
+                                let start = scope.entity_parent_start_index.ok_or_else(|| {
+                                    WorkerExecutorError::invalid_request(
+                                        "Entity cancellation has no entity Start",
+                                    )
+                                })?;
+                                let status = state.last_known_status.load();
+                                if !status.entity_replay_progress.open.contains_key(&start)
+                                    || status.cancel_requests.contains_key(&scope)
+                                {
+                                    return Ok(());
+                                }
+                                drop(status);
+                                state
+                                    .oplog
+                                    .add(OplogEntry::invocation_cancel_requested(
+                                        scope.invocation_id,
+                                        Some(start),
+                                    ))
+                                    .await?;
+                                state
+                                    .commit_and_update_state(CommitLevel::Always, None)
+                                    .await?;
+                                // Only a committed, still-open request can reach the body. A body
+                                // terminal can have joined the same commit while it was in flight.
+                                let status = state.last_known_status.load();
+                                if status.cancel_requests.contains_key(&scope) {
+                                    requests.request(scope);
+                                }
+                                requests.retain(|key| status.cancel_requests.contains_key(key));
+                                Ok(())
+                            },
+                            done,
+                        )
+                        .await;
                     }
                     StatusJob::RepairedStatus { done } => {
                         complete_status_job(
@@ -1868,6 +1918,21 @@ impl OwnerCommitController {
     pub(crate) async fn repaired_status(&self) -> Result<Arc<AgentStatusRecord>, OplogRefusal> {
         self.run_status_job(|done| StatusJob::RepairedStatus { done })
             .await
+    }
+
+    /// The caller derives both parts of `scope` from the same accepted entity invocation.
+    /// The actor serializes the open-body check, deduplication and durable publication.
+    pub(crate) async fn request_entity_cancel(
+        &self,
+        scope: golem_common::model::InvocationCancelScope,
+        requests: Arc<super::cancel_requests::CancelRequests>,
+    ) -> Result<(), WorkerExecutorError> {
+        self.run_status_job(|done| StatusJob::RequestEntityCancel {
+            scope,
+            requests,
+            done,
+        })
+        .await
     }
 
     /// Sends a job to the status task and waits for its reply. Gives `None` when the task has

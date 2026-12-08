@@ -184,6 +184,10 @@ impl OplogEntry {
             | OplogEntry::InvocationCancelDelivered {
                 entity_parent_start_index,
                 ..
+            }
+            | OplogEntry::InvocationCancelRequested {
+                entity_parent_start_index,
+                ..
             } => EntityAttribution::of_store(*entity_parent_start_index),
             OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::Create { .. }
@@ -214,7 +218,6 @@ impl OplogEntry {
             | OplogEntry::DeactivatePlugin { .. }
             | OplogEntry::Revert { .. }
             | OplogEntry::CancelPendingInvocation { .. }
-            | OplogEntry::InvocationCancelRequested { .. }
             | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }

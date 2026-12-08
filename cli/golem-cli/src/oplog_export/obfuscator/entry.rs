@@ -1515,8 +1515,15 @@ impl Walker<'_, '_> {
             PublicOplogEntry::InvocationCancelRequested(InvocationCancelRequestedParams {
                 timestamp: _,
                 invocation_id,
-            })
-            | PublicOplogEntry::InvocationCancelDelivered(InvocationCancelDeliveredParams {
+                entity_parent_start_index,
+            }) => Fields::new()
+                .add("invocationId", self.tok(invocation_id))
+                .opt(
+                    "entityParentStartIndex",
+                    entity_parent_start_index.as_ref().map(idx),
+                )
+                .build(),
+            PublicOplogEntry::InvocationCancelDelivered(InvocationCancelDeliveredParams {
                 timestamp: _,
                 invocation_id,
             }) => Fields::new()

@@ -1013,10 +1013,12 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             OplogEntry::InvocationCancelRequested {
                 timestamp,
                 invocation_id,
+                entity_parent_start_index,
             } => Ok(PublicOplogEntry::InvocationCancelRequested(
                 InvocationCancelRequestedParams {
                     timestamp,
                     invocation_id,
+                    entity_parent_start_index,
                 },
             )),
             OplogEntry::InvocationCancelDelivered {

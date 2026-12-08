@@ -2950,11 +2950,12 @@ never aborts guest code or a host call in flight.
   pending method of an ephemeral target whose execution began, get
   `InvocationCancelRequested`, a hint that replay does not consume at its position. The decision
   and the append run under the instance lock, so racing requests write one entry and a repeated
-  request writes none. The status fold keeps the first request per invocation in
+  request writes none. The status fold keeps the first request per cancellation scope in
   `AgentStatusRecord::cancel_requests` and drops it at the invocation's `AgentInvocationSettled`, or
   at a result that no settlement follows; a request after that changes nothing.
   `InvocationSummary.cancel_requested` reads it. REST answers `202` while the invocation is not
   terminal and `200` once it is.
+- *Tool scopes.* `InvocationCancelScope` pairs the inherited invocation ID with an optional entity parent Start index. Tool handle cancellation commits `GolemToolCancel` and requests that exact command through the state actor; it does not abort the body. Entity requests end with their body terminal, independently of sibling commands or the enclosing invocation. External invocation cancellation also requests active command scopes. `tool-error.cancelled` needs a committed request of its own scope, otherwise it becomes a remote internal error. Native observers and MCP cancellation use durable calls and body-owned cleanup; read `reference/tools.md` for their replay and lifetime rules.
 - *Registry.* `worker/cancel_requests.rs` holds the committed requests for every Store of every
   resident generation. A key enters only after its entry is committed, so guest code never sees a
   request the oplog lacks. It is seeded once from the loaded status, so a request that arrives

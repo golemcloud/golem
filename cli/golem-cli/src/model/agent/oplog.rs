@@ -824,6 +824,9 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}invocation id:     {}",
                     format_id(&params.invocation_id),
                 ));
+                if let Some(start) = params.entity_parent_start_index {
+                    logln(format!("{pad}entity start:      {}", format_id(&start)));
+                }
             }
             PublicOplogEntry::InvocationCancelDelivered(params) => {
                 logln(format_message_highlight("INVOCATION CANCEL DELIVERED"));

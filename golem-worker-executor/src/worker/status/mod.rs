@@ -274,7 +274,8 @@ fn update_status_with_precomputed_regions(
     } = regions;
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
-    let requests = InvocationRequests::of_status(&last_known);
+    let mut requests = InvocationRequests::of_status(&last_known);
+    requests.skipped_regions = skipped.clone();
     let mut invocations_since_snapshot = last_known.invocations_since_snapshot;
     let mut terminal_failure_at = last_known.terminal_failure_at;
     let mut terminal_failure_index = last_known.terminal_failure_index;

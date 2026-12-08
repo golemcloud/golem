@@ -798,7 +798,8 @@ pub(crate) fn merge_invocations(
     }
     let agent_runs = !runs_no_more(status);
     for entry in &mut entries {
-        entry.cancel_requested = agent_runs && status.cancel_requests.contains_key(&entry.key);
+        entry.cancel_requested =
+            agent_runs && status.cancel_requests.contains_key(&entry.key.into());
     }
     entries.sort_by(|left, right| {
         right

@@ -286,10 +286,10 @@ async fn await_open_call(
 /// A Wasm tool body sends a request to a peer that answers with headers and then holds the
 /// connection, keeps the request body open, and is cancelled by its caller after its first stdout
 /// chunk. The request-body transmission is still in flight: its result can arrive only when the
-/// body's Store unwinds, so the cancellation must not wait for it. The transmission's
-/// `LeaveIncompleteOnDrop` `Start` stays without a terminal under the body's `Cancelled`. Two
-/// restarts replay the settled history without sending the request again, and a fresh invocation
-/// runs live after each restart.
+/// guest drops its writer, so cancellation must not wait for the transmission. The transmission's
+/// `LeaveIncompleteOnDrop` `Start` stays incomplete or records successful upload completion
+/// during cleanup before the body's cancelled End. Two restarts replay the settled history
+/// without sending the request again, and a fresh invocation runs live after each restart.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -361,8 +361,8 @@ async fn open_request_body_transmission_is_cancelled(
 }
 
 /// The cancellation does not wait for the open transmission: the caller's receive follows the
-/// body's `Cancelled`, which follows the transmission's `Start`, and the request was sent once.
-/// Returns the live oplog.
+/// body's cancelled `End`, which follows the transmission's `Start`, and the request was sent
+/// once. Returns the live oplog.
 async fn assert_the_cancellation_did_not_wait_for_the_transmission(
     cancelled: &CancelledBody,
 ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
@@ -375,22 +375,16 @@ async fn assert_the_cancellation_did_not_wait_for_the_transmission(
         .executor
         .get_oplog(&cancelled.worker_id, OplogIndex::INITIAL)
         .await?;
-    assert_cancelled_open_call_history(&live, body, open_call);
-    let body_cancelled = live
-        .call(body)
-        .cancellations
-        .first()
-        .map(|entry| entry.oplog_index)
-        .expect("the body is cancelled");
+    let body_end = assert_cancelled_open_call_history(&live, body, open_call, true);
     let caller_receive = live
         .starts_of(CALLER_RECEIVE_FN)
         .first()
         .map(|entry| entry.oplog_index)
         .expect("the caller's receive is recorded");
     assert!(
-        open_call < body_cancelled && body_cancelled < caller_receive,
-        "the caller's receive at {caller_receive} follows the body's Cancelled at \
-         {body_cancelled}, which follows the body's open transmission at {open_call}"
+        open_call < body_end && body_end < caller_receive,
+        "the caller's receive at {caller_receive} follows the body's End at \
+         {body_end}, which follows the body's open transmission at {open_call}"
     );
     assert_eq!(cancelled.http_peer.requests.load(Ordering::SeqCst), 1);
     Ok(live)
@@ -439,7 +433,7 @@ async fn replay_the_cancelled_body_after_restarts(
             "the replay kept the recorded history (restart {restart})"
         );
         assert_no_error_entries(&oplog, &format!("the replay (restart {restart})"));
-        assert_cancelled_open_call_history(&oplog, body, open_call);
+        assert_cancelled_open_call_history(&oplog, body, open_call, true);
         assert_eq!(
             cancelled.http_peer.requests.load(Ordering::SeqCst),
             1,
@@ -451,9 +445,8 @@ async fn replay_the_cancelled_body_after_restarts(
 }
 
 /// A Wasm tool body holds a nested tool call whose stdin stays open and is cancelled by its
-/// caller after its first stdout chunk. The caller gets the cancelled result, and the
-/// cancellation gives the nested call and the body one `Cancelled` each and leaves no `Start`
-/// without a terminal.
+/// caller after its first stdout chunk. The parent returns cancellation, while dropping its
+/// stdin lets the unrequested child complete normally. No Start remains without a terminal.
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
@@ -479,16 +472,47 @@ async fn live_cancellation_of_a_wasm_tool_body_with_an_open_nested_invoke(
     let live = executor
         .get_oplog(&cancelled.worker_id, OplogIndex::INITIAL)
         .await?;
-    for (name, start) in [
-        ("body", cancelled.open_call.body),
-        ("nested call", cancelled.open_call.call),
-    ] {
-        let found = live.call(start);
-        assert!(
-            found.ends.is_empty() && found.cancellations.len() == 1,
-            "the {name} at {start} has one terminal, a Cancelled: {found:?}"
-        );
-    }
+    let OpenCall { body, call: nested } = cancelled.open_call;
+    let body_call = live.call(body);
+    assert!(
+        body_call.ends.len() == 1 && body_call.cancellations.is_empty(),
+        "the cooperative body at {body} has one terminal, an End: {body_call:?}"
+    );
+    let terminal = body_call.end_response::<PublicToolOperationTerminal>()?;
+    assert!(
+        matches!(terminal.result, Err(SerializableToolRpcError::Cancelled)),
+        "the cooperative body at {body} returns cancellation: {terminal:?}"
+    );
+    let nested_call = live.call(nested);
+    assert!(
+        nested_call.ends.len() == 1 && nested_call.cancellations.is_empty(),
+        "the unrequested child at {nested} completes normally: {nested_call:?}"
+    );
+    let terminal = nested_call.end_response::<PublicToolOperationTerminal>()?;
+    let result = terminal.result.expect("the unrequested child succeeds");
+    let result = result
+        .result
+        .expect("nested stream summary")
+        .into_typed()
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        result.value(),
+        &SchemaValue::Record {
+            fields: vec![
+                SchemaValue::U32(1),
+                SchemaValue::U64(4),
+                SchemaValue::Bool(true)
+            ],
+        },
+    );
+    assert_eq!(
+        live.count_of(|entry| matches!(entry,
+            PublicOplogEntry::InvocationCancelRequested(request)
+                if request.entity_parent_start_index == Some(nested)
+        )),
+        0,
+        "parent cancellation must not broadcast a request to its child"
+    );
     OplogRules::of(&live)
         .calls(Calls::all())
         .each_has(Terminals::at_least(1))
@@ -501,8 +525,8 @@ async fn live_cancellation_of_a_wasm_tool_body_with_an_open_nested_invoke(
 /// replay publishes the body live at the transmission's incomplete `Start`, and the caller then
 /// cancels it after its first stdout chunk. The re-executed transmission's wait must end on the
 /// cancellation as a live one does: the original invocation gets the cancelled result, the
-/// `Start` stays without a terminal under the body's `Cancelled`, and the request is not sent
-/// again.
+/// transmission is incomplete or completes successfully during writer cleanup, and the request
+/// is not sent again.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -554,7 +578,7 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
         .get_oplog(&open.worker_id, OplogIndex::INITIAL)
         .await?;
     assert_no_error_entries(&oplog, "the replay");
-    assert_cancelled_open_call_history(&oplog, open.open_call.body, open.open_call.call);
+    assert_cancelled_open_call_history(&oplog, open.open_call.body, open.open_call.call, true);
     assert_eq!(
         open.http_peer.requests.load(Ordering::SeqCst),
         1,

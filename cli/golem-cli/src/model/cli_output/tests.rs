@@ -3526,6 +3526,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         PublicOplogEntry::InvocationCancelRequested(InvocationCancelRequestedParams {
             timestamp: timestamp(),
             invocation_id: InvocationId(Uuid::from_u128(7)),
+            entity_parent_start_index: Some(OplogIndex::from_u64(3)),
         }),
         PublicOplogEntry::InvocationCancelDelivered(InvocationCancelDeliveredParams {
             timestamp: timestamp(),

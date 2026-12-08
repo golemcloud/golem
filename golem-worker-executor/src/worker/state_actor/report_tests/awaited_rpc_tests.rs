@@ -1246,7 +1246,7 @@ async fn awaited_rpc_ephemeral_withdrawal_includes_the_unstarted_constructor() {
             assert!(
                 status
                     .cancel_requests
-                    .contains_key(&fixture.binding.invocation_id())
+                    .contains_key(&fixture.binding.invocation_id().into())
             );
         } else {
             assert_eq!(
@@ -1437,7 +1437,7 @@ async fn awaited_rpc_cancellation_distinguishes_running_settling_and_final_work(
         let committed = fixture.oplog.current_oplog_index().await;
         let status = fixture.actor.repaired_status().await.unwrap();
         assert_eq!(
-            status.cancel_requests.contains_key(&id),
+            status.cancel_requests.contains_key(&id.into()),
             expected == DroppedRpcCancelDisposition::Requested
         );
         fixture.restart().await;

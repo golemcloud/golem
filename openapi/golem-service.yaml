@@ -23597,6 +23597,7 @@ components:
           CompletionDelivered: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
           FilesystemOrderingPoint: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
           InvocationCancelRequested: '#/components/schemas/PublicOplogEntry_r#InvocationCancelRequestedParams'
+          AwaitedRpc: '#/components/schemas/PublicOplogEntry_r#AwaitedRpcParams'
           InvocationCancelDelivered: '#/components/schemas/PublicOplogEntry_r#InvocationCancelDeliveredParams'
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
@@ -23664,6 +23665,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#InvocationCancelRequestedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#AwaitedRpcParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#InvocationCancelDeliveredParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
@@ -23791,6 +23793,18 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#AgentInvocationStartedParams'
+    PublicOplogEntry_r#AwaitedRpcParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: AwaitedRpc
+            type: string
+            enum:
+            - AwaitedRpc
+        required:
+        - type
+      - $ref: '#/components/schemas/r#AwaitedRpcParams'
     PublicOplogEntry_r#BeginRemoteTransactionParams:
       allOf:
       - type: object
@@ -27970,6 +27984,22 @@ components:
       - timestamp
       - invocation
       - walletPin
+    r#AwaitedRpcParams:
+      title: r#AwaitedRpcParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+        recordKind:
+          type: string
+      required:
+      - timestamp
+      - invocationId
+      - recordKind
     r#BeginRemoteTransactionParams:
       title: r#BeginRemoteTransactionParams
       type: object
@@ -28551,6 +28581,9 @@ components:
         invocationId:
           type: string
           format: uuid
+        entityParentStartIndex:
+          type: integer
+          format: uint64
       required:
       - timestamp
       - invocationId

@@ -15,6 +15,7 @@
 package tool
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"github.com/golemcloud/golem/sdks/go/golem"
@@ -1288,9 +1289,12 @@ func (d *definitions) handlerError(ce *commandEntry, err error) (result types.To
 // took its payload's cards; a
 // rejection built with [InvalidInput] or [ConstraintViolation] keeps its kind;
 // a failure of the call itself is mapped as the other SDKs map it — denial,
-// cancellation and exhaustion become constraint violations, protocol and
+// exhaustion become constraint violations, cancellation keeps its kind, protocol and
 // internal failures an invalid result. Unclassified errors panic.
 func passThroughToolError(err error) types.ToolError {
+	if errors.Is(err, context.Canceled) {
+		return types.MakeToolErrorCancelled()
+	}
 	var raised *RaisedError
 	if errors.As(err, &raised) {
 		if raised == nil || raised.info == nil {
@@ -1311,7 +1315,7 @@ func passThroughToolError(err error) types.ToolError {
 	case CallConstraintViolation, CallDenied, CallResourceExhausted:
 		return types.MakeToolErrorConstraintViolation(call.Message)
 	case CallCancelled:
-		return types.MakeToolErrorConstraintViolation("underlying invocation was cancelled")
+		return types.MakeToolErrorCancelled()
 	case CallProtocolError:
 		return types.MakeToolErrorInvalidResult("protocol error: " + call.Message)
 	case CallInternalError:
@@ -1392,7 +1396,7 @@ func runWithOutputs(label string, outputs []*Output, run func() (reflect.Value, 
 		var raised *RaisedError
 		var call *CallError
 		var empty *emptyChunkError
-		if !errors.As(err, &raised) && !errors.As(err, &call) && !errors.As(err, &empty) {
+		if !errors.Is(err, context.Canceled) && !errors.As(err, &raised) && !errors.As(err, &call) && !errors.As(err, &empty) {
 			panic(err)
 		}
 	}

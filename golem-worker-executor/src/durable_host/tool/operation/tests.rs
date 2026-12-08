@@ -1848,7 +1848,7 @@ async fn ancestor_cancellation_preserves_selected_descendants_but_cancels_their_
     let pending = accept_provisional(owner.create(pending_context), 5);
     let sibling = accept_provisional(owner.create(context()), 6);
     let executions = [&child, &selected, &pending, &sibling]
-        .map(|operation| ToolExecution::new(operation.clone(), true, None));
+        .map(|operation| ToolExecution::new(operation.clone(), None, true, None));
     for execution in &executions {
         execution
             .operation
@@ -1900,7 +1900,7 @@ async fn completed_replay_cancellation_closes_only_unrecorded_stdin() {
             let (stdout, output, _) = attachment_pair(16, AttachmentMemory::inert());
             stdout.configure_live();
             assert!(operation.attach(Some(input.controller()), Some(output.controller()), None));
-            let execution = ToolExecution::new(operation.clone(), false, None);
+            let execution = ToolExecution::new(operation.clone(), None, false, None);
             execution.cancel();
             execution.cancel();
             assert!(!execution.is_cancelled());

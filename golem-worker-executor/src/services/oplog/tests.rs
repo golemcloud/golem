@@ -1785,7 +1785,7 @@ async fn ephemeral_atomic_cancellation_batches_never_leave_a_partial_archive_pre
                     entries.push(OplogEntry::cancel_pending_invocation(constructor));
                     entries.push(OplogEntry::cancel_pending_invocation(id));
                 } else {
-                    entries.push(OplogEntry::invocation_cancel_requested(id));
+                    entries.push(OplogEntry::invocation_cancel_requested(id, None));
                 }
                 entries.push(OplogEntry::awaited_rpc(OplogPayload::Inline(Box::new(
                     AwaitedRpcRecord::Disposition {

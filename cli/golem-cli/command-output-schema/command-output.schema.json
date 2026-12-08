@@ -8316,7 +8316,7 @@
     "PublicOplogEntryInvocationCancelRequested": {
       "type": "object",
       "required": ["type", "timestamp", "invocationId"],
-      "properties": { "type": { "const": "InvocationCancelRequested" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" } },
+      "properties": { "type": { "const": "InvocationCancelRequested" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" }, "entityParentStartIndex": { "type": ["integer", "null"], "minimum": 0 } },
       "additionalProperties": false
     },
     "PublicOplogEntryInvocationCancelDelivered": {

@@ -561,6 +561,9 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         .invocation_id
                         .ok_or("Missing invocation_id field")?
                         .into(),
+                    entity_parent_start_index: value
+                        .entity_parent_start_index
+                        .map(OplogIndex::from_u64),
                 }),
             ),
             oplog_entry::Entry::InvocationCancelDelivered(value) => Ok(
@@ -1362,6 +1365,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::InvocationCancelRequestedParameters {
                             timestamp: Some(params.timestamp.into()),
                             invocation_id: Some(params.invocation_id.into()),
+                            entity_parent_start_index: params.entity_parent_start_index.map(Into::into),
                         },
                     )),
                 }
@@ -2420,6 +2424,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                 Ok(OplogEntry::InvocationCancelRequested {
                     timestamp: p.timestamp,
                     invocation_id: p.invocation_id,
+                    entity_parent_start_index: p.entity_parent_start_index,
                 })
             }
             PublicOplogEntry::InvocationCancelDelivered(p) => {

@@ -4,7 +4,7 @@
 
 use crate::durable_host::InternalRetryResult;
 use crate::durable_host::concurrent::{
-    CallReplayOutcome, DurableCallSession, LeaveIncompleteOnDrop, SharedDurableContext,
+    Cancellable, DeferredCallReplayOutcome, DurableCallSession, SharedDurableContext,
 };
 use crate::durable_host::durability::{ClassifiedHostError, HostFailureKind};
 use crate::native_tool::{NativeToolContext, NativeToolInvocation, NativeToolResult};
@@ -86,23 +86,102 @@ async fn invoke_inner<Ctx: WorkerCtx>(
         message: error.to_string(),
     })?;
 
+    let cancellation = invocation.cancellation.cancelled();
+    tokio::pin!(cancellation);
+    let response = tokio::select! {
+        biased;
+        result = call_tool(ctx, &activation, &tool, &invocation.input) => result?,
+        _ = &mut cancellation => Err(SerializableToolRpcError::Cancelled),
+    };
+    let result = match response {
+        Ok(bytes) => {
+            let response = tokio::task::spawn_blocking(move || decode_response(&bytes)).await??;
+            let present = if matches!(&response, Err(TransportError::Remote { code: -32602, .. })) {
+                tokio::select! {
+                    biased;
+                    result = tool_presence(ctx, &activation) => result?,
+                    _ = &mut cancellation => Err(SerializableToolRpcError::Cancelled),
+                }
+            } else {
+                Ok(None)
+            };
+            match present {
+                Ok(present) => {
+                    tokio::task::spawn_blocking(move || project_response(tool, response, present))
+                        .await??
+                }
+                Err(cancelled) => Err(cancelled),
+            }
+        }
+        Err(error) => Err(error),
+    };
+    let result = 'output: {
+        match result {
+            Ok((value, bytes)) => {
+                if let (Some(stdout), Some(bytes)) = (&invocation.stdout, bytes) {
+                    // Use the same bounded attachment writer as ordinary native tools.
+                    for chunk in bytes.chunks(16 * 1024) {
+                        let write = tokio::select! {
+                            biased;
+                            result = super::durability::write_native(
+                                ctx,
+                                stdout.writer.clone(),
+                                &stdout.tasks,
+                                chunk.to_vec(),
+                            ) => result?,
+                            _ = &mut cancellation => break 'output Err(SerializableToolRpcError::Cancelled),
+                        };
+                        if write.is_err() {
+                            // Attachment cancellation/exhaustion is arbitrated by
+                            // the owner operation, not part of the remote result.
+                            break;
+                        }
+                    }
+                }
+                Ok(value)
+            }
+            Err(error) => Err(error),
+        }
+    };
+    if let Some(stdout) = invocation.stdout {
+        if matches!(&result, Err(SerializableToolRpcError::Cancelled)) {
+            // Replay must reconstruct the same terminal without relying on
+            // the live cancellation observer winning the attachment race.
+            let _ =
+                super::durability::fail_native(ctx, stdout.writer, ByteStreamFailure::Cancelled)
+                    .await?;
+        } else {
+            let _ = super::durability::finish_native(ctx, stdout.writer).await?;
+        }
+    }
+    Ok(result)
+}
+
+async fn call_tool<Ctx: WorkerCtx>(
+    ctx: &mut SharedDurableContext<Ctx>,
+    activation: &McpImportActivation,
+    tool: &ProjectedTool,
+    input: &TypedSchemaValue,
+) -> anyhow::Result<Result<Vec<u8>, SerializableToolRpcError>> {
     let mut call =
-        DurableCallSession::<McpToolCall, LeaveIncompleteOnDrop>::start_context_with_agent_authority(
+        DurableCallSession::<McpToolCall, Cancellable>::start_context_with_agent_authority(
             ctx,
             |ctx| ctx.durable_ctx_mut(),
             HostRequestMcpToolCall {
-                input: invocation.input.clone(),
+                input: input.clone(),
             },
             DurableFunctionType::WriteRemote,
         )
         .await?;
     // Consume the logical entity position on live and replay, exactly as RPC does.
     let key = ctx.with_ctx(|ctx| ctx.derive_idempotency_key(call.start_index()).to_string());
-    let response = 'response: {
+    let (response, mut delivery) = 'response: {
         if !call.is_live() {
-            match call.replay_context(ctx).await? {
-                CallReplayOutcome::Replayed(response) => break 'response response,
-                CallReplayOutcome::Incomplete(live) => call = live,
+            match call.replay_deferred(ctx).await? {
+                DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                    break 'response (response, delivery);
+                }
+                DeferredCallReplayOutcome::Incomplete(live) => call = live,
             }
         }
         let auth = call.take_agent_auth_ctx();
@@ -111,22 +190,16 @@ async fn invoke_inner<Ctx: WorkerCtx>(
             ctx.with_ctx(|ctx| ctx.public_state.worker())
                 .commit_oplog_and_update_state(CommitLevel::DurableOnly)
                 .await?;
-            let result = tokio::select! {
-                biased;
-                _ = async {
-                    match &invocation.cancellation {
-                        Some(token) => token.cancelled().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    let response = call.complete(ctx, HostResponseMcpToolCall {
-                        result: Err(SerializableToolRpcError::Cancelled),
-                    }).await?;
-                    ctx.with_ctx(|ctx| ctx.public_state.worker()).commit_oplog_and_update_state(CommitLevel::DurableOnly).await?;
-                    break 'response response;
-                }
-                result = live_call(ctx, &activation, &tool, &invocation.input, &auth, &key, &mut unauthorized_generation) => result,
-            };
+            let result = live_call(
+                ctx,
+                activation,
+                tool,
+                input,
+                &auth,
+                &key,
+                &mut unauthorized_generation,
+            )
+            .await;
             let result = match result {
                 Err(error)
                     if matches!(
@@ -172,7 +245,7 @@ async fn invoke_inner<Ctx: WorkerCtx>(
             },
         };
         let response = call
-            .complete(ctx, HostResponseMcpToolCall { result })
+            .complete_deferred(ctx, HostResponseMcpToolCall { result })
             .await?;
         // This commit precedes all projection, stdout publication and feedback.
         ctx.with_ctx(|ctx| ctx.public_state.worker())
@@ -187,72 +260,23 @@ async fn invoke_inner<Ctx: WorkerCtx>(
         }
         response
     };
-    let result = match response.result {
-        Ok(bytes) => {
-            let response = tokio::task::spawn_blocking(move || decode_response(&bytes)).await??;
-            let present = if matches!(&response, Err(TransportError::Remote { code: -32602, .. })) {
-                tool_presence(ctx, &activation, invocation.cancellation.as_ref()).await?
-            } else {
-                Ok(None)
-            };
-            match present {
-                Ok(present) => {
-                    tokio::task::spawn_blocking(move || project_response(tool, response, present))
-                        .await??
-                }
-                Err(cancelled) => Err(cancelled),
-            }
-        }
-        Err(error) => Err(error),
-    };
-    let result = match result {
-        Ok((value, bytes)) => {
-            if let (Some(stdout), Some(bytes)) = (&invocation.stdout, bytes) {
-                // Use the same bounded attachment writer as ordinary native tools.
-                for chunk in bytes.chunks(16 * 1024) {
-                    if super::durability::write_native(
-                        ctx,
-                        stdout.writer.clone(),
-                        &stdout.tasks,
-                        chunk.to_vec(),
-                    )
-                    .await?
-                    .is_err()
-                    {
-                        // Attachment cancellation/exhaustion is arbitrated by
-                        // the owner operation, not part of the remote result.
-                        break;
-                    }
-                }
-            }
-            Ok(value)
-        }
-        Err(error) => Err(error),
-    };
-    if let Some(stdout) = invocation.stdout {
-        if matches!(&result, Err(SerializableToolRpcError::Cancelled)) {
-            // Replay must reconstruct the same terminal without relying on
-            // the live cancellation observer winning the attachment race.
-            let _ =
-                super::durability::fail_native(ctx, stdout.writer, ByteStreamFailure::Cancelled)
-                    .await?;
-        } else {
-            let _ = super::durability::finish_native(ctx, stdout.writer).await?;
-        }
+    if delivery.is_replay_discarded() {
+        return std::future::pending().await;
     }
-    Ok(result)
+    delivery.prepare_host_delivery(None).await?;
+    delivery.delivered();
+    Ok(response.result)
 }
 
 async fn tool_presence<Ctx: WorkerCtx>(
     ctx: &mut SharedDurableContext<Ctx>,
     activation: &McpImportActivation,
-    cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> anyhow::Result<Result<Option<bool>, SerializableToolRpcError>> {
     // A protocol rejection does not distinguish removal from invalid arguments.
     // Record the subsequent observation separately, after committing the call:
     // quota suspension or a crash repairs the read without resending tools/call.
     let mut call =
-        DurableCallSession::<McpToolPresence, LeaveIncompleteOnDrop>::start_context_with_agent_authority(
+        DurableCallSession::<McpToolPresence, Cancellable>::start_context_with_agent_authority(
             ctx,
             |ctx| ctx.durable_ctx_mut(),
             HostRequestMcpToolPresence {
@@ -262,11 +286,16 @@ async fn tool_presence<Ctx: WorkerCtx>(
         )
         .await?;
     if !call.is_live() {
-        match call.replay_context(ctx).await? {
-            CallReplayOutcome::Replayed(response) => {
+        match call.replay_deferred(ctx).await? {
+            DeferredCallReplayOutcome::Replayed(response, mut delivery) => {
+                if delivery.is_replay_discarded() {
+                    return std::future::pending().await;
+                }
+                delivery.prepare_host_delivery(None).await?;
+                delivery.delivered();
                 return Ok(presence_observation(response.result));
             }
-            CallReplayOutcome::Incomplete(live) => call = live,
+            DeferredCallReplayOutcome::Incomplete(live) => call = live,
         }
     }
     let auth = call.take_agent_auth_ctx();
@@ -274,19 +303,7 @@ async fn tool_presence<Ctx: WorkerCtx>(
     source.upstream_tool_name.clear();
     let service = ctx.with_ctx(|ctx| ctx.state.environment_state_service.clone());
     let result = loop {
-        let result = tokio::select! {
-            biased;
-            _ = async {
-                match cancellation {
-                    Some(token) => token.cancelled().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                call.complete(ctx, HostResponseMcpToolPresence { result: Err(SerializableToolRpcError::Cancelled) }).await?;
-                return Ok(Err(SerializableToolRpcError::Cancelled));
-            }
-            result = service.resolve_mcp_import(&source, &auth, true) => result,
-        };
+        let result = service.resolve_mcp_import(&source, &auth, true).await;
         if matches!(&result, Err(RegistryServiceError::LimitExceeded(_))) {
             return Err(call.trap(GolemSpecificWasmTrap::WorkerMonthlyHttpCallBudgetExhausted));
         }
@@ -317,9 +334,11 @@ async fn tool_presence<Ctx: WorkerCtx>(
                     .any(|diagnostic| &diagnostic.upstream_name == name)
         })
         .map_err(|error| registry_failure(&error));
-    let response = call
-        .complete(ctx, HostResponseMcpToolPresence { result })
+    let (response, mut delivery) = call
+        .complete_deferred(ctx, HostResponseMcpToolPresence { result })
         .await?;
+    delivery.prepare_host_delivery(None).await?;
+    delivery.delivered();
     Ok(presence_observation(response.result))
 }
 

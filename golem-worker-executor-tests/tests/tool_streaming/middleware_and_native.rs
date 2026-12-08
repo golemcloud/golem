@@ -19,16 +19,15 @@ use super::support::{
     ATTACHMENT_ACQUIRE_RETRY_DELAY, ATTACHMENT_PRESSURE_TEST_PERMIT, CALLER_AGENT_TYPE,
     ENTITY_INVOKE_FN, RUST_MIDDLEWARE_RECORDED_NAME, ReorderedToolActivationService,
     RustProviderFixture, SUSPEND_CHECK_INTERVAL, StreamEvidence, TOOL_OUTPUT_WRITE_FN,
-    assert_cancelled_open_call_history, assert_evidence, describe_public_entry,
-    empty_middleware_parameters, extracted_metadata, install_middleware_chain, is_start_of,
-    native_deployment_state, native_streaming_definition, nearest_entity_body,
-    parameterized_middleware_parameters, rust_provider_deployment, start_held_websocket_peer,
-    start_with_agent_sockets, wait_for_active_tool_operations,
+    assert_cancelled_open_call_history, assert_cooperatively_cancelled_tool_body, assert_evidence,
+    describe_public_entry, empty_middleware_parameters, extracted_metadata,
+    install_middleware_chain, is_start_of, native_deployment_state, native_streaming_definition,
+    nearest_entity_body, parameterized_middleware_parameters, rust_provider_deployment,
+    start_held_websocket_peer, start_with_agent_sockets, wait_for_active_tool_operations,
     wait_for_promise_checkpoint_to_await,
 };
 use super::*;
 use axum::routing::MethodRouter;
-use golem_common::model::InterruptKind;
 use golem_common::model::agent::{AgentConfigEntryDto, ParsedAgentKey};
 use golem_common::model::agent_config::CanonicalAgentConfigPath;
 use golem_common::model::component::ComponentDto;
@@ -59,6 +58,7 @@ const MCP_CALL_FN: &str = "golem::tool::mcp::call";
 const WEBSOCKET_RECEIVE_FN: &str = "golem:websocket/client::receive";
 const WEBSOCKET_RECEIVE_WITH_TIMEOUT_FN: &str = "golem:websocket/client::receive-with-timeout";
 const INVOCATION_REJECTED_FN: &str = "golem::tool::internal::invocation-rejected";
+const TOOL_CANCEL_FN: &str = "golem::tool::internal::cancel";
 
 /// How long a test watches a future that a gate it holds keeps pending, such as a producer
 /// gate that hides a typed stream from its consumer.
@@ -183,21 +183,23 @@ fn fresh_invocation_settled(entries: &[PublicOplogEntryWithIndex]) -> Option<Opl
         .map(|entry| entry.oplog_index)
 }
 
-/// The index of the `Start` of the only `Cancelled` of `oplog`.
-fn single_cancelled_start(oplog: &[PublicOplogEntryWithIndex]) -> OplogIndex {
-    let cancelled = oplog
+/// The `Start` of the only entity body that an `InvocationCancelRequested` of `oplog` targets.
+fn single_cancel_requested_body(oplog: &[PublicOplogEntryWithIndex]) -> OplogIndex {
+    let requested = oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Cancelled(cancelled) => Some(cancelled.start_index),
+            PublicOplogEntry::InvocationCancelRequested(request) => {
+                request.entity_parent_start_index
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
     assert_eq!(
-        cancelled.len(),
+        requested.len(),
         1,
-        "one entity body is cancelled: {cancelled:?}"
+        "one entity body receives cancellation: {requested:?}"
     );
-    cancelled[0]
+    requested[0]
 }
 
 /// Serves `handler` on `/mcp`. Dropping the server takes the upstream offline.
@@ -926,8 +928,8 @@ async fn dynamic_mcp_uses_effective_middleware_metadata_and_replays_pinned_host_
 }
 
 /// A middleware starts an MCP tool invocation and cancels it while the upstream server holds its
-/// `tools/call`. The entity body records `Cancelled` after the body's records. Each of two
-/// executor restarts replays the cancelled body, which claims its records before the abort,
+/// `tools/call`. The entity body returns a cancelled result after cancelling its pending call.
+/// Each of two executor restarts replays the body and claims its records,
 /// without calling the server again, and a fresh invocation then runs live and settles.
 #[test]
 #[tracing::instrument]
@@ -945,9 +947,9 @@ async fn cancelled_tool_body_with_in_flight_mcp_call_recovers_after_restart(
 
 /// The live run of `cancelled_tool_body_with_in_flight_mcp_call_recovers_after_restart` is
 /// reverted to the cut after the middleware observed its checkpoint promise and before the
-/// in-flight MCP call's `End` and the body's `Cancelled`. Such a cut uses ordinary
+/// scoped cancel request. Such a cut uses ordinary
 /// incomplete-call recovery: the resumed middleware cancels the incomplete MCP body live, and the
-/// body must end with `Cancelled` and the invocation must complete, as in the live run.
+/// body must return cancellation and the invocation must complete, as in the live run.
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
@@ -996,16 +998,10 @@ async fn run_live_cancelled_mcp_body(
                     .as_str()
                     .expect("projected string argument")
                     .to_string();
-                let first_pending = {
-                    let mut requests = requests.lock().unwrap();
-                    let first_pending = value.ends_with("-pending")
-                        && !requests.iter().any(|seen| seen.ends_with("-pending"));
-                    requests.push(value.clone());
-                    first_pending
-                };
-                // Only the first pending call is held, so a repeated call is counted instead
-                // of hanging the test.
-                if first_pending {
+                requests.lock().unwrap().push(value.clone());
+                // A pre-request revert can repair the incomplete remote call. Every attempt
+                // stays pending, so the result cannot win the cancellation race by accident.
+                if value.ends_with("-pending") {
                     pending_started.send(()).unwrap();
                     std::future::pending::<()>().await;
                 }
@@ -1164,6 +1160,23 @@ async fn revert_and_resume_cancelled_mcp_body(live: LiveCancelledMcpBody) -> any
         );
     }
     let cut = cancelled_mcp_body_cut(&live);
+    let prefix = live
+        .iter()
+        .filter(|entry| entry.oplog_index <= cut)
+        .cloned()
+        .collect::<Vec<_>>();
+    let pending_mcp = prefix
+        .starts_of(MCP_CALL_FN)
+        .last()
+        .map(|entry| entry.oplog_index)
+        .expect("the retained prefix contains the pending MCP call");
+    assert!(
+        prefix.call(pending_mcp).terminal_count() == 0
+            && prefix
+                .count_of(|entry| matches!(entry, PublicOplogEntry::InvocationCancelRequested(_)))
+                == 0,
+        "the cut retains the pending MCP call before its terminal or cancellation request"
+    );
     eprintln!("CANCELLED_MCP_BODY_CUT {cut}");
     fixture
         .executor
@@ -1188,13 +1201,17 @@ async fn revert_and_resume_cancelled_mcp_body(live: LiveCancelledMcpBody) -> any
             describe_public_entry(&entry.entry)
         );
     }
-    assert_eq!(
-        *requests.lock().unwrap(),
-        CANCELLED_MCP_REQUESTS,
-        "the resumed middleware called the MCP server again"
+    let repaired_requests = requests.lock().unwrap().clone();
+    assert_eq!(&repaired_requests[..3], CANCELLED_MCP_REQUESTS);
+    assert!(
+        repaired_requests[3..].len() <= 1
+            && repaired_requests[3..]
+                .iter()
+                .all(|request| request == CANCELLED_MCP_REQUESTS[2]),
+        "only the incomplete pending call can be repaired: {repaired_requests:?}"
     );
     let retained = retained_after_revert(&oplog, cut);
-    assert_reverted_cancelled_mcp_body_history(&retained);
+    assert_cancelled_mcp_body_history(&retained);
 
     // The history that the resumed agent wrote replays too.
     fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
@@ -1207,10 +1224,10 @@ async fn revert_and_resume_cancelled_mcp_body(live: LiveCancelledMcpBody) -> any
     assert_kept_history(&oplog, &replayed, "the replay kept the resumed history");
     assert_eq!(
         *requests.lock().unwrap(),
-        CANCELLED_MCP_REQUESTS,
+        repaired_requests,
         "replaying the resumed history called the MCP server again"
     );
-    assert_reverted_cancelled_mcp_body_history(&retained_after_revert(&replayed, cut));
+    assert_cancelled_mcp_body_history(&retained_after_revert(&replayed, cut));
     drop(fixture);
     drop(upstream);
     drop(checkpoints);
@@ -1218,40 +1235,18 @@ async fn revert_and_resume_cancelled_mcp_body(live: LiveCancelledMcpBody) -> any
 }
 
 /// The last index that a revert of the cancelled-MCP-body history retains: the last
-/// `CompletionDelivered` before the in-flight MCP call's `End` and the entity body's `Cancelled`.
+/// `CompletionDelivered` before the durable tool-cancel call begins.
 /// The middleware's checkpoint promise is the last completion it observes before it cancels.
 fn cancelled_mcp_body_cut(oplog: &[PublicOplogEntryWithIndex]) -> OplogIndex {
-    let body = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Cancelled(cancelled) => Some(cancelled.start_index),
-            _ => None,
-        })
-        .expect("the entity body is cancelled");
-    let in_flight = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name == MCP_CALL_FN && start.parent_start_index == Some(body) =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .expect("an MCP call is in flight under the cancelled body");
-    let first_terminal = oplog
-        .iter()
-        .find(|entry| match &entry.entry {
-            PublicOplogEntry::End(end) => end.start_index == in_flight,
-            PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == body,
-            _ => false,
-        })
+    let cancel = oplog
+        .starts_of(TOOL_CANCEL_FN)
+        .first()
         .map(|entry| entry.oplog_index)
-        .expect("the in-flight call or the body has a terminal");
+        .expect("the middleware requests cancellation durably");
     oplog
         .iter()
         .filter(|entry| {
-            entry.oplog_index < first_terminal
+            entry.oplog_index < cancel
                 && matches!(entry.entry, PublicOplogEntry::CompletionDelivered(_))
         })
         .map(|entry| entry.oplog_index)
@@ -1288,34 +1283,12 @@ fn mcp_calls_under(oplog: &[PublicOplogEntryWithIndex], body: OplogIndex) -> Vec
         .collect()
 }
 
-/// Checks the retained history of `reverted_cancelled_mcp_body_completes_the_retained_invocation`:
-/// the entity body is cancelled once; the MCP call that was in flight under it, whose `End` the
-/// revert removed, gets no new terminal (it is a `LeaveIncompleteOnDrop` call of a cancelled body);
-/// every other `Start` has a terminal; every invocation finishes once.
-fn assert_reverted_cancelled_mcp_body_history(oplog: &[PublicOplogEntryWithIndex]) {
-    let body = single_cancelled_start(oplog);
-    let in_flight = mcp_calls_under(oplog, body);
-    assert_eq!(
-        in_flight.len(),
-        1,
-        "one MCP call was in flight under the cancelled body"
-    );
-    assert!(
-        oplog.call(in_flight[0]).terminal_count() <= 1,
-        "the in-flight MCP call has at most one terminal"
-    );
-    OplogRules::of(oplog)
-        .calls(Calls::all().except(in_flight[0]))
-        .each_has(Terminals::exactly(1))
-        .each_invocation_finished(Count::exactly(1))
-        .check();
-}
-
 /// Checks the settled history of `cancelled_tool_body_with_in_flight_mcp_call_recovers_after_restart`:
-/// one entity body is cancelled, once; the MCP call that was in flight under it has one terminal,
-/// an `End`; every `Start` has a terminal; every invocation finishes once.
+/// one entity body returns cancellation, once; the MCP call that was in flight under it has one
+/// `Cancelled`; every `Start` has a terminal; every invocation finishes once.
 fn assert_cancelled_mcp_body_history(oplog: &[PublicOplogEntryWithIndex]) {
-    let body = single_cancelled_start(oplog);
+    let body = single_cancel_requested_body(oplog);
+    assert_cooperatively_cancelled_tool_body(oplog, body);
     let body_call = oplog.call(body);
     assert!(
         body_call
@@ -1350,29 +1323,29 @@ fn assert_cancelled_mcp_body_history(oplog: &[PublicOplogEntryWithIndex]) {
     );
     let in_flight_call = oplog.call(in_flight[0]);
     assert!(
-        in_flight_call.ends.len() == 1 && in_flight_call.cancellations.is_empty(),
-        "the native MCP body closes its in-flight call with one End: {in_flight_call:?}"
+        in_flight_call.ends.is_empty() && in_flight_call.cancellations.len() == 1,
+        "the native MCP body cancels its in-flight call once: {in_flight_call:?}"
     );
 
     OplogRules::of(oplog)
         .calls(Calls::all())
-        .each_has(Terminals::at_least(1))
+        .each_has(Terminals::exactly(1))
         .each_invocation_finished(Count::exactly(1))
         .check();
 }
 
 /// A Wasm tool body connects a WebSocket, keeps a `receive` in flight, pauses at a promise
-/// checkpoint, and is cancelled by its caller while the receive is open, so the receive's
-/// `LeaveIncompleteOnDrop` `Start` stays without a terminal under the body's `Cancelled`. After the
-/// cancelled result, the caller makes a receive of its own on a second connection.
+/// checkpoint, and returns cancellation when its caller requests it while the receive is open.
+/// The receive's `LeaveIncompleteOnDrop` `Start` stays without a terminal under the body's `End`.
+/// After the cancelled result, the caller makes a receive of its own on a second connection.
 ///
 /// After a restart, the replayed body's receive is held before its claim. The body must not be
 /// aborted while that receive is unclaimed, so the caller, whose own receive follows the cancelled
 /// result, must not claim its receive while the body's receive is held. Nothing observable marks
-/// the moment replay commits the body's `Cancelled` while the body waits, so the test checks this
-/// absence over a bounded window; a body aborted at its `Cancelled` lets the caller claim its
+/// the moment replay reaches the body's `End` while the body waits, so the test checks this
+/// absence over a bounded window; a body aborted at its `End` lets the caller claim its
 /// receive within it. The hold is what makes such an abort precede the receive's claim: a receive
-/// released at once usually claims its `Start` before replay commits the `Cancelled`. An abort that
+/// released at once usually claims its `Start` before replay reaches the `End`. An abort that
 /// precedes the claim also fails the body-end check, which refuses a cancelled body that left a
 /// recorded call unclaimed. Once released, the body's receive is claimed and neither repairs nor
 /// connects again, and the caller continues. A second restart replays the settled history. A fresh
@@ -1482,7 +1455,7 @@ async fn cancelled_wasm_tool_body_with_an_open_websocket_receive_recovers_after_
             0,
             "the replay recorded no error (restart {restart})"
         );
-        assert_cancelled_open_call_history(&oplog, body, open_call);
+        assert_cancelled_open_call_history(&oplog, body, open_call, false);
         history = oplog;
     }
 
@@ -1494,7 +1467,7 @@ async fn cancelled_wasm_tool_body_with_an_open_websocket_receive_recovers_after_
 
 /// The live history of a tool body cancelled while its WebSocket receive was open.
 struct CancelledOpenReceive {
-    /// The `Start` of the cancelled entity body.
+    /// The `Start` of the entity body that returned cancellation.
     body: OplogIndex,
     /// The `Start` of the receive that was in flight at the cancellation.
     open_call: OplogIndex,
@@ -1550,20 +1523,14 @@ async fn cancel_body_while_receive_is_open(
     assert_eq!(result, "open-call-held:Err(ToolRpcError::Cancelled):None");
 
     let live = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
-    assert_cancelled_open_call_history(&live, body, open_call);
-    let body_cancelled = live
-        .call(body)
-        .cancellations
-        .first()
-        .map(|entry| entry.oplog_index)
-        .expect("the body has a Cancelled");
+    let body_end = assert_cancelled_open_call_history(&live, body, open_call, false);
     let caller_receive = live
         .first_index_of(|entry| is_start_of(entry, WEBSOCKET_RECEIVE_WITH_TIMEOUT_FN))
         .expect("the caller's receive is recorded");
     assert!(
-        open_call < body_cancelled && body_cancelled < caller_receive,
-        "the caller's receive at {caller_receive} follows the body's Cancelled at \
-         {body_cancelled}, which follows the body's open receive at {open_call}"
+        open_call < body_end && body_end < caller_receive,
+        "the caller's receive at {caller_receive} follows the body's End at \
+         {body_end}, which follows the body's open receive at {open_call}"
     );
     Ok(CancelledOpenReceive {
         body,
@@ -1573,7 +1540,7 @@ async fn cancel_body_while_receive_is_open(
 }
 
 /// During the first replay, holds the body's receive and checks that the caller does not claim
-/// its own receive, which follows the body's `Cancelled`, within [`CLAIM_ORDER_WINDOW`]; then
+/// its own receive, which follows the body's `End`, within [`CLAIM_ORDER_WINDOW`]; then
 /// releases the body's receive and lets the caller claim its receive. Fails when `probe`, the
 /// fresh invocation that drives the replay, ends first.
 async fn hold_body_receive_during_replay<F>(
@@ -1602,7 +1569,7 @@ where
             if entered.is_ok() {
                 anyhow::bail!(
                     "the replayed caller claimed its receive, which follows the body's \
-                     Cancelled, before the body claimed its in-flight receive"
+                     End, before the body claimed its in-flight receive"
                 );
             }
         }
@@ -2738,7 +2705,7 @@ async fn typed_tool_input_stream_is_durable_through_universal_and_nonidentity_mi
 
 #[test]
 #[timeout("2m")]
-async fn cancelled_typed_tool_with_an_input_stream_fails_its_session_live_and_after_restart(
+async fn cooperatively_cancelled_typed_tool_closes_its_input_session_live_and_after_restart(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
@@ -2807,22 +2774,17 @@ async fn cancelled_typed_tool_with_an_input_stream_fails_its_session_live_and_af
             .collect::<Vec<_>>()
     };
     let live = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert_eq!(
-        finished_sessions(&live),
-        vec![Err(SessionFailure::Interrupted(
-            InterruptKind::EntityCancellation
-        ))]
-    );
-    assert!(
-        live.iter().any(
-            |entry| matches!(&entry.entry, PublicOplogEntry::Cancelled(cancel)
-            if live
-                .call(cancel.start_index)
-                .start
-                .is_some_and(|start| is_start_of(&start.entry, ENTITY_INVOKE_FN)))
-        ),
-        "the oplog records the Cancelled of an entity body"
-    );
+    assert_eq!(finished_sessions(&live), vec![Ok(())]);
+    let body = live
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::InvocationCancelRequested(request) => {
+                request.entity_parent_start_index
+            }
+            _ => None,
+        })
+        .expect("the typed tool receives its own request");
+    assert_cooperatively_cancelled_tool_body(&live, body);
 
     fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
     let probe = replay_probe(&fixture.executor, &fixture.caller, &agent).await?;
@@ -3073,7 +3035,7 @@ async fn native_entity_vetoes_owner_suspension_until_cancelled(
     )
     .await??
     .into_typed::<Vec<String>>()?;
-    assert_eq!(result, ["cancelled", "20", "settled"]);
+    assert_eq!(result, ["cancel-observed", "20", "settled"]);
     assert!(executor.instance_load_count(&worker.agent_id) > loads);
     assert_eq!(
         executor.native_test_effect_count(),

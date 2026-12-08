@@ -454,6 +454,9 @@ oplog_payload! {
             /// The entity invocation `Start` of each accepted call whose result the guest awaits.
             invocations: Vec<OplogIndex>,
         },
+        GolemToolCancel {
+            invocation: OplogIndex,
+        },
         EntityInvocation {
             metadata: Vec<u8>,
             input: TypedSchemaValue,
@@ -924,6 +927,7 @@ oplog_payload! {
             admitted: bool,
         },
         GolemToolAwaitInvokeResults {},
+        GolemToolCancel {},
         EntityInvocation {
             result: Result<TypedSchemaValue, String>
         },
@@ -1068,6 +1072,7 @@ pub mod host_functions {
         (GolemAgentCreateWebhook => "golem::agent", "create_webhook", GolemApiPromiseId, GolemAgentWebhookUrl, denied = denied::golem_api::webhook_url),
         (GolemAgentGetConfigValue => "golem::agent", "get_config_value", GolemAgentGetConfigValue, GolemAgentGetConfigValue),
         (GolemAgentIsCancelRequested => "golem::agent::invocation-context", "is-cancel-requested", NoInput, GolemAgentCancelRequested),
+        (GolemAgentCancelRequested => "golem::agent::invocation-context", "cancel-requested", NoInput, GolemAgentCancelRequested),
         (GolemAgentDurableStreamReaderNew => "golem::agent::durable-streams::durable-stream-reader", "new", DurableStreamReaderNew, DurableStreamResource),
         (GolemAgentDurableStreamWriterNew => "golem::agent::durable-streams::durable-stream-writer", "new", DurableStreamWriterNew, DurableStreamResource),
         (GolemAgentDurableStreamReaderRead => "golem::agent::durable-streams::durable-stream-reader", "read", DurableStreamRead, DurableStreamRead),
@@ -1175,6 +1180,7 @@ pub mod host_functions {
         (GolemRpcWasmRpcPrepareInvocation => "golem::rpc::wasm-rpc", "prepare-invocation", GolemRpcPrepareInvocation, GolemRpcPrepareInvocation),
         (GolemToolResponseSecretHoldAdmission => "golem::tool::internal", "response-secret-hold-admission", GolemToolResponseSecretHoldAdmission, GolemToolResponseSecretHoldAdmission),
         (GolemToolAwaitInvokeResults => "golem::tool::internal", "await-invoke-results", GolemToolAwaitInvokeResults, GolemToolAwaitInvokeResults),
+        (GolemToolCancel => "golem::tool::internal", "cancel", GolemToolCancel, GolemToolCancel),
         (GolemEntityInvoke => "golem::entity", "invoke", EntityInvocation, EntityInvocation),
         (GolemToolInvocationRejected => "golem::tool::internal", "invocation-rejected", GolemToolInvocationRejected, EntityInvocation),
         (McpToolCall => "golem::tool::mcp", "call", McpToolCall, McpToolCall),

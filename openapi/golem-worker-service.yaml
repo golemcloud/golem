@@ -8482,6 +8482,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#InvocationCancelRequestedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#AwaitedRpcParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#InvocationCancelDeliveredParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
@@ -8550,6 +8551,7 @@ components:
           CompletionDelivered: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
           FilesystemOrderingPoint: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
           InvocationCancelRequested: '#/components/schemas/PublicOplogEntry_r#InvocationCancelRequestedParams'
+          AwaitedRpc: '#/components/schemas/PublicOplogEntry_r#AwaitedRpcParams'
           InvocationCancelDelivered: '#/components/schemas/PublicOplogEntry_r#InvocationCancelDeliveredParams'
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
@@ -8677,6 +8679,18 @@ components:
             - AgentInvocationStarted
             example: AgentInvocationStarted
       - $ref: '#/components/schemas/r#AgentInvocationStartedParams'
+    PublicOplogEntry_r#AwaitedRpcParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - AwaitedRpc
+            example: AwaitedRpc
+      - $ref: '#/components/schemas/r#AwaitedRpcParams'
     PublicOplogEntry_r#BeginRemoteTransactionParams:
       allOf:
       - type: object
@@ -12856,6 +12870,22 @@ components:
           $ref: '#/components/schemas/PublicAgentInvocation'
         walletPin:
           $ref: '#/components/schemas/PublicInvocationWalletPin'
+    r#AwaitedRpcParams:
+      type: object
+      title: r#AwaitedRpcParams
+      required:
+      - timestamp
+      - invocationId
+      - recordKind
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+        recordKind:
+          type: string
     r#BeginRemoteTransactionParams:
       type: object
       title: r#BeginRemoteTransactionParams
@@ -13440,6 +13470,9 @@ components:
         invocationId:
           type: string
           format: uuid
+        entityParentStartIndex:
+          type: integer
+          format: uint64
     r#LogParams:
       type: object
       title: r#LogParams

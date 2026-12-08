@@ -1236,7 +1236,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .await?;
                 match disposition {
                     DroppedRpcCancelDisposition::Requested => {
-                        worker.cancel_requests.request(key);
+                        worker.cancel_requests.request(key.into());
                         let status = worker.get_repaired_status().await?;
                         worker
                             .cancel_requests
@@ -1320,23 +1320,23 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         status: &AgentStatusRecord,
         idempotency_key: InvocationId,
     ) -> Result<CancelInvocationOutcome, WorkerExecutorError> {
-        if status.cancel_requests.contains_key(&idempotency_key) {
+        if status.cancel_requests.contains_key(&idempotency_key.into()) {
             self.resume_for_cancel_delivery(status);
             return Ok(CancelInvocationOutcome::Requested);
         }
         self.add_and_commit_oplog_internal(
             instance_guard,
-            OplogEntry::invocation_cancel_requested(idempotency_key),
+            OplogEntry::invocation_cancel_requested(idempotency_key, None),
             None,
         )
         .await?;
         // Only a committed request reaches the guest. The status read after the commit decides
         // which flags stay: the requests of invocations that settled since are dropped.
-        self.cancel_requests.request(idempotency_key);
+        self.cancel_requests.request(idempotency_key.into());
         let status = self.get_repaired_status().await?;
         self.cancel_requests
             .retain(|key| status.cancel_requests.contains_key(key));
-        if !status.cancel_requests.contains_key(&idempotency_key) {
+        if !status.cancel_requests.contains_key(&idempotency_key.into()) {
             return Ok(CancelInvocationOutcome::NotPending);
         }
         self.resume_for_cancel_delivery(&status);

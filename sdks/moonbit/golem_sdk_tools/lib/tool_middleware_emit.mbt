@@ -157,6 +157,7 @@ fn emit_middleware_protocol_helpers(buf : StringBuilder) -> Unit {
       #|    @types.ToolError::InvalidInput(message) => Err(@toolMiddleware.ToolInvokeError::InvalidInput(message))
       #|    @types.ToolError::ConstraintViolation(message) => Err(@toolMiddleware.ToolInvokeError::ConstraintViolation(message))
       #|    @types.ToolError::InvalidResult(message) => Err(@toolMiddleware.ToolInvokeError::InvalidResult(message))
+      #|    @types.ToolError::Cancelled => Err(@toolMiddleware.ToolInvokeError::Cancelled)
       #|    @types.ToolError::CustomError(value) => {
       #|      @model.drop_wit_capabilities(value.payload.value)
       #|      Err(@toolMiddleware.ToolInvokeError::InvalidResult("canonical field decoding returned a custom tool error"))

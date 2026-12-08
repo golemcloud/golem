@@ -859,22 +859,15 @@ impl<Ctx: WorkerCtx> InvocationManagement for DurableWorkerCtx<Ctx> {
         if matches!(
             self.state.store_replay_state,
             replay_to_live::StoreReplayState::Primary
-        ) && let Some(runtime) = self.runtime_suspension.clone()
-            && self
-                .state
-                .invocations
-                .loop_entry_mut()
-                .cancel_delivery
-                .is_none()
+        ) && self
+            .state
+            .invocations
+            .loop_entry_mut()
+            .cancel_delivery
+            .is_none()
         {
-            let delivery = cancel_delivery::CancelDelivery::new(
-                key,
-                self.public_state.worker().cancel_requests().clone(),
-                self.state.replay_state.clone(),
-                self.state.oplog.clone(),
-                runtime,
-            );
-            self.state.invocations.loop_entry_mut().cancel_delivery = Some(Arc::new(delivery));
+            let delivery = cancel_delivery::CancelDelivery::new(key.into(), self);
+            self.state.invocations.loop_entry_mut().cancel_delivery = delivery.map(Arc::new);
         }
     }
 
@@ -1002,7 +995,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             self.public_state
                 .worker()
                 .cancel_requests()
-                .is_requested(&key)
+                .is_requested(&key.into())
         });
         if error == AgentError::Cancelled && !requested {
             unrequested_cancel_failure()

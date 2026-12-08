@@ -22,12 +22,12 @@
 //! longer holds are dropped: their invocations settled, or reached a result that no settlement
 //! follows.
 
-use golem_common::model::InvocationId;
+use golem_common::model::InvocationCancelScope;
 use std::collections::HashSet;
 use tokio::sync::watch;
 
 pub struct CancelRequests {
-    requested: watch::Sender<HashSet<InvocationId>>,
+    requested: watch::Sender<HashSet<InvocationCancelScope>>,
 }
 
 impl Default for CancelRequests {
@@ -38,26 +38,26 @@ impl Default for CancelRequests {
 
 impl CancelRequests {
     /// A registry holding the requests of `requested`.
-    pub fn seeded(requested: impl IntoIterator<Item = InvocationId>) -> Self {
+    pub fn seeded(requested: impl IntoIterator<Item = InvocationCancelScope>) -> Self {
         Self {
             requested: watch::Sender::new(requested.into_iter().collect()),
         }
     }
 
     /// Adds the committed cancel request of `key`.
-    pub fn request(&self, key: InvocationId) {
+    pub fn request(&self, key: InvocationCancelScope) {
         self.requested
             .send_if_modified(|requested| requested.insert(key));
     }
 
     /// Whether a cancel request of `key` is committed.
-    pub fn is_requested(&self, key: &InvocationId) -> bool {
+    pub fn is_requested(&self, key: &InvocationCancelScope) -> bool {
         self.requested.borrow().contains(key)
     }
 
     /// Completes once a cancel request of `key` is committed, at once when it was committed
     /// before the call.
-    pub async fn requested(&self, key: InvocationId) {
+    pub async fn requested(&self, key: InvocationCancelScope) {
         let mut receiver = self.requested.subscribe();
         // The sender lives as long as `self`.
         let _ = receiver
@@ -66,7 +66,7 @@ impl CancelRequests {
     }
 
     /// Drops the requests whose key `recorded` rejects.
-    pub fn retain(&self, recorded: impl Fn(&InvocationId) -> bool) {
+    pub fn retain(&self, recorded: impl Fn(&InvocationCancelScope) -> bool) {
         self.requested.send_if_modified(|requested| {
             let before = requested.len();
             requested.retain(|key| recorded(key));
@@ -78,14 +78,17 @@ impl CancelRequests {
 #[cfg(test)]
 mod tests {
     use super::CancelRequests;
-    use golem_common::model::InvocationId;
+    use golem_common::model::{InvocationCancelScope, InvocationId, OplogIndex};
     use std::time::Duration;
     use test_r::test;
 
     #[test]
     async fn a_waiter_sees_a_request_made_before_and_after_it_waits() {
-        let early = InvocationId::new();
-        let late = InvocationId::new();
+        let early: InvocationCancelScope = InvocationId::new().into();
+        let late = InvocationCancelScope {
+            entity_parent_start_index: Some(OplogIndex::from_u64(3)),
+            ..early
+        };
         let registry = std::sync::Arc::new(CancelRequests::default());
         registry.request(early);
         registry.requested(early).await;
@@ -96,8 +99,11 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!waiter.is_finished());
-        // A request of another key does not complete the wait.
-        registry.request(InvocationId::new());
+        // Neither the enclosing request nor a sibling request completes the wait.
+        registry.request(InvocationCancelScope {
+            entity_parent_start_index: Some(OplogIndex::from_u64(4)),
+            ..early
+        });
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!waiter.is_finished());
 
@@ -111,13 +117,13 @@ mod tests {
 
     #[test]
     fn retain_drops_only_the_rejected_requests() {
-        let kept = InvocationId::new();
-        let dropped = InvocationId::new();
+        let kept = InvocationId::new().into();
+        let dropped = InvocationId::new().into();
         let registry = CancelRequests::seeded([kept, dropped]);
         assert!(registry.is_requested(&kept));
         registry.retain(|key| *key == kept);
         assert!(registry.is_requested(&kept));
         assert!(!registry.is_requested(&dropped));
-        assert!(!registry.is_requested(&InvocationId::new()));
+        assert!(!registry.is_requested(&InvocationId::new().into()));
     }
 }

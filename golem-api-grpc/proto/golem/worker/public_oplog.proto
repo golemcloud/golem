@@ -344,6 +344,7 @@ message FilesystemOrderingPointParameters {
 message InvocationCancelRequestedParameters {
   google.protobuf.Timestamp timestamp = 1;
   golem.common.UUID invocation_id = 2;
+  optional uint64 entity_parent_start_index = 3;
 }
 
 message InvocationCancelDeliveredParameters {

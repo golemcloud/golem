@@ -79,6 +79,10 @@ type Arrival = (String, oneshot::Sender<()>);
 /// The result of the tool call and the stdout bytes that the guest collected.
 type CollectedStdout = (Result<(), String>, Result<Vec<u8>, String>);
 
+/// The result of a cancelled tool call, the stdout bytes that the guest read before the stream
+/// ended, and the stream failure, if any.
+type CancelledStdout = (Result<(), String>, Vec<u8>, Option<String>);
+
 fn projected_tool(name: &str) -> ProjectedTool {
     ProjectedTool::new(
         &json!({
@@ -366,12 +370,15 @@ fn six_mcp_calls_with_six_ends(oplog: &[PublicOplogEntryWithIndex]) -> OplogRule
         .total(Terminals::exactly(6).ends_only())
 }
 
-/// Cancels the MCP invocation of tool `name` while it is held at its checkpoint; the result
-/// and stdout settle with the ordinary cancellation, and the MCP calls settle durably.
+/// Cancels the MCP invocation of tool `name` while it is held at its checkpoint. A body that
+/// is still running settles its result and stdout with the ordinary cancellation: a pending MCP
+/// call or presence read is cancelled, and an accepted MCP response and its accepted stdout bytes
+/// survive. A body that already returned (`text`) keeps its selected result and output.
 async fn cancel_at_checkpoint(
     executor: &TestWorkerExecutor,
     agent: &mut McpStdoutAgent,
     name: &'static str,
+    expected_large: &[u8],
 ) -> anyhow::Result<()> {
     let cancelled = executor.spawn_invoke_and_await(
         &agent.component,
@@ -397,6 +404,22 @@ async fn cancel_at_checkpoint(
             || async move {
                 let ready = match name {
                     "cancel-presence" => service.mcp_observation_refreshes().contains(&true),
+                    "text" => {
+                        executor.commit_oplog(&worker_id.agent_id).await.unwrap();
+                        let oplog = executor
+                            .get_oplog(worker_id, OplogIndex::INITIAL)
+                            .await
+                            .unwrap();
+                        let body = oplog.starts_of(ENTITY_INVOKE).last().map(|e| e.oplog_index);
+                        calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|called| called.as_str() == name)
+                            .count()
+                            == 2
+                            && body.is_some_and(|body| !oplog.call(body).ends.is_empty())
+                    }
                     "cancel-output" => {
                         let oplog = executor
                             .get_oplog(worker_id, OplogIndex::INITIAL)
@@ -433,7 +456,15 @@ async fn cancel_at_checkpoint(
     release
         .send(())
         .expect("cancellation checkpoint disconnected");
-    let cancelled = cancelled.await??.into_typed::<CollectedStdout>()?;
+    let cancelled = cancelled.await??.into_typed::<CancelledStdout>()?;
+    if name == "text" {
+        assert_eq!(
+            cancelled,
+            (Ok(()), b"hello stdout".to_vec(), None),
+            "cancellation after the body returned must preserve its selected result and output"
+        );
+        return Ok(());
+    }
     assert!(
         cancelled
             .0
@@ -443,27 +474,46 @@ async fn cancel_at_checkpoint(
         cancelled.0
     );
     assert_eq!(
-        cancelled.1,
-        Err("ByteStreamFailure::Cancelled".to_string()),
+        cancelled.2,
+        Some("ByteStreamFailure::Cancelled".to_string()),
         "cancelled stdout must settle with the ordinary attachment cancellation"
     );
+    if name == "cancel-output" {
+        assert_eq!(
+            cancelled.1,
+            expected_large[..ATTACHMENT_BYTES],
+            "accepted stdout bytes survive cancellation before reader release"
+        );
+    } else {
+        assert!(cancelled.1.is_empty());
+    }
     let oplog = agent.oplog(executor).await?;
     let cancel_start = *oplog
         .starts_of(MCP_CALL)
         .last()
         .expect("cancelled MCP Start");
-    assert!(
-        !oplog.call(cancel_start.oplog_index).ends.is_empty(),
-        "cancelled MCP call must settle durably"
-    );
+    if name == "cancel" {
+        assert!(
+            !oplog
+                .call(cancel_start.oplog_index)
+                .cancellations
+                .is_empty(),
+            "the pending MCP call must be cancelled durably"
+        );
+    } else {
+        assert!(
+            !oplog.call(cancel_start.oplog_index).ends.is_empty(),
+            "the accepted MCP response must survive cancellation"
+        );
+    }
     if name == "cancel-presence" {
         let presence = *oplog
             .starts_of(MCP_PRESENCE)
             .last()
             .expect("presence Start");
         assert!(
-            !oplog.call(presence.oplog_index).ends.is_empty(),
-            "cancelled presence must settle durably"
+            !oplog.call(presence.oplog_index).cancellations.is_empty(),
+            "the pending presence read must be cancelled durably"
         );
     }
     Ok(())
@@ -663,8 +713,8 @@ async fn mcp_stdout_is_durable_before_consumption_and_projects_only_streamable_c
     projects_only_streamable_content(&executor, &agent).await?;
 
     agent.service.set_mcp_refresh_gate(Arc::new(Notify::new()));
-    for name in ["cancel", "cancel-presence", "cancel-output"] {
-        cancel_at_checkpoint(&executor, &mut agent, name).await?;
+    for name in ["cancel", "cancel-presence", "cancel-output", "text"] {
+        cancel_at_checkpoint(&executor, &mut agent, name, &expected_large).await?;
     }
 
     replay_completed_cancellations(executor, &mut agent).await?;

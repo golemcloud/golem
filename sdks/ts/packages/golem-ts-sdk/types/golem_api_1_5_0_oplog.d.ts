@@ -285,6 +285,7 @@ declare module 'golem:api/oplog@1.5.0' {
   export type InvocationCancelRequestedParameters = {
     timestamp: Datetime;
     invocationId: Uuid;
+    entityParentStartIndex?: OplogIndex;
   };
   export type AwaitedRpcParameters = {
     timestamp: Datetime;

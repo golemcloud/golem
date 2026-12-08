@@ -1742,6 +1742,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
             Entry::InvocationCancelRequested(p) => Ok(OplogEntry::InvocationCancelRequested {
                 timestamp,
                 invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
+                entity_parent_start_index,
             }),
             Entry::InvocationCancelDelivered(p) => Ok(OplogEntry::InvocationCancelDelivered {
                 timestamp,

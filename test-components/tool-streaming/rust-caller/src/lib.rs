@@ -889,6 +889,11 @@ pub trait ToolStreamingCaller {
     async fn capable_stdout_before_result(&self, path: String, input: Vec<u8>) -> Vec<u8>;
     async fn hold_synchronous_capable_input(&self, input: Vec<u8>);
     async fn hold_fire_and_forget_capable_input(&self, input: Vec<u8>);
+    async fn cooperative_nested_cancellation(
+        &self,
+        context: golem_rust::agentic::InvocationContext,
+        mode: String,
+    ) -> (bool, Vec<u8>);
     async fn hold_capable_child_after_return(&self, input: Vec<u8>);
     async fn hold_capable_live_output_checkpoint(&self, path: String, input: Vec<u8>);
     async fn capable_modes(&self) -> Vec<String>;
@@ -2279,7 +2284,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let (cancel_target, mut cancel_stdout) = tool_host::create_output();
         let cancelled = rpc.async_invoke_and_await(
             &command,
-            raw_input("marker-echo"),
+            raw_input("cancelled-echo"),
             Some(pump_tool_stdin(cancel_stdin)),
             Some(cancel_target),
             None,
@@ -3778,11 +3783,11 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         // Poll the result throughout the gate wait, not only after cancellation.
         let (result, (), timer) = (raw_result(&native), cancel, timer).join().await;
         assert!(
-            matches!(result, Err(ToolRpcError::Cancelled)),
-            "explicit native cancellation must select cancelled"
+            result.is_ok(),
+            "the native handler preserves its successful return after observing cancellation"
         );
         vec![
-            "cancelled".to_string(),
+            "cancel-observed".to_string(),
             timer.to_string(),
             ClockRaceClient::new()
                 .follow_up()
@@ -3861,7 +3866,9 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         assert_eq!(raw_chunk(&mut cancel_stdout).await, b"native:started");
         assert_eq!(raw_chunk(&mut cancel_stderr).await, b"diagnostic:started");
         cancelled.cancel();
-        assert!(raw_result(&cancelled).await.is_err());
+        raw_result(&cancelled)
+            .await
+            .expect("native handler returned success after cancellation");
 
         let (counter_target, counter_stdout) = tool_host::create_output();
         rpc.invoke_and_await(
@@ -4441,7 +4448,7 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         let (cancel_target, mut cancel_stdout) = tool_host::create_output();
         let cancelled = rpc.async_invoke_and_await(
             &path,
-            raw_input("marker-echo"),
+            raw_input("cancelled-echo"),
             Some(pump_tool_stdin(cancel_stdin)),
             Some(cancel_target),
             None,
@@ -4746,6 +4753,34 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         wait_at_crash_checkpoint("fire-capable-parent-open").await;
     }
 
+    async fn cooperative_nested_cancellation(
+        &self,
+        context: InvocationContext,
+        mode: String,
+    ) -> (bool, Vec<u8>) {
+        let rpc = ToolRpc::create("capable-streaming").expect("capable tool");
+        let (writer, stdin, _closed) = tool_host::create_stdin();
+        let (target, stdout) = tool_host::create_output();
+        let parent = rpc.async_invoke_and_await(
+            &["run-capable".to_string()],
+            raw_capable_input(&format!("cancel-parent:{mode}")),
+            Some(stdin),
+            Some(target),
+            None,
+        );
+        if !mode.ends_with(":normal") {
+            context.signal().cancelled().await;
+            parent.cancel();
+        }
+        let result = parent.get().await;
+        let cancelled = matches!(result, Err(ToolRpcError::Cancelled));
+        if !cancelled {
+            result.expect("nested parent result");
+        }
+        drop(writer);
+        (cancelled, read_all(stdout).await)
+    }
+
     async fn hold_capable_child_after_return(&self, input: Vec<u8>) {
         spawn_local(async move {
             wait_at_crash_checkpoint("capable-child-after-return").await;
@@ -4926,7 +4961,10 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 .is_empty()
         );
         cancelled.cancel();
-        let _ = raw_result(&cancelled).await;
+        assert!(matches!(
+            raw_result(&cancelled).await,
+            Err(ToolRpcError::Cancelled)
+        ));
         drop(cancelled_source);
         drop(cancelled);
         drop(cancelled_stdout);
@@ -5414,9 +5452,12 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         assert!(source.write_all(vec![Ok(input)]).await.is_empty());
         wait_at_crash_checkpoint("capable-open-input").await;
         result.cancel();
+        assert!(matches!(
+            raw_result(&result).await,
+            Err(ToolRpcError::Cancelled)
+        ));
         drop(source);
         drop(stdout);
-        let _ = raw_result(&result).await;
     }
 
     async fn hold_capable_checkpoint(&self, path: String, input: Vec<u8>) {
@@ -5805,13 +5846,18 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             )
             .await
             .expect("bash result");
-        let value = decode_typed_schema_value_owned(result.result.expect("bash returns its output"))
-            .expect("decode bash output");
+        let value =
+            decode_typed_schema_value_owned(result.result.expect("bash returns its output"))
+                .expect("decode bash output");
         let SchemaValue::Record { fields } = value.value() else {
             panic!("bash returns a record")
         };
-        let [SchemaValue::String(stdout), SchemaValue::String(stderr), SchemaValue::U8(0), _] =
-            fields.as_slice()
+        let [
+            SchemaValue::String(stdout),
+            SchemaValue::String(stderr),
+            SchemaValue::U8(0),
+            _,
+        ] = fields.as_slice()
         else {
             panic!("bash failed: {fields:?}")
         };
@@ -6065,7 +6111,10 @@ async fn sqlite_scenario(scenario: &str) -> Vec<String> {
         "agent-holds-tool-waits" => {
             let path = "/sqlite-agent-holds.db";
             let connection = sqlite_database(path);
-            assert_eq!(sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ())), "ok");
+            assert_eq!(
+                sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ())),
+                "ok"
+            );
             assert_eq!(
                 sqlite_outcome(connection.execute("INSERT INTO t VALUES ('agent')", ())),
                 "ok"
@@ -6074,10 +6123,12 @@ async fn sqlite_scenario(scenario: &str) -> Vec<String> {
                 sqlite_sleep_ms(500).await;
                 sqlite_outcome(connection.execute("COMMIT", ()))
             };
-            let (tool_outcome, commit) =
-                (tool().sqlite(path.to_string(), "insert:tool".to_string()), commit)
-                    .join()
-                    .await;
+            let (tool_outcome, commit) = (
+                tool().sqlite(path.to_string(), "insert:tool".to_string()),
+                commit,
+            )
+                .join()
+                .await;
             vec![sqlite_tool_outcome(tool_outcome), commit, sqlite_rows(path)]
         }
         // Like the first scenario, with the agent's commit after a promise checkpoint, so the
@@ -6085,7 +6136,10 @@ async fn sqlite_scenario(scenario: &str) -> Vec<String> {
         "restart-while-tool-waits" => {
             let path = "/sqlite-restart.db";
             let connection = sqlite_database(path);
-            assert_eq!(sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ())), "ok");
+            assert_eq!(
+                sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ())),
+                "ok"
+            );
             assert_eq!(
                 sqlite_outcome(connection.execute("INSERT INTO t VALUES ('agent')", ())),
                 "ok"
@@ -6094,10 +6148,12 @@ async fn sqlite_scenario(scenario: &str) -> Vec<String> {
                 wait_at_promise_checkpoint("sqlite-agent-holds").await;
                 sqlite_outcome(connection.execute("COMMIT", ()))
             };
-            let (tool_outcome, commit) =
-                (tool().sqlite(path.to_string(), "insert:tool".to_string()), commit)
-                    .join()
-                    .await;
+            let (tool_outcome, commit) = (
+                tool().sqlite(path.to_string(), "insert:tool".to_string()),
+                commit,
+            )
+                .join()
+                .await;
             vec![sqlite_tool_outcome(tool_outcome), commit, sqlite_rows(path)]
         }
         // A tool body traps with a transaction open: its lock ends with its Store, and the
@@ -6114,8 +6170,7 @@ async fn sqlite_scenario(scenario: &str) -> Vec<String> {
             connection
                 .busy_timeout(std::time::Duration::ZERO)
                 .expect("set the busy timeout");
-            let after =
-                sqlite_outcome(connection.execute("INSERT INTO t VALUES ('after')", ()));
+            let after = sqlite_outcome(connection.execute("INSERT INTO t VALUES ('after')", ()));
             vec![trapped, after, sqlite_rows(path)]
         }
         // Two connections of the agent's own Store: the second writer is refused at once instead
@@ -6125,7 +6180,10 @@ async fn sqlite_scenario(scenario: &str) -> Vec<String> {
             let first = sqlite_database(path);
             let second = rusqlite::Connection::open(path).expect("open the second connection");
             assert_eq!(sqlite_outcome(first.execute("BEGIN IMMEDIATE", ())), "ok");
-            assert_eq!(sqlite_outcome(first.execute("INSERT INTO t VALUES ('a')", ())), "ok");
+            assert_eq!(
+                sqlite_outcome(first.execute("INSERT INTO t VALUES ('a')", ())),
+                "ok"
+            );
             let started = std::time::Instant::now();
             let refused = sqlite_outcome(second.execute("INSERT INTO t VALUES ('b')", ()));
             let waited = if started.elapsed() < std::time::Duration::from_secs(1) {

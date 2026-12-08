@@ -913,5 +913,6 @@ fn[E] map_remote_tool_error(
       ToolError::RemoteTool(RemoteToolError::ConstraintViolation(message))
     @types.ToolError::InvalidResult(message) =>
       ToolError::RemoteTool(RemoteToolError::InvalidResult(message))
+    @types.ToolError::Cancelled => ToolError::Rpc(RpcError::Cancelled)
   }
 }

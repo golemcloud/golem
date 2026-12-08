@@ -847,6 +847,8 @@ fn[T : @schema.IntoSchema + @schema.FromSchema, E] __golem_middleware_decode_can
       Err(@toolMiddleware.ToolInvokeError::ConstraintViolation(message))
     @types.ToolError::InvalidResult(message) =>
       Err(@toolMiddleware.ToolInvokeError::InvalidResult(message))
+    @types.ToolError::Cancelled =>
+      Err(@toolMiddleware.ToolInvokeError::Cancelled)
     @types.ToolError::CustomError(value) => {
       @model.drop_wit_capabilities(value.payload.value)
       Err(

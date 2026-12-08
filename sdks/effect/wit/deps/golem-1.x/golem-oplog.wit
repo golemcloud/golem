@@ -267,6 +267,7 @@ interface oplog {
     record invocation-cancel-requested-parameters {
         timestamp: datetime,
         invocation-id: uuid,
+        entity-parent-start-index: option<oplog-index>,
     }
 
     record awaited-rpc-parameters {

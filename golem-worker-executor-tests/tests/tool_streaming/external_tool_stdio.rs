@@ -50,10 +50,10 @@ pub(super) const RUN_MARKER: &[u8] = b"marker:";
 const SESSION_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// An agent of its own executor that has the `streaming` tool.
-struct StreamingToolAgent {
-    context: TestContext,
-    executor: TestWorkerExecutor,
-    worker_id: OwnedAgentId,
+pub(super) struct StreamingToolAgent {
+    pub(super) context: TestContext,
+    pub(super) executor: TestWorkerExecutor,
+    pub(super) worker_id: OwnedAgentId,
 }
 
 /// The client side of an accepted external tool call session: the sender of its requests, its
@@ -66,17 +66,17 @@ pub(super) struct ExternalToolSession {
 
 /// An external tool call whose body runs: its marker arrived on stdout, and the client holds
 /// its stdin open.
-struct RunningExternalToolCall {
-    agent: StreamingToolAgent,
-    session: ExternalToolSession,
-    stdout: Vec<u8>,
+pub(super) struct RunningExternalToolCall {
+    pub(super) agent: StreamingToolAgent,
+    pub(super) session: ExternalToolSession,
+    pub(super) stdout: Vec<u8>,
 }
 
 /// An external tool call that ended with a success, with what a test needs to go on with its
 /// agent.
-struct EndedExternalToolCall {
-    stdout_after_marker: String,
-    agent: StreamingToolAgent,
+pub(super) struct EndedExternalToolCall {
+    pub(super) stdout_after_marker: String,
+    pub(super) agent: StreamingToolAgent,
 }
 
 /// The accepted stream of `role`. Panics when the acceptance has no such stream.
@@ -104,7 +104,7 @@ async fn stream_terminals_of(
 }
 
 /// Starts `streaming run` in `mode` from outside the agent, with stdin and stdout attached.
-async fn start_external_streaming_run(
+pub(super) async fn start_external_streaming_run(
     executor: &TestWorkerExecutor,
     context: &TestContext,
     worker_id: &AgentId,
@@ -345,7 +345,7 @@ async fn stdout_of_a_successful_run_with_terminal(
 }
 
 /// Starts an executor and a new agent that has the `streaming` tool.
-async fn start_an_agent_with_the_streaming_tool(
+pub(super) async fn start_an_agent_with_the_streaming_tool(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     provider: &PrecompiledComponent,
@@ -372,7 +372,7 @@ async fn start_an_agent_with_the_streaming_tool(
 
 /// Starts `streaming run` in `mode` from outside a new agent and waits for the marker on
 /// stdout: the tool body runs, and the client holds its stdin open.
-async fn start_an_external_tool_call(
+pub(super) async fn start_an_external_tool_call(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     provider: &PrecompiledComponent,
@@ -651,7 +651,7 @@ async fn a_cancelled_stdin_is_replayed_after_a_restart(
         assert_eq!(matching[0].origin, StreamTerminalOrigin::Source);
         assert_eq!(matching[0].sequence, 0);
         assert_eq!(matching[0].terminal, terminal);
-        the_agent_answers_after_a_restart(ended).await?;
+        the_agent_answers_after_a_restart(ended, "streaming").await?;
     }
     Ok(())
 }
@@ -731,10 +731,13 @@ async fn external_tool_stdout_failures_are_replayed_after_a_restart(
         assert_eq!(matching[0].terminal, terminal);
         drop(sender);
         drop(responses);
-        the_agent_answers_after_a_restart(EndedExternalToolCall {
-            stdout_after_marker: String::new(),
-            agent,
-        })
+        the_agent_answers_after_a_restart(
+            EndedExternalToolCall {
+                stdout_after_marker: String::new(),
+                agent,
+            },
+            "streaming",
+        )
         .await?;
     }
     Ok(())
@@ -879,14 +882,17 @@ async fn external_tool_stdout_attachment_limit_is_replayed_after_a_restart(
     assert_eq!(matching[0].terminal, terminal);
     drop(sender);
     drop(responses);
-    the_agent_answers_after_a_restart(EndedExternalToolCall {
-        stdout_after_marker: String::new(),
-        agent: StreamingToolAgent {
-            context,
-            executor,
-            worker_id,
+    the_agent_answers_after_a_restart(
+        EndedExternalToolCall {
+            stdout_after_marker: String::new(),
+            agent: StreamingToolAgent {
+                context,
+                executor,
+                worker_id,
+            },
         },
-    })
+        "streaming",
+    )
     .await
 }
 
@@ -916,7 +922,7 @@ async fn a_stdin_cancelled_during_a_single_wait_is_replayed_after_a_restart(
         cancelled.stdout_after_marker,
         "stdin-failed:ByteStreamFailure::Failed(\"stream producer cancelled\")"
     );
-    the_agent_answers_after_a_restart(cancelled).await
+    the_agent_answers_after_a_restart(cancelled, "streaming").await
 }
 
 /// Covers a tool body that made host calls while it read its stdin, and read the end of its
@@ -991,7 +997,7 @@ async fn a_stdin_closed_after_a_completed_wait_is_replayed_after_a_restart(
     read_stdout_of_an_external_tool_call_until(&mut call, b"first;").await?;
     let closed = close_the_stdin_of_an_external_tool_call(call, close).await?;
     assert_eq!(closed.stdout_after_marker, expected_stdout_after_marker);
-    the_agent_answers_after_a_restart(closed).await
+    the_agent_answers_after_a_restart(closed, "streaming").await
 }
 
 /// Reads the stdout of a running external tool call until what it wrote after the marker ends
@@ -1031,7 +1037,10 @@ async fn read_stdout_of_an_external_tool_call_until(
 /// executor has no agent in memory: the call loads the agent, and the load replays the ended
 /// call from the journals. The replay must neither fail the agent nor leave the new call
 /// without an answer.
-async fn the_agent_answers_after_a_restart(ended: EndedExternalToolCall) -> anyhow::Result<()> {
+pub(super) async fn the_agent_answers_after_a_restart(
+    ended: EndedExternalToolCall,
+    tool: &str,
+) -> anyhow::Result<()> {
     let EndedExternalToolCall {
         agent:
             StreamingToolAgent {
@@ -1049,7 +1058,11 @@ async fn the_agent_answers_after_a_restart(ended: EndedExternalToolCall) -> anyh
 
     let executor = executor.restart(Teardown::Drop).await?;
     let mut session =
-        start_external_streaming_run(&executor, &context, &worker_id.agent_id, "empty").await?;
+        start_external_run_of(&executor, &context, &worker_id.agent_id, tool, "empty").await?;
+    session
+        .sender
+        .send(stdin_close_request(&session.accepted, StdinClose::End))
+        .await?;
     let next_call = stdout_of_a_successful_run(
         &mut session.responses,
         "the end of the call after the restart",
@@ -1172,7 +1185,7 @@ fn stdin_item_request(
 }
 
 /// [`stdin_close_request`] for a stdin that the client sent `bytes_sent` bytes to.
-fn stdin_close_request_after(
+pub(super) fn stdin_close_request_after(
     accepted: &InvocationAccepted,
     close: StdinClose,
     bytes_sent: u64,
@@ -1190,7 +1203,7 @@ fn stdin_close_request_after(
 impl RunningExternalToolCall {
     /// Reads the call's stdout until it is `expected`. The body has then written all of it and
     /// still runs.
-    async fn read_stdout_until_it_is(&mut self, expected: &str) -> anyhow::Result<()> {
+    pub(super) async fn read_stdout_until_it_is(&mut self, expected: &str) -> anyhow::Result<()> {
         within(
             SESSION_READ_TIMEOUT,
             format!("{expected:?} on stdout"),
@@ -1334,7 +1347,7 @@ async fn start_an_executor_with_the_native_streaming_tool(
 
 /// Starts `native-streaming run` in `mode` from outside a new agent. The body is a native one:
 /// a host task reads the stdin of the call for it. The client holds that stdin open.
-async fn start_an_external_native_run(
+pub(super) async fn start_an_external_native_run(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     caller: &PrecompiledComponent,

@@ -475,6 +475,7 @@ pub fn[E] RawToolInvocation::decode_input(
     @types.ToolError::ConstraintViolation(message) =>
       Err(ConstraintViolation(message))
     @types.ToolError::InvalidResult(message) => Err(InvalidResult(message))
+    @types.ToolError::Cancelled => Err(Cancelled)
     @types.ToolError::CustomError(value) => {
       @model.drop_wit_capabilities(value.payload.value)
       Err(
@@ -741,6 +742,7 @@ pub async fn UnderlyingTool::invoke_raw(
           @types.ToolError::ConstraintViolation(message) =>
             ConstraintViolation(message)
           @types.ToolError::InvalidResult(message) => InvalidResult(message)
+          @types.ToolError::Cancelled => Cancelled
           @types.ToolError::CustomError(error) => UnknownToolError(error)
         },
       )
@@ -877,6 +879,7 @@ fn decode_raw_tool_error(
     @types.ToolError::ConstraintViolation(message) =>
       ConstraintViolation(message)
     @types.ToolError::InvalidResult(message) => InvalidResult(message)
+    @types.ToolError::Cancelled => Cancelled
     @types.ToolError::CustomError(error) => UnknownToolError(error)
   }
 }
@@ -899,10 +902,7 @@ pub fn encode_raw_tool_error(
     Denied(message) => @types.ToolError::ConstraintViolation(message)
     InternalError(message) =>
       @types.ToolError::InvalidResult("internal error: \{message}")
-    Cancelled =>
-      @types.ToolError::ConstraintViolation(
-        "underlying invocation was cancelled",
-      )
+    Cancelled => @types.ToolError::Cancelled
     ResourceExhausted(message) =>
       @types.ToolError::ConstraintViolation(
         "underlying invocation exhausted resources: \{message}",

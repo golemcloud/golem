@@ -327,6 +327,7 @@ object ToolWireInteropSpec extends ZIOSpecDefault {
         WitToolError.InvalidInput("bad input"),
         WitToolError.ConstraintViolation("mutex violated"),
         WitToolError.InvalidResult("wrong type"),
+        WitToolError.Cancelled,
         WitToolError.CustomError(WitCustomToolError("failure", typed("boom")))
       )
       val roundtripped = errors.map(e => ToolWireInterop.toolErrorFromJs(ToolWireInterop.toolErrorToJs(e)))
@@ -357,6 +358,7 @@ object ToolWireInteropSpec extends ZIOSpecDefault {
         WitToolError.InvalidInput("x"),
         WitToolError.ConstraintViolation("x"),
         WitToolError.InvalidResult("x"),
+        WitToolError.Cancelled,
         WitToolError.CustomError(WitCustomToolError("failure", typed("x")))
       ).map(e => dyn(ToolWireInterop.toolErrorToJs(e)).tag.asInstanceOf[String])
       assertTrue(
@@ -366,6 +368,7 @@ object ToolWireInteropSpec extends ZIOSpecDefault {
           "invalid-input",
           "constraint-violation",
           "invalid-result",
+          "cancelled",
           "custom-error"
         )
       )
