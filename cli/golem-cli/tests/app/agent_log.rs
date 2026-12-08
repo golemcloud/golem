@@ -155,20 +155,42 @@ async fn agent_log_shows_the_open_lines_before_the_error_of_a_later_page() {
     let proxy = start_failing_log_proxy(router, first_page).await;
     ctx.add_env_var("GOLEM_BUILTIN_LOCAL_URL", proxy);
 
+    let open_lines = [
+        format!("[2026-01-01T00:00:01.000Z] [STDOUT  ] [{agent}.{stdout_writer}] hel"),
+        format!("[2026-01-01T00:00:02.000Z] [STDERR  ] [{agent}.{stderr_writer}] oops"),
+    ];
+
+    // The open lines are output of the command, on stdout; the error is on stderr.
+    let outputs = ctx.cli([cmd::AGENT, "log", agent]).await;
+    assert!(!outputs.success(), "the failed page read fails the command");
+    let (stdout, stderr) = (outputs.stdout_text(), outputs.stderr_text());
+    for expected in &open_lines {
+        assert!(
+            stdout.lines().any(|line| line == expected),
+            "the line that the first page left open shows on stdout: {expected}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+    // The CLI wraps the error message, so the check joins its words.
+    assert!(
+        stderr
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("scripted failure of a later page"),
+        "the error of the page read shows on stderr:\n{stderr}"
+    );
+
+    // The open lines show before the error.
     let (success, output) = agent_log_in_write_order(&ctx, agent).await;
     assert!(
         !success,
         "the failed page read fails the command:\n{output}"
     );
-    // The CLI wraps the error message, so the error is found by its first words.
     let error = output
         .find("scripted failure")
         .unwrap_or_else(|| panic!("the command shows the error of the page read:\n{output}"));
-    for expected in [
-        format!("[2026-01-01T00:00:01.000Z] [STDOUT  ] [{agent}.{stdout_writer}] hel\n"),
-        format!("[2026-01-01T00:00:02.000Z] [STDERR  ] [{agent}.{stderr_writer}] oops\n"),
-    ] {
-        let line = output.find(&expected).unwrap_or_else(|| {
+    for expected in &open_lines {
+        let line = output.find(&format!("{expected}\n")).unwrap_or_else(|| {
             panic!("the command shows the line that the first page left open: {expected}\n{output}")
         });
         assert!(
