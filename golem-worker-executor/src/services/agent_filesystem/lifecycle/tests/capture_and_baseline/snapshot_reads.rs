@@ -721,20 +721,27 @@ async fn a_listing_asks_the_store_once_for_each_directory() {
         .map(|index| format!("linked/{index:02}.txt"))
         .collect::<Vec<_>>();
     let restore = CaptureRestore::new(
-        &[("a.txt", b"saved"), ("b.txt", b"other content")],
+        &[
+            ("a.txt", b"saved"),
+            ("b.txt", b"other content"),
+            ("nested/a.txt", b"nested content"),
+        ],
         &record(
             &[],
             serde_json::json!([]),
             serde_json::json!([
                 { "first": "a.txt", "others": others[..10] },
                 { "first": "b.txt", "others": others[10..] },
+                { "first": "nested/a.txt", "others": ["linked/nested.txt"] },
             ]),
         ),
         1,
     );
 
     let listed = list(&scratch, &restore, "/linked").await.unwrap();
-    let store_listings = restore.listed.lock().unwrap().clone();
+    let mut store_listings = restore.listed.lock().unwrap().clone();
+    // The directories of the first names have no order between them.
+    store_listings[1..].sort();
 
     let GetFileSystemNodeResult::Ok(nodes) = listed else {
         panic!("{listed:?}");
@@ -755,11 +762,16 @@ async fn a_listing_asks_the_store_once_for_each_directory() {
                     AgentFilePermissions::ReadWrite
                 ))
             ))
+            .chain([("nested.txt", Some((14, AgentFilePermissions::ReadWrite)))])
             .collect::<Vec<_>>()
     );
-    // The other names of the saved files come from one listing of the directory of the files.
+    // The other names of the saved files come from one listing of each directory of the files.
     assert_eq!(
         store_listings,
-        vec![PathBuf::from("tree/linked"), PathBuf::from("tree")]
+        vec![
+            PathBuf::from("tree/linked"),
+            PathBuf::from("tree"),
+            PathBuf::from("tree/nested")
+        ]
     );
 }
