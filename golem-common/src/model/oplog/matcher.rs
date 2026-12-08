@@ -473,6 +473,12 @@ impl PublicOplogEntry {
                         PublicAgentInvocation::ExternalTool(params) => {
                             Self::string_match("external-tool", &[], query_path, query)
                                 || Self::string_match(&params.tool_name, &[], query_path, query)
+                                || Self::string_match(
+                                    &params.invocation_id.to_string(),
+                                    &[],
+                                    query_path,
+                                    query,
+                                )
                         }
                         PublicAgentInvocation::SaveSnapshot(_) => {
                             Self::string_match("save-snapshot", &[], query_path, query)
