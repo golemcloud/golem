@@ -1401,3 +1401,30 @@ guarantee. Await each operation before starting the next when order matters.
 - On Apache Ignite, a statement on a transaction can run between two `get-next` calls of a
   result stream of the same transaction.
 - A result stream opened on a connection, outside a transaction, does not block the connection.
+
+### Apache Ignite: table changes and open transactions
+
+On Apache Ignite, `CREATE TABLE`, `DROP TABLE` and `CREATE INDEX` start a partition map exchange
+on the cluster. The exchange waits until every transaction that has written finishes, and
+Ignite holds back new statements until the exchange completes. This applies to statements from
+every client of the cluster, including other agents.
+
+An agent can therefore block itself. Suppose its transaction has written, and it then waits for a
+statement on another connection before it commits. If any client changes a table in between, that
+statement waits for the transaction, and the transaction waits for that statement. Both wait
+until the request timeout of the Ignite client, 30 seconds, fails the statement. An agent that
+changes a table while its own transaction has written blocks itself the same way. Sequential code
+can do this too; it does not need concurrent database calls.
+
+A statement that timed out can still take effect after the timeout. Golem treats a timeout as a
+transient failure and retries the statement under the agent's retry policy, so a write can apply
+more than once.
+
+- Commit or roll back a transaction that has written before you wait for a statement on another
+  connection.
+- Change tables when no transactions are open, for example in a migration step before the agents
+  start.
+- When a duplicate write matters, make the write idempotent, for example with `MERGE INTO` on a
+  primary key.
+- To bound the wait, configure `TransactionConfiguration.txTimeoutOnPartitionMapExchange` on the
+  Ignite servers. Ignite then rolls back the transactions that block an exchange.
