@@ -381,7 +381,7 @@ async fn emit_stdio_event_access<Ctx: WorkerCtx, U: 'static>(
             ctx.state.oplog.clone(),
             ctx.state.is_live(),
             ctx.entity_parent_start_index(),
-            ctx.primary_invocation_anchor(),
+            ctx.log_invocation_anchor(),
             trace_context,
         )
     });

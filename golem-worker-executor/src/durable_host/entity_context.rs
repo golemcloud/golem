@@ -313,13 +313,22 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     /// The `AgentInvocationStarted` of the agent invocation that runs code of this Store with no
-    /// enclosing entity `Start`. A guest read and a log line record it next to
+    /// enclosing entity `Start`. A guest read records it next to
     /// [`Self::entity_parent_start_index`].
-    pub(crate) fn primary_invocation_anchor(&self) -> Option<OplogIndex> {
+    fn primary_invocation_anchor(&self) -> Option<OplogIndex> {
         self.entity_parent_start_index()
             .is_none()
             .then(|| self.invocation_anchor())
             .flatten()
+    }
+
+    /// The writer anchor that a log line of this Store records next to
+    /// [`Self::entity_parent_start_index`]: the [`Self::primary_invocation_anchor`] of code that
+    /// runs with an invocation ID. Code without one, such as a snapshot hook or agent-level work,
+    /// records none, although its entry keeps the start index of the invocation before it.
+    pub(crate) fn log_invocation_anchor(&self) -> Option<OplogIndex> {
+        self.current_invocation_id()
+            .and_then(|_| self.primary_invocation_anchor())
     }
 
     pub(in crate::durable_host) fn guest_read_order(&self) -> Option<replay_state::GuestReadOrder> {
