@@ -5121,6 +5121,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "httparse",
  "jiff 1.0.3",
  "libc",
  "log",
