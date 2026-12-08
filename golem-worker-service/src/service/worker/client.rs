@@ -6321,14 +6321,15 @@ mod file_read_tests {
     }
 
     fn head(total_size: u64, offset: u64, length: u64) -> Result<Response, Status> {
-        frame(Frame::Header(
+        let mut header: golem_api_grpc::proto::golem::worker::FileReadHead =
             FileReadHead::File(FileReadMetadata {
                 total_size,
                 selection: FileReadExtent::Selected { offset, length },
                 modified_at: None,
             })
-            .into(),
-        ))
+            .into();
+        header.source = Some(FileReadSource::Live.into());
+        frame(Frame::Header(header))
     }
 
     #[test]
