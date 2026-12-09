@@ -670,8 +670,9 @@ async fn a_new_invocation_starts_where_the_guest_blocks(
 /// after the last invocation of the busy period settled (D8: the agent is busy while it runs). A
 /// leaves background work that waits on in-guest state, so A settles at idle; B wakes it and
 /// returns. The woken work then waits on a timer with no call in flight, and its timer
-/// completes, and its commit makes its entries visible, without any further invocation. A real
-/// restart replays the woken work once.
+/// completes, and its commit makes its entries visible, without any further invocation. The
+/// woken work still belongs to A, so its timer is numbered under A's anchor. A real restart
+/// replays the woken work once.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
@@ -728,6 +729,34 @@ async fn agent_level_work_runs_after_the_last_invocation_settled(
         },
     )
     .await?;
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    let leave_waiter = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(params)
+                if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                    if call.method_name == "leave_waiter") =>
+            {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .expect("leave_waiter started");
+    let timer = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(params) if params.function_name.ends_with("wait-for") => {
+                Some(params)
+            }
+            _ => None,
+        })
+        .expect("the woken background work starts a timer");
+    assert_eq!(
+        timer.invocation_id.map(|id| id.anchor),
+        Some(leave_waiter),
+        "the woken work belongs to the invocation that started it (Rule 8), not to the \
+         invocation that woke it"
+    );
     let total: u64 = executor
         .invoke_and_await_typed(&component, &agent, "total", data_value!())
         .await?;

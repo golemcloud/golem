@@ -65,6 +65,9 @@ that reach the guest) derives from oplog indices or recorded data — `derive_id
 `AgentId::ephemeral_invocation` (from the owner key). Fresh randomness or clock reads are
 allowed only when appended and committed before the guest can observe them and read back on
 replay (as `caller_attempt_id` does); unrecorded guest-observable randomness is a bug.
+Scheduling is not recorded data either: a guest call of an invocation that already closed is
+numbered under that invocation's anchor and ordinals (`numbering_root`), never under the
+invocation the loop happens to run.
 
 ## Repair is owned by the call's protocol
 

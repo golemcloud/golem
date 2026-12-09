@@ -1826,12 +1826,16 @@ impl PrivateDurableWorkerState {
     }
 
     /// Forgets the export return signals of the invocations whose entries closed: their late work
-    /// reads the entry of the invocation the loop runs.
-    fn retain_open_export_returns(&self) {
+    /// reads the entry of the invocation the loop runs. Forgets the numbering of the closed
+    /// invocations whose tasks all exited.
+    fn retain_open_export_returns(&mut self) {
         let invocations = &self.invocations;
         self.attribution.retain_export_returned(|key| {
             key == invocations.loop_key() || invocations.is_open(key)
         });
+        let attribution = &self.attribution;
+        self.invocations
+            .retain_closed_numbering(|key| attribution.has_task_group(key));
     }
 
     /// Sets the `AgentInvocationStarted` index of the invocation the loop runs.

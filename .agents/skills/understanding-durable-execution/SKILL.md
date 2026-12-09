@@ -2408,6 +2408,13 @@ would capture host-task context too early for the per-poll switch.
 - Calls observed by a custom invocation, calls while snapshotting, and calls outside an
   invocation record no id. Replay never claims observed calls; calls without an id are claimed in
   oplog order.
+- A call of an invocation whose execution-state entry closed, such as a guest task that resumes
+  after its invocation settled, still belongs to that invocation (spec Rule 8): it continues the
+  closed invocation's anchor and ordinals (`Invocations::closed_numbering`, used by
+  `DurableWorkerCtx::numbering_root`), kept until the invocation's task groups exit.
+  `Invocations::key` would read the entry of the invocation the loop runs at that call, which
+  depends on scheduling: a live run that numbered the call under that invocation made replay count
+  it as that invocation's own work and close it as abandoned.
 
 **Entry ownership.** A reader that drives the cursor without owning the entry at its head — a
 positional marker read, a direct call awaiting its own `End`, a sibling's terminal drain — is
