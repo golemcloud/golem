@@ -76,6 +76,7 @@ use effects::classified_error;
 #[cfg(test)]
 use effects::classify_failure;
 use effects::classify_query_error;
+use effects::classify_startup_error;
 use effects::decide_effect;
 use effects::decide_generation_effect;
 use effects::decide_resize_effect;

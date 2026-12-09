@@ -21,7 +21,6 @@ use super::{NativeNameModeSource, NativeRoot, QuotaAuthority, SandboxFilesystem}
 use crate::filesystem::sandbox::FilesystemStorageError;
 use crate::filesystem::volume::FilesystemVolume;
 use golem_common::model::RetryConfig;
-use std::fs::File;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -131,17 +130,22 @@ impl DirectoryProvisioning {
         root: PathBuf,
         lifecycle: OwnedMutexGuard<()>,
     ) -> Result<SandboxFilesystem, FilesystemStorageError> {
-        let directory = match File::open(&root) {
-            Ok(directory) => directory,
-            Err(error) => {
-                return Err(rollback_creation(
-                    &root,
-                    FilesystemStorageError::io("open fresh runtime directory", Some(&root), error),
-                    &self.cleanup_retry,
-                )
-                .await);
-            }
-        };
+        let directory =
+            match cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()) {
+                Ok(directory) => directory.into_std_file(),
+                Err(error) => {
+                    return Err(rollback_creation(
+                        &root,
+                        FilesystemStorageError::io(
+                            "open fresh runtime directory",
+                            Some(&root),
+                            error,
+                        ),
+                        &self.cleanup_retry,
+                    )
+                    .await);
+                }
+            };
         let native_root = match NativeRoot::initialize(root.clone(), directory).await {
             Ok(native_root) => native_root,
             Err(error) => {

@@ -31,6 +31,15 @@
 //! directory with `O_DIRECTORY | O_NOFOLLOW` and changes the mode with `fchmod`, so a directory at
 //! mode `0000` gives `EACCES`. The clear does not enter a directory of another device than `into`,
 //! and a tree deeper than [`MOST_CLEAR_DEPTH`] levels makes it fail.
+//!
+//! On Windows, directory capabilities keep the ancestors open without delete sharing, so they
+//! cannot be renamed during the walk. Each child is opened without following links. The clear
+//! deletes files and links by handle without changing attributes shared by other hard links.
+//! Before enumeration, the opened root must resolve to a canonical local drive path. Network
+//! paths and other root forms are unsupported.
+//! Unknown reparse points are refused. Each opened directory must be on the root volume, with
+//! the same depth limit. It deletes an empty child directory through its pinned handle,
+//! ignoring the read-only attribute, before closing it.
 
 /// The deepest level of directories that the clear enters. The clear holds one descriptor for
 /// each level.
@@ -63,6 +72,12 @@ pub(super) fn clear_entry(directory: bool, same_device: bool) -> ClearEntry {
 pub(in crate::filesystem_snapshot::backend::rustic) trait ClearHook:
     Send + Sync
 {
+    /// Substitutes the final path of an opened Windows root for validation.
+    #[cfg(windows)]
+    fn final_root_path(&self, _root: &cap_std::fs::Dir) -> Option<Vec<u16>> {
+        None
+    }
+
     /// Runs after the clear removed an entry. An error ends the clear with that error.
     fn after_entry(&self) -> std::io::Result<()> {
         Ok(())
@@ -117,6 +132,7 @@ impl Hooks<'_> {
 }
 
 /// Tells whether `into` has no entry.
+#[cfg(test)]
 pub(super) fn is_empty(into: &std::path::Path) -> std::io::Result<bool> {
     Ok(std::fs::read_dir(into)?.next().transpose()?.is_none())
 }
@@ -152,12 +168,18 @@ fn walk(into: &std::path::Path, hooks: Hooks<'_>) -> std::io::Result<()> {
     unix::clear_tree(root, into, device, hooks)
 }
 
+#[cfg(any(windows, test))]
+mod windows;
+
+#[cfg(windows)]
+use windows::walk;
+
 /// The clear is not built for this platform, so it gives an error of the kind `Unsupported`.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn walk(_into: &std::path::Path, _hooks: Hooks<'_>) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "the clear of the directory of a restore runs only on unix",
+        "the clear of the directory of a restore runs only on unix or Windows",
     ))
 }
 
@@ -364,20 +386,46 @@ pub(in crate::filesystem_snapshot::backend::rustic) fn destination_is_valid(
     let refused = |kind, reason: &str| {
         std::io::Error::new(kind, format!("the directory {} {reason}", into.display()))
     };
-    let metadata = std::fs::metadata(into)?;
-    if !metadata.is_dir() {
-        return Err(refused(
-            std::io::ErrorKind::NotADirectory,
-            "is not a directory",
-        ));
-    }
     if into.to_str().is_none() {
         return Err(refused(
             std::io::ErrorKind::InvalidInput,
             "does not have a UTF-8 path",
         ));
     }
-    let first = std::fs::read_dir(into)?.next().transpose()?;
+    #[cfg(windows)]
+    let first = {
+        let root = cap_std::fs::Dir::open_ambient_dir(into, cap_std::ambient_authority()).map_err(
+            |error| {
+                if error.kind() == std::io::ErrorKind::NotADirectory {
+                    refused(std::io::ErrorKind::NotADirectory, "is not a directory")
+                } else {
+                    error
+                }
+            },
+        )?;
+        windows::require_local_root(
+            &root,
+            into,
+            Hooks {
+                #[cfg(test)]
+                hook: &NoHook,
+                #[cfg(not(test))]
+                _none: std::marker::PhantomData,
+            },
+        )?;
+        root.entries()?.next().transpose()?
+    };
+    #[cfg(not(windows))]
+    let first = {
+        let metadata = std::fs::metadata(into)?;
+        if !metadata.is_dir() {
+            return Err(refused(
+                std::io::ErrorKind::NotADirectory,
+                "is not a directory",
+            ));
+        }
+        std::fs::read_dir(into)?.next().transpose()?
+    };
     match first {
         Some(_) => Err(refused(
             std::io::ErrorKind::DirectoryNotEmpty,

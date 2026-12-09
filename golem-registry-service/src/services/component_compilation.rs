@@ -24,8 +24,7 @@ use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_service_base::grpc::client::GrpcClient;
 use std::fmt::{Debug, Formatter};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tonic::codec::CompressionEncoding;
 use tonic::transport::Channel;
@@ -40,7 +39,7 @@ pub trait ComponentCompilationService: Debug + Send + Sync {
         component_revision: ComponentRevision,
     );
 
-    fn set_own_grpc_port(&self, grpc_port: u16);
+    async fn set_own_grpc_port(&self, grpc_port: u16);
 }
 
 pub fn configured(config: &ComponentCompilationConfig) -> Arc<dyn ComponentCompilationService> {
@@ -52,9 +51,44 @@ pub fn configured(config: &ComponentCompilationConfig) -> Arc<dyn ComponentCompi
     }
 }
 
+struct Compilation {
+    environment_id: EnvironmentId,
+    component_id: ComponentId,
+    component_revision: ComponentRevision,
+}
+
+enum State {
+    WaitingForPort { pending: Vec<Compilation> },
+    Ready { port: u16 },
+}
+
+enum Event {
+    Enqueue(Compilation),
+    SetPort(u16),
+}
+
+fn transition(state: &mut State, event: Event) -> Vec<(Compilation, u16)> {
+    match event {
+        Event::Enqueue(request) => match state {
+            State::WaitingForPort { pending } => {
+                pending.push(request);
+                Vec::new()
+            }
+            State::Ready { port } => vec![(request, *port)],
+        },
+        Event::SetPort(port) => {
+            let pending = match std::mem::replace(state, State::Ready { port }) {
+                State::WaitingForPort { pending } => pending,
+                State::Ready { .. } => Vec::new(),
+            };
+            pending.into_iter().map(|request| (request, port)).collect()
+        }
+    }
+}
+
 pub struct GrpcComponentCompilationService {
     client: GrpcClient<ComponentCompilationServiceClient<OtelGrpcService<Channel>>>,
-    own_grpc_port: AtomicU16,
+    state: Mutex<State>,
     enqueue_timeout: Duration,
 }
 
@@ -74,32 +108,20 @@ impl GrpcComponentCompilationService {
         );
         Self {
             client,
-            own_grpc_port: AtomicU16::new(0),
+            state: Mutex::new(State::WaitingForPort {
+                pending: Vec::new(),
+            }),
             enqueue_timeout: config.enqueue_timeout,
         }
     }
-}
 
-impl Debug for GrpcComponentCompilationService {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ComponentCompilationServiceDefault")
-            .finish()
-    }
-}
-
-#[async_trait]
-impl ComponentCompilationService for GrpcComponentCompilationService {
-    async fn enqueue_compilation(
-        &self,
-        environment_id: EnvironmentId,
-        component_id: ComponentId,
-        component_revision: ComponentRevision,
-    ) {
-        let component_service_port = match self.own_grpc_port.load(Ordering::Acquire) {
-            0 => None,
-            port => Some(port as u32),
-        };
-
+    async fn send_compilation(&self, request: Compilation, port: u16) {
+        let Compilation {
+            environment_id,
+            component_id,
+            component_revision,
+        } = request;
+        let component_service_port = Some(port as u32);
         let call = self.client.call("enqueue-compilation", move |client| {
             Box::pin(async move {
                 let request = ComponentCompilationRequest {
@@ -145,9 +167,41 @@ impl ComponentCompilationService for GrpcComponentCompilationService {
             .with_label_values(&[outcome])
             .inc();
     }
+}
 
-    fn set_own_grpc_port(&self, grpc_port: u16) {
-        self.own_grpc_port.store(grpc_port, Ordering::Release);
+impl Debug for GrpcComponentCompilationService {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComponentCompilationServiceDefault")
+            .finish()
+    }
+}
+
+#[async_trait]
+impl ComponentCompilationService for GrpcComponentCompilationService {
+    async fn enqueue_compilation(
+        &self,
+        environment_id: EnvironmentId,
+        component_id: ComponentId,
+        component_revision: ComponentRevision,
+    ) {
+        let ready = transition(
+            &mut self.state.lock().unwrap(),
+            Event::Enqueue(Compilation {
+                environment_id,
+                component_id,
+                component_revision,
+            }),
+        );
+        for (request, port) in ready {
+            self.send_compilation(request, port).await;
+        }
+    }
+
+    async fn set_own_grpc_port(&self, grpc_port: u16) {
+        let ready = transition(&mut self.state.lock().unwrap(), Event::SetPort(grpc_port));
+        for (request, port) in ready {
+            self.send_compilation(request, port).await;
+        }
     }
 }
 
@@ -169,7 +223,7 @@ impl ComponentCompilationService for DisabledComponentCompilationService {
         _component_revision: ComponentRevision,
     ) {
     }
-    fn set_own_grpc_port(&self, _grpc_port: u16) {}
+    async fn set_own_grpc_port(&self, _grpc_port: u16) {}
 }
 
 #[cfg(test)]
@@ -190,7 +244,7 @@ mod tests {
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::{Request, Response, Status};
 
-    struct CompilationServer;
+    struct CompilationServer(tokio::sync::mpsc::UnboundedSender<ComponentCompilationRequest>);
 
     #[async_trait]
     impl GrpcService for CompilationServer {
@@ -198,7 +252,9 @@ mod tests {
             &self,
             request: Request<ComponentCompilationRequest>,
         ) -> Result<Response<ComponentCompilationResponse>, Status> {
-            let result = match request.into_inner().component_revision {
+            let request = request.into_inner();
+            self.0.send(request).unwrap();
+            let result = match request.component_revision {
                 0 => Some(component_compilation_response::Result::Success(Empty {})),
                 revision @ (1 | 2) => Some(component_compilation_response::Result::Failure(
                     ComponentCompilationError {
@@ -244,16 +300,37 @@ mod tests {
             multiplier: 1.0,
             max_jitter_factor: None,
         };
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
         tasks.spawn(
             tonic::transport::Server::builder()
                 .add_service(
-                    ComponentCompilationServiceServer::new(CompilationServer)
+                    ComponentCompilationServiceServer::new(CompilationServer(sent))
                         .accept_compressed(CompressionEncoding::Gzip)
                         .send_compressed(CompressionEncoding::Gzip),
                 )
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
         let service = GrpcComponentCompilationService::new(&config);
+        let initial = [
+            (EnvironmentId::new(), ComponentId::new()),
+            (EnvironmentId::new(), ComponentId::new()),
+        ];
+        for (environment_id, component_id) in initial {
+            service
+                .enqueue_compilation(environment_id, component_id, ComponentRevision::INITIAL)
+                .await;
+        }
+        assert!(
+            received.try_recv().is_err(),
+            "bootstrap must not enqueue before the registry listens"
+        );
+        service.set_own_grpc_port(12345).await;
+        for (environment_id, component_id) in initial {
+            let request = received.recv().await.unwrap();
+            assert_eq!(request.environment_id, Some(environment_id.into()));
+            assert_eq!(request.component_id, Some(component_id.into()));
+            assert_eq!(request.component_service_port, Some(12345));
+        }
         for (revision, outcome) in [
             (0, "accepted"),
             (1, "rejected"),
@@ -290,6 +367,7 @@ mod tests {
         let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         config.port = stalled_listener.local_addr().unwrap().port();
         let stalled_service = GrpcComponentCompilationService::new(&config);
+        stalled_service.set_own_grpc_port(12345).await;
         let outcomes = ["accepted", "rejected", "failed", "timeout"];
         let counters = outcomes
             .map(|label| crate::metrics::COMPILATION_ENQUEUE_TOTAL.with_label_values(&[label]));
