@@ -435,25 +435,12 @@ where
                 ))
             })? {
             DeferredCallReplayOutcome::Replayed(response, delivery) => {
-                let (recorded_status, delivery) = match &response.result {
+                let recorded_status = match &response.result {
                     SerializableP3HttpClientSendResult::SuccessWithRecordedRequestBody {
                         headers,
                         ..
-                    } => {
-                        let (recorded, delivery) = delivery
-                            .continue_with(DurableCallSession::<P3HttpClientSend, P>::recorded_request_at_access(
-                                send_start_index, store, durable_worker_ctx::<Ctx, U>,
-                            ))
-                            .await
-                            .map_err(|error| HttpError::trap(wasmtime::Error::from_anyhow(
-                                crate::durable_host::durability::mark_durable_call_trap_context(
-                                    error.into(), trap_context,
-                                ),
-                            )))?;
-                        serialized_request.substitutions = recorded.request.substitutions;
-                        (headers.status, delivery)
-                    }
-                    SerializableP3HttpClientSendResult::HttpError(_) => (0, delivery),
+                    } => headers.status,
+                    SerializableP3HttpClientSendResult::HttpError(_) => 0,
                 };
                 let result = replay_send_response::<Ctx, U>(store, response.result);
                 match result {
@@ -673,7 +660,8 @@ where
                         let view = wasi_http_view::<Ctx, U>(access.data_mut());
                         build_rebuilt_request(
                             view.hooks,
-                            &rebuild,
+                            &rebuild.request,
+                            &rebuild.injected_headers,
                             &[],
                             restored_body.as_ref().unwrap().replayer().boxed_unsync(),
                         )

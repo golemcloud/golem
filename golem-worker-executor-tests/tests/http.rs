@@ -29,10 +29,8 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::{AgentStatus, IdempotencyKey, OwnedAgentId};
 use golem_common::schema::{FromSchema, SchemaValue};
-use golem_common::serialization::decode;
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_service_base::storage::blob::{BlobStorageNamespace, NormalizedBlobPath};
 use golem_test_framework::dsl::{
     AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within,
 };
@@ -42,17 +40,16 @@ use golem_worker_executor::services::golem_config::{
     HttpClientConfig, HttpClientEnabledConfig, OplogConfig,
 };
 use golem_worker_executor_test_utils::{
-    BlobStorageDecorator, BlobStorageInner, ConsumeBodyChunkEndGateHandle,
-    ConsumeBodyReplyDeferHandle, LastUniqueId, PrecompiledComponent, ReplayAdmissionStage as Stage,
-    Teardown, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, WrappedBlobStorage, assert_worker_error, start,
-    start_with_http_client_config, start_with_oplog_config, start_with_overrides,
+    BlobStorageDecorator, ConsumeBodyChunkEndGateHandle, ConsumeBodyReplyDeferHandle, LastUniqueId,
+    PrecompiledComponent, ReplayAdmissionStage as Stage, RequestPayloadOutage, Teardown,
+    TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
+    assert_worker_error, start, start_with_http_client_config, start_with_oplog_config,
+    start_with_overrides,
 };
 use http::HeaderMap;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use test_r::{inherit_test_dep, test};
@@ -3699,52 +3696,26 @@ async fn outgoing_http_request_body_transmission_error_is_recorded_and_replayed(
     Ok(())
 }
 
-#[derive(Debug, Default)]
-struct SendRequestOutage {
-    path: Mutex<Option<PathBuf>>,
-    enabled: AtomicBool,
+fn is_http_send(request: &HostRequest) -> bool {
+    matches!(request, HostRequest::P3HttpClientSend(_))
 }
 
-#[async_trait::async_trait]
-impl BlobStorageDecorator for SendRequestOutage {
-    async fn put_raw_at(
-        &self,
-        inner: &WrappedBlobStorage,
-        target: &'static str,
-        operation: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-        data: &[u8],
-    ) -> anyhow::Result<()> {
-        if matches!(&namespace, BlobStorageNamespace::OplogPayload { .. })
-            && matches!(
-                decode::<HostRequest>(data),
-                Ok(HostRequest::P3HttpClientSend(_))
-            )
-        {
-            *self.path.lock().unwrap() = Some(path.to_path_buf());
-        }
-        inner
-            .put_raw_at(target, operation, namespace, path, data)
-            .await
-    }
-
-    async fn get_raw_at(
-        &self,
-        inner: &WrappedBlobStorage,
-        target: &'static str,
-        operation: &'static str,
-        namespace: BlobStorageNamespace,
-        path: &NormalizedBlobPath<'_>,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
-        if self.enabled.load(Ordering::SeqCst)
-            && matches!(&namespace, BlobStorageNamespace::OplogPayload { .. })
-            && self.path.lock().unwrap().as_ref() == Some(&path.to_path_buf())
-        {
-            anyhow::bail!("HTTP send Start payload is unavailable");
-        }
-        inner.get_raw_at(target, operation, namespace, path).await
-    }
+/// Starts an executor that stores every `Start` request in blob storage, where `outage` can make
+/// the HTTP send requests unavailable.
+async fn start_with_send_request_outage(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    outage: &Arc<RequestPayloadOutage>,
+) -> anyhow::Result<TestWorkerExecutor> {
+    start_with_overrides(
+        deps,
+        context,
+        TestExecutorOverrides {
+            wrap_blob_storage: Some(outage.clone().wrap_blob_storage()),
+            ..TestExecutorOverrides::configured(|config| config.oplog.max_payload_size = 1)
+        },
+    )
+    .await
 }
 
 /// A `client::send` failing with a *permanent* `ErrorCode` (a TLS handshake
@@ -3763,16 +3734,8 @@ async fn outgoing_http_send_permanent_error_is_recorded_and_replayed(
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let outage = Arc::new(SendRequestOutage::default());
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            wrap_blob_storage: Some(outage.clone().wrap_blob_storage()),
-            ..TestExecutorOverrides::configured(|config| config.oplog.max_payload_size = 1)
-        },
-    )
-    .await?;
+    let outage = Arc::new(RequestPayloadOutage::new(is_http_send));
+    let executor = start_with_send_request_outage(deps, &context, &outage).await?;
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let host_http_port = listener.local_addr().unwrap().port();
@@ -3845,11 +3808,12 @@ async fn outgoing_http_send_permanent_error_is_recorded_and_replayed(
     // from the oplog before the next invocation runs. The stored agent state
     // must be rebuilt to the same error string without any new connection to
     // the server.
-    assert!(
-        outage.path.lock().unwrap().is_some(),
+    assert_eq!(
+        outage.stored_requests(),
+        1,
         "the HTTP send Start must have an external request payload"
     );
-    outage.enabled.store(true, Ordering::SeqCst);
+    outage.make_unavailable();
     let executor = executor.restart(Teardown::Drop).await?;
 
     let stored = executor
@@ -3870,7 +3834,7 @@ async fn outgoing_http_send_permanent_error_is_recorded_and_replayed(
         "replaying the failed send must not hit the network"
     );
 
-    outage.enabled.store(false, Ordering::SeqCst);
+    outage.make_available();
     executor.check_oplog_is_queryable(&client.worker_id).await?;
 
     drop(executor);
@@ -3883,8 +3847,10 @@ async fn outgoing_http_send_permanent_error_is_recorded_and_replayed(
 /// the full response — status, a distinctive response header, and the body —
 /// in agent state. After an executor restart, the recorded invocation replays
 /// from the oplog and must rebuild the identical status/header/body without
-/// any new network request.
+/// any new network request, even when the send's Start request payload is
+/// unavailable.
 #[test]
+#[test_r::timeout("2m")]
 #[tracing::instrument]
 async fn outgoing_http_full_response_is_replayed_without_network(
     last_unique_id: &LastUniqueId,
@@ -3897,7 +3863,8 @@ async fn outgoing_http_full_response_is_replayed_without_network(
     let body = format!("{}end", "0123456789abcdef".repeat(257));
     let expected = format!("status=200;x-resp-test=distinctive-header-value;body={body}");
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let outage = Arc::new(RequestPayloadOutage::new(is_http_send));
+    let executor = start_with_send_request_outage(deps, &context, &outage).await?;
 
     let requests = Arc::new(AtomicUsize::new(0));
     let requests_in_server = requests.clone();
@@ -3945,7 +3912,14 @@ async fn outgoing_http_full_response_is_replayed_without_network(
     executor.check_oplog_is_queryable(&client.worker_id).await?;
 
     // Restart: replaying the recorded invocation must rebuild the identical
-    // stored status/header/body from the oplog without hitting the network.
+    // stored status/header/body from the oplog without hitting the network,
+    // and without reading the send's Start request.
+    assert_eq!(
+        outage.stored_requests(),
+        1,
+        "the HTTP send Start must have an external request payload"
+    );
+    outage.make_unavailable();
     let executor = executor.restart(Teardown::Drop).await?;
 
     let stored = executor
@@ -3966,6 +3940,7 @@ async fn outgoing_http_full_response_is_replayed_without_network(
         "replaying the recorded send must not issue a new network request"
     );
 
+    outage.make_available();
     executor.check_oplog_is_queryable(&client.worker_id).await?;
 
     drop(executor);
