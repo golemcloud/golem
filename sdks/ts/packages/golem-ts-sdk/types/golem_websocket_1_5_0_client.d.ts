@@ -1,4 +1,5 @@
 declare module 'golem:websocket/client@1.5.0' {
+  import * as golemSecrets010Types from 'golem:secrets/types@0.1.0';
   export class WebsocketConnection {
     /**
      * Connect to a WebSocket server at the given URL (ws:// or wss://)
@@ -30,6 +31,7 @@ declare module 'golem:websocket/client@1.5.0' {
      */
     close(code: number | undefined, reason: string | undefined): void;
   }
+  export type EgressAuthKind = golemSecrets010Types.EgressAuthKind;
   export type ReconstructionPolicy = "reconnect-automatically" | "report-connection-loss";
   export type CloseInfo = {
     code: number;
@@ -66,6 +68,11 @@ declare module 'golem:websocket/client@1.5.0' {
    */
   {
     tag: 'session-lost'
+  } |
+  /** Authenticated egress was refused without exposing secret material. */
+  {
+    tag: 'egress-auth'
+    val: EgressAuthKind
   };
   /**
    * A WebSocket message — text or binary

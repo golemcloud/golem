@@ -996,21 +996,32 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         )
     }
 
+    /// `recorded_start` is the `Start` of a replayed connect: its recorded substitution metadata
+    /// is loaded only when the connection actually reconnects.
     pub(crate) fn register_open_websocket(
         &mut self,
         rep: u32,
-        url: String,
-        headers: Option<Vec<(String, String)>>,
-        reconstruction_policy: SerializableWebsocketReconstructionPolicy,
+        request: golem_common::model::oplog::HostRequestWebsocketConnect,
+        recorded_start: Option<OplogIndex>,
     ) {
         self.state.open_websocket_connections.insert(
             rep,
-            WebSocketConnectionState {
-                url,
-                headers,
-                reconstruction_policy,
+            OpenWebSocketConnection {
+                request,
+                recorded_start,
             },
         );
+    }
+
+    pub(crate) fn adopt_recorded_websocket_substitutions(
+        &mut self,
+        rep: u32,
+        substitutions: Vec<golem_common::model::oplog::payload::types::SecretSubstitution>,
+    ) {
+        if let Some(state) = self.state.open_websocket_connections.get_mut(&rep) {
+            state.request.substitutions = substitutions;
+            state.recorded_start = None;
+        }
     }
 
     pub(crate) fn unregister_open_websocket(&mut self, rep: u32) {
@@ -1022,9 +1033,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .open_websocket_connections
             .get(&rep)
             .map(|state| WebSocketConnectionInfo {
-                url: state.url.clone(),
-                headers: state.headers.clone(),
-                reconstruction_policy: state.reconstruction_policy,
+                url: state.request.url.clone(),
+                headers: state.request.headers.clone(),
+                reconstruction_policy: state.request.reconstruction_policy,
+                recorded_start: state.recorded_start,
             })
     }
 }
@@ -1117,17 +1129,16 @@ pub(crate) enum TcpSocketStreamDirection {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct WebSocketConnectionState {
-    pub url: String,
-    pub headers: Option<Vec<(String, String)>>,
-    pub reconstruction_policy: SerializableWebsocketReconstructionPolicy,
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct WebSocketConnectionInfo {
     pub url: String,
     pub headers: Option<Vec<(String, String)>>,
     pub reconstruction_policy: SerializableWebsocketReconstructionPolicy,
+    pub recorded_start: Option<OplogIndex>,
+}
+
+struct OpenWebSocketConnection {
+    request: golem_common::model::oplog::HostRequestWebsocketConnect,
+    recorded_start: Option<OplogIndex>,
 }
 
 struct PrivateDurableWorkerState {
@@ -1188,7 +1199,7 @@ struct PrivateDurableWorkerState {
     pub(crate) p3_http_transmissions: crate::durable_host::p3::http::HttpTransmissionRegistry,
 
     /// WebSocket connection state indexed by websocket resource rep.
-    open_websocket_connections: HashMap<u32, WebSocketConnectionState>,
+    open_websocket_connections: HashMap<u32, OpenWebSocketConnection>,
 
     /// The file streams of `write-via-stream` and `append-via-stream`, by the rep of their
     /// resource. The durable host runs their operations.

@@ -640,8 +640,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     where
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
-        self.load_recorded_request(ctx.state.oplog.clone(), ctx.state.owned_agent_id.agent_id)
-            .await
+        Self::load_recorded_request(
+            self.start_idx,
+            ctx.state.oplog.clone(),
+            ctx.state.owned_agent_id.agent_id,
+        )
+        .await
     }
 
     pub(crate) async fn recorded_request_access<T, D, Ctx>(
@@ -655,41 +659,50 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ctx: WorkerCtx,
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
+        Self::recorded_request_at_access(self.start_idx, store, get_ctx).await
+    }
+
+    pub(crate) async fn recorded_request_at_access<T, D, Ctx>(
+        start_idx: OplogIndex,
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    ) -> Result<Pair::Req, WorkerExecutorError>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+        Pair::Req: TryFrom<HostRequest, Error = String>,
+    {
         let (oplog, agent_id) = store.with(|mut access| {
             let ctx = get_ctx(access.data_mut());
             (ctx.state.oplog.clone(), ctx.state.owned_agent_id.agent_id)
         });
-        self.load_recorded_request(oplog, agent_id).await
+        Self::load_recorded_request(start_idx, oplog, agent_id).await
     }
 
     async fn load_recorded_request(
-        &self,
+        start_idx: OplogIndex,
         oplog: Arc<dyn crate::services::oplog::Oplog>,
         agent_id: golem_common::model::AgentId,
     ) -> Result<Pair::Req, WorkerExecutorError>
     where
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
-        let entry = oplog.read(self.start_idx).await?;
+        let entry = oplog.read(start_idx).await?;
         let OplogEntry::Start {
             request: Some(request),
             ..
         } = entry
         else {
             return Err(WorkerExecutorError::unexpected_oplog_entry(
-                self.start_idx,
+                start_idx,
                 format!("{entry:?}"),
-                format!("Start with request at {}", self.start_idx),
+                format!("Start with request at {start_idx}"),
             ));
         };
-        let request =
-            download_recorded_request(&*oplog, &agent_id, self.start_idx, request).await?;
+        let request = download_recorded_request(&*oplog, &agent_id, start_idx, request).await?;
         Pair::Req::try_from(request).map_err(|actual| {
-            WorkerExecutorError::unexpected_oplog_entry(
-                self.start_idx,
-                Pair::FQFN.to_string(),
-                actual,
-            )
+            WorkerExecutorError::unexpected_oplog_entry(start_idx, Pair::FQFN.to_string(), actual)
         })
     }
 
