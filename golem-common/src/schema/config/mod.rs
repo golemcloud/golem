@@ -59,7 +59,7 @@ use crate::schema::agent::{
     AgentConfigDeclarationSchema, agent_secret_value_schema, typed_schema_value_with_projected_defs,
 };
 use crate::schema::render::to_json_value;
-use crate::schema::validation::{validate_root_type, validate_value};
+use crate::schema::validation::{validate_graph, validate_root_type, validate_value};
 use crate::schema::{NamedFieldType, SchemaGraph, SchemaType, SchemaValue, TypeId};
 use golem_schema::schema::render::json_value::matches_discriminator;
 use serde::{Deserialize, Serialize};
@@ -448,6 +448,112 @@ impl ConfigSchema {
 }
 
 impl OplogProcessorConfigDeclaration {
+    /// Validate upload metadata before storing it or using it to fill an installation.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        const MAX_DECLARATION_BYTES: usize = 256 * 1024;
+        const MAX_EXPANDED_NODES: usize = 4096;
+        const MAX_DEPTH: usize = 32;
+
+        fn check_type<'a>(
+            graph: &'a SchemaGraph,
+            ty: &'a SchemaType,
+            origin: &ConfigOrigin,
+            budget: &mut usize,
+            active: &mut HashSet<&'a TypeId>,
+            depth: usize,
+        ) -> Result<(), ConfigError> {
+            if depth == MAX_DEPTH {
+                return Err(origin.error("processor config schema exceeds the nesting limit"));
+            }
+            *budget = budget.checked_sub(1).ok_or_else(|| {
+                origin.error("processor config schema exceeds the expanded type size limit")
+            })?;
+            match ty {
+                SchemaType::Secret { .. } => {
+                    Err(origin.error("processor config cannot use Secret types"))
+                }
+                SchemaType::QuotaToken { .. }
+                | SchemaType::PermissionCard { .. }
+                | SchemaType::Future { .. }
+                | SchemaType::Stream { .. } => {
+                    Err(origin.error("processor config fields must contain static data"))
+                }
+                SchemaType::Ref { id, .. } => {
+                    // Stop at recursive edges, but still charge each expansion of shared types.
+                    if !active.insert(id) {
+                        return Ok(());
+                    }
+                    let def = graph
+                        .lookup(id)
+                        .ok_or_else(|| origin.error("unknown processor config type reference"))?;
+                    check_type(graph, &def.body, origin, budget, active, depth + 1)?;
+                    active.remove(id);
+                    Ok(())
+                }
+                _ => {
+                    for child in children(ty) {
+                        check_type(graph, child, origin, budget, active, depth + 1)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        let origin = ConfigOrigin {
+            file: "oplog processor component".into(),
+            path: vec!["config".into()],
+            layer: "code".into(),
+            package: None,
+        };
+        let mut serialized = vec![0; MAX_DECLARATION_BYTES];
+        serde_json::to_writer(serialized.as_mut_slice(), self).map_err(|_| {
+            origin.error("processor config declaration exceeds the 256 KiB size limit")
+        })?;
+        let mut budget = MAX_EXPANDED_NODES;
+        let mut active = HashSet::new();
+        check_type(
+            &self.schema,
+            &self.schema.root,
+            &origin,
+            &mut budget,
+            &mut active,
+            0,
+        )?;
+        for def in &self.schema.defs {
+            active.insert(&def.id);
+            check_type(
+                &self.schema,
+                &def.body,
+                &origin,
+                &mut budget,
+                &mut active,
+                0,
+            )?;
+            active.remove(&def.id);
+        }
+        for field in &self.fields {
+            if field.source != AgentConfigSource::Local {
+                return Err(origin.error("processor config fields must contain static data"));
+            }
+            if field.path.len() > MAX_DEPTH {
+                return Err(origin.error("processor config field path exceeds the nesting limit"));
+            }
+            check_type(
+                &self.schema,
+                &field.value_type,
+                &origin,
+                &mut budget,
+                &mut active,
+                0,
+            )?;
+        }
+        validate_graph(&self.schema).map_err(|errors| {
+            origin.error(format!("invalid processor config schema: {errors:?}"))
+        })?;
+        ConfigSchema::from_declarations(&self.schema, &self.fields, &origin)?;
+        Ok(())
+    }
+
     /// Fill static processor config from the installation's JSON-encoded parameters.
     pub fn fill(
         &self,
@@ -739,8 +845,91 @@ pub fn union_branch<'a>(ty: &'a SchemaType, value: &Value) -> Option<&'a SchemaT
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::IntoSchema;
+    use crate::schema::{IntoSchema, SchemaTypeDef};
     use test_r::test;
+
+    #[test]
+    fn processor_config_accepts_a_recursive_static_type() {
+        let node = SchemaType::ref_to(TypeId::new("node"));
+        let mut schema = SchemaGraph::empty();
+        schema.defs.push(SchemaTypeDef {
+            id: TypeId::new("node"),
+            name: None,
+            body: SchemaType::record(vec![
+                NamedFieldType {
+                    name: "label".into(),
+                    body: SchemaType::string(),
+                    metadata: Default::default(),
+                },
+                NamedFieldType {
+                    name: "children".into(),
+                    body: SchemaType::list(node.clone()),
+                    metadata: Default::default(),
+                },
+            ]),
+        });
+        let declaration = OplogProcessorConfigDeclaration {
+            schema,
+            fields: vec![AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                path: vec!["tree".into()],
+                value_type: SchemaType::option(node),
+                default_value: None,
+            }],
+        };
+        declaration.validate().unwrap();
+
+        let json = r#"{"label":"root","children":[{"label":"leaf","children":[]}]}"#;
+        let entries = declaration
+            .fill(&BTreeMap::from([("tree".into(), json.into())]), "audit")
+            .unwrap();
+        let [entry] = entries.as_slice() else {
+            panic!("expected exactly one config value");
+        };
+        let value = &entry.value;
+        assert_eq!(
+            to_json_value(value.graph(), value.root_type(), value.value()).unwrap(),
+            serde_json::from_str::<Value>(json).unwrap(),
+        );
+    }
+
+    #[test]
+    fn processor_config_fill_rejects_unknown_duplicate_and_missing_fields() {
+        let declaration = OplogProcessorConfigDeclaration {
+            schema: SchemaGraph::empty(),
+            fields: vec![AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                path: vec!["batching".into(), "limit".into()],
+                value_type: SchemaType::u32(),
+                default_value: None,
+            }],
+        };
+
+        for (parameters, error_path, message) in [
+            (
+                BTreeMap::from([("batching".into(), r#"{"limit":7,"extra":1}"#.into())]),
+                vec!["parameters", "batching", "extra"],
+                "config field is not declared",
+            ),
+            (
+                BTreeMap::from([
+                    ("batching".into(), r#"{"limit":7}"#.into()),
+                    ("batching.limit".into(), "8".into()),
+                ]),
+                vec!["parameters", "batching.limit"],
+                "config field is filled twice",
+            ),
+            (
+                BTreeMap::from([("batching".into(), "{}".into())]),
+                vec!["parameters", "batching.limit"],
+                "required config field is missing",
+            ),
+        ] {
+            let error = declaration.fill(&parameters, "audit").unwrap_err();
+            assert_eq!(error.origin.path, error_path);
+            assert_eq!(error.message, message);
+        }
+    }
 
     #[test]
     fn processor_defaults_fill_present_groups_only() {

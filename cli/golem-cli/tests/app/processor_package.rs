@@ -153,15 +153,47 @@ async fn json(ctx: &TestContext, args: &[&str]) -> Vec<Value> {
 #[timeout("10 minutes")]
 async fn sdk_processors_read_installation_config() -> anyhow::Result<()> {
     let variants = [
-        ("rust", "oplog_processor_release.wasm", "callback-url"),
-        ("ts", "oplog_processor_ts.wasm", "callbackUrl"),
-        ("effect", "oplog_processor_effect.wasm", "callbackUrl"),
-        ("go", "oplog_processor_go.wasm", "callbackUrl"),
-        ("scala", "oplog_processor_scala_release.wasm", "callbackUrl"),
+        (
+            "rust",
+            "oplog_processor_release.wasm",
+            "callback-url",
+            11,
+            "rust-default",
+        ),
+        (
+            "ts",
+            "oplog_processor_ts.wasm",
+            "callbackUrl",
+            17,
+            "sdk-default",
+        ),
+        (
+            "effect",
+            "oplog_processor_effect.wasm",
+            "callbackUrl",
+            17,
+            "sdk-default",
+        ),
+        (
+            "go",
+            "oplog_processor_go.wasm",
+            "callbackUrl",
+            7,
+            "go-default",
+        ),
+        (
+            "scala",
+            "oplog_processor_scala_release.wasm",
+            "callbackUrl",
+            16,
+            "scala-default",
+        ),
         (
             "moonbit",
             "oplog_processor_moonbit_release.wasm",
             "callback-url",
+            10,
+            "moonbit-default",
         ),
     ];
     let mut ctx = TestContext::new();
@@ -174,12 +206,10 @@ async fn sdk_processors_read_installation_config() -> anyhow::Result<()> {
     )?;
     fs::write_str(ctx.cwd_path_join("fixture-config.txt"), "processor fixture")?;
 
-    let mut callbacks = Vec::new();
-    for (sdk, wasm, callback_field) in variants {
+    for (sdk, wasm, ..) in variants {
         let file = format!("{sdk}.wasm");
         std::fs::copy(fixture(wasm), ctx.cwd_path_join(&file))?;
         manifest.push_str(&format!("  oplog:{sdk}:\n    componentWasm: {file}\n"));
-        callbacks.push((sdk, callback_field, Callbacks::start().await));
     }
     manifest.push_str(indoc! {"
         agents:
@@ -190,12 +220,29 @@ async fn sdk_processors_read_installation_config() -> anyhow::Result<()> {
           Counter:
             plugins:
     "});
-    for (index, (sdk, callback_field, callback)) in callbacks.iter().enumerate() {
-        let limit = 23 + index;
-        let url = &callback.url;
-        manifest.push_str(&format!(
-            "      - installationName: {sdk}\n        component: oplog:{sdk}\n        parameters:\n          {callback_field}: {url}\n          settings: {{ batchLimit: {limit}, labels: [{sdk}, configured] }}\n"
-        ));
+    let mut callbacks = Vec::new();
+    for (index, (sdk, _, callback_field, default_limit, default_label)) in
+        variants.into_iter().enumerate()
+    {
+        for (suffix, limit, labels) in [
+            ("default", default_limit, vec![default_label]),
+            ("override", 23 + index, vec![sdk, "configured"]),
+        ] {
+            let name = format!("{sdk}-{suffix}");
+            let callback = Callbacks::start().await;
+            let url = &callback.url;
+            manifest.push_str(&format!(
+                "      - installationName: {name}\n        component: oplog:{sdk}\n        parameters:\n          {callback_field}: {url}\n"
+            ));
+            if suffix == "override" {
+                let labels = labels.join(", ");
+                manifest.push_str(&format!(
+                    "          settings: {{ batchLimit: {limit}, labels: [{labels}] }}\n"
+                ));
+            }
+            let expected = serde_json::json!({"batch_limit": limit, "labels": labels});
+            callbacks.push((name, callback, expected));
+        }
     }
     fs::write_str(ctx.cwd_path_join("golem.yaml"), manifest)?;
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
@@ -211,22 +258,22 @@ async fn sdk_processors_read_installation_config() -> anyhow::Result<()> {
             .await
             .success_or_dump()
     );
-    for (index, (sdk, _, callback)) in callbacks.iter().enumerate() {
+    for (name, callback, expected) in &callbacks {
         callback.wait_for_method(id, "increment").await;
-        let expected =
-            serde_json::json!({"batch_limit": 23 + index, "labels": [sdk, "configured"]});
         let batches = callback.batches.lock().unwrap();
         assert!(
             batches.iter().any(|batch| {
                 batch.source_worker_id == id
-                    && batch.settings.as_ref() == Some(&expected)
                     && batch
                         .invocations
                         .iter()
                         .any(|inv| inv.fn_name == "increment")
             }),
-            "{sdk} did not observe {expected}: {batches:?}"
+            "{name} did not receive increment: {batches:?}"
         );
+        for batch in batches.iter().filter(|batch| batch.source_worker_id == id) {
+            assert_eq!(batch.settings.as_ref(), Some(expected), "{name}: {batch:?}");
+        }
     }
     Ok(())
 }

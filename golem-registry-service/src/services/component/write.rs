@@ -58,7 +58,9 @@ use golem_common::model::component::{
 use golem_common::model::component::{
     AgentTypeProvisionConfigCreation, AgentTypeProvisionConfigUpdate,
 };
-use golem_common::model::component_metadata::{ComponentMetadata, ComponentProcessingError};
+use golem_common::model::component_metadata::{
+    ComponentMetadata, ComponentProcessingError, OplogProcessorConfigDeclaration,
+};
 use golem_common::model::environment::{Environment, EnvironmentId};
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::tool::{ToolDeploymentMetadata, ToolName, ToolProvisionConfig};
@@ -436,6 +438,7 @@ impl ComponentWriteService {
         let component_metadata = analyze_and_validate_component_wasm(
             component_provision_config,
             component_creation.agent_types,
+            component_creation.oplog_processor_config,
             wasm.clone(),
             provision_configs,
             tool_deployment_metadata,
@@ -542,6 +545,7 @@ impl ComponentWriteService {
             package_metadata,
             component_provision_config,
             agent_types: agent_type_update,
+            oplog_processor_config,
             agent_type_provision_config_updates,
             tools: tool_update,
             tool_deployment_config_updates,
@@ -565,6 +569,11 @@ impl ComponentWriteService {
             package_metadata.as_ref(),
             new_wasm.as_deref(),
         )?;
+        if new_wasm.is_none() && oplog_processor_config.is_some() {
+            return Err(ComponentError::InvalidComponentConfig(
+                "processor config declaration requires a Wasm upload".into(),
+            ));
+        }
 
         refuse_self_installation(
             &component_name,
@@ -842,6 +851,7 @@ impl ComponentWriteService {
             let metadata = analyze_and_validate_component_wasm(
                 final_component_provision_config.clone(),
                 agent_types,
+                oplog_processor_config,
                 new_wasm.clone(),
                 final_provision_configs,
                 final_tool_deployment_metadata,
@@ -859,6 +869,7 @@ impl ComponentWriteService {
             let metadata = analyze_and_validate_component_wasm(
                 final_component_provision_config.clone(),
                 agent_types,
+                component.metadata.oplog_processor_config().cloned(),
                 Arc::from(old_data),
                 final_provision_configs,
                 final_tool_deployment_metadata,
@@ -2352,6 +2363,7 @@ fn validate_package_metadata(
 async fn analyze_and_validate_component_wasm(
     component_provision_config: ComponentProvisionConfig,
     agent_types: Vec<AgentTypeSchema>,
+    oplog_processor_config: Option<OplogProcessorConfigDeclaration>,
     wasm: Arc<[u8]>,
     agent_type_provision_configs: BTreeMap<AgentTypeName, AgentTypeProvisionConfig>,
     tool_deployment_metadata: BTreeMap<ToolName, ToolDeploymentMetadata>,
@@ -2367,45 +2379,37 @@ async fn analyze_and_validate_component_wasm(
         validate_agent_config_declarations(agent_type)?;
     }
 
-    let metadata_wasm = wasm.clone();
-    let mut component_metadata = run_cpu_bound_work(move || {
-        ComponentMetadata::analyse_component_with_config(
-            &metadata_wasm,
+    run_cpu_bound_work(move || {
+        let mut metadata = ComponentMetadata::analyse_component_with_config(
+            &wasm,
             component_provision_config,
             agent_types,
             agent_type_provision_configs,
             tool_deployment_metadata,
             tool_middleware_deployment_metadata,
-        )
+        )?;
+        match (metadata.has_oplog_processor(), oplog_processor_config) {
+            (true, Some(declaration)) => {
+                declaration
+                    .validate()
+                    .map_err(|error| ComponentError::InvalidComponentConfig(error.to_string()))?;
+                metadata.set_oplog_processor_config(declaration);
+            }
+            (true, None) => {
+                return Err(ComponentError::InvalidComponentConfig(
+                    "missing processor config declaration".into(),
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(ComponentError::InvalidComponentConfig(
+                    "processor config declaration requires an oplog processor export".into(),
+                ));
+            }
+            (false, None) => {}
+        }
+        Ok(metadata)
     })
-    .await?;
-
-    if component_metadata
-        .known_exports()
-        .oplog_processor_interface
-        .is_some()
-    {
-        let runtime = tokio::runtime::Handle::current();
-        let extracted = run_cpu_bound_work(move || {
-            runtime.block_on(async {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(60),
-                    golem_common::model::agent::extraction::extract_component_metadata_from_bytes(
-                        &wasm, false, true,
-                    ),
-                )
-                .await?
-            })
-        })
-        .await
-        .map_err(|error| ComponentError::InvalidComponentConfig(error.to_string()))?;
-        let declaration = extracted.oplog_processor_config.ok_or_else(|| {
-            ComponentError::InvalidComponentConfig("missing processor config declaration".into())
-        })?;
-        component_metadata.set_oplog_processor_config(declaration);
-    }
-
-    Ok(component_metadata)
+    .await
 }
 
 fn provision_configs_for_agent_types(

@@ -2158,6 +2158,7 @@ impl ComponentCommandHandler {
         Ok(ComponentDeployProperties {
             wasm_path,
             package_metadata: installed.map(|installed| installed.package_metadata.clone()),
+            oplog_processor_config: extracted_metadata.oplog_processor_config,
             static_config,
             component_initial_card: component
                 .initial_card()
@@ -2576,6 +2577,9 @@ impl ComponentCommandHandler {
                 &ComponentCreation {
                     component_name: component_name.clone(),
                     package_metadata: component_deploy_properties.package_metadata.clone(),
+                    oplog_processor_config: component_deploy_properties
+                        .oplog_processor_config
+                        .clone(),
                     component_provision_config: component_stager
                         .component_provision_config(None, environment, component_name)
                         .await?,
@@ -2695,6 +2699,9 @@ impl ComponentCommandHandler {
                     package_metadata: wasm
                         .as_ref()
                         .and(component_deploy_properties.package_metadata.clone()),
+                    oplog_processor_config: wasm
+                        .as_ref()
+                        .and_then(|_| component_deploy_properties.oplog_processor_config.clone()),
                     component_provision_config: if component_stager.component_config_changed() {
                         Some(
                             component_stager

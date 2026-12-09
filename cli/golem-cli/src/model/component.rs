@@ -501,6 +501,8 @@ pub fn agent_type_reads_identity_from_env(agent_type: &AgentTypeSchema) -> bool 
 pub struct ComponentDeployProperties {
     pub wasm_path: PathBuf,
     pub package_metadata: Option<golem_common::model::component::ComponentPackageMetadata>,
+    pub oplog_processor_config:
+        Option<golem_common::model::component_metadata::OplogProcessorConfigDeclaration>,
     pub static_config: Vec<crate::model::config::StaticConfigFieldView>,
     pub component_initial_card: Option<ParsedInitialPermissionCard>,
     pub component_env: BTreeMap<String, String>,
@@ -1303,6 +1305,7 @@ mod tests {
         super::ComponentDeployProperties {
             wasm_path: Default::default(),
             package_metadata: None,
+            oplog_processor_config: None,
             static_config: Vec::new(),
             component_initial_card: None,
             component_env: Default::default(),

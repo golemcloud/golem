@@ -30129,6 +30129,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AgentTypeSchema'
+        oplogProcessorConfig:
+          description: Required when the Wasm exports an oplog processor, even if it declares no fields.
+          allOf:
+          - $ref: '#/components/schemas/OplogProcessorConfigDeclaration'
+          - description: Required when the Wasm exports an oplog processor, even if it declares no fields.
         agentTypeProvisionConfigs:
           default: {}
           type: object
@@ -30353,6 +30358,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AgentTypeSchema'
+        oplogProcessorConfig:
+          description: Required with new oplog processor Wasm. Omit when updating without Wasm.
+          allOf:
+          - $ref: '#/components/schemas/OplogProcessorConfigDeclaration'
+          - description: Required with new oplog processor Wasm. Omit when updating without Wasm.
         agentTypeProvisionConfigUpdates:
           type: object
           additionalProperties:
@@ -32854,6 +32864,19 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/OAuth2WebflowStartCli'
+    OplogProcessorConfigDeclaration:
+      title: OplogProcessorConfigDeclaration
+      type: object
+      properties:
+        schema:
+          $ref: '#/components/schemas/SchemaGraph'
+        fields:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentConfigDeclarationSchema'
+      required:
+      - schema
+      - fields
     OplogProcessorPluginSpec:
       title: OplogProcessorPluginSpec
       type: object

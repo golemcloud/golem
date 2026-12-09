@@ -1168,6 +1168,7 @@ impl Publisher {
                         .map_err(anyhow::Error::msg)?,
                     component_provision_config: Default::default(),
                     agent_types: Vec::new(),
+                    oplog_processor_config: None,
                     agent_type_provision_configs: BTreeMap::new(),
                     tools: vec![cross_account_tool("1.2.0")],
                     tool_middlewares: Vec::new(),

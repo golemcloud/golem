@@ -12,15 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::agentic::schema_graph_root;
+use crate::agentic::{ExtendedAgentConfigDeclaration, schema_graph_root};
 use crate::golem_agentic::golem::agent::common::AgentConfigDeclaration;
 use crate::golem_agentic::golem::agent::common::{
-    A2aDetails, AgentConfigSource, AgentConstructor, AgentDependency, AgentMethod, AgentMode,
-    AgentType, AgentTypeKind, FieldSource, HttpEndpointDetails, HttpMountDetails, InputSchema,
-    NamedField, OutputSchema, ReadOnlyConfig, Snapshotting,
+    A2aDetails, AgentConstructor, AgentDependency, AgentMethod, AgentMode, AgentType,
+    AgentTypeKind, FieldSource, HttpEndpointDetails, HttpMountDetails, InputSchema, NamedField,
+    OutputSchema, ReadOnlyConfig, Snapshotting,
 };
 use crate::schema::wit::GraphEncoder;
-use crate::schema::{MetadataEnvelope, SchemaGraph, SchemaValue, merge_agent_graphs};
+use crate::schema::{MetadataEnvelope, SchemaGraph, merge_agent_graphs};
 
 // An enriched representation is a different view of the agent type that decodes each schema
 // graph once. The agent registry holds it for the generated `initiate`, `invoke` and rpc calls.
@@ -43,15 +43,6 @@ pub struct ExtendedAgentType {
     /// Built at registration time to allow O(1) index-based lookup on the hot path
     /// while preserving user-declared method order in `methods`.
     pub sorted_method_indices: Vec<usize>,
-}
-
-#[derive(Clone)]
-pub struct ExtendedAgentConfigDeclaration {
-    pub source: AgentConfigSource,
-    pub path: Vec<String>,
-    pub value_type: SchemaGraph,
-    /// Native static data. An absent default differs from an option-none value.
-    pub default_value: Option<SchemaValue>,
 }
 
 impl ExtendedAgentType {

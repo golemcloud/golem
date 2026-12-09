@@ -17,7 +17,6 @@ use crate::model::component_metadata::OplogProcessorConfigDeclaration;
 use crate::model::parsed_function_name::ParsedFunctionName;
 use crate::schema::agent::wit::{decode_agent_error_rejecting_quota_with, decode_agent_type, wire};
 use crate::schema::agent::{AgentConfigDeclarationSchema, AgentTypeSchema};
-use crate::schema::config::{ConfigOrigin, ConfigSchema, contains_secret};
 use crate::schema::tool::validation::{validate_tool, validate_tool_middleware};
 use crate::schema::tool::wit::tool_middleware_from_wit;
 use crate::schema::tool::wit::wire as tool_wire;
@@ -415,35 +414,20 @@ async fn discover_processor_config(
         .fields
         .into_iter()
         .map(|field| {
-            let value_type = decoder.decode_type_at(field.value_type)?;
-            if contains_secret(&graph, &value_type, &mut std::collections::HashSet::new()) {
-                return Err(anyhow!(
-                    "Oplog processor config field '{}' must be static data",
-                    field.path.join(".")
-                ));
-            }
             Ok(AgentConfigDeclarationSchema {
                 source: AgentConfigSource::Local,
                 path: field.path,
-                value_type,
+                value_type: decoder.decode_type_at(field.value_type)?,
                 default_value: field.default_value.as_ref().map(decode_value).transpose()?,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    ConfigSchema::from_declarations(
-        &graph,
-        &fields,
-        &ConfigOrigin {
-            file: "oplog processor component".into(),
-            path: vec!["config".into()],
-            layer: "code".into(),
-            package: None,
-        },
-    )?;
-    Ok(OplogProcessorConfigDeclaration {
+    let declaration = OplogProcessorConfigDeclaration {
         schema: graph,
         fields,
-    })
+    };
+    declaration.validate()?;
+    Ok(declaration)
 }
 
 async fn discover_agent_types(

@@ -234,6 +234,7 @@ async fn remote_release_bridge_automatically_reconciles_its_environment_grant(
                 component_name: ComponentName::try_from("publisher-tools:search")
                     .map_err(anyhow::Error::msg)?,
                 agent_types: Vec::new(),
+                oplog_processor_config: None,
                 agent_type_provision_configs: BTreeMap::new(),
                 tools: vec![remote_release_tool("1.2.0")],
                 tool_deployment_configs: BTreeMap::from([(
@@ -742,6 +743,7 @@ async fn remote_middleware_release_is_pinned_across_accounts(
                 component_name: ComponentName::try_from("publisher-middleware:audit")
                     .map_err(anyhow::Error::msg)?,
                 agent_types: Vec::new(),
+                oplog_processor_config: None,
                 agent_type_provision_configs: BTreeMap::new(),
                 tools: Vec::new(),
                 tool_deployment_configs: BTreeMap::new(),
@@ -925,6 +927,7 @@ environments:
                 current_revision: publisher_component.revision,
                 component_provision_config: None,
                 agent_types: None,
+                oplog_processor_config: None,
                 agent_type_provision_config_updates: None,
                 tools: None,
                 tool_deployment_config_updates: None,

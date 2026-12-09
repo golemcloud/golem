@@ -19,7 +19,7 @@ use golem_client::api::{
 use golem_common::model::account::AccountEmail;
 use golem_common::model::agent::{
     AgentMode, AgentTypeName, DeployedRegisteredAgentType, RegisteredAgentTypeImplementer,
-    Snapshotting,
+    Snapshotting, extraction::extract_component_metadata,
 };
 use golem_common::model::api::error_code;
 use golem_common::model::base64::Base64;
@@ -27,8 +27,9 @@ use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::component::{
     AgentFilePermissions, AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation,
     AgentTypeProvisionConfigUpdate, ComponentCreation, ComponentDto, ComponentName,
-    ComponentUpdate, PluginGrantSource, PluginInstallation, PluginInstallationAction,
-    PluginInstallationSource, PluginInstallationUpdate, PluginPriority, PluginUninstallation,
+    ComponentProvisionConfigCreation, ComponentUpdate, PluginComponentSource, PluginGrantSource,
+    PluginInstallation, PluginInstallationAction, PluginInstallationSource,
+    PluginInstallationUpdate, PluginPriority, PluginUninstallation,
 };
 use golem_common::model::component_metadata::{AgentTypeProvisionConfig, ConfigBindingSource};
 use golem_common::model::environment::Environment;
@@ -38,7 +39,7 @@ use golem_common::model::plugin_registration::{
 };
 use golem_common::schema::{
     AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, FieldSource, InputSchema,
-    MetadataEnvelope, NamedField, OutputSchema, SchemaGraph, SchemaType, SchemaValue,
+    MetadataEnvelope, NamedField, OutputSchema, SchemaGraph, SchemaType, SchemaValue, SecretSpec,
 };
 use golem_common::{agent_key, data_value};
 use golem_schema::Empty;
@@ -1297,6 +1298,7 @@ async fn list_agent_types(deps: &EnvBasedTestDependencies) -> anyhow::Result<()>
                 component_name: ComponentName("it:agent-counters".to_string()),
                 component_provision_config: Default::default(),
                 agent_types: vec![agent_type_schema.clone()],
+                oplog_processor_config: None,
                 agent_type_provision_configs: BTreeMap::from([(
                     agent_type_schema.type_name.clone(),
                     default_agent_type_provision_config_creation(user.account_email.clone()),
@@ -1361,6 +1363,7 @@ fn duplicate_plugin_creation(
         component_name: ComponentName(name.to_string()),
         component_provision_config: Default::default(),
         agent_types: Vec::new(),
+        oplog_processor_config: None,
         agent_type_provision_configs: BTreeMap::from([(
             AgentTypeName("Repository".to_string()),
             AgentTypeProvisionConfigCreation {
@@ -1378,6 +1381,164 @@ fn duplicate_plugin_creation(
         tool_middleware_provision_configs: BTreeMap::new(),
         tool_deployment_configs: BTreeMap::new(),
     }
+}
+
+#[test]
+async fn processor_declaration_is_required_and_validated_on_upload(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let test = ManualDeployEnv::new(deps).await?;
+    let path = deps
+        .component_directory()
+        .join("oplog_processor_release.wasm");
+    let declaration = extract_component_metadata(&path, true, true)
+        .await?
+        .oplog_processor_config
+        .expect("fixture declares processor config");
+    let wasm = tokio::fs::read(path).await?;
+    let mut creation = ComponentCreation {
+        component_name: ComponentName("processor-validation".into()),
+        package_metadata: None,
+        component_provision_config: Default::default(),
+        agent_types: Vec::new(),
+        oplog_processor_config: None,
+        agent_type_provision_configs: BTreeMap::new(),
+        tools: Vec::new(),
+        tool_deployment_configs: BTreeMap::new(),
+        tool_middlewares: Vec::new(),
+        tool_middleware_provision_configs: BTreeMap::new(),
+    };
+
+    let invalid = |value_type| {
+        let mut invalid = declaration.clone();
+        invalid.fields[0].value_type = value_type;
+        invalid.fields[0].default_value = None;
+        invalid
+    };
+    let too_deep = (0..32).fold(SchemaType::string(), |ty, _| SchemaType::list(ty));
+    let mut oversized = declaration.clone();
+    oversized.fields[0].path = vec!["a".repeat(256 * 1024)];
+
+    for (case, input) in [
+        ("missing declaration", None),
+        (
+            "nested Secret type",
+            Some(invalid(SchemaType::list(SchemaType::secret(
+                SecretSpec::default(),
+            )))),
+        ),
+        ("excessive nesting", Some(invalid(too_deep))),
+        (
+            "excessive type count",
+            Some(invalid(SchemaType::tuple(vec![SchemaType::u32(); 4096]))),
+        ),
+        ("excessive declaration bytes", Some(oversized)),
+    ] {
+        creation.oplog_processor_config = input;
+        let result = test
+            .client
+            .create_component(&test.env.id.0, &creation, wasm.clone(), None::<Vec<u8>>)
+            .await;
+        assert!(result.is_err(), "registry accepted {case}");
+        assert_api_error(&result, 400, error_code::COMPONENT_PROCESSING_ERROR);
+    }
+
+    creation.oplog_processor_config = Some(declaration.clone());
+    let result = test
+        .client
+        .create_component(
+            &test.env.id.0,
+            &creation,
+            EMPTY_COMPONENT_WASM.to_vec(),
+            None::<Vec<u8>>,
+        )
+        .await;
+    assert_api_error(&result, 400, error_code::COMPONENT_PROCESSING_ERROR);
+
+    let processor = test
+        .client
+        .create_component(&test.env.id.0, &creation, wasm.clone(), None::<Vec<u8>>)
+        .await?;
+    let result = test
+        .client
+        .update_component(
+            &processor.id.0,
+            &ComponentUpdate {
+                oplog_processor_config: Some(invalid(SchemaType::secret(SecretSpec::default()))),
+                ..component_update(processor.revision)
+            },
+            Some(wasm),
+            None::<Vec<u8>>,
+        )
+        .await;
+    assert_api_error(&result, 400, error_code::COMPONENT_PROCESSING_ERROR);
+
+    let result = test
+        .client
+        .update_component(
+            &processor.id.0,
+            &ComponentUpdate {
+                oplog_processor_config: Some(declaration),
+                ..component_update(processor.revision)
+            },
+            None::<Vec<u8>>,
+            None::<Vec<u8>>,
+        )
+        .await;
+    assert_api_error(&result, 400, error_code::COMPONENT_PROCESSING_ERROR);
+    Ok(())
+}
+
+#[test]
+async fn component_installation_update_rejects_invalid_processor_parameters(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let test = ManualDeployEnv::new(deps).await?;
+    let processor = test
+        .user
+        .component(&test.env.id, "oplog_processor_release")
+        .store()
+        .await?;
+    let component = test
+        .user
+        .component(&test.env.id, "it_agent_counters_release")
+        .store()
+        .await?;
+
+    let update = |settings: serde_json::Value| ComponentUpdate {
+        component_provision_config: Some(ComponentProvisionConfigCreation {
+            plugin_installations: vec![PluginInstallation {
+                installation_name: "audit".into(),
+                source: PluginInstallationSource::Component(PluginComponentSource {
+                    component_name: processor.component_name.clone(),
+                }),
+                priority: PluginPriority(0),
+                parameters: BTreeMap::from([("settings".into(), settings.to_string())]),
+            }],
+            ..Default::default()
+        }),
+        ..component_update(component.revision)
+    };
+    let result = test
+        .client
+        .update_component(
+            &component.id.0,
+            &update(json!({"batchLimit": "7", "labels": ["audit"]})),
+            None::<Vec<u8>>,
+            None::<Vec<u8>>,
+        )
+        .await;
+    assert_api_error(&result, 400, error_code::COMPONENT_PROCESSING_ERROR);
+
+    test.client
+        .update_component(
+            &component.id.0,
+            &update(json!({"batchLimit": 7, "labels": ["audit"]})),
+            None::<Vec<u8>>,
+            None::<Vec<u8>>,
+        )
+        .await?;
+    Ok(())
 }
 
 #[test]

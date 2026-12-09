@@ -11,7 +11,38 @@ Use `plugins/otlp-exporter/`, `builtin-artifacts.json`, and the registry plugin 
 
 1. Create `plugins/<plugin>/` as a standalone workspace and Golem application. Follow the OTLP exporter layout and its scoped `AGENTS.md`.
 2. Select dependencies from current workspace/plugin manifests rather than copying old versions. For an oplog processor, use the current `golem-rust` path and `export_oplog_processor` feature plus the exact async `wit-bindgen` setup used by the OTLP exporter.
-3. Follow the OTLP exporter's `Guest` implementation in `plugins/otlp-exporter/components-rust/otlp-exporter/src/lib.rs`. Declare the installation schema in `describe_installation_config`, read typed values with the owner config accessor inside `process`, and export the component with `export_oplog_processor!`.
+3. Implement the current async SDK interface. Derive `ConfigSchema` on the installation config type, following the OTLP exporter's `config.rs`. The essential shape is:
+
+```rust
+use golem_rust::agentic::Config;
+use golem_rust::bindings::golem::api::oplog::{OplogEntry, OplogIndex};
+use golem_rust::oplog_processor::exports::golem::api::oplog_processor::{
+    AccountInfo, Guest as OplogProcessorGuest, InstallationConfigSchema,
+};
+use golem_rust::schema::wit::wire::AgentId;
+
+impl OplogProcessorGuest for MyPluginComponent {
+    fn describe_installation_config() -> InstallationConfigSchema {
+        golem_rust::oplog_processor::installation_config_schema::<InstallationConfig>()
+    }
+
+    async fn process(
+        _account_info: AccountInfo,
+        agent_id: AgentId,
+        metadata: golem_rust::oplog_processor::host::AgentMetadata,
+        _first_entry_index: OplogIndex,
+        entries: Vec<OplogEntry>,
+    ) -> Result<(), String> {
+        let config = Config::<InstallationConfig>::new()
+            .get()
+            .map_err(|error| format!("could not read installation config: {error:?}"))?;
+        todo!()
+    }
+}
+
+golem_rust::oplog_processor::export_oplog_processor!(MyPluginComponent with_types_in golem_rust::oplog_processor);
+```
+
 4. Add a `copy` custom command to a component template's release preset and apply that template to the component. Template variables are rendered only in component templates, not directly in components. Write `plugins/<plugin>.wasm` from the final artifact selected by `componentWasm`. Use `{{ cargoTarget }}/wasm32-wasip2/release/<crate_name>.wasm` as the source so the command follows the resolved compiler Cargo target directory. Resolve the destination with `{{ appRootDir }}` and quote both paths. Follow the template custom command pattern in `builtin-tools/bash/golem.yaml`.
 5. Extend `build-plugins` in `Makefile.toml`. Keep it as duckscript, resolve the local binary through `CARGO_MAKE_CRATE_TARGET_DIRECTORY`, and pass `--yes` to every `golem build` invocation. Never hardcode `target/` or use `cargo metadata` in the task.
 6. Run `cargo make build-plugins`. Confirm the generated destination exists, is non-empty, changed when expected, and validates with `wasm-tools validate --features all plugins/<plugin>.wasm`. Do not commit it.

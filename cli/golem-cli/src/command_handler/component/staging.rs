@@ -1890,6 +1890,7 @@ mod tests {
         let mut properties = ComponentDeployProperties {
             wasm_path,
             package_metadata: None,
+            oplog_processor_config: None,
             static_config: vec![],
             component_initial_card: None,
             component_env: BTreeMap::new(),
@@ -2193,6 +2194,7 @@ mod tests {
         let properties = ComponentDeployProperties {
             wasm_path,
             package_metadata: None,
+            oplog_processor_config: None,
             static_config: vec![],
             component_initial_card: None,
             component_env: BTreeMap::new(),

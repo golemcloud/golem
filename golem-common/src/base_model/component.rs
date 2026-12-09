@@ -182,6 +182,9 @@ declare_structs! {
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
         pub agent_types: Vec<AgentTypeSchema>,
+        /// Required when the Wasm exports an oplog processor, even if it declares no fields.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub oplog_processor_config: Option<crate::base_model::component_metadata::OplogProcessorConfigDeclaration>,
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
         pub agent_type_provision_configs: BTreeMap<AgentTypeName, AgentTypeProvisionConfigCreation>,
@@ -206,6 +209,9 @@ declare_structs! {
         pub package_metadata: Option<ComponentPackageMetadata>,
         pub component_provision_config: Option<ComponentProvisionConfigCreation>,
         pub agent_types: Option<Vec<AgentTypeSchema>>,
+        /// Required with new oplog processor Wasm. Omit when updating without Wasm.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub oplog_processor_config: Option<crate::base_model::component_metadata::OplogProcessorConfigDeclaration>,
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
         pub agent_type_provision_config_updates: Option<BTreeMap<AgentTypeName, AgentTypeProvisionConfigUpdate>>,
@@ -606,6 +612,7 @@ mod tests {
             component_name: ComponentName("counter:ts-main".to_string()),
             component_provision_config: ComponentProvisionConfigCreation::default(),
             agent_types: Vec::new(),
+            oplog_processor_config: None,
             agent_type_provision_configs: BTreeMap::from([(
                 AgentTypeName("CounterAgent".to_string()),
                 AgentTypeProvisionConfigCreation {

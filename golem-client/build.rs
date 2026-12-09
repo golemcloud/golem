@@ -731,6 +731,10 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "AgentConfigDeclarationSchema",
                 "golem_common::schema::agent::AgentConfigDeclarationSchema",
             ),
+            (
+                "OplogProcessorConfigDeclaration",
+                "golem_common::model::component_metadata::OplogProcessorConfigDeclaration",
+            ),
             ("InputSchema", "golem_common::schema::InputSchema"),
             ("OutputSchema", "golem_common::schema::OutputSchema"),
             ("NamedField", "golem_common::schema::NamedField"),

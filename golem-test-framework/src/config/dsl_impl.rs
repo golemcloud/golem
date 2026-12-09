@@ -449,6 +449,7 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                     component_name,
                     component_provision_config: Default::default(),
                     agent_types,
+                    oplog_processor_config: extracted_metadata.oplog_processor_config,
                     agent_type_provision_configs,
                     tool_deployment_configs,
                     tools,
@@ -553,6 +554,9 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
                     agent_types: updated_wasm
                         .as_ref()
                         .map(|(_wasm, metadata)| metadata.agent_types.clone()),
+                    oplog_processor_config: updated_wasm
+                        .as_ref()
+                        .and_then(|(_wasm, metadata)| metadata.oplog_processor_config.clone()),
                     agent_type_provision_config_updates,
                     tools: updated_wasm
                         .as_ref()

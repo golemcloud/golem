@@ -350,6 +350,21 @@ pub mod golem_agentic {
 
     pub use __export_golem_agentic_impl as export_golem_agentic;
 }
+
+// ConfigSchema expansion uses these import paths in both guest roles.
+#[cfg(all(
+    feature = "export_oplog_processor",
+    not(feature = "export_golem_agentic")
+))]
+#[doc(hidden)]
+pub mod golem_agentic {
+    pub mod golem {
+        pub mod agent {
+            pub use crate::bindings::golem::agent::{common, host};
+        }
+    }
+}
+
 #[cfg(feature = "export_golem_agentic")]
 pub(crate) use golem_agentic::golem::tool::underlying as tool_underlying_bindings;
 
@@ -419,7 +434,7 @@ pub mod oplog_processor {
 
     pub use __export_golem_rust_oplog_processor_impl as export_oplog_processor;
 
-    #[cfg(feature = "export_golem_agentic")]
+    /// Returns the installation schema for the same config type read by `Config<T>`.
     pub fn installation_config_schema<T: crate::agentic::ConfigSchema>()
     -> exports::golem::api::oplog_processor::InstallationConfigSchema {
         use crate::schema::wit::{direct::WireSchemaBuilder, wire::SchemaTypeBody};
@@ -450,8 +465,19 @@ pub mod oplog_processor {
     }
 }
 
+#[cfg(any(feature = "export_golem_agentic", feature = "export_oplog_processor"))]
+mod agent_config;
+
 #[cfg(feature = "export_golem_agentic")]
 pub mod agentic;
+
+#[cfg(all(
+    feature = "export_oplog_processor",
+    not(feature = "export_golem_agentic")
+))]
+pub mod agentic {
+    pub use crate::agent_config::*;
+}
 
 #[cfg(feature = "export_golem_agentic")]
 pub use agentic::reflection::*;

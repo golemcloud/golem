@@ -208,6 +208,7 @@ struct ProcessorConfig {
     callback_url: Option<String>,
     #[config_schema(rename = "secret-provider")]
     secret_provider: Option<String>,
+    #[config_schema(default = r#"{"batchLimit":11,"labels":["rust-default"]}"#)]
     settings: Option<Settings>,
 }
 
