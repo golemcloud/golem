@@ -113,8 +113,13 @@ pub(crate) async fn read_snapshot_file<Restore: RestoreFile + 'static>(
         let directory =
             ScratchDirectory::create(&scratch, slot, "make the directory of a snapshot read")
                 .await?;
-        let found = find(&directory, &loader, environment_id, &*snapshot, &relative).await?;
-        respond(found, source, selection, directory).await
+        match find(&directory, &loader, environment_id, &*snapshot, &relative).await {
+            Ok(found) => respond(found, source, selection, directory).await,
+            Err(failure) => {
+                directory.discard().await;
+                Err(failure)
+            }
+        }
     })
     .await
     .map_err(|error| storage("find the file of a snapshot read", error))?
@@ -129,6 +134,7 @@ async fn respond(
 ) -> Result<FileReadResponse, SnapshotReadFailure> {
     let (file, modified) = match found {
         Found::Rejected(head) => {
+            hold.discard().await;
             return Ok(FileReadResponse {
                 head,
                 source,
@@ -332,8 +338,13 @@ pub(crate) async fn list_snapshot_directory<Restore: RestoreFile + 'static>(
         let directory =
             ScratchDirectory::create(&scratch, slot, "make the directory of a snapshot listing")
                 .await?;
-        let record = read_record(&directory, &*snapshot).await?;
-        list(&record, &*snapshot, &relative).await
+        let listed = async {
+            let record = read_record(&directory, &*snapshot).await?;
+            list(&record, &*snapshot, &relative).await
+        }
+        .await;
+        directory.discard().await;
+        listed
     })
     .await
     .map_err(|error| storage("list a directory of a snapshot", error))?
@@ -579,6 +590,8 @@ fn body(
     futures::stream::unfold(Some((file, offset, length, hold)), |state| async move {
         let (mut file, offset, remaining, hold) = state?;
         if remaining == 0 {
+            drop(file);
+            hold.discard().await;
             return None;
         }
         let chunk = remaining.min(FILE_READ_CHUNK_SIZE as u64) as usize;
@@ -603,8 +616,10 @@ fn body(
     .boxed()
 }
 
-/// The directory of one read or listing, with its slot. When the read drops it, a blocking task
-/// removes the directory and then gives the slot back, so the slots also bound the directories.
+/// The directory of one read or listing, with its slot. A blocking task removes the directory and
+/// then gives the slot back, so the slots also bound the directories. A read or listing that ends
+/// waits for that task before its end; one that its caller drops starts the task and does not
+/// wait.
 struct ScratchDirectory {
     directory: Option<HostDirectory>,
     slot: Option<OwnedSemaphorePermit>,
@@ -633,21 +648,33 @@ impl ScratchDirectory {
             .map(|directory| directory.path().as_path())
             .unwrap_or(Path::new(""))
     }
+
+    /// Removes the directory and gives the slot back before it returns, so that the next read of
+    /// the caller finds the slot. When the caller drops the wait, the removal runs on and still
+    /// gives the slot back after it.
+    async fn discard(mut self) {
+        if let Some(removal) = self.start_removal() {
+            let _ = removal.await;
+        }
+    }
+
+    /// Starts the blocking task that removes the directory and then gives the slot back.
+    fn start_removal(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let slot = self.slot.take();
+        let directory = self.directory.take()?;
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn_blocking(move || {
+            if let Err(error) = directory.discard_blocking() {
+                tracing::warn!(%error, "Failed to remove the directory of a snapshot read");
+            }
+            drop(slot);
+        }))
+    }
 }
 
 impl Drop for ScratchDirectory {
     fn drop(&mut self) {
-        let slot = self.slot.take();
-        if let Some(directory) = self.directory.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn_blocking(move || {
-                if let Err(error) = directory.discard_blocking() {
-                    tracing::warn!(%error, "Failed to remove the directory of a snapshot read");
-                }
-                drop(slot);
-            });
-        }
+        self.start_removal();
     }
 }
 

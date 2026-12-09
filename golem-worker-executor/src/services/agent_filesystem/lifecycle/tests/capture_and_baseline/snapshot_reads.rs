@@ -269,8 +269,19 @@ async fn a_read_without_a_free_slot_is_busy_until_the_held_body_drops() {
         Err(SnapshotReadFailure::Read(FileReadError::Busy))
     );
     drop(held);
-    let read_again = read(&store, &scratch, &restore, "/a.txt").await.unwrap();
-    assert_eq!(content(read_again).await, Ok(b"saved".to_vec()));
+    // A dropped body gives its slot back after the removal of its directory.
+    let mut read_again = read(&store, &scratch, &restore, "/a.txt").await;
+    for _ in 0..500 {
+        if !matches!(
+            read_again,
+            Err(SnapshotReadFailure::Read(FileReadError::Busy))
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        read_again = read(&store, &scratch, &restore, "/a.txt").await;
+    }
+    assert_eq!(content(read_again.unwrap()).await, Ok(b"saved".to_vec()));
 }
 
 #[test]
@@ -412,16 +423,79 @@ async fn a_read_dropped_before_its_head_keeps_its_slot_and_directory_until_its_r
     assert_eq!(left, Vec::<std::ffi::OsString>::new());
 }
 
-#[test]
-fn a_dropped_read_gives_its_slot_back_after_its_directory_is_removed() {
-    // One blocking thread, so a test task on it holds back the removal of the directory.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+/// A runtime with one blocking thread, so a test task on it holds back the removal of the
+/// directory of a read.
+fn one_blocking_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .max_blocking_threads(1)
         .enable_all()
         .build()
-        .unwrap();
-    runtime.block_on(async {
+        .unwrap()
+}
+
+/// Holds the one blocking thread until the test sends to the returned sender.
+async fn hold_the_blocking_thread() -> (
+    std::sync::mpsc::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (started, started_receiver) = oneshot::channel();
+    let (release, release_receiver) = std::sync::mpsc::channel::<()>();
+    let blocker = tokio::task::spawn_blocking(move || {
+        started.send(()).unwrap();
+        release_receiver.recv().unwrap();
+    });
+    started_receiver.await.unwrap();
+    (release, blocker)
+}
+
+#[test]
+fn a_read_whose_body_ends_gives_its_slot_back_before_the_end() {
+    one_blocking_thread().block_on(async {
+        let store = InitialFileStore::new().await;
+        let scratch = scratch_directory().await;
+        let restore = CaptureRestore::new(
+            &[("a.txt", b"saved")],
+            &record(&[], serde_json::json!([]), serde_json::json!([])),
+            1,
+        );
+        let mut body = read(&store, &scratch, &restore, "/a.txt")
+            .await
+            .unwrap()
+            .body;
+        let chunk = body.next().await.map(|chunk| chunk.unwrap().to_vec());
+        let (release, blocker) = hold_the_blocking_thread().await;
+
+        let end = tokio::spawn({
+            let restore = Arc::clone(&restore);
+            let scratch = Arc::clone(&scratch);
+            async move {
+                let end = body.next().await.map(drop);
+                (
+                    end,
+                    restore.slots.available_permits(),
+                    entries(&scratch).len(),
+                )
+            }
+        });
+        // An end that the removal of the directory does not hold back comes in this time.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let ended_before_the_removal = end.is_finished();
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        let at_the_end = end.await.unwrap();
+
+        // The body removes its directory and gives its slot back before it ends, so the next
+        // read of a client that read the body to its end finds the slot.
+        assert_eq!(chunk, Some(b"saved".to_vec()));
+        assert!(!ended_before_the_removal);
+        assert_eq!(at_the_end, (None, 1, 0));
+    });
+}
+
+#[test]
+fn a_dropped_read_gives_its_slot_back_after_its_directory_is_removed() {
+    one_blocking_thread().block_on(async {
         let store = InitialFileStore::new().await;
         let scratch = scratch_directory().await;
         let restore = CaptureRestore::new(
@@ -430,13 +504,7 @@ fn a_dropped_read_gives_its_slot_back_after_its_directory_is_removed() {
             1,
         );
         let response = read(&store, &scratch, &restore, "/a.txt").await.unwrap();
-        let (started, started_receiver) = oneshot::channel();
-        let (release, release_receiver) = std::sync::mpsc::channel::<()>();
-        let blocker = tokio::task::spawn_blocking(move || {
-            started.send(()).unwrap();
-            release_receiver.recv().unwrap();
-        });
-        started_receiver.await.unwrap();
+        let (release, blocker) = hold_the_blocking_thread().await;
 
         drop(response);
         // A slot that the drop gave back at once would be free in this time.
@@ -650,6 +718,12 @@ async fn a_listing_gives_the_saved_capture_and_each_listed_file_reads() {
             FileReadHead::File(metadata) => Some(metadata.total_size),
             _ => None,
         };
+        // The read of the body to its end gives the slot back for the next read.
+        let content_size = content(response)
+            .await
+            .ok()
+            .map(|bytes| bytes.len() as u64);
+        assert_eq!(content_size, read_size, "{path}");
         reads.push((path.as_str(), read_size, Some(*size)));
     }
 
