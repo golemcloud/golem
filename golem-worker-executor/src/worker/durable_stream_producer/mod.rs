@@ -90,6 +90,13 @@ impl DurableStreamProducerSlot {
         self.state_changed.notify_waiters();
     }
 
+    /// Whether admitted projections are still open. After `close_projection_admission` the count
+    /// only falls, so a `false` answer stays true.
+    pub fn has_open_projections(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.retired && state.projections > 0
+    }
+
     pub async fn wait_for_projections(&self, cancelled: &tokio_util::sync::CancellationToken) {
         loop {
             let changed = self.state_changed.notified();

@@ -218,7 +218,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                                 return worker.retirement_result();
                             }
                             worker.stop_for_owner_retirement(Some(interrupt)).await?;
-                            execution_stopped.send_replace(Some(Ok(())));
+                            // Only a drain that waits for a client acknowledges early; otherwise
+                            // the acknowledgement follows the whole retirement, removal from the
+                            // active agents included.
+                            if worker.durable_stream_producer.has_open_projections() {
+                                execution_stopped.send_replace(Some(Ok(())));
+                            }
                             drop(cleanup);
                             // Projection may wait on transport capacity. Neither the management
                             // acknowledgement nor destructive retirement may wait for that client.
