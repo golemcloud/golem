@@ -435,10 +435,7 @@ fn one_blocking_thread() -> tokio::runtime::Runtime {
 }
 
 /// Holds the one blocking thread until the test sends to the returned sender.
-async fn hold_the_blocking_thread() -> (
-    std::sync::mpsc::Sender<()>,
-    tokio::task::JoinHandle<()>,
-) {
+async fn hold_the_blocking_thread() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
     let (started, started_receiver) = oneshot::channel();
     let (release, release_receiver) = std::sync::mpsc::channel::<()>();
     let blocker = tokio::task::spawn_blocking(move || {
@@ -719,10 +716,7 @@ async fn a_listing_gives_the_saved_capture_and_each_listed_file_reads() {
             _ => None,
         };
         // The read of the body to its end gives the slot back for the next read.
-        let content_size = content(response)
-            .await
-            .ok()
-            .map(|bytes| bytes.len() as u64);
+        let content_size = content(response).await.ok().map(|bytes| bytes.len() as u64);
         assert_eq!(content_size, read_size, "{path}");
         reads.push((path.as_str(), read_size, Some(*size)));
     }
