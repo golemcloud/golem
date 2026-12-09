@@ -6116,10 +6116,13 @@ mod rejection_mapping_tests {
             1,
             "the rejection must not be retried"
         );
+        // An oplog failure crosses the wire as a runtime error with the failure's text.
+        let expected = cause.to_string();
         assert!(
             matches!(
-                error,
-                WorkerServiceError::GolemError(WorkerExecutorError::OplogFailed { .. })
+                &error,
+                WorkerServiceError::GolemError(WorkerExecutorError::Runtime { details })
+                    if *details == expected
             ),
             "the caller must get the rejection's cause, got {error:?}"
         );
@@ -6174,10 +6177,13 @@ mod rejection_mapping_tests {
             panic!("the abort must keep the accepted identity, got {error:?}");
         };
         assert_eq!(accepted.id.id(), invocation);
+        // An oplog failure crosses the wire as a runtime error with the failure's text.
+        let expected = cause.to_string();
         assert!(
             matches!(
-                *source,
-                WorkerServiceError::GolemError(WorkerExecutorError::OplogFailed { .. })
+                &*source,
+                WorkerServiceError::GolemError(WorkerExecutorError::Runtime { details })
+                    if *details == expected
             ),
             "the caller must get the status's cause, got {source:?}"
         );
