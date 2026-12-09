@@ -757,7 +757,10 @@ fn rpc_waiter_registration_survives_a_revert_of_its_region() {
     let entries: BTreeMap<OplogIndex, OplogEntry> = [
         (11, started_invocation(&key)),
         (12, rpc_waiter_registered(&key, &waiter)),
-        (13, OplogEntry::revert(OplogRegion::from_range(11..=12), ComponentRevision::INITIAL)),
+        (
+            13,
+            OplogEntry::revert(OplogRegion::from_range(11..=12), ComponentRevision::INITIAL),
+        ),
     ]
     .into_iter()
     .map(|(i, e)| (idx(i), e))
@@ -2059,6 +2062,80 @@ fn retry_deadline_belongs_to_the_waiting_call_until_its_terminal() {
         retry_at,
         HashMap::from([(call_c, Timestamp::from(5_000))]),
         "the cancelled call's deadline ends with it, B never backed off, and C keeps only its own latest deadline"
+    );
+}
+
+#[test]
+fn a_call_that_waits_out_its_retry_backoff_keeps_the_agent_retrying_until_its_own_end() {
+    // An HTTP send and the write of its request trailers run concurrently. The send fails and
+    // waits out its backoff in the call; the trailers write ends during that wait.
+    let (send, trailers) = (OplogIndex::from_u64(1), OplogIndex::from_u64(2));
+    let start = |name: &str| OplogEntry::Start {
+        timestamp: Timestamp::now_utc(),
+        parent_start_index: None,
+        function_name: HostFunctionName::Custom(name.to_string()),
+        invocation_id: None,
+        observational_owner: None,
+        request: None,
+        durable_function_type: DurableFunctionType::WriteRemote,
+        span_started: None,
+        denial: None,
+    };
+    let end = |start_index| OplogEntry::End {
+        timestamp: Timestamp::now_utc(),
+        start_index,
+        response: None,
+        forced_commit: false,
+        span_finished: None,
+        span_attributes: None,
+    };
+    let fold = |entries: &BTreeMap<OplogIndex, OplogEntry>| {
+        calculate_latest_worker_status(
+            AgentStatus::Running,
+            None,
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            &running_after(&DeletedRegions::default(), entries),
+            &RetryConfig::default(),
+            &DeletedRegions::default(),
+            &DeletedRegions::default(),
+            entries,
+            &mut None,
+            &mut None,
+        )
+        .0
+    };
+    let mut entries = BTreeMap::from([
+        (send, start("http send")),
+        (trailers, start("trailers write")),
+        (
+            OplogIndex::from_u64(3),
+            OplogEntry::error(
+                None,
+                OplogErrorKind::Invocation,
+                None,
+                AgentError::TransientError("in-function retry".to_string()),
+                send,
+                Some(RetryPolicyState::Counter(1)),
+                Some(Timestamp::from(10_000)),
+                Some(send),
+            ),
+        ),
+        (OplogIndex::from_u64(4), end(trailers)),
+        (OplogIndex::from_u64(5), start("log write")),
+    ]);
+    assert_eq!(
+        fold(&entries),
+        AgentStatus::Retrying,
+        "the sibling's End and a new Start during the backoff do not end the wait"
+    );
+
+    entries.insert(OplogIndex::from_u64(6), end(send));
+    assert_eq!(
+        fold(&entries),
+        AgentStatus::Running,
+        "the End of the call that waited ends the retry"
     );
 }
 

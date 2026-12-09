@@ -59,10 +59,11 @@ use golem_common::model::agent::{
 };
 use golem_common::model::application::ApplicationName;
 use golem_common::model::authority::{
-    AgentTarget as DecisionAgentTarget, AuthorizationRequest, CatalogOperation, DesignatedKind,
-    EntityIdText, EnvironmentTarget, Grantors, InvocationOwner as DecisionInvocationOwner,
-    InvocationTarget, Operation, OperationShapeError, PromiseOwner, PromiseTarget, Resource,
-    Target as DecisionTarget, ToolTarget,
+    AgentTarget as DecisionAgentTarget, AgentVerb as DecisionAgentVerb, AuthorizationRequest,
+    CatalogOperation, DesignatedKind, EntityIdText, EnvironmentTarget, Grantors,
+    InvocationOwner as DecisionInvocationOwner, InvocationTarget, Operation, OperationPart,
+    OperationShapeError, PromiseOwner, PromiseTarget, Resource, Target as DecisionTarget,
+    ToolTarget, ToolVerb as DecisionToolVerb,
 };
 use golem_common::model::caller::{Caller, ClaimVisibility};
 use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
@@ -462,27 +463,23 @@ fn list_agents(component: &Component) -> WorkerResult<Operation> {
     .map_err(|error| WorkerServiceError::Internal(error.to_string()))
 }
 
-/// Authorizes a request to every agent of a component, such as describing its baseline tools.
-fn authorize_component_agents(
-    auth_ctx: &AuthCtx,
+/// Today's check of a request to every agent of a component, such as describing its baseline
+/// tools.
+fn component_agents_check(
     component: &Component,
     verb: AgentVerb,
     resource: AgentResourcePattern,
-) -> WorkerResult<()> {
-    auth_ctx
-        .authorize_permission(&PermissionTarget::Agent(ClassPermissionTarget {
-            owner: AgentOwnerPattern::ComponentAgents {
-                account: component.account_email.clone(),
-                application: component.application_name.clone(),
-                environment: component.environment_name.clone(),
-                component: component.component_name.clone(),
-            },
-            verb: Some(verb),
-            resource,
-        }))
-        .map_err(AuthServiceError::Unauthorized)?;
-
-    Ok(())
+) -> PermissionTarget {
+    PermissionTarget::Agent(ClassPermissionTarget {
+        owner: AgentOwnerPattern::ComponentAgents {
+            account: component.account_email.clone(),
+            application: component.application_name.clone(),
+            environment: component.environment_name.clone(),
+            component: component.component_name.clone(),
+        },
+        verb: Some(verb),
+        resource,
+    })
 }
 
 /// An agent operation as the decision request names it, with the card checks that today's code
@@ -515,6 +512,9 @@ enum AccessTarget {
         tool: ToolName,
         command: String,
     },
+    /// The tool part of the description of a tool bound to the agent. It has no card check
+    /// today.
+    HostedTool(ToolName),
     /// No decision yet; see `AgentAccess::unclassified`.
     Unclassified,
 }
@@ -718,6 +718,19 @@ impl AgentAccess {
         }
     }
 
+    /// The description of a tool bound to the agent: `agent : view` on the agent, which today's
+    /// `view : *` answers, and `tool : view`, which today's REST path does not check.
+    fn hosted_tool(tool: ToolName) -> Self {
+        Self {
+            other: AccessTarget::HostedTool(tool),
+            ..Self::agent(
+                CatalogOperation::ViewHostedTool,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )
+        }
+    }
+
     /// The error of a denial of this access on `agent_id`. Its target is the target that the
     /// request names, so that REST answers as for a missing target of that kind: a promise, an
     /// invocation, or else the agent (5.3 Rule 21, D27).
@@ -730,9 +743,10 @@ impl AgentAccess {
                 DesignatedKind::Invocation,
                 OwnedInvocationId::new(owner.clone().unwrap_or_else(|| agent_id.into()), *id),
             ),
-            AccessTarget::Agent | AccessTarget::HostedExec { .. } | AccessTarget::Unclassified => {
-                UnknownId::new(DesignatedKind::Agent, agent_id)
-            }
+            AccessTarget::Agent
+            | AccessTarget::HostedExec { .. }
+            | AccessTarget::HostedTool(_)
+            | AccessTarget::Unclassified => UnknownId::new(DesignatedKind::Agent, agent_id),
         };
         WorkerServiceError::AgentAccessDenied { agent_id, target }
     }
@@ -790,6 +804,30 @@ impl AgentAccess {
                         vec![exec_check(owner.clone())].into(),
                         PartChecks::NotCheckedToday,
                     ],
+                ))
+            }
+            AccessTarget::HostedTool(tool) => {
+                let tool = ToolTarget {
+                    environment_id: agent.environment_id,
+                    tool_name: tool.clone(),
+                };
+                Ok((
+                    Operation::new(
+                        CatalogOperation::ViewHostedTool,
+                        vec![
+                            OperationPart::new(
+                                DecisionAgentVerb::View,
+                                Resource::None,
+                                DecisionTarget::Agent(agent),
+                            ),
+                            OperationPart::new(
+                                DecisionToolVerb::View,
+                                Resource::None,
+                                DecisionTarget::Tool(tool),
+                            ),
+                        ],
+                    )?,
+                    vec![checks.into(), PartChecks::NotCheckedToday],
                 ))
             }
         }
@@ -936,8 +974,8 @@ impl ManagedAgent {
 /// Why a request asks whether its caller may see the agents of a type.
 #[derive(Clone, Copy, Debug)]
 enum TypeQuestion {
-    /// The request lists agents. The listing decides itself, so its decision has its audit
-    /// record, allowed or denied.
+    /// The request lists agents. The listing makes one decision of its own, whatever the number
+    /// of registrations of the type, so it has one audit record, allowed or denied.
     Listing(Surface),
     /// A lookup before another operation, which decides and records itself. The lookup writes
     /// nothing; its caller records the refusal that answers the request, and only that one.
@@ -1052,13 +1090,13 @@ impl WorkerService {
     }
 
     /// Whether the caller may list the agents of `agent_type`, which `component` implements, as
-    /// today's type-wide `agent : view` check answers. A listing asks it before it scans.
+    /// today's type-wide `agent : view` check answers. It writes no record: a listing and a
+    /// lookup ask it for each registration of the type, and record their own answer.
     async fn may_list_agent_type(
         &self,
         auth: &AuthCtx,
         component: &Component,
         agent_type: &AgentTypeName,
-        question: TypeQuestion,
     ) -> WorkerResult<bool> {
         if auth.is_system() {
             return Ok(true);
@@ -1066,34 +1104,49 @@ impl WorkerService {
         let Ok(operation) = list_agents(component) else {
             return Ok(false);
         };
-        let check = agent_type_check(component, agent_type);
-        match question {
-            TypeQuestion::Listing(surface) => {
-                match self
-                    .decide_with(
-                        &self.audit,
-                        auth,
-                        self.entry_request(auth, operation),
-                        vec![vec![check].into()],
-                        surface,
-                    )
-                    .await
-                {
-                    Ok(_) => Ok(true),
-                    Err(error @ AuthorizationError::AuditUnavailable(_)) => Err(error.into()),
-                    Err(_) => Ok(false),
-                }
-            }
-            TypeQuestion::Lookup(_) => {
-                let authorizer = CompatibilityAuthorizer::new(auth, Vec::new())
-                    .with_type_checks([(agent_type.clone(), vec![check])]);
-                let request = self.entry_request(auth, operation);
-                Ok(authorizer
-                    .scope(&request)
-                    .await
-                    .agent_types
-                    .contains(agent_type))
-            }
+        let authorizer = CompatibilityAuthorizer::new(auth, Vec::new()).with_type_checks([(
+            agent_type.clone(),
+            vec![agent_type_check(component, agent_type)],
+        )]);
+        let request = self.entry_request(auth, operation);
+        Ok(authorizer
+            .scope(&request)
+            .await
+            .agent_types
+            .contains(agent_type))
+    }
+
+    /// Decides the listing of the agents of `agent_type` in the components that implement it,
+    /// with the type-wide check of each of them and its audit record. A listing makes this one
+    /// decision, whatever the number of registrations of the type, so its record names every card
+    /// that allows a registration that the listing scans.
+    async fn decide_type_listing(
+        &self,
+        auth: &AuthCtx,
+        components: &[&Component],
+        agent_type: &AgentTypeName,
+        surface: Surface,
+    ) -> WorkerResult<bool> {
+        let Some(Ok(operation)) = components.first().map(|component| list_agents(component)) else {
+            return Ok(false);
+        };
+        let checks = components
+            .iter()
+            .map(|component| agent_type_check(component, agent_type))
+            .collect::<Vec<_>>();
+        match self
+            .decide_with(
+                &self.audit,
+                auth,
+                self.entry_request(auth, operation),
+                vec![checks.into()],
+                surface,
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error @ AuthorizationError::AuditUnavailable(_)) => Err(error.into()),
+            Err(_) => Ok(false),
         }
     }
 
@@ -1534,12 +1587,7 @@ impl WorkerService {
             return Err(not_found());
         }
         if !self
-            .may_list_agent_type(
-                auth_ctx,
-                &component,
-                agent_type_name,
-                TypeQuestion::Lookup(surface),
-            )
+            .may_list_agent_type(auth_ctx, &component, agent_type_name)
             .await?
         {
             self.record_type_refusal(auth_ctx, &component, agent_type_name, surface)
@@ -1551,8 +1599,9 @@ impl WorkerService {
 
     /// Authorizes the retained namespace before scanning agents, without requiring its
     /// current implementer. Every returned agent still needs its recorded owner's permission.
-    /// A lookup that the caller may make on no registration is not found, and its first refusal
-    /// is the answer that gets a record.
+    /// A listing makes one decision, on every registration that the caller may see, else on the
+    /// first registration. A lookup that the caller may make on no registration is not found,
+    /// and its first refusal is the answer that gets a record.
     async fn retained_agent_types(
         &self,
         environment_id: EnvironmentId,
@@ -1560,31 +1609,52 @@ impl WorkerService {
         auth: &AuthCtx,
         question: TypeQuestion,
     ) -> WorkerResult<Vec<(RegisteredAgentType, Component)>> {
+        let not_found =
+            || RegistryServiceError::NotFound(format!("Agent type {name} not found")).into();
         let (allowed, refused) = self
-            .split_retained_agent_types(environment_id, name, auth, question)
+            .split_retained_agent_types(environment_id, name, auth)
             .await?;
-        if allowed.is_empty() {
-            if let (TypeQuestion::Lookup(surface), Some((_, component))) =
-                (question, refused.first())
-            {
-                self.record_type_refusal(auth, component, name, surface)
-                    .await;
+        match question {
+            TypeQuestion::Listing(surface) => {
+                let decided = if allowed.is_empty() {
+                    &refused[..refused.len().min(1)]
+                } else {
+                    &allowed[..]
+                };
+                let components = decided
+                    .iter()
+                    .map(|(_, component)| component)
+                    .collect::<Vec<_>>();
+                if !components.is_empty()
+                    && !self
+                        .decide_type_listing(auth, &components, name, surface)
+                        .await?
+                {
+                    return Err(not_found());
+                }
             }
-            return Err(
-                RegistryServiceError::NotFound(format!("Agent type {name} not found")).into(),
-            );
+            TypeQuestion::Lookup(surface) => {
+                if allowed.is_empty()
+                    && let Some((_, component)) = refused.first()
+                {
+                    self.record_type_refusal(auth, component, name, surface)
+                        .await;
+                }
+            }
+        }
+        if allowed.is_empty() {
+            return Err(not_found());
         }
         Ok(allowed)
     }
 
     /// The retained registrations of the type that the caller may see, and the ones it may not
-    /// see. A lookup records no refusal here: its caller records the one that answers it.
+    /// see. It records nothing: its caller records the decision that answers the request.
     async fn split_retained_agent_types(
         &self,
         environment_id: EnvironmentId,
         name: &AgentTypeName,
         auth: &AuthCtx,
-        question: TypeQuestion,
     ) -> WorkerResult<(
         Vec<(RegisteredAgentType, Component)>,
         Vec<(RegisteredAgentType, Component)>,
@@ -1599,10 +1669,7 @@ impl WorkerService {
                     registered.implemented_by.component_revision,
                 )
                 .await?;
-            if self
-                .may_list_agent_type(auth, &component, name, question)
-                .await?
-            {
+            if self.may_list_agent_type(auth, &component, name).await? {
                 allowed.push((registered, component));
             } else {
                 refused.push((registered, component));
@@ -1976,16 +2043,19 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<()> {
+        // An interrupt that recovers immediately is a simulated crash, which today's interrupt
+        // check allows.
+        let operation = if recover_immediately {
+            CatalogOperation::SimulateCrash
+        } else {
+            CatalogOperation::InterruptAgent
+        };
         let agent = self
             .managed_agent(
                 agent_id,
                 expected_fingerprint,
                 &auth_ctx,
-                &AgentAccess::agent(
-                    CatalogOperation::InterruptAgent,
-                    AgentVerb::Interrupt,
-                    AgentResourcePattern::Empty,
-                ),
+                &AgentAccess::agent(operation, AgentVerb::Interrupt, AgentResourcePattern::Empty),
                 surface,
             )
             .await?;
@@ -5161,6 +5231,10 @@ impl WorkerService {
         auth: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<NativeToolDefinition> {
+        // A tool name that is not valid names no tool, so the request is refused before any
+        // check, and reveals nothing.
+        let tool_name = ToolName::try_from(request.tool_name.as_str())
+            .map_err(WorkerServiceError::TypeChecker)?;
         let (component, owner) = match (request.agent_id, request.component_id) {
             (Some(agent_id), None) => {
                 self.require_agent_address(
@@ -5176,11 +5250,7 @@ impl WorkerService {
                         &OwnedAgentId::new(environment_id, &agent_id),
                         None,
                         &auth,
-                        &AgentAccess::agent(
-                            CatalogOperation::ViewAgent,
-                            AgentVerb::View,
-                            AgentResourcePattern::Any,
-                        ),
+                        &AgentAccess::hosted_tool(tool_name.clone()),
                         surface,
                     )
                     .await?;
@@ -5205,12 +5275,8 @@ impl WorkerService {
                 let component = self
                     .creating_component(environment_id, Some(component_id))
                     .await?;
-                authorize_component_agents(
-                    &auth,
-                    &component,
-                    AgentVerb::View,
-                    AgentResourcePattern::Any,
-                )?;
+                self.authorize_component_tool(&auth, &component, &tool_name, surface)
+                    .await?;
                 (
                     component,
                     ToolBindingOwner::ComponentBaseline { component_id },
@@ -5223,13 +5289,44 @@ impl WorkerService {
             }
         };
         let (definition, deployment_revision) = self
-            .effective_tool_definition(&component, &owner, &request.tool_name)
+            .effective_tool_definition(&component, &owner, tool_name.as_str())
             .await?;
         Ok(NativeToolDefinition {
             definition,
             component_revision: component.revision,
             deployment_revision,
         })
+    }
+
+    /// Decides the description of a tool of `component`'s environment by name: `tool : view` on
+    /// the tool, which today's `view : *` on every agent of the component answers.
+    async fn authorize_component_tool(
+        &self,
+        auth: &AuthCtx,
+        component: &Component,
+        tool_name: &ToolName,
+        surface: Surface,
+    ) -> WorkerResult<()> {
+        let check = component_agents_check(component, AgentVerb::View, AgentResourcePattern::Any);
+        let operation = Operation::single(
+            CatalogOperation::ViewTool,
+            Resource::None,
+            DecisionTarget::Tool(ToolTarget {
+                environment_id: component.environment_id,
+                tool_name: tool_name.clone(),
+            }),
+        )
+        .map_err(|error| WorkerServiceError::Internal(error.to_string()))?;
+        self.decide_with(
+            &self.audit,
+            auth,
+            self.entry_request(auth, operation),
+            vec![vec![check].into()],
+            surface,
+        )
+        .await
+        .map_err(AuthServiceError::Unauthorized)?;
+        Ok(())
     }
 
     /// The definition of the tool named `tool_name` as `owner` of `component` sees it, with the
@@ -5435,12 +5532,7 @@ impl WorkerService {
             match (request.agent_id, request.parameters) {
                 (Some(agent_id), None) => {
                     let (retained, refused) = self
-                        .split_retained_agent_types(
-                            environment_id,
-                            agent_type_name,
-                            &auth,
-                            TypeQuestion::Lookup(surface),
-                        )
+                        .split_retained_agent_types(environment_id, agent_type_name, &auth)
                         .await
                         .map_err(|error| match error {
                             WorkerServiceError::RegistryServiceError(
@@ -5720,8 +5812,8 @@ mod tests {
     };
     use crate::api::agents::{
         AgentInvocationMode, AgentInvocationRequest, AgentKeyRequest, CreateAgentRequest,
-        NativeToolDescribeRequest, NativeToolInvocationMode, NativeToolInvocationRequest,
-        NativeToolResult,
+        NativeToolDefinition, NativeToolDescribeRequest, NativeToolInvocationMode,
+        NativeToolInvocationRequest, NativeToolResult,
     };
     use crate::service::agent_resolution_cache::AgentResolutionCache;
     use crate::service::agent_types::AgentTypeResolver;
@@ -13415,6 +13507,200 @@ mod tests {
             );
         }
 
+        #[test]
+        async fn a_simulated_crash_writes_one_record_of_its_own_operation() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+            // Today's check of a simulated crash is the interrupt check.
+            let auth_ctx = auth_ctx_with_permissions(vec![agent_target(
+                &agent_id,
+                AgentVerb::Interrupt,
+                AgentResourcePattern::Empty,
+            )]);
+
+            harness
+                .worker_service
+                .interrupt(
+                    &harness.owned(&agent_id),
+                    true,
+                    None,
+                    auth_ctx,
+                    Surface::Rest,
+                )
+                .await
+                .unwrap();
+
+            let records = sink.records();
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!(records[0].operation, CatalogOperation::SimulateCrash.name());
+            assert_eq!(records[0].parts[0].verb, "simulate-crash");
+            assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+        }
+
+        /// May view every agent, which today's check of a tool description asks.
+        fn agent_viewer() -> AuthCtx {
+            auth_ctx_with_permissions(vec![PermissionTarget::Agent(ClassPermissionTarget {
+                owner: AgentOwnerPattern::AnyAgents,
+                verb: Some(AgentVerb::View),
+                resource: AgentResourcePattern::Any,
+            })])
+        }
+
+        async fn describe_weather(
+            harness: &RestHarness,
+            agent_id: Option<AgentId>,
+            component_id: Option<ComponentId>,
+            auth: AuthCtx,
+        ) -> WorkerResult<NativeToolDefinition> {
+            describe_tool(harness, "weather", agent_id, component_id, auth).await
+        }
+
+        async fn describe_tool(
+            harness: &RestHarness,
+            tool_name: &str,
+            agent_id: Option<AgentId>,
+            component_id: Option<ComponentId>,
+            auth: AuthCtx,
+        ) -> WorkerResult<NativeToolDefinition> {
+            harness
+                .worker_service
+                .describe_tool_rest(
+                    harness.environment_id,
+                    NativeToolDescribeRequest {
+                        agent_id,
+                        component_id,
+                        tool_name: tool_name.into(),
+                    },
+                    auth,
+                    Surface::Rest,
+                )
+                .await
+        }
+
+        #[test]
+        async fn a_description_of_a_component_tool_writes_one_record_of_view_tool() {
+            let sink = TestAuditSink::keeping();
+            let (mut harness, _) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(sink.clone());
+            let component_id = Some(harness.component_id);
+
+            describe_weather(&harness, None, component_id, agent_viewer())
+                .await
+                .unwrap();
+            let denied = describe_weather(
+                &harness,
+                None,
+                component_id,
+                auth_ctx_with_permissions(Vec::new()),
+            )
+            .await
+            .unwrap_err();
+
+            // The denial keeps today's error.
+            assert!(
+                matches!(
+                    denied,
+                    WorkerServiceError::AuthError(AuthServiceError::Unauthorized(
+                        AuthorizationError::PermissionNotAllowed(_)
+                    ))
+                ),
+                "{denied:?}"
+            );
+            let records = sink.records();
+            assert_eq!(records.len(), 2, "{records:?}");
+            for record in &records {
+                assert_eq!(record.operation, CatalogOperation::ViewTool.name());
+                assert_eq!(record.parts.len(), 1);
+                assert_eq!(record.parts[0].target.kind, "tool");
+                assert_eq!(record.parts[0].target.id, "weather");
+                assert_eq!(record.target_environment_id(), Some(harness.environment_id));
+            }
+            assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+            assert!(records[1].outcome != AuditOutcome::Allowed);
+        }
+
+        #[test]
+        async fn a_description_of_a_component_tool_whose_record_cannot_be_written_describes_nothing()
+         {
+            let (mut harness, components) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+
+            let error =
+                describe_weather(&harness, None, Some(harness.component_id), agent_viewer())
+                    .await
+                    .unwrap_err();
+
+            assert!(is_audit_unavailable(&error), "{error:?}");
+            assert!(components.tool_queries.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        async fn a_description_of_a_hosted_tool_writes_one_record_of_view_hosted_tool() {
+            let sink = TestAuditSink::keeping();
+            let (mut harness, _) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+
+            describe_weather(&harness, Some(agent_id), None, agent_viewer())
+                .await
+                .unwrap();
+
+            let records = sink.records();
+            assert_eq!(records.len(), 1, "{records:?}");
+            let record = &records[0];
+            assert_eq!(record.operation, CatalogOperation::ViewHostedTool.name());
+            assert_eq!(record.outcome, AuditOutcome::Allowed);
+            let targets = record
+                .parts
+                .iter()
+                .map(|part| (part.target.kind.as_str(), part.target.id.clone()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                targets,
+                [
+                    ("agent", agent_id.as_uuid().to_string()),
+                    ("tool", "weather".to_string())
+                ]
+            );
+        }
+
+        #[test]
+        async fn a_description_of_a_malformed_tool_name_is_refused_before_any_check() {
+            let sink = TestAuditSink::keeping();
+            let (mut harness, components) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+
+            for (agent_id, component_id) in
+                [(None, Some(harness.component_id)), (Some(agent_id), None)]
+            {
+                for auth in [agent_viewer(), auth_ctx_with_permissions(Vec::new())] {
+                    let error = describe_tool(&harness, "Not_Kebab", agent_id, component_id, auth)
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        matches!(error, WorkerServiceError::TypeChecker(_)),
+                        "{agent_id:?} {component_id:?}: {error:?}"
+                    );
+                }
+            }
+
+            let records = sink.records();
+            assert!(records.is_empty(), "{records:?}");
+            assert!(components.tool_queries.lock().unwrap().is_empty());
+        }
+
         fn is_type_not_found(error: &WorkerServiceError) -> bool {
             matches!(
                 error,
@@ -13612,6 +13898,31 @@ mod tests {
             assert_eq!(records[0].operation, CatalogOperation::ListAgents.name());
             assert_eq!(records[0].surface, "rest");
             assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+        }
+
+        #[test]
+        async fn a_listing_whose_record_cannot_be_written_fails_as_audit_unavailable() {
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+
+            let error = harness
+                .worker_service
+                .find_metadata(
+                    harness.environment_id,
+                    &harness.agent_type_name,
+                    None,
+                    None,
+                    ScanCursor::default(),
+                    10,
+                    false,
+                    None,
+                    scoped_invocation_auth(),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap_err();
+
+            assert!(is_audit_unavailable(&error), "{error:?}");
         }
 
         #[test]
@@ -13833,6 +14144,127 @@ mod tests {
         }
 
         #[test]
+        async fn a_listing_of_a_type_with_two_registrations_writes_one_record() {
+            let sink = TestAuditSink::keeping();
+            let (harness, sees_current) =
+                harness_with_a_hidden_older_registration(sink.clone()).await;
+            let older = harness
+                .worker_service
+                .component_service
+                .get_revision(
+                    ComponentId(Uuid::from_u128(0x01d)),
+                    harness.component_revision,
+                )
+                .await
+                .unwrap();
+            let current = harness
+                .worker_service
+                .component_service
+                .get_revision(harness.component_id, harness.component_revision)
+                .await
+                .unwrap();
+            // One card for each registration, so that the record names the cards that allow it.
+            let (card_of_current, card_of_older) = (CardId::new(), CardId::new());
+            let with_cards = |cards: Vec<(CardId, PermissionTarget)>| {
+                let (source_card_ids, lower) = cards
+                    .into_iter()
+                    .map(|(card_id, check)| {
+                        (
+                            card_id,
+                            GrantSurface {
+                                positive: vec![check],
+                                negative: Vec::new(),
+                            },
+                        )
+                    })
+                    .unzip();
+                AuthCtx::agent_with_effective_surface(
+                    AccountId::new(),
+                    AccountEmail::new("caller@golem"),
+                    EffectiveSurface {
+                        source_card_ids,
+                        lower,
+                        upper: Vec::new(),
+                    },
+                )
+            };
+            let current_check = super::super::agent_type_check(&current, &harness.agent_type_name);
+            let older_check = super::super::agent_type_check(&older, &harness.agent_type_name);
+            let sees_older = with_cards(vec![(card_of_older, older_check.clone())]);
+            let sees_both = with_cards(vec![
+                (card_of_current, current_check),
+                (card_of_older, older_check),
+            ]);
+            let sees_none = auth_ctx_with_permissions(Vec::new());
+
+            for (caller, auth, allowed, grantors) in [
+                (
+                    "a caller that sees the current registration",
+                    sees_current,
+                    true,
+                    vec![],
+                ),
+                (
+                    "a caller that sees the older registration",
+                    sees_older,
+                    true,
+                    vec![card_of_older],
+                ),
+                (
+                    "a caller that sees both registrations",
+                    sees_both,
+                    true,
+                    vec![card_of_current, card_of_older],
+                ),
+                (
+                    "a caller that sees no registration",
+                    sees_none,
+                    false,
+                    vec![],
+                ),
+            ] {
+                let before = sink.records().len();
+                let listed = harness
+                    .worker_service
+                    .find_metadata(
+                        harness.environment_id,
+                        &harness.agent_type_name,
+                        None,
+                        None,
+                        ScanCursor::default(),
+                        10,
+                        false,
+                        None,
+                        auth,
+                        Surface::Rest,
+                    )
+                    .await;
+
+                assert_eq!(listed.is_ok(), allowed, "{caller}: {listed:?}");
+                let records = sink.records().split_off(before);
+                assert_eq!(records.len(), 1, "{caller}: {records:?}");
+                assert_eq!(records[0].operation, CatalogOperation::ListAgents.name());
+                assert_eq!(
+                    records[0].outcome == AuditOutcome::Allowed,
+                    allowed,
+                    "{caller}: {records:?}"
+                );
+                // The record names every card that allows a registration that the listing
+                // scans.
+                let named = records[0]
+                    .grantors
+                    .iter()
+                    .map(|grantor| grantor.card_id)
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(
+                    named,
+                    grantors.into_iter().collect::<BTreeSet<_>>(),
+                    "{caller}"
+                );
+            }
+        }
+
+        #[test]
         async fn an_invoke_by_agent_id_writes_no_denial_for_another_registration_of_its_type() {
             let sink = TestAuditSink::keeping();
             let (harness, auth) = harness_with_a_hidden_older_registration(sink.clone()).await;
@@ -13945,7 +14377,7 @@ mod tests {
             ),
             (
                 "describe a tool of an agent",
-                agent(Op::ViewAgent, AgentVerb::View, R::Any),
+                AgentAccess::hosted_tool(ToolName::try_from("weather").unwrap()),
             ),
             (
                 "delete",
@@ -13954,6 +14386,10 @@ mod tests {
             (
                 "interrupt",
                 agent(Op::InterruptAgent, AgentVerb::Interrupt, R::Empty),
+            ),
+            (
+                "simulate a crash",
+                agent(Op::SimulateCrash, AgentVerb::Interrupt, R::Empty),
             ),
             (
                 "resume",
@@ -14076,9 +14512,13 @@ mod tests {
         for (part, part_checks) in parts.iter().zip(checks) {
             let PartChecks::Checks(part_checks) = part_checks else {
                 assert!(
-                    operation.name() == CatalogOperation::HostedExec
-                        && part.verb == Verb::Tool(ToolVerb::Invoke),
-                    "{site}: only the tool part of a hosted exec is not checked today"
+                    matches!(
+                        (operation.name(), part.verb),
+                        (CatalogOperation::HostedExec, Verb::Tool(ToolVerb::Invoke))
+                            | (CatalogOperation::ViewHostedTool, Verb::Tool(ToolVerb::View))
+                    ),
+                    "{site}: only the tool part of a hosted exec or a hosted tool's description \
+                     is not checked today"
                 );
                 continue;
             };
