@@ -110,22 +110,11 @@ pub(crate) async fn read_snapshot_file<Restore: RestoreFile + 'static>(
     let scratch = scratch.clone();
     tokio::spawn(async move {
         let _work = work;
-        let directory = ScratchDirectory(Some(
-            HostDirectory::create_in(&scratch, OsStr::new(&uuid::Uuid::new_v4().to_string()))
-                .await
-                .map_err(|error| storage("make the directory of a snapshot read", error))?,
-        ));
+        let directory =
+            ScratchDirectory::create(&scratch, slot, "make the directory of a snapshot read")
+                .await?;
         let found = find(&directory, &loader, environment_id, &*snapshot, &relative).await?;
-        respond(
-            found,
-            source,
-            selection,
-            ReadHold {
-                _directory: directory,
-                _slot: slot,
-            },
-        )
-        .await
+        respond(found, source, selection, directory).await
     })
     .await
     .map_err(|error| storage("find the file of a snapshot read", error))?
@@ -136,7 +125,7 @@ async fn respond(
     found: Found,
     source: FileReadSource,
     selection: FileByteSelection,
-    hold: ReadHold,
+    hold: ScratchDirectory,
 ) -> Result<FileReadResponse, SnapshotReadFailure> {
     let (file, modified) = match found {
         Found::Rejected(head) => {
@@ -338,12 +327,9 @@ pub(crate) async fn list_snapshot_directory<Restore: RestoreFile + 'static>(
     let scratch = scratch.clone();
     tokio::spawn(async move {
         let _work = work;
-        let _slot = slot;
-        let directory = ScratchDirectory(Some(
-            HostDirectory::create_in(&scratch, OsStr::new(&uuid::Uuid::new_v4().to_string()))
-                .await
-                .map_err(|error| storage("make the directory of a snapshot listing", error))?,
-        ));
+        let directory =
+            ScratchDirectory::create(&scratch, slot, "make the directory of a snapshot listing")
+                .await?;
         let record = read_record(&directory, &*snapshot).await?;
         list(&record, &*snapshot, &relative).await
     })
@@ -580,20 +566,13 @@ fn component_node(node: &SavedNode, name: &OsStr) -> Option<ComponentFileSystemN
     })
 }
 
-/// What a read holds until its body ends or drops: its directory and its slot. A drop of the hold
-/// removes the directory and gives the slot back.
-struct ReadHold {
-    _directory: ScratchDirectory,
-    _slot: OwnedSemaphorePermit,
-}
-
 /// The body of a read of `length` bytes from `offset` of `file`. The body holds `hold` until it
 /// ends or drops.
 fn body(
     file: tokio::fs::File,
     offset: u64,
     length: u64,
-    hold: ReadHold,
+    hold: ScratchDirectory,
 ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<Bytes, FileReadError>> + Send>> {
     futures::stream::unfold(Some((file, offset, length, hold)), |state| async move {
         let (mut file, offset, remaining, hold) = state?;
@@ -622,12 +601,32 @@ fn body(
     .boxed()
 }
 
-/// The directory of one read, which a blocking task removes when the read drops it.
-struct ScratchDirectory(Option<HostDirectory>);
+/// The directory of one read or listing, with its slot. When the read drops it, a blocking task
+/// removes the directory and then gives the slot back, so the slots also bound the directories.
+struct ScratchDirectory {
+    directory: Option<HostDirectory>,
+    slot: Option<OwnedSemaphorePermit>,
+}
 
 impl ScratchDirectory {
+    /// Makes a new directory below `scratch` for the read that holds `slot`.
+    async fn create(
+        scratch: &HostPath,
+        slot: OwnedSemaphorePermit,
+        operation: &str,
+    ) -> Result<Self, FileReadError> {
+        let directory =
+            HostDirectory::create_in(scratch, OsStr::new(&uuid::Uuid::new_v4().to_string()))
+                .await
+                .map_err(|error| storage(operation, error))?;
+        Ok(Self {
+            directory: Some(directory),
+            slot: Some(slot),
+        })
+    }
+
     fn path(&self) -> &Path {
-        self.0
+        self.directory
             .as_ref()
             .map(|directory| directory.path().as_path())
             .unwrap_or(Path::new(""))
@@ -636,13 +635,15 @@ impl ScratchDirectory {
 
 impl Drop for ScratchDirectory {
     fn drop(&mut self) {
-        if let Some(directory) = self.0.take()
+        let slot = self.slot.take();
+        if let Some(directory) = self.directory.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             runtime.spawn_blocking(move || {
                 if let Err(error) = directory.discard_blocking() {
                     tracing::warn!(%error, "Failed to remove the directory of a snapshot read");
                 }
+                drop(slot);
             });
         }
     }

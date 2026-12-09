@@ -413,6 +413,54 @@ async fn a_read_dropped_before_its_head_keeps_its_slot_and_directory_until_its_r
 }
 
 #[test]
+fn a_dropped_read_gives_its_slot_back_after_its_directory_is_removed() {
+    // One blocking thread, so a test task on it holds back the removal of the directory.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let store = InitialFileStore::new().await;
+        let scratch = scratch_directory().await;
+        let restore = CaptureRestore::new(
+            &[("a.txt", b"saved")],
+            &record(&[], serde_json::json!([]), serde_json::json!([])),
+            1,
+        );
+        let response = read(&store, &scratch, &restore, "/a.txt").await.unwrap();
+        let (started, started_receiver) = oneshot::channel();
+        let (release, release_receiver) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            release_receiver.recv().unwrap();
+        });
+        started_receiver.await.unwrap();
+
+        drop(response);
+        // A slot that the drop gave back at once would be free in this time.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let while_removing = (restore.slots.available_permits(), entries(&scratch).len());
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        let mut after_removal = (0, 0);
+        for _ in 0..500 {
+            after_removal = (restore.slots.available_permits(), entries(&scratch).len());
+            if after_removal.0 == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The slot comes back only after the directory is gone, so the slots bound the
+        // directories on disk.
+        assert_eq!(while_removing, (0, 1));
+        assert_eq!(after_removal, (1, 0));
+    });
+}
+
+#[test]
 async fn a_shutdown_waits_for_a_snapshot_read_dropped_before_its_head() {
     let store = InitialFileStore::new().await;
     let filesystems = crate::services::agent_filesystem::AgentFilesystems::new(
