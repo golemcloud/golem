@@ -282,7 +282,7 @@ pub(super) fn native_output_handles(
     )
 }
 
-pub(super) async fn admit_tool_response_secret_holds<Ctx: WorkerCtx>(
+pub async fn admit_tool_response_secret_holds<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
     response: ToolInvokeResponse,
     invocation_id: crate::durable_host::concurrent::InvocationIdSource,
@@ -362,7 +362,7 @@ pub(super) async fn admit_tool_response_secret_holds<Ctx: WorkerCtx>(
     }
 }
 
-pub(super) fn close_stdin<Ctx: WorkerCtx>(
+pub fn close_stdin<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
     stdin: Option<ToolCallStdin>,
 ) -> anyhow::Result<()> {
@@ -376,7 +376,7 @@ pub(super) fn close_stdin<Ctx: WorkerCtx>(
     Ok(())
 }
 
-pub(super) fn reject_output<Ctx: WorkerCtx>(
+pub fn reject_output<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
     output: Option<Resource<ToolOutputEntry>>,
 ) -> anyhow::Result<()> {
@@ -421,7 +421,7 @@ pub(super) fn cleanup_tool_endpoints(
     }
 }
 
-pub(super) fn cleanup_failed_tool_dispatch<Ctx: WorkerCtx>(
+pub fn cleanup_failed_tool_dispatch<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
     stdin: Option<u32>,
     stdout: Option<u32>,
@@ -484,7 +484,7 @@ where
 
 /// Feeds the durable stdin of a call that a client started into an attachment for a native
 /// body. The host reads the durable input; dropping the reader cancels it for the client.
-pub(super) fn create_native_underlying_stdin<U, Ctx>(
+pub fn create_native_underlying_stdin<U, Ctx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     endpoint: DurableInputEndpoint,
 ) -> anyhow::Result<Resource<ToolStdinEntry>>
@@ -506,19 +506,14 @@ where
     Ok(stdin)
 }
 
-pub(super) fn create_host_underlying_stdin<Ctx: WorkerCtx>(
+pub fn create_host_underlying_stdin<Ctx: WorkerCtx>(
     accessor: &super::access::NativeToolAccess<Ctx>,
     endpoint: DurableInputEndpoint,
 ) -> anyhow::Result<Resource<ToolStdinEntry>> {
     let (stdin, pump) = prepare_host_underlying_stdin(accessor, endpoint)?;
-    let captured = accessor.context.with_ctx(|ctx| ctx.attribution.capture());
-    let owned_access = accessor.clone();
-    if let Err(error) = accessor.tasks.spawn(async move {
-        captured
-            .run(pump.run(&owned_access))
-            .await
-            .map_err(|error| WorkerExecutorError::from(anyhow::Error::from(error)))
-    }) {
+    if let Err(error) =
+        accessor.spawn_attributed(move |access| async move { pump.run(&access).await })
+    {
         return Err(cleanup_tool_endpoints(
             error.into(),
             || close_stdin(accessor, Some(ToolCallStdin::Attachment(stdin))),
@@ -651,7 +646,7 @@ fn prepare_host_underlying_stdin<Ctx: WorkerCtx>(
     })
 }
 
-pub(super) fn create_output_attachment<Ctx: WorkerCtx>(
+pub fn create_output_attachment<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
     completion_only: bool,
 ) -> anyhow::Result<(Resource<ToolOutputEntry>, AttachmentConsumer)> {

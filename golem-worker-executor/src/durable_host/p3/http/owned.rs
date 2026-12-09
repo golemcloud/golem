@@ -14,24 +14,24 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use wasmtime_wasi_http::{FieldMap, RequestOptions, WasiHttpHooks};
 
-pub(super) type TransportHttpRequest = (
+pub type TransportHttpRequest = (
     http::Request<UnsyncBoxBody<Bytes, ErrorCode>>,
     Option<RequestOptions>,
 );
 
 /// A host-owned request, before conversion into either a guest resource or a transport request.
-pub(super) struct OwnedHttpRequest {
-    pub(super) method: Method,
-    pub(super) scheme: Option<Scheme>,
-    pub(super) authority: Option<Authority>,
-    pub(super) path_with_query: Option<PathAndQuery>,
-    pub(super) headers: FieldMap,
-    pub(super) options: Option<Arc<RequestOptions>>,
-    pub(super) body: UnsyncBoxBody<Bytes, ErrorCode>,
+pub struct OwnedHttpRequest {
+    pub method: Method,
+    pub scheme: Option<Scheme>,
+    pub authority: Option<Authority>,
+    pub path_with_query: Option<PathAndQuery>,
+    pub headers: FieldMap,
+    pub options: Option<Arc<RequestOptions>>,
+    pub body: UnsyncBoxBody<Bytes, ErrorCode>,
 }
 
 impl OwnedHttpRequest {
-    pub(super) fn into_wasi(self) -> wasmtime_wasi_http::p3::Request {
+    pub fn into_wasi(self) -> wasmtime_wasi_http::p3::Request {
         let (request, _) = wasmtime_wasi_http::p3::Request::new(
             self.method,
             self.scheme,
@@ -44,7 +44,7 @@ impl OwnedHttpRequest {
         request
     }
 
-    pub(super) fn into_http(
+    pub fn into_http(
         self,
         hooks: &mut dyn WasiHttpHooks,
         field_size_limit: usize,
@@ -91,7 +91,7 @@ impl OwnedHttpRequest {
 }
 
 /// The host-body half of WASI HTTP conversion, without a Store or guest stream wiring.
-pub(super) fn checked_body(
+pub fn checked_body(
     body: UnsyncBoxBody<Bytes, ErrorCode>,
     headers: &HeaderMap,
     hooks: &mut dyn WasiHttpHooks,

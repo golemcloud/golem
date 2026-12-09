@@ -213,7 +213,7 @@ pub(crate) struct AgentOpenRequest {
 }
 
 impl AgentOpenRequest {
-    pub(crate) fn permissions(
+    pub fn permissions(
         self,
         path: CanonicalGuestPath,
     ) -> Vec<(FilesystemVerb, CanonicalGuestPath)> {

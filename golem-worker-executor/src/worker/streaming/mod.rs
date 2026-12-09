@@ -1170,7 +1170,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await
     }
 
-    pub(crate) async fn resume_durable_streaming_invocation_with_projection(
+    pub async fn resume_durable_streaming_invocation_with_projection(
         self: &Arc<Self>,
         attempt: ResumeAttemptDescriptor,
         projection_lease: Arc<super::SessionProjectionLease>,

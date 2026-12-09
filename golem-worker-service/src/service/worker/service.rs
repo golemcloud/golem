@@ -5425,12 +5425,29 @@ impl WorkerService {
                 &command_path,
                 request_key,
             );
+            // Authorize the candidate owner against its pinned binding component before the
+            // metadata probe, so a denied caller never reaches the executor and a probe failure
+            // cannot hide the denial.
+            let component = self
+                .creating_component(environment_id, Some(component_id))
+                .await?;
+            self.authorize_fresh_tool_owner(
+                auth,
+                &component,
+                owner,
+                tool_name,
+                &command_path,
+                access,
+                surface,
+            )
+            .await?;
             match self
                 .worker_client
                 .get_metadata(&owner, environment_id, false, auth.clone())
                 .await
             {
                 Ok(existing) => {
+                    let pinned_revision = component.revision;
                     let component = self
                         .component_service
                         .get_revision(existing.component_id, existing.metadata.component_revision)
@@ -5441,16 +5458,6 @@ impl WorkerService {
                         metadata: existing.metadata,
                         state_oplog_index: existing.state_oplog_index,
                     };
-                    self.authorize_fresh_tool_owner(
-                        auth,
-                        &agent.component,
-                        owner,
-                        tool_name,
-                        &command_path,
-                        access,
-                        surface,
-                    )
-                    .await?;
                     if agent.metadata.owner_kind != OwnerKind::StandaloneTool
                         || agent.component.id != component_id
                     {
@@ -5458,6 +5465,20 @@ impl WorkerService {
                             agent_id: owner,
                         }
                         .into());
+                    }
+                    // The retained owner keeps the revision it started with; authorize that
+                    // revision too when it differs from the current binding component.
+                    if agent.component.revision != pinned_revision {
+                        self.authorize_fresh_tool_owner(
+                            auth,
+                            &agent.component,
+                            owner,
+                            tool_name,
+                            &command_path,
+                            access,
+                            surface,
+                        )
+                        .await?;
                     }
                     return Ok((
                         RoutedTarget::fresh_tool_owner(owner, component_id),
@@ -5467,21 +5488,8 @@ impl WorkerService {
                     ));
                 }
                 Err(error) if is_agent_not_found(&error) => {
-                    let component = self
-                        .creating_component(environment_id, Some(component_id))
-                        .await?;
-                    self.authorize_fresh_tool_owner(
-                        auth,
-                        &component,
-                        owner,
-                        tool_name,
-                        &command_path,
-                        access,
-                        surface,
-                    )
-                    .await?;
-                    // The candidate's canonical path already determines its identity. Authorize
-                    // it before discovery, then validate that the current tool exposes it.
+                    // The candidate's canonical path already determines its identity. It was
+                    // authorized before discovery; validate that the current tool exposes it.
                     let command_path = self
                         .canonical_tool_command_path(
                             &component,
@@ -6569,6 +6577,10 @@ mod tests {
 
     type RecordedCardTransfer = (AgentId, EnvironmentId, Uuid, CardId, StoredCard, AuthCtx);
 
+    /// The type IDs that `TestRegistryService` assigns to the tools `weather` and
+    /// `renamed-weather`; the executor addresses of their standalone owners carry these tags.
+    const STANDALONE_TOOL_TYPE_IDS: [u32; 2] = [1, 44];
+
     struct RecordingWorkerClient {
         component_id: ComponentId,
         metadata_agent_type_name: Mutex<Option<AgentTypeName>>,
@@ -6681,6 +6693,45 @@ mod tests {
 
         fn set_invocation_output(&self, output: AgentInvocationOutput) {
             *self.invocation_output.lock().unwrap() = output;
+        }
+
+        /// Whether the standalone tool owner `agent_id` exists: a create or an invocation already
+        /// reached it, or the executor reports the invocation it owns.
+        fn has_tool_owner(&self, environment_id: EnvironmentId, agent_id: &AgentId) -> bool {
+            let reported = self
+                .invocation_summary
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|summary| summary.invocation_id)
+                .zip(agent_id.type_id())
+                .is_some_and(|(invocation_id, type_id)| {
+                    AgentId::standalone_tool_invocation(
+                        environment_id,
+                        type_id,
+                        golem_common::model::InvocationId(invocation_id.into()),
+                    ) == *agent_id
+                });
+            reported
+                || self.created_agent_ids.lock().unwrap().contains(agent_id)
+                || self
+                    .invoked_targets
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|target| target.agent_id == *agent_id)
+                || self
+                    .invocations
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(invoked, _, _)| invoked == agent_id)
+                || self
+                    .invocation_session_starts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(started, _)| started == agent_id)
         }
 
         fn created_agent_id(&self) -> AgentId {
@@ -6875,6 +6926,15 @@ mod tests {
             if let Some(metadata) = self.retained_metadata.lock().unwrap().get(agent_id) {
                 return Ok(metadata.clone());
             }
+            // A standalone tool owner exists only once a call created it, as on a real executor,
+            // and then it is a standalone owner with no agent type. A test primes a conflicting
+            // owner through `retained_metadata`.
+            let standalone_tool = agent_id
+                .type_id()
+                .is_some_and(|type_id| STANDALONE_TOOL_TYPE_IDS.contains(&type_id.get()));
+            if standalone_tool && !self.has_tool_owner(environment_id, agent_id) {
+                return Err(WorkerServiceError::AgentNotFound(*agent_id));
+            }
             let canonical_key = self.metadata_canonical_key.lock().unwrap().clone();
             match *self.metadata_component_revision.lock().unwrap() {
                 Some(component_revision) => Ok(ExistingAgent {
@@ -6906,9 +6966,14 @@ mod tests {
                         deleted_regions: Vec::new(),
                         last_oplog_index: OplogIndex::INITIAL,
                         fingerprint: self.fingerprint,
-                        owner_kind: OwnerKind::ComponentAgent,
+                        owner_kind: if standalone_tool {
+                            OwnerKind::StandaloneTool
+                        } else {
+                            OwnerKind::ComponentAgent
+                        },
                         agent_type_name: agent_id
                             .type_id()
+                            .filter(|_| !standalone_tool)
                             .and(self.metadata_agent_type_name.lock().unwrap().clone()),
                         origin: if canonical_key.is_some() {
                             golem_common::model::agent::AgentOrigin::Keyed
@@ -12786,7 +12851,7 @@ mod tests {
                     matches!(invocation, Err(WorkerServiceError::TypeChecker(message)) if message.contains("not bound"))
                 );
             }
-            assert!(registry.mcp_requests.lock().unwrap().is_empty());
+            assert!(registry.mcp_requests().is_empty());
         }
     }
 
@@ -12825,7 +12890,7 @@ mod tests {
                 "weather",
                 Limits::default(),
             ).unwrap();
-            *registry.mcp_observation.lock().unwrap() = Some(match &failure {
+            registry.set_mcp_observation(Some(match &failure {
                 Some(error) => Err(error.clone()),
                 None => Ok(McpImportObservation {
                     source: source.clone(),
@@ -12833,7 +12898,7 @@ mod tests {
                     tools: vec![projection.clone()],
                     diagnostics: vec![],
                 }),
-            });
+            }));
             let auth = scoped_invocation_auth();
             let result = harness
                 .worker_service
@@ -12865,10 +12930,7 @@ mod tests {
                     assert_eq!(described.deployment_revision, DeploymentRevision::INITIAL);
                 }
             }
-            assert_eq!(
-                *registry.mcp_requests.lock().unwrap(),
-                vec![(source, auth, false)]
-            );
+            assert_eq!(registry.mcp_requests(), vec![(source, auth, false)]);
             assert!(harness.worker_client.invocations.lock().unwrap().is_empty());
             assert!(
                 harness
@@ -12904,7 +12966,7 @@ mod tests {
             )
             .await;
         assert!(result.is_err());
-        assert!(registry.mcp_requests.lock().unwrap().is_empty());
+        assert!(registry.mcp_requests().is_empty());
         assert!(harness.worker_client.invocations.lock().unwrap().is_empty());
         assert!(
             harness
@@ -13000,7 +13062,7 @@ mod tests {
                 )]),
             );
         }
-        *registry.mcp_observation.lock().unwrap() = Some(Ok(McpImportObservation {
+        registry.set_mcp_observation(Some(Ok(McpImportObservation {
             source: McpImportSource {
                 environment_id: harness.environment_id,
                 deployment_revision: DeploymentRevision::INITIAL,
@@ -13010,7 +13072,7 @@ mod tests {
             protocol_version: golem_common::model::mcp_import::PROTOCOL_VERSION.into(),
             tools: vec![projection.clone()],
             diagnostics: vec![],
-        }));
+        })));
         harness
             .worker_client
             .set_metadata_component_revision(ComponentRevision::INITIAL);
@@ -13157,7 +13219,7 @@ mod tests {
             )
         );
         assert_eq!(invocation, Some(IdempotencyKey::new(uuid.to_string())));
-        assert!(registry.mcp_requests.lock().unwrap().is_empty());
+        assert!(registry.mcp_requests().is_empty());
     }
 
     #[test]
@@ -14859,7 +14921,9 @@ mod tests {
                 let id: OwnedInvocationId = response.invocation_id.parse().unwrap();
                 assert_eq!(id.id(), response.idempotency_key);
                 let expected = OwnedInvocationId::new(
-                    if owner_kind != "component" {
+                    // A standalone owner, native or component, is addressed by its tool; only a
+                    // call hosted by an existing agent is addressed by that agent.
+                    if owner_kind == "hosted" {
                         InvocationOwner::Agent(response.agent_id)
                     } else {
                         InvocationOwner::Tool(ToolName::try_from("weather").unwrap())
@@ -15153,6 +15217,8 @@ mod tests {
         assert_checks_belong_to_parts("list agents", &listing, &[vec![type_check].into()]);
     }
 
-    include!("tool_lookup_tests.rs");
-    include!("provisional_dynamic_retry_tests.rs");
+    #[path = "provisional_dynamic_retry/tests.rs"]
+    mod provisional_dynamic_retry;
+    #[path = "tool_lookup/tests.rs"]
+    mod tool_lookup;
 }

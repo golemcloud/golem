@@ -88,12 +88,12 @@ mod stat;
 mod translate;
 mod write;
 
-pub(crate) use access::*;
-pub(crate) use read::*;
+pub use access::*;
+pub use read::*;
 pub(crate) use routes::*;
 use stat::*;
 use translate::*;
-pub(crate) use write::*;
+pub use write::*;
 
 /// Registers the WASI P3 filesystem types and preopens host interfaces.
 /// P3 accessors route descriptor ownership through `DurableP3` and the shared agent-filesystem table.

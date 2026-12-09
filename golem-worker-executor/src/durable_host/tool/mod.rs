@@ -82,7 +82,7 @@ pub(crate) use execution::settle_tool_children_owned;
 use execution::spawn_tool_execution;
 use native::guest_body_accepts_admission_rejection;
 use native::guest_trap_output_failure;
-pub(crate) use native::invoke_external_tool_host;
+pub use native::invoke_external_tool_host;
 use native::invoke_native_tool;
 use native::resource_exhausted_after_body;
 use native::resource_exhausted_terminal;

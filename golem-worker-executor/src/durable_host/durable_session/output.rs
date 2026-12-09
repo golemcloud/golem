@@ -1857,7 +1857,7 @@ impl StreamSession {
         .await
     }
 
-    pub(crate) async fn has_committed_finished_for(
+    pub async fn has_committed_finished_for(
         oplog: &dyn Oplog,
         journal: &dyn DurableStreamConsumerJournal,
         session_key: &StreamSessionKey,

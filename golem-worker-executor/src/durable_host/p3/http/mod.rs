@@ -13,7 +13,7 @@
 // limitations under the License.
 
 mod host_types;
-pub(crate) mod native;
+pub mod native;
 mod owned;
 mod rebuild;
 mod replay;

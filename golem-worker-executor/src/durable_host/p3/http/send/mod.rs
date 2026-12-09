@@ -74,13 +74,13 @@ use wasmtime_wasi_http::p3::bindings::http::types::{ErrorCode, Request, Response
 mod headers;
 mod observation;
 mod retry;
-pub(super) mod runtime;
+pub mod runtime;
 mod transport;
 
 pub(super) use headers::*;
 pub(super) use observation::*;
 pub(super) use retry::*;
-pub(super) use runtime::HttpSendAccess;
+pub use runtime::HttpSendAccess;
 pub(super) use transport::*;
 
 impl<Ctx: WorkerCtx> client::Host for DurableP3View<'_, Ctx> {}
@@ -95,7 +95,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> client::HostWithStore<U> for DurableP3<C
     }
 }
 
-pub(super) async fn send_with_durability<Ctx, U, P, A>(
+pub async fn send_with_durability<Ctx, U, P, A>(
     store: &A,
     mut req: A::Request,
     function_type: DurableFunctionType,
@@ -1286,12 +1286,12 @@ pub(crate) struct P3HttpSendSpan {
     closure_claimed: Arc<AtomicBool>,
 }
 
-pub(in crate::durable_host::p3::http) struct SendTerminalObserver {
+pub struct SendTerminalObserver {
     state: Arc<Mutex<SendTerminalState>>,
     registered: bool,
 }
 
-pub(in crate::durable_host::p3::http) struct P3SendSpanLifecycle {
+pub struct P3SendSpanLifecycle {
     state: Mutex<P3SendSpanLifecycleState>,
     closure_claimed: Arc<AtomicBool>,
 }

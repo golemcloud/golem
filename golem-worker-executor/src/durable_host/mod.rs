@@ -56,7 +56,7 @@ pub(crate) use error_history::{last_error, recover_stderr_logs};
 use filesystem::component_file_node;
 pub(crate) use filesystem::get_file_system_node;
 pub use filesystem::{EffectHistory, EffectRelease, FilesystemDelivery, FilesystemOrder};
-pub(crate) use invocation::{DeferredPrimaryCause, DeferredPrimaryFailure};
+pub use invocation::{DeferredPrimaryCause, DeferredPrimaryFailure};
 #[cfg(test)]
 use invocation::{
     FailureAttribution, drain_give_up_retry_state, ephemeral_terminal_decision,
@@ -370,7 +370,7 @@ pub(crate) struct LiveAuthorizationPermit {
 /// which live execution and replay agree on. The call site takes these inputs from the begun call
 /// before the `Start` is appended, because the request is built without access to the context.
 #[derive(Debug, Clone)]
-pub(crate) struct IdempotencyKeyPosition {
+pub struct IdempotencyKeyPosition {
     parent: golem_common::model::InvocationId,
     logical: Option<OplogIndex>,
 }
@@ -732,10 +732,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.idempotency_key_position(logical).derive(oplog_index)
     }
 
-    pub(crate) fn idempotency_key_position(
-        &self,
-        logical: Option<OplogIndex>,
-    ) -> IdempotencyKeyPosition {
+    pub fn idempotency_key_position(&self, logical: Option<OplogIndex>) -> IdempotencyKeyPosition {
         IdempotencyKeyPosition {
             parent: self
                 .state

@@ -896,7 +896,9 @@ pub(crate) struct FilesystemPressureVictim<Ctx: WorkerCtx> {
 #[derive(Debug, Clone)]
 pub(crate) struct EvictionCandidateCost<K> {
     pub memory: u64,
-    pub component: K,
+    /// The shared module charge the candidate holds; `None` when it holds none, as a host
+    /// primary that loads no module.
+    pub component: Option<K>,
     pub module_bytes: u64,
 }
 

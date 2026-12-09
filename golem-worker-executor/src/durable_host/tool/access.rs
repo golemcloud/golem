@@ -10,9 +10,7 @@ use crate::worker::tasks::NativeReconstructionSpawner;
 
 /// Tool-local task capabilities. Durable calls still use the ordinary context protocol;
 /// only ownership of helper tasks and guest delivery depends on the caller's runtime.
-pub(crate) trait ToolAccess<Ctx: WorkerCtx>:
-    DurableAccess<Self::Data, Self::View> + Sync
-{
+pub trait ToolAccess<Ctx: WorkerCtx>: DurableAccess<Self::Data, Self::View> + Sync {
     type Data: Send + 'static;
     type View: HasData + ?Sized + 'static;
 
@@ -38,12 +36,12 @@ pub(crate) trait ToolAccess<Ctx: WorkerCtx>:
     }
 }
 
-pub(crate) struct ToolWindow<'a, Ctx: WorkerCtx> {
+pub struct ToolWindow<'a, Ctx: WorkerCtx> {
     ctx: &'a mut DurableWorkerCtx<Ctx>,
 }
 
 impl<Ctx: WorkerCtx> ToolWindow<'_, Ctx> {
-    pub(crate) fn get(&mut self) -> &mut DurableWorkerCtx<Ctx> {
+    pub fn get(&mut self) -> &mut DurableWorkerCtx<Ctx> {
         self.ctx
     }
 }
@@ -84,9 +82,34 @@ impl<U: Send + 'static, Ctx: WorkerCtx> ToolAccess<Ctx>
     }
 }
 
-pub(super) struct NativeToolAccess<Ctx: WorkerCtx> {
-    pub(super) context: SharedDurableContext<Ctx>,
-    pub(super) tasks: NativeReconstructionSpawner,
+pub struct NativeToolAccess<Ctx: WorkerCtx> {
+    context: SharedDurableContext<Ctx>,
+    tasks: NativeReconstructionSpawner,
+}
+
+impl<Ctx: WorkerCtx> NativeToolAccess<Ctx> {
+    pub fn new(context: SharedDurableContext<Ctx>, tasks: NativeReconstructionSpawner) -> Self {
+        Self { context, tasks }
+    }
+
+    /// Spawns a reconstruction task that runs under the attribution of the current invocation
+    /// and receives its own handle to this access.
+    pub fn spawn_attributed<F>(
+        &self,
+        task: impl FnOnce(Self) -> F + Send + 'static,
+    ) -> Result<(), WorkerExecutorError>
+    where
+        F: Future<Output = wasmtime::Result<()>> + Send + 'static,
+    {
+        let captured = self.context.with_ctx(|ctx| ctx.attribution.capture());
+        let access = self.clone();
+        self.tasks.spawn(async move {
+            captured
+                .run(task(access))
+                .await
+                .map_err(|error| WorkerExecutorError::from(anyhow::Error::from(error)))
+        })
+    }
 }
 
 impl<Ctx: WorkerCtx> Clone for NativeToolAccess<Ctx> {
@@ -148,16 +171,10 @@ impl<Ctx: WorkerCtx> ToolAccess<Ctx> for NativeToolAccess<Ctx> {
         &self,
         task: crate::durable_host::durable_session::InputProducerTask<Ctx>,
     ) -> wasmtime::Result<()> {
-        let captured = self.context.with_ctx(|ctx| ctx.attribution.capture());
-        let context = self.context.clone();
-        self.tasks
-            .spawn(async move {
-                captured
-                    .run(task.run(&context, |ctx| ctx.durable_ctx_mut()))
-                    .await
-                    .map_err(|error| WorkerExecutorError::from(anyhow::Error::from(error)))
-            })
-            .map_err(Into::into)
+        self.spawn_attributed(move |access| async move {
+            task.run(&access.context, |ctx| ctx.durable_ctx_mut()).await
+        })
+        .map_err(Into::into)
     }
 
     fn native_stdin(

@@ -241,7 +241,7 @@ pub struct StandaloneFixture {
     pub environment: Arc<TestEnvironmentStateService>,
     pub(super) effect_gate: Arc<NativeOrderEffectGate>,
     pub effects: Arc<AtomicUsize>,
-    pub owner_loads: Arc<AtomicUsize>,
+    owner_loads: Arc<AtomicUsize>,
     pub checkpoints: CrashCheckpointServer,
     pub promises: PromiseCheckpointServer,
     pub release_wakes: CancellationToken,
@@ -258,6 +258,11 @@ pub struct StandaloneSetup {
 }
 
 impl StandaloneFixture {
+    /// How many times an owner loaded the tools' compiled component.
+    pub fn owner_loads(&self) -> usize {
+        self.owner_loads.load(Ordering::SeqCst)
+    }
+
     pub async fn start(
         last_unique_id: &LastUniqueId,
         deps: &WorkerExecutorTestDependencies,

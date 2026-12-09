@@ -248,6 +248,58 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 return;
             }
         };
+        let input_streams = async {
+            let high_waters = acceptance.streams.input_high_waters().await?;
+            let terminals = acceptance.streams.input_server_terminals().await?;
+            let stream_mappings = with_input_server_terminals(
+                acceptance
+                    .mappings
+                    .iter()
+                    .map(|mapping| {
+                        durable_stream_mapping_to_proto(
+                            mapping,
+                            high_waters.get(&mapping.transport_stream_id),
+                        )
+                    })
+                    .collect(),
+                &terminals,
+            )
+            .map_err(SessionError::from)?;
+            Ok::<_, SessionError>((high_waters, stream_mappings))
+        }
+        .await;
+        // A resume that was not queued has not sent Accepted yet, so it rejects a failed read of
+        // its input streams with the typed cause: the caller reroutes a routing miss and keeps
+        // any other cause. A queued resume already sent Accepted, so the failure below ends only
+        // its attachment.
+        let input_streams = match input_streams {
+            Err(error) if !was_queued => {
+                let error = error.into_worker_executor_error(WorkerExecutorError::runtime);
+                tracing::warn!(
+                    agent_id = ?resume.agent_id,
+                    attempt_id = ?resume.attempt_id,
+                    error = %error,
+                    "Durable invocation session resume could not read its input streams"
+                );
+                let rejection = InvocationResponse {
+                    response: Some(invocation_response::Response::Rejected(
+                        InvocationRejected {
+                            reason: pre_acceptance_rejection_reason(&error) as i32,
+                            error: error.to_string(),
+                            idempotency_key: rejection_identity.0,
+                            agent_id: rejection_identity.1,
+                            component_revision: None,
+                            worker_error: Some(error.into()),
+                        },
+                    )),
+                };
+                if protocol_state.validate_response(&rejection).is_ok() {
+                    let _ = outward.send(rejection).await;
+                }
+                return;
+            }
+            input_streams => input_streams,
+        };
 
         let state = Arc::new(tokio::sync::Mutex::new(protocol_state));
         let (responses, mut response_rx) = super::InvocationSessionSender::channel(32);
@@ -285,32 +337,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .filter(|mapping| mapping.role.direction() == SessionStreamRole::Output)
             .map(|mapping| mapping.transport_stream_id)
             .collect::<Vec<_>>();
-        let high_waters = match streams.input_high_waters().await {
-            Ok(high_waters) => high_waters,
-            Err(error) => {
-                send_protocol_failure(&responses, error).await;
-                drop(responses);
-                let _ = forwarder.await;
-                return;
-            }
-        };
-        let stream_mappings = match streams.input_server_terminals().await.and_then(|terminals| {
-            with_input_server_terminals(
-                acceptance
-                    .mappings
-                    .iter()
-                    .map(|mapping| {
-                        durable_stream_mapping_to_proto(
-                            mapping,
-                            high_waters.get(&mapping.transport_stream_id),
-                        )
-                    })
-                    .collect(),
-                &terminals,
-            )
-            .map_err(SessionError::from)
-        }) {
-            Ok(stream_mappings) => stream_mappings,
+        let (high_waters, stream_mappings) = match input_streams {
+            Ok(input_streams) => input_streams,
             Err(error) => {
                 send_protocol_failure(&responses, error).await;
                 drop(responses);

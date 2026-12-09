@@ -2401,27 +2401,54 @@ async fn registry_rpc_discovery_and_refresh_never_allocate_tool_ids() {
             .unwrap(),
         rows
     );
-    for reply in [
-        json!({"invalid":"response"}),
+    upstream.reply(200, json!({"invalid":"response"}));
+    assert!(
+        client
+            .resolve_mcp_import(&fixture.source, &fixture.auth, true)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fixture
+            .services
+            .deployment_service
+            .list_environment_type_ids(environment)
+            .await
+            .unwrap(),
+        rows
+    );
+    // A UUID-shaped name removes only that tool; its valid sibling stays discoverable.
+    upstream.reply(
+        200,
         json!({"tools":[tool("would-allocate"), tool("abcdefab-abcd-abcd-abcd-abcdefabcdef")]}),
-    ] {
-        upstream.reply(200, reply);
-        assert!(
-            client
-                .resolve_mcp_import(&fixture.source, &fixture.auth, true)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            fixture
-                .services
-                .deployment_service
-                .list_environment_type_ids(environment)
-                .await
-                .unwrap(),
-            rows
-        );
-    }
+    );
+    let mixed = client
+        .resolve_mcp_import(&fixture.source, &fixture.auth, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        mixed
+            .tools
+            .iter()
+            .map(|tool| tool.definition.name().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["would-allocate"]
+    );
+    assert_eq!(mixed.diagnostics.len(), 1);
+    assert_eq!(
+        mixed.diagnostics[0].upstream_name,
+        "abcdefab-abcd-abcd-abcd-abcdefabcdef"
+    );
+    assert_eq!(
+        fixture
+            .services
+            .deployment_service
+            .list_environment_type_ids(environment)
+            .await
+            .unwrap(),
+        rows,
+        "discovery must not allocate an ID for the valid sibling"
+    );
     // Discovery still works when no ID remains available for a fresh invocation.
     fixture.pool.with_rw("mcp-allocation-test", "exhaust").execute(
         sqlx::query("INSERT INTO environment_agent_type_ids (environment_id, kind, name, type_id) VALUES ($1, 'tool', 'retained', $2)")

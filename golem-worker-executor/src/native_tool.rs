@@ -47,7 +47,7 @@ use std::sync::Arc;
 /// synchronous context windows; owned continuations can progress while the handler awaits.
 pub struct NativeToolContext<Ctx: WorkerCtx> {
     pub(crate) shared: SharedDurableContext<Ctx>,
-    pub(crate) tasks: NativeReconstructionSpawner,
+    tasks: NativeReconstructionSpawner,
 }
 
 pub use crate::durable_host::p3::http::native::NativeHttpResponse;
@@ -80,21 +80,43 @@ impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
         self.shared.with_ctx(|ctx| ctx.is_live())
     }
 
+    /// Spawns a continuation owned by this invocation, for the HTTP and filesystem adapters.
+    /// `task` gets its own handle to the invocation's context only inside the spawned future,
+    /// after the spawner admitted it, and the invocation drains that future before it finishes.
+    /// Crate-internal on purpose: a handler that held an owned handle past its call would keep
+    /// the entity registered and the owner from idle eviction.
+    pub(crate) fn spawn_owned<F>(
+        &self,
+        task: impl FnOnce(Self) -> F + Send + 'static,
+    ) -> Result<(), WorkerExecutorError>
+    where
+        F: Future<Output = Result<(), WorkerExecutorError>> + Send + 'static,
+    {
+        let context = Self {
+            shared: self.shared.clone(),
+            tasks: self.tasks.clone(),
+        };
+        self.tasks.spawn(async move { task(context).await })
+    }
+
     pub async fn get_environment(&mut self) -> anyhow::Result<Vec<(String, String)>> {
         self.shared.get_durable_environment().await
     }
 
     /// Sends a buffered request through the guest HTTP durability, retry and body recovery protocol.
-    /// The response body and trailers are consumed before this call returns. HTTP errors are
-    /// inner errors; an outer error traps the invocation and preserves incomplete-call repair.
+    /// The response body and trailers are consumed before this call returns. A body longer than
+    /// `max_body_bytes` stops the read at the chunk that crosses the limit, finalizes the body as
+    /// a dropped guest stream does, and returns `HttpResponseBodySize`. HTTP errors are inner
+    /// errors; an outer error traps the invocation and preserves incomplete-call repair.
     pub async fn send_http(
         &self,
         request: http::Request<bytes::Bytes>,
         options: Option<wasmtime_wasi_http::RequestOptions>,
+        max_body_bytes: usize,
     ) -> anyhow::Result<
         Result<NativeHttpResponse, wasmtime_wasi_http::p3::bindings::http::types::ErrorCode>,
     > {
-        crate::durable_host::p3::http::native::send(self, request, options).await
+        crate::durable_host::p3::http::native::send(self, request, options, max_body_bytes).await
     }
 
     /// Runs a registered durable host call with a direct return to the native handler.
@@ -451,7 +473,7 @@ impl<Ctx: WorkerCtx> NativeFile<'_, Ctx> {
         let task = crate::wasi_filesystem::p3::FilesystemReadTask::<Ctx>::new(
             demands_rx, cursor, order, result_tx, activity,
         );
-        self.context.tasks.spawn(async move {
+        self.context.spawn_owned(|_| async move {
             attribution
                 .run(task.run(&access))
                 .await
@@ -491,7 +513,7 @@ impl<Ctx: WorkerCtx> NativeFile<'_, Ctx> {
             order,
             permit,
         );
-        self.context.tasks.spawn(async move {
+        self.context.spawn_owned(|_| async move {
             attribution
                 .run(task.run(&access))
                 .await

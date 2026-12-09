@@ -157,7 +157,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
 
     /// Acknowledges stopped execution while the owned retirement finishes admitted projections.
-    pub(in crate::worker) async fn interrupt_and_drain_projections(
+    pub async fn interrupt_and_drain_projections(
         self: &Arc<Self>,
         interrupt: InterruptKind,
     ) -> Result<(), WorkerExecutorError> {

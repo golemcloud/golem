@@ -169,7 +169,7 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
     let first = results.remove(0);
     assert_eq!(first, second);
     assert_eq!(effects.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.owner_loads(), 1);
     let metadata = executor.get_worker_metadata(&owned).await?;
     assert_eq!(metadata.owner_kind, OwnerKind::StandaloneTool);
     let before = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
@@ -828,7 +828,7 @@ async fn standalone_tool_checkpoint_crashes_do_not_repeat_effects(
                 Some(host_deployment.clone()),
             );
         }
-        let loads_before_recovery = fixture.owner_loads.load(Ordering::SeqCst);
+        let loads_before_recovery = fixture.owner_loads();
         drop(executor);
         drop(checkpoint);
         executor = start_with_overrides(deps, context, overrides.clone()).await?;
@@ -836,7 +836,7 @@ async fn standalone_tool_checkpoint_crashes_do_not_repeat_effects(
         // Before/after recorded effect → recovery adds only the missing effect, never a duplicate.
         assert_eq!(fixture.effects.load(Ordering::SeqCst), after_recovery);
         assert_eq!(
-            fixture.owner_loads.load(Ordering::SeqCst),
+            fixture.owner_loads(),
             loads_before_recovery + 1,
             "the pinned component source must reconstruct its baseline primary"
         );

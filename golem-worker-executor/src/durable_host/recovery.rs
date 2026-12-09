@@ -172,7 +172,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
     }
 
-    pub(crate) async fn on_primary_method_failure(
+    pub async fn on_primary_method_failure(
         store: &mut PrimaryRuntime<Ctx>,
         name: &str,
         error: golem_common::model::oplog::AgentError,

@@ -40,7 +40,7 @@ use golem_schema::schema::SchemaValue;
 
 /// Runs an accepted external tool invocation against the actual primary context. The caller
 /// retains the context and its reconstruction task owner and drives their lifecycle.
-pub(crate) async fn invoke_external_tool_host<Ctx: WorkerCtx>(
+pub async fn invoke_external_tool_host<Ctx: WorkerCtx>(
     context: &crate::durable_host::concurrent::SharedDurableContext<Ctx>,
     tasks: &crate::worker::tasks::NativeReconstructionSpawner,
     activation: Arc<super::ToolActivationSnapshot>,
@@ -66,10 +66,7 @@ pub(crate) async fn invoke_external_tool_host<Ctx: WorkerCtx>(
         env_overlay,
         result,
     };
-    let access = super::access::NativeToolAccess {
-        context: context.clone(),
-        tasks: tasks.clone(),
-    };
+    let access = super::access::NativeToolAccess::new(context.clone(), tasks.clone());
     let captured = context.with_ctx(|ctx| ctx.attribution.capture());
     captured
         .run(task.run(&access))

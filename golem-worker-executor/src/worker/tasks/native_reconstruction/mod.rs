@@ -29,12 +29,12 @@ pub(crate) struct NativeReconstructionTasks {
 }
 
 #[derive(Clone)]
-pub(crate) struct NativeReconstructionSpawner(Weak<Mutex<State>>);
+pub struct NativeReconstructionSpawner(Weak<Mutex<State>>);
 
 /// Drive this monitor alongside the handler, then drop its wait before sealing and draining.
 /// Successful children are reaped without completing the wait; the first failure is retained
 /// independently of any operation-specific receipt.
-pub(crate) struct NativeReconstructionMonitor(Weak<Mutex<State>>);
+pub struct NativeReconstructionMonitor(Weak<Mutex<State>>);
 
 struct State {
     children: Option<JoinedChildren<Result<(), WorkerExecutorError>>>,
@@ -78,7 +78,7 @@ impl NativeReconstructionTasks {
 
     /// Accepted entity supervisors keep the executor's cancellation boundary. These receipts
     /// prove their physical cleanup without making them abortable children of the host driver.
-    pub(crate) async fn join_supervisors(&mut self) -> Result<(), WorkerExecutorError> {
+    pub async fn join_supervisors(&mut self) -> Result<(), WorkerExecutorError> {
         poll_fn(|cx| {
             let mut state = self.shared.lock().unwrap();
             while let Some(supervisor) = state.supervisors.front_mut() {
@@ -172,7 +172,7 @@ impl Drop for NativeReconstructionTasks {
 }
 
 impl NativeReconstructionSpawner {
-    pub(crate) fn retain_supervisor_join(&self, supervisor: tokio::task::JoinHandle<Option<()>>) {
+    pub fn retain_supervisor_join(&self, supervisor: tokio::task::JoinHandle<Option<()>>) {
         if let Some(shared) = self.0.upgrade() {
             shared.lock().unwrap().supervisors.push_back(supervisor);
         }

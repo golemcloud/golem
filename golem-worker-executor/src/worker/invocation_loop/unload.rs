@@ -303,7 +303,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
 
 impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
     /// Suspends the worker after the invocation loop exited
-    pub(super) async fn suspend_worker(&self, store: &Mutex<PrimaryRuntime<Ctx>>) {
+    pub async fn suspend_worker(&self, store: &Mutex<PrimaryRuntime<Ctx>>) {
         async {
             // Marking the worker as suspended
             store.lock().await.with_data(|ctx| ctx.set_suspended());

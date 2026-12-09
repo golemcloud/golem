@@ -323,7 +323,7 @@ pub(crate) async fn with_invocation_stack<F: std::future::Future>(future: F) -> 
 }
 
 /// Admits a pending invocation before executing it. `None` means admission declined to start.
-pub(crate) async fn invoke_primary_live<Ctx: WorkerCtx>(
+pub async fn invoke_primary_live<Ctx: WorkerCtx>(
     lowered: LoweredInvocation,
     runtime: &mut crate::worker::instance::PrimaryRuntime<Ctx>,
     invocation: crate::worker::HydratedInvocation,
@@ -349,7 +349,7 @@ impl Drop for HostInvocationTeardown {
     }
 }
 
-pub(crate) async fn invoke_primary_observed<Ctx: WorkerCtx>(
+pub async fn invoke_primary_observed<Ctx: WorkerCtx>(
     lowered: LoweredInvocation,
     runtime: &mut crate::worker::instance::PrimaryRuntime<Ctx>,
     stream_session: Option<&InvocationId>,

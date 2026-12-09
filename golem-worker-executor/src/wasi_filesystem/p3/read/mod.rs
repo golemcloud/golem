@@ -108,7 +108,7 @@ enum ReadStream {
 }
 
 impl FilesystemReadProducer {
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             buffered: Bytes::new(),
             stream: ReadStream::Ended,
@@ -127,7 +127,7 @@ impl FilesystemReadProducer {
         }
     }
 
-    pub(crate) async fn read_native(&mut self, length: usize) -> wasmtime::Result<Bytes> {
+    pub async fn read_native(&mut self, length: usize) -> wasmtime::Result<Bytes> {
         if length == 0 {
             return Ok(Bytes::new());
         }
@@ -282,7 +282,7 @@ impl<Ctx: WorkerCtx> FilesystemReadTask<Ctx> {
         }
     }
 
-    pub(crate) async fn run<U: Send + 'static>(
+    pub async fn run<U: Send + 'static>(
         self,
         accessor: &impl crate::durable_host::concurrent::DurableAccess<U, DurableP3<Ctx>>,
     ) -> wasmtime::Result<()> {

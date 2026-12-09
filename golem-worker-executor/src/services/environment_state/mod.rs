@@ -218,7 +218,7 @@ pub fn tool_activation_from_mcp(
     .map_err(|details| ToolDiscoveryError::InconsistentSnapshot { details })
 }
 
-pub(crate) use golem_service_base::model::mcp_import::mcp_binding_scopes;
+pub use golem_service_base::model::mcp_import::mcp_binding_scopes;
 
 pub fn get_tool_activation_from_deployment(
     deployment: Option<&ToolDeploymentState>,

@@ -79,7 +79,7 @@ impl<Ctx: WorkerCtx> EntitySettlementContext<Ctx> {
         })
     }
 
-    pub(crate) fn capture_shared(
+    pub fn capture_shared(
         context: &SharedDurableContext<Ctx>,
         tasks: &crate::worker::tasks::NativeReconstructionSpawner,
     ) -> wasmtime::Result<Self> {
@@ -223,7 +223,7 @@ impl<Ctx: WorkerCtx> EntitySettlementContext<Ctx> {
 
 /// Synchronous access to real context data. The closure cannot return a borrow of the data,
 /// so neither a Store window nor a mutex guard can escape into an asynchronous operation.
-pub(crate) trait DurableAccess<T: 'static, D: HasData + ?Sized>: Sync {
+pub trait DurableAccess<T: 'static, D: HasData + ?Sized>: Sync {
     fn with<R>(&self, f: impl FnOnce(ContextWindow<'_, T>) -> R) -> R;
 
     fn deliver_completion(
@@ -275,7 +275,7 @@ pub(crate) trait DurableAccess<T: 'static, D: HasData + ?Sized>: Sync {
     fn runtime_activity(&self) -> Option<wasmtime::component::RuntimeActivityId>;
 }
 
-pub(crate) struct ContextWindow<'a, T> {
+pub struct ContextWindow<'a, T> {
     data: &'a mut T,
 }
 
@@ -351,7 +351,7 @@ impl<T: 'static, D: HasData + ?Sized> DurableAccess<T, D> for Accessor<T, D> {
 
 /// An independently clonable handle to the actual native context, not a WorkerCtx facade.
 /// Only synchronous windows acquire the mutex; protocol waits retain owned handles instead.
-pub(crate) struct SharedDurableContext<Ctx> {
+pub struct SharedDurableContext<Ctx> {
     ctx: Arc<SharedNativeContext<Ctx>>,
     custom_invocation_scope: Option<CustomInvocationScope>,
 }
@@ -399,24 +399,24 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
             .expect("shared durable context mutex poisoned"))
     }
 
-    pub(crate) fn with_custom_scope(&self, scope: Option<CustomInvocationScope>) -> Self {
+    pub fn with_custom_scope(&self, scope: Option<CustomInvocationScope>) -> Self {
         Self {
             ctx: self.ctx.clone(),
             custom_invocation_scope: scope,
         }
     }
 
-    pub(crate) fn current_custom_scope(&self) -> Option<CustomInvocationScope> {
+    pub fn current_custom_scope(&self) -> Option<CustomInvocationScope> {
         self.custom_invocation_scope
     }
 
-    pub(crate) fn p3(&self) -> NativeP3Context<Ctx> {
+    pub fn p3(&self) -> NativeP3Context<Ctx> {
         NativeP3Context(self.clone())
     }
 }
 
 /// The same native context projected onto the shared Preview 3 operations.
-pub(crate) struct NativeP3Context<Ctx: WorkerCtx>(pub(crate) SharedDurableContext<Ctx>);
+pub struct NativeP3Context<Ctx: WorkerCtx>(pub SharedDurableContext<Ctx>);
 
 impl<Ctx: WorkerCtx> Clone for NativeP3Context<Ctx> {
     fn clone(&self) -> Self {
@@ -452,7 +452,7 @@ impl<Ctx: WorkerCtx> DurableAccess<Ctx, crate::durable_host::p3::DurableP3<Ctx>>
 }
 
 impl<Ctx> SharedDurableContext<Ctx> {
-    pub(crate) fn primary(ctx: Ctx) -> Self {
+    pub fn primary(ctx: Ctx) -> Self {
         Self {
             ctx: Arc::new(SharedNativeContext {
                 ctx: std::sync::Mutex::new(ctx),
@@ -462,7 +462,7 @@ impl<Ctx> SharedDurableContext<Ctx> {
         }
     }
 
-    pub(crate) fn try_into_primary(self) -> Result<Ctx, (Self, WorkerExecutorError)> {
+    pub fn try_into_primary(self) -> Result<Ctx, (Self, WorkerExecutorError)> {
         let Self {
             ctx,
             custom_invocation_scope,
@@ -528,7 +528,7 @@ impl<Ctx: WorkerCtx> DurableAccess<Ctx, wasmtime::component::HasSelf<Ctx>>
 /// Access to the real durable context while the shared call protocol owns its handles.
 /// The borrowed implementation keeps the exclusive borrow across the entire operation;
 /// the accessor implementation opens only synchronous Store windows.
-pub(crate) trait DurableContext<Ctx: WorkerCtx> {
+pub trait DurableContext<Ctx: WorkerCtx> {
     fn with_ctx<R>(&mut self, f: impl FnOnce(&mut DurableWorkerCtx<Ctx>) -> R) -> R;
 
     fn drain(&mut self) -> impl Future<Output = Result<usize, TerminalCallError>> + Send;

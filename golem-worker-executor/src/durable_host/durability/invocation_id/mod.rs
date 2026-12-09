@@ -72,7 +72,7 @@ impl ImportOrdinals {
         })))
     }
 
-    pub(crate) fn next_id(&self, root: OplogIndex, anchor: OplogIndex) -> DurableInvocationId {
+    pub fn next_id(&self, root: OplogIndex, anchor: OplogIndex) -> DurableInvocationId {
         let mut ordinals = self.0.lock().unwrap();
         if ordinals.root != Some(root) {
             ordinals.root = Some(root);

@@ -106,7 +106,7 @@ impl P3SendSpanLifecycle {
         state.started = Some(started);
     }
 
-    pub(in crate::durable_host::p3::http) fn abandon(&self) {
+    pub fn abandon(&self) {
         let mut state = self.state.lock().expect("p3 send span lifecycle poisoned");
         state
             .abandonment

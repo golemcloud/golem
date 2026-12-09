@@ -5783,6 +5783,17 @@ async fn queued_scalar_projection_retirement(
         &active,
         &executor.active_agent(&target).await.unwrap()
     ));
+    // An explicit resume right after the acknowledged interrupt waits until the retiring
+    // generation has delivered its admitted projection, then starts the next generation instead
+    // of being refused by the retiring one.
+    let resumed = executor.resume(&target, false);
+    tokio::pin!(resumed);
+    tokio::select! {
+        result = &mut resumed => anyhow::bail!(
+            "resume finished while the retiring generation still held its projection: {result:?}"
+        ),
+        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
     release.send(()).unwrap();
     let ready = await_session_readiness(&mut responses, Some(&mut state), accepted).await?;
     assert_eq!(ready.component_revision, Some(component.revision.get()));
@@ -5813,6 +5824,16 @@ async fn queued_scalar_projection_retirement(
         }
     }
     assert_eq!(result, Some(SchemaValue::U64(42)));
+    within(
+        GATE_TIMEOUT,
+        "the resume after the retiring projection drained",
+        resumed,
+    )
+    .await??;
+    assert!(!Arc::ptr_eq(
+        &active,
+        &executor.active_agent(&target).await.unwrap()
+    ));
     drop(frames);
     Ok(())
 }

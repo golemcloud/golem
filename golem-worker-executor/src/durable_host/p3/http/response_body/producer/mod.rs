@@ -351,7 +351,29 @@ impl DurableHttpBodyProducer {
         }
     }
 
-    pub(super) async fn read_native(&mut self) -> wasmtime::Result<Option<Bytes>> {
+    /// Stops a native read of the body between reads, as a guest that drops the body stream
+    /// does: the durable task finalizes the consume-body parent without reading more upstream
+    /// bytes, and this waits for that acknowledgement.
+    pub async fn cancel_native(&mut self) -> wasmtime::Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        let (ack, acknowledged) = oneshot::channel();
+        match self.demand_tx.try_send(HttpBodyDemand::Cancel(ack)) {
+            Ok(()) => self.demand_signal.observe(),
+            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                return Err(wasmtime::Error::msg(
+                    "consume-body demand channel unexpectedly full",
+                ));
+            }
+        }
+        let _ = acknowledged.await;
+        Ok(())
+    }
+
+    pub async fn read_native(&mut self) -> wasmtime::Result<Option<Bytes>> {
         if self.finished {
             return Ok(None);
         }

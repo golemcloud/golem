@@ -14,7 +14,7 @@
 
 use super::*;
 
-pub(crate) struct InputProducerTask<Ctx>(InputProducerTaskKind<Ctx>);
+pub struct InputProducerTask<Ctx>(InputProducerTaskKind<Ctx>);
 
 enum InputProducerTaskKind<Ctx> {
     Drop(Box<DurableInputDropTask>),
@@ -22,7 +22,7 @@ enum InputProducerTaskKind<Ctx> {
 }
 
 impl<Ctx: WorkerCtx> InputProducerTask<Ctx> {
-    pub(crate) async fn run<T: 'static, D: wasmtime::component::HasData + ?Sized>(
+    pub async fn run<T: 'static, D: wasmtime::component::HasData + ?Sized>(
         self,
         access: &impl crate::durable_host::concurrent::DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
@@ -877,7 +877,7 @@ impl DurableInputProducer {
 
     /// Host reads use the same receive, replay admission and cancellation state machine as
     /// the stream ABI. No Store or guest-delivery observer participates in a host observation.
-    pub(crate) async fn receive_host_chunk<
+    pub async fn receive_host_chunk<
         T: 'static,
         D: wasmtime::component::HasData + ?Sized,
         Ctx: WorkerCtx,

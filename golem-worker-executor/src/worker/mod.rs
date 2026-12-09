@@ -61,7 +61,7 @@ mod durable_stream_producer;
 mod external_reads;
 mod resident_queue;
 pub use durable_stream_producer::EphemeralResponseLease;
-pub(crate) use durable_stream_producer::SessionProjectionLease;
+pub use durable_stream_producer::SessionProjectionLease;
 pub mod durable_stream_slots;
 pub use durable_stream_slots::{
     AppendStreamSlotOutcome, AppendStreamSlotPayload, AppendToStreamSlotRequest,

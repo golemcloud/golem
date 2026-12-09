@@ -37,7 +37,7 @@ impl<Adapter: SandboxFilesystemAdapter> FilesystemGenerationHandle<Adapter> {
     }
 
     /// Follows resident publication only for this generation, retaining the body's drain boundary.
-    pub(crate) fn with_published_phase(&self, published: &Self) -> Self {
+    pub fn with_published_phase(&self, published: &Self) -> Self {
         let mut handle = self.clone();
         if Weak::ptr_eq(&self.generation, &published.generation)
             && published.phase == GenerationHandlePhase::Resident
@@ -49,7 +49,7 @@ impl<Adapter: SandboxFilesystemAdapter> FilesystemGenerationHandle<Adapter> {
 
     /// Admits an ordered effect across replay handover. Only refused admission is retried;
     /// once admitted, the backend call executes once and retains its normal drain lease.
-    pub(crate) async fn call_when_ready<T: Send + 'static>(
+    pub async fn call_when_ready<T: Send + 'static>(
         &self,
         mut prepare: impl FnMut(&Self) -> Result<FilesystemCall<T>, AccessError>,
     ) -> Result<T, Error> {

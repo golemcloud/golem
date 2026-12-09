@@ -367,7 +367,7 @@ impl PrepareInputObservation {
 }
 
 impl<Ctx: WorkerCtx> DurableInputLiveAdmission<Ctx> {
-    pub(super) async fn run_access<T: 'static, D: wasmtime::component::HasData + ?Sized>(
+    pub async fn run_access<T: 'static, D: wasmtime::component::HasData + ?Sized>(
         self,
         accessor: &impl crate::durable_host::concurrent::DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
@@ -439,7 +439,7 @@ impl DurableInputReceiveAdmission {
         self.run_access(accessor, accessor.getter()).await
     }
 
-    pub(crate) async fn run_access<
+    pub async fn run_access<
         U: 'static,
         D: wasmtime::component::HasData + ?Sized,
         Ctx: WorkerCtx,

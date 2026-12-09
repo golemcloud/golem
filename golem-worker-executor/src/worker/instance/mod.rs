@@ -262,7 +262,7 @@ impl<Ctx: WorkerCtx> HostPrimary<Ctx> {
 }
 
 impl<Ctx: WorkerCtx> HostPrimary<Ctx> {
-    pub(super) fn share(
+    pub fn share(
         &mut self,
         finalization: impl Future<Output = Result<(), WorkerExecutorError>> + Send + 'static,
     ) -> Result<
@@ -299,7 +299,7 @@ impl<Ctx: WorkerCtx> HostPrimary<Ctx> {
         Ok(result)
     }
 
-    pub(super) async fn finish(&mut self) -> Result<(), WorkerExecutorError> {
+    pub async fn finish(&mut self) -> Result<(), WorkerExecutorError> {
         let HostContext::Sharing {
             tasks,
             context,
@@ -350,7 +350,7 @@ impl<Ctx: WorkerCtx> HostPrimary<Ctx> {
 }
 
 impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
-    pub(crate) fn deferred_failure_mut(
+    pub fn deferred_failure_mut(
         &mut self,
     ) -> Option<&mut crate::durable_host::DeferredPrimaryFailure<Ctx>> {
         match self {
@@ -359,7 +359,7 @@ impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
         }
     }
 
-    pub(crate) fn take_deferred_failure(
+    pub fn take_deferred_failure(
         &mut self,
     ) -> Option<Box<crate::durable_host::DeferredPrimaryFailure<Ctx>>> {
         match self {
@@ -368,7 +368,7 @@ impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
         }
     }
 
-    pub(crate) fn retain_deferred_failure(
+    pub fn retain_deferred_failure(
         &mut self,
         failure: crate::durable_host::DeferredPrimaryFailure<Ctx>,
     ) -> Result<(), WorkerExecutorError> {
@@ -383,11 +383,11 @@ impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
         }
     }
 
-    pub(super) fn host(context: Ctx) -> Self {
+    pub fn host(context: Ctx) -> Self {
         Self::Host(HostPrimary::new(context))
     }
 
-    pub(super) fn wasm(instance: Instance, store: Store<Ctx>) -> Self {
+    pub fn wasm(instance: Instance, store: Store<Ctx>) -> Self {
         Self::Wasm {
             instance,
             store: PrimaryStore::new(store),
@@ -408,11 +408,11 @@ impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
         }
     }
 
-    pub(crate) fn as_context(&self) -> &Self {
+    pub fn as_context(&self) -> &Self {
         self
     }
 
-    pub(crate) fn as_context_mut(&mut self) -> &mut Self {
+    pub fn as_context_mut(&mut self) -> &mut Self {
         self
     }
 
@@ -426,7 +426,7 @@ impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
         )
     }
 
-    pub(super) fn dispose(&mut self)
+    pub fn dispose(&mut self)
     where
         Ctx: crate::workerctx::FuelManagement,
     {
@@ -437,7 +437,7 @@ impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
 }
 
 impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
-    pub(crate) async fn run_protocol<T: Send, F: Future<Output = T> + Send>(
+    pub async fn run_protocol<T: Send, F: Future<Output = T> + Send>(
         &mut self,
         future: F,
     ) -> Result<T, WorkerExecutorError> {
@@ -450,7 +450,7 @@ impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
         }
     }
 
-    pub(crate) fn with_data<R>(&mut self, f: impl FnOnce(&mut Ctx) -> R) -> R {
+    pub fn with_data<R>(&mut self, f: impl FnOnce(&mut Ctx) -> R) -> R {
         match self {
             Self::Host(HostPrimary {
                 state:

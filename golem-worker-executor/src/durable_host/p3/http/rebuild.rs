@@ -286,7 +286,7 @@ pub(super) fn deserialize_uri_scheme(
 /// pool as the original live send. The fresh response head is discarded — the
 /// recorded head, already delivered to the guest, stays authoritative; only
 /// the body stream is taken.
-pub(super) async fn reissue_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
+pub async fn reissue_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
     accessor: &impl HttpSendAccess<Ctx, U>,
     rebuild: &P3HttpSendRebuild,
 ) -> RebuildOutcome {
@@ -319,7 +319,7 @@ pub(super) async fn reissue_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
 /// restart re-issue, this is recovery of the already-recorded send: it writes
 /// no oplog entries, does not count against HTTP call limits, and starts no
 /// new span.
-pub(super) async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
+pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
     accessor: &impl HttpSendAccess<Ctx, U>,
     rebuild: &P3HttpSendRebuild,
     extra_headers: &[(String, String)],

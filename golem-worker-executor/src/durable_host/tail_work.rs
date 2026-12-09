@@ -719,7 +719,7 @@ mod context {
             })
         }
 
-        pub(crate) fn stream_runtime_teardown_signal(&self) -> Arc<AtomicBool> {
+        pub fn stream_runtime_teardown_signal(&self) -> Arc<AtomicBool> {
             self.stream_runtime_teardown.clone()
         }
 

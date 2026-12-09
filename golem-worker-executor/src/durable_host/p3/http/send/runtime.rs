@@ -9,7 +9,7 @@ use crate::durable_host::concurrent::initiation::InitiationAccess;
 use crate::durable_host::concurrent::{AccessStartContext, CompletionDelivery, DurableAccess};
 
 /// The representation and runtime ownership at the edges of the shared HTTP protocol.
-pub(in crate::durable_host::p3::http) trait HttpSendAccess<Ctx: WorkerCtx, U: Send + 'static>:
+pub trait HttpSendAccess<Ctx: WorkerCtx, U: Send + 'static>:
     DurableAccess<U, DurableP3<Ctx>> + Sized
 {
     type Request: Send;
@@ -97,7 +97,7 @@ pub(in crate::durable_host::p3::http) trait HttpSendAccess<Ctx: WorkerCtx, U: Se
     ) -> wasmtime::Result<()>;
 }
 
-pub(in crate::durable_host::p3::http) fn charge_http_call<Ctx: WorkerCtx>(
+pub fn charge_http_call<Ctx: WorkerCtx>(
     start: AccessStartContext,
     ctx: &mut crate::durable_host::DurableWorkerCtx<Ctx>,
 ) -> wasmtime::Result<()> {

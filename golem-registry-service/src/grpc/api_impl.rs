@@ -297,22 +297,32 @@ impl RegistryServiceGrpcApi {
                 .resolve_observation(source, auth)
                 .await?
         };
-        observation
-            .tools
-            .iter()
+        let mut observation = Arc::unwrap_or_clone(observation);
+        // A projected name that cannot be a tool name removes only that tool, with a
+        // diagnostic, as an ambiguous upstream name does. Its siblings stay usable, and
+        // discovery allocates no IDs.
+        let (tools, unsupported): (Vec<_>, Vec<_>) = std::mem::take(&mut observation.tools)
+            .into_iter()
             .map(|tool| {
-                let name = tool.definition.name().ok_or_else(|| {
-                    McpImportResolverError::Projection("missing projected tool name".into())
-                })?;
-                if uuid::Uuid::parse_str(name).is_ok() {
-                    return Err(McpImportResolverError::Projection(
-                        "UUID-shaped projected tool name".into(),
-                    ));
-                }
-                golem_common::model::tool::ToolName::try_from(name)
-                    .map_err(McpImportResolverError::Projection)
+                let reason = match tool.definition.name() {
+                    None => Some("missing projected tool name".to_string()),
+                    Some(name) if uuid::Uuid::parse_str(name).is_ok() => {
+                        Some("UUID-shaped projected tool name".to_string())
+                    }
+                    Some(name) => golem_common::model::tool::ToolName::try_from(name).err(),
+                };
+                (tool, reason)
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .partition(|(_, reason)| reason.is_none());
+        observation.tools = tools.into_iter().map(|(tool, _)| tool).collect();
+        observation
+            .diagnostics
+            .extend(unsupported.into_iter().map(|(tool, reason)| {
+                golem_mcp_import::tool::Diagnostic {
+                    upstream_name: tool.upstream_name,
+                    reason: reason.unwrap_or_default(),
+                }
+            }));
         observation
             .to_json()
             .map_err(|error| GrpcApiError::from(error.to_string()))

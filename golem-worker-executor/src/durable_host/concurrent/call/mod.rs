@@ -92,7 +92,7 @@ pub struct NotCancellable;
 
 /// Host-owned span bookkeeping. Notifications do not select call outcomes or affect replay
 /// matching; they transfer the tracing ownership of records selected by the ordinary call path.
-pub(crate) trait CallSpanObserver: std::fmt::Debug + Send + Sync {
+pub trait CallSpanObserver: std::fmt::Debug + Send + Sync {
     fn started(self: Arc<Self>, index: OplogIndex, entry: &OplogEntry, replay: bool);
     fn closed(&self, finished: &golem_common::model::oplog::SpanFinished);
 }
@@ -381,9 +381,9 @@ pub(crate) struct BegunCall<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx
 /// scheduling order, which replay does not reproduce. Replay pairs each call with its own records
 /// by the invocation id the records carry (see [`InvocationIdSource`]).
 #[derive(Default)]
-pub(crate) struct AccessClaimOptions {
+pub struct AccessClaimOptions {
     /// User-defined function name for a direct native custom invocation.
-    pub(crate) custom_function_name: Option<String>,
+    pub custom_function_name: Option<String>,
     /// The function of the `Start` a tool invocation records instead of its accepted entity
     /// invocation `Start` when it rejects the call before dispatch. Replay claims either one, as a
     /// historical reconstruction claim.
@@ -564,14 +564,14 @@ impl<P: DropPolicy> Drop for AcceptedAccessStart<P> {
 
 /// Context handed to the request builder of [`DurableCallSession::start_access_with`], before the
 /// host-call `Start` is written.
-pub(crate) struct AccessStartContext {
+pub struct AccessStartContext {
     /// Whether the call executes live (the built request will be persisted) or replays (the built
     /// request is discarded; the builder still runs for its positional replay side effects).
     pub(crate) is_live: bool,
     pub(crate) is_denied: bool,
 }
 
-pub(crate) enum ReplayAccessStartOutcome<H> {
+pub enum ReplayAccessStartOutcome<H> {
     Claimed(H),
     ReplayEnded,
 }

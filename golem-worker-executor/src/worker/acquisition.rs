@@ -249,6 +249,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 freshness_disposition,
                 create_intent,
             )
+            .await?
+            .unretired_generation()
             .await
     }
     /// Resolves an already-created owner. Unlike ordinary invocation ingress, this path cannot
@@ -1681,12 +1683,27 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         .map(|plugin| plugin.installation_id)
                         .collect()
                 };
+                // A host primary instantiates no Wasm module, so it has no module or linear memory.
+                let host_primary = new_owner.standalone_tool.as_ref().is_some_and(|tool| {
+                    matches!(
+                        tool.activation.binding.source,
+                        golem_common::model::tool::ToolSource::Host { .. }
+                    )
+                });
                 // Note: Keep this in sync with the logic in crate::services::worker::WorkerService::get
                 let initial_status = AgentStatusRecord {
                     component_revision: component.revision,
                     component_revision_for_replay: component.revision,
-                    component_size: component.component_size,
-                    total_linear_memory_size: component.metadata.initial_linear_memory_bytes(),
+                    component_size: if host_primary {
+                        0
+                    } else {
+                        component.component_size
+                    },
+                    total_linear_memory_size: if host_primary {
+                        0
+                    } else {
+                        component.metadata.initial_linear_memory_bytes()
+                    },
                     active_plugins,
                     invocation_results: this.config().invocation_results.membership(),
                     export_fork_admissions: golem_common::model::ExportForkAdmissions {

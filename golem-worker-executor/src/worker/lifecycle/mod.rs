@@ -290,6 +290,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         worker
             .ensure_management_fingerprint(expected_fingerprint)
             .await?;
+        let worker = worker.unretired_generation().await?;
         worker.ensure_component_agent_ingress("resume")?;
         let metadata = worker.try_get_latest_worker_metadata().await?;
 

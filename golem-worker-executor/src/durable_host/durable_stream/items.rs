@@ -251,7 +251,7 @@ impl DurableStreamStore {
         Self::read_session_record_from_oplog(self.oplog.as_ref(), &self.producer, oplog_index).await
     }
 
-    pub(crate) async fn read_session_record_from_oplog(
+    pub async fn read_session_record_from_oplog(
         oplog: &dyn Oplog,
         producer: &AgentId,
         oplog_index: OplogIndex,

@@ -287,7 +287,7 @@ impl Drop for CustomBeginTerminalGuard {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CustomInvocationScope {
+pub struct CustomInvocationScope {
     pub scope_id: u64,
     pub owner_start_index: OplogIndex,
 }
@@ -521,14 +521,14 @@ fn open_custom_invocation_scope<Ctx: WorkerCtx>(
 }
 
 /// Ownership of a native custom body. Its children use the same scope registry as guest bodies.
-pub(crate) struct NativeCustomInvocationScope<Ctx: WorkerCtx> {
+pub struct NativeCustomInvocationScope<Ctx: WorkerCtx> {
     context: crate::durable_host::concurrent::SharedDurableContext<Ctx>,
     resource: Resource<LiveCustomDurableInvocation>,
     scope: CustomInvocationScope,
 }
 
 impl<Ctx: WorkerCtx> NativeCustomInvocationScope<Ctx> {
-    pub(crate) fn open(
+    pub fn open(
         context: &crate::durable_host::concurrent::SharedDurableContext<Ctx>,
         start_index: OplogIndex,
     ) -> anyhow::Result<Self> {
@@ -564,11 +564,11 @@ impl<Ctx: WorkerCtx> NativeCustomInvocationScope<Ctx> {
         })
     }
 
-    pub(crate) fn context(&self) -> crate::durable_host::concurrent::SharedDurableContext<Ctx> {
+    pub fn context(&self) -> crate::durable_host::concurrent::SharedDurableContext<Ctx> {
         self.context.with_custom_scope(Some(self.scope))
     }
 
-    pub(crate) fn require_children_finished(&self) -> anyhow::Result<()> {
+    pub fn require_children_finished(&self) -> anyhow::Result<()> {
         self.context
             .with_ctx(|ctx| require_custom_children_finished(ctx, self.scope.owner_start_index))
     }

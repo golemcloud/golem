@@ -134,7 +134,7 @@ where
 
 /// Completes permission admission and rebuilds the effect before releasing its result. Guest
 /// imports and native operations differ only in how they deliver the returned completion token.
-pub(crate) async fn finish_ordered_stream<Ctx, U, T, F, P>(
+pub async fn finish_ordered_stream<Ctx, U, T, F, P>(
     accessor: &impl DurableAccess<U, DurableP3<Ctx>>,
     call: DurableCallSession<FilesystemPermissionCheck, P>,
     denied: Option<HostResponsePermissionCheck>,
@@ -213,7 +213,7 @@ pub struct StreamOrder {
 }
 
 impl StreamOrder {
-    pub(crate) fn new<Ctx: WorkerCtx, U: Send + 'static>(
+    pub fn new<Ctx: WorkerCtx, U: Send + 'static>(
         accessor: &impl DurableAccess<U, DurableP3<Ctx>>,
         anchor: OplogIndex,
         history: EffectHistory,
@@ -422,7 +422,7 @@ where
     Ok(deserialize_write_admission(access.response.result)?.map(|()| (access.permit, order)))
 }
 
-pub(crate) async fn admit_native_stream_write<Pair, Ctx>(
+pub async fn admit_native_stream_write<Pair, Ctx>(
     context: &crate::durable_host::concurrent::SharedDurableContext<Ctx>,
     descriptor: &AgentDescriptor,
     path: CanonicalGuestPath,

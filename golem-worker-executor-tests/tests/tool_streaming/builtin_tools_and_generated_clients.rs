@@ -754,10 +754,33 @@ enum StandaloneRecovery {
     Late,
 }
 
-pub(super) struct NativePrimaryDisposalGate {
-    pub(super) owner: OwnedAgentId,
-    pub(super) entered: tokio::sync::Semaphore,
-    pub(super) release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+/// Holds the first filesystem cleanup of `owner`'s primary until the test sends on the returned
+/// release sender.
+pub struct NativePrimaryDisposalGate {
+    owner: OwnedAgentId,
+    entered: tokio::sync::Semaphore,
+    release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+impl NativePrimaryDisposalGate {
+    pub fn new(owner: OwnedAgentId) -> (Arc<Self>, tokio::sync::oneshot::Sender<()>) {
+        let (release, receiver) = tokio::sync::oneshot::channel();
+        let gate = Arc::new(Self {
+            owner,
+            entered: tokio::sync::Semaphore::new(0),
+            release: std::sync::Mutex::new(Some(receiver)),
+        });
+        (gate, release)
+    }
+
+    /// Waits until the primary's disposal reached the gate.
+    pub async fn entered(&self) {
+        self.entered
+            .acquire()
+            .await
+            .expect("the disposal gate semaphore is never closed")
+            .forget();
+    }
 }
 
 #[async_trait::async_trait]
@@ -958,12 +981,7 @@ async fn standalone_session_reconstruction(
 
     // Reattach by the committed offset after losing the generation, without repeating its prefix.
     let executor = if !matches!(recovery, StandaloneRecovery::Executor) {
-        let (release, receiver) = tokio::sync::oneshot::channel();
-        let gate = Arc::new(NativePrimaryDisposalGate {
-            owner: call.owned.clone(),
-            entered: tokio::sync::Semaphore::new(0),
-            release: std::sync::Mutex::new(Some(receiver)),
-        });
+        let (gate, release) = NativePrimaryDisposalGate::new(call.owned.clone());
         executor.set_worker_deletion_hook(gate.clone());
         let first = if late_restart {
             None
@@ -978,10 +996,9 @@ async fn standalone_session_reconstruction(
         within(
             SETTLE_TIMEOUT,
             "the native primary to enter disposal",
-            gate.entered.acquire(),
+            gate.entered(),
         )
-        .await??
-        .forget();
+        .await?;
         let late = executor
             .signal_simulated_crash(&call.owned.agent_id)
             .await?;

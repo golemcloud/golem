@@ -58,7 +58,7 @@ impl Drop for EphemeralResponseLease {
 }
 
 /// Keeps an admitted attachment's journal authority until its projection and detach finish.
-pub(crate) struct SessionProjectionLease {
+pub struct SessionProjectionLease {
     slot: Arc<DurableStreamProducerSlot>,
 }
 
@@ -74,7 +74,7 @@ impl DurableStreamProducerSlot {
         &self.state_changed
     }
 
-    pub(super) fn retain_projection(
+    pub fn retain_projection(
         self: &Arc<Self>,
     ) -> Result<Arc<SessionProjectionLease>, StreamStoreError> {
         let mut state = self.state.lock().unwrap();
@@ -85,15 +85,12 @@ impl DurableStreamProducerSlot {
         Ok(Arc::new(SessionProjectionLease { slot: self.clone() }))
     }
 
-    pub(super) fn close_projection_admission(&self) {
+    pub fn close_projection_admission(&self) {
         self.state.lock().unwrap().projection_admission_closed = true;
         self.state_changed.notify_waiters();
     }
 
-    pub(super) async fn wait_for_projections(
-        &self,
-        cancelled: &tokio_util::sync::CancellationToken,
-    ) {
+    pub async fn wait_for_projections(&self, cancelled: &tokio_util::sync::CancellationToken) {
         loop {
             let changed = self.state_changed.notified();
             tokio::pin!(changed);

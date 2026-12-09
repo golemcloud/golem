@@ -114,12 +114,42 @@ pub(crate) struct TestRegistry {
     pub(crate) auth_contexts: Mutex<HashMap<TokenSecret, AuthCtx>>,
     pub(crate) auth_reads: std::sync::atomic::AtomicUsize,
     pub(crate) resolution_reads: std::sync::atomic::AtomicUsize,
-    pub(crate) mcp_observation: Mutex<Option<Result<McpImportObservation, RegistryServiceError>>>,
-    pub(crate) mcp_requests: Mutex<Vec<(McpImportSource, AuthCtx, bool)>>,
-    pub(crate) tool_type_id_allocation:
+    mcp_observation: Mutex<Option<Result<McpImportObservation, RegistryServiceError>>>,
+    mcp_requests: Mutex<Vec<(McpImportSource, AuthCtx, bool)>>,
+    tool_type_id_allocation:
         Mutex<Option<golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation>>,
-    pub(crate) tool_allocation_requests:
+    tool_allocation_requests:
         Mutex<Vec<golem_service_base::model::auth::tool_invocation::ImportedToolInvocation>>,
+}
+
+impl TestRegistry {
+    /// The answer of every later MCP discovery. Discovery panics while none is set.
+    pub fn set_mcp_observation(
+        &self,
+        observation: Option<Result<McpImportObservation, RegistryServiceError>>,
+    ) {
+        *self.mcp_observation.lock().unwrap() = observation;
+    }
+
+    /// The MCP discovery requests received so far, as `(source, auth, refresh)`.
+    pub fn mcp_requests(&self) -> Vec<(McpImportSource, AuthCtx, bool)> {
+        self.mcp_requests.lock().unwrap().clone()
+    }
+
+    /// The answer of every later tool type ID allocation. Allocation fails while none is set.
+    pub fn set_tool_type_id_allocation(
+        &self,
+        allocation: Option<golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation>,
+    ) {
+        *self.tool_type_id_allocation.lock().unwrap() = allocation;
+    }
+
+    /// The tool type ID allocation requests received so far.
+    pub fn tool_allocation_requests(
+        &self,
+    ) -> Vec<golem_service_base::model::auth::tool_invocation::ImportedToolInvocation> {
+        self.tool_allocation_requests.lock().unwrap().clone()
+    }
 }
 
 /// Holds the next deployed lookup after it read the registry state, until the test releases it.

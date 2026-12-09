@@ -287,7 +287,7 @@ where
     Ok(output)
 }
 
-pub(super) async fn await_tool_invoke_plans<Ctx: WorkerCtx>(
+pub async fn await_tool_invoke_plans<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
     mut plans: Vec<FutureToolInvokeGet>,
 ) -> anyhow::Result<Vec<ToolInvokeResponse>> {
@@ -575,7 +575,7 @@ async fn drive_tool_finalization<T: Send + 'static>(
     }
 }
 
-pub(super) async fn spawn_tool_execution<Ctx: WorkerCtx>(
+pub async fn spawn_tool_execution<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
     mut accepted: AcceptedToolCall,
     stdout: Option<Resource<ToolOutputEntry>>,

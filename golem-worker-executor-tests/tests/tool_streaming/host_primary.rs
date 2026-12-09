@@ -31,6 +31,8 @@ use golem_test_framework::dsl::invocation_session::resume_attach;
 use golem_test_framework::local_http::{LocalHttpServer, RawHttpServer, read_request_headers};
 use golem_test_framework::oplog::{Count, OplogRules, OplogView};
 use golem_worker_executor::services::oplog::OplogReadError;
+use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, ResourceLimits};
+use golem_worker_executor_test_utils::SharedResourceLimits;
 use golem_worker_executor_test_utils::StoredOplogView;
 use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::assert_worker_error;
@@ -281,7 +283,7 @@ async fn standalone_imported_mcp_reconstruction(
         0
     );
     assert_eq!(requests.lock().unwrap().len(), 1);
-    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.owner_loads(), 0);
     assert_eq!(fixture.environment.mcp_observation_requests().len(), 1);
     assert_eq!(fixture.environment.mcp_credential_requests().len(), 1);
 
@@ -335,7 +337,7 @@ async fn standalone_imported_mcp_reconstruction(
         assert!(requests.iter().all(|(_, key)| key == &requests[0].1));
     }
     assert_eq!(effects.lock().unwrap().len(), 1);
-    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.owner_loads(), 0);
     assert_eq!(fixture.environment.mcp_observation_requests().len(), 1);
     assert_eq!(
         fixture.environment.mcp_credential_requests().len(),
@@ -448,12 +450,7 @@ async fn standalone_native_stdin_infrastructure_failure_survives_late_restart(
                 && record.consumer_read_ordinal == 0
                 && record.packed_u8 && record.value == [37])
     };
-    let (release, receiver) = tokio::sync::oneshot::channel();
-    let disposal = Arc::new(NativePrimaryDisposalGate {
-        owner: call.owned.clone(),
-        entered: tokio::sync::Semaphore::new(0),
-        release: std::sync::Mutex::new(Some(receiver)),
-    });
+    let (disposal, release) = NativePrimaryDisposalGate::new(call.owned.clone());
     executor.set_worker_deletion_hook(disposal.clone());
     let mut commit = executor
         .gate_before_next_oplog_commit(&call.owned.agent_id, host_input)
@@ -483,10 +480,9 @@ async fn standalone_native_stdin_infrastructure_failure_survives_late_restart(
     within(
         SETTLE_TIMEOUT,
         "the stdin refusal to enter primary disposal",
-        disposal.entered.acquire(),
+        disposal.entered(),
     )
-    .await??
-    .forget();
+    .await?;
     assert!(
         report_outage.injections() >= 2,
         "the report outage must outlast the producer's successful storage receipt"
@@ -691,20 +687,14 @@ async fn native_termination(
         let mut commit = executor
             .gate_before_next_oplog_commit(&call.owned.agent_id, failed_session)
             .await;
-        let (release, receiver) = tokio::sync::oneshot::channel();
-        let disposal = Arc::new(NativePrimaryDisposalGate {
-            owner: call.owned.clone(),
-            entered: tokio::sync::Semaphore::new(0),
-            release: std::sync::Mutex::new(Some(receiver)),
-        });
+        let (disposal, release) = NativePrimaryDisposalGate::new(call.owned.clone());
         executor.set_worker_deletion_hook(disposal.clone());
         within(
             SETTLE_TIMEOUT,
             "the failed native primary to enter disposal",
-            disposal.entered.acquire(),
+            disposal.entered(),
         )
-        .await??
-        .forget();
+        .await?;
         assert!(
             !executor
                 .stored_oplog(&call.owned.agent_id)
@@ -971,10 +961,7 @@ async fn standalone_native_scratch_is_isolated_and_rebuilt_for_concurrent_owners
         Some(deployment),
     );
     drop(executor);
-    let probe = Arc::new(golem_worker_executor_test_utils::NativeScratchProbe {
-        barrier: tokio::sync::Barrier::new(2),
-        reads: Default::default(),
-    });
+    let probe = Arc::new(golem_worker_executor_test_utils::NativeScratchProbe::new(2));
     fixture.overrides.native_scratch_probe = Some(probe.clone());
     let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
     let inputs = [
@@ -1012,7 +999,7 @@ async fn standalone_native_scratch_is_isolated_and_rebuilt_for_concurrent_owners
         },
     )
     .await?;
-    let live_reads = probe.reads.lock().unwrap().clone();
+    let live_reads = probe.reads();
     assert_eq!(live_reads.len(), 2);
     assert_eq!(executor.native_test_helper_effect_count(), 2);
     for (call, value) in calls.iter().zip(values) {
@@ -1084,18 +1071,16 @@ async fn standalone_native_scratch_is_isolated_and_rebuilt_for_concurrent_owners
         SETTLE_TIMEOUT,
         "both scratch owners to reconstruct their files",
         async {
-            while probe.reads.lock().unwrap().len() < 4 {
+            while probe.reads().len() < 4 {
                 tokio::task::yield_now().await;
             }
         },
     )
     .await?;
-    {
-        let reads = probe.reads.lock().unwrap();
-        assert_eq!(reads.len(), 4);
-        for (_, value, nonce) in live_reads {
-            assert!(reads.contains(&(false, value, nonce)));
-        }
+    let reads = probe.reads();
+    assert_eq!(reads.len(), 4);
+    for (_, value, nonce) in live_reads {
+        assert!(reads.contains(&(false, value, nonce)));
     }
     assert_eq!(
         executor.native_test_helper_effect_count(),
@@ -1116,7 +1101,7 @@ async fn standalone_native_scratch_is_isolated_and_rebuilt_for_concurrent_owners
             &SchemaValue::String(value.into())
         );
     }
-    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.owner_loads(), 0);
     for (call, value) in calls.iter().zip(values) {
         let contents = within(
             SETTLE_TIMEOUT,
@@ -1429,7 +1414,7 @@ async fn native_http_crash(
             .windows(2)
             .all(|pair| pair[0] == pair[1])
     );
-    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.owner_loads(), 0);
     let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
     let sends = history
         .iter()
@@ -1772,7 +1757,7 @@ async fn native_filesystem_rights(
             .into()
         )
     );
-    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.owner_loads(), 0);
     let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
     OplogShape::of(&history).assert_settled();
     Ok(())
@@ -2385,7 +2370,189 @@ async fn native_http_body_recovery(
             assert_eq!(requests[1].1.as_ref().unwrap(), "bytes=19-");
         }
     }
-    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.owner_loads(), 0);
+    let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+    assert_eq!(history.starts_of("http::client::send").len(), 1);
+    OplogShape::of(&history).assert_settled();
+    Ok(())
+}
+
+/// An agent memory limit below every Wasm module's initial linear memory.
+fn agent_memory_limit_below_any_module() -> Option<Arc<dyn ResourceLimits>> {
+    Some(Arc::new(SharedResourceLimits(Arc::new(
+        AtomicResourceEntry::new_with_all_limits(
+            u64::MAX,
+            1,
+            usize::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            AtomicResourceEntry::UNLIMITED_CONCURRENT_AGENTS,
+            AtomicResourceEntry::UNLIMITED_OPLOG_WRITES_PER_SECOND,
+        ),
+    ))))
+}
+
+/// A host primary carries its binding component only for authority and loads no module, so a
+/// binding whose initial linear memory exceeds the agent memory limit refuses only a Wasm
+/// primary of the same component.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn binding_memory_over_the_agent_limit_refuses_only_the_wasm_primary(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let StandaloneSetup {
+        mut fixture,
+        executor,
+    } = native_helper_setup(last_unique_id, deps, provider, caller).await?;
+    drop(executor);
+    fixture.overrides.resource_limits = agent_memory_limit_below_any_module();
+    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
+    let call = executor.standalone_tool(
+        &fixture.tools.component,
+        TypeId::try_from(2_u32).unwrap(),
+        "native-durable-helper",
+        "touch",
+        &IdempotencyKey::fresh(),
+        EmptyInput {}.into_typed_schema_value()?,
+    )?;
+    let result = within(
+        SETTLE_TIMEOUT,
+        "the host tool under the agent memory limit",
+        call.result(&executor),
+    )
+    .await??;
+    let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
+        anyhow::bail!("missing native tool result");
+    };
+    let result: PublicExternalToolResult = result.try_into().map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        matches!(result, PublicExternalToolResult::Success(_)),
+        "host tool failed under the agent memory limit: {result:?}"
+    );
+    drop(executor);
+
+    let StandaloneSetup {
+        mut fixture,
+        executor,
+    } = StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    drop(executor);
+    fixture.overrides.resource_limits = agent_memory_limit_below_any_module();
+    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
+    let call = fixture.call(&executor, "wasm-over-the-memory-limit", "value")?;
+    let refused = within(
+        SETTLE_TIMEOUT,
+        "the Wasm tool under the agent memory limit",
+        call.result(&executor),
+    )
+    .await?;
+    let refused = format!("{refused:?}");
+    anyhow::ensure!(
+        refused.contains("Linear memories require"),
+        "the Wasm primary must be refused by the agent memory limit: {refused}"
+    );
+    Ok(())
+}
+
+#[derive(IntoSchema)]
+#[schema(rename_all = "kebab-case")]
+struct BoundedExchangeInput {
+    uri: String,
+    max_body_bytes: u64,
+}
+
+/// A response body over the native caller's limit ends the read with `HttpResponseBodySize`. The
+/// limit is the handler's argument, so recovery reads the recorded chunks up to the same point and
+/// gives the same answer without a second request.
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_native_http_body_over_the_limit_fails_the_same_way_after_recovery(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    const CHUNK: usize = 4096;
+    const LIMIT: u64 = 6000;
+    let requests = Arc::new(AtomicUsize::new(0));
+    let handler = get({
+        let requests = requests.clone();
+        move || {
+            let requests = requests.clone();
+            async move {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let frames = futures::stream::iter((0..4u8).map(|chunk| {
+                    Ok::<_, std::convert::Infallible>(http_body::Frame::data(Bytes::from(
+                        vec![b'a' + chunk; CHUNK],
+                    )))
+                }));
+                http::Response::builder()
+                    .status(200)
+                    .body(Body::new(http_body_util::StreamBody::new(frames)))
+                    .unwrap()
+            }
+        }
+    });
+    let server = LocalHttpServer::serve(Router::new().route("/large", handler)).await?;
+    let StandaloneSetup { fixture, executor } =
+        native_helper_setup(last_unique_id, deps, provider, caller).await?;
+    let type_id = golem_common::model::type_id::TypeId::try_from(2_u32).unwrap();
+    let call = executor.standalone_tool(
+        &fixture.tools.component,
+        type_id,
+        "native-durable-helper",
+        "bounded-exchange",
+        &IdempotencyKey::fresh(),
+        BoundedExchangeInput {
+            uri: server.url("/large"),
+            max_body_bytes: LIMIT,
+        }
+        .into_typed_schema_value()?,
+    )?;
+    let mut success = executor.gate_next_agent_invocation_success(&call.owned.agent_id);
+    let session = call.attach(&executor).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the oversized native response before invocation completion",
+        success.entered(),
+    )
+    .await?;
+    let stopped = executor
+        .signal_simulated_crash(&call.owned.agent_id)
+        .await?;
+    success.abort_as_restart();
+    stopped.await?;
+    let result = within(
+        SETTLE_TIMEOUT,
+        "the oversized native response after reconstruction",
+        call.result(&executor),
+    )
+    .await??;
+    drop(session);
+    let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
+        anyhow::bail!("missing native HTTP result");
+    };
+    let result = PublicExternalToolResult::try_from(result).map_err(anyhow::Error::msg)?;
+    let PublicExternalToolResult::Success(result) = result else {
+        anyhow::bail!("native bounded exchange failed: {result:?}");
+    };
+    assert_eq!(
+        result.result.unwrap().value(),
+        &SchemaValue::String(format!(
+            "error:ErrorCode::HttpResponseBodySize(Some({LIMIT}))"
+        ))
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.owner_loads(), 0);
     let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
     assert_eq!(history.starts_of("http::client::send").len(), 1);
     OplogShape::of(&history).assert_settled();
@@ -2446,7 +2613,7 @@ async fn standalone_native_tool_replays_without_loading_a_primary_component(
     )
     .await?;
     assert_eq!(executor.native_test_helper_effect_count(), 1);
-    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.owner_loads(), 0);
     let original = executor.stored_oplog(&call.owned.agent_id).await;
     let custom_calls = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
     assert_eq!(custom_calls.starts_of("test:native::next-nonce").len(), 1);
@@ -2466,7 +2633,7 @@ async fn standalone_native_tool_replays_without_loading_a_primary_component(
         1,
         "reconstruction of the unfinished invocation must not repeat the native effect"
     );
-    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.owner_loads(), 0);
     let completed = executor
         .get_invocation(
             &call.owned.agent_id,
@@ -2544,7 +2711,7 @@ async fn standalone_native_tool_replays_without_loading_a_primary_component(
         executor.stored_oplog(&call.owned.agent_id).await
     );
     assert_eq!(executor.native_test_helper_effect_count(), 1);
-    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.owner_loads(), 0);
     let executor = executor.restart(Teardown::Drop).await?;
     verify_native_replay_and_cancellation(
         executor,
@@ -2590,7 +2757,7 @@ async fn verify_native_replay_and_cancellation(
         "replay must not repeat the native effect"
     );
     assert_eq!(
-        fixture.owner_loads.load(Ordering::SeqCst),
+        fixture.owner_loads(),
         0,
         "Host reconstruction must not fetch a compiled primary component"
     );
@@ -2604,6 +2771,15 @@ async fn verify_native_replay_and_cancellation(
         1
     );
     assert!(replayed.snapshot_indexes().is_empty());
+    // A host primary loads no module and has no linear memory, so admission charges neither.
+    assert_eq!(
+        replayed.count_of(|entry| matches!(
+            entry,
+            PublicOplogEntry::Create(create)
+                if create.component_size == 0 && create.initial_total_linear_memory_size == 0
+        )),
+        1
+    );
     OplogShape::of(&replayed).assert_settled();
 
     let mut pending = executor.standalone_tool(
@@ -2646,7 +2822,7 @@ async fn verify_native_replay_and_cancellation(
             .any(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
     );
     assert_eq!(executor.native_test_helper_effect_count(), 0);
-    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.owner_loads(), 0);
     let executor = executor.restart(Teardown::Drop).await?;
     let restored_cancelled = executor
         .get_invocation(
@@ -2674,7 +2850,7 @@ async fn verify_native_replay_and_cancellation(
     );
     OplogRules::of(&cancelled_history).calls_pair_up().check();
     assert_eq!(executor.native_test_helper_effect_count(), 0);
-    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.owner_loads(), 0);
     verify_native_retention_after_restart(executor, fixture, call, result, deps).await
 }
 
@@ -2719,7 +2895,7 @@ async fn verify_native_retention_after_restart(
     assert!(executor.stored_oplog(&call.owned.agent_id).await.is_empty());
     assert!(!executor.worker_is_loaded(&call.owned).await);
     assert_eq!(executor.native_test_helper_effect_count(), 0);
-    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.owner_loads(), 0);
     drop(executor);
 
     let release_deletion = CancellationToken::new();
@@ -2796,6 +2972,6 @@ async fn verify_native_retention_after_restart(
         replacement.fingerprint
     );
     assert_eq!(executor.native_test_helper_effect_count(), 1);
-    assert_eq!(fixture.owner_loads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.owner_loads(), 0);
     Ok(())
 }

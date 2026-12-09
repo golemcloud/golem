@@ -81,7 +81,7 @@ impl<Ctx: WorkerCtx> PhysicalSendRequest<Ctx> {
     }
 }
 
-pub(in crate::durable_host::p3::http) async fn convert_physical_send_request<Ctx, U, A>(
+pub async fn convert_physical_send_request<Ctx, U, A>(
     store: &A,
     req: A::Request,
     send_start_index: OplogIndex,
@@ -148,7 +148,7 @@ where
     }))
 }
 
-pub(in crate::durable_host::p3::http) fn response_resource_from_http<Ctx, U, A>(
+pub fn response_resource_from_http<Ctx, U, A>(
     store: &A,
     response: http::Response<UnsyncBoxBody<Bytes, ErrorCode>>,
     io: Box<dyn Future<Output = Result<(), ErrorCode>> + Send>,

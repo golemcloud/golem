@@ -275,7 +275,7 @@ pub(super) fn rejected_tool_call(
     }
 }
 
-pub(super) async fn resolve_tool_activation<Ctx: WorkerCtx>(
+pub async fn resolve_tool_activation<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
     rpc: &ToolRpcEntry,
     binding_owner: &ToolBindingOwner,
@@ -357,7 +357,7 @@ pub(super) async fn resolve_tool_activation<Ctx: WorkerCtx>(
     Ok(ToolActivationOutcome::NotRegistered)
 }
 
-pub(super) async fn prepare_tool_call<Ctx: WorkerCtx>(
+pub async fn prepare_tool_call<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
     attempt: ToolInvocationAttempt,
     command_path: Vec<String>,
@@ -699,7 +699,7 @@ pub(super) async fn prepare_tool_call<Ctx: WorkerCtx>(
     }))
 }
 
-pub(super) async fn dispatch_tool_attempt<Ctx: WorkerCtx>(
+pub async fn dispatch_tool_attempt<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
     attempt: ToolInvocationAttempt,
     command_path: Vec<String>,
@@ -992,7 +992,7 @@ impl ExternalToolCall {
     }
 }
 
-pub(super) fn register_tool_admission<Ctx: WorkerCtx>(
+pub fn register_tool_admission<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
     accepted: &mut AcceptedToolCall,
 ) -> anyhow::Result<()> {

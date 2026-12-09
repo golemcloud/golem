@@ -85,7 +85,7 @@ mod producer;
 mod transport;
 
 pub(super) use consumer::*;
-pub(super) use native::consume_native;
+pub use native::consume_native;
 pub(super) use producer::*;
 pub(super) use transport::*;
 

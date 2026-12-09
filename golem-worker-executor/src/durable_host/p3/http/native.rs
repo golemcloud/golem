@@ -38,7 +38,7 @@ pub struct NativeHttpResponse {
     pub trailers: Option<HeaderMap>,
 }
 
-pub(super) struct NativeSendTerminal(Option<Arc<P3SendSpanLifecycle>>);
+pub struct NativeSendTerminal(Option<Arc<P3SendSpanLifecycle>>);
 
 impl Drop for NativeSendTerminal {
     fn drop(&mut self) {
@@ -48,7 +48,7 @@ impl Drop for NativeSendTerminal {
     }
 }
 
-pub(super) struct NativeResponse<Ctx: WorkerCtx> {
+pub struct NativeResponse<Ctx: WorkerCtx> {
     response: Option<http::Response<UnsyncBoxBody<Bytes, ErrorCode>>>,
     state: Option<OpenP3HttpResponseState>,
     context: crate::durable_host::concurrent::SharedDurableContext<Ctx>,
@@ -70,15 +70,6 @@ impl<Ctx: WorkerCtx> Drop for NativeResponse<Ctx> {
                     golem_common::model::oplog::SpanOutcome::Abandoned,
                 ));
             });
-        }
-    }
-}
-
-impl<Ctx: WorkerCtx> NativeToolContext<Ctx> {
-    pub(super) fn http_task_context(&self) -> Self {
-        Self {
-            shared: self.shared.clone(),
-            tasks: self.tasks.clone(),
         }
     }
 }
@@ -223,15 +214,13 @@ impl<Ctx: WorkerCtx> HttpSendAccess<Ctx, Ctx> for NativeToolContext<Ctx> {
             progress.clone(),
             activity,
         );
-        let context = self.http_task_context();
-        self.tasks
-            .spawn(async move {
-                captured
-                    .run(task.run(&context))
-                    .await
-                    .map_err(|error| WorkerExecutorError::from(anyhow::Error::from(error)))
-            })
-            .map_err(HttpError::trap)?;
+        self.spawn_owned(|context| async move {
+            captured
+                .run(task.run(&context))
+                .await
+                .map_err(|error| WorkerExecutorError::from(anyhow::Error::from(error)))
+        })
+        .map_err(HttpError::trap)?;
         Ok(
             await_recording.then_some(ReplayedRequestBodyDrainReadiness {
                 proof: received,
@@ -351,10 +340,11 @@ impl<Ctx: WorkerCtx> HttpSendAccess<Ctx, Ctx> for NativeToolContext<Ctx> {
     }
 }
 
-pub(crate) async fn send<Ctx: WorkerCtx>(
+pub async fn send<Ctx: WorkerCtx>(
     context: &NativeToolContext<Ctx>,
     request: http::Request<Bytes>,
     options: Option<wasmtime_wasi_http::RequestOptions>,
+    max_body_bytes: usize,
 ) -> anyhow::Result<Result<NativeHttpResponse, ErrorCode>> {
     if request.version() != http::Version::HTTP_11 {
         anyhow::bail!("native HTTP requests use the WASI HTTP/1.1 request contract");
@@ -392,7 +382,7 @@ pub(crate) async fn send<Ctx: WorkerCtx>(
     };
     let (parts, body) = response.response.take().unwrap().into_parts();
     let state = response.state.take();
-    match super::response_body::consume_native(context, body, state).await? {
+    match super::response_body::consume_native(context, body, state, max_body_bytes).await? {
         Ok((body, trailers)) => Ok(Ok(NativeHttpResponse {
             response: http::Response::from_parts(parts, body),
             trailers,

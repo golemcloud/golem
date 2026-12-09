@@ -30,7 +30,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         self.complete_drained(ctx, response, None).await
     }
 
-    pub(crate) async fn complete_drained<Ctx: WorkerCtx>(
+    pub async fn complete_drained<Ctx: WorkerCtx>(
         mut self,
         ctx: &mut impl DurableContext<Ctx>,
         response: Pair::Resp,
@@ -216,7 +216,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// together with an armed [`CompletionDelivery`] token; the caller must consume the token at
     /// the real guest-facing boundary (`delivered` / `suppress` / `discarded`), and a torn future
     /// in between records the `CompletionDiscarded` marker via the token's drop.
-    pub(crate) async fn complete_access_deferred<T, D, Ctx>(
+    pub async fn complete_access_deferred<T, D, Ctx>(
         self,
         store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
@@ -433,7 +433,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ok(Ok((response, guard.take_completion_delivery())))
     }
 
-    pub(crate) async fn complete_access_deferred_with_span<T, D, Ctx>(
+    pub async fn complete_access_deferred_with_span<T, D, Ctx>(
         mut self,
         store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,

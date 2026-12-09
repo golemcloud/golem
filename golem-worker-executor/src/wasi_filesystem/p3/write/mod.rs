@@ -17,7 +17,7 @@ use super::*;
 pub(super) type P3WriteFutureResult =
     wasmtime::Result<Result<(usize, WritePlacement), types::ErrorCode>>;
 
-pub(crate) struct FilesystemWriteChunk {
+pub struct FilesystemWriteChunk {
     result_tx: tokio::sync::oneshot::Sender<(usize, FilesystemWriteResult)>,
     bytes: Bytes,
 }
@@ -29,7 +29,7 @@ pub(super) enum FilesystemWriteFailure {
 
 pub(super) type FilesystemWriteResult = Result<(), FilesystemWriteFailure>;
 
-pub(crate) struct FilesystemWriteConsumer {
+pub struct FilesystemWriteConsumer {
     chunks_tx: Option<tokio::sync::mpsc::UnboundedSender<FilesystemWriteChunk>>,
     pending_chunk: Option<PendingFilesystemWriteChunk>,
 }
@@ -54,7 +54,7 @@ impl PendingFilesystemWriteChunk {
 }
 
 impl FilesystemWriteConsumer {
-    pub(crate) fn new(chunks_tx: tokio::sync::mpsc::UnboundedSender<FilesystemWriteChunk>) -> Self {
+    pub fn new(chunks_tx: tokio::sync::mpsc::UnboundedSender<FilesystemWriteChunk>) -> Self {
         Self {
             chunks_tx: Some(chunks_tx),
             pending_chunk: None,
@@ -65,7 +65,7 @@ impl FilesystemWriteConsumer {
         self.chunks_tx.take();
     }
 
-    pub(crate) async fn finish_native(&mut self) -> wasmtime::Result<()> {
+    pub async fn finish_native(&mut self) -> wasmtime::Result<()> {
         self.cancel();
         if let Some(pending) = &mut self.pending_chunk {
             let outcome = std::future::poll_fn(|cx| pending.poll_result(cx)).await;
@@ -76,7 +76,7 @@ impl FilesystemWriteConsumer {
         Ok(())
     }
 
-    pub(crate) async fn write_native(&mut self, bytes: Bytes) -> wasmtime::Result<usize> {
+    pub async fn write_native(&mut self, bytes: Bytes) -> wasmtime::Result<usize> {
         if let Some(pending) = &mut self.pending_chunk {
             let outcome = std::future::poll_fn(|cx| pending.poll_result(cx)).await;
             self.pending_chunk = None;
@@ -183,7 +183,7 @@ impl Drop for FilesystemWriteConsumer {
 /// release of its own when the guest ends the stream. The file effect is driven by the input
 /// stream, never by the liveness of the returned result future. The bytes are not recorded:
 /// on replay the guest issues the same writes, which rebuild the agent filesystem.
-pub(crate) struct FilesystemWriteTask<Ctx> {
+pub struct FilesystemWriteTask<Ctx> {
     chunks_rx: tokio::sync::mpsc::UnboundedReceiver<FilesystemWriteChunk>,
     result_tx: tokio::sync::oneshot::Sender<wasmtime::Result<Result<(), types::ErrorCode>>>,
     descriptor: AgentDescriptor,
@@ -196,7 +196,7 @@ pub(crate) struct FilesystemWriteTask<Ctx> {
 
 impl<Ctx> FilesystemWriteTask<Ctx> {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         chunks_rx: tokio::sync::mpsc::UnboundedReceiver<FilesystemWriteChunk>,
         result_tx: tokio::sync::oneshot::Sender<wasmtime::Result<Result<(), types::ErrorCode>>>,
         descriptor: AgentDescriptor,
@@ -222,7 +222,7 @@ impl<Ctx> FilesystemWriteTask<Ctx>
 where
     Ctx: WorkerCtx,
 {
-    pub(crate) async fn run<U: Send + 'static>(
+    pub async fn run<U: Send + 'static>(
         self,
         accessor: &impl crate::durable_host::concurrent::DurableAccess<U, DurableP3<Ctx>>,
     ) -> wasmtime::Result<()> {
@@ -321,7 +321,7 @@ async fn run_streaming_filesystem_write<Ctx: WorkerCtx, U: Send + 'static>(
 
 /// The ordered write of one chunk, shared by guest consumers and native writers. The caller
 /// releases the acknowledgement at the next delivery point, after observing this result.
-pub(crate) async fn write_stream_chunk<Ctx: WorkerCtx, U: Send + 'static>(
+pub async fn write_stream_chunk<Ctx: WorkerCtx, U: Send + 'static>(
     accessor: &impl crate::durable_host::concurrent::DurableAccess<U, DurableP3<Ctx>>,
     descriptor: &AgentDescriptor,
     placement: &mut WritePlacement,

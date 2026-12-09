@@ -43,13 +43,13 @@ struct TrapRetryPolicies {
     properties: RetryProperties,
 }
 
-pub(crate) enum DeferredPrimaryCause {
+pub enum DeferredPrimaryCause {
     Trap(TrapType),
     Infrastructure(WorkerExecutorError),
 }
 
 /// An invocation obligation retained while its shared resident context is being disposed.
-pub(crate) struct DeferredPrimaryFailure<Ctx: WorkerCtx> {
+pub struct DeferredPrimaryFailure<Ctx: WorkerCtx> {
     settlement: InvocationFailureSettlement<Ctx>,
     policies: TrapRetryPolicies,
     retry_from: OplogIndex,
@@ -60,11 +60,11 @@ pub(crate) struct DeferredPrimaryFailure<Ctx: WorkerCtx> {
 }
 
 impl<Ctx: WorkerCtx> DeferredPrimaryFailure<Ctx> {
-    pub(crate) fn mark_startup(&mut self) {
+    pub fn mark_startup(&mut self) {
         self.startup = true;
     }
 
-    pub(crate) fn select_interrupt(&mut self, kind: InterruptKind) -> bool {
+    pub fn select_interrupt(&mut self, kind: InterruptKind) -> bool {
         if matches!(
             self.cause,
             DeferredPrimaryCause::Infrastructure(
@@ -77,7 +77,7 @@ impl<Ctx: WorkerCtx> DeferredPrimaryFailure<Ctx> {
         true
     }
 
-    pub(crate) async fn settle_after_disposal(self) -> Result<RetryDecision, WorkerExecutorError> {
+    pub async fn settle_after_disposal(self) -> Result<RetryDecision, WorkerExecutorError> {
         let worker = &self.settlement.worker;
         if worker.retired_for_lost_shard() {
             return Ok(RetryDecision::None);
@@ -165,7 +165,7 @@ impl TrapRetryPolicies {
 }
 
 /// The invocation failure data that remains usable after its resident context is disposed.
-pub(crate) struct InvocationFailureSettlement<Ctx: WorkerCtx> {
+pub struct InvocationFailureSettlement<Ctx: WorkerCtx> {
     worker: Arc<Worker<Ctx>>,
     oplog: Arc<dyn Oplog>,
     key: Option<golem_common::model::InvocationId>,
@@ -1411,11 +1411,11 @@ impl<Ctx: WorkerCtx> StatusManagement for DurableWorkerCtx<Ctx> {
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
-    pub(crate) fn primary_retry_point(&self) -> OplogIndex {
+    pub fn primary_retry_point(&self) -> OplogIndex {
         self.state.effective_retry_point()
     }
 
-    pub(crate) fn defer_primary_failure(
+    pub fn defer_primary_failure(
         &mut self,
         name: String,
         cause: DeferredPrimaryCause,

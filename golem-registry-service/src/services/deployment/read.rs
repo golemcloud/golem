@@ -182,7 +182,7 @@ impl DeploymentService {
             .transpose()
     }
 
-    pub(crate) async fn imported_tool_allocation_epoch(
+    pub async fn imported_tool_allocation_epoch(
         &self,
         environment_id: EnvironmentId,
     ) -> Result<i64, DeploymentError> {
@@ -193,7 +193,7 @@ impl DeploymentService {
     }
 
     /// Called after selecting and validating one command against trusted deployment metadata.
-    pub(crate) async fn allocate_imported_tool_type_id(
+    pub async fn allocate_imported_tool_type_id(
         &self,
         invocation: &ImportedToolInvocation,
         component: &Component,

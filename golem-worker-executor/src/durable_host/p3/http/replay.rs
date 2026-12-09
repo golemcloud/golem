@@ -55,7 +55,7 @@ pub(super) struct ReplayedRequestBodyRecording {
     pub(super) recording_complete_at_end: bool,
 }
 
-pub(super) struct ReplayedRequestBodyDrainReadiness {
+pub struct ReplayedRequestBodyDrainReadiness {
     pub(super) proof: oneshot::Receiver<
         Result<ReplayedRequestBodyRecordingProof, super::request_body::RecordedFrameError>,
     >,
@@ -327,7 +327,7 @@ pub(super) struct ReplayRequestBodyDrain<Ctx> {
 }
 
 impl<Ctx> ReplayRequestBodyDrain<Ctx> {
-    pub(super) fn new(
+    pub fn new(
         body: UnsyncBoxBody<Bytes, ErrorCode>,
         recorded_body: Option<ReplayedRequestBodyRecording>,
         result_tx: oneshot::Sender<Result<(), ErrorCode>>,
@@ -353,7 +353,7 @@ impl<Ctx> ReplayRequestBodyDrain<Ctx>
 where
     Ctx: WorkerCtx,
 {
-    pub(super) async fn run<U: 'static>(
+    pub async fn run<U: 'static>(
         self,
         accessor: &impl crate::durable_host::concurrent::DurableAccess<U, DurableP3<Ctx>>,
     ) -> wasmtime::Result<()> {

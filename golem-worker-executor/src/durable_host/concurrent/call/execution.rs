@@ -620,7 +620,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     }
 
     /// Runs a host-internal call through the shared context protocol without guest delivery.
-    pub(crate) async fn invoke_context_with_options<T, D, Ctx, A>(
+    pub async fn invoke_context_with_options<T, D, Ctx, A>(
         store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         request: Pair::Req,

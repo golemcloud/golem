@@ -39,7 +39,7 @@ fn undecodable_output_value(
 
 impl StreamSession {
     /// Drives output streams from committed producer history into transport callbacks.
-    pub(crate) async fn pump_output_streams(
+    pub async fn pump_output_streams(
         &self,
         responses: &crate::grpc::InvocationSessionSender,
     ) -> Result<(), SessionError> {
@@ -63,7 +63,7 @@ impl StreamSession {
     /// already mapped but are not reached by that traversal, because a cursor skipped the parent
     /// item that introduced them, are pumped afterwards.
     #[cfg(test)]
-    pub(super) async fn pump_output_streams_from(
+    pub async fn pump_output_streams_from(
         &self,
         cursors: &HashMap<
             golem_common::model::durable_stream::StreamId,
@@ -147,7 +147,7 @@ impl StreamSession {
     /// Source terminals are acknowledged by the input path instead. Inputs whose acceptance
     /// already announced a terminal high water are skipped: re-sending the same durable offset
     /// would violate the strictly increasing offset rule of the session protocol.
-    pub(crate) async fn pump_input_cancellations(
+    pub async fn pump_input_cancellations(
         &self,
         responses: &crate::grpc::InvocationSessionSender,
         announced_high_waters: &HashMap<u64, InputStreamHighWater>,

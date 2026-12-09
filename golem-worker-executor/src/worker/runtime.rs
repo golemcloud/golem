@@ -517,16 +517,7 @@ impl RunningWorker {
             .front()
             .cloned();
 
-        let host_primary = parent
-            .initial_worker_metadata
-            .standalone_tool
-            .as_ref()
-            .is_some_and(|tool| {
-                matches!(
-                    tool.activation.binding.source,
-                    golem_common::model::tool::ToolSource::Host { .. }
-                )
-            });
+        let host_primary = parent.is_host_primary();
         let (pending_update, component, component_metadata) = {
             let component_revision = pending_update_ref.as_ref().map_or(
                 worker_metadata.last_known_status.component_revision,
@@ -673,7 +664,9 @@ impl RunningWorker {
             }
         };
 
-        if let Some(reason) = component_support_error(&component_metadata.metadata) {
+        // A host primary instantiates no module, so Wasm feature support does not apply to it.
+        if !host_primary && let Some(reason) = component_support_error(&component_metadata.metadata)
+        {
             if let Some(head) = &pending_update_ref {
                 let action = Self::start_action(
                     &parent,

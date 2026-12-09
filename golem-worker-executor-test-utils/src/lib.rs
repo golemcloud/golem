@@ -4109,6 +4109,9 @@ impl Drop for RuntimeDisposalReceipt {
     }
 }
 
+/// The response body limit of the native test helper's HTTP calls.
+pub const NATIVE_TEST_MAX_HTTP_BODY: usize = 1024 * 1024;
+
 type NativeTestContext = golem_worker_executor::native_tool::NativeToolContext<TestWorkerCtx>;
 
 #[golem_native_tool::tool_definition(version = "1.0.0")]
@@ -4144,6 +4147,12 @@ trait NativeDurableHelper {
         uri: String,
         body: String,
     ) -> golem_native_tool::HostResult<String>;
+    async fn bounded_exchange(
+        &self,
+        context: &mut NativeTestContext,
+        uri: String,
+        max_body_bytes: u64,
+    ) -> golem_native_tool::HostResult<String>;
     async fn scratch(
         &self,
         context: &mut NativeTestContext,
@@ -4151,9 +4160,24 @@ trait NativeDurableHelper {
     ) -> golem_native_tool::HostResult<String>;
 }
 
+/// Makes concurrent native scratch writers meet before they read, and records each read as
+/// `(live, value, nonce)`.
 pub struct NativeScratchProbe {
-    pub barrier: tokio::sync::Barrier,
-    pub reads: std::sync::Mutex<Vec<(bool, String, u64)>>,
+    barrier: tokio::sync::Barrier,
+    reads: std::sync::Mutex<Vec<(bool, String, u64)>>,
+}
+
+impl NativeScratchProbe {
+    pub fn new(writers: usize) -> Self {
+        Self {
+            barrier: tokio::sync::Barrier::new(writers),
+            reads: Default::default(),
+        }
+    }
+
+    pub fn reads(&self) -> Vec<(bool, String, u64)> {
+        self.reads.lock().unwrap().clone()
+    }
 }
 
 struct NativeDurableHelperImpl(Arc<AtomicUsize>, Option<Arc<NativeScratchProbe>>);
@@ -4282,7 +4306,7 @@ impl NativeDurableHelper for NativeDurableHelperImpl {
             .body(bytes::Bytes::new())?;
         tokio::select! {
             biased;
-            result = ctx.send_http(request, None) => anyhow::bail!("cancelled request returned: {}", result.is_ok()),
+            result = ctx.send_http(request, None, NATIVE_TEST_MAX_HTTP_BODY) => anyhow::bail!("cancelled request returned: {}", result.is_ok()),
             signal = async {
                 if live {
                     let uri: axum::http::Uri = uri.parse()?;
@@ -4384,6 +4408,7 @@ impl NativeDurableHelper for NativeDurableHelperImpl {
                     .uri(uri)
                     .body(bytes::Bytes::new())?,
                 None,
+                NATIVE_TEST_MAX_HTTP_BODY,
             )
             .await?
             .map_err(|error| anyhow!("HTTP: {error:?}"))?;
@@ -4407,6 +4432,7 @@ impl NativeDurableHelper for NativeDurableHelperImpl {
                     .header("content-length", body.len())
                     .body(bytes::Bytes::from(body))?,
                 None,
+                NATIVE_TEST_MAX_HTTP_BODY,
             )
             .await?;
         match response {
@@ -4433,6 +4459,28 @@ impl NativeDurableHelper for NativeDurableHelperImpl {
             }
             Err(error) => Ok(format!("error:{error:?}")),
         }
+    }
+
+    async fn bounded_exchange(
+        &self,
+        ctx: &mut NativeTestContext,
+        uri: String,
+        max_body_bytes: u64,
+    ) -> golem_native_tool::HostResult<String> {
+        let response = ctx
+            .send_http(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::GET)
+                    .uri(uri)
+                    .body(bytes::Bytes::new())?,
+                None,
+                usize::try_from(max_body_bytes)?,
+            )
+            .await?;
+        Ok(match response {
+            Ok(response) => format!("body:{}", response.response.body().len()),
+            Err(error) => format!("error:{error:?}"),
+        })
     }
 
     async fn scratch(
@@ -4563,6 +4611,7 @@ impl NativeTestTool for NativeTestToolImpl {
                 ctx.send_http(
                     axum::http::Request::get(uri).body(bytes::Bytes::new())?,
                     None,
+                    NATIVE_TEST_MAX_HTTP_BODY,
                 )
                 .await?
                 .map_err(|error| anyhow!("filesystem handover HTTP: {error:?}"))?;

@@ -87,17 +87,15 @@ type ResponseLease = Arc<std::sync::Mutex<Option<Arc<crate::worker::EphemeralRes
 
 /// Frames and attachment aborts share one FIFO; an abort is not a session completion.
 #[derive(Clone)]
-pub(crate) struct InvocationSessionSender(mpsc::Sender<Result<InvocationResponse, Status>>);
+pub struct InvocationSessionSender(mpsc::Sender<Result<InvocationResponse, Status>>);
 
 impl InvocationSessionSender {
-    pub(crate) fn channel(
-        capacity: usize,
-    ) -> (Self, mpsc::Receiver<Result<InvocationResponse, Status>>) {
+    pub fn channel(capacity: usize) -> (Self, mpsc::Receiver<Result<InvocationResponse, Status>>) {
         let (sender, receiver) = mpsc::channel(capacity);
         (Self(sender), receiver)
     }
 
-    pub(crate) async fn send(
+    pub async fn send(
         &self,
         response: InvocationResponse,
     ) -> Result<(), mpsc::error::SendError<Result<InvocationResponse, Status>>> {

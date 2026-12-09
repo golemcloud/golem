@@ -120,7 +120,7 @@ pub use forwarding::{
     durable_stream_mapping_from_proto, durable_stream_mapping_to_proto, strip_streams,
     with_input_server_terminals,
 };
-pub(crate) use input_producer::InputProducerTask;
+pub use input_producer::InputProducerTask;
 #[cfg(test)]
 use input_producer::durable_stream_cancel_error;
 #[cfg(test)]
@@ -307,7 +307,7 @@ impl StreamSession {
         self.response_lease.clone()
     }
 
-    pub(crate) fn with_projection_lease(
+    pub fn with_projection_lease(
         mut self,
         lease: Option<Arc<crate::worker::SessionProjectionLease>>,
     ) -> Self {
@@ -315,7 +315,7 @@ impl StreamSession {
         self
     }
 
-    pub(crate) fn projection_lease(&self) -> Option<Arc<crate::worker::SessionProjectionLease>> {
+    pub fn projection_lease(&self) -> Option<Arc<crate::worker::SessionProjectionLease>> {
         self.projection_lease.clone()
     }
 

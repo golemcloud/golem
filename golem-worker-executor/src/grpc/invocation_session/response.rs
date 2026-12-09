@@ -392,7 +392,7 @@ pub(super) async fn send_protocol_failure(
     }
 }
 
-pub(super) async fn abort_worker_failure(
+pub async fn abort_worker_failure(
     responses: &super::InvocationSessionSender,
     error: WorkerExecutorError,
 ) {

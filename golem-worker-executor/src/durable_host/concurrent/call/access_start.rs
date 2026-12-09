@@ -929,7 +929,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     }
 
     /// Starts a host-internal call with its span through the shared initiation protocol.
-    pub(crate) async fn start_context_with_options_and_span<T, D, Ctx>(
+    pub async fn start_context_with_options_and_span<T, D, Ctx>(
         store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         function_type: DurableFunctionType,
@@ -978,7 +978,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         .await
     }
 
-    pub(crate) async fn start_context_with_authority_options<T, D, Ctx>(
+    pub async fn start_context_with_authority_options<T, D, Ctx>(
         store: &(impl DurableAccess<T, D> + ?Sized),
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         request: Pair::Req,
@@ -1003,7 +1003,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         .await
     }
 
-    pub(crate) async fn start_access_with_options_and_span_builder<T, D, Ctx, F>(
+    pub async fn start_access_with_options_and_span_builder<T, D, Ctx, F>(
         store: &(impl DurableAccess<T, D> + ?Sized),
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         function_type: DurableFunctionType,
@@ -1209,7 +1209,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ok(PreparedContextStart { prepared })
     }
 
-    pub(crate) async fn claim_replay_context_with_options<T, D, Ctx>(
+    pub async fn claim_replay_context_with_options<T, D, Ctx>(
         store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         function_type: DurableFunctionType,

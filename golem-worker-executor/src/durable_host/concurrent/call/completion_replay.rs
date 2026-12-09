@@ -436,7 +436,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             .await
     }
 
-    pub(crate) async fn replay_reconstruction_context<T, D, Ctx>(
+    pub async fn replay_reconstruction_context<T, D, Ctx>(
         mut self,
         store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
@@ -604,7 +604,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// response and closes the durable scope — mirroring exactly what live did before its token
     /// was armed — and the *caller* parks at its own delivery boundary after performing its
     /// deterministic post-`End` continuation (e.g. restoring resource state).
-    pub(crate) async fn replay_access_deferred<T, D, Ctx>(
+    pub async fn replay_access_deferred<T, D, Ctx>(
         self,
         store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,

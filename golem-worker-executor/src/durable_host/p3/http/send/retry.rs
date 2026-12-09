@@ -15,7 +15,7 @@
 use super::*;
 use crate::durable_host::concurrent::DurableAccess;
 
-pub(super) async fn drain_retry_body<Ctx, U, P>(
+pub async fn drain_retry_body<Ctx, U, P>(
     store: &impl DurableAccess<U, DurableP3<Ctx>>,
     handle: &mut DurableCallSession<P3HttpClientSend, P>,
     body: &DurableRequestBody,
