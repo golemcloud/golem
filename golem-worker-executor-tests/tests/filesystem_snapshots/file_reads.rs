@@ -545,17 +545,22 @@ async fn read_wallet(
     }
 }
 
-/// Asserts that a listing, a `Live` mode file read and a wallet read of `fork` are refused with
-/// `AgentNeverLive`.
+/// Asserts that a listing in either mode, a `Live` mode file read and a wallet read of `fork` are
+/// refused with `AgentNeverLive`.
 async fn assert_inspections_refused(
     executor: &TestWorkerExecutor,
     fork: &OwnedAgentId,
 ) -> anyhow::Result<()> {
-    let listing = executor
-        .get_file_system_node(fork, "/")
-        .await
-        .expect_err("a never-live fork gives no listing");
-    assert!(is_never_live_refusal(&listing, fork), "{listing:#}");
+    for latest in [false, true] {
+        let listing = executor
+            .list_files(fork, "/", latest)
+            .await
+            .expect_err("a never-live fork gives no listing");
+        assert!(
+            is_never_live_refusal(&listing, fork),
+            "latest: {latest}: {listing:#}"
+        );
+    }
     let live = executor
         .read_file_in_mode(fork, "/a.txt", FileReadMode::Live)
         .await
@@ -569,7 +574,8 @@ async fn assert_inspections_refused(
 }
 
 /// Reads `/logs/a.txt` of each of `forks` in both modes, and asserts that each read gives the
-/// file of the snapshot record at `index` and starts nothing.
+/// file of the snapshot record at `index` and starts nothing. A listing, a `Live` mode file read
+/// and a wallet read are refused also with a snapshot.
 async fn assert_snapshot_reads_without_a_start(
     executor: &TestWorkerExecutor,
     forks: &[OwnedAgentId],
@@ -585,6 +591,7 @@ async fn assert_snapshot_reads_without_a_start(
                 "{fork}, latest: {latest}"
             );
         }
+        assert_inspections_refused(executor, fork).await?;
         assert_not_started(executor, fork, tip).await?;
     }
     Ok(())
@@ -1163,8 +1170,8 @@ async fn an_unloaded_agent_lists_its_newest_snapshot_and_latest_loads_it(
     .await
 }
 
-/// A never-live fork refuses a listing, a `Live` mode file read and a wallet read with
-/// `AgentNeverLive`, and none of them starts it, also after a real executor restart.
+/// A never-live fork refuses a listing in either mode, a `Live` mode file read and a wallet read
+/// with `AgentNeverLive`, and none of them starts it, also after a real executor restart.
 #[test]
 #[timeout("4m")]
 async fn a_never_live_fork_refuses_listings_live_reads_and_wallet_reads(
