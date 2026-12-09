@@ -26,7 +26,7 @@ use bytes::Bytes;
 use desert_rust::{BinaryDeserializer, BinarySerializer};
 use golem_common::SafeDisplay;
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::{AgentFingerprint, OwnedAgentId};
+use golem_common::model::{AgentFingerprint, OwnedAgentId, ShardId};
 use golem_common::serialization::{DecodeError, decode, serialize};
 use golem_service_base::repo::{RepoError, is_transient_sqlx_error};
 use std::fmt::{Debug, Display, Formatter};
@@ -1013,6 +1013,10 @@ impl<'a, S: ?Sized + KeyValueStorage> LabelledEntityKeyValueStorage<'a, S> {
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd, Hash)]
 pub enum KeyValueStorageNamespace {
     RunningWorkers,
+    /// Persistent recovery membership and its monotonic owner epoch, stored in one shard hash.
+    ShardRecovery {
+        shard_id: ShardId,
+    },
     Worker {
         owned_agent_id: OwnedAgentId,
     },

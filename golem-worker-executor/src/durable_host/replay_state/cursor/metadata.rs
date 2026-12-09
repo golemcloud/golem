@@ -139,6 +139,7 @@ impl ReplayState {
         let ScannedRecoveryMetadata {
             completion_markers,
             ordering_points,
+            cancel_deliveries,
             stream_observations,
             transaction_markers,
             start_invocation_ids,
@@ -206,6 +207,7 @@ impl ReplayState {
             reconstruction_claims,
             completion_markers: std::sync::Mutex::new(completion_markers),
             ordering_points: std::sync::Mutex::new(ordering_points),
+            cancel_deliveries: std::sync::Mutex::new(cancel_deliveries),
             transaction_markers: std::sync::Mutex::new(transaction_markers),
             tool_attachment_reconstruction: std::sync::Mutex::new(tool_attachment_reconstruction),
             attachment_validation_slot: tokio::sync::Semaphore::new(1),
@@ -252,6 +254,7 @@ impl ReplayState {
         const CHUNK_SIZE: u64 = 1024;
         let mut markers = CompletionMarkers::default();
         let mut ordering_points = OrderingPoints::new();
+        let mut cancel_deliveries = CancelDeliveries::new();
         let mut stream_observations = StreamObservationPositions::new();
         let mut transaction_markers = TransactionMarkers::new();
         let mut start_invocation_ids = StartsByInvocationId::new();
@@ -572,6 +575,21 @@ impl ReplayState {
                         }
                         None
                     }
+                    OplogEntry::InvocationCancelDelivered {
+                        invocation_id,
+                        entity_parent_start_index,
+                        ..
+                    } => {
+                        if !skipped_regions.is_in_deleted_region(marker_idx)
+                            && let Some(previous) = cancel_deliveries
+                                .insert((invocation_id, entity_parent_start_index), marker_idx)
+                        {
+                            return Err(WorkerExecutorError::runtime(format!(
+                                "corrupt oplog: the cancel request of invocation {invocation_id} is delivered at {previous} and at {marker_idx}"
+                            )));
+                        }
+                        None
+                    }
                     OplogEntry::ToolAttachmentControl {
                         attachment,
                         transition,
@@ -705,6 +723,7 @@ impl ReplayState {
         Ok(ScannedRecoveryMetadata {
             completion_markers: markers,
             ordering_points,
+            cancel_deliveries,
             stream_observations,
             transaction_markers,
             start_invocation_ids,
@@ -868,6 +887,7 @@ impl ReplayState {
                         .unwrap()
                         .truncate_after(new_target);
                     cursor.ordering_points.lock().unwrap().retain(|_, index| *index <= new_target);
+                    cursor.cancel_deliveries.lock().unwrap().retain(|_, index| *index <= new_target);
                     cursor.stream_observations.lock().unwrap().retain(|index, _| *index <= new_target);
                     cursor.start_invocation_ids.lock().unwrap().retain(|_, starts| {
                         starts.retain(|index, _| *index <= new_target);
@@ -886,6 +906,7 @@ impl ReplayState {
                     let ScannedRecoveryMetadata {
                         completion_markers: additions,
                         ordering_points,
+                        cancel_deliveries,
                         stream_observations,
                         transaction_markers,
                         start_invocation_ids,
@@ -933,6 +954,21 @@ impl ReplayState {
                                 let (anchor, point) = key;
                                 return Err(WorkerExecutorError::runtime(format!(
                                     "corrupt oplog: ordering point {point} of the filesystem operation at {anchor} is recorded at {previous} and at {index}"
+                                )));
+                            }
+                        }
+                    }
+                    {
+                        let mut current = cursor.cancel_deliveries.lock().unwrap();
+                        for (key, index) in cancel_deliveries {
+                            // A marker this instance appended live is rediscovered at the same
+                            // index; another index for the same delivery is oplog corruption.
+                            if let Some(previous) = current.insert(key, index)
+                                && previous != index
+                            {
+                                let (invocation_id, _) = key;
+                                return Err(WorkerExecutorError::runtime(format!(
+                                    "corrupt oplog: the cancel request of invocation {invocation_id} is delivered at {previous} and at {index}"
                                 )));
                             }
                         }

@@ -1,11 +1,11 @@
 use super::*;
 use golem_common::base_model::oplog::QueuedCardEventTransfer;
-use golem_common::model::InvocationId;
 use golem_common::model::agent::RpcWaiter;
 use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
     SourceCardTransferStarted, SourceCardTransferState, StoredCard,
 };
+use golem_common::model::{InvocationCancelScope, InvocationId};
 
 pub(super) fn calculate_revoked_cards(
     mut revoked_cards: HashSet<golem_common::model::card::CardId>,
@@ -687,7 +687,7 @@ pub(super) fn calculate_invocation_results(
             // Bloom filter may contain still records its withdrawal: the recent results must
             // hold every result after the oldest one they keep, so the persisted index can
             // answer a miss from them.
-            if position.end == InvocationEnd::Cancelled && invocation_results.contains_key(key) {
+            if position.end == InvocationEnd::Withdrawn && invocation_results.contains_key(key) {
                 return;
             }
             // Count only completions accepted by the result fold. In particular, a rejection
@@ -787,6 +787,13 @@ pub struct InvocationRequests {
     /// cancellation stays its result. Kept across folds, and in the status as
     /// `AgentStatusRecord::withdrawn_again`, so a split pair is attributed the same.
     pub withdrawn_again: Option<InvocationId>,
+    /// The pending or running invocations with a recorded cancel request, with the entry of
+    /// their first request. Kept across folds, and in the status as
+    /// `AgentStatusRecord::cancel_requests`.
+    pub cancel_requests: HashMap<InvocationCancelScope, OplogIndex>,
+    /// The open entity Starts at this fold position, seeded from the status baseline.
+    open_entities: HashSet<OplogIndex>,
+    pub(super) skipped_regions: DeletedRegions,
 }
 
 impl InvocationRequests {
@@ -812,6 +819,9 @@ impl InvocationRequests {
                 .collect(),
             cancelled: None,
             withdrawn_again: status.withdrawn_again,
+            cancel_requests: status.cancel_requests.clone(),
+            open_entities: status.entity_replay_progress.open.keys().copied().collect(),
+            skipped_regions: status.skipped_regions.clone(),
         }
     }
 
@@ -848,7 +858,7 @@ impl InvocationRequests {
 /// agent later settles the invocation: every result changes at the entry being folded, which the
 /// recent results and the persisted index rely on.
 ///
-/// A withdrawal, a result whose end is [`InvocationEnd::Cancelled`], is the result of its
+/// A withdrawal, a result whose end is [`InvocationEnd::Withdrawn`], is the result of its
 /// invocation only when the invocation has no result yet: the invocation loop also withdraws a
 /// queued duplicate of an invocation that already has one. The fold does not know the results of
 /// earlier folds, so `observe_result` decides this.
@@ -890,6 +900,33 @@ pub(crate) fn fold_invocation_result_entries(
             continue;
         }
 
+        if !requests.skipped_regions.is_in_deleted_region(*oplog_idx) {
+            match entry {
+                OplogEntry::Start {
+                    function_name: golem_common::model::oplog::host_functions::HostFunctionName::GolemEntityInvoke
+                        | golem_common::model::oplog::host_functions::HostFunctionName::GolemToolInvocationRejected,
+                    ..
+                } => {
+                    requests.open_entities.insert(*oplog_idx);
+                }
+                OplogEntry::End { start_index, .. }
+                | OplogEntry::Cancelled { start_index, .. } => {
+                    requests.open_entities.remove(start_index);
+                }
+                OplogEntry::InvocationCancelRequested {
+                    invocation_id,
+                    entity_parent_start_index: Some(start),
+                    ..
+                } if requests.open_entities.contains(start) => {
+                    requests.cancel_requests.entry(InvocationCancelScope {
+                        invocation_id: *invocation_id,
+                        entity_parent_start_index: Some(*start),
+                    }).or_insert(*oplog_idx);
+                }
+                _ => {}
+            }
+        }
+
         let changed_at = entry.timestamp();
         let position = |end, request: Option<&InvocationRequestRef>| InvocationResultPosition {
             terminal: *oplog_idx,
@@ -929,10 +966,13 @@ pub(crate) fn fold_invocation_result_entries(
                 awaits_settlement,
                 ..
             } => {
-                let end = if matches!(entry, OplogEntry::AgentInvocationFinished { .. }) {
-                    InvocationEnd::Completed
-                } else {
-                    InvocationEnd::Failed
+                let end = match entry {
+                    OplogEntry::AgentInvocationFinished { .. } => InvocationEnd::Completed,
+                    OplogEntry::AgentInvocationFailed {
+                        error: AgentError::Cancelled,
+                        ..
+                    } => InvocationEnd::Cancelled,
+                    _ => InvocationEnd::Failed,
                 };
                 let result = position(end, requests.request_of(invocation_id));
                 requests
@@ -943,11 +983,31 @@ pub(crate) fn fold_invocation_result_entries(
             OplogEntry::AgentInvocationSettled { invocation_id, .. } => {
                 requests.running.settle(invocation_id);
             }
+            // Only the first request of a pending or running invocation counts; a request after
+            // the invocation settled, after a result that awaits no settlement, or after the
+            // agent gave up its background work, changes nothing.
+            OplogEntry::InvocationCancelRequested {
+                invocation_id,
+                entity_parent_start_index: None,
+                ..
+            } => {
+                if requests
+                    .running
+                    .get(invocation_id)
+                    .is_some_and(|running| running.accepts_cancel_request())
+                    || requests.pending.contains_key(invocation_id)
+                {
+                    requests
+                        .cancel_requests
+                        .entry((*invocation_id).into())
+                        .or_insert(*oplog_idx);
+                }
+            }
             OplogEntry::CancelPendingInvocation { invocation_id, .. } => {
                 if !requests.running.is_executing(invocation_id) {
                     observe_result(
                         invocation_id,
-                        position(InvocationEnd::Cancelled, pending_request.as_ref()),
+                        position(InvocationEnd::Withdrawn, pending_request.as_ref()),
                     );
                     requests.withdrawn_again = pending_request.is_none().then_some(*invocation_id);
                     requests.cancelled = pending_request.map(|request| (*invocation_id, request));
@@ -970,6 +1030,26 @@ pub(crate) fn fold_invocation_result_entries(
                     );
                     requests.running.end(invocation_id, None);
                 }
+            }
+            // A constructor that ended because of a cancel request fails the agent, and its
+            // invocation reads cancelled.
+            OplogEntry::Error {
+                kind: OplogErrorKind::Invocation,
+                invocation_id: Some(invocation_id),
+                entity_parent_start_index: None,
+                retry_at: None,
+                error: AgentError::Cancelled,
+                ..
+            } if requests.running.is_executing(invocation_id)
+                && requests.request_of(invocation_id).is_some_and(|request| {
+                    request.operation == Some(golem_common::model::InvocationOperation::Constructor)
+                }) =>
+            {
+                observe_result(
+                    invocation_id,
+                    position(InvocationEnd::Cancelled, requests.request_of(invocation_id)),
+                );
+                requests.running.end(invocation_id, None);
             }
             // A failure inside the named invocation, which the invocation retries alone: the
             // trap of an entity body it runs, or an in-function retry of one of its host calls.
@@ -1037,6 +1117,24 @@ pub(crate) fn fold_invocation_result_entries(
                     .record_change_of_all(*oplog_idx, changed_at);
             }
             _ => {}
+        }
+        if !requests.cancel_requests.is_empty() {
+            let InvocationRequests {
+                running,
+                pending,
+                cancel_requests,
+                open_entities,
+                ..
+            } = requests;
+            cancel_requests.retain(|key, _| match key.entity_parent_start_index {
+                Some(start) => open_entities.contains(&start),
+                None => {
+                    running
+                        .get(&key.invocation_id)
+                        .is_some_and(|running| running.accepts_cancel_request())
+                        || pending.contains_key(&key.invocation_id)
+                }
+            });
         }
         running_after.record(*oplog_idx, !requests.running.is_empty());
     }

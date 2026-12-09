@@ -17,7 +17,7 @@ A call can be made in three ways:
 | Trigger | Sends the call and continues once the target has accepted it, without waiting for the result |
 | Schedule | Sends the call to run at a given time, and continues once the target has accepted it |
 
-Trigger and schedule return a handle of the invocation. The handle reads its status, awaits its result later, or cancels it before it starts; its ID rebuilds the handle in a later call of the same agent. The ID only locates the invocation: only the agent that started it, or a caller with management permission, can use it. Dropping a handle does not cancel the invocation.
+Trigger and schedule return a handle of the invocation. The handle reads its status, awaits its result later, or cancels it: a pending invocation is withdrawn, and a running one gets a cancel request; its ID rebuilds the handle in a later call of the same agent. The ID only locates the invocation: only the agent that started it, or a caller with management permission, can use it. Dropping a handle does not cancel the invocation.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>

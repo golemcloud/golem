@@ -262,6 +262,41 @@ impl CursorTx<'_> {
                 continue;
             }
 
+            // The delivery of an invocation's cancel request to the Store that the marker names:
+            // only the delivery task of that invocation in that Store consumes it. A primary
+            // marker is inert once its invocation is not open; a body marker is inert once its
+            // body replays as one logical result, lies in an abandoned timeline, or can no
+            // longer consume its records.
+            if let OplogEntry::InvocationCancelDelivered { invocation_id, .. } = &entry {
+                let body = entry.entity_parent_start_index();
+                if expected_delivery == Some((body, read_idx)) {
+                    self.commit_consumed_entry(read_idx, &entry).await?;
+                    return Ok(Some((read_idx, entry)));
+                }
+                let inert = match body {
+                    None => self.st.owners.open_invocation(invocation_id).is_none(),
+                    Some(body) => {
+                        self.is_custom_subtree_descendant(body)
+                            || self.st.skipped_regions.is_in_deleted_region(body)
+                            || !self.st.body_can_still_consume(
+                                &self.cursor.reconstruction_claims,
+                                body,
+                                None,
+                            )
+                    }
+                };
+                if inert {
+                    debug!("Skipping cancel delivery marker at {read_idx} that no replay consumes");
+                    self.commit_consumed_entry(read_idx, &entry).await?;
+                    self.st.skip_hints_after_delivery = false;
+                    self.skip_forward().await?;
+                    continue;
+                }
+                self.st.replay_buffer.push_front((read_idx, entry));
+                self.blocked_on_completion_delivery = true;
+                return Ok(None);
+            }
+
             // A marker that only the replay of the `Start` it names consumes: the guest
             // delivery of a durable call's completion, or an ordering point of a filesystem
             // operation.
@@ -556,8 +591,13 @@ impl CursorTx<'_> {
             OplogEntry::HostStreamFrame {
                 parent_start_index, ..
             } => of_start(*parent_start_index),
+            OplogEntry::InvocationCancelDelivered {
+                entity_parent_start_index: Some(body),
+                ..
+            } => of_start(*body),
             OplogEntry::AgentInvocationFinished { invocation_id, .. }
-            | OplogEntry::AgentInvocationFailed { invocation_id, .. } => self
+            | OplogEntry::AgentInvocationFailed { invocation_id, .. }
+            | OplogEntry::InvocationCancelDelivered { invocation_id, .. } => self
                 .st
                 .owners
                 .open_invocation(invocation_id)
@@ -1518,8 +1558,11 @@ impl ReplayState {
     }
 
     /// The index of `terminal`, an invocation terminal the cursor consumed, when it is the
-    /// `AgentInvocationFailed` that records `error` for the invocation started at `anchor` with
-    /// the entity parent `parent`. Any other entry is a divergence.
+    /// `AgentInvocationFailed` that records `error`, the guest's returned error, for the
+    /// invocation started at `anchor` with the entity parent `parent`. A returned `cancelled`
+    /// also matches the failure recorded for it when no cancel request existed
+    /// ([`records_returned_failure`](crate::durable_host::invocation::records_returned_failure)).
+    /// Any other entry is a divergence.
     pub fn agent_method_failure(
         terminal: (OplogIndex, OplogEntry),
         anchor: OplogIndex,
@@ -1536,7 +1579,7 @@ impl ReplayState {
                     ..
                 },
             ) if start_index == anchor
-                && &recorded == error
+                && crate::durable_host::invocation::records_returned_failure(&recorded, error)
                 && entity_parent_start_index == parent =>
             {
                 Ok(index)

@@ -50,7 +50,7 @@ async fn deployed_scala_streams_context() -> TestContext {
     .unwrap();
     fs::write_str(ctx.cwd_path_join("provider/src/lib.rs"), indoc! {r#"
         use golem_rust::{agent_definition, agent_implementation, IntoSchema, FromSchema, IntoWire, FromWire, WireSchema};
-        use golem_rust::agentic::{AgentStream, spawn_local};
+        use golem_rust::agentic::{AgentStream, Cancelled, InvocationContext, spawn_local};
 
         #[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
         pub struct Item { pub label: String, pub children: Vec<Item> }
@@ -69,6 +69,7 @@ async fn deployed_scala_streams_context() -> TestContext {
             fn malformed(&self) -> AgentStream<u32>;
             async fn consume(&self, input: AgentStream<Item>) -> String;
             async fn hold(&self, input: AgentStream<Item>) -> String;
+            async fn cooperative_hold(&self, input: AgentStream<Item>, context: InvocationContext) -> Result<String, Cancelled>;
             fn drop_input(&self, input: AgentStream<Item>) -> String;
             fn status(&self) -> String;
         }
@@ -126,6 +127,12 @@ async fn deployed_scala_streams_context() -> TestContext {
                 let _input = input;
                 std::future::pending().await
             }
+            async fn cooperative_hold(&self, mut input: AgentStream<Item>, context: InvocationContext) -> Result<String, Cancelled> {
+                assert!(input.next().await.unwrap().is_ok());
+                let cancelled = context.signal().cancelled().await;
+                drop(input);
+                Err(cancelled)
+            }
             fn drop_input(&self, input: AgentStream<Item>) -> String { drop(input); "dropped".into() }
             fn status(&self) -> String { "ready".into() }
         }
@@ -142,8 +149,9 @@ async fn deployed_scala_streams_context() -> TestContext {
         import golem.schema.AgentStream
         import golem.tool.ToolRpcFailure
         import golem.bridge.client.stream_provider.{StreamProviderClient, Item, Bundle}
-        import scala.concurrent.Future
-        import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+        import scala.concurrent.{Future, Promise}
+        import golem.concurrent.Implicits.global
+        import golem.concurrent.CancellationController
         import zio.blocks.streams.Stream
 
         @toolDefinition(name = "scala-construction-probe")
@@ -156,6 +164,7 @@ async fn deployed_scala_streams_context() -> TestContext {
           class Id(val name: String)
           def run(): Future[String]
           def nested(): Future[String]
+          def cancel(): Future[String]
           def recoverable(): Future[String]
           def fatal(): Future[String]
           def invalidToolTarget(): String
@@ -206,6 +215,32 @@ async fn deployed_scala_streams_context() -> TestContext {
             } yield {
               require(values == List(item) && end.isEmpty && ready == "ready")
               "scala-nested-ok"
+            }
+          }
+          def cancel(): Future[String] = {
+            val provider = StreamProviderClient.upsert(name + "-cancel")
+            val controller = new CancellationController
+            val pulled = Promise[Unit]()
+            var sent = false
+            val input = AgentStream.fromPull[Item](() => {
+              if (sent) Future.successful(None)
+              else {
+                sent = true
+                pulled.trySuccess(())
+                Future.successful(Some(Item("cancel", Nil)))
+              }
+            })
+            val result = provider.cooperativeHold(input, signal = controller.signal)
+            for {
+              _ <- pulled.future
+              _ = controller.abort()
+              cancelled <- result.map(_ => false).recover {
+                case error if error eq controller.signal.reason => true
+              }
+              ready <- provider.status()
+            } yield {
+              require(cancelled && ready == "ready")
+              "scala-cancel-ok"
             }
           }
           def recoverable(): Future[String] = {
@@ -292,7 +327,7 @@ async fn test_scala_agent_guest_streams_e2e() {
         .await;
     assert!(invalid_target.success_or_dump());
     assert!(invalid_target.stdout_contains("scala-invalid-tool-recovered:"));
-    for (method, expected) in [("nested", "scala-nested-ok")] {
+    for (method, expected) in [("cancel", "scala-cancel-ok"), ("nested", "scala-nested-ok")] {
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(120),
             ctx.cli([

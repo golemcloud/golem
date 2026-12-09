@@ -35,7 +35,7 @@ let result = counter.increment().await;
 let count = counter.get_count().await;
 ```
 
-The calling agent **blocks** until the target agent processes the request and returns. This is the standard RPC pattern. An awaited call is a single async call: to run several at once, join their futures (see the `golem-parallel-workers-rust` skill). Dropping an unfinished awaited call withdraws the invocation on a best-effort basis while it has not started.
+The calling agent **blocks** until the target agent processes the request and returns. This is the standard RPC pattern. An awaited call is a single async call: to run several at once, join their futures (see the `golem-parallel-workers-rust` skill). Dropping an unfinished awaited call withdraws the invocation on a best-effort basis while it has not started, and sends it a cancel request while it runs.
 
 For an **ephemeral** target, the awaited call returns `golem_rust::InvocationOutput<R>`: the result is in `value`, and `metadata` names the one-shot instance and the invocation that ran.
 

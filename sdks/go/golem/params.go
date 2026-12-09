@@ -25,12 +25,11 @@ import (
 // encodeParams encodes a parameter list — a record whose fields are the
 // parameters, in declaration order. A failed encode gives every handle it
 // moved back to its owner.
-func encodeParams(fields []engine.Field, v reflect.Value) types.SchemaValueTree {
-	var b engine.ValBuilder
+func encodeParams(b *engine.ValBuilder, fields []engine.Field, v reflect.Value) types.SchemaValueTree {
 	defer b.RestoreOnPanic()
 	idxs := make([]int32, 0, len(fields))
 	for _, f := range fields {
-		idxs = append(idxs, f.Codec.Encode(&b, v.Field(f.Index)))
+		idxs = append(idxs, f.Codec.Encode(b, v.Field(f.Index)))
 	}
 	root := b.Push(types.MakeSchemaValueNodeRecordValue(idxs))
 	return types.SchemaValueTree{ValueNodes: b.Nodes, Root: root}
@@ -38,7 +37,7 @@ func encodeParams(fields []engine.Field, v reflect.Value) types.SchemaValueTree 
 
 // tryEncodeParams is encodeParams that returns the [engine.EncodeError] of a
 // value the caller supplied that does not encode, rather than panicking with it.
-func tryEncodeParams(fields []engine.Field, v reflect.Value) (tree types.SchemaValueTree, err error) {
+func tryEncodeParams(b *engine.ValBuilder, fields []engine.Field, v reflect.Value) (tree types.SchemaValueTree, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			ee, ok := r.(*engine.EncodeError)
@@ -48,7 +47,7 @@ func tryEncodeParams(fields []engine.Field, v reflect.Value) (tree types.SchemaV
 			err = ee
 		}
 	}()
-	return encodeParams(fields, v), nil
+	return encodeParams(b, fields, v), nil
 }
 
 // decodeParams decodes a parameter-list tree (a record at the root) into dst's

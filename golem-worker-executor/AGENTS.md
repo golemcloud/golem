@@ -25,9 +25,10 @@ interactive examples; preserve unrelated content and verify changed walkthrough 
    transport retry, individual call repair) share one idempotency key derived from the caller's
    invocation key and the durable call's own `Start` index (`derive_idempotency_key`);
    the target persists one invocation and one
-   result. Attempts are not executions. This persistence rule applies to RPCs that execute: a
-   settled read-only cache hit or coalesced follower returns the shared cached result without a
-   separate target invocation, result, or alias. A trigger admits with `requires_own_record`
+   result. Attempts are not executions. A proof-bearing awaited read-only cache hit or coalesced
+   follower records an `AwaitedRpcRecord::Observed` receipt with its exact output, not a separate
+   invocation. Other observations return the shared cached result without a separate target
+   invocation, result, or alias. A trigger admits with `requires_own_record`
    and skips the cache hit: its handle observes the target invocation by its ID, so the target
    must record it.
 
@@ -35,7 +36,8 @@ interactive examples; preserve unrelated content and verify changed walkthrough 
 
 Authoritative: oplog entries and payloads, `PendingAgentInvocation` / `AgentInvocationStarted` /
 `AgentInvocationFinished` / `AgentInvocationSettled`, idempotency keys and recorded results,
-`Start`/`End`/`Cancelled` and `CompletionDelivered`/`CompletionDiscarded` markers, update and
+`Start`/`End`/`Cancelled` and `CompletionDelivered`/`CompletionDiscarded` markers,
+`InvocationCancelRequested`/`InvocationCancelDelivered`, update and
 snapshot entries, and status folded from the oplog. Derived and disposable: `Store` memory,
 in-memory queues, caches, event subscriptions, spawned store tasks, sockets. Never let
 correctness after a restart depend on anything in the second list.
@@ -161,9 +163,15 @@ stays inline.
   `background_failure`; RPC callers get the plain result. A recorded method failure stays
   `failed`, and a later `AgentInvocationSettled` of the invocation keeps `background-failed`. A rejection
   trap (`PermissionDenied`, `InvalidRequest`) after the result is an ordinary trap of the agent.
-  A stop or capacity failure that lands before `AgentInvocationSettled` stops the agent even when
-  no background work is left: a durable agent reconstructs to write `Settled`, and an ephemeral
-  agent fails (`EphemeralCannotSuspend`) while keeping the recorded result.
+  A pending interrupt, restart or suspension can settle an already-recorded live result without
+  driving the Store only when its own work ended, all its durable calls ended, no tool child is
+  registered (including provisional children), and its stream session is absent or finished.
+  Uncertain proof and unfinished sessions take ordinary reconstruction or ephemeral fail-stop.
+  Never infer natural completion from task-group retirement after a poisoned Store drive.
+  Commit the settlement before honoring the stop, without selecting new work or running the
+  serial idle gate. A completed ephemeral method archives normally. A completed ephemeral
+  constructor keeps its result, but discarding its Store fails the pending method through the
+  ordinary fail-stop path; it must not leave an executable owner for warm resume.
 - **Session failure** is decided in `on_invocation_failure` after all trap conversions. Durable suspend and restart leave the session open, including failures while recording completion. Ephemeral suspend and restart become invocation errors; session observers read the recorded failure. A user interrupt finishes with its interrupt kind. Jump and shard loss write no session terminal. Retry teardown passes no session.
 - **A trap stops every running invocation.** On an agent that is not serial, a trap stops every
   invocation in flight and all background work, and the retry policy applies to the agent: each
@@ -190,6 +198,39 @@ stays inline.
   runs with `Settled` buffered and the status `Running`. `Settled` is committed on its own when
   nothing is queued, for ephemeral agents, at the replay tail, and before resident work, an idle
   turn or a pending update.
+
+## Invocation cancellation
+
+Cancelling a started invocation is cooperative. It never aborts guest code or a host call in
+flight. A pending or scheduled invocation is withdrawn instead (`CancelPendingInvocation`,
+`InvocationEnd::Withdrawn`), except the pending method of an ephemeral target whose execution
+began, which gets a request like a started invocation.
+
+- **Acceptance.** `Worker::cancel_invocation` decides under the instance lock
+  (`CancelInvocationOutcome`). An invocation that executes, or whose background work runs
+  (`RunningInvocation::accepts_cancel_request`), gets one `InvocationCancelRequested`, also when
+  several requests race. An invocation whose background work was given up, or an agent that runs no
+  more code (`runs_no_more`), answers `NotPending`. A request after `AgentInvocationSettled`, or
+  after a terminal that no settlement follows, changes nothing.
+- **Registry.** `worker/cancel_requests.rs` holds the committed requests for every Store of the
+  worker. Add a key only after its entry is committed, so guest code never observes a request that
+  the oplog does not hold. Seed it once from the loaded status.
+- **Delivery.** Guest code observes a request only through `is-cancel-requested` (a durable
+  `ReadLocal` read) and the `cancel-requested` future. The producer of that future drives the
+  delivery (`durable_host/cancel_delivery.rs`): live, at a guest block that no import holds, it
+  reserves `InvocationCancelDelivered` and resolves the future in the same poll; replay resolves it
+  at the recorded marker. The marker is a delivery boundary, like `CompletionDelivered`. Closing
+  the invocation's entry closes the delivery under the marker's lock, so no marker follows the
+  settlement. The delivery is passive: it never holds back settlement or idle. An undelivered
+  request holds back automatic suspension (`CancelDeliveryHold`) and resumes a suspended agent.
+- **Outcome.** Guest code ends the invocation as cancelled by returning `agent-error.cancelled`.
+  The live write records `AgentError::Cancelled` only when a request of the invocation is
+  recorded, and `unrequested_cancel_failure` otherwise; replay accepts either recorded form,
+  because the registry no longer holds the key of an ended invocation. A cancelled failure is never
+  retried, and a later give-up leaves it `cancelled` (`InvocationEnd::Cancelled`). Code that catches
+  the request and returns a value completes.
+- **RPC drop.** A durable source binds the exact dispatch before sending it. The source actor registers persistent cancellation recovery membership before committing `Cancelled` with its binding pointer. Both drop drains retain that original receipt; settlement waits for the durable intent, not the target reply. Recorded replay terminals and structural teardown create no new cancellation. Ephemeral sources retain best-effort cancellation, and unbound stream cleanup remains separate.
+- **RPC recovery.** The executor supervisor discovers exact source incarnations independently of guest traffic, settlement, `RunningWorkers` and Store restoration. Retain pending source actor receipts across scans, without holding external-I/O capacity or submitting replacement jobs. Existing-source registration, acknowledgement and fresh removal use the source actor and shared recovery guard through backend retries. Stale-incarnation cleanup uses the same guard and authoritative identity checks; lookup errors preserve membership. A recognized definitive target disposition permits an exact durable acknowledgement; a missing or ambiguous reply leaves the intent pending. Epoch-fence both oplog writes and membership mutations. Keep source authority validation shared by direct and remote RPC, and serialize target cancellation with admission.
 
 ## External effects
 

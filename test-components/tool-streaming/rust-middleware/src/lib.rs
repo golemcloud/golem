@@ -33,6 +33,8 @@ pub struct StreamSummary {
 pub enum StreamingError {
     #[tool_error(kind = "runtime-error", exit_code = 7)]
     Declared { bytes_read: u64 },
+    #[tool_error(kind = "runtime-error", exit_code = 130)]
+    Cancelled,
 }
 
 #[tool_definition(version = "1.0.0")]
@@ -368,7 +370,7 @@ mod expected_typed_input {
 
     #[tool_definition(version = "1.0.0")]
     pub trait TypedInputStream {
-        async fn consume(&self, input: AgentStream<Item>) -> Vec<Evidence>;
+        async fn consume(&self, input: AgentStream<Item>) -> Result<Vec<Evidence>, StreamingError>;
     }
 }
 
@@ -378,7 +380,7 @@ mod presented_typed_input {
 
     #[tool_definition(version = "1.0.0")]
     pub trait TypedInputStream {
-        async fn consume(&self, input: AgentStream<Item>) -> Vec<Evidence>;
+        async fn consume(&self, input: AgentStream<Item>) -> Result<Vec<Evidence>, StreamingError>;
     }
 }
 
@@ -400,7 +402,7 @@ impl
         &self,
         underlying: &expected_typed_input::TypedInputStreamUnderlying,
         input: AgentStream<presented_typed_input::Item>,
-    ) -> Result<Vec<presented_typed_input::Evidence>, ToolInvokeError<Infallible>> {
+    ) -> Result<Vec<presented_typed_input::Evidence>, ToolInvokeError<StreamingError>> {
         underlying.consume(input).await
     }
 }
@@ -607,9 +609,9 @@ async fn human_approval(
         HumanApprovalState::Denied => Err(ToolInvokeError::Denied(
             "human approval was denied".to_string(),
         )),
-        HumanApprovalState::Cancelled | HumanApprovalState::Abandoned => {
-            Err(ToolInvokeError::Cancelled)
-        }
+        HumanApprovalState::Cancelled | HumanApprovalState::Abandoned => Err(
+            ToolInvokeError::Denied("human approval was cancelled or abandoned".to_string()),
+        ),
     }
 }
 

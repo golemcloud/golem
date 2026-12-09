@@ -28,6 +28,32 @@ use test_r::test;
 
 struct Reader(Option<OplogEntry>);
 
+#[test]
+async fn only_sanitized_awaited_rpc_facts_can_be_copied() {
+    let id = test_invocation_id("fork-protocol".into());
+    for record in [
+        AwaitedRpcRecord::Forked { invocation_id: id },
+        AwaitedRpcRecord::Disposition {
+            invocation_id: id,
+            reservation_index: OplogIndex::INITIAL,
+            disposition: golem_common::model::oplog::DroppedRpcCancelDisposition::Fenced,
+        },
+    ] {
+        let sanitized = matches!(record, AwaitedRpcRecord::Forked { .. });
+        let mut entry = OplogEntry::awaited_rpc(OplogPayload::Inline(Box::new(record)));
+        let result = copy_entry_payloads(
+            &mut entry,
+            OplogIndex::INITIAL,
+            &Reader(None),
+            |_, _| -> std::future::Ready<Result<RawOplogPayload, String>> {
+                panic!("protocol authority must never be copied")
+            },
+        )
+        .await;
+        assert_eq!(result.is_ok(), sanitized);
+    }
+}
+
 #[async_trait::async_trait]
 impl InvocationResultReader for Reader {
     async fn read(&self, _: OplogIndex) -> anyhow::Result<OplogEntry> {
@@ -166,6 +192,33 @@ async fn inline_and_absent_payloads_do_not_touch_blob_storage() {
     )
     .await
     .unwrap();
+}
+
+#[test]
+async fn a_fork_keeps_the_cancelled_terminal_without_outbound_authority() {
+    let mut entry = OplogEntry::Cancelled {
+        timestamp: golem_common::model::Timestamp::now_utc(),
+        start_index: OplogIndex::from_u64(7),
+        partial: None,
+        span_finished: None,
+        awaited_rpc_binding: Some(OplogIndex::from_u64(8)),
+    };
+    copy_entry_payloads(
+        &mut entry,
+        OplogIndex::from_u64(9),
+        &Reader(None),
+        |_, _| -> std::future::Ready<Result<RawOplogPayload, String>> {
+            panic!("absent partial payload must not be copied")
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(entry, OplogEntry::Cancelled {
+        start_index,
+        awaited_rpc_binding: None,
+        partial: None,
+        ..
+    } if start_index == OplogIndex::from_u64(7)));
 }
 
 #[test]

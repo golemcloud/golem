@@ -3491,10 +3491,12 @@ paths:
       - Invocation
       summary: Cancel an invocation
       description: |-
-        A `pending` or `scheduled` invocation becomes `cancelled` at once and never runs. A
-        terminal invocation keeps its state. Both answer `200` with the invocation's state.
-        Cancelling an invocation that already started is not supported yet and answers `409`
-        with the code `CANNOT_CANCEL_RUNNING_INVOCATION`.
+        A `pending` or `scheduled` invocation becomes `cancelled` at once and never runs, and
+        the answer is `200`. A started invocation records a cancel request, which its code
+        observes through `invocation-context`; the answer is `202` with `cancelRequested` set,
+        and the invocation ends when its code returns. A request after the invocation's result
+        still reaches its background work. A terminal invocation keeps its state, and the answer
+        is `200`.
       operationId: cancel_invocation
       parameters:
       - in: path
@@ -3516,7 +3518,13 @@ paths:
         style: simple
       responses:
         '200':
-          description: ''
+          description: 'The invocation is terminal: it was withdrawn, or it had already ended.'
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/InvocationSummary'
+        '202':
+          description: 'The invocation has started and is not terminal: a cancel request is recorded.'
           content:
             application/json; charset=utf-8:
               schema:
@@ -22088,12 +22096,19 @@ components:
         changedAt:
           type: string
           format: date-time
+        cancelRequested:
+          description: |-
+            Whether a recorded cancel request is in effect: from the request until the invocation
+            and its background work end. A request is a flag, never a state: the invocation keeps
+            running until its code observes the request and returns.
+          type: boolean
       required:
       - invocationId
       - agentId
       - environmentId
       - state
       - changedAt
+      - cancelRequested
     InvocationToolResult:
       title: InvocationToolResult
       type: object
@@ -23581,6 +23596,9 @@ components:
           CompletionDiscarded: '#/components/schemas/PublicOplogEntry_r#CompletionDiscardedParams'
           CompletionDelivered: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
           FilesystemOrderingPoint: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
+          InvocationCancelRequested: '#/components/schemas/PublicOplogEntry_r#InvocationCancelRequestedParams'
+          AwaitedRpc: '#/components/schemas/PublicOplogEntry_r#AwaitedRpcParams'
+          InvocationCancelDelivered: '#/components/schemas/PublicOplogEntry_r#InvocationCancelDeliveredParams'
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
           SecretStandInCreated: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
@@ -23646,6 +23664,9 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDiscardedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#InvocationCancelRequestedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#AwaitedRpcParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#InvocationCancelDeliveredParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
@@ -23772,6 +23793,18 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#AgentInvocationStartedParams'
+    PublicOplogEntry_r#AwaitedRpcParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: AwaitedRpc
+            type: string
+            enum:
+            - AwaitedRpc
+        required:
+        - type
+      - $ref: '#/components/schemas/r#AwaitedRpcParams'
     PublicOplogEntry_r#BeginRemoteTransactionParams:
       allOf:
       - type: object
@@ -24108,6 +24141,30 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#InterruptedParams'
+    PublicOplogEntry_r#InvocationCancelDeliveredParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: InvocationCancelDelivered
+            type: string
+            enum:
+            - InvocationCancelDelivered
+        required:
+        - type
+      - $ref: '#/components/schemas/r#InvocationCancelDeliveredParams'
+    PublicOplogEntry_r#InvocationCancelRequestedParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: InvocationCancelRequested
+            type: string
+            enum:
+            - InvocationCancelRequested
+        required:
+        - type
+      - $ref: '#/components/schemas/r#InvocationCancelRequestedParams'
     PublicOplogEntry_r#LogParams:
       allOf:
       - type: object
@@ -27927,6 +27984,22 @@ components:
       - timestamp
       - invocation
       - walletPin
+    r#AwaitedRpcParams:
+      title: r#AwaitedRpcParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+        recordKind:
+          type: string
+      required:
+      - timestamp
+      - invocationId
+      - recordKind
     r#BeginRemoteTransactionParams:
       title: r#BeginRemoteTransactionParams
       type: object
@@ -28485,6 +28558,35 @@ components:
           format: date-time
       required:
       - timestamp
+    r#InvocationCancelDeliveredParams:
+      title: r#InvocationCancelDeliveredParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+      required:
+      - timestamp
+      - invocationId
+    r#InvocationCancelRequestedParams:
+      title: r#InvocationCancelRequestedParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+        entityParentStartIndex:
+          type: integer
+          format: uint64
+      required:
+      - timestamp
+      - invocationId
     r#LogParams:
       title: r#LogParams
       type: object

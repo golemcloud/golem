@@ -595,11 +595,13 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 start_index,
                 partial,
                 span_finished,
+                awaited_rpc_binding,
                 ..
             } => Entry::Cancelled(RawCancelledParameters {
                 start_index: start_index.as_u64(),
                 partial: partial.map(oplog_payload_to_proto).transpose()?,
                 span_finished: span_finished.map(raw_span_finished_to_proto),
+                awaited_rpc_binding: awaited_rpc_binding.map(|index| index.as_u64()),
             }),
             OplogEntry::CompletionDiscarded { start_index, .. } => {
                 Entry::CompletionDiscarded(RawCompletionDiscardedParameters {
@@ -880,6 +882,20 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 }),
                 restored_revision: restored_revision.into(),
             }),
+            OplogEntry::InvocationCancelRequested { invocation_id, .. } => {
+                Entry::InvocationCancelRequested(
+                    golem_api_grpc::proto::golem::worker::RawInvocationCancelRequestedParameters {
+                        invocation_id: Some(invocation_id.into()),
+                    },
+                )
+            }
+            OplogEntry::InvocationCancelDelivered { invocation_id, .. } => {
+                Entry::InvocationCancelDelivered(
+                    golem_api_grpc::proto::golem::worker::RawInvocationCancelDeliveredParameters {
+                        invocation_id: Some(invocation_id.into()),
+                    },
+                )
+            }
             OplogEntry::CancelPendingInvocation { invocation_id, .. } => {
                 Entry::CancelPendingInvocation(RawCancelPendingInvocationParameters {
                     invocation_id: Some(invocation_id.into()),
@@ -1197,6 +1213,11 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 record: Some(oplog_payload_to_proto(record)?),
                 summary: summary.map(Into::into),
             }),
+            OplogEntry::AwaitedRpc { record, .. } => Entry::AwaitedRpc(
+                golem_api_grpc::proto::golem::worker::RawAwaitedRpcParameters {
+                    record: Some(oplog_payload_to_proto(record)?),
+                },
+            ),
         };
 
         Ok(golem_api_grpc::proto::golem::worker::RawOplogEntry {
@@ -1339,6 +1360,9 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                     timestamp,
                     start_index: crate::base_model::OplogIndex::from_u64(p.start_index),
                     partial,
+                    awaited_rpc_binding: p
+                        .awaited_rpc_binding
+                        .map(crate::base_model::OplogIndex::from_u64),
                     span_finished: p
                         .span_finished
                         .map(raw_span_finished_from_proto)
@@ -1715,6 +1739,16 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 timestamp,
                 filesystem_snapshot: p.filesystem_snapshot.parse()?,
             }),
+            Entry::InvocationCancelRequested(p) => Ok(OplogEntry::InvocationCancelRequested {
+                timestamp,
+                invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
+                entity_parent_start_index,
+            }),
+            Entry::InvocationCancelDelivered(p) => Ok(OplogEntry::InvocationCancelDelivered {
+                timestamp,
+                invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
+                entity_parent_start_index,
+            }),
             Entry::SpanClosed(p) => Ok(OplogEntry::SpanClosed {
                 timestamp,
                 entity_parent_start_index,
@@ -1934,6 +1968,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 entity_parent_start_index,
                 summary: p.summary.map(TryInto::try_into).transpose()?,
                 record: oplog_payload_from_proto(p.record.ok_or("Missing record")?)?,
+            }),
+            Entry::AwaitedRpc(p) => Ok(OplogEntry::AwaitedRpc {
+                timestamp,
+                record: oplog_payload_from_proto(p.record.ok_or("Missing awaited RPC record")?)?,
             }),
         }
     }

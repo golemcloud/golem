@@ -17,8 +17,8 @@ use anyhow::anyhow;
 use golem_api_grpc::proto::golem::worker::v1::worker_service_client::WorkerServiceClient;
 use golem_api_grpc::proto::golem::worker::v1::{InvokeAgentRequest, invoke_agent_response};
 use golem_client::api::{
-    AgentClient, AgentError, InvocationClient, InvocationClientLive, InvocationError,
-    RegistryServiceClient,
+    AgentClient, AgentError, InvocationCancelInvocationError, InvocationClient,
+    InvocationClientLive, InvocationListInvocationsError, RegistryServiceClient,
 };
 use golem_client::model::{
     AgentInvocationMode, AgentInvocationRequest, InvocationKind, InvocationOutcome, InvocationPage,
@@ -110,7 +110,7 @@ async fn list_invocations(
     environment_id: &Uuid,
     agent: &Uuid,
     query: ListQuery<'_>,
-) -> Result<InvocationPage, golem_client::Error<InvocationError>> {
+) -> Result<InvocationPage, golem_client::Error<InvocationListInvocationsError>> {
     client
         .list_invocations(
             environment_id,
@@ -925,7 +925,7 @@ async fn check_cancel_of_awaited_call(seeded: &SeededInvocations) -> anyhow::Res
 }
 
 /// Cancelling a pending invocation makes it cancelled, and cancelling it again keeps the state.
-/// A completed invocation stays completed, and a started invocation cannot be cancelled yet.
+/// A completed invocation stays completed, and a started invocation records a cancel request.
 async fn check_cancel_states(seeded: &SeededInvocations) -> anyhow::Result<()> {
     let (client, env_id) = (&seeded.client, &seeded.env_id());
     let cancelled = client
@@ -947,21 +947,39 @@ async fn check_cancel_states(seeded: &SeededInvocations) -> anyhow::Result<()> {
             .state,
         InvocationState::Cancelled
     );
-    assert_eq!(
-        client
-            .cancel_invocation(env_id, &seeded.completed.invocation_id)
-            .await?
-            .state,
-        InvocationState::Completed
-    );
+    let after_completion = client
+        .cancel_invocation(env_id, &seeded.completed.invocation_id)
+        .await?;
+    assert_eq!(after_completion.state, InvocationState::Completed);
+    assert!(!after_completion.cancel_requested);
 
-    assert_api_error(
-        &client
+    // A started invocation records a cancel request and answers `202`. It keeps its state: a
+    // request is a flag, and the waiting method, which ignores it, completes later.
+    for _ in 0..2 {
+        match client
             .cancel_invocation(env_id, &seeded.waiting.invocation_id)
-            .await,
-        409,
-        error_code::CANNOT_CANCEL_RUNNING_INVOCATION,
-    );
+            .await
+        {
+            Err(golem_client::Error::Item(InvocationCancelInvocationError::Error202(
+                requested,
+            ))) => {
+                assert!(
+                    matches!(
+                        requested.state,
+                        InvocationState::Running | InvocationState::Waiting
+                    ),
+                    "{requested:?}"
+                );
+                assert!(requested.cancel_requested);
+            }
+            other => anyhow::bail!("expected 202 with the requested invocation, got {other:?}"),
+        }
+    }
+    let requested = client
+        .get_invocation(env_id, &seeded.waiting.invocation_id, None)
+        .await?
+        .summary;
+    assert!(requested.cancel_requested);
     Ok(())
 }
 

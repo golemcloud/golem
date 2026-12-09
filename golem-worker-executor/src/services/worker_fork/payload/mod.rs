@@ -15,8 +15,8 @@
 use crate::services::oplog::{InvocationResultReader, read_invocation_returned};
 use desert_rust::BinaryCodec;
 use golem_common::model::oplog::{
-    FinishedResult, OplogEntry, OplogIndex, OplogPayload, PayloadId, RawOplogPayload,
-    UpdateDescription,
+    AwaitedRpcRecord, FinishedResult, OplogEntry, OplogIndex, OplogPayload, PayloadId,
+    RawOplogPayload, UpdateDescription,
 };
 use std::fmt::Debug;
 use std::future::Future;
@@ -44,11 +44,18 @@ where
                 copy_payload(payload, &mut copy).await?;
             }
         }
-        OplogEntry::End { response, .. }
-        | OplogEntry::Cancelled {
-            partial: response, ..
-        } => {
+        OplogEntry::End { response, .. } => {
             if let Some(payload) = response {
+                copy_payload(payload, &mut copy).await?;
+            }
+        }
+        OplogEntry::Cancelled {
+            partial,
+            awaited_rpc_binding,
+            ..
+        } => {
+            *awaited_rpc_binding = None;
+            if let Some(payload) = partial {
                 copy_payload(payload, &mut copy).await?;
             }
         }
@@ -74,6 +81,12 @@ where
         OplogEntry::StreamItems { record, .. } => copy_payload(record, &mut copy).await?,
         OplogEntry::StreamTerminal { record, .. } => copy_payload(record, &mut copy).await?,
         OplogEntry::StreamSession { record, .. } => copy_payload(record, &mut copy).await?,
+        OplogEntry::AwaitedRpc { record, .. } => {
+            if !matches!(record, OplogPayload::Inline(record) if matches!(record.as_ref(), AwaitedRpcRecord::Forked { .. }))
+            {
+                return Err("Cannot fork history containing awaited RPC protection".into());
+            }
+        }
         // Keep exhaustive so additions to the oplog require an ownership audit.
         OplogEntry::Create { .. }
         | OplogEntry::AgentInvocationFailed { .. }
@@ -123,6 +136,8 @@ where
         | OplogEntry::CompletionDiscarded { .. }
         | OplogEntry::CompletionDelivered { .. }
         | OplogEntry::FilesystemOrderingPoint { .. }
+        | OplogEntry::InvocationCancelRequested { .. }
+        | OplogEntry::InvocationCancelDelivered { .. }
         | OplogEntry::ToolAttachmentControl { .. }
         | OplogEntry::SnapshotConfirmed { .. }
         | OplogEntry::SecretStandInCreated { .. }

@@ -602,6 +602,12 @@ object OplogApi {
     final case class RpcWaitersWoken(ts: ContextApi.DateTime, invocationId: UUID) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
+    final case class InvocationCancelRequested(ts: ContextApi.DateTime, invocationId: UUID) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
+    final case class InvocationCancelDelivered(ts: ContextApi.DateTime, invocationId: UUID) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class OplogProcessorCheckpoint(params: OplogProcessorCheckpointParameters) extends OplogEntry {
       def timestamp: ContextApi.DateTime = params.timestamp
     }
@@ -770,6 +776,12 @@ object OplogApi {
         case "rpc-waiters-woken" =>
           val ww = v.asInstanceOf[JsRpcWaitersWokenParameters]
           RpcWaitersWoken(ts = parseDateTime(ww.timestamp), invocationId = JsUuid.toUuid(ww.invocationId))
+        case "invocation-cancel-requested" =>
+          val ic = v.asInstanceOf[JsInvocationCancelParameters]
+          InvocationCancelRequested(ts = parseDateTime(ic.timestamp), invocationId = JsUuid.toUuid(ic.invocationId))
+        case "invocation-cancel-delivered" =>
+          val ic = v.asInstanceOf[JsInvocationCancelParameters]
+          InvocationCancelDelivered(ts = parseDateTime(ic.timestamp), invocationId = JsUuid.toUuid(ic.invocationId))
         case "oplog-processor-checkpoint" =>
           val cp = v.asInstanceOf[JsOplogProcessorCheckpointParameters]
           OplogProcessorCheckpoint(

@@ -718,6 +718,13 @@ impl InjectedAppendFailure {
     }
 }
 
+#[derive(Debug)]
+struct ReadBarrier {
+    start: u64,
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
 /// `IndexedStorage` decorator counting read-type operations, used to prove at
 /// the storage level that fresh oplog construction performs no reads before
 /// its first append.
@@ -725,6 +732,7 @@ impl InjectedAppendFailure {
 pub(crate) struct ReadCountingIndexedStorage {
     inner: InMemoryIndexedStorage,
     reads: AtomicUsize,
+    read_barrier: StdMutex<Option<ReadBarrier>>,
     discard_compressed_appends: bool,
     read_error: RwLock<Option<IndexedStorageError>>,
     read_failures: StdMutex<VecDeque<IndexedStorageError>>,
@@ -754,6 +762,17 @@ pub(crate) struct ReadCountingIndexedStorage {
 impl ReadCountingIndexedStorage {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn pause_read_at(&self, start: u64) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, reached) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        *self.read_barrier.lock().unwrap() = Some(ReadBarrier {
+            start,
+            entered,
+            release: proceed,
+        });
+        (reached, release)
     }
 
     fn discarding_compressed_appends() -> Self {
@@ -1190,7 +1209,8 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         {
             return Ok(Vec::new());
         }
-        self.inner
+        let result = self
+            .inner
             .read(
                 svc_name,
                 api_name,
@@ -1200,7 +1220,23 @@ impl IndexedStorage for ReadCountingIndexedStorage {
                 start_id,
                 end_id,
             )
-            .await
+            .await;
+        let barrier = {
+            let mut barrier = self.read_barrier.lock().unwrap();
+            if barrier
+                .as_ref()
+                .is_some_and(|barrier| barrier.start == start_id)
+            {
+                barrier.take()
+            } else {
+                None
+            }
+        };
+        if let Some(barrier) = barrier {
+            let _ = barrier.entered.send(());
+            let _ = barrier.release.await;
+        }
+        result
     }
 
     async fn first(
@@ -1324,6 +1360,13 @@ impl IndexedStorage for ReadCountingIndexedStorage {
     }
 }
 
+#[derive(Debug)]
+struct PausedBlobRead {
+    namespace: Option<BlobStorageNamespace>,
+    started: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
 /// `BlobStorage` decorator counting read-type operations and optionally failing a raw write.
 #[derive(Debug)]
 pub(crate) struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
@@ -1340,12 +1383,7 @@ pub(crate) struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
-    pause_read: std::sync::Mutex<
-        Option<(
-            tokio::sync::oneshot::Sender<()>,
-            tokio::sync::oneshot::Receiver<()>,
-        )>,
-    >,
+    pause_read: std::sync::Mutex<Option<PausedBlobRead>>,
 }
 
 impl ReadCountingBlobStorage {
@@ -1408,9 +1446,23 @@ impl<B> ReadCountingBlobStorage<B> {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        self.pause_next_read_in(None)
+    }
+
+    pub(crate) fn pause_next_read_in(
+        &self,
+        namespace: Option<BlobStorageNamespace>,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        *self.pause_read.lock().unwrap() = Some((started_tx, release_rx));
+        *self.pause_read.lock().unwrap() = Some(PausedBlobRead {
+            namespace,
+            started: started_tx,
+            release: release_rx,
+        });
         (started_rx, release_tx)
     }
 
@@ -1459,10 +1511,22 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         path: &NormalizedBlobPath<'_>,
     ) -> Result<Option<Vec<u8>>, anyhow::Error> {
         self.count_read();
-        let pause = self.pause_read.lock().unwrap().take();
-        if let Some((started, release)) = pause {
-            let _ = started.send(());
-            let _ = release.await;
+        let pause = {
+            let mut pause = self.pause_read.lock().unwrap();
+            if pause.as_ref().is_some_and(|selected| {
+                selected
+                    .namespace
+                    .as_ref()
+                    .is_none_or(|selected| selected == &namespace)
+            }) {
+                pause.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            let _ = pause.started.send(());
+            let _ = pause.release.await;
         }
         self.inner
             .get_raw_at(target_label, op_label, namespace, path)
@@ -1629,6 +1693,178 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         self.inner
             .exists_at(target_label, op_label, namespace, path)
             .await
+    }
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn ephemeral_atomic_cancellation_batches_never_leave_a_partial_archive_prefix(
+    _tracing: &Tracing,
+) {
+    use golem_common::model::oplog::{AwaitedRpcRecord, DroppedRpcCancelDisposition};
+
+    for blob_archive in [false, true] {
+        for (prefix, withdrawn) in [(4095, false), (0, true)] {
+            for fail_batch in [false, true] {
+                let indexed = Arc::new(ReadCountingIndexedStorage::new());
+                let blob = Arc::new(InMemoryBlobStorage::new());
+                let retry = RetryConfig {
+                    max_attempts: 1,
+                    ..Default::default()
+                };
+                let threshold = if withdrawn { 0 } else { 8192 };
+                let primary = Arc::new(
+                    PrimaryOplogService::new(
+                        indexed.clone(),
+                        blob.clone(),
+                        1,
+                        threshold,
+                        1024,
+                        32,
+                        retry.clone(),
+                    )
+                    .await,
+                );
+                let lower: Arc<dyn OplogArchiveService> = if blob_archive {
+                    Arc::new(BlobOplogArchiveService::new(
+                        blob,
+                        indexed.clone(),
+                        1,
+                        retry,
+                    ))
+                } else {
+                    Arc::new(CompressedOplogArchiveService::new(
+                        indexed.clone(),
+                        1,
+                        retry,
+                    ))
+                };
+                let service =
+                    MultiLayerOplogService::new(primary, nev![lower], u64::MAX, threshold);
+                let environment = EnvironmentId::new();
+                let account = AccountId::new();
+                let agent = AgentId::from_parts(7, 1);
+                let owned = OwnedAgentId::new(environment, &agent);
+                let mut metadata = make_agent_metadata(agent, account, environment);
+                metadata.agent_mode = AgentMode::Ephemeral;
+                let constructor =
+                    golem_common::model::InvocationId::constructor(metadata.fingerprint);
+                let id = golem_common::model::InvocationId(Uuid::new_v4());
+                let oplog = service
+                    .create_fresh(
+                        &mut service.lock_lifecycle(&agent).await,
+                        &owned,
+                        AgentMode::Ephemeral,
+                        create_test_entry(
+                            agent,
+                            AgentMode::Ephemeral,
+                            ComponentRevision::INITIAL,
+                            environment,
+                            account,
+                            metadata.fingerprint.0,
+                        ),
+                        metadata,
+                        default_last_known_status(),
+                        default_execution_status(AgentMode::Ephemeral),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                for _ in 0..prefix {
+                    oplog
+                        .add(OplogEntry::GrowMemory {
+                            timestamp: Timestamp::now_utc(),
+                            delta: 17,
+                        })
+                        .await
+                        .unwrap();
+                }
+                let before = oplog.current_oplog_index().await;
+                let mut entries = Vec::new();
+                if withdrawn {
+                    entries.push(OplogEntry::cancel_pending_invocation(constructor));
+                    entries.push(OplogEntry::cancel_pending_invocation(id));
+                } else {
+                    entries.push(OplogEntry::invocation_cancel_requested(id, None));
+                }
+                entries.push(OplogEntry::awaited_rpc(OplogPayload::Inline(Box::new(
+                    AwaitedRpcRecord::Disposition {
+                        invocation_id: id,
+                        reservation_index: OplogIndex::INITIAL,
+                        disposition: if withdrawn {
+                            DroppedRpcCancelDisposition::Withdrawn
+                        } else {
+                            DroppedRpcCancelDisposition::Requested
+                        },
+                    },
+                ))));
+                if fail_batch {
+                    if prefix != 0 {
+                        indexed.inject_append_failure(InjectedAppendFailure::None);
+                    }
+                    indexed.inject_append_failure(InjectedAppendFailure::PermanentBeforeWrite);
+                }
+                let appended = oplog.add_atomic_batch(entries.clone()).await;
+                if fail_batch {
+                    assert!(appended.is_err());
+                    assert_eq!(
+                        service
+                            .get_last_index(&owned, AgentMode::Ephemeral)
+                            .await
+                            .unwrap(),
+                        before
+                    );
+                } else {
+                    let appended = appended.unwrap();
+                    assert_eq!(appended.len(), entries.len());
+                    oplog.commit(CommitLevel::Always).await.unwrap();
+                    let persisted = service
+                        .read_exact(
+                            &owned,
+                            AgentMode::Ephemeral,
+                            before.next(),
+                            entries.len() as u64,
+                        )
+                        .await
+                        .unwrap();
+                    let persisted = persisted.into_values().collect::<Vec<_>>();
+                    assert_eq!(persisted.len(), entries.len());
+                    for (stored, expected) in persisted.iter().zip(&entries) {
+                        match (stored, expected) {
+                            (
+                                OplogEntry::InvocationCancelRequested { invocation_id, .. },
+                                OplogEntry::InvocationCancelRequested {
+                                    invocation_id: expected,
+                                    ..
+                                },
+                            )
+                            | (
+                                OplogEntry::CancelPendingInvocation { invocation_id, .. },
+                                OplogEntry::CancelPendingInvocation {
+                                    invocation_id: expected,
+                                    ..
+                                },
+                            ) => assert_eq!(invocation_id, expected),
+                            (
+                                OplogEntry::AwaitedRpc { record, .. },
+                                OplogEntry::AwaitedRpc {
+                                    record: OplogPayload::Inline(expected),
+                                    ..
+                                },
+                            ) => {
+                                let decoded = service
+                                    .download_payload(&owned, AgentMode::Ephemeral, record.clone())
+                                    .await
+                                    .unwrap();
+                                assert_eq!(&decoded, expected.as_ref());
+                            }
+                            _ => panic!("unexpected persisted cancellation entry: {stored:?}"),
+                        }
+                    }
+                }
+                let _ = oplog.stop_and_wait().await;
+            }
+        }
     }
 }
 
@@ -9529,14 +9765,14 @@ async fn public_oplog_pages_report_a_gap_and_an_unavailable_archive_as_runtime_e
         (gapped.service.clone(), "missing oplog entries"),
         (Arc::new(unavailable), "archive outage"),
     ];
-    let read = |service| {
+    let read = |service, owner: OwnedAgentId, component_id| async move {
         get_public_oplog_page(
             Arc::new(UnusedComponentService),
             service,
-            &gapped.owned_agent_id,
+            &owner,
             AgentMode::Durable,
             OplogRetention::FULL,
-            gapped.component_id,
+            component_id,
             OwnerKind::ComponentAgent,
             None,
             ComponentRevision::INITIAL,
@@ -9548,21 +9784,38 @@ async fn public_oplog_pages_report_a_gap_and_an_unavailable_archive_as_runtime_e
             },
             ClaimVisibility::Hidden,
         )
+        .await
     };
     for (service, detail) in cases {
-        let error = read(service).await.err().unwrap();
+        let error = read(service, gapped.owned_agent_id.clone(), gapped.component_id)
+            .await
+            .err()
+            .unwrap();
         let decoded = WorkerExecutorError::try_from(WorkerExecutionError::from(error)).unwrap();
         assert!(
             matches!(decoded, WorkerExecutorError::Runtime { details } if details.contains(detail))
         );
     }
 
-    // The page still uses the old start, but the service reads the new one.
-    gapped.advance(3).await;
-    let error = read(gapped.service.clone()).await.err().unwrap();
+    // Expiry requires a readable incarnation; the missing Create above is corruption even
+    // when a retention record exists. The page uses the old start on an intact oplog instead.
+    let expired = RetainedOplog::new().await;
+    expired.with_jumps(3).await;
+    expired.advance(3).await;
+    let error = read(
+        expired.service.clone(),
+        expired.owned_agent_id.clone(),
+        expired.component_id,
+    )
+    .await
+    .err()
+    .unwrap();
     assert_eq!(
         WorkerExecutorError::try_from(WorkerExecutionError::from(error)).unwrap(),
-        WorkerExecutorError::oplog_expired(gapped.owned_agent_id.agent_id, OplogIndex::from_u64(3)),
+        WorkerExecutorError::oplog_expired(
+            expired.owned_agent_id.agent_id,
+            OplogIndex::from_u64(3)
+        ),
     );
 }
 
@@ -9773,7 +10026,14 @@ async fn retained_length_keeps_an_unavailable_archive_tail_transient(_tracing: &
     let (_, owner, mut metadata) = archive_open_agent("retained-archive-tail-outage");
     let mode = AgentMode::Ephemeral;
     metadata.agent_mode = mode;
-    store_retention_fixture(kv.as_ref(), &owner, mode, OplogIndex::from_u64(2)).await;
+    store_retention_fixture(
+        kv.as_ref(),
+        &owner,
+        mode,
+        metadata.fingerprint,
+        OplogIndex::from_u64(2),
+    )
+    .await;
     let mut lifecycle = service.lock_lifecycle(&owner.agent_id).await;
     let oplog = service
         .open(

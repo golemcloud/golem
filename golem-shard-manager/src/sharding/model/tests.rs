@@ -55,6 +55,20 @@ fn shard_state_with(number_of_shards: usize, executors: &[(u128, u8, &[i64])]) -
 }
 
 #[test]
+fn live_shard_epoch_ignores_expired_and_unassigned_leases() {
+    let mut state = shard_state_with(2, &[(1, 1, &[0]), (2, 2, &[])]);
+    let expires_at = state.executor_leases[&executor(1)].expires_at;
+
+    assert_eq!(state.live_shard_epoch(shard(0), t0()), Some(ShardEpoch(0)));
+    assert_eq!(state.live_shard_epoch(shard(1), t0()), None);
+    assert_eq!(state.live_shard_epoch(shard(0), expires_at), None);
+    state.assign_shard(executor(2), shard(0));
+    assert_eq!(state.live_shard_epoch(shard(0), t0()), Some(ShardEpoch(1)));
+    state.unassign_shard(executor(2), shard(0));
+    assert_eq!(state.live_shard_epoch(shard(0), t0()), None);
+}
+
+#[test]
 fn deliveries_count_all_executor_leases_after_join_and_leave() {
     let mut state = shard_state_with(2, &[(1, 1, &[0]), (2, 2, &[1])]);
     let check = |state: &ShardLeaseState, expected| {

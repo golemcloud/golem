@@ -1846,10 +1846,10 @@
     },
     "invocation.cancel": {
       "type": "object",
-      "description": "The invocation after `golem invocation cancel`: its state is `cancelled` when the cancel took effect, or the state that kept it from being cancelled.",
+      "description": "The invocation after `golem invocation cancel`, or after it ended with `--await`: its state is `cancelled` when a pending or scheduled invocation was withdrawn. A started invocation keeps its state and has `cancelRequested` set until it and its background work end.",
       "x-golem-output-mode": "single",
       "x-golem-command": "invocation cancel",
-      "required": ["$type", "invocationId", "agentId", "environmentId", "state", "kind", "operation", "acceptedAt", "changedAt"],
+      "required": ["$type", "invocationId", "agentId", "environmentId", "state", "kind", "operation", "acceptedAt", "changedAt", "cancelRequested"],
       "properties": {
         "$type": { "const": "invocation.cancel" },
         "invocationId": { "type": "string" },
@@ -1859,7 +1859,8 @@
         "kind": { "oneOf": [{ "$ref": "#/definitions/InvocationKind" }, { "type": "null" }] },
         "operation": { "type": ["string", "null"] },
         "acceptedAt": { "type": ["string", "null"] },
-        "changedAt": { "type": "string" }
+        "changedAt": { "type": "string" },
+        "cancelRequested": { "type": "boolean" }
       },
       "additionalProperties": false
     },
@@ -7925,6 +7926,8 @@
         { "$ref": "#/definitions/PublicOplogEntryAgentInvocationFailed" },
         { "$ref": "#/definitions/PublicOplogEntryAgentInvocationSettled" },
         { "$ref": "#/definitions/PublicOplogEntryFilesystemOrderingPoint" },
+        { "$ref": "#/definitions/PublicOplogEntryInvocationCancelRequested" },
+        { "$ref": "#/definitions/PublicOplogEntryInvocationCancelDelivered" },
         { "$ref": "#/definitions/PublicOplogEntrySuspend" },
         { "$ref": "#/definitions/PublicOplogEntryError" },
         { "$ref": "#/definitions/PublicOplogEntryRecoverySucceeded" },
@@ -8308,6 +8311,18 @@
       "type": "object",
       "required": ["type", "timestamp", "invocationId"],
       "properties": { "type": { "const": "CancelPendingInvocation" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryInvocationCancelRequested": {
+      "type": "object",
+      "required": ["type", "timestamp", "invocationId"],
+      "properties": { "type": { "const": "InvocationCancelRequested" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" }, "entityParentStartIndex": { "type": ["integer", "null"], "minimum": 0 } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryInvocationCancelDelivered": {
+      "type": "object",
+      "required": ["type", "timestamp", "invocationId"],
+      "properties": { "type": { "const": "InvocationCancelDelivered" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" } },
       "additionalProperties": false
     },
     "PublicOplogEntryBeginRemoteTransaction": {
@@ -10135,7 +10150,7 @@
     },
     "InvocationSummary": {
       "type": "object",
-      "required": ["invocationId", "agentId", "environmentId", "state", "kind", "operation", "acceptedAt", "changedAt"],
+      "required": ["invocationId", "agentId", "environmentId", "state", "kind", "operation", "acceptedAt", "changedAt", "cancelRequested"],
       "properties": {
         "invocationId": { "type": "string" },
         "agentId": { "$ref": "#/definitions/AgentId" },
@@ -10144,7 +10159,8 @@
         "kind": { "oneOf": [{ "$ref": "#/definitions/InvocationKind" }, { "type": "null" }] },
         "operation": { "type": ["string", "null"] },
         "acceptedAt": { "type": ["string", "null"] },
-        "changedAt": { "type": "string" }
+        "changedAt": { "type": "string" },
+        "cancelRequested": { "type": "boolean" }
       },
       "additionalProperties": false
     },

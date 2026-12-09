@@ -72,7 +72,7 @@ jobs:
       - uses: ./.github/actions/check-published-sdks
         with:
           prepare-binaries: 'true'
-          wasm-rquickjs-version: '0.5.7'
+          wasm-rquickjs-version: '41ffc5f51c6533601d53d1e17ccfad3ac85715f6'
           moonbit-version: '1.0.0-rc1+3c0520448'
       - uses: actions/upload-artifact@v4
         if: always()
@@ -96,7 +96,7 @@ jobs:
     env:
       CARGO_BUILD_JOBS: 20
       WASI_SDK_PATH: /opt/wasi-sdk
-      WASM_RQUICKJS_VERSION: '0.5.7'
+      WASM_RQUICKJS_VERSION: '41ffc5f51c6533601d53d1e17ccfad3ac85715f6'
     steps:
       - uses: actions/checkout@v5
         with:

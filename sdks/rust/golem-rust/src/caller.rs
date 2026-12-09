@@ -610,18 +610,26 @@ impl From<wit::Caller> for Caller {
 /// What the host tells an invocation about itself. Declare a parameter of this type in an agent
 /// constructor or method, a tool or a tool middleware to receive it. It is not part of the
 /// input schema and callers do not supply it.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct InvocationContext {
     caller: Caller,
+    signal: CancelSignal,
 }
+
+/// Two contexts are equal when their callers are.
+impl PartialEq for InvocationContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.caller == other.caller
+    }
+}
+
+impl Eq for InvocationContext {}
 
 impl InvocationContext {
     /// The context of the running invocation, read from the host.
     #[cfg(feature = "export_golem_agentic")]
     pub(crate) fn current() -> Self {
-        Self {
-            caller: crate::golem_agentic::golem::agent::invocation_context::caller().into(),
-        }
+        Self::from_caller(crate::golem_agentic::golem::agent::invocation_context::caller().into())
     }
 
     /// The context of an invocation that nobody is behind: an anonymous caller.
@@ -631,12 +639,177 @@ impl InvocationContext {
 
     /// The context of an invocation made by `caller`.
     pub fn from_caller(caller: Caller) -> Self {
-        Self { caller }
+        Self {
+            caller,
+            signal: CancelSignal::default(),
+        }
     }
 
     pub fn caller(&self) -> &Caller {
         &self.caller
     }
+
+    /// The cancel signal of the running invocation. Clones of the signal share what it saw.
+    pub fn signal(&self) -> CancelSignal {
+        self.signal.clone()
+    }
+}
+
+#[cfg(not(feature = "export_golem_agentic"))]
+use crate::bindings::golem::agent::invocation_context as invocation_context_host;
+#[cfg(feature = "export_golem_agentic")]
+use crate::golem_agentic::golem::agent::invocation_context as invocation_context_host;
+
+/// Tells the running invocation whether somebody asked to cancel it.
+///
+/// Cancellation is cooperative: a request never stops running code by itself. The invocation
+/// decides how to react. To end as `cancelled`, an agent method returns `Err(e)` from a
+/// `Result<T, E>` where `e` is [`Cancelled`] or an error that [`IsCancelled::is_cancelled`]
+/// identifies as one, typically with `ctx.signal().check()?`. A method with a plain return type
+/// cannot end as `cancelled`. Ending as `cancelled` without a recorded request makes the
+/// invocation fail instead.
+///
+/// The signal is per invocation: it never sees the requests of other invocations of the agent.
+/// A tool body observes only its own request, not the enclosing invocation's. Outside an
+/// invocation, no request is ever seen. Do not keep a
+/// signal, or the context it came from, beyond its invocation: it would answer for that
+/// invocation.
+#[derive(Clone, Debug, Default)]
+pub struct CancelSignal {
+    requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CancelSignal {
+    /// Whether a cancel request of the running invocation is recorded. A request is recorded
+    /// when it arrives, so a loop that never waits sees it too.
+    ///
+    /// Until it first answers `true`, each call asks the host, and each such question is a
+    /// durable read that the oplog records. Once it answered `true`, it answers `true` without
+    /// asking again.
+    pub fn is_requested(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.requested.load(Ordering::Relaxed) {
+            return true;
+        }
+        let requested = invocation_context_host::is_cancel_requested();
+        if requested {
+            self.requested.store(true, Ordering::Relaxed);
+        }
+        requested
+    }
+
+    /// `Err(Cancelled)` when [`Self::is_requested`] answers `true`.
+    pub fn check(&self) -> Result<(), Cancelled> {
+        if self.is_requested() {
+            Err(Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Resolves when the cancel request of the running invocation reaches the guest code: at the
+    /// first point after the request where all of the agent's guest code waits and no import
+    /// holds it. Other guest tasks of the agent that keep running delay it.
+    ///
+    /// It never resolves when no request arrives, outside an invocation,
+    /// or when the invocation settles before the request reaches it. Race it with the work it
+    /// should stop, for example with `futures::select`.
+    pub async fn cancelled(&self) -> Cancelled {
+        invocation_context_host::cancel_requested().await;
+        self.requested
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Cancelled
+    }
+}
+
+/// The error that ends an agent method as `cancelled`. Get one from [`CancelSignal::check`] or
+/// [`CancelSignal::cancelled`].
+///
+/// A method that returns `Result<T, Cancelled>` ends as `cancelled` when it returns
+/// `Err(Cancelled)`. A method with its own error type `E` implements `From<Cancelled>` for `E`,
+/// so that `?` converts, and [`IsCancelled`] for `E`, so that the SDK recognises the converted
+/// value.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    PartialEq,
+    Hash,
+    IntoSchema,
+    FromSchema,
+    IntoWire,
+    FromWire,
+    WireSchema,
+)]
+#[schema(named = "cancelled")]
+pub struct Cancelled;
+
+impl Display for Cancelled {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("the invocation was cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// Identifies the errors that mean the invocation was cancelled. When an agent method returns
+/// `Err(e)` and `e.is_cancelled()` is `true`, the invocation ends as `cancelled` instead of
+/// returning `e` to its caller.
+pub trait IsCancelled {
+    fn is_cancelled(&self) -> bool;
+}
+
+impl IsCancelled for Cancelled {
+    fn is_cancelled(&self) -> bool {
+        true
+    }
+}
+
+/// Lets the code that an agent method expands to ask whether the method's result is a
+/// cancellation. A result type whose error is not [`IsCancelled`], and a type that is not a
+/// `Result`, never is. An error that converts from [`Cancelled`] but is not [`IsCancelled`]
+/// ends the build, so that `?` on [`CancelSignal::check`] cannot silently complete the
+/// invocation.
+#[doc(hidden)]
+pub struct CancelProbe<'a, T>(pub &'a T);
+
+#[doc(hidden)]
+pub trait CancelledResult {
+    fn is_cancelled_result(self) -> bool;
+}
+
+impl<T, E: IsCancelled> CancelledResult for &&&CancelProbe<'_, Result<T, E>> {
+    fn is_cancelled_result(self) -> bool {
+        matches!(self.0, Err(error) if error.is_cancelled())
+    }
+}
+
+impl<T, E: From<Cancelled>> CancelledResult for &&CancelProbe<'_, Result<T, E>> {
+    #[inline]
+    fn is_cancelled_result(self) -> bool {
+        let () = MissingIsCancelled::<E>::REJECTED;
+        false
+    }
+}
+
+impl<T> CancelledResult for &CancelProbe<'_, T> {
+    fn is_cancelled_result(self) -> bool {
+        false
+    }
+}
+
+/// Referenced by the code that a method expands to when its error converts from [`Cancelled`]
+/// but is not [`IsCancelled`]: it ends the build with the message below.
+#[doc(hidden)]
+pub struct MissingIsCancelled<E>(std::marker::PhantomData<E>);
+
+impl<E> MissingIsCancelled<E> {
+    #[doc(hidden)]
+    pub const REJECTED: () = panic!(
+        "The error type of this invocation implements From<Cancelled> but not IsCancelled. Implement golem_rust::agentic::IsCancelled for it, so that a cancel request ends the invocation as cancelled."
+    );
 }
 
 /// Marks the types that are live values and never data: a [`Principal`], a [`Caller`] and a
@@ -735,3 +908,36 @@ macro_rules! reject_as_data {
 }
 
 reject_as_data!(Principal, Caller, TokenProvenance);
+
+#[cfg(test)]
+mod cancel_probe_tests {
+    use super::{CancelProbe, Cancelled, CancelledResult, IsCancelled};
+    use test_r::test;
+
+    enum OwnError {
+        Cancelled,
+        Other,
+    }
+
+    impl IsCancelled for OwnError {
+        fn is_cancelled(&self) -> bool {
+            matches!(self, Self::Cancelled)
+        }
+    }
+
+    #[test]
+    fn only_a_cancelled_error_is_a_cancelled_result() {
+        let cancelled: Result<u64, Cancelled> = Err(Cancelled);
+        let ok: Result<u64, Cancelled> = Ok(1);
+        let own_cancelled: Result<u64, OwnError> = Err(OwnError::Cancelled);
+        let own_other: Result<u64, OwnError> = Err(OwnError::Other);
+        let string_error: Result<u64, String> = Err("cancelled".to_string());
+        let plain: u64 = 1;
+        assert!((&&&CancelProbe(&cancelled)).is_cancelled_result());
+        assert!(!(&&&CancelProbe(&ok)).is_cancelled_result());
+        assert!((&&&CancelProbe(&own_cancelled)).is_cancelled_result());
+        assert!(!(&&&CancelProbe(&own_other)).is_cancelled_result());
+        assert!(!(&&&CancelProbe(&string_error)).is_cancelled_result());
+        assert!(!(&&&CancelProbe(&plain)).is_cancelled_result());
+    }
+}

@@ -34,6 +34,23 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     ) -> Result<AgentInvocationOutput, WorkerExecutorError> {
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
+        let awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof> = request
+            .awaited_rpc_proof
+            .map(TryInto::try_into)
+            .transpose()
+            .map_err(WorkerExecutorError::invalid_request)?;
+        if awaited_rpc_proof.is_some()
+            && (request.mode() != golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await
+                || request.external_tool.is_some()
+                || request.target_agent_id().is_none()
+                || request.constructor.is_some()
+                || request.expected_callee_fingerprint.is_none())
+        {
+            return Err(WorkerExecutorError::invalid_request(
+                "Awaited RPC proof requires an awaited existing-incarnation method dispatch",
+            ));
+        }
+
         if request.external_tool.is_some() {
             return self
                 .invoke_external_tool_internal(request, acceptance_committed, accepted, scope)
@@ -275,6 +292,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     caller,
                     scope_card,
                 };
+                let rpc_origin = super::request::capture_rpc_origin(request)?;
+                let invocation_admission = worker
+                    .begin_invocation_admission(
+                        &invocation,
+                        awaited_rpc_proof.as_ref(),
+                        rpc_origin.as_ref(),
+                    )
+                    .await?;
                 let retained_origin = if request.allow_streams
                     && request.origin_invocation.is_some()
                 {
@@ -320,26 +345,30 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         let streams = worker
                             .queued_method_session(ik, attached.epoch, attached.attempt_id)
                             .await?;
-                        let _ = acceptance_committed.send(());
-                        accepted
-                            .send(AcceptedInvocation {
-                                agent_id: final_agent_id,
-                                idempotency_key: ik,
-                                component_revision: None,
-                                durable_streams: Some(streams),
-                                prepared: None,
-                                durable_replayed: true,
-                                joined_origin_observer: true,
-                                queued: Some((
-                                    attached,
-                                    Box::pin(worker.clone().wait_method_session_ready(ik)),
-                                )),
+                        worker
+                            .publish_queued_origin_observer(invocation_admission, || {
+                                let _ = acceptance_committed.send(());
+                                accepted
+                                    .send(AcceptedInvocation {
+                                        agent_id: final_agent_id,
+                                        idempotency_key: ik,
+                                        component_revision: None,
+                                        durable_streams: Some(streams),
+                                        prepared: None,
+                                        durable_replayed: true,
+                                        joined_origin_observer: true,
+                                        queued: Some((
+                                            attached,
+                                            Box::pin(worker.clone().wait_method_session_ready(ik)),
+                                        )),
+                                    })
+                                    .map_err(|_| {
+                                        WorkerExecutorError::runtime(
+                                            "invocation session ended before observer acceptance",
+                                        )
+                                    })
                             })
-                            .map_err(|_| {
-                                WorkerExecutorError::runtime(
-                                    "invocation session ended before observer acceptance",
-                                )
-                            })?;
+                            .await?;
                         let mut output = worker.await_enqueued_invocation(ik).await?;
                         output.agent_id = Some(final_agent_id);
                         output.idempotency_key = Some(ik);
@@ -380,7 +409,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                             .live_stream_event_broadcast_capacity
                             .get(),
                     )?;
-                    let acceptance = worker.accept_durable_streaming_invocation(durable).await?;
+                    let acceptance = worker
+                        .accept_durable_streaming_invocation_admitted(
+                            durable,
+                            Some(invocation_admission),
+                        )
+                        .await?;
                     accepted
                         .send(AcceptedInvocation {
                             agent_id: final_agent_id,
@@ -460,10 +494,11 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     let replayed = worker.try_lookup_invocation_result(&ik).await?
                         != crate::model::LookupResult::New;
                     let (admission_tx, mut admission_rx) = tokio::sync::oneshot::channel();
-                    let invocation = worker.clone().invoke_and_await_with_attachment(
+                    let invocation = worker.clone().invoke_and_await_admitted(
                         invocation,
                         Some(admission_tx),
                         Some(attached.clone()),
+                        Some(invocation_admission),
                     );
                     tokio::pin!(invocation);
                     let completed = tokio::select! {
@@ -534,8 +569,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     }
                 } else {
                     let (admission_tx, admission_rx) = tokio::sync::oneshot::channel();
-                    let invocation =
-                        worker.invoke_and_await_with_notifier(invocation, Some(admission_tx));
+                    let invocation = worker.invoke_and_await_admitted(
+                        invocation,
+                        Some(admission_tx),
+                        None,
+                        Some(invocation_admission),
+                    );
                     crate::worker::await_scalar_invocation(invocation, admission_rx, || {
                         publish_acceptance(
                             acceptance_committed,

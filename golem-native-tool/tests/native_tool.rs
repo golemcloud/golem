@@ -78,11 +78,20 @@ async fn metadata_and_send_invocation_share_sdk_authoring() {
 enum DeclaredError {
     #[tool_error(kind = "usage-error", exit_code = 2)]
     Rejected,
+    #[tool_error(kind = "runtime-error", exit_code = 1)]
+    Cancelled,
+}
+
+impl golem_native_tool::IsCancelled for DeclaredError {
+    fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
 }
 
 #[tool_definition]
 trait FallibleNative {
     fn unit(&self, context: &mut FallibleContext, fail: bool) -> HostResult<()>;
+    fn cancelled(&self, context: &mut FallibleContext) -> Result<(), DeclaredError>;
     fn separated(
         &self,
         context: &mut FallibleContext,
@@ -113,6 +122,10 @@ impl FallibleNative for FallibleNativeImpl {
     fn unit(&self, context: &mut FallibleContext, fail: bool) -> HostResult<()> {
         context.host_function(fail)?;
         Ok(())
+    }
+
+    fn cancelled(&self, _context: &mut FallibleContext) -> Result<(), DeclaredError> {
+        Err(DeclaredError::Cancelled)
     }
 
     fn separated(
@@ -186,6 +199,13 @@ async fn host_result_keeps_declared_tool_errors_separate() {
     let invoker = FallibleNativeImpl.native_tool_invoker();
     let metadata = invoker.metadata();
     let mut context = FallibleContext::default();
+    assert_eq!(
+        invoker
+            .invoke(&mut context, invocation(&metadata, "cancelled", vec![]))
+            .await
+            .unwrap(),
+        Err(NativeToolRpcError::Cancelled)
+    );
     let declared = invoker
         .invoke(
             &mut context,
@@ -275,7 +295,7 @@ where
         context.extend([name.clone()]);
         format!(
             "{verbose}:{name}:{caller:?}:{}",
-            cancellation.is_cancelled()
+            cancellation.is_cancelled().await
         )
     }
 }
@@ -284,7 +304,7 @@ where
 trait NativeParent<Ctx: Send + Extend<String> + 'static> {
     #[arg(verbose = "global", aliases = ["chatty"], kind = "flag")]
     #[command(name = "child", aliases = ["c"], subtree = NativeChild::<Ctx>)]
-    fn child(
+    async fn child(
         &self,
         context: &mut Ctx,
         verbose: bool,
@@ -296,13 +316,13 @@ struct NativeParentImpl<Ctx>(PhantomData<fn(Ctx)>);
 
 #[tool_implementation]
 impl<Ctx: Send + Extend<String> + 'static> NativeParent<Ctx> for NativeParentImpl<Ctx> {
-    fn child(
+    async fn child(
         &self,
         context: &mut Ctx,
         _verbose: bool,
         cancellation: NativeToolCancellation,
     ) -> NativeChildImpl<Ctx> {
-        context.extend([format!("factory:{}", cancellation.is_cancelled())]);
+        context.extend([format!("factory:{}", cancellation.is_cancelled().await)]);
         NativeChildImpl(PhantomData)
     }
 }
@@ -310,8 +330,8 @@ impl<Ctx: Send + Extend<String> + 'static> NativeParent<Ctx> for NativeParentImp
 struct Cancelled;
 
 impl golem_native_tool::NativeToolCancellationObserver for Cancelled {
-    fn is_cancelled(&self) -> bool {
-        true
+    fn is_cancelled(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
     }
 
     fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
@@ -466,7 +486,7 @@ async fn subtree_routes_to_explicit_child_instance_with_inherited_globals_aliase
                 command_path: vec!["c".into(), "run".into()],
                 input,
                 caller: Caller::anonymous(),
-                cancellation: NativeToolCancellation::from_observer(Cancelled),
+                cancellation: NativeToolCancellation::from_observer(std::sync::Arc::new(Cancelled)),
                 stdin: Some(Box::new(Input(Some(b"hello".to_vec())))),
                 stdout: Some(Box::new(Output)),
                 stderr: None,

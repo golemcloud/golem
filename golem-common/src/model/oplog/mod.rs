@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod awaited_rpc;
 pub mod matcher;
 pub mod payload;
 mod processor_batch;
@@ -28,6 +29,7 @@ pub use crate::base_model::oplog::{
     ReplayHostCall, ReplaySnapshotStart, ReplayStart, ReplayStep, ReplayStepDescription,
     StartIdentityField, UpdateFailureClass, attachment, public_oplog_entry,
 };
+pub use awaited_rpc::*;
 pub use payload::*;
 pub use public_types::*;
 pub use raw_types::*;
@@ -178,6 +180,14 @@ impl OplogEntry {
             | OplogEntry::SpanClosed {
                 entity_parent_start_index,
                 ..
+            }
+            | OplogEntry::InvocationCancelDelivered {
+                entity_parent_start_index,
+                ..
+            }
+            | OplogEntry::InvocationCancelRequested {
+                entity_parent_start_index,
+                ..
             } => EntityAttribution::of_store(*entity_parent_start_index),
             OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::Create { .. }
@@ -208,6 +218,7 @@ impl OplogEntry {
             | OplogEntry::DeactivatePlugin { .. }
             | OplogEntry::Revert { .. }
             | OplogEntry::CancelPendingInvocation { .. }
+            | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }
             | OplogEntry::PreRollbackRemoteTransaction { .. }
@@ -297,6 +308,9 @@ impl OplogEntry {
             | OplogEntry::ActivatePlugin { .. }
             | OplogEntry::DeactivatePlugin { .. }
             | OplogEntry::CancelPendingInvocation { .. }
+            | OplogEntry::InvocationCancelRequested { .. }
+            | OplogEntry::InvocationCancelDelivered { .. }
+            | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::BeginRemoteTransaction { .. }
             | OplogEntry::PreCommitRemoteTransaction { .. }
             | OplogEntry::PreRollbackRemoteTransaction { .. }
@@ -400,7 +414,8 @@ impl OplogScopeProjection {
             | OplogEntry::StreamSession { .. }
             | OplogEntry::ToolAttachmentControl { .. }
             | OplogEntry::ToolAttachmentRead { .. }
-            | OplogEntry::SpanClosed { .. } => entry
+            | OplogEntry::SpanClosed { .. }
+            | OplogEntry::InvocationCancelDelivered { .. } => entry
                 .entity_parent_start_index()
                 .is_some_and(|parent| self.starts.contains(&parent)),
             OplogEntry::BeginRemoteTransaction {
@@ -440,6 +455,8 @@ impl OplogScopeProjection {
             | OplogEntry::DeactivatePlugin { .. }
             | OplogEntry::Revert { .. }
             | OplogEntry::CancelPendingInvocation { .. }
+            | OplogEntry::InvocationCancelRequested { .. }
+            | OplogEntry::AwaitedRpc { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. }

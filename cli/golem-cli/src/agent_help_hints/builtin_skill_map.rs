@@ -127,7 +127,7 @@ pub const SKILL_BINDINGS: &[SkillBinding] = &[
     SkillBinding { cli_path: &["agent", "file-contents"], basename: "golem-view-agent-files",    kind: SkillKind::Common, summary: "Read files from an agent's virtual filesystem." },
     SkillBinding { cli_path: &["invocation", "get"],    basename: "golem-cancel-queued-invocation", kind: SkillKind::Common, summary: "Inspect an invocation's state and result." },
     SkillBinding { cli_path: &["invocation", "list"],   basename: "golem-cancel-queued-invocation", kind: SkillKind::Common, summary: "List the invocations of an agent." },
-    SkillBinding { cli_path: &["invocation", "cancel"], basename: "golem-cancel-queued-invocation", kind: SkillKind::Common, summary: "Cancel a queued invocation." },
+    SkillBinding { cli_path: &["invocation", "cancel"], basename: "golem-cancel-queued-invocation", kind: SkillKind::Common, summary: "Withdraw a queued invocation or request that a running one stops." },
     SkillBinding { cli_path: &["agent", "interrupt"],   basename: "golem-interrupt-resume-agent", kind: SkillKind::Common, summary: "Interrupt or resume an agent." },
     SkillBinding { cli_path: &["agent", "resume"],      basename: "golem-interrupt-resume-agent", kind: SkillKind::Common, summary: "Interrupt or resume an agent." },
     SkillBinding { cli_path: &["agent", "update"],      basename: "golem-update-running-agents",  kind: SkillKind::Common, summary: "Update components used by running agents." },

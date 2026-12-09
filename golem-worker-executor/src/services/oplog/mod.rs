@@ -120,6 +120,9 @@ pub use ephemeral::tests::fixture as gated_ephemeral_fixture;
 
 pub use reader::{OplogReadError, UnreadableOplog};
 
+/// The storage transaction limit shared by compressed and blob archive chunks.
+pub const MAX_ATOMIC_OPLOG_BATCH_SIZE: usize = 4096;
+
 pub(crate) use reader::OplogReadSource;
 
 #[cfg(test)]
@@ -763,6 +766,16 @@ pub trait Oplog: Any + Debug + Send + Sync {
     /// domain as [`Self::add`] before this method returns; they must not implement it by merely
     /// boxing an unpolled call to `add`.
     fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt;
+
+    /// Appends a small batch with no recoverable partial prefix. At most
+    /// `MAX_ATOMIC_OPLOG_BATCH_SIZE` entries are accepted. The ephemeral leaf isolates the batch
+    /// from preceding and later writes so an archive cannot split it between storage chunks.
+    /// Dropping the receipt does not cancel a batch already enqueued. Callers still commit at
+    /// `Always` before publishing an authority decision.
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError>;
 
     /// Atomically appends producer-stream records built from the first assigned index. A production
     /// leaf externalizes each large record before committing any entry, and commit-threshold checks

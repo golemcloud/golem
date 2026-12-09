@@ -77,6 +77,7 @@ fn replaying_call(
     > {
         start_idx: index,
         state,
+        cancellation_recorder: None,
         cancellation_span_id: None,
         span_observer: None,
         host_internal_calls: false,

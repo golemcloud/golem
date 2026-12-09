@@ -11,8 +11,9 @@
 /// Dropping the handle, or cancelling a task that waits in `await_result`,
 /// only detaches the caller: the invocation keeps running. Trigger and
 /// schedule refuse a method that takes or returns a stream, and never lend a
-/// scope card. A running invocation cannot be cancelled: `cancel` raises
-/// `RpcError::CannotCancelRunning`.
+/// scope card. `cancel` withdraws an invocation that has not started, and asks
+/// a running one to stop: its code observes the request and decides when to
+/// return.
 pub struct Invocation[T] {
   priv id : InvocationId
   priv raw : @agentHost.Invocation
@@ -70,11 +71,14 @@ pub async fn[T] Invocation::await_result(self : Invocation[T]) -> T {
 
 ///|
 /// Withdraws the invocation if it has not started yet, and returns `true`.
-/// Returns `false` when the invocation already finished or was already
-/// cancelled, and raises `RpcError::CannotCancelRunning` when it is running.
+/// When it has started, records a cancel request, which the invocation's code
+/// observes, and returns `true`, also when a request was already recorded; the
+/// invocation keeps running until its code returns. Returns `false` when the
+/// invocation already finished and its background work ended, or was already
+/// withdrawn.
 pub async fn[T] Invocation::cancel(self : Invocation[T]) -> Bool {
   match self.raw.cancel() {
-    Ok(withdrawn) => withdrawn
+    Ok(cancelled) => cancelled
     Err(error) => raise error
   }
 }

@@ -281,6 +281,7 @@ pub async fn invoke_with_output(
       }
     })
     invoke() catch {
+      @caller.Cancelled => raise @caller.Cancelled
       error => {
         reason = ToolStreamError::Failed(error.to_string())
         raise error
@@ -310,6 +311,7 @@ pub async fn invoke_with_output(
     let failure = match result {
       Err(@types.ToolError::InvalidInput(message)) =>
         Some(ToolStreamError::Failed(message))
+      Err(@types.ToolError::Cancelled) => Some(ToolStreamError::Cancelled)
       _ => None
     }
     output.complete(failure) catch {

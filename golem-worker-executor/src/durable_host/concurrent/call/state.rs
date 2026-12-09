@@ -113,6 +113,7 @@ struct CallGuard<P: DropPolicy> {
     cleanup: Cleanup,
     permit: Option<LiveCallPermit>,
     context: Option<CallDropContext>,
+    replay_drop: Option<oneshot::Sender<DroppedCall>>,
     _policy: PhantomData<P>,
 }
 
@@ -164,12 +165,14 @@ impl<P: DropPolicy> CallGuard<P> {
             cleanup,
             permit,
             context: None,
+            replay_drop: None,
             _policy: PhantomData,
         }
     }
 
     fn release(&mut self) {
         self.cleanup = Cleanup::Released;
+        self.replay_drop.take();
     }
 }
 
@@ -189,6 +192,15 @@ impl<P: DropPolicy> Drop for CallGuard<P> {
                 start_idx = %context.call.start_idx,
                 "durable call abandoned during executor shutdown"
             );
+            return;
+        }
+        if matches!(
+            self.cleanup,
+            Cleanup::Recorded | Cleanup::Replay { expected: false }
+        ) && let Some(replay_drop) = self.replay_drop.take()
+        {
+            context.call.live_call_permit = self.permit.take();
+            let _ = replay_drop.send(context.call);
             return;
         }
         match self.cleanup {
@@ -318,6 +330,29 @@ impl<P: DropPolicy> SessionState<P> {
         }))
     }
 
+    pub(super) fn retain_replay_resolution(
+        &mut self,
+        replay: ReplayState,
+        activity: crate::durable_host::tail_work::TailActivity,
+        on_drop: oneshot::Sender<DroppedCall>,
+    ) -> Result<RetainedReplayResolution, WorkerExecutorError> {
+        match self.take() {
+            Phase::Replaying(mut call) => {
+                let (claim, resolution) = call.claim.retain(replay, activity);
+                call.claim = claim;
+                call.guard.replay_drop = Some(on_drop);
+                self.0 = Phase::Replaying(call);
+                Ok(resolution)
+            }
+            phase => {
+                self.0 = phase;
+                Err(WorkerExecutorError::runtime(
+                    "replay drop ownership requires a claimed replay call",
+                ))
+            }
+        }
+    }
+
     fn execution(&self) -> Option<&ExecutingCall<P>> {
         match &self.0 {
             Phase::Executing(call) | Phase::Released(ReleasedCall(Retained::Executing(call))) => {
@@ -353,6 +388,12 @@ impl<P: DropPolicy> SessionState<P> {
 
     pub fn is_released(&self) -> bool {
         matches!(self.0, Phase::Released(_))
+    }
+
+    pub(super) fn release_replay_drop(&mut self) {
+        if let Some(guard) = self.guard_mut() {
+            guard.replay_drop.take();
+        }
     }
 
     pub fn request_upload(&self) -> PendingUpload {
@@ -409,7 +450,9 @@ impl<P: DropPolicy> SessionState<P> {
 
     pub fn discard_after_guest_drop(&mut self) {
         self.0 = match self.take() {
-            Phase::Replaying(call) => Phase::Parked(call.park()),
+            Phase::Replaying(call) if call.guard.replay_drop.is_none() => {
+                Phase::Parked(call.park())
+            }
             phase => phase,
         };
     }

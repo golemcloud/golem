@@ -415,6 +415,10 @@ type StartsByInvocationId =
 type InvocationBoundaries = std::collections::BTreeMap<OplogIndex, RecordedBoundary>;
 /// The visible `FilesystemOrderingPoint` markers, keyed by their anchor `Start` and point.
 type OrderingPoints = HashMap<(OplogIndex, u64), OplogIndex>;
+/// The visible `InvocationCancelDelivered` markers, keyed by their invocation and the entity
+/// body Store that recorded them (`None` for the primary Store).
+type CancelDeliveries =
+    HashMap<(golem_common::model::InvocationId, Option<OplogIndex>), OplogIndex>;
 
 /// An invocation boundary in [`InvocationBoundaries`]: its kind and the invocation it belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,6 +466,7 @@ pub enum TerminalRead {
 struct ScannedRecoveryMetadata {
     completion_markers: CompletionMarkers,
     ordering_points: OrderingPoints,
+    cancel_deliveries: CancelDeliveries,
     stream_observations: StreamObservationPositions,
     transaction_markers: TransactionMarkers,
     start_invocation_ids: StartsByInvocationId,
@@ -813,6 +818,10 @@ struct ReplayCursor {
     /// here replays at the marker; one that does not ran after the recorded history, so it runs
     /// live once replay is naturally exhausted.
     ordering_points: std::sync::Mutex<OrderingPoints>,
+    /// The visible `InvocationCancelDelivered` markers, built and kept in sync with the visible
+    /// prefix by the same scans as the delivery markers. A delivery that finds its marker here
+    /// replays at the marker; one that does not took place after the recorded history.
+    cancel_deliveries: std::sync::Mutex<CancelDeliveries>,
     /// Transaction protocol markers are resolved by scope owner, never by cursor position.
     transaction_markers: std::sync::Mutex<TransactionMarkers>,
     /// Retained accepted output writes and their ancestor links, independent of Start claims

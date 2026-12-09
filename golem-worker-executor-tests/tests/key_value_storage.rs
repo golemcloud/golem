@@ -309,6 +309,356 @@ define_matrix_dimension!(kvs: Arc<dyn GetKeyValueStorage + Send + Sync> -> "in_m
 define_matrix_dimension!(nss: Namespaces -> "ns1", "ns2", "ns3", "ns4");
 
 #[test]
+#[test_r::timeout("30s")]
+async fn recovery_index_lost_remove_reply_cannot_overtake_registration() {
+    use golem_common::model::{RetryConfig, ShardEpoch, ShardId};
+    use golem_worker_executor::services::worker::recovery_index::RecoveryIndex;
+    use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
+    use golem_worker_executor::storage::keyvalue::fault_injecting::{
+        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+    };
+    use golem_worker_executor::storage::keyvalue::retrying::RetryingKeyValueStorage;
+
+    let faults = KeyValueStorageFaults::default();
+    let storage = Arc::new(RetryingKeyValueStorage::new(
+        Arc::new(FaultInjectingKeyValueStorage::new(
+            Arc::new(InMemoryKeyValueStorage::new()),
+            faults.clone(),
+        )),
+        RetryConfig {
+            max_attempts: 3,
+            min_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(1),
+            multiplier: 1.0,
+            max_jitter_factor: None,
+        },
+    ));
+    let index = RecoveryIndex::new(storage);
+    let owner = crate::fresh_owned_agent_id();
+    let fingerprint = AgentFingerprint(Uuid::new_v4());
+    let shard = ShardId::new(17);
+    let epoch = ShardEpoch(3);
+    index.claim(shard, epoch).await.unwrap();
+    let mut removal = index.lock(&owner, fingerprint, shard, epoch).await;
+    removal.register().await.unwrap();
+    let mut canceled_waiter = Box::pin(index.lock(&owner, fingerprint, shard, epoch));
+    assert!(futures::poll!(canceled_waiter.as_mut()).is_pending());
+    drop(canceled_waiter);
+    faults.apply_before_failing();
+    faults.fail(
+        "update_recovery",
+        1,
+        KeyValueStorageError::Transient("lost remove reply".into()),
+    );
+    let retry = faults.pause_next("update_recovery");
+    let removing = tokio::spawn(async move { removal.remove_if(async { Ok(true) }).await });
+    retry.entered().await;
+    assert!(index.members(shard, epoch).await.unwrap().is_empty());
+    let registration = index.lock(&owner, fingerprint, shard, epoch);
+    tokio::pin!(registration);
+    assert!(futures::poll!(registration.as_mut()).is_pending());
+    retry.release();
+    assert!(removing.await.unwrap().unwrap());
+    let mut registration = registration.await;
+    registration.register().await.unwrap();
+    drop(registration);
+    assert_eq!(
+        index.members(shard, epoch).await.unwrap(),
+        vec![(owner.clone(), fingerprint)]
+    );
+}
+
+#[test]
+async fn recovery_index_epoch_fences_preserve_exact_members(
+    #[dimension(kvs)] kvs: &Arc<dyn GetKeyValueStorage + Send + Sync>,
+) {
+    recovery_index_epoch_contract(kvs.get_key_value_storage().await).await;
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn recovery_index_scan_rejects_handoff_and_survives_cache_loss() {
+    use golem_common::model::{ShardEpoch, ShardId};
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
+    use golem_worker_executor::services::worker::recovery_index::RecoveryIndex;
+    use golem_worker_executor::storage::keyvalue::fault_injecting::{
+        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+    };
+
+    let persistent = Arc::new(InMemoryKeyValueStorage::new());
+    let faults = KeyValueStorageFaults::default();
+    let routed = Arc::new(NamespaceRoutedKeyValueStorage::new(
+        Arc::new(InMemoryKeyValueStorage::new()),
+        persistent.clone(),
+    ));
+    let index = RecoveryIndex::new(Arc::new(FaultInjectingKeyValueStorage::new(
+        routed,
+        faults.clone(),
+    )));
+    let owner = crate::fresh_owned_agent_id();
+    let fingerprint = AgentFingerprint(Uuid::new_v4());
+    let shard = ShardId::new(17);
+    index.claim(shard, ShardEpoch(0)).await.unwrap();
+    let mut guard = index.lock(&owner, fingerprint, shard, ShardEpoch(0)).await;
+    guard.register().await.unwrap();
+    drop(guard);
+    let scan = faults.pause_next("enum_recovery");
+    let scanning = {
+        let index = index.clone();
+        tokio::spawn(async move { index.members(shard, ShardEpoch(0)).await })
+    };
+    scan.entered().await;
+    // A new cache and reconciler retain the same durable membership and owner fence.
+    let restarted = RecoveryIndex::new(Arc::new(NamespaceRoutedKeyValueStorage::new(
+        Arc::new(InMemoryKeyValueStorage::new()),
+        persistent,
+    )));
+    restarted.claim(shard, ShardEpoch(1)).await.unwrap();
+    scan.release();
+    assert!(matches!(
+        scanning.await.unwrap(),
+        Err(WorkerExecutorError::ShardingNotReady)
+    ));
+    assert_eq!(
+        restarted.members(shard, ShardEpoch(1)).await.unwrap(),
+        vec![(owner, fingerprint)]
+    );
+    assert!(restarted.claim(shard, ShardEpoch(0)).await.is_err());
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn recovery_index_lost_claim_reply_cannot_lower_a_newer_epoch() {
+    use golem_common::model::{RetryConfig, ShardEpoch, ShardId};
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
+    use golem_worker_executor::services::worker::recovery_index::RecoveryIndex;
+    use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
+    use golem_worker_executor::storage::keyvalue::fault_injecting::{
+        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+    };
+    use golem_worker_executor::storage::keyvalue::retrying::RetryingKeyValueStorage;
+
+    for interpose_new_owner in [false, true] {
+        let storage = Arc::new(InMemoryKeyValueStorage::new());
+        let faults = KeyValueStorageFaults::default();
+        let index = RecoveryIndex::new(Arc::new(RetryingKeyValueStorage::new(
+            Arc::new(FaultInjectingKeyValueStorage::new(
+                storage.clone(),
+                faults.clone(),
+            )),
+            RetryConfig {
+                max_attempts: 3,
+                min_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(1),
+                multiplier: 1.0,
+                max_jitter_factor: None,
+            },
+        )));
+        let shard = ShardId::new(17);
+        faults.apply_before_failing();
+        // Allow the initial read, then lose the successful claim's reply and hold its retry.
+        faults.fail_after(
+            "claim_recovery",
+            1,
+            1,
+            KeyValueStorageError::Transient("lost claim reply".into()),
+        );
+        // The fault selector consumes matching gates in order, including the passing first read.
+        let retry = faults.pause_next("claim_recovery");
+        let claiming = {
+            let index = index.clone();
+            tokio::spawn(async move { index.claim(shard, ShardEpoch(0)).await })
+        };
+        retry.entered().await;
+        if interpose_new_owner {
+            RecoveryIndex::new(storage.clone())
+                .claim(shard, ShardEpoch(1))
+                .await
+                .unwrap();
+        }
+        retry.release();
+        let result = claiming.await.unwrap();
+        if interpose_new_owner {
+            assert!(matches!(result, Err(WorkerExecutorError::ShardingNotReady)));
+        } else {
+            result.unwrap();
+        }
+        let epoch = ShardEpoch(u64::from(interpose_new_owner));
+        assert!(
+            RecoveryIndex::new(storage)
+                .members(shard, epoch)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+async fn recovery_index_epoch_fences_on_direct_redis(deps: &WorkerExecutorTestDependencies) {
+    use golem_common::config::RedisConfig;
+    use golem_common::redis::RedisPool;
+    use golem_worker_executor::storage::keyvalue::redis::RedisKeyValueStorage;
+
+    let redis_pool = RedisPool::configured(&RedisConfig {
+        host: deps.redis.public_host(),
+        port: deps.redis.public_port(),
+        database: 0,
+        tracing: false,
+        pool_size: 2,
+        retries: Default::default(),
+        key_prefix: Uuid::new_v4().to_string(),
+        username: None,
+        password: None,
+        tls: false,
+    })
+    .await
+    .unwrap();
+    recovery_index_epoch_contract(Arc::new(RedisKeyValueStorage::new(redis_pool))).await;
+}
+
+async fn recovery_index_epoch_contract(kvs: Arc<dyn KeyValueStorage + Send + Sync>) {
+    use golem_common::model::{ShardEpoch, ShardId};
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
+    use golem_worker_executor::services::worker::recovery_index::RecoveryIndex;
+
+    let old = RecoveryIndex::new(kvs.clone());
+    // Another executor has a different lock registry, but shares the authoritative storage.
+    let new = RecoveryIndex::new(kvs.clone());
+    let shard = ShardId::new(17);
+    let other_shard = ShardId::new(29);
+    let owner = crate::fresh_owned_agent_id();
+    let fingerprint = AgentFingerprint(Uuid::new_v4());
+    let replacement = AgentFingerprint(Uuid::new_v4());
+    let member = (owner.clone(), fingerprint);
+    let replacement_member = (owner.clone(), replacement);
+    old.claim(shard, ShardEpoch(0)).await.unwrap();
+    old.claim(shard, ShardEpoch(0)).await.unwrap();
+    let mut guard = old.lock(&owner, fingerprint, shard, ShardEpoch(0)).await;
+    guard.register().await.unwrap();
+    assert_eq!(
+        old.members(shard, ShardEpoch(0)).await.unwrap(),
+        vec![member.clone()]
+    );
+
+    // A claim preserves the old registration. Both stale mutation directions must now fail.
+    new.claim(shard, ShardEpoch(4)).await.unwrap();
+    assert_eq!(
+        new.members(shard, ShardEpoch(4)).await.unwrap(),
+        vec![member.clone()]
+    );
+    assert!(matches!(
+        guard.register().await,
+        Err(WorkerExecutorError::ShardingNotReady)
+    ));
+    assert!(matches!(
+        guard.remove_if(async { Ok(true) }).await,
+        Err(WorkerExecutorError::ShardingNotReady)
+    ));
+    assert!(old.claim(shard, ShardEpoch(0)).await.is_err());
+    assert!(old.members(shard, ShardEpoch(0)).await.is_err());
+
+    drop(guard);
+    let mut current = new.lock(&owner, fingerprint, shard, ShardEpoch(4)).await;
+    assert!(!current.remove_if(async { Ok(false) }).await.unwrap());
+    assert!(
+        current
+            .remove_if(async {
+                Err(WorkerExecutorError::runtime(
+                    "cannot establish committed status",
+                ))
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        new.members(shard, ShardEpoch(4)).await.unwrap(),
+        vec![member.clone()]
+    );
+    drop(current);
+    let mut replacement_guard = new.lock(&owner, replacement, shard, ShardEpoch(4)).await;
+    replacement_guard.register().await.unwrap();
+    drop(replacement_guard);
+    let mut current = new.lock(&owner, fingerprint, shard, ShardEpoch(4)).await;
+    assert!(current.remove_if(async { Ok(true) }).await.unwrap());
+    assert_eq!(
+        new.members(shard, ShardEpoch(4)).await.unwrap(),
+        vec![replacement_member]
+    );
+    drop(current);
+    let mut replacement_guard = new.lock(&owner, replacement, shard, ShardEpoch(4)).await;
+    assert!(
+        replacement_guard
+            .remove_if(async { Ok(true) })
+            .await
+            .unwrap()
+    );
+    assert!(new.members(shard, ShardEpoch(4)).await.unwrap().is_empty());
+    // Removing the last member must not erase the epoch and let an old owner register again.
+    assert!(old.claim(shard, ShardEpoch(0)).await.is_err());
+    new.claim(other_shard, ShardEpoch(0)).await.unwrap();
+    assert!(
+        new.members(other_shard, ShardEpoch(0))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let (lower, higher) = tokio::join!(
+        new.claim(shard, ShardEpoch(5)),
+        old.claim(shard, ShardEpoch(6))
+    );
+    assert!(lower.is_ok() || matches!(lower, Err(WorkerExecutorError::ShardingNotReady)));
+    higher.unwrap();
+    assert!(new.claim(shard, ShardEpoch(5)).await.is_err());
+    assert!(new.members(shard, ShardEpoch(6)).await.unwrap().is_empty());
+
+    // Corrupt or foreign rows must not turn discovery into an incomplete successful scan.
+    let ns = KeyValueStorageNamespace::ShardRecovery { shard_id: shard };
+    drop(replacement_guard);
+    let mut exact = new.lock(&owner, fingerprint, shard, ShardEpoch(6)).await;
+    exact.register().await.unwrap();
+    drop(exact);
+    let valid_member = kvs
+        .get_all("test", "copy", "recovery", ns.clone())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(key, _)| key != "epoch")
+        .unwrap()
+        .1;
+    kvs.set(
+        "test",
+        "corrupt",
+        "recovery",
+        ns.clone(),
+        "foreign",
+        &valid_member,
+    )
+    .await
+    .unwrap();
+    assert!(new.members(shard, ShardEpoch(6)).await.is_err());
+    kvs.set(
+        "test",
+        "corrupt",
+        "recovery",
+        ns.clone(),
+        "foreign",
+        b"not-a-member",
+    )
+    .await
+    .unwrap();
+    assert!(new.members(shard, ShardEpoch(6)).await.is_err());
+    kvs.del("test", "corrupt", ns.clone(), "foreign")
+        .await
+        .unwrap();
+    kvs.set("test", "corrupt", "recovery", ns, "epoch", b"not-an-epoch")
+        .await
+        .unwrap();
+    assert!(new.claim(shard, ShardEpoch(7)).await.is_err());
+}
+
+#[test]
 #[tracing::instrument]
 async fn get_set_get(
     _deps: &WorkerExecutorTestDependencies,

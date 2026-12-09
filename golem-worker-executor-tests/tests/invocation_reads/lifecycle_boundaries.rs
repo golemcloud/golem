@@ -438,16 +438,11 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
         };
         released?;
         let cancelled = cancelled?;
-        let withdrawn = match handle_success(&cancelled) {
-            Some(success::Result::Cancelled(withdrawn)) => *withdrawn,
-            _ if matches!(
-                handle_error(&cancelled),
-                Some(WorkerExecutorError::CannotCancelRunningInvocation)
-            ) =>
-            {
-                false
-            }
-            _ => anyhow::bail!("unexpected cancellation outcome: {cancelled:?}"),
+        // `true` answers both a withdrawal and a request recorded for a started invocation,
+        // which ignores it; `false` answers a cancel after the invocation completed. Only the
+        // oplog tells a withdrawal apart.
+        let Some(&success::Result::Cancelled(answered_true)) = handle_success(&cancelled) else {
+            anyhow::bail!("unexpected cancellation outcome: {cancelled:?}");
         };
         let observed = within(
             SETTLE_TIMEOUT,
@@ -455,6 +450,27 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
             handle_operation(&executor, &target, &target.agent_id, key, Operation::Await),
         )
         .await??;
+        let oplog = executor.stored_oplog(&target.agent_id).await;
+        let withdrawn = oplog.invocation(&key).started.is_empty();
+        let requested = oplog.iter().any(|entry| {
+            matches!(entry,
+            OplogEntry::InvocationCancelRequested { invocation_id, .. }
+                if *invocation_id == key)
+        });
+        assert!(
+            answered_true || !withdrawn,
+            "a withdrawal answers true: {cancelled:?}"
+        );
+        // A request committed while the invocation settles can still answer `false`, so only
+        // this direction holds.
+        assert!(
+            !(answered_true && !withdrawn) || requested,
+            "a started invocation answers true only after its request is recorded: {cancelled:?}"
+        );
+        assert!(
+            !(withdrawn && requested),
+            "a withdrawn invocation records no request: {cancelled:?}"
+        );
         let value = executor
             .invoke_and_await_agent(&component, &agent, "get_value", data_value!())
             .await?
@@ -486,15 +502,6 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
         assert_eq!(
             handle_operation(&executor, &target, &target.agent_id, key, Operation::Await).await?,
             observed
-        );
-        assert_eq!(
-            executor
-                .stored_oplog(&target.agent_id)
-                .await
-                .invocation(&key)
-                .started
-                .len(),
-            usize::from(!withdrawn)
         );
         drop(worker);
     }

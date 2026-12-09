@@ -36,6 +36,21 @@ struct RecordingWorkerService {
 
 #[async_trait]
 impl WorkerService for RecordingWorkerService {
+    async fn protect_awaited_rpc_history(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
+        _fingerprint: golem_common::model::AgentFingerprint,
+    ) -> Result<(), WorkerExecutorError> {
+        unimplemented!()
+    }
+
+    fn cancellation_recovery_index(
+        &self,
+    ) -> Arc<crate::services::worker::recovery_index::RecoveryIndex> {
+        unimplemented!()
+    }
+
     async fn lookup_durable_stream_public_binding(
         &self,
         _owned_agent_id: &OwnedAgentId,

@@ -23,6 +23,11 @@ export const callerReads = (): number => reads
 
 export const invocationId = () => undefined
 
+export const cancelRequested = () => {
+  const future = new Promise<void>(() => undefined)
+  return Object.assign(future, { weak: () => future })
+}
+
 export const __setCaller = (
   immediate: unknown,
   original: unknown = immediate,

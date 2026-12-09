@@ -302,7 +302,7 @@ pub enum InvocationEnd {
     /// `AgentInvocationFailed`, `Exited`, or the rejection `Error` of a request.
     Failed,
     /// `CancelPendingInvocation`: the invocation was withdrawn before it started.
-    Cancelled,
+    Withdrawn,
     /// A retry marker `Error` of the running invocation. It stays its result only when the
     /// retries are exhausted.
     Retrying,
@@ -311,6 +311,10 @@ pub enum InvocationEnd {
     /// the give-up entry: an `Error` that names no invocation and has an exhausted retry state, or
     /// `Exited`. The recorded result stays at `terminal`.
     BackgroundFailed { failure: OplogIndex },
+    /// The invocation ended because a cancel request reached it: an `AgentInvocationFailed` of a
+    /// method, or the failure of the constructor, with `AgentError::Cancelled`. A give-up during
+    /// the background work of the invocation leaves it cancelled.
+    Cancelled,
 }
 
 /// Where an invocation result lies in the oplog, and what lists the invocation without reading
@@ -389,6 +393,16 @@ impl RunningInvocation {
         matches!(self.phase, RunningPhase::Executing { .. })
     }
 
+    /// Whether a cancel request can still reach the invocation's code: it executes, or its
+    /// background work runs. A settling invocation whose background work the agent gave up does
+    /// not run any code again.
+    pub fn accepts_cancel_request(&self) -> bool {
+        match &self.phase {
+            RunningPhase::Executing { .. } => true,
+            RunningPhase::Settling { given_up, .. } => !given_up,
+        }
+    }
+
     /// The `AgentInvocationReturned` entry of an executing invocation whose returned value was
     /// recorded before its result.
     pub fn returned(&self) -> Option<OplogIndex> {
@@ -414,8 +428,12 @@ pub enum RunningPhase {
     /// (`AgentInvocationFinished` or `AgentInvocationFailed` with `awaits_settlement`) and its
     /// background work has not settled: no `AgentInvocationSettled` followed it. `result` is the
     /// position of the recorded result, or [`InvocationEnd::BackgroundFailed`] after the agent
-    /// gave up during the background work.
-    Settling { result: InvocationResultPosition },
+    /// gave up during the background work of a successful result. `given_up` records a give-up
+    /// for any result: no code of the invocation runs again.
+    Settling {
+        result: InvocationResultPosition,
+        given_up: bool,
+    },
 }
 
 /// An agent incarnation that waits, suspended, on the result of one of this agent's invocations.
@@ -466,7 +484,10 @@ impl RunningInvocations {
         match (start, settling) {
             (Some(start), Some(result)) => {
                 if let Some(running) = self.by_start.get_mut(&start) {
-                    running.phase = RunningPhase::Settling { result };
+                    running.phase = RunningPhase::Settling {
+                        result,
+                        given_up: false,
+                    };
                 }
             }
             (None, Some(result)) => {
@@ -480,7 +501,10 @@ impl RunningInvocations {
                     RunningInvocation {
                         key: *key,
                         request,
-                        phase: RunningPhase::Settling { result },
+                        phase: RunningPhase::Settling {
+                            result,
+                            given_up: false,
+                        },
                     },
                 );
             }
@@ -530,9 +554,9 @@ impl RunningInvocations {
         }
     }
 
-    /// Makes every settling successful result [`InvocationEnd::BackgroundFailed`] at the give-up
-    /// entry `failure`, written at `changed_at`, and returns the changed results. The first
-    /// give-up stays the failure.
+    /// Records the give-up entry `failure`, written at `changed_at`, on every settling invocation.
+    /// A settling successful result becomes [`InvocationEnd::BackgroundFailed`]; the changed
+    /// results are returned. The first give-up stays the failure.
     pub fn fail_settling(
         &mut self,
         failure: OplogIndex,
@@ -541,7 +565,11 @@ impl RunningInvocations {
         self.by_start
             .values_mut()
             .filter_map(|running| match &mut running.phase {
-                RunningPhase::Settling { result } if result.end == InvocationEnd::Completed => {
+                RunningPhase::Settling { result, given_up } => {
+                    *given_up = true;
+                    if result.end != InvocationEnd::Completed {
+                        return None;
+                    }
                     *result = InvocationResultPosition {
                         end: InvocationEnd::BackgroundFailed { failure },
                         changed_at,
@@ -984,6 +1012,7 @@ pub struct AgentStatusRecord {
     /// raw-socket connects as in the run that recorded the lookups.
     pub resolved_names: super::ResolvedNameIndex,
     pub durable_stream_sessions: DurableStreamSessionIndex,
+    pub awaited_rpc: crate::model::oplog::AwaitedRpcState,
     pub export_fork_admissions: ExportForkAdmissions,
     pub has_durable_stream_history: bool,
     /// Set by the first `Restart` entry. An ephemeral agent appends and commits `Restart` before
@@ -1003,6 +1032,10 @@ pub struct AgentStatusRecord {
     /// A registration recorded after a result position that the invocation results still hold is
     /// not added: the waiter learns the result from its registration.
     pub rpc_waiters: HashMap<InvocationId, Vec<RpcWaiter>>,
+    /// The first committed request of each invocation or entity body. An invocation leaves the
+    /// map when it is withdrawn, settles, or ends without settlement. An entity body leaves at
+    /// the terminal of its own Start, independently of its enclosing invocation.
+    pub cancel_requests: HashMap<InvocationCancelScope, OplogIndex>,
     /// The last invocation cancelled again while it was neither pending nor running. A rejection
     /// `Error` that follows it in a later fold does not replace its earlier cancellation.
     pub withdrawn_again: Option<InvocationId>,
@@ -1085,6 +1118,7 @@ impl Default for AgentStatusRecord {
             entity_replay_progress: EntityReplayProgress::default(),
             resolved_names: super::ResolvedNameIndex::default(),
             durable_stream_sessions: DurableStreamSessionIndex::default(),
+            awaited_rpc: crate::model::oplog::AwaitedRpcState::default(),
             export_fork_admissions: ExportForkAdmissions::default(),
             has_durable_stream_history: false,
             ephemeral_execution_begun: false,
@@ -1092,6 +1126,7 @@ impl Default for AgentStatusRecord {
             pending_durable_stream_cancellations: HashMap::new(),
             running: RunningInvocations::default(),
             rpc_waiters: HashMap::new(),
+            cancel_requests: HashMap::new(),
             withdrawn_again: None,
             component_revision: ComponentRevision::INITIAL,
             component_size: 0,
@@ -1112,6 +1147,23 @@ impl Default for AgentStatusRecord {
             previous_usable_automatic_snapshot: None,
             invocations_since_snapshot: 0,
             agent_mode: AgentMode::Durable,
+        }
+    }
+}
+
+/// The invocation or entity body whose guest code can observe a cancel request. The invocation
+/// ID stays the enclosing invocation's ID; the entity Start distinguishes independent bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, BinaryCodec)]
+pub struct InvocationCancelScope {
+    pub invocation_id: InvocationId,
+    pub entity_parent_start_index: Option<OplogIndex>,
+}
+
+impl From<InvocationId> for InvocationCancelScope {
+    fn from(invocation_id: InvocationId) -> Self {
+        Self {
+            invocation_id,
+            entity_parent_start_index: None,
         }
     }
 }

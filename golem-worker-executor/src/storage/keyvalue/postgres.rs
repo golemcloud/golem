@@ -86,6 +86,9 @@ impl PostgresKeyValueStorage {
     fn namespace(namespace: KeyValueStorageNamespace) -> String {
         match namespace {
             KeyValueStorageNamespace::RunningWorkers => "running-workers".to_string(),
+            KeyValueStorageNamespace::ShardRecovery { shard_id } => {
+                format!("shard-recovery:{shard_id}")
+            }
             KeyValueStorageNamespace::Worker { .. } => "worker".to_string(),
             // agent_id embedded so each agent's split status fields are an isolated key space
             // (per-agent `keys`/`del_many` select only that agent's rows).

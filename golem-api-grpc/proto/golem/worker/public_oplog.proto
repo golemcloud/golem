@@ -88,7 +88,16 @@ message OplogEntry {
     SecretStandInCreatedParameters SecretStandInCreated = 76;
     RpcWaiterRegisteredParameters RpcWaiterRegistered = 77;
     RpcWaitersWokenParameters RpcWaitersWoken = 78;
+    InvocationCancelRequestedParameters InvocationCancelRequested = 79;
+    InvocationCancelDeliveredParameters InvocationCancelDelivered = 80;
+    AwaitedRpcParameters AwaitedRpc = 81;
   }
+}
+
+message AwaitedRpcParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
+  string record_kind = 3;
 }
 
 message SecretStandInCreatedParameters {
@@ -330,6 +339,17 @@ message FilesystemOrderingPointParameters {
   google.protobuf.Timestamp timestamp = 1;
   uint64 anchor = 2;
   uint64 point = 3;
+}
+
+message InvocationCancelRequestedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
+  optional uint64 entity_parent_start_index = 3;
+}
+
+message InvocationCancelDeliveredParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
 }
 
 message AgentInvocationStartedParameters {

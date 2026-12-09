@@ -627,6 +627,11 @@ impl InvocationCallerRead {
 
 #[async_trait]
 pub trait WorkerClient: Send + Sync {
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> WorkerResult<golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result>;
+
     async fn invocation_handle(
         &self,
         request: workerexecutor::v1::InvocationHandleRequest,
@@ -1317,6 +1322,34 @@ impl HasWorkerExecutorClients for WorkerExecutorWorkerClient {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl WorkerClient for WorkerExecutorWorkerClient {
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> WorkerResult<golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result>
+    {
+        use golem_api_grpc::proto::golem::worker::{
+            AwaitedRpcRelayResponse, awaited_rpc_relay_response::Result as RelayResult,
+        };
+        let agent_id: AgentId = request
+            .agent_id
+            .ok_or_else(|| WorkerExecutorError::invalid_request("agent_id not found"))?
+            .try_into()
+            .map_err(WorkerExecutorError::invalid_request)?;
+        self.call_worker_executor(
+            agent_id,
+            "relay_awaited_rpc",
+            move |client| Box::pin(client.relay_awaited_rpc(request)),
+            |response: tonic::Response<AwaitedRpcRelayResponse>| match response.into_inner().result
+            {
+                Some(RelayResult::Failure(error)) => Err(error.into()),
+                Some(result) => Ok(result),
+                None => Err("Empty awaited RPC relay response".into()),
+            },
+            WorkerServiceError::InternalCallError,
+        )
+        .await
+    }
+
     async fn invocation_handle(
         &self,
         request: workerexecutor::v1::InvocationHandleRequest,
@@ -2939,6 +2972,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         freshness_disposition_for_dispatch(freshness_disposition, &first_dispatch);
                     let mut start = InvocationStart {
                         requires_own_record,
+                        awaited_rpc_proof: None,
                         target: None,
                         constructor: None,
                         component_id: None,
@@ -4372,6 +4406,13 @@ mod rejection_mapping_tests {
     #[async_trait::async_trait]
     #[golem_async_trait::region_simple]
     impl ShardManager for StaticShardManager {
+        async fn get_live_shard_epoch(
+            &self,
+            _: golem_common::model::ShardId,
+        ) -> Result<Option<golem_common::model::ShardEpoch>, ShardManagerError> {
+            unreachable!()
+        }
+
         async fn get_routing_table(&self) -> Result<RoutingTable, ShardManagerError> {
             self.1.fetch_add(1, Ordering::SeqCst);
             self.0.lock().unwrap().clone()
@@ -4506,6 +4547,12 @@ mod rejection_mapping_tests {
     #[tonic::async_trait]
     #[golem_async_trait::region_simple]
     impl WorkerExecutor for RejectingExecutor {
+        unimplemented_unary!(
+            relay_awaited_rpc,
+            golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+            golem_api_grpc::proto::golem::worker::AwaitedRpcRelayResponse
+        );
+
         type ConnectWorkerStream = Pin<
             Box<
                 dyn Stream<Item = Result<golem_api_grpc::proto::golem::worker::LogEvent, Status>>

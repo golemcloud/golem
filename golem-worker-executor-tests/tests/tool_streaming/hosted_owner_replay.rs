@@ -16,10 +16,11 @@
 //! executor loss, and the tool calls of a method after its return.
 
 use super::support::{
-    ENTITY_INVOKE_FN, RESTART_CALL_TIMEOUT, RustProviderFixture, TOOL_OUTPUT_WRITE_FN,
-    after_return_finished, after_return_settled, after_return_tool_starts, bool_input,
-    expect_string_tool_result, extracted_metadata, invoke_no_stream, is_start_of,
-    set_filesystem_access, set_tool_filesystem_access, string_input,
+    ENTITY_INVOKE_FN, RESTART_CALL_TIMEOUT, RustProviderFixture, TOOL_OUTPUT_FAIL_FN,
+    TOOL_OUTPUT_WRITE_FN, after_return_finished, after_return_settled, after_return_tool_starts,
+    assert_cooperatively_cancelled_tool_body, bool_input, expect_string_tool_result,
+    extracted_metadata, invoke_no_stream, is_start_of, set_filesystem_access,
+    set_tool_filesystem_access, string_input,
 };
 use super::*;
 use golem_common::model::AgentInvocationOutput;
@@ -29,8 +30,15 @@ use golem_common::model::agent_secret::{
 };
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::AgentError;
+use golem_common::model::oplog::attachment::{
+    ByteStreamCloseCause, ByteStreamFailure, ToolAttachmentTerminal,
+};
 use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::payload::tool_attachment::ToolAttachmentTerminalOutcome;
+use golem_common::model::oplog::{
+    AgentError, HostRequestToolAttachmentFail, HostRequestToolAttachmentWrite,
+    HostResponseToolAttachmentTerminalResult,
+};
 use golem_common::schema::SecretValuePayload;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::poll_until;
@@ -862,12 +870,7 @@ async fn reach_unread_checkpoint(
     let entity_start = entries
         .first_index_of(|entry| is_start_of(entry, ENTITY_INVOKE_FN))
         .expect("tool entity Start");
-    let cancelled = entries
-        .call(entity_start)
-        .cancellations
-        .first()
-        .map(|entry| entry.oplog_index)
-        .expect("tool cancellation before unread-output gate");
+    let cancelled = assert_cooperatively_cancelled_tool_body(&entries, entity_start);
     assert!(accepted.is_none_or(|accepted| accepted < cancelled) && cancelled < after.oplog_index);
     if !acknowledged && !markerless_crash {
         assert!(
@@ -969,8 +972,9 @@ async fn assert_failed_output_persistence(
     Ok(())
 }
 
-/// After the invocation settled, the owner's oplog has one output write, one cancelled tool
-/// invocation, and attachment closures before that cancellation, each selected once.
+/// After the invocation settled, the owner's oplog has one output write, one tool invocation that
+/// returned cancellation, one application fail of the output before the body's `End`, and
+/// attachment closures before that `End`, each selected once.
 async fn assert_reconstructed_unread_output(
     executor: &TestWorkerExecutor,
     worker: &OwnedAgentId,
@@ -1001,11 +1005,74 @@ async fn assert_reconstructed_unread_output(
         1,
         "reconstruction must not dispatch another tool invocation"
     );
-    let tool_call = settled.call(starts[0]);
+    let body_end = assert_cooperatively_cancelled_tool_body(&settled, starts[0]);
+    let write_start = settled
+        .first_index_of(|entry| is_start_of(entry, TOOL_OUTPUT_WRITE_FN))
+        .expect("accepted write");
+    let write = settled.call(write_start);
+    let PublicOplogEntry::Start(write_params) = &write.start.expect("accepted write Start").entry
+    else {
+        unreachable!("CallRecord::start holds a Start entry")
+    };
+    let write_request = HostRequestToolAttachmentWrite::from_value(
+        write_params
+            .request
+            .as_ref()
+            .expect("write request")
+            .value(),
+    )
+    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let write_end = write
+        .ends
+        .first()
+        .map(|entry| entry.oplog_index)
+        .expect("accepted write End");
+    let failures = settled
+        .starts_of(TOOL_OUTPUT_FAIL_FN)
+        .into_iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start) => {
+                let request = HostRequestToolAttachmentFail::from_value(
+                    start.request.as_ref().expect("fail request").value(),
+                )
+                .expect("typed fail request");
+                (request.attachment == write_request.request.attachment).then_some((entry, request))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [(failure, request)] = failures.as_slice() else {
+        panic!("the output must have exactly one application fail: {failures:?}");
+    };
+    assert_eq!(request.reason, ByteStreamFailure::Cancelled);
+    assert!(
+        matches!(&failure.attribution,
+            PublicOplogEntryAttribution::Entity(entity)
+                if entity.invocation.start_index == starts[0]),
+        "the application fail is attributed to the tool body: {failure:?}"
+    );
+    let failure_call = settled.call(failure.oplog_index);
+    let response = failure_call.end_response::<HostResponseToolAttachmentTerminalResult>()?;
     assert_eq!(
-        tool_call.cancellations.len(),
-        1,
-        "the tool invocation must have exactly one cancellation terminal"
+        response.outcome,
+        ToolAttachmentTerminalOutcome::Selected(ToolAttachmentTerminal::Application(
+            ByteStreamCloseCause::Failed(ByteStreamFailure::Cancelled)
+        ))
+    );
+    let failure_end = failure_call.ends[0].oplog_index;
+    let delivered = failure_call
+        .deliveries
+        .first()
+        .map(|entry| entry.oplog_index)
+        .expect("application fail delivery");
+    assert!(
+        write_end < failure.oplog_index
+            && failure.oplog_index < failure_end
+            && failure_end < delivered
+            && delivered < body_end,
+        "the write End at {write_end}, the application fail at {}, its End at {failure_end} \
+         and its delivery at {delivered} precede the body's End at {body_end}",
+        failure.oplog_index
     );
     let controls = settled
         .iter()
@@ -1014,10 +1081,6 @@ async fn assert_reconstructed_unread_output(
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert!(
-        !controls.is_empty(),
-        "attachment cancellation must have durable provenance"
-    );
     for (position, (index, control)) in controls.iter().enumerate() {
         assert!(
             controls[..position]
@@ -1026,17 +1089,10 @@ async fn assert_reconstructed_unread_output(
             "reconstruction must not select attachment cancellation twice"
         );
         assert!(
-            tool_call
-                .cancellations
-                .iter()
-                .any(|cancel| cancel.oplog_index > *index),
-            "attachment closure must precede entity cancellation"
+            *index < body_end,
+            "attachment closure must precede the body terminal"
         );
     }
-    assert!(
-        tool_call.ends.is_empty(),
-        "a cancelled tool invocation must not also finish successfully"
-    );
     Ok(())
 }
 

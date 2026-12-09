@@ -18,18 +18,81 @@
 //! entries at or before the cut survive, everything after it is dropped (revert) or never copied
 //! (fork). A retained `Start` without its terminal uses ordinary incomplete-call recovery;
 //! a retained accessor `End` without its completion marker is delivered at the replay tail.
-//! Outcomes beyond the cut do not constrain these calls. Remote transactions still require a
-//! cut that preserves their committed/rolled-back outcome.
+//! Remote transactions require a cut that preserves their committed/rolled-back outcome.
+//! A fork must not repair a dispatched awaited RPC under the source's dispatch identity, and a
+//! revert must not remove a target's durable admission protection.
 
 use crate::services::oplog::retention::OplogRetention;
 use crate::worker::status::update_queue::UpdateQueue;
 use golem_common::base_model::OplogIndex;
 use golem_common::model::PendingUpdateKind;
-use golem_common::model::oplog::{OplogEntry, OplogIndexRange, UpdateDescription};
+use golem_common::model::oplog::payload::host_functions::HostFunctionName;
+use golem_common::model::oplog::{
+    AwaitedRpcRecord, OplogEntry, OplogIndexRange, OplogPayload, UpdateDescription,
+};
 use golem_common::model::regions::{DeletedRegions, OplogRegion};
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::future::Future;
+
+/// Checks only the child's retained prefix. Source activity beyond the captured horizon must
+/// not let the child repair an awaited call under the source's dispatch identity.
+pub(crate) fn validate_forked_awaited_calls(
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+    deleted: &DeletedRegions,
+) -> Result<(), String> {
+    let mut incomplete = std::collections::BTreeSet::new();
+    for (index, entry) in entries {
+        if deleted.is_in_deleted_region(*index) {
+            continue;
+        }
+        match entry {
+            OplogEntry::Start {
+                function_name: HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult,
+                ..
+            } => {
+                incomplete.insert(*index);
+            }
+            OplogEntry::End { start_index, .. } | OplogEntry::Cancelled { start_index, .. } => {
+                incomplete.remove(start_index);
+            }
+            _ => {}
+        }
+    }
+    incomplete.first().map_or(Ok(()), |index| {
+        Err(format!("fork cut leaves awaited RPC at {index} incomplete"))
+    })
+}
+
+/// Hydrated target protocol facts remain authoritative across source reverts and delayed sends.
+pub(crate) fn validate_reverted_awaited_rpc(
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+    cut: OplogIndex,
+    deleted: &DeletedRegions,
+) -> Result<(), String> {
+    for (index, entry) in entries.range(cut.next()..) {
+        if deleted.is_in_deleted_region(*index) {
+            continue;
+        }
+        let OplogEntry::AwaitedRpc { record, .. } = entry else {
+            continue;
+        };
+        let OplogPayload::Inline(record) = record else {
+            return Err(format!("awaited RPC payload at {index} was not hydrated"));
+        };
+        if matches!(
+            record.as_ref(),
+            AwaitedRpcRecord::Reserved { .. }
+                | AwaitedRpcRecord::Disposition { .. }
+                | AwaitedRpcRecord::Observed { .. }
+        ) {
+            return Err(format!(
+                "revert removes awaited RPC target protection at {index}"
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevertUpdateBoundaryError {
@@ -254,13 +317,16 @@ where
             )),
             // Keep this exhaustive: every new entry that can reference an earlier opening entry
             // must be considered before it is allowed across a fork/snapshot cut point.
-            OplogEntry::Create { .. }
+            OplogEntry::AwaitedRpc { .. }
+            | OplogEntry::Create { .. }
             | OplogEntry::Start { .. }
             | OplogEntry::End { .. }
             | OplogEntry::Cancelled { .. }
             | OplogEntry::CompletionDiscarded { .. }
             | OplogEntry::CompletionDelivered { .. }
             | OplogEntry::FilesystemOrderingPoint { .. }
+            | OplogEntry::InvocationCancelRequested { .. }
+            | OplogEntry::InvocationCancelDelivered { .. }
             | OplogEntry::AgentInvocationStarted { .. }
             | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }

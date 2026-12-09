@@ -174,6 +174,7 @@ fn span_lifecycle_projections_keep_asymmetric_ids_and_timestamps() {
             start_index: golem_common::base_model::OplogIndex::INITIAL,
             partial: None,
             span_finished: Some(cancelled.clone()),
+            awaited_rpc_binding: Some(golem_common::base_model::OplogIndex::from_u64(2)),
         },
     ];
     for entry in raw_entries {

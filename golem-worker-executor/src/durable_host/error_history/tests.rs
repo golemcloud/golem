@@ -53,7 +53,9 @@ impl Retained {
     }
 
     async fn with_oplog(oplog: RetainedOplog, entries: Vec<OplogEntry>) -> Self {
-        oplog.add(entries).await;
+        oplog
+            .add(std::iter::once(oplog.create_entry()).chain(entries))
+            .await;
         Self {
             oplog,
             config: Arc::new(GolemConfig::default()),
@@ -131,7 +133,6 @@ fn started() -> OplogEntry {
 #[test]
 async fn the_last_error_walk_stops_at_the_retained_start() {
     let retained = Retained::new(vec![
-        dated_entry(1),
         OplogEntry::Error {
             timestamp: Timestamp::from(2),
             entity_parent_start_index: None,
@@ -181,14 +182,8 @@ async fn the_last_error_walk_stops_at_the_retained_start() {
 /// when the start is above 1: the error of the agent is not in the current invocation.
 #[test]
 async fn a_boundary_after_the_retained_start_gives_no_last_error() {
-    let retained = Retained::new(vec![
-        dated_entry(1),
-        error(2, 1),
-        dated_entry(3),
-        started(),
-        dated_entry(5),
-    ])
-    .await;
+    let retained =
+        Retained::new(vec![error(2, 1), dated_entry(3), started(), dated_entry(5)]).await;
     retained.oplog.advance(3).await;
     let failed = AgentStatusRecord {
         status: AgentStatus::Failed,
@@ -212,13 +207,7 @@ async fn a_boundary_after_the_retained_start_gives_no_last_error() {
 /// when the walk reaches the start: it has no error to report.
 #[test]
 async fn a_running_agent_with_a_retry_state_gives_no_expired_error() {
-    let retained = Retained::new(vec![
-        dated_entry(1),
-        error(2, 1),
-        dated_entry(3),
-        dated_entry(4),
-    ])
-    .await;
+    let retained = Retained::new(vec![error(2, 1), dated_entry(3), dated_entry(4)]).await;
     retained.oplog.advance(3).await;
     let running = AgentStatusRecord {
         status: AgentStatus::Running,
@@ -246,7 +235,6 @@ async fn a_running_agent_with_a_retry_state_gives_no_expired_error() {
 #[test]
 async fn the_stderr_walk_stops_at_the_retained_start() {
     let retained = Retained::new(vec![
-        dated_entry(1),
         stderr("old"),
         started(),
         stderr("new"),
@@ -271,7 +259,7 @@ async fn the_stderr_walk_stops_at_the_retained_start() {
 /// does not guess a start, because the oplog can drop index 1.
 #[test]
 async fn a_retention_that_does_not_read_is_the_last_error() {
-    let (retained, faults) = Retained::with_faults(vec![dated_entry(1), error(2, 1)]).await;
+    let (retained, faults) = Retained::with_faults(vec![error(2, 1)]).await;
     let status = AgentStatusRecord {
         status: AgentStatus::Failed,
         ..Default::default()
@@ -299,8 +287,7 @@ async fn a_retention_that_does_not_read_is_the_last_error() {
 /// stderr.
 #[test]
 async fn a_retention_that_does_not_read_gives_no_stderr() {
-    let (retained, faults) =
-        Retained::with_faults(vec![dated_entry(1), started(), stderr("tail")]).await;
+    let (retained, faults) = Retained::with_faults(vec![started(), stderr("tail")]).await;
     faults.fail("read_retention", 1, unavailable());
 
     assert_eq!(
@@ -321,7 +308,7 @@ async fn a_retention_that_does_not_read_gives_no_stderr() {
 async fn a_window_that_does_not_read_keeps_the_stderr_of_the_later_windows() {
     let last = BACKWARD_OPLOG_SCAN_WINDOW + 2;
     let (retained, faults) = Retained::with_faults(
-        (1..=last - 2)
+        (2..=last - 2)
             .map(dated_entry)
             .chain([started(), stderr("tail")])
             .collect(),

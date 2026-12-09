@@ -30,7 +30,7 @@ use golem_service_base::model::auth::GolemSecurityScheme;
 use golem_service_base::model::auth::surface::Surface;
 use poem_openapi::param::{Header, Path, Query};
 use poem_openapi::payload::Json;
-use poem_openapi_derive::{Enum, Object, OpenApi, Union};
+use poem_openapi_derive::{ApiResponse, Enum, Object, OpenApi, Union};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::Instrument;
@@ -207,10 +207,12 @@ impl InvocationApi {
 
     /// Cancel an invocation
     ///
-    /// A `pending` or `scheduled` invocation becomes `cancelled` at once and never runs. A
-    /// terminal invocation keeps its state. Both answer `200` with the invocation's state.
-    /// Cancelling an invocation that already started is not supported yet and answers `409`
-    /// with the code `CANNOT_CANCEL_RUNNING_INVOCATION`.
+    /// A `pending` or `scheduled` invocation becomes `cancelled` at once and never runs, and
+    /// the answer is `200`. A started invocation records a cancel request, which its code
+    /// observes through `invocation-context`; the answer is `202` with `cancelRequested` set,
+    /// and the invocation ends when its code returns. A request after the invocation's result
+    /// still reaches its background work. A terminal invocation keeps its state, and the answer
+    /// is `200`.
     #[oai(
         path = "/:environment_id/invocations/:invocation_id/cancel",
         method = "post",
@@ -221,7 +223,7 @@ impl InvocationApi {
         environment_id: Path<EnvironmentId>,
         invocation_id: Path<String>,
         token: GolemSecurityScheme,
-    ) -> Result<Json<InvocationSummary>> {
+    ) -> Result<CancelInvocationResponse> {
         let auth = self.auth_service.authenticate_token(token.secret()).await?;
         let invocation_id = parse_invocation_id(&invocation_id.0)?;
         let record = recorded_http_api_request!(
@@ -234,10 +236,26 @@ impl InvocationApi {
             .cancel_invocation_by_id(environment_id.0, &invocation_id, auth, Surface::Rest)
             .instrument(record.span.clone())
             .await
-            .map(Json)
+            .map(|summary| {
+                if summary.state.is_terminal() {
+                    CancelInvocationResponse::Terminal(Json(summary))
+                } else {
+                    CancelInvocationResponse::Requested(Json(summary))
+                }
+            })
             .map_err(Into::into);
         record.result(response)
     }
+}
+
+#[derive(ApiResponse, Debug)]
+pub enum CancelInvocationResponse {
+    /// The invocation is terminal: it was withdrawn, or it had already ended.
+    #[oai(status = 200)]
+    Terminal(Json<InvocationSummary>),
+    /// The invocation has started and is not terminal: a cancel request is recorded.
+    #[oai(status = 202)]
+    Requested(Json<InvocationSummary>),
 }
 
 fn parse_invocation_id(text: &str) -> Result<OwnedInvocationId> {
@@ -308,6 +326,10 @@ pub struct InvocationSummary {
     pub operation: Option<String>,
     pub accepted_at: Option<OpenApiTimestamp>,
     pub changed_at: OpenApiTimestamp,
+    /// Whether a recorded cancel request is in effect: from the request until the invocation
+    /// and its background work end. A request is a flag, never a state: the invocation keeps
+    /// running until its code observes the request and returns.
+    pub cancel_requested: bool,
 }
 
 /// An invocation with its result. `result` is present once the invocation is `completed`,

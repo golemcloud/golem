@@ -1504,6 +1504,31 @@ impl Walker<'_, '_> {
             }) => Fields::new()
                 .add("invocationId", self.tok(invocation_id))
                 .build(),
+            PublicOplogEntry::AwaitedRpc(AwaitedRpcParams {
+                timestamp: _,
+                invocation_id,
+                record_kind,
+            }) => Fields::new()
+                .add("invocationId", self.tok(invocation_id))
+                .add("recordKind", self.tok(record_kind))
+                .build(),
+            PublicOplogEntry::InvocationCancelRequested(InvocationCancelRequestedParams {
+                timestamp: _,
+                invocation_id,
+                entity_parent_start_index,
+            }) => Fields::new()
+                .add("invocationId", self.tok(invocation_id))
+                .opt(
+                    "entityParentStartIndex",
+                    entity_parent_start_index.as_ref().map(idx),
+                )
+                .build(),
+            PublicOplogEntry::InvocationCancelDelivered(InvocationCancelDeliveredParams {
+                timestamp: _,
+                invocation_id,
+            }) => Fields::new()
+                .add("invocationId", self.tok(invocation_id))
+                .build(),
             PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
                 timestamp: _,
                 transaction_id,

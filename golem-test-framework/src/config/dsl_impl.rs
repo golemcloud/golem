@@ -1089,10 +1089,18 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
             .await;
         let invocation_id =
             golem_common::model::OwnedInvocationId::new(agent_id.agent_id, *idempotency_key);
-        let invocation = client
+        match client
             .cancel_invocation(&agent_id.environment_id.0, &invocation_id.to_string())
-            .await?;
-        Ok(invocation.state == golem_client::model::InvocationState::Cancelled)
+            .await
+        {
+            Ok(invocation) => Ok(invocation.state
+                == golem_client::model::InvocationState::Cancelled
+                || invocation.cancel_requested),
+            Err(golem_client::Error::Item(
+                golem_client::api::InvocationCancelInvocationError::Error202(_),
+            )) => Ok(true),
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn get_file_system_node(

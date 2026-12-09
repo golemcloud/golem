@@ -139,6 +139,16 @@ fn invocation_handle_owner(
 
 #[async_trait]
 pub trait Rpc: Send + Sync {
+    /// Relays a proof of a committed source binding or cancellation to its exact existing target.
+    /// The receiver verifies retained source evidence independently of the routing envelope.
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerExecutorError,
+    >;
+
     /// Observes or cancels an existing accepted invocation in the environment of the caller's
     /// immediate principal. The target answers only its recorded starter, or a caller with the
     /// applicable management permission; any other caller is denied before anything about the
@@ -230,6 +240,7 @@ pub trait Rpc: Send + Sync {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError>;
 
     async fn invoke_and_await_streaming(
@@ -251,6 +262,7 @@ pub trait Rpc: Send + Sync {
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _scope_card: Option<ScopeCard>,
+        _awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<DurableRpcInvocationResult, RpcError> {
         Err(RpcError::ProtocolError {
             details: "durable streaming invocation is not supported by this RPC implementation"
@@ -407,10 +419,6 @@ pub enum RpcError {
     Cancelled {
         details: String,
     },
-    /// A cancellation found the invocation already running.
-    CannotCancelRunning {
-        details: String,
-    },
 }
 
 impl From<SerializableRpcError> for RpcError {
@@ -425,9 +433,6 @@ impl From<SerializableRpcError> for RpcError {
             SerializableRpcError::RemoteAgentError { error } => Self::RemoteAgentError { error },
             SerializableRpcError::Conflict { details } => Self::Conflict { details },
             SerializableRpcError::Cancelled { details } => Self::Cancelled { details },
-            SerializableRpcError::CannotCancelRunning { details } => {
-                Self::CannotCancelRunning { details }
-            }
         }
     }
 }
@@ -446,9 +451,6 @@ impl From<RpcError> for SerializableRpcError {
             }
             RpcError::Conflict { details } => SerializableRpcError::Conflict { details },
             RpcError::Cancelled { details } => SerializableRpcError::Cancelled { details },
-            RpcError::CannotCancelRunning { details } => {
-                SerializableRpcError::CannotCancelRunning { details }
-            }
         }
     }
 }
@@ -465,9 +467,6 @@ impl Display for RpcError {
             RpcError::RemoteAgentError { error } => write!(f, "Remote agent error: {error}"),
             RpcError::Conflict { details } => write!(f, "Conflict: {details}"),
             RpcError::Cancelled { details } => write!(f, "Cancelled: {details}"),
-            RpcError::CannotCancelRunning { details } => {
-                write!(f, "Cannot cancel a running invocation: {details}")
-            }
         }
     }
 }
@@ -519,11 +518,6 @@ impl From<WorkerExecutorError> for RpcError {
             error @ WorkerExecutorError::InvocationCancelled => RpcError::Cancelled {
                 details: error.to_string(),
             },
-            error @ WorkerExecutorError::CannotCancelRunningInvocation => {
-                RpcError::CannotCancelRunning {
-                    details: error.to_string(),
-                }
-            }
             WorkerExecutorError::InvalidRequest { details } => RpcError::RemoteAgentError {
                 error: Box::new(ModelAgentError::InvalidInput(details)),
             },
@@ -559,7 +553,6 @@ impl From<crate::preview2::golem::agent::host::RpcError> for RpcError {
             WitRpcError::RemoteInternalError(details) => Self::RemoteInternalError { details },
             WitRpcError::Conflict(details) => Self::Conflict { details },
             WitRpcError::Cancelled(details) => Self::Cancelled { details },
-            WitRpcError::CannotCancelRunning(details) => Self::CannotCancelRunning { details },
             WitRpcError::RemoteAgentError(err) => {
                 match golem_common::schema::agent::wit::decode_agent_error(err) {
                     Ok(error) => Self::RemoteAgentError {
@@ -583,7 +576,6 @@ impl From<RpcError> for crate::preview2::golem::agent::host::RpcError {
             RpcError::RemoteInternalError { details } => Self::RemoteInternalError(details),
             RpcError::Conflict { details } => Self::Conflict(details),
             RpcError::Cancelled { details } => Self::Cancelled(details),
-            RpcError::CannotCancelRunning { details } => Self::CannotCancelRunning(details),
             RpcError::RemoteAgentError { error } => {
                 match golem_common::schema::agent::wit::encode_agent_error(&error) {
                     Ok(error) => Self::RemoteAgentError(error),
@@ -717,6 +709,7 @@ pub struct DirectWorkerInvocationRpc<Ctx: WorkerCtx> {
     leak_sentinel: Arc<()>,
 }
 
+pub(crate) mod awaited_rpc;
 pub mod denials;
 mod dependencies;
 mod direct;

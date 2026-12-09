@@ -14,6 +14,7 @@
 
 use super::*;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationReturnedParams;
+use golem_common::model::oplog::public_oplog_entry::AwaitedRpcParams;
 
 fn encode_tool_error(error: SerializableToolError) -> Result<wire::ToolError, String> {
     Ok(match error {
@@ -445,6 +446,20 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         anchor: anchor.into(),
         point: point,
+    } }
+    InvocationCancelRequested { record InvocationCancelRequestedParams => InvocationCancelRequestedParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        entity_parent_start_index: entity_parent_start_index.map(Into::into),
+    } }
+    AwaitedRpc { record AwaitedRpcParams => AwaitedRpcParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        record_kind: record_kind,
+    } }
+    InvocationCancelDelivered { record InvocationCancelDeliveredParams => InvocationCancelDeliveredParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
     } }
     SnapshotConfirmed { record SnapshotConfirmedParams => SnapshotConfirmedParameters {
         timestamp: timestamp.into(),

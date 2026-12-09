@@ -641,6 +641,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
             let mut final_unload_request = None;
             let mut unloaded_interrupt = None;
             let mut cleanup_ephemeral_worker = false;
+            let mut settled_before_stop = false;
 
             if let Some(interrupt) = self.pending_interrupt().await {
                 let kind = interrupt.kind;
@@ -894,6 +895,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         final_decision = Some(decision);
                     }
                     cleanup_ephemeral_worker = result.cleanup_ephemeral_worker;
+                    settled_before_stop = result.settled_before_stop;
                     break 'resident;
                 }
                 prepared = PreparedAgent::Resident(agent);
@@ -949,6 +951,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
 
             if let Some(kind) = final_interrupt
                 && (unloaded_interrupt.is_none() || cleanup_ephemeral_worker)
+                && !settled_before_stop
                 && !self.parent.state_actor.lifecycle_is_closed()
             {
                 self.record_retry_interrupt_failure(&prepared.runtime().store, kind)
@@ -1451,6 +1454,8 @@ enum CommandOutcome {
     /// there is one, is the failure that stopped the agent, which its waiters get instead of the
     /// ordinary end of an ephemeral agent.
     BreakInnerLoopAndArchiveEphemeralOplog(RetryDecision, Option<WorkerExecutorError>),
+    /// A completed invocation preserved a pending worker stop instead of driving the Store.
+    BreakAfterSettlement { cleanup_ephemeral: bool },
     /// Continue processing in the inner loop
     Continue,
     /// Stop draining for now and wait for the next command or idle timer wakeup
@@ -1465,6 +1470,8 @@ struct InnerInvocationLoopResult {
     // A taken no-body demand still owns its lifecycle marker after physical disposal.
     unloaded_interrupt: Option<PendingWorkerInterrupt>,
     cleanup_ephemeral_worker: bool,
+    /// An ephemeral invocation completed before its stop; do not convert its result to failure.
+    settled_before_stop: bool,
     recovery_failure: Option<WorkerExecutorError>,
     cleanup_failure: Option<WorkerExecutorError>,
     filesystem_limit_update: Option<PendingFilesystemLimitUpdate>,
@@ -1479,6 +1486,11 @@ impl InnerInvocationLoopResult {
             self.unload_request = Some(interrupt.unload_request);
         }
         self.unloaded_interrupt = interrupt;
+        if self.settled_before_stop {
+            // A completed ephemeral method is terminal even when the worker's stop requested
+            // suspension or restart. Preserve its request metadata without reconstructing it.
+            self.retry_decision = Some(RetryDecision::None);
+        }
         self
     }
 }

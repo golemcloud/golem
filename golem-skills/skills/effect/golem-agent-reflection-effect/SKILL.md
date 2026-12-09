@@ -113,7 +113,7 @@ Capabilities, futures, and streams cannot be packed or unpacked as reflected JSO
 
 ## Cancellation, streams, and cleanup
 
-Agent calls are Effects: interrupting an awaited call withdraws the invocation on a best-effort basis while it has not started, and only stops waiting after it started, so remote side effects may already have happened. `trigger` and `schedule` (and `triggerValue` / `scheduleValue`) succeed with an `Invocation` handle once the target accepted the invocation. The current scope owns the handle; closing the scope only detaches. Use its `status`, `awaitResult` and `cancel` Effects while the scope is open:
+Agent calls are Effects: interrupting an awaited call withdraws the invocation on a best-effort basis while it has not started, and sends it a cancel request after it started, which its code may honour or ignore, so remote side effects may already have happened. `trigger` and `schedule` (and `triggerValue` / `scheduleValue`) succeed with an `Invocation` handle once the target accepted the invocation. The current scope owns the handle; closing the scope only detaches. Use its `status`, `awaitResult` and `cancel` Effects while the scope is open:
 
 ```ts
 import { Effect } from "effect"

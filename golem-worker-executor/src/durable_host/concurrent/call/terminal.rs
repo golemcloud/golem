@@ -752,6 +752,7 @@ pub(super) fn response_has_bounded_encoding_stack<Resp: 'static>() -> bool {
         TypeId::of::<HostResponseMonotonicClockTimestamp>(),
         TypeId::of::<HostResponseWallClock>(),
         TypeId::of::<HostResponseGolemAgentWebhookUrl>(),
+        TypeId::of::<HostResponseGolemAgentCancelRequested>(),
         TypeId::of::<HostResponseGolemApiIdempotencyKey>(),
         TypeId::of::<HostResponseGolemApiPromiseCompletion>(),
         TypeId::of::<HostResponseGolemApiPromiseResult>(),

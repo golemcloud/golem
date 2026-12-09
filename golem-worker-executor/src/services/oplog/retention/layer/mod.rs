@@ -19,7 +19,7 @@
 //! staged oplog: `create_staged` gives the handle of the inner service. The layers below it move
 //! entries between storage tiers with their own handles and do not see the retained start.
 
-use super::{OplogRetention, read_oplog_retention, remove_oplog_retention};
+use super::{OplogRetention, oplog_fingerprint, read_oplog_retention, remove_oplog_retention};
 use crate::model::ExecutionStatus;
 use crate::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog,
@@ -122,6 +122,13 @@ impl Oplog for RetentionOplog {
 
     fn enqueue_add(&self, entry: OplogEntry) -> OplogAddReceipt {
         self.inner.enqueue_add(entry)
+    }
+
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError> {
+        self.inner.add_atomic_batch(entries).await
     }
 
     async fn add_durable_stream_batch(
@@ -299,8 +306,8 @@ impl Oplog for RetentionOplog {
 
 /// The [`OplogService`] that reads the retention record of each agent oplog and keeps every read
 /// at or after the retained start. `create` and `create_fresh` read no record, so the handle of a
-/// new oplog starts at index 1. `open` and the reads of the service read the record, also a record
-/// that an earlier incarnation of the agent left. The delete removes the record only after the
+/// new oplog starts at index 1. `open` and the reads of the service read the exact incarnation's
+/// record. The delete removes that record only after the
 /// delete of the oplog succeeds (fenced for a durable oplog). When the fence refuses the delete, or
 /// the delete fails, the record stays, and the oplog that stays keeps its start.
 pub struct RetentionOplogService {
@@ -498,7 +505,13 @@ impl OplogService for RetentionOplogService {
         execution_status: read_only_lock::std::ReadOnlyLock<ExecutionStatus>,
         shard_epoch: Option<ShardEpoch>,
     ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
-        let retention = self.retention(owned_agent_id, agent_mode).await?;
+        let retention = read_oplog_retention(
+            self.key_value_storage.as_ref(),
+            owned_agent_id,
+            agent_mode,
+            initial_worker_metadata.fingerprint,
+        )
+        .await?;
         let inner = self
             .inner
             .open(
@@ -544,7 +557,18 @@ impl OplogService for RetentionOplogService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> Result<OplogRetention, UnreadableOplog> {
-        read_oplog_retention(self.key_value_storage.as_ref(), owned_agent_id, agent_mode).await
+        match oplog_fingerprint(self.inner.as_ref(), owned_agent_id, agent_mode).await? {
+            Some(fingerprint) => {
+                read_oplog_retention(
+                    self.key_value_storage.as_ref(),
+                    owned_agent_id,
+                    agent_mode,
+                    fingerprint,
+                )
+                .await
+            }
+            None => Ok(OplogRetention::FULL),
+        }
     }
 
     async fn assert_owning_epoch(
@@ -565,12 +589,23 @@ impl OplogService for RetentionOplogService {
         agent_mode: AgentMode,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError> {
+        let fingerprint = oplog_fingerprint(self.inner.as_ref(), owned_agent_id, agent_mode)
+            .await
+            .map_err(OplogError::Unreadable)?;
         self.inner
             .delete(lifecycle, owned_agent_id, agent_mode, expected_epoch)
             .await?;
-        remove_oplog_retention(self.key_value_storage.as_ref(), owned_agent_id, agent_mode)
+        if let Some(fingerprint) = fingerprint {
+            remove_oplog_retention(
+                self.key_value_storage.as_ref(),
+                owned_agent_id,
+                agent_mode,
+                fingerprint,
+            )
             .await
-            .map_err(OplogError::Maintenance)
+            .map_err(OplogError::Maintenance)?;
+        }
+        Ok(())
     }
 
     async fn read_exact(

@@ -427,6 +427,8 @@ export class Caller {
 export interface InvocationContextShape {
   /** Who caused the running invocation. Read from the host on first use. */
   readonly caller: Caller
+  /** Cancellation delivery for this invocation, including its background work. */
+  readonly signal: AbortSignal
 }
 
 /**

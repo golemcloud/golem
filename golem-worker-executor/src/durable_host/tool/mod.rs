@@ -377,6 +377,7 @@ struct ToolExecution {
     parent: crate::worker::owner_lane::OwnerInvocationId,
     invocation: golem_common::model::entity::EntityInvocationId,
     start: golem_common::model::oplog::OplogIndex,
+    cancel_scope: Option<golem_common::model::InvocationCancelScope>,
     operation: operation::OwnerToolOperation,
     cancellable: bool,
     state: Mutex<ToolExecutionState>,

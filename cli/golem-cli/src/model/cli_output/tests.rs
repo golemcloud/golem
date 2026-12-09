@@ -3523,6 +3523,15 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             anchor: OplogIndex::from_u64(3),
             point: 1,
         }),
+        PublicOplogEntry::InvocationCancelRequested(InvocationCancelRequestedParams {
+            timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(7)),
+            entity_parent_start_index: Some(OplogIndex::from_u64(3)),
+        }),
+        PublicOplogEntry::InvocationCancelDelivered(InvocationCancelDeliveredParams {
+            timestamp: timestamp(),
+            invocation_id: InvocationId(Uuid::from_u128(7)),
+        }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams {
             timestamp: timestamp(),
         }),
@@ -6239,17 +6248,21 @@ fn arb_invocation_summary() -> BoxedStrategy<golem_client::model::InvocationSumm
         proptest::option::of(arb_small_string()),
         proptest::option::of(arb_datetime()),
         arb_datetime(),
+        any::<bool>(),
     )
         .prop_map(
-            |(uuid, agent, state, kind, operation, accepted_at, changed_at)| InvocationSummary {
-                invocation_id: format!("{agent}.{uuid}"),
-                agent_id: agent,
-                environment_id: uuid,
-                state,
-                kind,
-                operation,
-                accepted_at,
-                changed_at,
+            |(uuid, agent, state, kind, operation, accepted_at, changed_at, cancel_requested)| {
+                InvocationSummary {
+                    invocation_id: format!("{agent}.{uuid}"),
+                    agent_id: agent,
+                    environment_id: uuid,
+                    state,
+                    kind,
+                    operation,
+                    accepted_at,
+                    changed_at,
+                    cancel_requested,
+                }
             },
         )
         .boxed()

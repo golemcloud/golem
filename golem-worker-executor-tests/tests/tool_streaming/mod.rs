@@ -49,9 +49,7 @@ use golem_common::model::caller::Caller;
 use golem_common::model::component::{ComponentName, ComponentRevision};
 use golem_common::model::component_metadata::ComponentProvisionConfig;
 use golem_common::model::deployment::DeploymentRevision;
-use golem_common::model::durable_stream::{
-    SessionFailure, StreamError, StreamSessionRecord, StreamTerminal,
-};
+use golem_common::model::durable_stream::{StreamError, StreamSessionRecord, StreamTerminal};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::json::NormalizedJsonValue;
@@ -135,6 +133,7 @@ mod builtin_tools_and_generated_clients;
 mod busy_period_tools;
 mod caller_chains;
 mod completed_reconstruction;
+mod cooperative_cancellation;
 mod dropped_waits;
 mod durable_entity_blob;
 mod effect_stream_middleware;

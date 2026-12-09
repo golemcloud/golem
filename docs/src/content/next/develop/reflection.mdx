@@ -696,7 +696,7 @@ Use `WithConfigValue` for a native value. `Create` also takes `reflection.Keyed(
 
 ## Trigger, schedule, and cancel calls
 
-Awaited calls return results and invocation metadata. Metadata contains the target agent ID and the invocation ID. Triggered and scheduled calls return an invocation handle once the target has durably accepted the invocation, without waiting for its result. The handle's ID identifies the invocation; its status, await-result and cancel operations observe or withdraw it, as described in [Invocation handles](/next/develop/rpc#invocation-handles). Cancel returns `true` when it withdrew an invocation that had not started, `false` when it already finished or was already cancelled, and fails with `cannot-cancel-running` while it runs. Only the caller that started the invocation, or a manager, can use the handle; dropping it only detaches.
+Awaited calls return results and invocation metadata. Metadata contains the target agent ID and the invocation ID. Triggered and scheduled calls return an invocation handle once the target has durably accepted the invocation, without waiting for its result. The handle's ID identifies the invocation; its status, await-result and cancel operations observe or withdraw it, as described in [Invocation handles](/next/develop/rpc#invocation-handles). Cancel returns `true` when it withdrew an invocation that had not started or recorded a cancel request for a running one, and `false` when it already finished and its background work ended, or was already withdrawn. Only the caller that started the invocation, or a manager, can use the handle; dropping it only detaches.
 
 These examples use an application-supplied absolute time `at`. Abandoning a running call does not undo remote side effects or prove that the invocation never ran.
 
@@ -721,7 +721,7 @@ try {
 }
 ```
 
-`at` has `seconds: bigint` and `nanoseconds: number`. Aborting an awaited call's `AbortSignal` withdraws the invocation on a best-effort basis while it has not started, and otherwise only stops waiting. `triggerValue` and `scheduleValue` take schema values. Inspect structured remote errors with `isRemoteCallError`, not by parsing messages.
+`at` has `seconds: bigint` and `nanoseconds: number`. Aborting an awaited call's `AbortSignal` withdraws the invocation on a best-effort basis while it has not started, and sends it a cancel request while it runs. `triggerValue` and `scheduleValue` take schema values. Inspect structured remote errors with `isRemoteCallError`, not by parsing messages.
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -733,7 +733,7 @@ const scheduled = yield* method.schedule(at, { by: 5 })
 const withdrawn = yield* scheduled.cancel
 ```
 
-`at` has `seconds: bigint` and `nanoseconds: number`. The current scope owns each handle; closing it only detaches. Interrupting an awaited call withdraws the invocation on a best-effort basis while it has not started, and otherwise only stops waiting; failures remain typed Effect errors.
+`at` has `seconds: bigint` and `nanoseconds: number`. The current scope owns each handle; closing it only detaches. Interrupting an awaited call withdraws the invocation on a best-effort basis while it has not started, and sends it a cancel request while it runs; failures remain typed Effect errors.
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -746,7 +746,7 @@ let withdrawn = scheduled.cancel().await?;
 let again = method.invocation(scheduled.id()); // rebuilds the handle; no remote call
 ```
 
-`at` is `golem_rust::ScheduledTime`. Trigger and schedule use native input values. Dropping an unfinished awaited `invoke_value` future withdraws the invocation on a best-effort basis while it has not started.
+`at` is `golem_rust::ScheduledTime`. Trigger and schedule use native input values. Dropping an unfinished awaited `invoke_value` future withdraws the invocation on a best-effort basis while it has not started, and sends it a cancel request while it runs.
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -764,7 +764,7 @@ val withdrawn = method.map(_.scheduleJson(at, args).flatMap {
 })
 ```
 
-`at` is `golem.Datetime`. Awaited reflected agent calls return a `Future`, with no public pending-call cancellation handle. Trigger and schedule complete with a `golem.runtime.rpc.Invocation` handle once the target has durably accepted the invocation; `cancel()` withdraws an invocation that has not started.
+`at` is `golem.Datetime`. Awaited reflected agent calls return a `Future`, with no public pending-call cancellation handle. Trigger and schedule complete with a `golem.runtime.rpc.Invocation` handle once the target has durably accepted the invocation; `cancel()` withdraws an invocation that has not started, or requests the cancellation of a running one.
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -790,7 +790,7 @@ scheduled := golem.Must(client.Schedule(at, "add", args))
 withdrawn, err := scheduled.Cancel()
 ```
 
-`at` is a `time.Time`. Both return a `*golem.Invocation[any]`, whose `AwaitResult` reads canonical JSON as `Call` does. An awaited `Call` cannot be withdrawn by abandoning it; run several calls at once in separate goroutines. Use `errors.As` to inspect `*golem.RemoteCallError` and its structured cause, such as kind `golem.RemoteCannotCancelRunning`.
+`at` is a `time.Time`. Both return a `*golem.Invocation[any]`, whose `AwaitResult` reads canonical JSON as `Call` does. An awaited `Call` cannot be withdrawn by abandoning it; run several calls at once in separate goroutines. Use `errors.As` to inspect `*golem.RemoteCallError` and its structured cause, such as kind `golem.RemoteCancelled`.
   </Tabs.Tab>
 </Tabs>
 

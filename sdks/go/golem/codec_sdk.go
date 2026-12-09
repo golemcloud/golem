@@ -80,10 +80,11 @@ func compileSecret(c *engine.Codec, inner *engine.Codec) {
 	// An invocation carries a secret as a handle, never as plaintext: sending
 	// one hands a handle on, and a received one is revealed through the host.
 	c.Encode = func(b *engine.ValBuilder, v reflect.Value) int32 {
-		h, err := v.Interface().(secretTaker).secretTake()
+		h, restore, err := v.Interface().(secretTaker).secretTake()
 		if err != nil {
 			panic(&engine.EncodeError{Msg: err.Error()})
 		}
+		b.Moved(restore)
 		return b.Push(types.MakeSchemaValueNodeSecretValue(h))
 	}
 	c.Decode = func(d *engine.Decoder, dst reflect.Value, idx int32) error {

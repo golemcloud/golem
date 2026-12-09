@@ -379,7 +379,11 @@ export type ToolInvocationContext<
   Stdout extends StreamPresence = StreamPresence,
   Stderr extends StreamPresence = StreamPresence,
 > = Simplify<
-  { readonly caller: Caller } & StreamContextField<'stdin', Stdin, ReadableStream<Uint8Array>> &
+  { readonly caller: Caller; readonly signal: AbortSignal } & StreamContextField<
+    'stdin',
+    Stdin,
+    ReadableStream<Uint8Array>
+  > &
     StreamContextField<'stdout', Stdout, WritableStream<Uint8Array>> &
     StreamContextField<'stderr', Stderr, WritableStream<Uint8Array>>
 >;

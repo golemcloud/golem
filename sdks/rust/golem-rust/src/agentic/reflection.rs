@@ -241,10 +241,9 @@ pub enum GolemReflectError {
     RemoteInternalError(String),
     RemoteAgent(RemoteAgentError),
     Conflict(String),
-    /// The awaited invocation was cancelled before it started.
+    /// The awaited invocation was cancelled: withdrawn before it started, or ended early because a
+    /// cancel request reached it.
     Cancelled(String),
-    /// A cancellation found the invocation already running.
-    CannotCancelRunning(String),
 }
 
 #[derive(Debug)]
@@ -255,6 +254,8 @@ pub enum RemoteAgentError {
     InvalidAgentId(String),
     Custom(Box<TypedSchemaValue>),
     MalformedCustomError(String),
+    /// The remote invocation ended early because a cancel request reached it.
+    Cancelled,
 }
 
 impl Display for GolemReflectError {
@@ -291,9 +292,6 @@ impl Display for GolemReflectError {
             Self::RemoteAgent(error) => write!(f, "remote agent error: {error}"),
             Self::Conflict(message) => write!(f, "agent conflict: {message}"),
             Self::Cancelled(message) => write!(f, "invocation cancelled: {message}"),
-            Self::CannotCancelRunning(message) => {
-                write!(f, "cannot cancel a running invocation: {message}")
-            }
         }
     }
 }
@@ -309,6 +307,7 @@ impl Display for RemoteAgentError {
             Self::MalformedCustomError(message) => {
                 write!(f, "malformed custom error: {message}")
             }
+            Self::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -1389,16 +1388,17 @@ impl<T> Invocation<T> {
     }
 
     /// Awaits the result of the invocation, without starting, resuming or resubmitting it.
-    /// Fails with [`GolemReflectError::Cancelled`] when the invocation was cancelled before it
-    /// started.
+    /// Fails with [`GolemReflectError::Cancelled`] when the invocation was withdrawn before it
+    /// started, or ended early because a cancel request reached it.
     pub async fn await_result(&self) -> Result<T, GolemReflectError> {
         let output = self.raw.await_().await.map_err(rpc_error_to_reflect)?;
         (self.decode)(output)
     }
 
-    /// Withdraws the invocation if it has not started yet, and returns `true`. Returns `false`
-    /// when it already finished or was already cancelled, and fails with
-    /// [`GolemReflectError::CannotCancelRunning`] when it is running.
+    /// Withdraws the invocation if it has not started yet, and returns `true`. When it has
+    /// started, records a cancel request, which its code observes, and returns `true`, also when
+    /// a request was already recorded; the invocation runs on until its code returns. Returns `false` when it already finished and
+    /// its background work ended, or was already withdrawn.
     pub async fn cancel(&self) -> Result<bool, GolemReflectError> {
         self.raw.cancel().await.map_err(rpc_error_to_reflect)
     }
@@ -1563,9 +1563,6 @@ pub fn rpc_error_to_reflect(error: host::RpcError) -> GolemReflectError {
         }
         host::RpcError::Conflict(message) => GolemReflectError::Conflict(message),
         host::RpcError::Cancelled(message) => GolemReflectError::Cancelled(message),
-        host::RpcError::CannotCancelRunning(message) => {
-            GolemReflectError::CannotCancelRunning(message)
-        }
     }
 }
 
@@ -1584,7 +1581,6 @@ pub fn agentic_rpc_error_to_reflect(
         }
         RpcError::Conflict(message) => GolemReflectError::Conflict(message),
         RpcError::Cancelled(message) => GolemReflectError::Cancelled(message),
-        RpcError::CannotCancelRunning(message) => GolemReflectError::CannotCancelRunning(message),
     }
 }
 
@@ -1601,6 +1597,9 @@ pub fn agent_error_to_reflect(error: wire_common::AgentError) -> GolemReflectErr
         }
         wire_common::AgentError::CustomError(value) => {
             GolemReflectError::RemoteAgent(decode_custom_error(value))
+        }
+        wire_common::AgentError::Cancelled => {
+            GolemReflectError::Cancelled("the invocation was cancelled".to_string())
         }
     }
 }
@@ -1620,6 +1619,9 @@ pub fn agentic_agent_error_to_reflect(
         AgentError::CustomError(value) => {
             GolemReflectError::RemoteAgent(decode_custom_error(value))
         }
+        AgentError::Cancelled => {
+            GolemReflectError::Cancelled("the invocation was cancelled".to_string())
+        }
     }
 }
 
@@ -1632,6 +1634,7 @@ fn remote_agent_error(error: wire_common::AgentError) -> RemoteAgentError {
             RemoteAgentError::InvalidAgentId(message)
         }
         wire_common::AgentError::CustomError(value) => decode_custom_error(value),
+        wire_common::AgentError::Cancelled => RemoteAgentError::Cancelled,
     }
 }
 
@@ -1645,6 +1648,7 @@ fn agentic_remote_agent_error(
         AgentError::InvalidType(message) => RemoteAgentError::InvalidType(message),
         AgentError::InvalidAgentId(message) => RemoteAgentError::InvalidAgentId(message),
         AgentError::CustomError(value) => decode_custom_error(value),
+        AgentError::Cancelled => RemoteAgentError::Cancelled,
     }
 }
 

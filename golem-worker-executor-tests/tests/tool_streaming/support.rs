@@ -33,10 +33,12 @@ use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::json::NormalizedJsonValue;
-use golem_common::model::oplog::payload::types::{SerializableToolError, SerializableToolRpcError};
+use golem_common::model::oplog::payload::types::{
+    PublicToolOperationTerminal, SerializableToolError, SerializableToolRpcError,
+};
 use golem_common::model::oplog::{
-    OplogIndex, PublicAgentEntityKind, PublicOplogEntry, PublicOplogEntryAttribution,
-    PublicOplogEntryWithIndex,
+    HostResponseP3HttpClientRequestBodyTransmission, OplogIndex, PublicAgentEntityKind,
+    PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
 };
 use golem_common::model::tool::{
     CompiledToolBinding, HostToolId, RegisteredTool, SecretKeyScope, ToolBindingOwner,
@@ -1023,6 +1025,7 @@ pub(super) const ENTITY_INVOKE_FN: &str = "golem::entity::invoke";
 
 /// The host function that writes one chunk of a tool's output stream.
 pub(super) const TOOL_OUTPUT_WRITE_FN: &str = "golem::tool::streams::tool-output-writer::write";
+pub(super) const TOOL_OUTPUT_FAIL_FN: &str = "golem::tool::streams::tool-output-writer::fail";
 
 /// The host function that generates a durable idempotency key.
 pub(super) const IDEMPOTENCY_KEY_FN: &str = "golem::api::generate_idempotency-key";
@@ -1348,29 +1351,66 @@ pub(super) fn nearest_entity_body(
     }
 }
 
+/// Checks that the entity body at `body` received a cooperative cancellation and returned: it has
+/// one terminal, an `End` whose tool terminal reports cancellation. Returns the index of the `End`.
+pub(super) fn assert_cooperatively_cancelled_tool_body(
+    oplog: &[PublicOplogEntryWithIndex],
+    body: OplogIndex,
+) -> OplogIndex {
+    let body_call = oplog.call(body);
+    assert!(
+        body_call.ends.len() == 1 && body_call.cancellations.is_empty(),
+        "the cooperative body at {body} must have one terminal, an End: {body_call:?}"
+    );
+    let terminal = body_call
+        .end_response::<PublicToolOperationTerminal>()
+        .expect("tool terminal");
+    assert!(
+        matches!(terminal.result, Err(SerializableToolRpcError::Cancelled)),
+        "the cooperative body at {body} returns cancellation: {terminal:?}"
+    );
+    body_call.ends[0].oplog_index
+}
+
 /// Checks the history of a Wasm tool body that the caller cancelled while `open_call` was in
-/// flight under it: the body has one `Cancelled`, the in-flight call has no terminal and is the only
-/// `Start` without one, and every invocation finishes once.
+/// flight under it: the body has one `End` with a cancelled result, only the named call may
+/// remain incomplete, and every invocation finishes once. HTTP upload cleanup may complete
+/// successfully after the guest drops its request-body writer, when `allow_completed_upload`
+/// is set. Returns the index of the body's `End`.
 pub(super) fn assert_cancelled_open_call_history(
     oplog: &[PublicOplogEntryWithIndex],
     body: OplogIndex,
     open_call: OplogIndex,
-) {
-    let body_call = oplog.call(body);
-    assert!(
-        body_call.ends.is_empty() && body_call.cancellations.len() == 1,
-        "the cancelled body at {body} has one terminal, a Cancelled: {body_call:?}"
-    );
-    assert_eq!(
-        oplog.call(open_call).terminal_count(),
-        0,
-        "the call in flight at the cancellation keeps no terminal"
-    );
+    allow_completed_upload: bool,
+) -> OplogIndex {
+    let body_end = assert_cooperatively_cancelled_tool_body(oplog, body);
+    let open = oplog.call(open_call);
+    if allow_completed_upload && open.terminal_count() == 1 {
+        assert!(
+            open.cancellations.is_empty(),
+            "the upload must not have a Cancelled terminal: {open:?}"
+        );
+        let response = open
+            .end_response::<HostResponseP3HttpClientRequestBodyTransmission>()
+            .expect("typed upload response");
+        assert_eq!(response.result, Ok(()));
+        assert!(
+            open.ends[0].oplog_index < body_end,
+            "the upload completes before the body's End at {body_end}: {open:?}"
+        );
+    } else {
+        assert_eq!(
+            open.terminal_count(),
+            0,
+            "the call in flight at the cancellation must stay incomplete"
+        );
+    }
     OplogRules::of(oplog)
         .calls(Calls::all().except(open_call))
         .each_has(Terminals::at_least(1))
         .each_invocation_finished(Count::exactly(1))
         .check();
+    body_end
 }
 
 /// The native streaming tool's metadata, with its root command named `native-streaming`.

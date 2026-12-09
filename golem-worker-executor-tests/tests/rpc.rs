@@ -45,10 +45,11 @@ use golem_common::model::durable_stream::{
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::SpanId;
+use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::HostRequestGolemRpcInvoke;
 use golem_common::model::oplog::{
-    OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
-    PublicSpanOutcome,
+    AwaitedRpcRecord, HostResponse, OplogEntry, OplogIndex, PublicAgentInvocation,
+    PublicOplogEntry, PublicOplogEntryWithIndex, PublicSpanOutcome,
 };
 use golem_common::model::{
     AgentEvent, AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InvocationId,
@@ -9122,6 +9123,438 @@ struct StreamingRpcReport {
 }
 
 #[test]
+#[timeout("4 minutes")]
+#[tracing::instrument]
+async fn ephemeral_awaited_binding_repairs_its_preparation_before_reading_streams(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_bound_preparation_reconstruction(last_unique_id, deps, fixture, "none").await
+}
+
+#[test]
+#[timeout("2 minutes")]
+async fn durable_streaming_awaited_rpc_reservation_refusal_never_dispatches(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_rpc: Some(
+                Arc::new(
+                    RecordingRpc::new("transform", attempts.clone()).with_reservation_error(
+                        WorkerExecutorError::invalid_request("source proof refused"),
+                        refusals.clone(),
+                    ),
+                )
+                .wrap_rpc(),
+            ),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let caller_key = agent_key!("StreamingRpcCaller", "streaming-reservation-refused");
+    let caller = executor
+        .start_agent(&component.id, caller_key.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &caller_key, "run_ephemeral", data_value!(true))
+        .await
+        .expect_err("a durable streaming source must not dispatch without a reservation");
+    assert!(refusals.load(Ordering::SeqCst) > 0);
+    assert!(attempts.lock().unwrap().is_empty());
+    let mut bindings = Vec::new();
+    for entry in executor.stored_oplog(&caller.agent_id).await {
+        if let OplogEntry::AwaitedRpc { record, .. } = entry {
+            let AwaitedRpcRecord::Bound { binding } =
+                executor.stored_payload(&caller.agent_id, record).await?
+            else {
+                anyhow::bail!("expected a source binding");
+            };
+            bindings.push(binding);
+        }
+    }
+    assert_eq!(bindings.len(), 1);
+    let target_entries = executor
+        .get_oplog(&bindings[0].target, OplogIndex::INITIAL)
+        .await?;
+    assert!(
+        target_entries
+            .iter()
+            .all(|entry| !matches!(&entry.entry,
+                PublicOplogEntry::PendingAgentInvocation(record)
+                    if matches!(&record.invocation, PublicAgentInvocation::AgentMethodInvocation(_)))),
+        "reservation refusal must precede every target method admission"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("4 minutes")]
+async fn ephemeral_awaited_binding_repairs_missing_preparation_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_bound_preparation_reconstruction(last_unique_id, deps, fixture, "missing").await
+}
+
+#[test]
+#[timeout("4 minutes")]
+async fn ephemeral_awaited_binding_repairs_incomplete_preparation_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_bound_preparation_reconstruction(last_unique_id, deps, fixture, "incomplete").await
+}
+
+#[test]
+#[timeout("4 minutes")]
+async fn ephemeral_awaited_binding_repairs_mismatched_preparation_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_bound_preparation_reconstruction(last_unique_id, deps, fixture, "fingerprint").await
+}
+
+async fn check_bound_preparation_reconstruction(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    fixture: &PrecompiledComponent,
+    damage: &str,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let caller_key = agent_key!("StreamingRpcCaller", "bound-ephemeral-repair");
+    let caller = executor
+        .start_agent(&component.id, caller_key.clone())
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let mut gate = executor
+        .gate_next_rpc_commit(&caller.agent_id, RpcCheckpoint::AwaitedBinding)
+        .await;
+    let invocation = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let caller_key = caller_key.clone();
+        let key = key.clone();
+        async move {
+            executor
+                .invoke_and_await_agent_with_key(
+                    &component,
+                    &caller_key,
+                    &key,
+                    "run_ephemeral",
+                    data_value!(true),
+                )
+                .await
+        }
+    });
+    gate.committed().await;
+    let before = executor.stored_oplog(&caller.agent_id).await;
+    let mut bound = None;
+    let mut preparation = None;
+    let mut preparation_entry = None;
+    for (position, entry) in before.iter().enumerate() {
+        match entry {
+            OplogEntry::AwaitedRpc { record, .. } => {
+                let AwaitedRpcRecord::Bound { binding } = executor
+                    .stored_payload(&caller.agent_id, record.clone())
+                    .await?
+                else {
+                    anyhow::bail!("expected a source binding before dispatch");
+                };
+                bound = Some(binding);
+            }
+            OplogEntry::End {
+                response: Some(response),
+                ..
+            } => {
+                if let HostResponse::GolemRpcPrepareInvocation(response) = executor
+                    .stored_payload(&caller.agent_id, response.clone())
+                    .await?
+                {
+                    preparation_entry = Some((position, entry.clone()));
+                    preparation = Some(
+                        response
+                            .result
+                            .expect("preparation must succeed before binding"),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    let bound = bound.expect("the checkpoint must commit the binding");
+    assert_eq!(preparation, Some(bound.target_fingerprint));
+    let target_before = executor
+        .get_oplog(&bound.target, OplogIndex::INITIAL)
+        .await?;
+    assert!(
+        !before.iter().any(|entry| matches!(entry,
+            OplogEntry::End { start_index, .. } if *start_index == bound.source.start_index
+        )),
+        "the crash must precede the awaited call's terminal"
+    );
+    gate.abort_return();
+    invocation.abort();
+    let _ = invocation.await;
+    drop(gate);
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+
+    if damage != "none" {
+        let (position, mut entry) = preparation_entry.expect("a completed preparation exists");
+        let OplogEntry::End {
+            start_index,
+            response,
+            ..
+        } = &mut entry
+        else {
+            unreachable!()
+        };
+        let child_start = *start_index;
+        if damage == "fingerprint" {
+            *response = Some(golem_common::model::oplog::OplogPayload::SerializedInline {
+                bytes: golem_common::serialization::serialize(
+                    &HostResponse::GolemRpcPrepareInvocation(
+                        golem_common::model::oplog::HostResponseGolemRpcPrepareInvocation {
+                            result: Ok(AgentFingerprint(uuid::Uuid::new_v4())),
+                        },
+                    ),
+                )
+                .map_err(anyhow::Error::msg)?,
+                cached: None,
+            });
+        } else {
+            entry = OplogEntry::suspend();
+        }
+        let storage = golem_worker_executor::derive_disjoint_sqlite_config(
+            &golem_worker_executor_test_utils::sqlite_storage_config(deps, &context),
+            "indexed",
+        );
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", storage.database)).await?;
+        let mut replacements = vec![(position as u64 + 1, entry)];
+        if damage == "missing" {
+            replacements.push((child_start.as_u64(), OplogEntry::suspend()));
+        }
+        for (index, replacement) in replacements {
+            assert_eq!(
+                sqlx::query("UPDATE index_storage SET value = ? WHERE namespace = 'durable-worker-oplog' AND key = ? AND id = ?")
+                    .bind(golem_common::serialization::serialize(&replacement).map_err(anyhow::Error::msg)?)
+                    .bind(caller.storage_key())
+                    .bind(i64::try_from(index)?)
+                    .execute(&pool)
+                    .await?
+                    .rows_affected(),
+                1,
+            );
+        }
+        pool.close().await;
+    }
+
+    let executor = start(deps, &context).await?;
+    let mut preparation_claim = executor.gate_next_replay_access_admission(
+        &caller.agent_id,
+        "prepare-invocation",
+        golem_worker_executor_test_utils::ReplayAdmissionStage::AfterDeferredStart,
+    );
+    let repaired = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let caller_key = caller_key.clone();
+        let key = key.clone();
+        async move {
+            executor
+                .invoke_and_await_agent_with_key(
+                    &component,
+                    &caller_key,
+                    &key,
+                    "run_ephemeral",
+                    data_value!(true),
+                )
+                .await
+        }
+    });
+    if damage != "missing" {
+        tokio::time::timeout(Duration::from_secs(30), preparation_claim.entered()).await?;
+    }
+    preparation_claim.release();
+    if damage != "none" {
+        let error = repaired
+            .await?
+            .expect_err("invalid preparation must refuse repair");
+        let Some(WorkerExecutorError::InvocationFailed { error: cause, .. }) =
+            error.downcast_ref::<WorkerExecutorError>()
+        else {
+            panic!("{damage}: expected a typed invocation failure, got {error:?}");
+        };
+        use golem_common::model::oplog::AgentError as Trap;
+        assert!(
+            match (damage, cause) {
+                ("missing", Trap::InternalError(details)) => details.ends_with(
+                    "expected recorded golem::rpc::wasm-rpc::prepare-invocation Start, got completed parent has no recorded host-internal child"
+                ),
+                ("incomplete", Trap::InternalError(details)) => details.ends_with(
+                    "expected completed host-internal child, got completed parent has an unfinished host-internal child"
+                ),
+                ("fingerprint", Trap::Unknown(details)) => details.ends_with(
+                    "awaited RPC binding differs from its recorded preparation"
+                ),
+                _ => false,
+            },
+            "{damage}: {error:?}"
+        );
+        assert_eq!(
+            executor.oplog_service_call_count(&bound.target.agent_id, "create_fresh"),
+            0
+        );
+        assert_eq!(
+            executor
+                .get_oplog(&bound.target, OplogIndex::INITIAL)
+                .await?
+                .iter()
+                .filter(|entry| matches!(entry.entry, PublicOplogEntry::PendingAgentInvocation(_)))
+                .count(),
+            target_before
+                .iter()
+                .filter(|entry| matches!(entry.entry, PublicOplogEntry::PendingAgentInvocation(_)))
+                .count(),
+            "invalid preparation must not dispatch the method"
+        );
+        return Ok(());
+    }
+    assert_eq!(
+        repaired.await??.into_typed::<Vec<u32>>()?,
+        vec![20, 70, 130]
+    );
+    let after = executor.stored_oplog(&caller.agent_id).await;
+    assert_eq!(
+        after
+            .iter()
+            .filter(|entry| matches!(
+                entry,
+                OplogEntry::Start {
+                    function_name: HostFunctionName::GolemRpcWasmRpcPrepareInvocation,
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "reconstruction must consume, not repeat, the preparation child"
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|entry| matches!(entry,
+                OplogEntry::End { start_index, .. } if *start_index == bound.source.start_index
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        executor.oplog_service_call_count(&bound.target.agent_id, "create_fresh"),
+        0,
+        "repair must use the recorded target, not create a replacement"
+    );
+    let mut recovered_bindings = Vec::new();
+    for entry in &after {
+        if let OplogEntry::AwaitedRpc { record, .. } = entry {
+            recovered_bindings.push(
+                executor
+                    .stored_payload::<AwaitedRpcRecord>(&caller.agent_id, record.clone())
+                    .await?,
+            );
+        }
+    }
+    assert_eq!(
+        recovered_bindings,
+        vec![AwaitedRpcRecord::Bound { binding: bound }]
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("2 minutes")]
+async fn awaited_scalar_and_streaming_rpc_proofs_cross_the_wire(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let crate::fork::RemoteStreamingRpc {
+        executor,
+        evidence: wire,
+    } = crate::fork::start_with_remote_streaming_rpc(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let caller_key = agent_key!("StreamingRpcCaller", "awaited-proof-wire");
+    let caller = executor
+        .start_agent(&component.id, caller_key.clone())
+        .await?;
+    let scalar = executor
+        .invoke_and_await_agent(&component, &caller_key, "call_stream_free", data_value!())
+        .await?
+        .into_typed::<u64>()?;
+    assert_eq!(scalar, 1);
+    let scalar_sessions = wire.session_requests.load(Ordering::SeqCst);
+    assert!(
+        scalar_sessions > 0,
+        "scalar proof must travel through the session transport"
+    );
+    let stream = executor
+        .invoke_and_await_agent(&component, &caller_key, "run_ephemeral", data_value!(true))
+        .await?
+        .into_typed::<Vec<u32>>()?;
+    assert_eq!(stream, vec![20, 70, 130]);
+    assert!(wire.session_requests.load(Ordering::SeqCst) > scalar_sessions);
+    assert_eq!(
+        executor
+            .stored_oplog(&caller.agent_id)
+            .await
+            .iter()
+            .filter(|entry| matches!(entry, OplogEntry::AwaitedRpc { .. }))
+            .count(),
+        2,
+        "each wire dispatch must retain its immutable source binding"
+    );
+    let target_key = agent_key!("StreamingRpcTarget", "awaited-proof-wire");
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &target_key, "scalar_value", data_value!())
+            .await?
+            .into_typed::<u64>()?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
 #[timeout("2 minutes")]
 #[tracing::instrument]
 async fn generated_rust_client_streaming_rpc_e2e(
@@ -11578,6 +12011,65 @@ async fn ephemeral_rpc_invocations_get_distinct_final_identities(
 }
 
 #[test]
+#[timeout("2 minutes")]
+async fn durable_awaited_rpc_reservation_refusal_never_dispatches(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_rpc: Some(
+                Arc::new(
+                    RecordingRpc::new("increment", attempts.clone()).with_reservation_error(
+                        WorkerExecutorError::invalid_request("source proof refused"),
+                        refusals.clone(),
+                    ),
+                )
+                .wrap_rpc(),
+            ),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_key!("Counter", "reservation-refused"),
+            "increment_through_rpc",
+            data_value!(),
+        )
+        .await
+        .expect_err("a durable source must refuse rather than retry without proof");
+    assert!(
+        refusals.load(Ordering::SeqCst) > 0,
+        "the source must reach reservation"
+    );
+    assert!(attempts.lock().unwrap().is_empty());
+    let target = agent_key!("Counter", "reservation-refused-inner");
+    let count = executor
+        .invoke_and_await_agent(&component, &target, "count", data_value!())
+        .await?
+        .into_typed::<u32>()?;
+    assert_eq!(
+        count, 0,
+        "a reservation refusal must cause no target effect"
+    );
+    Ok(())
+}
+
+#[test]
 #[tracing::instrument]
 async fn ephemeral_agent_self_rpc_is_allowed(
     last_unique_id: &LastUniqueId,
@@ -11585,11 +12077,27 @@ async fn ephemeral_agent_self_rpc_is_allowed(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let overrides = TestExecutorOverrides {
+        wrap_rpc: Some(
+            Arc::new(
+                RecordingRpc::new("increment", attempts.clone()).with_reservation_error(
+                    WorkerExecutorError::invalid_request(
+                        "an ephemeral source cannot reserve with durable proof",
+                    ),
+                    refusals.clone(),
+                ),
+            )
+            .wrap_rpc(),
+        ),
+        ..Default::default()
+    };
     let ExecutorTest {
         executor,
         component,
         ..
-    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, agent_counters, overrides).await?;
 
     // An ephemeral agent invoking its own logical identity via RPC is allowed:
     // the callee is always a fresh instance with a freshly derived identity,
@@ -11608,6 +12116,8 @@ async fn ephemeral_agent_self_rpc_is_allowed(
 
     let value = result.into_typed::<u32>()?;
     assert_eq!(value, 2);
+    assert_eq!(attempts.lock().unwrap().len(), 1);
+    assert_eq!(refusals.load(Ordering::SeqCst), 0);
 
     Ok(())
 }
@@ -12305,12 +12815,12 @@ async fn ts_invocation_handles(
     Ok(())
 }
 
-/// The TypeScript SDK reports a typed `cannot-cancel-running` error when a triggered invocation
-/// is cancelled after it started, and the invocation still completes.
+/// The TypeScript SDK answers `true` when a triggered invocation is cancelled after it started:
+/// its cancel request is recorded. The invocation ignores the request and completes.
 #[test]
 #[timeout("2 minutes")]
 #[tracing::instrument]
-async fn ts_invocation_handle_cannot_cancel_running(
+async fn ts_invocation_handle_requests_the_cancel_of_a_running_invocation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc")] agent_rpc: &PrecompiledComponent,
@@ -12324,7 +12834,7 @@ async fn ts_invocation_handle_cannot_cancel_running(
         .store()
         .await?;
 
-    let agent_id = agent_key!("TsCancelTester", "ts_cannot_cancel_running");
+    let agent_id = agent_key!("TsCancelTester", "ts_cancel_running");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -12334,7 +12844,7 @@ async fn ts_invocation_handle_cannot_cancel_running(
             &component,
             &agent_id,
             "testCancelRunning",
-            data_value!("ts_cannot_cancel_running_blocker"),
+            data_value!("ts_cancel_running_blocker"),
         )
         .await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
@@ -12344,7 +12854,7 @@ async fn ts_invocation_handle_cannot_cancel_running(
     };
     let [
         SchemaValue::String(running_status),
-        SchemaValue::String(cancel_error),
+        SchemaValue::String(cancel_answer),
         SchemaValue::Bool(completed),
         SchemaValue::F64(value),
         SchemaValue::String(final_status),
@@ -12356,7 +12866,7 @@ async fn ts_invocation_handle_cannot_cancel_running(
         running_status == "running" || running_status == "waiting",
         "runningStatus: {running_status}"
     );
-    assert_eq!(cancel_error, "cannot-cancel-running");
+    assert_eq!(cancel_answer, "requested");
     assert!(*completed);
     assert_eq!(*value, 1.0);
     assert_eq!(final_status, "completed");
@@ -12661,6 +13171,27 @@ impl TsPromiseId {
     }
 }
 
+async fn wait_for_ts_block(
+    executor: &TestWorkerExecutor,
+    worker: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let oplog = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
+            if oplog.iter().any(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
+                    if matches!(&started.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                        if call.method_name == "doBlock"))
+            }) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("TsBlockingAgent did not start doBlock"))?
+}
+
 #[test]
 #[tracing::instrument]
 async fn ts_cancel_unblocks_caller_while_callee_blocked(
@@ -12682,12 +13213,12 @@ async fn ts_cancel_unblocks_caller_while_callee_blocked(
     )
     .await?;
 
-    // Cancel unblocked the caller but not the callee.
+    // Cancellation activates B, but its ignoring method still waits for the promise.
     let b_status = executor
         .get_worker_metadata(&cancelled.b_worker_id)
         .await?
         .status;
-    assert_eq!(b_status, AgentStatus::Suspended);
+    assert_eq!(b_status, AgentStatus::Running);
 
     cancelled.unblock_callee(&executor, &component).await
 }
@@ -12713,14 +13244,10 @@ async fn ts_cancel_survives_executor_restart(
     )
     .await?;
 
-    // After a restart, B is still suspended (replayed from oplog), and A's outcome survived.
+    // After a restart, cancellation still activates B; its method continues to ignore it.
     let executor = executor.restart(Teardown::Drop).await?;
     executor
-        .wait_for_status(
-            &cancelled.b_worker_id,
-            AgentStatus::Suspended,
-            SETTLE_TIMEOUT,
-        )
+        .wait_for_status(&cancelled.b_worker_id, AgentStatus::Running, SETTLE_TIMEOUT)
         .await?;
     let outcome_value = executor
         .invoke_and_await_agent(
@@ -12737,7 +13264,7 @@ async fn ts_cancel_survives_executor_restart(
 }
 
 /// A `TsCancelCallerAgent` call to a `TsBlockingAgent` that blocks on a promise, which the
-/// caller aborted 3 s after the call.
+/// caller aborted after the callee started its method.
 struct TsCancelledCall {
     b_agent_id: ParsedAgentKey,
     b_worker_id: OwnedAgentId,
@@ -12746,8 +13273,8 @@ struct TsCancelledCall {
 }
 
 impl TsCancelledCall {
-    /// Blocks agent B on a promise, makes agent A call it and abort the call, and checks that
-    /// B suspended before A returned and that A reports the abort.
+    /// Blocks agent B on a promise, makes agent A call it and abort the call once B blocks,
+    /// and checks that A reports the abort.
     async fn abort(
         executor: &TestWorkerExecutor,
         component: &ComponentDto,
@@ -12769,25 +13296,37 @@ impl TsCancelledCall {
             .promise_id(b_worker_id.agent_id);
 
         let a_agent_id = agent_key!("TsCancelCallerAgent", a_name);
-        executor
+        let a_worker_id = executor
             .start_agent(&component.id, a_agent_id.clone())
             .await?;
-        let mut fiber = executor.spawn_invoke_and_await(
+        let abort_promise = executor
+            .invoke_and_await_typed::<TsPromiseId>(
+                component,
+                &a_agent_id,
+                "prepareAbort",
+                data_value!(),
+            )
+            .await?
+            .promise_id(a_worker_id.agent_id);
+        let fiber = executor.spawn_invoke_and_await(
             component,
             &a_agent_id,
             "callAndAbort",
-            data_value!(b_name, 3000.0),
+            data_value!(b_name),
         );
-        tokio::select! {
-            result = &mut fiber => {
-                let invoke_result = result??;
-                return Err(anyhow!("callAndAbort returned before B suspended: {:?}", invoke_result));
-            }
-            status = executor.wait_for_status(&b_worker_id, AgentStatus::Suspended, SETTLE_TIMEOUT) => {
-                status?;
-            }
-        }
-        let a_value = fiber.await??.into_typed::<String>()?;
+        // Release the abort only after the target has started its method.
+        wait_for_ts_block(executor, &b_worker_id).await?;
+        executor
+            .complete_promise(
+                &executor.context.default_environment_id,
+                &abort_promise,
+                vec![],
+            )
+            .await?;
+        // The await rejects before the ignoring callee's promise is released.
+        let a_value = tokio::time::timeout(SETTLE_TIMEOUT, fiber)
+            .await???
+            .into_typed::<String>()?;
         assert_eq!(a_value, "aborted".to_string());
         Ok(Self {
             b_agent_id,

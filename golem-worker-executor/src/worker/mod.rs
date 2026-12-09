@@ -56,6 +56,7 @@ use residency::{
 use runtime::cleanup_typed_agent_filesystem;
 
 pub mod agent_config;
+pub(crate) mod cancel_requests;
 pub mod cut_point;
 mod durable_stream_producer;
 mod external_reads;
@@ -102,6 +103,7 @@ pub use invocation_loop::RecoveredInvocation;
 pub(crate) use invocation_loop::{MonthlyResourceAdmission, monthly_resource_admission};
 pub use lifecycle::CancelInvocationOutcome;
 pub use lifecycle::UpdateMode as WorkerUpdateMode;
+pub(crate) use state_actor::PendingRpcCancellation;
 
 use self::agent_config::{
     effective_agent_config, ensure_required_agent_secrets_are_configured,
@@ -702,6 +704,9 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// Lifecycle request shared across resident worker generations. A terminal request is retained
     /// until the worker stops so permit reacquisition cannot lose it between `RunningWorker`s.
     interrupt_signal: Arc<Interrupts>,
+    /// The committed cancel requests of the worker's invocations, shared by every Store of every
+    /// resident generation.
+    cancel_requests: Arc<cancel_requests::CancelRequests>,
     interrupt_establishment_tail: StdMutex<Arc<InterruptEstablishment>>,
     release_scope: StdMutex<crate::metrics::resource_release::ReleaseScope>,
     monthly_window: StdMutex<Option<Arc<monthly_limits::MonthlyWindowTarget>>>,
@@ -1011,6 +1016,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
     pub fn agent_mode(&self) -> AgentMode {
         self.execution_status.read().unwrap().agent_mode()
+    }
+
+    /// The committed cancel requests of the worker's invocations.
+    pub(crate) fn cancel_requests(&self) -> &Arc<cancel_requests::CancelRequests> {
+        &self.cancel_requests
     }
 
     /// Whether a stream-permitted invocation needs a stream session. An ephemeral agent executes the

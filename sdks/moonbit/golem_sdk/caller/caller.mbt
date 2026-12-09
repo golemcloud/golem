@@ -479,6 +479,7 @@ pub struct InvocationContext {
   priv mut cached : Caller?
   priv mut ended : Bool
   priv read : () -> Caller
+  priv cancel_signal : CancelSignal
 }
 
 ///|
@@ -488,13 +489,25 @@ pub fn InvocationContext::current() -> InvocationContext {
     cached: None,
     ended: false,
     read: () => Caller::from_wit(@invocationContext.caller()),
+    cancel_signal: { requested: false, },
   }
 }
 
 ///|
 /// The context of an invocation made by `caller`.
 pub fn InvocationContext::from_caller(caller : Caller) -> InvocationContext {
-  { cached: Some(caller), ended: false, read: () => caller, }
+  {
+    cached: Some(caller),
+    ended: false,
+    read: () => caller,
+    cancel_signal: { requested: false, },
+  }
+}
+
+///|
+/// The cooperative cancellation signal shared by this invocation's tasks.
+pub fn InvocationContext::signal(self : InvocationContext) -> CancelSignal {
+  self.cancel_signal
 }
 
 ///|

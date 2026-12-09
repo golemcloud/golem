@@ -843,6 +843,18 @@ fn encode_invocation_result(
 ) -> proc_macro2::TokenStream {
     let (ok, err) = split_result(output);
     if err.is_some() {
+        let call = quote! {
+            {
+                let __golem_result = #call;
+                use golem_rust::agentic::CancelledResult as _;
+                if (&&&golem_rust::agentic::CancelProbe(&__golem_result)).is_cancelled_result() {
+                    return ::std::result::Result::Err(
+                        golem_rust::golem_agentic::exports::golem::tool::guest::ToolError::Cancelled,
+                    );
+                }
+                __golem_result
+            }
+        };
         match ok {
             Some(_) => quote! {
                 match #call {

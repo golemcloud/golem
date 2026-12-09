@@ -243,6 +243,70 @@ impl ReplayState {
         }
     }
 
+    /// The recorded `InvocationCancelDelivered` marker of `invocation_id` in the Store that `body`
+    /// names (`None` for the primary Store), when the visible oplog holds one.
+    pub(in crate::durable_host) fn cancel_delivery_marker(
+        &self,
+        invocation_id: golem_common::model::InvocationId,
+        body: Option<OplogIndex>,
+    ) -> Option<OplogIndex> {
+        self.cursor
+            .cancel_deliveries
+            .lock()
+            .unwrap()
+            .get(&(invocation_id, body))
+            .copied()
+    }
+
+    /// Waits until the recorded cancel delivery marker at `marker_index` reaches the cursor head,
+    /// consumes it, and holds every later entry until the returned barrier is acknowledged at the
+    /// guest block that delivers the request.
+    pub(in crate::durable_host) async fn await_cancel_delivery(
+        &self,
+        invocation_id: golem_common::model::InvocationId,
+        body: Option<OplogIndex>,
+        marker_index: OplogIndex,
+    ) -> Result<ReplayDeliveryBarrier, WorkerExecutorError> {
+        self.await_delivery_boundary(
+            ReplayBoundary::CancelDelivery {
+                invocation_id,
+                body,
+            },
+            marker_index,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Records a cancel delivery marker that this Store appended live, in the map the recovery
+    /// scan fills, so a later growth of the replay target finds it at the same index.
+    pub(in crate::durable_host) fn record_cancel_delivery(
+        &self,
+        invocation_id: golem_common::model::InvocationId,
+        body: Option<OplogIndex>,
+        marker_index: OplogIndex,
+    ) {
+        self.cursor
+            .cancel_deliveries
+            .lock()
+            .unwrap()
+            .insert((invocation_id, body), marker_index);
+    }
+
+    /// Waits until the primary Store published live admission.
+    pub(in crate::durable_host) async fn await_live_published(&self) {
+        loop {
+            let progress = self.cursor.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            if self.is_live_published() {
+                return;
+            }
+            progress.await;
+        }
+    }
+
     /// With `activity`, the passive progress wait parks while an `AgentInvocationFinished` lies
     /// between the cursor and the boundary: only a later invocation can replay the guest
     /// progress that reaches it, and that invocation cannot start until this one settles.
@@ -429,7 +493,16 @@ impl ReplayState {
         handle: ReplayCallHandle,
         activity: Option<&TailActivity>,
     ) -> Result<ResolutionOutcome, WorkerExecutorError> {
-        let (start_idx, mut receiver, mut historical_reconstruction) = handle.into_parts();
+        let (start_idx, resolution) = handle.into_parts();
+        let (mut receiver, mut historical_reconstruction) = match resolution {
+            crate::durable_host::concurrent::ReplayCallResolution::Cursor {
+                receiver,
+                historical_reconstruction,
+            } => (receiver, historical_reconstruction),
+            crate::durable_host::concurrent::ReplayCallResolution::Retained(resolution) => {
+                return resolution.await;
+            }
+        };
         let validate = |outcome: ResolutionOutcome| self.validate_resolved_outcome(outcome);
 
         loop {
@@ -632,6 +705,11 @@ enum ReplayBoundary {
     StreamObservation,
     /// The `FilesystemOrderingPoint` `point` of the filesystem operation at `anchor`.
     OrderingPoint { anchor: OplogIndex, point: u64 },
+    /// The `InvocationCancelDelivered` marker of `invocation_id` in the Store that `body` names.
+    CancelDelivery {
+        invocation_id: golem_common::model::InvocationId,
+        body: Option<OplogIndex>,
+    },
 }
 
 impl ReplayBoundary {
@@ -641,6 +719,7 @@ impl ReplayBoundary {
             Self::Completion { start_index } => Some(start_index),
             Self::StreamObservation => None,
             Self::OrderingPoint { anchor, .. } => Some(anchor),
+            Self::CancelDelivery { body, .. } => body,
         }
     }
 
@@ -652,6 +731,9 @@ impl ReplayBoundary {
             Self::StreamObservation => format!("consumer stream observation at {marker_index}"),
             Self::OrderingPoint { anchor, point } => format!(
                 "FilesystemOrderingPoint {point} at {marker_index} for the filesystem operation at {anchor}"
+            ),
+            Self::CancelDelivery { invocation_id, .. } => format!(
+                "InvocationCancelDelivered at {marker_index} for invocation {invocation_id}"
             ),
         }
     }

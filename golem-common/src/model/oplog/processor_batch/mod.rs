@@ -72,6 +72,16 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
         OplogEntry::HostStreamFrame { payload, .. } => {
             update_inline(payload, remove_claims_from_host_request)
         }
+        OplogEntry::AwaitedRpc { record, .. } => update_inline(record, |record| match record {
+            crate::model::oplog::AwaitedRpcRecord::Reserved { binding, .. }
+            | crate::model::oplog::AwaitedRpcRecord::Bound { binding, .. } => {
+                remove_claims_from_invocation(&mut binding.payload)
+            }
+            crate::model::oplog::AwaitedRpcRecord::Disposition { .. }
+            | crate::model::oplog::AwaitedRpcRecord::Observed { .. }
+            | crate::model::oplog::AwaitedRpcRecord::Acknowledged { .. }
+            | crate::model::oplog::AwaitedRpcRecord::Forked { .. } => Ok(false),
+        }),
         OplogEntry::AgentInvocationStarted { payload, .. }
         | OplogEntry::PendingAgentInvocation { payload, .. } => {
             update_inline(payload, remove_claims_from_invocation)
@@ -132,6 +142,8 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
         | OplogEntry::StreamSession { .. }
         | OplogEntry::CompletionDiscarded { .. }
         | OplogEntry::CompletionDelivered { .. }
+        | OplogEntry::InvocationCancelRequested { .. }
+        | OplogEntry::InvocationCancelDelivered { .. }
         | OplogEntry::FilesystemOrderingPoint { .. }
         | OplogEntry::SnapshotConfirmed { .. }
         | OplogEntry::SpanClosed { .. }

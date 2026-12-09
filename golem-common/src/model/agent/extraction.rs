@@ -480,6 +480,7 @@ fn format_wire_tool_error(error: &tool_wire::ToolError) -> String {
         }
         tool_wire::ToolError::InvalidResult(message) => format!("invalid result: {message}"),
         tool_wire::ToolError::CustomError(_) => "custom tool error".to_string(),
+        tool_wire::ToolError::Cancelled => "tool discovery returned cancelled".to_string(),
     }
 }
 

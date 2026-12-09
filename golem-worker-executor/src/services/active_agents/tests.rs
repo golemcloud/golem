@@ -140,6 +140,19 @@ impl std::fmt::Debug for ShutdownDrainProbe {
 
 #[async_trait::async_trait]
 impl crate::services::oplog::Oplog for ShutdownDrainProbe {
+    async fn add_atomic_batch(
+        &self,
+        _: Vec<golem_common::model::oplog::OplogEntry>,
+    ) -> Result<
+        Vec<(
+            golem_common::model::OplogIndex,
+            golem_common::model::oplog::OplogEntry,
+        )>,
+        crate::services::oplog::OplogError,
+    > {
+        panic!("probe does not accept entries")
+    }
+
     fn executor_shutdown_handle(&self) -> crate::services::oplog::OplogShutdownHandle {
         let attempts = self.attempts.clone();
         let fail_first = self.fail_first;

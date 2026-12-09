@@ -1319,6 +1319,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
     async fn on_shard_assignment_changed<T: HasAll<Ctx> + Send + Sync + 'static>(
         this: &T,
     ) -> Result<(), anyhow::Error> {
+        crate::services::worker::cancellation_recovery::start(this)?;
         this.oplog_processor_plugin()
             .on_shard_assignment_changed()
             .await?;

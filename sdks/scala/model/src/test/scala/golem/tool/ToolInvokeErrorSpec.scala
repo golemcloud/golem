@@ -32,6 +32,7 @@ object ToolInvokeErrorSpec extends ZIOSpecDefault {
         ToolInvokeError.InvalidInput("bad input"),
         ToolInvokeError.ConstraintViolation("denied"),
         ToolInvokeError.InvalidResult("bad result"),
+        ToolInvokeError.Cancelled,
         ToolInvokeError.UnknownToolError("failure", payload)
       )
 

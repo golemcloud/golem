@@ -1,0 +1,516 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use crate::model::durable_stream::StreamInvocationId;
+use crate::model::{
+    AgentFingerprint, AgentInvocationOutput, InvocationId, InvocationRequestKey, OplogIndex,
+    OwnedAgentId, ShardEpoch, StoredAgentInvocationPayload,
+};
+use desert_rust::BinaryCodec;
+use std::collections::BTreeMap;
+
+/// The durable call that owns an awaited dispatch, including calls made by a tool body.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct AwaitedRpcSource {
+    pub owner: OwnedAgentId,
+    pub fingerprint: AgentFingerprint,
+    pub start_index: OplogIndex,
+}
+
+/// Immutable, authorized preparation of an exact target. It contains no credentials.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub struct AwaitedRpcBinding {
+    pub source: AwaitedRpcSource,
+    pub target: OwnedAgentId,
+    pub target_fingerprint: AgentFingerprint,
+    pub request_key: InvocationRequestKey,
+    pub method_name: String,
+    pub payload: StoredAgentInvocationPayload,
+    pub source_request_digest: [u8; 32],
+    pub logical_streaming_origin: Option<StreamInvocationId>,
+}
+
+impl AwaitedRpcBinding {
+    pub fn request_digest(request: &super::HostRequest) -> Result<[u8; 32], String> {
+        let bytes = crate::serialization::serialize(request)?;
+        Ok(*blake3::hash(&bytes).as_bytes())
+    }
+
+    pub fn invocation_id(&self) -> InvocationId {
+        self.request_key
+            .finalize(
+                self.target.agent_id,
+                self.target_fingerprint,
+                &self.method_name,
+            )
+            .id()
+    }
+}
+
+/// A pointer to committed evidence, not a credential or a claim about target authority.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct AwaitedRpcProof {
+    pub source: AwaitedRpcSource,
+    pub binding_index: OplogIndex,
+    pub source_epoch: ShardEpoch,
+}
+
+impl From<AwaitedRpcProof> for golem_api_grpc::proto::golem::worker::AwaitedRpcProof {
+    fn from(proof: AwaitedRpcProof) -> Self {
+        Self {
+            source_environment_id: Some(proof.source.owner.environment_id.into()),
+            source_agent_id: Some(proof.source.owner.agent_id.into()),
+            source_fingerprint: Some(proof.source.fingerprint.0.into()),
+            start_index: proof.source.start_index.as_u64(),
+            binding_index: proof.binding_index.as_u64(),
+            source_epoch: proof.source_epoch.0,
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::worker::AwaitedRpcProof> for AwaitedRpcProof {
+    type Error = String;
+
+    fn try_from(
+        proof: golem_api_grpc::proto::golem::worker::AwaitedRpcProof,
+    ) -> Result<Self, String> {
+        if proof.start_index == 0 || proof.binding_index <= proof.start_index {
+            return Err("awaited RPC proof has invalid source indexes".into());
+        }
+        let environment_id = proof
+            .source_environment_id
+            .ok_or("awaited RPC proof has no source environment")?
+            .try_into()?;
+        let agent_id = proof
+            .source_agent_id
+            .ok_or("awaited RPC proof has no source agent")?
+            .try_into()?;
+        Ok(Self {
+            source: AwaitedRpcSource {
+                owner: OwnedAgentId::new(environment_id, &agent_id),
+                fingerprint: AgentFingerprint(
+                    proof
+                        .source_fingerprint
+                        .ok_or("awaited RPC proof has no source fingerprint")?
+                        .into(),
+                ),
+                start_index: OplogIndex::from_u64(proof.start_index),
+            },
+            binding_index: OplogIndex::from_u64(proof.binding_index),
+            source_epoch: ShardEpoch(proof.source_epoch),
+        })
+    }
+}
+
+/// A relay derives its target and starter from these source records, never from wire assertions.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+pub struct DroppedRpcCancelProof {
+    pub source: AwaitedRpcSource,
+    pub cancelled_index: OplogIndex,
+    pub source_epoch: ShardEpoch,
+}
+
+impl From<DroppedRpcCancelProof> for golem_api_grpc::proto::golem::worker::DroppedRpcCancelProof {
+    fn from(proof: DroppedRpcCancelProof) -> Self {
+        Self {
+            source_environment_id: Some(proof.source.owner.environment_id.into()),
+            source_agent_id: Some(proof.source.owner.agent_id.into()),
+            source_fingerprint: Some(proof.source.fingerprint.0.into()),
+            start_index: proof.source.start_index.as_u64(),
+            cancelled_index: proof.cancelled_index.as_u64(),
+            source_epoch: proof.source_epoch.0,
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::worker::DroppedRpcCancelProof>
+    for DroppedRpcCancelProof
+{
+    type Error = String;
+
+    fn try_from(
+        proof: golem_api_grpc::proto::golem::worker::DroppedRpcCancelProof,
+    ) -> Result<Self, String> {
+        if proof.start_index == 0 || proof.cancelled_index <= proof.start_index {
+            return Err("dropped RPC proof has invalid source indexes".into());
+        }
+        let environment_id = proof
+            .source_environment_id
+            .ok_or("dropped RPC proof has no source environment")?
+            .try_into()?;
+        let agent_id = proof
+            .source_agent_id
+            .ok_or("dropped RPC proof has no source agent")?
+            .try_into()?;
+        Ok(Self {
+            source: AwaitedRpcSource {
+                owner: OwnedAgentId::new(environment_id, &agent_id),
+                fingerprint: AgentFingerprint(
+                    proof
+                        .source_fingerprint
+                        .ok_or("dropped RPC proof has no source fingerprint")?
+                        .into(),
+                ),
+                start_index: OplogIndex::from_u64(proof.start_index),
+            },
+            cancelled_index: OplogIndex::from_u64(proof.cancelled_index),
+            source_epoch: ShardEpoch(proof.source_epoch),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub enum DroppedRpcCancelDisposition {
+    Fenced,
+    Withdrawn,
+    Requested,
+    Finished,
+    ObserverDetached,
+}
+
+impl From<DroppedRpcCancelDisposition>
+    for golem_api_grpc::proto::golem::worker::DroppedRpcCancelDisposition
+{
+    fn from(disposition: DroppedRpcCancelDisposition) -> Self {
+        match disposition {
+            DroppedRpcCancelDisposition::Fenced => Self::Fenced,
+            DroppedRpcCancelDisposition::Withdrawn => Self::Withdrawn,
+            DroppedRpcCancelDisposition::Requested => Self::Requested,
+            DroppedRpcCancelDisposition::Finished => Self::Finished,
+            DroppedRpcCancelDisposition::ObserverDetached => Self::ObserverDetached,
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::worker::DroppedRpcCancelDisposition>
+    for DroppedRpcCancelDisposition
+{
+    type Error = String;
+
+    fn try_from(
+        disposition: golem_api_grpc::proto::golem::worker::DroppedRpcCancelDisposition,
+    ) -> Result<Self, String> {
+        use golem_api_grpc::proto::golem::worker::DroppedRpcCancelDisposition as Wire;
+        match disposition {
+            Wire::Fenced => Ok(Self::Fenced),
+            Wire::Withdrawn => Ok(Self::Withdrawn),
+            Wire::Requested => Ok(Self::Requested),
+            Wire::Finished => Ok(Self::Finished),
+            Wire::ObserverDetached => Ok(Self::ObserverDetached),
+            Wire::Unspecified => Err("dropped RPC disposition is unspecified".into()),
+        }
+    }
+}
+
+/// Protocol facts are hints: the source and target actors fold them without guest execution.
+/// A reservation protects its identity but grants no permission to execute an invocation.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub enum AwaitedRpcRecord {
+    Reserved {
+        binding: Box<AwaitedRpcBinding>,
+        fenced: bool,
+    },
+    Bound {
+        binding: Box<AwaitedRpcBinding>,
+    },
+    Disposition {
+        invocation_id: InvocationId,
+        reservation_index: OplogIndex,
+        disposition: DroppedRpcCancelDisposition,
+    },
+    Observed {
+        invocation_id: InvocationId,
+        reservation_index: OplogIndex,
+        output: Box<AgentInvocationOutput>,
+    },
+    Acknowledged {
+        invocation_id: InvocationId,
+        cancelled_index: OplogIndex,
+        binding_index: OplogIndex,
+        disposition: DroppedRpcCancelDisposition,
+    },
+    /// An index-preserving fork hint with no dispatch or cancellation authority.
+    Forked {
+        invocation_id: InvocationId,
+    },
+}
+
+/// Durable target protection. Neither a restart nor a repeated preparation reopens it.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub struct AwaitedRpcReservation {
+    pub index: OplogIndex,
+    pub binding: Box<AwaitedRpcBinding>,
+    pub disposition: Option<DroppedRpcCancelDisposition>,
+    pub observation: Option<Box<AgentInvocationOutput>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, BinaryCodec)]
+pub struct AwaitedRpcState {
+    pub reservations: BTreeMap<InvocationId, AwaitedRpcReservation>,
+    pub bindings: BTreeMap<OplogIndex, (OplogIndex, Box<AwaitedRpcBinding>)>,
+    /// The terminal index of each bound source call, independently of guest replay skips.
+    pub source_terminals: BTreeMap<OplogIndex, OplogIndex>,
+    /// Intent-bearing Cancelled index to its immutable binding index.
+    pub pending_cancellations: BTreeMap<OplogIndex, OplogIndex>,
+    pub acknowledgements: BTreeMap<OplogIndex, (OplogIndex, DroppedRpcCancelDisposition)>,
+}
+
+impl AwaitedRpcState {
+    pub fn apply_entry(
+        &mut self,
+        index: OplogIndex,
+        entry: &super::OplogEntry,
+    ) -> Result<(), String> {
+        match entry {
+            super::OplogEntry::AwaitedRpc { record, .. } => {
+                let super::OplogPayload::Inline(record) = record else {
+                    return Err(format!("awaited RPC payload at {index} was not hydrated"));
+                };
+                self.apply(index, record)
+            }
+            super::OplogEntry::End { start_index, .. }
+            | super::OplogEntry::Cancelled { start_index, .. } => {
+                if let super::OplogEntry::Cancelled {
+                    awaited_rpc_binding: Some(binding_index),
+                    ..
+                } = entry
+                {
+                    if !self
+                        .bindings
+                        .get(start_index)
+                        .is_some_and(|(bound_at, _)| bound_at == binding_index)
+                    {
+                        return Err(format!(
+                            "awaited RPC cancellation at {index} has no matching binding"
+                        ));
+                    }
+                    self.pending_cancellations.insert(index, *binding_index);
+                }
+                if self.bindings.contains_key(start_index)
+                    && self.source_terminals.insert(*start_index, index).is_some()
+                {
+                    return Err(format!("duplicate bound call terminal at {index}"));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Fold only retained, non-reverted entries. Conflicting protocol facts fail recovery closed.
+    pub fn apply(&mut self, index: OplogIndex, record: &AwaitedRpcRecord) -> Result<(), String> {
+        match record {
+            AwaitedRpcRecord::Reserved { binding, fenced } => {
+                let id = binding.invocation_id();
+                if self.reservations.contains_key(&id) {
+                    return Err(format!("duplicate awaited RPC reservation at {index}"));
+                }
+                self.reservations.insert(
+                    id,
+                    AwaitedRpcReservation {
+                        index,
+                        binding: binding.clone(),
+                        disposition: fenced.then_some(DroppedRpcCancelDisposition::Fenced),
+                        observation: None,
+                    },
+                );
+            }
+            AwaitedRpcRecord::Bound { binding } => {
+                if self.bindings.contains_key(&binding.source.start_index) {
+                    return Err(format!("duplicate awaited RPC binding at {index}"));
+                }
+                self.bindings
+                    .insert(binding.source.start_index, (index, binding.clone()));
+            }
+            AwaitedRpcRecord::Disposition {
+                invocation_id,
+                reservation_index,
+                disposition,
+            } => {
+                let reservation = self
+                    .reservations
+                    .get_mut(invocation_id)
+                    .filter(|reservation| reservation.index == *reservation_index)
+                    .ok_or_else(|| {
+                        format!("awaited RPC disposition at {index} has no reservation")
+                    })?;
+                if reservation
+                    .disposition
+                    .is_some_and(|existing| existing != *disposition)
+                {
+                    return Err(format!("conflicting awaited RPC disposition at {index}"));
+                }
+                reservation.disposition = Some(*disposition);
+            }
+            AwaitedRpcRecord::Observed {
+                invocation_id,
+                reservation_index,
+                output,
+            } => {
+                let reservation = self
+                    .reservations
+                    .get_mut(invocation_id)
+                    .filter(|reservation| reservation.index == *reservation_index)
+                    .ok_or_else(|| {
+                        format!("awaited RPC observation at {index} has no reservation")
+                    })?;
+                if reservation.disposition.is_some() || reservation.observation.is_some() {
+                    return Err(format!(
+                        "awaited RPC observation at {index} follows acceptance or cancellation"
+                    ));
+                }
+                reservation.observation = Some(output.clone());
+            }
+            AwaitedRpcRecord::Acknowledged {
+                invocation_id,
+                cancelled_index,
+                binding_index,
+                disposition,
+            } => {
+                if self.pending_cancellations.get(cancelled_index) != Some(binding_index)
+                    || !self.bindings.values().any(|(index, binding)| {
+                        index == binding_index && binding.invocation_id() == *invocation_id
+                    })
+                {
+                    return Err(format!(
+                        "awaited RPC acknowledgement at {index} has no intent"
+                    ));
+                }
+                self.pending_cancellations.remove(cancelled_index);
+                self.acknowledgements
+                    .insert(*cancelled_index, (*binding_index, *disposition));
+            }
+            AwaitedRpcRecord::Forked { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+impl AwaitedRpcRecord {
+    pub fn invocation_id(&self) -> InvocationId {
+        match self {
+            Self::Reserved { binding, .. } | Self::Bound { binding } => binding.invocation_id(),
+            Self::Disposition { invocation_id, .. }
+            | Self::Observed { invocation_id, .. }
+            | Self::Acknowledged { invocation_id, .. }
+            | Self::Forked { invocation_id } => *invocation_id,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Reserved { .. } => "reserved",
+            Self::Bound { .. } => "bound",
+            Self::Disposition { .. } => "disposition",
+            Self::Observed { .. } => "observed",
+            Self::Acknowledged { .. } => "acknowledged",
+            Self::Forked { .. } => "forked",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AgentId;
+    use crate::model::environment::EnvironmentId;
+    use prost::Message;
+    use test_r::test;
+
+    #[test]
+    fn awaited_rpc_proof_wire_roundtrip_preserves_zero_epoch_and_identity() {
+        let proof = AwaitedRpcProof {
+            source: AwaitedRpcSource {
+                owner: OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(72, 13)),
+                fingerprint: AgentFingerprint(uuid::Uuid::new_v4()),
+                start_index: OplogIndex::from_u64(19),
+            },
+            binding_index: OplogIndex::from_u64(23),
+            source_epoch: ShardEpoch(0),
+        };
+        let wire: golem_api_grpc::proto::golem::worker::AwaitedRpcProof = proof.clone().into();
+        let decoded = golem_api_grpc::proto::golem::worker::AwaitedRpcProof::decode(
+            wire.encode_to_vec().as_slice(),
+        )
+        .unwrap();
+        assert_eq!(AwaitedRpcProof::try_from(decoded).unwrap(), proof);
+
+        let mut missing_environment = wire;
+        missing_environment.source_environment_id = None;
+        let mut missing_agent = wire;
+        missing_agent.source_agent_id = None;
+        let mut missing_fingerprint = wire;
+        missing_fingerprint.source_fingerprint = None;
+        let mut missing_start = wire;
+        missing_start.start_index = 0;
+        let mut same_index = wire;
+        same_index.binding_index = wire.start_index;
+        let mut reversed_indexes = wire;
+        reversed_indexes.binding_index = wire.start_index - 1;
+        for malformed in [
+            missing_environment,
+            missing_agent,
+            missing_fingerprint,
+            missing_start,
+            same_index,
+            reversed_indexes,
+        ] {
+            assert!(AwaitedRpcProof::try_from(malformed).is_err());
+        }
+    }
+
+    #[test]
+    fn dropped_rpc_proof_wire_roundtrip_keeps_the_terminal_distinct_from_a_binding() {
+        use golem_api_grpc::proto::golem::worker::DroppedRpcCancelProof as Wire;
+        let proof = DroppedRpcCancelProof {
+            source: AwaitedRpcSource {
+                owner: OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(73, 17)),
+                fingerprint: AgentFingerprint(uuid::Uuid::new_v4()),
+                start_index: OplogIndex::from_u64(19),
+            },
+            cancelled_index: OplogIndex::from_u64(29),
+            source_epoch: ShardEpoch(0),
+        };
+        let wire: Wire = proof.clone().into();
+        assert_eq!(
+            DroppedRpcCancelProof::try_from(Wire::decode(wire.encode_to_vec().as_slice()).unwrap())
+                .unwrap(),
+            proof
+        );
+        let mut missing_environment = wire;
+        missing_environment.source_environment_id = None;
+        assert!(DroppedRpcCancelProof::try_from(missing_environment).is_err());
+        for disposition in [
+            DroppedRpcCancelDisposition::Fenced,
+            DroppedRpcCancelDisposition::Withdrawn,
+            DroppedRpcCancelDisposition::Requested,
+            DroppedRpcCancelDisposition::Finished,
+            DroppedRpcCancelDisposition::ObserverDetached,
+        ] {
+            let wire = golem_api_grpc::proto::golem::worker::DroppedRpcCancelDisposition::from(
+                disposition,
+            );
+            assert_eq!(
+                DroppedRpcCancelDisposition::try_from(wire).unwrap(),
+                disposition
+            );
+        }
+        assert!(
+            DroppedRpcCancelDisposition::try_from(
+                golem_api_grpc::proto::golem::worker::DroppedRpcCancelDisposition::Unspecified
+            )
+            .is_err()
+        );
+    }
+}

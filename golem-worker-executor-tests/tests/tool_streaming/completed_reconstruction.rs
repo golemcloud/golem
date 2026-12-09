@@ -1000,6 +1000,7 @@ async fn gol838_accepted_scope_interest_survives_observer_detachment_before_stor
     let (_, value) = data_value!(input.clone()).into_parts();
     let request = InvocationStart {
         requires_own_record: false,
+        awaited_rpc_proof: None,
         target: Some(id_target(&worker)),
         constructor: None,
         component_id: Some(fixture.caller.id.into()),

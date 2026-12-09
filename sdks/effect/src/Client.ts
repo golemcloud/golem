@@ -38,22 +38,17 @@ import { graphUsesStreams } from "./internal/schema-model/model.js"
 import { decodeFromWire, type UnsupportedSchemaError } from "./WitCodec.js"
 
 type AnyMethodSpec = MethodSpec<any, any, any>
-export type RpcError = Exclude<
-  AgentHost.RpcError,
-  { readonly tag: "cancelled" } | { readonly tag: "cannot-cancel-running" }
->
+export type RpcError = Exclude<AgentHost.RpcError, { readonly tag: "cancelled" }>
 /**
  * Failures of remote calls and client construction. `RpcCallError` carries the host
  * `rpc-error`: `not-found` for an unknown agent ID, an ID of another agent type, or an unknown
  * invocation; `denied` for a caller that is neither the starter of an invocation nor a manager;
  * and `conflict` for a keyed create whose key is current. `RpcCancelled` means the awaited
- * invocation was cancelled before it started, and `RpcCannotCancelRunning` that a cancellation
- * found the invocation already running.
+ * invocation was withdrawn before it started, or ended early because a cancel request reached it.
  */
 export type RemoteCallError =
   | { readonly _tag: "RpcCallError"; readonly cause: RpcError }
   | { readonly _tag: "RpcCancelled"; readonly reason: string }
-  | { readonly _tag: "RpcCannotCancelRunning"; readonly reason: string }
   | { readonly _tag: "InvalidUuidError"; readonly value: string; readonly reason: string }
   | { readonly _tag: "RemoteResponseError"; readonly reason: string }
   | { readonly _tag: "ScopeCardUnavailableError"; readonly reason: string }

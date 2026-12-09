@@ -15,6 +15,7 @@
 package reflection
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -34,7 +35,7 @@ import (
 // host still authorises the call and validates the target-side input.
 //
 //	client, err := reflection.GetByID(id)
-//	out, invocation, err := client.Call("greet", input)
+//	out, invocation, err := client.Call(ctx, "greet", input)
 //
 // To combine discovery with a dynamic call, pack with the discovered method's
 // Input, call, and read the result with its Output.
@@ -78,14 +79,17 @@ func (c *DynamicAgentClient) TypeName() string { return c.typeName }
 // its result, none for a method that returns nothing, together with the
 // invocation's identity. A call that the target withdrew before it started
 // fails with a [golem.RemoteCallError] of kind [golem.RemoteCancelled]. An
-// awaited call cannot be withdrawn by abandoning it.
-func (c *DynamicAgentClient) Call(method string, input core.SchemaValue, opts ...CallOpt) (golem.Option[core.SchemaValue], golem.InvocationMetadata, error) {
+// awaited call is dropped when ctx is cancelled.
+func (c *DynamicAgentClient) Call(ctx context.Context, method string, input core.SchemaValue, opts ...CallOpt) (golem.Option[core.SchemaValue], golem.InvocationMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return golem.None[core.SchemaValue](), golem.InvocationMetadata{}, err
+	}
 	scope := scopeCardOf(c.scopeCard, opts)
 	tree, err := witschema.ValueToWit(input)
 	if err != nil {
 		return golem.None[core.SchemaValue](), golem.InvocationMetadata{}, fmt.Errorf("golem: %s: %w", method, err)
 	}
-	res, metadata, err := c.rpc.call(method, tree, scope)
+	res, metadata, err := c.rpc.call(ctx, method, tree, scope)
 	if err != nil {
 		return golem.None[core.SchemaValue](), golem.InvocationMetadata{}, err
 	}
@@ -113,8 +117,8 @@ func (c *DynamicAgentClient) Trigger(method string, input core.SchemaValue) (*go
 
 // Schedule arranges for a method to be invoked at the given time, and returns
 // the handle of the invocation once the target has durably accepted it. The
-// handle's Cancel withdraws the invocation until it starts. A Schedule never
-// carries a scope card.
+// handle's Cancel withdraws pending work or requests cooperative cancellation
+// of running work. A Schedule never carries a scope card.
 func (c *DynamicAgentClient) Schedule(at time.Time, method string, input core.SchemaValue) (*golem.Invocation[golem.Option[core.SchemaValue]], error) {
 	tree, err := witschema.ValueToWit(input)
 	if err != nil {

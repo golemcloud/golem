@@ -117,31 +117,31 @@ pub type NativeToolOutput<Ctx> = Box<dyn NativeToolOutputHandle<Ctx>>;
 
 /// Observation-only view of cancellation requested by the caller of a native tool.
 ///
-/// This handle cannot cancel the invocation. Cancellation is cooperative, and a task awaiting
-/// [`Self::cancelled`] is not guaranteed to run cleanup before the executor stops the tool body.
+/// This handle cannot stop the invocation. Its observations are durable host calls. The handler
+/// decides whether to return cancellation or continue to a successful result.
 #[derive(Clone)]
 pub struct NativeToolCancellation {
     observer: Option<std::sync::Arc<dyn NativeToolCancellationObserver>>,
 }
 
 impl NativeToolCancellation {
-    /// Returns a handle for an invocation without a live cancellation source, such as completed
-    /// replay.
+    /// Returns a handle without an invocation. Its wait never resolves.
     pub fn unavailable() -> Self {
         Self { observer: None }
     }
 
     #[doc(hidden)]
-    pub fn from_observer(observer: impl NativeToolCancellationObserver) -> Self {
+    pub fn from_observer(observer: std::sync::Arc<dyn NativeToolCancellationObserver>) -> Self {
         Self {
-            observer: Some(std::sync::Arc::new(observer)),
+            observer: Some(observer),
         }
     }
 
-    pub fn is_cancelled(&self) -> bool {
-        self.observer
-            .as_ref()
-            .is_some_and(|observer| observer.is_cancelled())
+    pub async fn is_cancelled(&self) -> bool {
+        match &self.observer {
+            Some(observer) => observer.is_cancelled().await,
+            None => false,
+        }
     }
 
     pub async fn cancelled(&self) {
@@ -154,8 +154,34 @@ impl NativeToolCancellation {
 
 #[doc(hidden)]
 pub trait NativeToolCancellationObserver: Send + Sync + 'static {
-    fn is_cancelled(&self) -> bool;
+    fn is_cancelled(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
     fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+/// Identifies a declared error that ends the native tool invocation as cancelled.
+/// The executor accepts this outcome only with a committed request for this invocation.
+pub trait IsCancelled {
+    fn is_cancelled(&self) -> bool;
+}
+
+#[doc(hidden)]
+pub struct CancelProbe<'a, T>(pub &'a T);
+
+#[doc(hidden)]
+pub trait CancelledResult {
+    fn reports_cancellation(self) -> bool;
+}
+
+impl<T, E: IsCancelled> CancelledResult for &&CancelProbe<'_, Result<T, E>> {
+    fn reports_cancellation(self) -> bool {
+        matches!(self.0, Err(error) if error.is_cancelled())
+    }
+}
+
+impl<T> CancelledResult for &CancelProbe<'_, T> {
+    fn reports_cancellation(self) -> bool {
+        false
+    }
 }
 
 pub struct NativeToolInvocation<Ctx> {
@@ -176,6 +202,7 @@ pub struct NativeToolStructuredResult {
 #[derive(Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum NativeToolRpcError {
+    Cancelled,
     InvalidCommandPath(Vec<String>),
     InvalidInput(String),
     InvalidResult(String),

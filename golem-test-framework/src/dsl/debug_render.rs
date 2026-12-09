@@ -421,6 +421,16 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
             let _ = writeln!(result, "{pad}invocation id:     {}", params.invocation_id,);
         }
+        PublicOplogEntry::InvocationCancelRequested(params) => {
+            let _ = writeln!(result, "INVOCATION CANCEL REQUESTED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}invocation id:     {}", params.invocation_id);
+        }
+        PublicOplogEntry::InvocationCancelDelivered(params) => {
+            let _ = writeln!(result, "INVOCATION CANCEL DELIVERED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}invocation id:     {}", params.invocation_id);
+        }
         PublicOplogEntry::BeginRemoteTransaction(params) => {
             let _ = writeln!(result, "BEGIN REMOTE TRANSACTION");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
@@ -737,6 +747,12 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                 "{pad}record:            {}",
                 typed_schema_value_to_string(&params.record)
             );
+        }
+        PublicOplogEntry::AwaitedRpc(params) => {
+            let _ = writeln!(result, "AWAITED RPC");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}invocation:        {}", params.invocation_id);
+            let _ = writeln!(result, "{pad}record kind:       {}", params.record_kind);
         }
         PublicOplogEntry::StreamSession(params) => {
             let _ = writeln!(result, "STREAM SESSION");

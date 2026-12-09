@@ -714,6 +714,7 @@ impl TrapType {
                 AgentError::PermissionDenied(msg) => {
                     Some(WorkerExecutorError::permission_denied(msg.clone()))
                 }
+                AgentError::Cancelled => Some(WorkerExecutorError::InvocationCancelled),
                 _ => Some(WorkerExecutorError::InvocationFailed {
                     error: error.clone(),
                     stderr: error_logs.to_string(),

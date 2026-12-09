@@ -99,6 +99,7 @@ impl DurableStreamsHandler {
         .map_err(|e| anyhow::anyhow!("invalid durable stream input: {e}"))?;
         let caller = caller_from_request(request)?;
         let mut start = InvocationStart {
+            awaited_rpc_proof: None,
             requires_own_record: false,
             target: None,
             constructor: None,

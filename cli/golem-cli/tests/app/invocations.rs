@@ -678,3 +678,148 @@ async fn invocation_commands_show_a_background_failure(_tracing: &Tracing) {
         "a same-key invoke by agent ID reports the recorded failure"
     );
 }
+
+/// `invocation cancel` records a request for a running invocation and returns at once; with
+/// `--await` it waits for the outcome. It exits 0 when the invocation ends `cancelled` or, for
+/// code that ignores the request, `completed`, and nonzero when it ends `failed`.
+#[test]
+#[timeout("15 minutes")]
+async fn invocation_cancel_awaits_the_outcome_of_a_running_invocation(_tracing: &Tracing) {
+    let mut ctx = TestContext::new();
+    let app_name = "invocations-cancel-running";
+
+    ctx.start_server().await;
+    let outputs = ctx
+        .cli([flag::YES, cmd::NEW, app_name, flag::TEMPLATE, "rust"])
+        .await;
+    assert!(outputs.success_or_dump());
+    ctx.cd(app_name);
+    golem_cli::fs::write_str(
+        ctx.cwd_path_join("src/counter_agent.rs"),
+        indoc::indoc! { r#"
+            use golem_rust::agentic::{Cancelled, InvocationContext};
+            use golem_rust::{agent_definition, agent_implementation};
+
+            #[agent_definition]
+            pub trait CounterAgent {
+                fn new(name: String) -> Self;
+                async fn wait_for_cancel(&self, ctx: InvocationContext) -> Result<String, Cancelled>;
+                async fn ignore_cancel(&self, ctx: InvocationContext) -> String;
+                async fn fail_on_cancel(&self, ctx: InvocationContext) -> Result<String, String>;
+            }
+
+            struct CounterImpl {
+                _name: String,
+            }
+
+            #[agent_implementation]
+            impl CounterAgent for CounterImpl {
+                fn new(name: String) -> Self {
+                    Self { _name: name }
+                }
+
+                async fn wait_for_cancel(&self, ctx: InvocationContext) -> Result<String, Cancelled> {
+                    Err(ctx.signal().cancelled().await)
+                }
+
+                async fn ignore_cancel(&self, ctx: InvocationContext) -> String {
+                    let _ = ctx.signal().cancelled().await;
+                    "finished anyway".to_string()
+                }
+
+                async fn fail_on_cancel(&self, ctx: InvocationContext) -> Result<String, String> {
+                    let _ = ctx.signal().cancelled().await;
+                    panic!("failed after the request");
+                }
+            }
+        "# },
+    )
+    .unwrap();
+    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
+    assert!(outputs.success_or_dump());
+
+    let start = async |ctx: &mut TestContext, agent: &str, method: &str| {
+        let key = format!("{method}-key");
+        let outputs = ctx
+            .cli([
+                flag::YES,
+                cmd::AGENT,
+                cmd::INVOKE,
+                "--trigger",
+                "--idempotency-key",
+                &key,
+                agent,
+                method,
+            ])
+            .await;
+        assert!(outputs.success_or_dump());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let outputs = ctx
+                .cli([
+                    flag::FORMAT,
+                    "json",
+                    INVOCATION,
+                    cmd::GET,
+                    "--agent",
+                    agent,
+                    "--idempotency-key",
+                    &key,
+                ])
+                .await;
+            assert!(outputs.success_or_dump());
+            let got = single_json(&outputs);
+            if matches!(
+                got["summary"]["state"].as_str(),
+                Some("running" | "waiting")
+            ) {
+                break got["summary"]["invocationId"].as_str().unwrap().to_string();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the invocation did not start: {got:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+    };
+
+    // Without `--await` the request is recorded and the command returns at once: it reports
+    // the request while the invocation still runs, or the cancelled end when the invocation
+    // already reacted.
+    let agent = format!("CounterAgent(\"{}\")", Uuid::new_v4());
+    let id = start(&mut ctx, &agent, "wait_for_cancel").await;
+    let outputs = ctx
+        .cli([flag::FORMAT, "json", INVOCATION, "cancel", &id])
+        .await;
+    assert!(outputs.success_or_dump());
+    let requested = single_json(&outputs);
+    assert!(
+        (matches!(requested["state"].as_str(), Some("running" | "waiting"))
+            && requested["cancelRequested"] == true)
+            || requested["state"] == "cancelled",
+        "{requested:?}"
+    );
+    let outputs = ctx
+        .cli([flag::FORMAT, "json", INVOCATION, "cancel", "--await", &id])
+        .await;
+    assert!(outputs.success_or_dump());
+    assert_eq!(single_json(&outputs)["state"], "cancelled");
+
+    // Code that ignores the request completes, and `--await` reports that and exits 0.
+    let agent = format!("CounterAgent(\"{}\")", Uuid::new_v4());
+    let id = start(&mut ctx, &agent, "ignore_cancel").await;
+    let outputs = ctx
+        .cli([flag::FORMAT, "json", INVOCATION, "cancel", "--await", &id])
+        .await;
+    assert!(outputs.success_or_dump());
+    assert_eq!(single_json(&outputs)["state"], "completed");
+
+    // An invocation that fails after the request makes `--await` exit nonzero.
+    let agent = format!("CounterAgent(\"{}\")", Uuid::new_v4());
+    let id = start(&mut ctx, &agent, "fail_on_cancel").await;
+    let outputs = ctx
+        .cli([flag::FORMAT, "json", INVOCATION, "cancel", "--await", &id])
+        .await;
+    assert!(!outputs.success(), "a failed outcome exits nonzero");
+    assert_eq!(single_json(&outputs)["state"], "failed");
+}

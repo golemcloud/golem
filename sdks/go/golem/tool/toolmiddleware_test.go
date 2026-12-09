@@ -97,7 +97,7 @@ func runMiddlewareFor(t *testing.T, r *toolRegistry, d *definitions, name string
 		stdin:       stdin,
 		stdout:      newToolOutput("stdout", sink),
 		stderr:      newToolOutput("stderr", stderr),
-		caller:      func() golem.Caller { return golem.AnonymousCaller() },
+		caller:      &golem.InvocationContext{},
 		under:       run.under,
 	}
 	return d.runMiddleware(e, inv), sink
@@ -422,7 +422,7 @@ func TestUniversalMiddlewarePassesOutputsThrough(t *testing.T) {
 			stdin:      &byteReader{absent: absentStdin},
 			stdout:     newToolOutput("stdout", nil),
 			stderr:     newToolOutput("stderr", stderr),
-			caller:     func() golem.Caller { return golem.AnonymousCaller() },
+			caller:     &golem.InvocationContext{},
 			under:      under,
 		})
 	}
@@ -575,7 +575,7 @@ func TestMiddlewareParametersAreTheFieldsOfP(t *testing.T) {
 		stdin:      &byteReader{absent: absentStdin},
 		stdout:     newToolOutput("stdout", nil),
 		stderr:     newToolOutput("stderr", nil),
-		caller:     func() golem.Caller { return golem.AnonymousCaller() },
+		caller:     &golem.InvocationContext{},
 		under:      absentUnderlyingLayer,
 	})
 	if res.IsErr() || !ran {

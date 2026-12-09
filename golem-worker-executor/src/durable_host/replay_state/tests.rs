@@ -67,6 +67,19 @@ impl std::fmt::Debug for InMemoryOplog {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl Oplog for InMemoryOplog {
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, crate::services::oplog::OplogError> {
+        self.add_durable_stream_batch(Box::new(move |_| {
+            entries
+                .into_iter()
+                .map(crate::services::oplog::DurableStreamOplogRecord::InlineEntry)
+                .collect()
+        }))
+        .await
+    }
+
     fn task_owner(&self) -> Option<&crate::worker::tasks::WorkerTasks> {
         Some(&self.tasks)
     }
@@ -3388,9 +3401,7 @@ async fn start_claim_reads_a_skipped_region_from_the_retained_start() {
     let retained = RetainedOplog::new().await;
     retained
         .add([
-            OplogEntry::RecoverySucceeded {
-                timestamp: Timestamp::now_utc(),
-            },
+            retained.create_entry(),
             OplogEntry::RecoverySucceeded {
                 timestamp: Timestamp::now_utc(),
             },
@@ -4077,6 +4088,52 @@ async fn invocation_local_terminal_survives_the_final_host_call_and_replay_targe
             .is_some()
     );
     assert!(read_invocation_finished(&rs).await.unwrap().is_some());
+}
+
+/// The registry of cancel requests no longer holds an ended invocation, so a replayed guest
+/// `cancelled` matches either recorded form: the cancelled end, or the failure the live run
+/// recorded because no request existed. No other recorded error matches it.
+#[test]
+fn a_replayed_cancelled_matches_either_recorded_form() {
+    let anchor = OplogIndex::from_u64(2);
+    let terminal = OplogIndex::from_u64(5);
+    let failed = |error| {
+        (
+            terminal,
+            OplogEntry::agent_invocation_failed(
+                None,
+                replayed_invocation_id(),
+                error,
+                anchor,
+                false,
+            ),
+        )
+    };
+    let unrequested = crate::durable_host::invocation::unrequested_cancel_failure();
+    for recorded in [AgentError::Cancelled, unrequested.clone()] {
+        assert_eq!(
+            ReplayState::agent_method_failure(
+                failed(recorded),
+                anchor,
+                &AgentError::Cancelled,
+                None
+            )
+            .unwrap(),
+            terminal
+        );
+    }
+    for (recorded, returned) in [
+        (
+            AgentError::InternalError("other".to_string()),
+            AgentError::Cancelled,
+        ),
+        (AgentError::Cancelled, unrequested.clone()),
+        (unrequested, AgentError::InternalError("other".to_string())),
+    ] {
+        assert!(
+            ReplayState::agent_method_failure(failed(recorded), anchor, &returned, None).is_err()
+        );
+    }
 }
 
 #[test]
@@ -5087,7 +5144,16 @@ async fn unregister_after_scan_ahead_prefetch_keeps_exact_terminal_drainage() {
         )
         .await
         .unwrap();
-    let (start, mut receiver, reconstruction) = b.into_parts();
+    let (
+        start,
+        crate::durable_host::concurrent::ReplayCallResolution::Cursor {
+            mut receiver,
+            historical_reconstruction: reconstruction,
+        },
+    ) = b.into_parts()
+    else {
+        panic!("an unretained claim owns its cursor receiver");
+    };
     assert_eq!(start, OplogIndex::from_u64(3));
     assert_eq!(rs.last_replayed_index(), OplogIndex::from_u64(1));
     assert!(matches!(
@@ -5158,7 +5224,16 @@ async fn unregister_waiting_scan_ahead_claim_drains_start_but_not_terminal() {
         )
         .await
         .unwrap();
-    let (start, mut receiver, reconstruction) = b.into_parts();
+    let (
+        start,
+        crate::durable_host::concurrent::ReplayCallResolution::Cursor {
+            mut receiver,
+            historical_reconstruction: reconstruction,
+        },
+    ) = b.into_parts()
+    else {
+        panic!("an unretained claim owns its cursor receiver");
+    };
     assert_eq!(start, OplogIndex::from_u64(3));
     rs.cursor.state.lock().await.starts.unregister(start);
     drop(reconstruction);
@@ -7197,6 +7272,69 @@ async fn destructor_resolution_parks_only_after_owned_cursor_work() {
             "completion and cancellation restore activity"
         );
         drop(activity);
+        assert_eq!(tracker.active_count(), 0);
+    }
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn retained_resolution_survives_abandoning_its_ordinary_awaiter() {
+    use crate::durable_host::tail_work::TailWorkTracker;
+
+    for dropped_at in 0..3 {
+        let rs = replay_state_over(vec![
+            OplogEntry::RecoverySucceeded {
+                timestamp: Timestamp::now_utc(),
+            },
+            start_now(),
+            remove_retry_policy(),
+            end_for(2, 73),
+        ])
+        .await;
+        let handle = rs
+            .claim_concurrent_start(
+                &HostFunctionName::MonotonicClockNow,
+                &DurableFunctionType::ReadLocal,
+            )
+            .await
+            .unwrap();
+        let tracker = TailWorkTracker::new();
+        let (handle, mut cleanup) = handle.retain(rs.clone(), tracker.activity());
+        let lock = if dropped_at == 1 {
+            Some(rs.cursor.state.lock().await)
+        } else {
+            None
+        };
+        let mut ordinary = Box::pin(rs.await_resolution_outcome(handle));
+        if dropped_at != 0 {
+            assert!(futures::poll!(ordinary.as_mut()).is_pending());
+        }
+        drop(ordinary);
+        drop(lock);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut cleanup)
+                .await
+                .is_err()
+        );
+        assert_eq!(tracker.active_count(), 0, "sibling history stays passive");
+        let (_, entry) = rs.get_oplog_entry(None).await.unwrap();
+        assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
+        let outcome = cleanup.await.unwrap();
+        let ResolutionOutcome::Resolved(Resolution::Completed {
+            end_idx,
+            response: Some(OplogPayload::Inline(response)),
+            ..
+        }) = outcome
+        else {
+            panic!("the retained resolver must preserve the original terminal");
+        };
+        assert_eq!(end_idx, OplogIndex::from_u64(4));
+        assert_eq!(
+            *response,
+            HostResponse::MonotonicClockTimestamp(HostResponseMonotonicClockTimestamp {
+                nanos: 73
+            })
+        );
         assert_eq!(tracker.active_count(), 0);
     }
 }
@@ -11119,6 +11257,7 @@ fn cancelled_for(start_index: u64) -> OplogEntry {
         start_index: OplogIndex::from_u64(start_index),
         partial: None,
         span_finished: None,
+        awaited_rpc_binding: None,
     }
 }
 
@@ -11126,6 +11265,7 @@ fn cancelled_with_partial_for(start_index: u64, nanos: u64) -> OplogEntry {
     OplogEntry::Cancelled {
         timestamp: Timestamp::now_utc(),
         start_index: OplogIndex::from_u64(start_index),
+        awaited_rpc_binding: None,
         partial: Some(OplogPayload::Inline(Box::new(
             HostResponse::MonotonicClockTimestamp(HostResponseMonotonicClockTimestamp { nanos }),
         ))),
@@ -16419,6 +16559,97 @@ fn anchored_start(anchor: u64, ordinal: u64) -> OplogEntry {
     entry
 }
 
+#[test]
+async fn stopped_settlement_requires_terminals_of_the_exact_recorded_owner() {
+    let (replay, oplog) = replay_state_and_oplog_over(vec![
+        OplogEntry::RecoverySucceeded {
+            timestamp: Timestamp::now_utc(),
+        },
+        invocation_started(unpinned_wallet_pin()),
+        custom_start("scope", 1, None, 0),
+        invocation_started_for(other_invocation_id(), unpinned_wallet_pin()),
+        anchored_start(4, 0),
+        custom_end(3, 1),
+        observational_start_now(3, None),
+    ])
+    .await;
+    let anchor = OplogIndex::from_u64(2);
+    assert!(
+        replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap(),
+        "a terminal on a custom scope does not end a call observationally owned by it"
+    );
+
+    oplog.add(custom_end(7, 0)).await.unwrap();
+    assert!(
+        !replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap(),
+        "the sibling's still-open call must not hold this invocation"
+    );
+    assert!(
+        replay
+            .has_open_calls_of(OplogIndex::from_u64(4), other_invocation_id())
+            .await
+            .unwrap()
+    );
+
+    oplog.add(owned_start_now(7)).await.unwrap();
+    assert!(
+        replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap(),
+        "new buffered work keeps its historical parent's owner"
+    );
+    oplog.add(cancelled_for(9)).await.unwrap();
+    assert!(
+        !replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .unwrap()
+    );
+    assert!(
+        replay
+            .has_open_calls_of(anchor, other_invocation_id())
+            .await
+            .unwrap(),
+        "an anchor with the wrong invocation id is not a proof"
+    );
+
+    *oplog.fail_next_read_at.lock().unwrap() = Some(OplogIndex::INITIAL);
+    assert!(
+        replay
+            .has_open_calls_of(anchor, replayed_invocation_id())
+            .await
+            .is_err(),
+        "a storage read failure is not evidence of completion"
+    );
+}
+
+#[test]
+async fn stopped_settlement_fails_closed_on_an_unknown_owner() {
+    let replay = replay_state_over(vec![
+        OplogEntry::RecoverySucceeded {
+            timestamp: Timestamp::now_utc(),
+        },
+        invocation_started(unpinned_wallet_pin()),
+        owned_start_now(1),
+        custom_end(3, 0),
+    ])
+    .await;
+    assert!(
+        replay
+            .has_open_calls_of(OplogIndex::from_u64(2), replayed_invocation_id())
+            .await
+            .unwrap(),
+        "a terminal does not make an unresolved owner safe"
+    );
+}
+
 fn anchored_claim(anchor: u64, ordinal: u64) -> StartClaim {
     StartClaim::unowned(
         &HostFunctionName::MonotonicClockNow,
@@ -19631,5 +19862,183 @@ async fn a_scan_that_ends_at_index_0_reads_nothing() {
         *oplog.reads.lock().unwrap(),
         reads,
         "a scan with no index before its end reads no entry"
+    );
+}
+
+fn cancel_delivered(
+    invocation_id: golem_common::model::InvocationId,
+    entity_parent_start_index: Option<u64>,
+) -> OplogEntry {
+    OplogEntry::InvocationCancelDelivered {
+        timestamp: Timestamp::now_utc(),
+        invocation_id,
+        entity_parent_start_index: entity_parent_start_index.map(OplogIndex::from_u64),
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_cancel_delivery_marker_of_an_open_invocation_is_not_taken_by_a_positional_reader() {
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        cancel_delivered(replayed_invocation_id(), None),
+        remove_retry_policy(),
+    ])
+    .await;
+    start_open_invocation(&rs).await;
+    let mut positional = Box::pin(rs.get_oplog_entry(None));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut positional)
+            .await
+            .is_err(),
+        "the cancel delivery marker of an open invocation is reserved for its delivery"
+    );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_cancel_delivery_marker_of_an_invocation_that_is_not_open_is_skipped() {
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        cancel_delivered(other_invocation_id(), None),
+        remove_retry_policy(),
+    ])
+    .await;
+    let (index, entry) = tokio::time::timeout(Duration::from_secs(2), rs.get_oplog_entry(None))
+        .await
+        .expect("an inert marker does not hold the cursor")
+        .unwrap();
+    assert_eq!(index, OplogIndex::from_u64(3));
+    assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_claim_with_an_invocation_id_does_not_pass_a_cancel_delivery_marker() {
+    // The recorded guest received the cancel request at 4, before it made the call at 5, so
+    // that call's Start cannot be claimed ahead of the delivery while the call at 3 holds the
+    // head.
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        anchored_start(2, 0),
+        cancel_delivered(replayed_invocation_id(), None),
+        anchored_start(2, 1),
+        end_for(5, 42),
+    ])
+    .await;
+    start_open_invocation(&rs).await;
+    let mut claim = Box::pin(rs.claim_start_or_replay_end(anchored_claim(2, 1)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), claim.as_mut())
+            .await
+            .is_err(),
+        "the claim waits for the cancel delivery recorded before its Start"
+    );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_recorded_cancel_delivery_holds_the_cursor_until_the_guest_receives_it() {
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        cancel_delivered(replayed_invocation_id(), None),
+        remove_retry_policy(),
+    ])
+    .await;
+    start_open_invocation(&rs).await;
+    assert_eq!(
+        rs.cancel_delivery_marker(replayed_invocation_id(), Some(OplogIndex::from_u64(2))),
+        None,
+        "a body Store has no marker of its own"
+    );
+    let marker = rs
+        .cancel_delivery_marker(replayed_invocation_id(), None)
+        .expect("the primary Store's marker is scanned");
+    assert_eq!(marker, OplogIndex::from_u64(3));
+    let barrier = rs
+        .await_cancel_delivery(replayed_invocation_id(), None, marker)
+        .await
+        .unwrap();
+    let mut positional = Box::pin(rs.get_oplog_entry(None));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut positional)
+            .await
+            .is_err(),
+        "no later entry replays before the guest received the request"
+    );
+    barrier.acknowledge();
+    let (index, entry) = tokio::time::timeout(Duration::from_secs(2), positional)
+        .await
+        .expect("the acknowledged delivery releases the cursor")
+        .unwrap();
+    assert_eq!(index, OplogIndex::from_u64(4));
+    assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_live_cancel_delivery_marker_survives_a_shrink_and_regrow_of_the_replay_target() {
+    let (rs, oplog) = replay_state_and_oplog_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+    ])
+    .await;
+    let marker = oplog
+        .add(cancel_delivered(replayed_invocation_id(), None))
+        .await
+        .unwrap();
+    rs.record_cancel_delivery(replayed_invocation_id(), None, marker);
+
+    // Growing over the marker this Store recorded live finds it at the same index.
+    rs.set_replay_target(marker).await.unwrap();
+    assert_eq!(
+        rs.cancel_delivery_marker(replayed_invocation_id(), None),
+        Some(marker)
+    );
+    rs.set_replay_target(OplogIndex::from_u64(2)).await.unwrap();
+    assert_eq!(
+        rs.cancel_delivery_marker(replayed_invocation_id(), None),
+        None,
+        "a marker beyond the target is hidden"
+    );
+    rs.set_replay_target(marker).await.unwrap();
+    assert_eq!(
+        rs.cancel_delivery_marker(replayed_invocation_id(), None),
+        Some(marker)
+    );
+
+    // A marker of the same delivery at another index is oplog corruption.
+    rs.set_replay_target(OplogIndex::from_u64(2)).await.unwrap();
+    rs.record_cancel_delivery(replayed_invocation_id(), None, OplogIndex::from_u64(9));
+    assert!(rs.set_replay_target(marker).await.is_err());
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn two_cancel_delivery_markers_for_one_store_are_oplog_corruption() {
+    let oplog = Arc::new(InMemoryOplog::new());
+    for entry in [
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        cancel_delivered(replayed_invocation_id(), None),
+        cancel_delivered(replayed_invocation_id(), Some(9)),
+        cancel_delivered(replayed_invocation_id(), None),
+    ] {
+        oplog.add(entry).await.unwrap();
+    }
+    let error = test_replay_state(
+        test_agent_id(),
+        oplog as Arc<dyn Oplog>,
+        DeletedRegions::default(),
+        None,
+    )
+    .await
+    .expect_err("a second marker for the same invocation and Store is rejected");
+    assert!(
+        error.to_string().contains("is delivered at 3 and at 5"),
+        "unexpected error: {error}"
     );
 }

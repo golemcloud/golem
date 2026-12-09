@@ -69,11 +69,11 @@ func TestWitTagSwitchesCoverEveryCase(t *testing.T) {
 		// toolcall.go toolCallErrorFromWit, outer switch.
 		{"golem_core_types", "ToolRpcError", "toolcall.go toolCallErrorFromWit", 7},
 		// toolcall.go toolCallErrorFromWit, remote tool error.
-		{"golem_core_types", "ToolError", "toolcall.go toolCallErrorFromWit", 6},
+		{"golem_core_types", "ToolError", "toolcall.go toolCallErrorFromWit", 7},
 		// client.go agentErrorToGo.
-		{"golem_agent_common", "AgentError", "client.go agentErrorToGo", 5},
+		{"golem_agent_common", "AgentError", "client.go agentErrorToGo", 6},
 		// rpc.go rpcErrorToGo.
-		{"golem_agent_host", "RpcError", "rpc.go rpcErrorToGo", 8},
+		{"golem_agent_host", "RpcError", "rpc.go rpcErrorToGo", 7},
 		// invocation_handle.go invocationStatusFromWit.
 		{"golem_agent_host", "InvocationStatus", "invocation_handle.go invocationStatusFromWit", 10},
 		// caller.go principalFromWit: an unknown principal must never pass as anonymous.

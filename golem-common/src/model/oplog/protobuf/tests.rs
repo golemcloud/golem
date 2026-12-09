@@ -304,6 +304,7 @@ mod observational_start_proto_tests {
             timestamp: Timestamp::now_utc(),
             start_index: OplogIndex::from_u64(1),
             partial: None,
+            awaited_rpc_binding: Some(OplogIndex::from_u64(2)),
             span_finished: Some(SpanFinished {
                 span_id,
                 finished_at: Timestamp::now_utc(),
@@ -717,6 +718,20 @@ mod permission_denied_roundtrip {
             let roundtrip: AgentError = proto.try_into().unwrap();
             prop_assert_eq!(roundtrip, original);
         }
+    }
+}
+
+#[cfg(test)]
+mod cancelled_roundtrip {
+    use test_r::test;
+
+    use crate::model::oplog::AgentError;
+
+    #[test]
+    fn agent_error_cancelled_protobuf_roundtrip() {
+        let proto: golem_api_grpc::proto::golem::worker::AgentError = AgentError::Cancelled.into();
+        let roundtrip: AgentError = proto.try_into().unwrap();
+        assert_eq!(roundtrip, AgentError::Cancelled);
     }
 }
 

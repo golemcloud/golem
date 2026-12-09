@@ -1424,7 +1424,7 @@ enum HandleAnswer {
     Status { status: String },
     Value { value: u64 },
     Unit,
-    Cancel { withdrawn: bool },
+    Cancel { cancelled: bool },
     Error { error: RpcCallOutcome },
 }
 
@@ -1444,8 +1444,8 @@ async fn probe_answer(
 }
 
 /// A guest triggers invocations on a target that another executor owns and drives their
-/// handles there: the trigger returns while the target runs, a running invocation refuses
-/// cancellation, a pending one is withdrawn and awaits as cancelled, the running one delivers
+/// handles there: the trigger returns while the target runs, a running invocation records a
+/// cancel request, a pending one is withdrawn and awaits as cancelled, the running one delivers
 /// its result and completes, and after the target is deleted the handle is not found.
 #[test]
 #[timeout("4 minutes")]
@@ -1520,16 +1520,11 @@ async fn guest_invocation_handles_reach_a_target_on_another_executor(
         }
     })
     .await??;
-    let refused = probe_answer(&user, &component, &probe_key, "held_cancel", data_value!()).await?;
-    assert!(
-        matches!(
-            refused,
-            HandleAnswer::Error {
-                error: RpcCallOutcome::CannotCancelRunning { .. }
-            }
-        ),
-        "{refused:?}"
-    );
+    for _ in 0..2 {
+        let requested =
+            probe_answer(&user, &component, &probe_key, "held_cancel", data_value!()).await?;
+        assert_eq!(requested, HandleAnswer::Cancel { cancelled: true });
+    }
     let withdrawn = probe_answer(
         &user,
         &component,
@@ -1538,7 +1533,7 @@ async fn guest_invocation_handles_reach_a_target_on_another_executor(
         data_value!(pending.clone()),
     )
     .await?;
-    assert_eq!(withdrawn, HandleAnswer::Cancel { withdrawn: true });
+    assert_eq!(withdrawn, HandleAnswer::Cancel { cancelled: true });
     let cancelled = probe_answer(
         &user,
         &component,
@@ -1564,7 +1559,7 @@ async fn guest_invocation_handles_reach_a_target_on_another_executor(
         data_value!(pending.clone()),
     )
     .await?;
-    assert_eq!(repeated, HandleAnswer::Cancel { withdrawn: false });
+    assert_eq!(repeated, HandleAnswer::Cancel { cancelled: false });
 
     user.complete_promise(&counter.environment_id, &promise, vec![])
         .await?;
@@ -1592,7 +1587,7 @@ async fn guest_invocation_handles_reach_a_target_on_another_executor(
         data_value!(running.clone()),
     )
     .await?;
-    assert_eq!(after_completion, HandleAnswer::Cancel { withdrawn: false });
+    assert_eq!(after_completion, HandleAnswer::Cancel { cancelled: false });
     assert_eq!(
         user.invoke_and_await_agent(&component, &counter_key, "get_value", data_value!())
             .await?
@@ -1724,6 +1719,111 @@ async fn suspended_rpc_caller_is_woken_by_a_target_on_another_executor(
         "the target runs the call once"
     );
     Ok(())
+}
+
+/// A guest drops an awaited call to a target that another executor owns, while the target runs
+/// it: the target receives the cancel request once, honours it and stops before its second
+/// addition.
+#[test]
+#[timeout("4 minutes")]
+#[tracing::instrument]
+async fn a_dropped_call_cancels_its_running_target_on_another_executor(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, environment) = user.app_and_env().await?;
+    let component = user
+        .component(&environment.id, "golem_it_agent_rpc_rust_release")
+        .name("golem-it:agent-rpc-rust")
+        .unique()
+        .store()
+        .await?;
+    let routing_table = deps.shard_manager().get_routing_table().await?;
+    let agents = cross_executor_agents(&user, &component, &routing_table, |index| {
+        let name = format!("dropped-call-cross-{index}");
+        (
+            agent_key!("CancelTester", name.clone()),
+            agent_key!("RpcBlockingCounter", name),
+        )
+    })
+    .await?;
+    let name = format!("dropped-call-cross-{}", agents.index);
+    let caller_key = agents.caller;
+    let counter_key = agents.target;
+    let caller = user.start_agent(&component.id, caller_key.clone()).await?;
+    let counter = user.start_agent(&component.id, counter_key.clone()).await?;
+    let promise = user
+        .invoke_and_await_agent(&component, &counter_key, "create_promise", data_value!())
+        .await?
+        .into_typed::<PromiseId>()?;
+    let drop_after = user
+        .invoke_and_await_agent(&component, &caller_key, "create_promise", data_value!())
+        .await?
+        .into_typed::<PromiseId>()?;
+
+    user.invoke_agent(
+        &component,
+        &caller_key,
+        "drop_cooperative_call_when_released",
+        data_value!(name.clone(), promise, 4u64, drop_after.clone()),
+    )
+    .await?;
+    wait_for_public_entry(&user, &counter, |entry| {
+        starts_method(entry, "add_unless_cancelled")
+    })
+    .await?;
+    user.complete_promise(&caller.environment_id, &drop_after, vec![1])
+        .await?;
+
+    wait_for_public_entry(&user, &counter, |entry| {
+        matches!(entry, PublicOplogEntry::AgentInvocationFailed(_))
+    })
+    .await?;
+    let requests = user
+        .get_oplog(&counter, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::InvocationCancelRequested(_)))
+        .count();
+    assert_eq!(requests, 1, "the target records one cancel request");
+    assert_eq!(
+        user.invoke_and_await_agent(&component, &counter_key, "get_value", data_value!())
+            .await?
+            .into_typed::<u64>()?,
+        4,
+        "the target stopped before its second addition"
+    );
+    Ok(())
+}
+
+/// Whether `entry` starts an invocation of `method`.
+fn starts_method(entry: &PublicOplogEntry, method: &str) -> bool {
+    matches!(
+        entry,
+        PublicOplogEntry::AgentInvocationStarted(parameters)
+            if matches!(
+                &parameters.invocation,
+                PublicAgentInvocation::AgentMethodInvocation(invocation)
+                    if invocation.method_name == method
+            )
+    )
+}
+
+async fn wait_for_public_entry(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    agent: &OwnedAgentId,
+    matches: impl Fn(&PublicOplogEntry) -> bool,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(HANDLE_START_TIMEOUT, async {
+        loop {
+            let oplog = user.get_oplog(agent, OplogIndex::INITIAL).await?;
+            if oplog.iter().any(|entry| matches(&entry.entry)) {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(HANDLE_POLL_INTERVAL).await;
+        }
+    })
+    .await?
 }
 
 #[test]

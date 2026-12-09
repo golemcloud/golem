@@ -14,6 +14,7 @@ import "google/protobuf/duration.proto";
 
 service ShardManagerService {
   rpc GetRoutingTable(GetRoutingTableRequest) returns (GetRoutingTableResponse);
+  rpc GetLiveShardEpoch(GetLiveShardEpochRequest) returns (GetLiveShardEpochResponse);
   rpc Register(RegisterRequest) returns (RegisterResponse);
 
   // Shard lease management.
@@ -40,6 +41,15 @@ message GetRoutingTableResponse {
     golem.shardmanager.RoutingTable success = 1;
     golem.shardmanager.v1.ShardManagerError failure = 2;
   }
+}
+
+message GetLiveShardEpochRequest {
+  golem.shardmanager.ShardId shard_id = 1;
+}
+
+message GetLiveShardEpochResponse {
+  // Absent for an unassigned shard or an expired lease. Zero is a valid epoch.
+  optional uint64 epoch = 1;
 }
 
 // How the shard manager reaches an executor's gRPC API. An executor sends the

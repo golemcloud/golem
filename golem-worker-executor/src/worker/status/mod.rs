@@ -63,6 +63,8 @@ pub(super) use reconstruction::fold_committed_status;
 use reconstruction::hydrate_initial_pending_evidence;
 pub(crate) use reconstruction::hydrate_lookup_payloads;
 pub(crate) use reconstruction::hydrate_stream_session_payloads;
+pub(crate) use reconstruction::read_awaited_rpc_state;
+pub use reconstruction::read_retained_oplog_evidence;
 pub(crate) use reconstruction::skipped_regions_at;
 pub use reconstruction::try_fold_status_from;
 #[cfg(test)]
@@ -272,7 +274,8 @@ fn update_status_with_precomputed_regions(
     } = regions;
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
-    let requests = InvocationRequests::of_status(&last_known);
+    let mut requests = InvocationRequests::of_status(&last_known);
+    requests.skipped_regions = skipped.clone();
     let mut invocations_since_snapshot = last_known.invocations_since_snapshot;
     let mut terminal_failure_at = last_known.terminal_failure_at;
     let mut terminal_failure_index = last_known.terminal_failure_index;
@@ -342,6 +345,13 @@ fn update_status_with_precomputed_regions(
         deleted_regions,
         &new_entries,
     )?;
+    let mut awaited_rpc = last_known.awaited_rpc;
+    for (index, entry) in &new_entries {
+        if deleted_regions.is_in_deleted_region(*index) {
+            continue;
+        }
+        awaited_rpc.apply_entry(*index, entry)?;
+    }
     let export_fork_admissions = calculate_export_fork_admissions(
         last_known.export_fork_admissions,
         deleted_regions,
@@ -500,6 +510,7 @@ fn update_status_with_precomputed_regions(
         entity_replay_progress,
         resolved_names,
         durable_stream_sessions,
+        awaited_rpc,
         export_fork_admissions,
         has_durable_stream_history,
         ephemeral_execution_begun,
@@ -507,6 +518,7 @@ fn update_status_with_precomputed_regions(
         pending_durable_stream_cancellations,
         running: requests.running,
         rpc_waiters,
+        cancel_requests: requests.cancel_requests,
         withdrawn_again: requests.withdrawn_again,
         component_revision,
         component_size,

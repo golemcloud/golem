@@ -89,6 +89,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::AgentError> for AgentError {
                 }))
             }
             Error::PermissionDenied(inner) => Ok(Self::PermissionDenied(inner.details)),
+            Error::Cancelled(_) => Ok(Self::Cancelled),
         }
     }
 }
@@ -161,6 +162,7 @@ impl From<AgentError> for golem_api_grpc::proto::golem::worker::AgentError {
             AgentError::PermissionDenied(details) => {
                 Error::PermissionDenied(grpc_worker::PermissionDenied { details })
             }
+            AgentError::Cancelled => Error::Cancelled(grpc_worker::Cancelled {}),
         };
         Self { error: Some(error) }
     }

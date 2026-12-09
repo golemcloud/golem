@@ -16,6 +16,7 @@
 //! `agent_sdk_rust` component, whose `&self` methods and background work share one agent value.
 
 use crate::Tracing;
+use crate::execution_observations::WorkerObservations;
 use crate::fork::start_with_local_resume_and_snapshot_policy;
 use golem_api_grpc::proto::golem::worker::{
     InputStreamItem, InvocationRequest, StreamDirection, StreamEnd, StreamTerminalAuthor,
@@ -23,12 +24,14 @@ use golem_api_grpc::proto::golem::worker::{
 };
 use golem_common::model::AgentStatus;
 use golem_common::model::account::AccountId;
-use golem_common::model::durable_stream::StreamTerminal;
+use golem_common::model::durable_stream::{
+    SessionFailure, StreamRegistrationInvocation, StreamSessionRecord, StreamTerminal,
+};
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
-use golem_common::model::{IdempotencyKey, OwnedAgentId, PromiseId};
-use golem_common::schema::{SchemaValue, TypedSchemaValue};
+use golem_common::model::{IdempotencyKey, InterruptKind, OwnedAgentId, PromiseId, Timestamp};
+use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::TestDsl;
@@ -62,6 +65,153 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
+
+#[test]
+#[timeout("2m")]
+async fn a_completed_sibling_does_not_turn_a_deadline_into_a_lifecycle_stop(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for external_stop in [false, true] {
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                configure: Some(Arc::new(|config| {
+                    config.limits.max_invocation_duration = Some(Duration::from_secs(5));
+                    config.retry.max_attempts = 1;
+                    config.suspend.wait_suspend_grace = Duration::from_secs(300);
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, fixture)
+            .store()
+            .await?;
+        let name = agent_key!(
+            "SharedTally",
+            format!("deadline-with-result-{external_stop}")
+        );
+        let id = executor.start_agent(&component.id, name.clone()).await?;
+        let worker = executor.active_agent(&id).await.unwrap().primary();
+        let waiting = tokio::spawn({
+            let executor = executor.clone();
+            let component = component.clone();
+            let name = name.clone();
+            async move {
+                executor
+                    .invoke_and_await_typed::<u64>(
+                        &component,
+                        &name,
+                        "wait_local",
+                        data_value!(11u64),
+                    )
+                    .await
+            }
+        });
+        wait_for_started(&executor, &id, "wait_local", 1).await?;
+        let mut returned = executor
+            .gate_next_invocation_finished_append(&id.agent_id)
+            .await;
+        let completed = tokio::spawn({
+            let executor = executor.clone();
+            let component = component.clone();
+            let name = name.clone();
+            async move {
+                executor
+                    .invoke_and_await_typed::<u64>(&component, &name, "total", data_value!())
+                    .await
+            }
+        });
+        returned.entered().await;
+        let mut signal = worker.raw_interrupt_for_test();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(10), signal.recv()).await??,
+            InterruptKind::Interrupt(_)
+        ));
+        let mut receipt = if external_stop {
+            let receipt = worker
+                .set_interrupting(InterruptKind::Interrupt(Timestamp::now_utc()))
+                .await?;
+            worker.join_accepted_stops_for_test().await?;
+            receipt
+        } else {
+            None
+        };
+        returned.release();
+        assert_eq!(completed.await??, 0);
+        let error = tokio::time::timeout(Duration::from_secs(30), waiting)
+            .await??
+            .expect_err("the waiting sibling must stop");
+        if external_stop {
+            assert!(
+                error.to_string().to_lowercase().contains("interrupt"),
+                "{error:#}"
+            );
+            tokio::time::timeout(Duration::from_secs(30), receipt.as_mut().unwrap().recv())
+                .await??;
+        } else {
+            assert!(
+                error.to_string().contains("maximum invocation duration"),
+                "{error:#}"
+            );
+        }
+        executor
+            .wait_for_status(
+                &id,
+                if external_stop {
+                    AgentStatus::Interrupted
+                } else {
+                    AgentStatus::Failed
+                },
+                Duration::from_secs(30),
+            )
+            .await?;
+        let entries = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+        assert_eq!(
+            entries
+                .iter()
+                .any(|entry| matches!(&entry.entry, PublicOplogEntry::Interrupted(_))),
+            external_stop
+        );
+        assert_eq!(entries.iter().any(|entry| matches!(&entry.entry,
+            PublicOplogEntry::Error(params) if params.error.contains("maximum invocation duration")
+        )), !external_stop);
+        if external_stop {
+            let completed = entries
+                .iter()
+                .find_map(|entry| match &entry.entry {
+                    PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                        PublicAgentInvocation::AgentMethodInvocation(call)
+                            if call.method_name == "total" =>
+                        {
+                            Some(call.invocation_id)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("the completed sibling started");
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|entry| matches!(&entry.entry,
+                        PublicOplogEntry::AgentInvocationSettled(params)
+                            if params.invocation_id == completed
+                    ))
+                    .count(),
+                1,
+                "the completed sibling settled before the stop"
+            );
+        }
+    }
+    Ok(())
+}
 
 /// The agent type reports `serial = false`. An invocation and the background work spawned by an
 /// earlier invocation update the same agent value, and a real restart replays that value with
@@ -2827,6 +2977,180 @@ async fn a_stream_input_invocation_waits_while_a_sibling_runs_and_returns(
     assert_eq!(additions, vec![10, 6]);
 
     drop(executor);
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn settling_a_stopped_sibling_disposes_a_waiting_stream_without_eof(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for interrupt in [true, false] {
+        let context = TestContext::new(last_unique_id);
+        let executor = start(deps, &context).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, fixture)
+            .store()
+            .await?;
+        let name = context.redis_prefix();
+        let tally = agent_key!("SharedTally", name.clone());
+        let id = executor.start_agent(&component.id, tally.clone()).await?;
+        let caller = agent_key!("SharedTallyStreamCaller", name.clone());
+        let release: PromiseId = executor
+            .invoke_and_await_typed(&component, &caller, "create_release", data_value!())
+            .await?;
+        let streaming = tokio::spawn({
+            let executor = executor.clone();
+            let component = component.clone();
+            let release = release.clone();
+            async move {
+                executor
+                    .invoke_and_await_typed::<u64>(
+                        &component,
+                        &caller,
+                        "add_stream",
+                        data_value!(name, 3u64, release, vec![5u64, 7u64]),
+                    )
+                    .await
+            }
+        });
+        wait_for_started(&executor, &id, "add_stream", 1).await?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let entries = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+                if entries.iter().any(|entry| matches!(&entry.entry,
+                    PublicOplogEntry::StreamSession(params)
+                        if matches!(StreamSessionRecord::from_value(params.record.value()), Ok(StreamSessionRecord::ConsumerItemValue(_)))
+                )) {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await??;
+        let mut returned = executor
+            .gate_next_invocation_finished_append(&id.agent_id)
+            .await;
+        let completed = tokio::spawn({
+            let executor = executor.clone();
+            let component = component.clone();
+            let tally = tally.clone();
+            async move {
+                executor
+                    .invoke_and_await_typed::<u64>(
+                        &component,
+                        &tally,
+                        "add_when_released",
+                        data_value!(Option::<PromiseId>::None, 11u64),
+                    )
+                    .await
+            }
+        });
+        returned.entered().await;
+        let worker = executor.active_agent(&id).await.unwrap().primary();
+        let kind = if interrupt {
+            InterruptKind::Interrupt(Timestamp::now_utc().rounded())
+        } else {
+            InterruptKind::Suspend(Timestamp::now_utc().rounded())
+        };
+        let mut stopped = worker.set_interrupting(kind).await?.unwrap();
+        worker.join_accepted_stops_for_test().await?;
+        returned.release();
+        assert_eq!(completed.await??, 11);
+        tokio::time::timeout(Duration::from_secs(30), stopped.recv()).await??;
+        worker.wait_for_stopped_cleanup_for_test().await?;
+        let before = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+        let completed = before
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                    PublicAgentInvocation::AgentMethodInvocation(call)
+                        if call.method_name == "add_when_released" =>
+                    {
+                        Some(call.invocation_id)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the completed sibling started");
+        assert_eq!(before.iter().filter(|entry| matches!(&entry.entry,
+            PublicOplogEntry::AgentInvocationSettled(params) if params.invocation_id == completed
+        )).count(), 1);
+        let waiting = before
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                    PublicAgentInvocation::AgentMethodInvocation(call)
+                        if call.method_name == "add_stream" =>
+                    {
+                        Some(call.invocation_id)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the waiting stream invocation started");
+        let finished = before
+            .iter()
+            .filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::StreamSession(params) => {
+                    match StreamSessionRecord::from_value(params.record.value()).unwrap() {
+                        StreamSessionRecord::Finished(record)
+                            if record.session_key
+                                == StreamRegistrationInvocation::Local(waiting) =>
+                        {
+                            Some(record.result)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            finished,
+            if interrupt {
+                vec![Err(SessionFailure::Interrupted(kind))]
+            } else {
+                vec![]
+            }
+        );
+        assert!(
+            !before
+                .iter()
+                .any(|entry| matches!(&entry.entry, PublicOplogEntry::Error(_)))
+        );
+        if interrupt {
+            tokio::time::timeout(Duration::from_secs(30), streaming)
+                .await??
+                .expect_err("the waiting stream was interrupted without EOF");
+        } else {
+            assert!(!streaming.is_finished());
+            executor.resume(&id, false).await?;
+            executor
+                .complete_promise(&component.environment_id, &release, vec![1])
+                .await?;
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(30), streaming).await???,
+                26
+            );
+            let additions: Vec<u64> = executor
+                .invoke_and_await_typed(&component, &tally, "additions", data_value!())
+                .await?;
+            assert_eq!(
+                additions,
+                vec![11, 15],
+                "reconstruction must not repeat either mutation"
+            );
+            let after = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+            assert_eq!(after.iter().filter(|entry| matches!(&entry.entry,
+                PublicOplogEntry::AgentInvocationSettled(params) if params.invocation_id == completed
+            )).count(), 1, "recovery must not settle the completed sibling twice");
+        }
+    }
     Ok(())
 }
 

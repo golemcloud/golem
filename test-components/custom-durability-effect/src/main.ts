@@ -1,5 +1,5 @@
-import { Deferred, Effect, Schema, SchemaGetter } from "effect";
-import { defineAgent, Durability, method } from "@golemcloud/effect-golem";
+import { Deferred, Effect, Schema, SchemaGetter, Stream } from "effect";
+import { defineAgent, Durability, method, WitTypes, Schema as GolemSchema } from "@golemcloud/effect-golem";
 
 const Port = { port: Schema.Number };
 const Results = Schema.Array(Schema.String);
@@ -70,13 +70,46 @@ const Spec = defineAgent({
     failureAndInterruption: method({ input: Port, success: Results }),
     escapedWork: method({ input: Port, success: Results }),
     survivingChild: method({ input: Port, success: Results }),
+    waitForCancellation: method({ input: { failFinalizer: Schema.Boolean }, success: Schema.Void }),
+    produceOnCancellation: method({ input: { outcome: Schema.String }, success: WitTypes.AgentStream(WitTypes.Uint32) }),
+    readCancellingStream: method({ input: { target: Schema.String, outcome: Schema.String }, success: Schema.String }),
+    finalizerCount: method({ input: {}, success: Schema.Number }),
   },
 });
 
 Spec.implement({
-  init: () => Effect.void,
-  methods: () => ({
+  init: () => Effect.succeed({ finalized: 0 }),
+  methods: (state) => ({
     warmup: () => Effect.void,
+
+    produceOnCancellation: () => Effect.succeed(
+      Stream.concat(Stream.succeed(31), Stream.fromEffect(Effect.never)).pipe(
+        Stream.ensuring(Effect.sync(() => { state.finalized += 1; })),
+      ),
+    ),
+    readCancellingStream: ({ target, outcome }) => Effect.gen(function* () {
+      const client = yield* Spec.client.upsert({ name: target });
+      const source = yield* client.produceOnCancellation({ outcome });
+      const values: number[] = [];
+      return yield* Stream.runForEach(source, (value) => Effect.sync(() => { values.push(value); })).pipe(
+        Effect.match({
+          onSuccess: () => `${values.join(",")}|completed`,
+          onFailure: (error) => {
+            if (!(error instanceof GolemSchema.StreamError)) throw error;
+            return `${values.join(",")}|${error.failure.tag}`;
+          },
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.orDie),
+
+    waitForCancellation: ({ failFinalizer }) =>
+      Effect.never.pipe(Effect.ensuring(
+        Effect.sleep("10 millis").pipe(Effect.andThen(Effect.sync(() => {
+          state.finalized += 1;
+          if (failFinalizer) throw new Error("unrelated finalizer failure");
+        }))),
+      )),
+    finalizerCount: () => Effect.sync(() => state.finalized),
 
     callback: ({ port, payload }) => generator(port, payload),
 

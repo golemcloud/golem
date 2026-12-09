@@ -611,9 +611,10 @@ impl<Ctx: WorkerCtx> RetainedNativeContext<Ctx> {
     ) -> Self {
         let usage = context.durable_ctx().begin_guest_resource_usage();
         context.durable_ctx().activate_live_resource_usage();
+        let tasks = reconstruction_tasks.spawner();
         Self {
             reconstruction_tasks,
-            context: crate::native_tool::NativeToolContext::new(context, registration),
+            context: crate::native_tool::NativeToolContext::new(context, registration, tasks),
             _usage: usage,
             execution,
             invocation,
@@ -629,6 +630,7 @@ impl<Ctx: WorkerCtx> RetainedNativeContext<Ctx> {
         if self.parent_end_prepared {
             return Ok(());
         }
+        self.context.close_cancellation();
         let monitor = self.reconstruction_tasks.monitor();
         tokio::select! {
             biased;

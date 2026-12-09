@@ -153,15 +153,15 @@ func init() {
 		// grants for those invocations only. A card attached to the call
 		// takes precedence over the client's default.
 		recv := cards.Receiver.Upsert(cards.ReceiverId{Name: in.Receiver})
-		note("receiver-before", cards.Observe.MustCall(recv, golem.Unit{}))
+		note("receiver-before", cards.Observe.MustCall(ctx, recv, golem.Unit{}))
 		scope := golem.MustDeriveScope(only, source)
 		empty := golem.MustDeriveScope(golem.Bounds{}, scope)
 		note("scope-parent-is-source", slices.Equal(scope.Parents(), []golem.CardID{source.ID()}))
-		note("receiver-with-scope", cards.Observe.WithScopeCard(scope).MustCall(recv, golem.Unit{}))
-		note("receiver-wallet-with-scope", strings.Join(cards.WalletKinds.WithScopeCard(scope).MustCall(recv, golem.Unit{}), ","))
-		note("receiver-with-default-scope", cards.Observe.MustCall(recv.WithScopeCard(scope), golem.Unit{}))
-		note("receiver-call-scope-over-default", cards.Observe.WithScopeCard(empty).MustCall(recv.WithScopeCard(scope), golem.Unit{}))
-		note("receiver-call-scope-over-empty-default", cards.Observe.WithScopeCard(scope).MustCall(recv.WithScopeCard(empty), golem.Unit{}))
+		note("receiver-with-scope", cards.Observe.WithScopeCard(scope).MustCall(ctx, recv, golem.Unit{}))
+		note("receiver-wallet-with-scope", strings.Join(cards.WalletKinds.WithScopeCard(scope).MustCall(ctx, recv, golem.Unit{}), ","))
+		note("receiver-with-default-scope", cards.Observe.MustCall(ctx, recv.WithScopeCard(scope), golem.Unit{}))
+		note("receiver-call-scope-over-default", cards.Observe.WithScopeCard(empty).MustCall(ctx, recv.WithScopeCard(scope), golem.Unit{}))
+		note("receiver-call-scope-over-empty-default", cards.Observe.WithScopeCard(scope).MustCall(ctx, recv.WithScopeCard(empty), golem.Unit{}))
 
 		reflected, known := reflection.DiscoverAgentTypeByID(recv.MustAgentID())
 		if !known {
@@ -170,7 +170,7 @@ func init() {
 		}
 		rc := golem.Must(reflected.GetByID(recv.MustAgentID()))
 		reflectedObserve := func(c *reflection.AgentClient, opts ...reflection.CallOpt) any {
-			got, _, err := c.Call("observe", map[string]any{}, opts...)
+			got, _, err := c.Call(ctx, "observe", map[string]any{}, opts...)
 			if err != nil {
 				return errorKind(err)
 			}
@@ -182,7 +182,7 @@ func init() {
 		method, _ := reflected.Method("observe")
 		input := golem.Must(method.Input().PackJSON(map[string]any{}))
 		dynamicObserve := func(c *reflection.DynamicAgentClient, opts ...reflection.CallOpt) string {
-			got, _, err := c.Call("observe", input, opts...)
+			got, _, err := c.Call(ctx, "observe", input, opts...)
 			if err != nil {
 				return errorKind(err)
 			}
@@ -200,14 +200,14 @@ func init() {
 		cards.Record.MustSchedule(withDefault, time.Now(), golem.Unit{})
 		var logged []string
 		for range 100 {
-			if logged = cards.Log.MustCall(recv, golem.Unit{}); len(logged) >= 2 {
+			if logged = cards.Log.MustCall(ctx, recv, golem.Unit{}); len(logged) >= 2 {
 				break
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
 		note("receiver-trigger-and-schedule", strings.Join(logged, ","))
 
-		note("receiver-after-scope", cards.Observe.MustCall(recv, golem.Unit{}))
+		note("receiver-after-scope", cards.Observe.MustCall(ctx, recv, golem.Unit{}))
 		note("scope-card-kept", !moved(scope))
 		ctx.State.receiver, ctx.State.stale = in.Receiver, scope
 
@@ -215,8 +215,8 @@ func init() {
 		target := golem.AgentHolder(recv.MustAgentID())
 		note("install", errorKind(child.Install(target)))
 		note("child-moved-by-install", moved(child))
-		note("receiver-after-install", cards.Observe.MustCall(recv, golem.Unit{}))
-		note("receiver-wallet-after-install", strings.Join(cards.WalletKinds.MustCall(recv, golem.Unit{}), ","))
+		note("receiver-after-install", cards.Observe.MustCall(ctx, recv, golem.Unit{}))
+		note("receiver-wallet-after-install", strings.Join(cards.WalletKinds.MustCall(ctx, recv, golem.Unit{}), ","))
 
 		// 6. Revoke the wallet-derived card, and with it both children: the
 		// receiver loses the authority of the installed one.
@@ -224,11 +224,11 @@ func init() {
 		note("revoke", errorKind(err))
 		note("revoked-count", revoked)
 		note("from-wallet-moved-by-revoke", moved(fromWallet))
-		note("receiver-after-revoke", cards.Observe.MustCall(recv, golem.Unit{}))
+		note("receiver-after-revoke", cards.Observe.MustCall(ctx, recv, golem.Unit{}))
 		kept.Release()
 
 		// 7. Refusals.
-		note("receiver-derive-from-wallet", cards.TryDeriveFromWallet.MustCall(recv, golem.Unit{}))
+		note("receiver-derive-from-wallet", cards.TryDeriveFromWallet.MustCall(ctx, recv, golem.Unit{}))
 		elsewhere := grant
 		elsewhere.Recipient = "nobody@example.com/*/*/*/*"
 		mismatched := golem.MustDeriveFromWallet(golem.Bounds{LowerPositive: []golem.PatternGrant{elsewhere}}, golem.None[golem.Lifespan]())
@@ -241,7 +241,7 @@ func init() {
 	})
 	issuer.Handle(cards.UseStaleScope, func(ctx *golem.Context[issuerState], _ golem.Unit) []string {
 		recv := cards.Receiver.Upsert(cards.ReceiverId{Name: ctx.State.receiver})
-		_, err := cards.Observe.WithScopeCard(ctx.State.stale).Call(recv, golem.Unit{})
+		_, err := cards.Observe.WithScopeCard(ctx.State.stale).Call(ctx, recv, golem.Unit{})
 		out := []string{"attach=" + errorKind(err)}
 		_, err = golem.DeriveScope(golem.Bounds{}, ctx.State.stale)
 		out = append(out, "derive-from="+errorKind(err))

@@ -157,6 +157,19 @@ impl FrameTestOplog {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl Oplog for FrameTestOplog {
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, crate::services::oplog::OplogError> {
+        self.add_durable_stream_batch(Box::new(move |_| {
+            entries
+                .into_iter()
+                .map(crate::services::oplog::DurableStreamOplogRecord::InlineEntry)
+                .collect()
+        }))
+        .await
+    }
+
     async fn add(
         &self,
         entry: OplogEntry,

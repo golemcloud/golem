@@ -802,6 +802,43 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.invocation_id),
                 ));
             }
+            PublicOplogEntry::AwaitedRpc(params) => {
+                logln(format_message_highlight("AWAITED RPC"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id)
+                ));
+                logln(format!("{pad}record kind:       {}", params.record_kind));
+            }
+            PublicOplogEntry::InvocationCancelRequested(params) => {
+                logln(format_message_highlight("INVOCATION CANCEL REQUESTED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id),
+                ));
+                if let Some(start) = params.entity_parent_start_index {
+                    logln(format!("{pad}entity start:      {}", format_id(&start)));
+                }
+            }
+            PublicOplogEntry::InvocationCancelDelivered(params) => {
+                logln(format_message_highlight("INVOCATION CANCEL DELIVERED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id),
+                ));
+            }
             PublicOplogEntry::BeginRemoteTransaction(params) => {
                 logln(format_message_highlight("BEGIN REMOTE TRANSACTION"));
                 logln(format!(

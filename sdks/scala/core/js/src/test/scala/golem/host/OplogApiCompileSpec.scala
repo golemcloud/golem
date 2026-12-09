@@ -144,6 +144,8 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case e: OplogEntry.FilesystemOrderingPoint       => s"filesystem-ordering-point(${e.anchor},${e.point})"
     case e: OplogEntry.RpcWaiterRegistered           => s"rpc-waiter-registered(${e.invocationId},${e.waiterAgentId})"
     case e: OplogEntry.RpcWaitersWoken               => s"rpc-waiters-woken(${e.invocationId})"
+    case OplogEntry.InvocationCancelRequested(_, id) => s"cancel-requested($id)"
+    case OplogEntry.InvocationCancelDelivered(_, id) => s"cancel-delivered($id)"
     case OplogEntry.OplogProcessorCheckpoint(p)      => s"checkpoint(${p.confirmedUpTo})"
   }
 
@@ -197,6 +199,8 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.FilesystemOrderingPoint(ts, BigInt(21), BigInt(1)),
       OplogEntry.RpcWaiterRegistered(ts, invocationUuid, mockAgentId, invocationUuid, invocationUuid),
       OplogEntry.RpcWaitersWoken(ts, invocationUuid),
+      OplogEntry.InvocationCancelRequested(ts, invocationUuid),
+      OplogEntry.InvocationCancelDelivered(ts, invocationUuid),
       OplogEntry.AgentInvocationFinished(
         AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L)
       ),

@@ -2011,6 +2011,7 @@ mod tests {
                 start_index: 80,
                 partial: None,
                 span_finished: Some(close("cancelled", SpanOutcome::Cancelled)),
+                awaited_rpc_binding: None,
             })],
         );
         assert_eq!(output.spans.len(), 1);

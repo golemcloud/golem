@@ -23,6 +23,7 @@ use super::{
     encode_graph, encode_tool_terminal, encode_value_with_streams, is_equivalent_cross_graph,
     validate_graph, validate_value,
 };
+use crate::services::HasWorker;
 
 pub(super) fn decode_typed_tool_value<Ctx: WorkerCtx>(
     value: TypedSchemaValue,
@@ -169,11 +170,35 @@ pub(super) fn decode_tool_result(
     }
 }
 
+impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    pub(crate) fn tool_cancelled_result(&self) -> SerializableToolRpcError {
+        let recorded = self.state.store_replay_state.initial_entity_mode()
+            == Some(golem_common::model::entity::InvocationExecutionMode::ReplayingCompleted);
+        if recorded
+            || self.cancel_scope().is_some_and(|scope| {
+                self.public_state
+                    .worker()
+                    .cancel_requests()
+                    .is_requested(&scope)
+            })
+        {
+            SerializableToolRpcError::Cancelled
+        } else {
+            SerializableToolRpcError::RemoteInternalError(
+                "tool returned cancelled without its own committed cancel request".to_string(),
+            )
+        }
+    }
+}
+
 pub(super) fn decode_guest_tool_error<Ctx: WorkerCtx>(
     error: ToolError,
     ctx: &mut DurableWorkerCtx<Ctx>,
 ) -> SerializableToolRpcError {
     let error = match error {
+        ToolError::Cancelled => {
+            return ctx.tool_cancelled_result();
+        }
         ToolError::InvalidToolName(value) => SerializableToolError::InvalidToolName(value),
         ToolError::InvalidCommandPath(value) => SerializableToolError::InvalidCommandPath(value),
         ToolError::InvalidInput(value) => SerializableToolError::InvalidInput(value),

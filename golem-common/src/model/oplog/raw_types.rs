@@ -815,6 +815,8 @@ pub enum AgentError {
     ReadOnlyViolation(ReadOnlyViolationError),
     // A policy check rejected the invocation before guest execution began.
     PermissionDenied(String),
+    // The agent method ended early because a cancel request reached it.
+    Cancelled,
 }
 
 impl AgentError {
@@ -838,6 +840,7 @@ impl AgentError {
             Self::EphemeralCannotSuspend(_) => "Ephemeral agent cannot suspend",
             Self::ReadOnlyViolation(_) => "Read-only agent method attempted a side effect",
             Self::PermissionDenied(message) => message,
+            Self::Cancelled => "Cancelled on request",
         }
     }
 

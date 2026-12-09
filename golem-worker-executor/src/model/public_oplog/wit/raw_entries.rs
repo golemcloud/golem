@@ -119,6 +119,7 @@ before (value) {}
         start_index: golem_common::base_model::OplogIndex::from_u64(params.start_index),
         partial: params.partial.map(oplog_payload_from_wit),
         span_finished: params.span_finished.map(raw_span_finished_from_wit).transpose()?,
+        awaited_rpc_binding: params.awaited_rpc_binding.map(golem_common::base_model::OplogIndex::from_u64),
     } }
     AgentInvocationStarted { override (oplog::OplogEntry::AgentInvocationStarted(params)) => {
                     let trace_id = golem_common::model::invocation_context::TraceId::from_string(
@@ -549,6 +550,20 @@ before (value) {}
         anchor: golem_common::base_model::OplogIndex::from_u64(params.anchor),
         point: params.point,
     } }
+    InvocationCancelRequested { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        entity_parent_start_index: params.entity_parent_start_index.map(golem_common::base_model::OplogIndex::from_u64),
+    } }
+    AwaitedRpc { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        record: oplog_payload_from_wit(params.record),
+    } }
+    InvocationCancelDelivered { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        entity_parent_start_index: params.entity_parent_start_index.map(golem_common::base_model::OplogIndex::from_u64),
+    } }
     SnapshotConfirmed { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         filesystem_snapshot: params.filesystem_snapshot.parse()?,
@@ -691,6 +706,7 @@ before (value) {}
         start_index: start_index.into(),
         partial: partial.map(oplog_payload_to_wit).transpose()?,
         span_finished: span_finished.map(raw_span_finished_to_wit),
+        awaited_rpc_binding: awaited_rpc_binding.map(Into::into),
     } }
     AgentInvocationStarted { record () => RawAgentInvocationStartedParameters {
         timestamp: timestamp.into(),
@@ -1029,6 +1045,20 @@ before (value) {}
         timestamp: timestamp.into(),
         anchor: anchor.into(),
         point: point,
+    } }
+    InvocationCancelRequested { record () => InvocationCancelRequestedParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        entity_parent_start_index: entity_parent_start_index.map(Into::into),
+    } }
+    AwaitedRpc { record () => RawAwaitedRpcParameters {
+        timestamp: timestamp.into(),
+        record: oplog_payload_to_wit(record)?,
+    } }
+    InvocationCancelDelivered { record () => RawInvocationCancelDeliveredParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        entity_parent_start_index: entity_parent_start_index.map(Into::into),
     } }
     SnapshotConfirmed { record () => SnapshotConfirmedParameters {
         timestamp: timestamp.into(),

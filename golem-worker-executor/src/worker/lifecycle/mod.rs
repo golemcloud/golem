@@ -25,7 +25,7 @@ use golem_common::model::InterruptKind;
 use golem_common::model::agent::{AgentMode, ParsedAgentKey};
 use golem_common::model::agent::{ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::component::{ComponentRevision, PluginPriority};
-use golem_common::model::oplog::{OplogEntry, OplogErrorKind, OplogIndex};
+use golem_common::model::oplog::{OplogEntry, OplogErrorKind, OplogIndex, OplogPayload};
 use golem_common::model::{
     AgentFingerprint, AgentStatus, OwnedAgentId, PendingUpdateKind, Timestamp,
 };
@@ -1215,11 +1215,53 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             });
         }
     }
-    /// Cancels an invocation that has not started. The decision is taken under the instance
-    /// lock, so a start that wins the race is reported as `Running`, never as a cancel. Waiters
-    /// of a withdrawn invocation are woken with `InvocationCancelled`.
+    pub(crate) async fn cancel_awaited_rpc(
+        self: &Arc<Self>,
+        evidence: crate::services::rpc::awaited_rpc::VerifiedDroppedRpc,
+    ) -> Result<golem_common::model::oplog::DroppedRpcCancelDisposition, WorkerExecutorError> {
+        use golem_common::model::oplog::DroppedRpcCancelDisposition;
+        let worker = self.clone();
+        self.tasks
+            .finish_on_drop(tokio::spawn(async move {
+                let key = evidence.binding.invocation_id();
+                let guard = worker.lock_non_stopping_worker_owned().await;
+                guard.ensure_not_deleting().map_err(|_| {
+                    WorkerExecutorError::invalid_request(
+                        "Cannot cancel an awaited RPC on a deleting worker",
+                    )
+                })?;
+                let (disposition, withdrawn) = worker
+                    .state_actor
+                    .cancel_awaited_rpc(evidence, guard)
+                    .await?;
+                match disposition {
+                    DroppedRpcCancelDisposition::Requested => {
+                        worker.cancel_requests.request(key.into());
+                        let status = worker.get_repaired_status().await?;
+                        worker
+                            .cancel_requests
+                            .retain(|key| status.cancel_requests.contains_key(key));
+                        worker.resume_for_cancel_delivery(&status);
+                    }
+                    DroppedRpcCancelDisposition::Withdrawn => {
+                        worker.publish_cancelled(&withdrawn).await
+                    }
+                    DroppedRpcCancelDisposition::Fenced
+                    | DroppedRpcCancelDisposition::Finished
+                    | DroppedRpcCancelDisposition::ObserverDetached => {}
+                }
+                Ok(disposition)
+            }))
+            .await
+            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+    }
+
+    /// Withdraws an invocation that has not started, or records the cancel request of one that
+    /// started and whose code can still react to it. The decision is taken under the instance
+    /// lock, so a start that wins the race records a request instead of a withdrawal. Waiters of
+    /// a withdrawn invocation are woken with `InvocationCancelled`.
     pub async fn cancel_invocation(
-        &self,
+        self: &Arc<Self>,
         idempotency_key: InvocationId,
     ) -> Result<CancelInvocationOutcome, WorkerExecutorError> {
         let instance_guard = self.lock_non_stopping_worker().await;
@@ -1231,22 +1273,29 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
 
         let status = self.get_repaired_status().await?;
-        if !status
+        let pending = status
             .pending_invocations
             .iter()
-            .any(|pending| pending.has_idempotency_key(&idempotency_key))
-        {
-            return Ok(if status.is_executing(&idempotency_key) {
-                CancelInvocationOutcome::Running
-            } else {
-                CancelInvocationOutcome::NotPending
-            });
-        }
+            .any(|pending| pending.has_idempotency_key(&idempotency_key));
         // An ephemeral target runs one invocation. Once its execution began, its constructor
         // runs for that invocation, so the invocation counts as started: withdrawing it would
-        // leave the target with a constructor and no method.
-        if self.agent_mode() == AgentMode::Ephemeral && status.ephemeral_execution_begun {
-            return Ok(CancelInvocationOutcome::Running);
+        // leave the target with a constructor and no method. An agent that exited or failed for
+        // good runs no more code, so its failed invocation records no request.
+        let started = (!super::invocations::runs_no_more(&status)
+            && status
+                .running
+                .get(&idempotency_key)
+                .is_some_and(|running| running.accepts_cancel_request()))
+            || (pending
+                && self.agent_mode() == AgentMode::Ephemeral
+                && status.ephemeral_execution_begun);
+        if started {
+            return self
+                .request_cancel(&instance_guard, &status, idempotency_key)
+                .await;
+        }
+        if !pending {
+            return Ok(CancelInvocationOutcome::NotPending);
         }
 
         let withdrawn = self
@@ -1256,6 +1305,61 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         drop(instance_guard);
         self.publish_cancelled(&withdrawn).await;
         Ok(CancelInvocationOutcome::Withdrawn)
+    }
+
+    /// Records the cancel request of a started invocation while its instance is locked, so two
+    /// requests cannot both find the invocation without one. A repeated request records nothing.
+    ///
+    /// The status can still show an invocation settling whose `AgentInvocationSettled` waits in
+    /// the oplog buffer for the next start. That entry is committed before the request, so the
+    /// request changes nothing, and the answer is `NotPending`. The answer is the same when the
+    /// invocation's loop commits its end between this commit and the status read after it.
+    async fn request_cancel(
+        self: &Arc<Self>,
+        instance_guard: &tokio::sync::MutexGuard<'_, WorkerLifecycle>,
+        status: &AgentStatusRecord,
+        idempotency_key: InvocationId,
+    ) -> Result<CancelInvocationOutcome, WorkerExecutorError> {
+        if status.cancel_requests.contains_key(&idempotency_key.into()) {
+            self.resume_for_cancel_delivery(status);
+            return Ok(CancelInvocationOutcome::Requested);
+        }
+        self.add_and_commit_oplog_internal(
+            instance_guard,
+            OplogEntry::invocation_cancel_requested(idempotency_key, None),
+            None,
+        )
+        .await?;
+        // Only a committed request reaches the guest. The status read after the commit decides
+        // which flags stay: the requests of invocations that settled since are dropped.
+        self.cancel_requests.request(idempotency_key.into());
+        let status = self.get_repaired_status().await?;
+        self.cancel_requests
+            .retain(|key| status.cancel_requests.contains_key(key));
+        if !status.cancel_requests.contains_key(&idempotency_key.into()) {
+            return Ok(CancelInvocationOutcome::NotPending);
+        }
+        self.resume_for_cancel_delivery(&status);
+        Ok(CancelInvocationOutcome::Requested)
+    }
+
+    /// Resumes a suspended agent, so it can deliver a recorded cancel request. An agent that
+    /// was interrupted, failed or waits for a retry is left alone: it delivers the request when
+    /// it runs again. A running agent may be about to suspend, so its start is requested too:
+    /// the start request also makes the loop ignore a suspension requested before it, including
+    /// a resource-limit suspension, which then traps again at its retry.
+    fn resume_for_cancel_delivery(self: &Arc<Self>, status: &AgentStatusRecord) {
+        if status.never_live
+            || !matches!(status.status, AgentStatus::Suspended | AgentStatus::Running)
+        {
+            return;
+        }
+        let worker = self.clone();
+        self.tasks.spawn(async move {
+            if let Err(error) = Worker::start_if_needed(worker).await {
+                warn!(%error, "Failed to resume an agent to deliver a cancel request");
+            }
+        });
     }
 
     /// Removes a queued entry whose invocation already has a result, without reporting a cancel:
@@ -1433,13 +1537,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         last_oplog_index: OplogIndex,
         number_of_invocations: Option<u64>,
     ) -> Result<Box<[FilesystemSnapshotName]>, WorkerExecutorError> {
-        use crate::services::oplog::DurableStreamOplogRecord;
+        use crate::services::oplog::{DurableStreamOplogRecord, OplogServiceOps, UnreadableOplog};
 
         let region_end = self.oplog.current_oplog_index().await;
         // The preflight folds the status after the revert from a default baseline, so it reads
         // the whole history from index 1. When the retained start is above 1, the read fails as
         // expired.
-        let entries = self
+        let mut entries = self
             .oplog
             .read_exact(OplogIndex::INITIAL, region_end.as_u64())
             .await?;
@@ -1512,6 +1616,34 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .and_then(OplogEntry::specifies_component_revision)
         })
         .ok_or_else(|| WorkerExecutorError::runtime("The oplog has no Create entry"))?;
+
+        for (index, entry) in entries.range_mut(region_start..) {
+            if !last_known_status
+                .deleted_regions
+                .is_in_deleted_region(*index)
+                && let OplogEntry::AwaitedRpc { record, .. } = entry
+            {
+                let decoded = self
+                    .oplog_service()
+                    .download_payload(&self.owned_agent_id, self.agent_mode(), record.clone())
+                    .await
+                    .map_err(|error| {
+                        UnreadableOplog::of_payload(
+                            &self.owned_agent_id.agent_id,
+                            "awaited RPC revert payload",
+                            *index,
+                            error,
+                        )
+                    })?;
+                *record = OplogPayload::Inline(Box::new(decoded));
+            }
+        }
+        cut_point::validate_reverted_awaited_rpc(
+            &entries,
+            last_oplog_index,
+            &last_known_status.deleted_regions,
+        )
+        .map_err(WorkerExecutorError::invalid_request)?;
 
         {
             cut_point::validate_snapshot_update_boundaries(
@@ -1621,10 +1753,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )));
             }
 
-            // Revert changes observable state, invalidate cached results.
-            self.bump_read_only_cache_epoch();
-
             let mut cancelled_by_cut = Vec::new();
+            let mut revert_entries = vec![DurableStreamOplogRecord::InlineEntry(
+                OplogEntry::revert(dropped_region.clone(), restored_revision),
+            )];
             if last_known_status.has_durable_stream_history {
                 let identity = (
                     &self.owned_agent_id,
@@ -1642,17 +1774,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )
                 .await
                 .map_err(revert_cut_error)?;
-                let mut cut_cancelled = Vec::new();
-                let mut entries = vec![
-                    DurableStreamOplogRecord::InlineEntry(OplogEntry::revert(
-                        dropped_region.clone(),
-                        restored_revision,
-                    )),
-                    DurableStreamOplogRecord::Session(
-                        None,
-                        Box::new(StreamSessionRecord::ForkCut(cut)),
-                    ),
-                ];
+                revert_entries.push(DurableStreamOplogRecord::Session(
+                    None,
+                    Box::new(StreamSessionRecord::ForkCut(cut)),
+                ));
                 for pending in &last_known_status.pending_invocations {
                     if pending.oplog_index > last_oplog_index
                         && let Some(key) = &pending.idempotency_key
@@ -1671,31 +1796,21 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             })?
                             .is_some_and(|session| session.prepared.is_some())
                     {
-                        entries.push(DurableStreamOplogRecord::InlineEntry(
+                        revert_entries.push(DurableStreamOplogRecord::InlineEntry(
                             OplogEntry::cancel_pending_invocation(*key),
                         ));
-                        cut_cancelled.push(*key);
+                        cancelled_by_cut.push(*key);
                     }
                 }
-                self.oplog
-                    .add_durable_stream_batch(Box::new(move |_| entries))
-                    .await
-                    .map_err(|error| self.retire_if_fenced(error))?;
-                cancelled_by_cut = cut_cancelled;
-            } else {
-                // Through the fence-aware helper: a revert is a write like any other, and if the
-                // shard has a new owner this must surface rather than be discarded.
-                self.add_to_oplog(OplogEntry::revert(
-                    dropped_region.clone(),
-                    restored_revision,
-                ))
-                .await?;
             }
-            // Below the commit threshold the add only buffers, so this commit is where a new
-            // owner of the shard is found. A refused commit gives the error, and the caller then
-            // deletes no filesystem snapshot of the dropped region.
-            self.commit_oplog_and_update_state(CommitLevel::Always)
+            self.state_actor
+                .revert(
+                    region_end,
+                    revert_entries,
+                    !retained_status.awaited_rpc.pending_cancellations.is_empty(),
+                )
                 .await?;
+            self.bump_read_only_cache_epoch();
             self.hydrated_invocation_results.write().await.clear();
             self.current_component.store(Arc::new(restored_component));
             self.publish_cancelled(&cancelled_by_cut).await;
@@ -1825,8 +1940,10 @@ pub mod stop;
 pub enum CancelInvocationOutcome {
     /// The pending or scheduled invocation was withdrawn; its outcome is `cancelled`.
     Withdrawn,
-    /// The invocation is running; cancelling it is not supported yet.
-    Running,
-    /// The invocation is neither pending nor running: it is finished or unknown.
+    /// The invocation has started, and its code can still react to the request: it executes, or
+    /// its background work runs. Its cancel request is recorded.
+    Requested,
+    /// The invocation is neither pending nor running, or no code of it runs again: it is
+    /// finished, unknown, or its background work was given up.
     NotPending,
 }

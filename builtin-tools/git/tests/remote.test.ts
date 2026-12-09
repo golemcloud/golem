@@ -4,8 +4,11 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import * as git from "isomorphic-git";
 import { localConfig, repository } from "../src/git.ts";
+import { wasiHttp } from "../src/wasi-http.ts";
 import {
   configure,
   httpTransport,
@@ -29,6 +32,41 @@ async function fixture(t: test.TestContext) {
   await git.init({ fs, dir, defaultBranch: "main" });
   return repository([dir]);
 }
+
+test(
+  "command cancellation closes a held HTTP body without releasing the server",
+  { timeout: 5000 },
+  async (t) => {
+    let disconnected!: Promise<unknown>;
+    const server = createServer((_request, response) => {
+      disconnected = once(response, "close");
+      response.writeHead(200);
+      response.write("partial pack");
+    });
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const cancellation = new AbortController();
+    const response = await wasiHttp(cancellation.signal)(
+      `http://127.0.0.1:${address.port}/pack`,
+    );
+    const reader = response.body!.getReader();
+    assert.equal(
+      new TextDecoder().decode((await reader.read()).value),
+      "partial pack",
+    );
+    const pending = reader.read();
+    cancellation.abort();
+    await assert.rejects(pending);
+    await disconnected;
+    reader.releaseLock();
+  },
+);
 
 test("remote URLs are HTTP(S) and credentials never enter repository config", async (t) => {
   const repo = await fixture(t);

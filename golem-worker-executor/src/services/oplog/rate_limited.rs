@@ -214,6 +214,15 @@ impl Oplog for RateLimitedOplog {
         })
     }
 
+    async fn add_atomic_batch(
+        &self,
+        entries: Vec<OplogEntry>,
+    ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError> {
+        let result = self.inner.add_atomic_batch(entries).await?;
+        self.apply_rate_limit().await;
+        Ok(result)
+    }
+
     async fn add_durable_stream_batch(
         &self,
         make_batch: DurableStreamBatchBuilder,

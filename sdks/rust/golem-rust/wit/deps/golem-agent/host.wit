@@ -44,10 +44,9 @@ interface host {
       /// A keyed create found an agent that already has the key, or the agent at the ID
       /// that a key derives has another key
       conflict(string),
-      /// The awaited invocation was cancelled before it started
-      cancelled(string),
-      /// A cancellation found the invocation already running
-      cannot-cancel-running(string)
+      /// The awaited invocation was cancelled: withdrawn before it started, or ended early
+      /// because a cancel request reached it
+      cancelled(string)
     }
 
     /// Gets the ID of the keyed agent of the given type and constructor parameters, or
@@ -104,7 +103,7 @@ interface host {
       completed,
       /// Finished with a failure
       failed,
-      /// Withdrawn before it started
+      /// Withdrawn before it started, or ended early because a cancel request reached it
       cancelled,
       /// Recorded its result, then its agent failed during the invocation's background work
       background-failed,
@@ -160,7 +159,8 @@ interface host {
       /// `none` for a `unit` output and `some(value)` for a `single` output.
       ///
       /// Calls run concurrently with other calls of the same agent. Dropping an unfinished
-      /// call withdraws the invocation on a best-effort basis while it has not started.
+      /// call withdraws the invocation on a best-effort basis while it has not started, and
+      /// sends it a cancel request while it runs.
       invoke-and-await: async func(method-name: string, input: schema-value-tree, scope-card: option<borrow<permission-card>>) -> result<invocation-result-with-metadata, rpc-error>;
 
       /// Triggers the invocation of a remote method with the given parameters, and returns
@@ -191,13 +191,17 @@ interface host {
       status: async func() -> result<invocation-status, rpc-error>;
       /// Awaits the result of the invocation, without starting, resuming or resubmitting it.
       /// The result is `none` for a `unit` output and `some(value)` for a `single` output.
-      /// Fails with `cancelled` when the invocation was cancelled before it started.
+      /// Fails with `cancelled` when the invocation was withdrawn before it started, or ended
+      /// early because a cancel request reached it.
       %await: async func() -> result<option<schema-value-tree>, rpc-error>;
-      /// Withdraws the invocation if it has not started yet, and returns `true`.
-      /// Returns `false` when the invocation already finished or was already cancelled,
-      /// and fails with `cannot-cancel-running` when it is running. A cancel that the
-      /// host sends again after a crash or a transient failure, before its first answer
-      /// was recorded, returns `false` when that first attempt withdrew the invocation.
+      /// Withdraws the invocation if it has not started yet, and returns `true`. When it has
+      /// started, records a cancel request, which the invocation's code observes through
+      /// `invocation-context`, and returns `true`, also when a request was already recorded;
+      /// the invocation keeps running until its code returns. Returns `false` when the
+      /// invocation already finished and its background work ended, or was already
+      /// withdrawn. A cancel that the host sends again after a crash or a transient failure,
+      /// before its first answer was recorded, returns `false` when that first attempt
+      /// withdrew the invocation.
       cancel: async func() -> result<bool, rpc-error>;
     }
 

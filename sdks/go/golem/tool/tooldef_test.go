@@ -213,6 +213,13 @@ func loopback(t *testing.T, r *toolRegistry, d *definitions, caller golem.Caller
 	return &calls
 }
 
+type testInvocationContext struct {
+	golem.InvocationContext
+	caller golem.Caller
+}
+
+func (c testInvocationContext) Caller() golem.Caller { return c.caller }
+
 // localCall runs a command of a local tool the way the host would for a
 // caller, and hands back what the caller sees.
 func localCall(
@@ -231,7 +238,7 @@ func localCall(
 	if streams.Stderr {
 		outs.stderr = stderr
 	}
-	res := d.invokeCommand(e, path, input, in, outs, func() golem.Caller { return caller })
+	res := d.invokeCommand(e, path, input, in, outs, &testInvocationContext{caller: caller})
 
 	replay := func(requested bool, sink *fakeSink) *byteReader {
 		if !requested {

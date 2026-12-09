@@ -4,7 +4,7 @@ var Exports = golem.DefineHTTPRouter(golem.RouterSpec{
     Name: "ExportsRouter", Mount: "/exports"})
 var csvPath = regexp.MustCompile(
     `^/exports/([\w-]+)/([\w-]{36})\.csv$`)
-var _ = Exports.HandleRaw(func(_ context.Context,
+var _ = Exports.HandleRaw(func(ctx context.Context,
     req golem.HTTPRequest) golem.HTTPResponse {
     m := csvPath.FindStringSubmatch(req.Path) //@
     if req.Method != "GET" || m == nil { //@
@@ -12,7 +12,8 @@ var _ = Exports.HandleRaw(func(_ context.Context,
             Body: golem.StreamOf[[]byte]()} //@
     }
     // that user's agent builds the CSV now and streams it:
-    csv := ExportCsv.MustCall(Analyst.Upsert(AnalystID{Chat: m[1]}), //@
+    csv := ExportCsv.MustCall(ctx, //@
+        Analyst.Upsert(AnalystID{Chat: m[1]}),
         ExportIn{ID: m[2]})
     return golem.HTTPResponse{
         Status: 200,

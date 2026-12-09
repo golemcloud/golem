@@ -801,6 +801,35 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         }
     }
 
+    async fn relay_awaited_rpc(
+        &self,
+        request: Request<golem::worker::AwaitedRpcRelayRequest>,
+    ) -> Result<Response<golem::worker::AwaitedRpcRelayResponse>, Status> {
+        use golem::worker::awaited_rpc_relay_response::Result as RelayResult;
+        let request = request.into_inner();
+        let record = recorded_grpc_api_request!(
+            "relay_awaited_rpc",
+            agent_id = proto_agent_id_string(&request.agent_id),
+        );
+        let result = self
+            .relay_awaited_rpc_internal(request)
+            .instrument(record.span.clone())
+            .await;
+        match result {
+            Ok(result) => {
+                record.succeed(Ok(Response::new(golem::worker::AwaitedRpcRelayResponse {
+                    result: Some(result),
+                })))
+            }
+            Err(mut error) => record.fail(
+                Ok(Response::new(golem::worker::AwaitedRpcRelayResponse {
+                    result: Some(RelayResult::Failure(error.clone().into())),
+                })),
+                &mut error,
+            ),
+        }
+    }
+
     async fn cancel_invocation(
         &self,
         request: Request<CancelInvocationRequest>,

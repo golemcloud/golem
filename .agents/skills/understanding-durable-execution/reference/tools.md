@@ -23,7 +23,15 @@ Successful return seals initiation admission and joins accepted initiations. Ter
 
 Return preparation abandons still-open tool writers through their normal durable terminal path and preserves explicit terminals. The raw-return latch survives subsequent host materialization errors: the runner destroys the Store structurally and retains its original context for host-only cleanup instead of retaining a runnable Store. During completed reconstruction on the non-stream cutoff path, an incomplete guest import parks before repair authorization or live admission; this includes writer imports. Host-internal accepted attachment reconstruction and required cleanup still validate their recorded terminals. Only monotonic-clock `wait-for` permits its incomplete internal deadline-read subtree to remain inert during completed reconstruction. Streaming commands, agents and incomplete entity reconstruction retain ordinary repair. A crash before the entity terminal re-executes the body under the existing replay contract and reaches a new host-observed return; no durable return marker is added. Never weaken strict matching or retain all Store futures to repair an ownership gap.
 
-Completed body reconstruction does not accept a new cancellation outcome. A repeated caller cancellation still closes stdin that has no durable attachment identity: that closure is an unrecorded input the guest may need before it reaches a recorded finish call. Durable stdin and output attachments retain their recorded terminals, and the body cancellation token and selected operation outcome remain unchanged.
+Completed body reconstruction does not accept a new cancellation outcome. A repeated caller cancellation still closes stdin that has no durable attachment identity: that closure is an unrecorded input the guest may need before it reaches a recorded finish call. Durable stdin and output attachments retain their recorded terminals, and the selected operation outcome remains unchanged.
+
+### Cooperative command cancellation
+
+Caller `cancel()` records `GolemToolCancel` and requests cancellation of the command; it does not abort the body or select its terminal. The cancellation scope is `InvocationCancelScope { invocation_id, entity_parent_start_index }`. The entity Start distinguishes commands whose invocation ID is inherited from the same enclosing invocation. `invocation-id()` keeps returning that inherited ID. External invocation cancellation also requests its active command scopes. The worker state actor commits and validates each still-open entity request before publishing it to the registry; a request racing a committed body terminal cannot change the result.
+
+Commands observe the request through the same durable invocation-context imports as agents. Returning `tool-error.cancelled` is valid only with a committed request for that exact scope; an unrequested cancellation becomes a remote internal error naming the missing request. A command may instead finish successfully. Structural teardown still disposes the body, independently of cooperative cancellation.
+
+Native commands receive an observation-only `NativeToolCancellation`. Its reads use durable calls, including replay delivery and discard boundaries. `NativeCancellationScope` owns the original context and every pending observation operation. Closing the body synchronously drops those operations and the retained context, even if a native handler retains an observation future without polling or dropping it again. Escaped handles cannot open new calls after body closure.
 
 ### Authorization of every admission
 
@@ -264,9 +272,7 @@ committed before projection, stdout publication, or best-effort 401 authorizatio
 Consequently completed replay is offline: it decodes and projects the recorded response without
 MCP, registry credential lookup, or transport use.
 
-Cancelled responses reconstruct stdout with `ByteStreamFailure::Cancelled`, not clean EOF.
-The live cancellation observer is absent during completed replay, so the native bridge must
-select that attachment terminal from its durable response before finishing the writer.
+One pinned durable cancellation observer races the remote call, the presence observation and each bounded stdout write. A ready operation wins a tie; projection and required cleanup remain outside arbitration. A cancelled or discarded recorded remote call parks during replay rather than repeating the upstream operation, so the recorded observer selects cancellation at its original delivery boundary. Accepted stdout bytes remain in the stream journal. Cancelled responses reconstruct stdout with `ByteStreamFailure::Cancelled`, not clean EOF, and the bridge selects that terminal from its result before finishing the writer.
 
 Because MCP `-32602` is ambiguous, projection performs a separate durable `ReadRemote` presence
 observation after the committed call. It forces refresh of the exact admitted deployment/import

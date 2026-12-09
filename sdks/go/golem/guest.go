@@ -15,6 +15,7 @@
 package golem
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -100,6 +101,9 @@ func customError(msg string) common.AgentError {
 
 // toAgentError maps an SDK or handler error onto the right agent-error case.
 func toAgentError(err error) common.AgentError {
+	if errors.Is(err, context.Canceled) {
+		return common.MakeAgentErrorCancelled()
+	}
 	var de *decodeError
 	if errors.As(err, &de) {
 		return common.MakeAgentErrorInvalidInput(de.Error())
@@ -110,7 +114,17 @@ func toAgentError(err error) common.AgentError {
 // initializeAgent builds the worker's single agent instance from its type name
 // and constructor parameters, running the constructor. It backs the host's
 // `initialize` call for a new agent.
-func initializeAgent(agentType string, input types.SchemaValueTree, caller func() Caller) witTypes.Result[witTypes.Unit, common.AgentError] {
+func initializeAgent(agentType string, input types.SchemaValueTree, caller *InvocationContext) (result witTypes.Result[witTypes.Unit, common.AgentError]) {
+	defer func() {
+		if r := recover(); r != nil {
+			if err, ok := r.(error); ok && errors.Is(err, context.Canceled) {
+				active = nil
+				result = witTypes.Err[witTypes.Unit](toAgentError(err))
+			} else {
+				panic(r)
+			}
+		}
+	}()
 	inst, idVal, res := beginAgent(agentType, input)
 	if inst == nil {
 		return res
@@ -121,7 +135,7 @@ func initializeAgent(agentType string, input types.SchemaValueTree, caller func(
 
 // restoreAgent brings the agent back on a fresh instance from a snapshot. It
 // does not run the constructor: see [restoreState].
-func restoreAgent(agentType string, input types.SchemaValueTree, caller func() Caller, snap savedState) error {
+func restoreAgent(agentType string, input types.SchemaValueTree, caller *InvocationContext, snap savedState) error {
 	inst, idVal, res := beginAgent(agentType, input)
 	if inst == nil {
 		return agentErrorToGo(res.Err())
@@ -174,7 +188,7 @@ func beginAgent(agentType string, input types.SchemaValueTree) (*instance, refle
 
 func init() {
 	guestExports.Exports.Initialize = func(agentType string, input types.SchemaValueTree) witTypes.Result[witTypes.Unit, common.AgentError] {
-		caller, end := lazyCaller()
+		caller, end := newInvocationContext()
 		defer end(false)
 		return initializeAgent(agentType, input, caller)
 	}
@@ -195,7 +209,7 @@ func init() {
 		}
 		// The caller is read only when the handler asks for it: the read allocates, and an
 		// allocation can start a garbage collection whose clock reads the oplog records.
-		caller, end := lazyCaller()
+		caller, end := newInvocationContext()
 		defer end(false)
 		out, err := m.invoke(active, caller, input)
 		end(err == nil && out != nil && engine.HoldsStream(out.ValueNodes))
@@ -267,7 +281,7 @@ func init() {
 		if err != nil {
 			return witTypes.Err[witTypes.Unit](err.Error())
 		}
-		caller, end := lazyCaller()
+		caller, end := newInvocationContext()
 		defer end(false)
 		if err := restoreAgent(agentType, constructor, caller, state); err != nil {
 			return witTypes.Err[witTypes.Unit](err.Error())

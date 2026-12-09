@@ -1193,7 +1193,7 @@ impl TypeScriptBridgeGenerator {
             "return base.mapInvocation(await {remote}.schedule(at, {method_name}, __encode(__args)), __decode);"
         );
         writer.write_doc(&format!(
-            "{}\n\nUse withScopeCard(scopeCard, ...) to borrow a scope card for one awaited call; null sends no scope card. Trigger and schedule never send a scope card, and resolve to the invocation's handle once the target has durably accepted it. Its ID only locates the invocation and is not authority: only the starter or a manager may read its status, await it or cancel it. Dropping the handle or aborting its await only detaches; cancelling a running invocation fails with cannot-cancel-running.",
+            "{}\n\nUse withScopeCard(scopeCard, ...) to borrow a scope card for one awaited call; null sends no scope card. Trigger and schedule never send a scope card, and resolve to the invocation's handle once the target has durably accepted it. Its ID only locates the invocation and is not authority: only the starter or a manager may read its status, await it or cancel it. Dropping the handle or aborting its await only detaches. Cancelling a running invocation records a cancel request, which the invocation's code observes; it runs on until its code returns.",
             method.description
         ));
         writer.write_line(formatdoc! {"

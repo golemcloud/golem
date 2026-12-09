@@ -176,25 +176,23 @@ impl GeneratedGo {
         let root = workspace_root().unwrap();
         let go_mod = self.path().join("go.mod");
         let mut content = std::fs::read_to_string(&go_mod).unwrap();
-        if !content.contains("replace ") {
-            for (module, dir) in [
-                ("github.com/golemcloud/golem/sdks/go/golem", "sdks/go/golem"),
-                ("github.com/golemcloud/golem/sdks/go/core", "sdks/go/core"),
-                (
-                    "github.com/golemcloud/golem/sdks/go/bridge",
-                    "sdks/go/bridge",
-                ),
-            ] {
-                if !content.contains(module) {
-                    continue;
-                }
-                content.push_str(&format!(
-                    "\nreplace {module} => {}\n",
-                    root.join(dir).display()
-                ));
+        for (module, dir) in [
+            ("github.com/golemcloud/golem/sdks/go/golem", "sdks/go/golem"),
+            ("github.com/golemcloud/golem/sdks/go/core", "sdks/go/core"),
+            (
+                "github.com/golemcloud/golem/sdks/go/bridge",
+                "sdks/go/bridge",
+            ),
+        ] {
+            if !content.contains(module) || content.contains(&format!("replace {module} =>")) {
+                continue;
             }
-            std::fs::write(&go_mod, content).unwrap();
+            content.push_str(&format!(
+                "\nreplace {module} => {}\n",
+                root.join(dir).display()
+            ));
         }
+        std::fs::write(&go_mod, content).unwrap();
     }
 
     fn run(&self, env: &GoEnv, args: &[&str]) -> String {
@@ -417,18 +415,20 @@ fn go_guest_counter_has_a_typed_client(#[tagged_as("go_guest_counter")] generate
     // A method with no output returns only an error; one with an output
     // returns it and an error.
     assert!(
-        client.contains("func (c CounterAgentClient) Increment() (float64, error) {"),
+        client.contains(
+            "func (c CounterAgentClient) Increment(ctx context.Context) (float64, error) {"
+        ),
         "{client}"
     );
     assert!(
-        client.contains("func (c CounterAgentClient) Add(by uint32) error {"),
+        client.contains("func (c CounterAgentClient) Add(ctx context.Context, by uint32) error {"),
         "{client}"
     );
     // Each method has the forms of a golem.MethodDef, each with a Must form,
     // and the constructors have Must forms too.
     for expected in [
-        "func (c CounterAgentClient) MustIncrement() float64 {",
-        "func (c CounterAgentClient) MustAdd(by uint32) {",
+        "func (c CounterAgentClient) MustIncrement(ctx context.Context) float64 {",
+        "func (c CounterAgentClient) MustAdd(ctx context.Context, by uint32) {",
         "func (c CounterAgentClient) TriggerIncrement() (*golem.Invocation[float64], error) {",
         "func (c CounterAgentClient) TriggerAdd(by uint32) (*golem.Invocation[golem.Unit], error) {",
         "func (c CounterAgentClient) MustTriggerAdd(by uint32) *golem.Invocation[golem.Unit] {",
@@ -440,6 +440,8 @@ fn go_guest_counter_has_a_typed_client(#[tagged_as("go_guest_counter")] generate
         "func MustGetCounterAgentByID(id golem.AgentID) CounterAgentClient {",
         "func (c CounterAgentClient) AgentID() (golem.AgentID, error) {",
         "func (c CounterAgentClient) MustAgentID() golem.AgentID {",
+        "counterAgentIncrementMethod.Call(ctx, c.client,",
+        "counterAgentIncrementMethod.MustCall(ctx, c.client,",
         // A scope card is lent to the awaited calls through a copy of the
         // client.
         "func (c CounterAgentClient) WithScopeCard(card golem.ScopeCard) CounterAgentClient {\n\treturn CounterAgentClient{client: c.client.WithScopeCard(card)}\n}",
@@ -555,6 +557,15 @@ fn go_guest_reserves_the_agent_level_names(env: &GoEnv) {
         vec![
             method("get", vec![], Some(ref_to("CounterAgentID"))),
             method("with-scope-card", vec![], None),
+            method(
+                "clear",
+                vec![
+                    field("ctx", SchemaType::string()),
+                    field("context", SchemaType::string()),
+                    field("ctx-2", SchemaType::string()),
+                ],
+                None,
+            ),
         ],
         vec![def(
             "CounterAgentID",
@@ -566,7 +577,7 @@ fn go_guest_reserves_the_agent_level_names(env: &GoEnv) {
     generated.assert_vets_for_wasip1(env);
     let client = generated.read("client.go");
     assert!(
-        client.contains("func (c CounterAgentClient) WithScopeCard2() error {"),
+        client.contains("func (c CounterAgentClient) WithScopeCard2(ctx context.Context) error {"),
         "{client}"
     );
 }
@@ -596,7 +607,7 @@ fn go_guest_client_types_permission_cards_by_kind(env: &GoEnv) {
     let client = generated.read("client.go");
     assert!(
         client.contains(
-            "func (c DelegateClient) Forward(card golem.PermissionCard, template golem.PolymorphicPermissionCard) (golem.PolymorphicPermissionCard, error) {"
+            "func (c DelegateClient) Forward(ctx context.Context, card golem.PermissionCard, template golem.PolymorphicPermissionCard) (golem.PolymorphicPermissionCard, error) {"
         ),
         "{client}"
     );
@@ -2623,7 +2634,7 @@ fn go_guest_client_carries_every_boundary_kind(env: &GoEnv) {
     let client = generated.read("client.go");
     assert!(
         client.contains(
-            "func (c KindsClient) Leaves(bin values.Binary, text values.Text) ([3]string, error) {"
+            "func (c KindsClient) Leaves(ctx context.Context, bin values.Binary, text values.Text) ([3]string, error) {"
         ),
         "{client}"
     );

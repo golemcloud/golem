@@ -71,7 +71,6 @@ pub(all) enum AgentRpcError {
   Custom(@schema_model.TypedSchemaValue)
   Conflict(String)
   Cancelled(String)
-  CannotCancelRunning(String)
 }
 
 #derive(Eq, @debug.Debug)

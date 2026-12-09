@@ -111,6 +111,8 @@ export type SnapshotConfirmedParameters = OplogTypes.SnapshotConfirmedParameters
 export type SpanClosedParameters = OplogTypes.SpanClosedParameters;
 export type FilesystemOrderingPointParameters = OplogTypes.FilesystemOrderingPointParameters;
 export type RpcWaitersWokenParameters = OplogTypes.RpcWaitersWokenParameters;
+export type InvocationCancelRequestedParameters = OplogTypes.InvocationCancelRequestedParameters;
+export type InvocationCancelDeliveredParameters = OplogTypes.InvocationCancelDeliveredParameters;
 export type Timestamp = OplogTypes.Timestamp;
 export type PublicAgentEntityKind = OplogTypes.PublicAgentEntityKind;
 export type PublicAgentEntity = OplogTypes.PublicAgentEntity;
@@ -236,6 +238,8 @@ export type PublicOplogEntry =
   | { tag: 'secret-stand-in-created'; val: SecretStandInCreatedParameters }
   | { tag: 'rpc-waiter-registered'; val: RpcWaiterRegisteredParameters }
   | { tag: 'rpc-waiters-woken'; val: RpcWaitersWokenParameters }
+  | { tag: 'invocation-cancel-requested'; val: InvocationCancelRequestedParameters }
+  | { tag: 'invocation-cancel-delivered'; val: InvocationCancelDeliveredParameters }
   | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters };
 
 /** A public oplog entry with what executed it: the agent itself, or an entity inside it. */

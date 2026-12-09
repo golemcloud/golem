@@ -51,6 +51,16 @@ impl Rpc for TransientFailures {
         self.inner.wake_waiter(waiter).await
     }
 
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        WorkerExecutorError,
+    > {
+        self.inner.relay_awaited_rpc(request).await
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
@@ -170,6 +180,7 @@ impl Rpc for TransientFailures {
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError> {
         self.inner
             .invoke_and_await(
@@ -187,6 +198,7 @@ impl Rpc for TransientFailures {
                 config,
                 auth,
                 card,
+                awaited_rpc_proof,
             )
             .await
     }

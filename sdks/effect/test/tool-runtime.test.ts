@@ -14,6 +14,7 @@ import * as Host from "./mocks/golem-durability.js"
 import * as Http from "../src/Http.js"
 import { compileDefinition } from "../src/internal/tool/model.js"
 import { readFileSync } from "node:fs"
+import * as InvocationHost from "./mocks/golem-agent-invocation-context.js"
 
 it("encodes the shared report HTTP declarations", () => {
   const definition = toolDefinition("report", { http: Http.mount("/reports") })
@@ -137,6 +138,49 @@ const writer = () => ({ write: vi.fn(), finish: vi.fn(), fail: vi.fn() })
 
 describe("registered tool guest runtime", () => {
   beforeEach(resetTools)
+
+  it("interrupts a cancelled tool, joins its finalizer, and keeps the cancelled wire outcome", async () => {
+    let deliver!: () => void
+    let entered!: () => void
+    let finalized = false
+    const started = new Promise<void>((resolve) => (entered = resolve))
+    const requested = new Promise<void>((resolve) => (deliver = resolve))
+    const observer = vi
+      .spyOn(InvocationHost, "cancelRequested")
+      .mockReturnValueOnce(Object.assign(requested, { weak: () => requested }))
+    toolDefinition("cooperative-cancel")
+      .body((body) => body)
+      .implement({
+        cooperativeCancel: (_, context) =>
+          Effect.gen(function* () {
+            expect(context.signal.aborted).toBe(false)
+            entered()
+            yield* Effect.never
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                finalized = true
+              }),
+            ),
+          ),
+      })
+    try {
+      const result = invokeRegistered(
+        "cooperative-cancel",
+        [],
+        input(),
+        undefined,
+        undefined,
+        undefined,
+      )
+      await started
+      deliver()
+      await expect(result).rejects.toEqual({ tag: "cancelled" })
+      expect(finalized).toBe(true)
+    } finally {
+      observer.mockRestore()
+    }
+  })
 
   it("uses the registered layer while encoding the output", async () => {
     class Suffix extends Context.Service<Suffix, { readonly value: string }>()("test/Suffix") {}

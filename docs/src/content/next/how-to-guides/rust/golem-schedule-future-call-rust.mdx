@@ -39,9 +39,9 @@ The same handle cancels the invocation before it starts, reads its status, or aw
 let withdrawn: bool = report.cancel().await?;
 ```
 
-`cancel` returns `true` when it withdrew the invocation, `false` when the invocation already
-finished or was already cancelled, and fails with `GolemReflectError::CannotCancelRunning` when it
-is running. `report.await_result().await` fails with `GolemReflectError::Cancelled` for a
+`cancel` returns `true` when it withdrew the invocation, or recorded a cancel request for a
+running one, which its code observes; `false` when the invocation already finished or was already
+withdrawn. `report.await_result().await` fails with `GolemReflectError::Cancelled` for a
 cancelled invocation.
 
 To cancel from a later invocation of the same agent, store the ID instead of the handle and

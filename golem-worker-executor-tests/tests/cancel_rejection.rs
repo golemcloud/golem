@@ -622,7 +622,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
 }
 
 /// A cancel is decided under the instance lock before a recent result is read. A running
-/// invocation with a retry marker answers the typed "cannot cancel yet", and a queued invocation
+/// invocation with a retry marker records a cancel request, and a queued invocation
 /// with a warm fail-fast error, given after an earlier invocation trapped, is withdrawn and then
 /// reads as cancelled. A terminal failure is not cancelled.
 #[test]
@@ -704,13 +704,9 @@ async fn cancel_decides_before_reading_recent_results(
             .contains_key(&running),
         "the retry marker is a recent result of the running invocation"
     );
-    let cancel_running = executor
-        .cancel_invocation(&counter_id, &running)
-        .await
-        .expect_err("a retrying invocation is still running");
     assert!(
-        format!("{cancel_running:?}").contains("CannotCancelRunningInvocation"),
-        "{cancel_running:?}"
+        executor.cancel_invocation(&counter_id, &running).await?,
+        "a retrying invocation is still running, so its cancel request is accepted"
     );
     drop(counter_worker);
 

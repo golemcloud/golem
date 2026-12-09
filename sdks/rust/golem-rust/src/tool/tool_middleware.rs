@@ -730,6 +730,7 @@ fn decode_wire_error<E>(
     decode_custom_error: impl Fn(String, TypedSchemaValue) -> Result<Option<E>, String>,
 ) -> ToolInvokeError<E> {
     match error {
+        wire::ToolError::Cancelled => ToolInvokeError::Cancelled,
         wire::ToolError::InvalidToolName(name) => ToolInvokeError::InvalidToolName(name),
         wire::ToolError::InvalidCommandPath(path) => ToolInvokeError::InvalidCommandPath(path),
         wire::ToolError::InvalidInput(message) => ToolInvokeError::InvalidInput(message),

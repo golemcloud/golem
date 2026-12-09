@@ -187,9 +187,6 @@ pub enum WorkerExecutorError {
     /// The invocation was cancelled before it started (pending or scheduled). Its outcome is
     /// `cancelled`; reusing its key returns this again and never runs it.
     InvocationCancelled,
-    /// A cancel request for an invocation that is running. Cancelling a running invocation is
-    /// not supported yet; until it is, this typed answer replaces the spec's `202`.
-    CannotCancelRunningInvocation,
     /// The agent is a never-live sandbox fork. It runs only to replay its history for a pending
     /// automatic update, so it refuses new work and reads that need a running instance.
     AgentNeverLive {
@@ -631,10 +628,7 @@ impl Display for WorkerExecutorError {
                 "Stale oplog cursor: the cursor to index {next_oplog_index} of the oplog of \
                  {agent_id} comes from the pages of another query"
             ),
-            Self::InvocationCancelled => write!(f, "Invocation was cancelled before execution"),
-            Self::CannotCancelRunningInvocation => {
-                write!(f, "The invocation is running and cannot be cancelled yet")
-            }
+            Self::InvocationCancelled => write!(f, "Invocation was cancelled"),
             Self::AgentNeverLive { agent_id } => write!(
                 f,
                 "Agent {agent_id} is a never-live sandbox fork. It does not accept invocations, \
@@ -698,7 +692,6 @@ impl Error for WorkerExecutorError {
             Self::OplogFailed { .. } => "Oplog failed",
             Self::StaleCursor { .. } => "Stale oplog cursor",
             Self::InvocationCancelled => "Invocation cancelled",
-            Self::CannotCancelRunningInvocation => "Cannot cancel a running invocation yet",
             Self::AgentNeverLive { .. } => "Agent is a never-live sandbox fork",
             Self::NeverLiveEffectRefused { .. } => "A never-live agent refused a peer effect",
         }
@@ -746,7 +739,6 @@ impl ApiErrorDetails for WorkerExecutorError {
             Self::OplogFailed { .. } => "OplogFailed",
             Self::StaleCursor { .. } => "StaleCursor",
             Self::InvocationCancelled => "InvocationCancelled",
-            Self::CannotCancelRunningInvocation => "CannotCancelRunningInvocation",
             Self::AgentNeverLive { .. } => "AgentNeverLive",
             Self::NeverLiveEffectRefused { .. } => "NeverLiveEffectRefused",
         }
@@ -767,7 +759,6 @@ impl ApiErrorDetails for WorkerExecutorError {
             | Self::OplogFenced { .. }
             | Self::StaleCursor { .. }
             | Self::InvocationCancelled
-            | Self::CannotCancelRunningInvocation
             | Self::AgentNeverLive { .. }
             | Self::ComponentNotFound { .. } => true,
             Self::InvalidRequest { .. }
@@ -856,7 +847,6 @@ impl From<WorkerExecutorError> for Status {
             | WorkerExecutorError::NotAnAgent { .. }
             | WorkerExecutorError::CreateIdempotencyKeyConflict { .. }
             | WorkerExecutorError::InvocationCancelled
-            | WorkerExecutorError::CannotCancelRunningInvocation
             | WorkerExecutorError::AgentKeyCollision { .. }
             | WorkerExecutorError::AgentNeverLive { .. }
             | WorkerExecutorError::NeverLiveEffectRefused { .. }
@@ -1257,13 +1247,6 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                     ),
                 ),
             },
-            WorkerExecutorError::CannotCancelRunningInvocation => Self {
-                error: Some(
-                    golem::worker::v1::worker_execution_error::Error::CannotCancelRunningInvocation(
-                        golem::worker::v1::CannotCancelRunningInvocation {},
-                    ),
-                ),
-            },
             // The client cannot act on the epochs; what it can do is what it does for a lapsed
             // lease - refresh its routing table and retry on the owner. A fence can land in the
             // middle of an invocation, and the retry is still one invocation, not a second: the
@@ -1618,9 +1601,6 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
             Some(golem::worker::v1::worker_execution_error::Error::InvocationCancelled(_)) => {
                 Ok(Self::InvocationCancelled)
             }
-            Some(
-                golem::worker::v1::worker_execution_error::Error::CannotCancelRunningInvocation(_),
-            ) => Ok(Self::CannotCancelRunningInvocation),
             Some(golem::worker::v1::worker_execution_error::Error::AgentNeverLive(error)) => {
                 Ok(Self::AgentNeverLive {
                     agent_id: error.agent_id.ok_or("Missing agent_id")?.try_into()?,
@@ -1758,7 +1738,6 @@ mod read_only_violation_trap_tests {
                 requested_key: "Cart(\"a\")".to_string(),
             },
             WorkerExecutorError::InvocationCancelled,
-            WorkerExecutorError::CannotCancelRunningInvocation,
             WorkerExecutorError::AgentNeverLive {
                 agent_id: golem_common::model::AgentId::from_parts(7, 4),
             },

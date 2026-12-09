@@ -88,7 +88,14 @@ message RawOplogEntry {
     RawSecretStandInCreatedParameters secret_stand_in_created = 75;
     RawRpcWaiterRegisteredParameters rpc_waiter_registered = 76;
     RawRpcWaitersWokenParameters rpc_waiters_woken = 77;
+    RawInvocationCancelRequestedParameters invocation_cancel_requested = 78;
+    RawInvocationCancelDeliveredParameters invocation_cancel_delivered = 79;
+    RawAwaitedRpcParameters awaited_rpc = 80;
   }
+}
+
+message RawAwaitedRpcParameters {
+  RawOplogPayload record = 1;
 }
 
 message RawSecretStandInCreatedParameters {
@@ -238,6 +245,7 @@ message RawCancelledParameters {
   uint64 start_index = 1;
   optional RawOplogPayload partial = 2;
   optional RawSpanFinished span_finished = 3;
+  optional uint64 awaited_rpc_binding = 4;
 }
 
 enum RawSpanKind {
@@ -485,6 +493,14 @@ message RawRevertParameters {
 }
 
 message RawCancelPendingInvocationParameters {
+  golem.common.UUID invocation_id = 1;
+}
+
+message RawInvocationCancelRequestedParameters {
+  golem.common.UUID invocation_id = 1;
+}
+
+message RawInvocationCancelDeliveredParameters {
   golem.common.UUID invocation_id = 1;
 }
 

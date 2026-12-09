@@ -10,6 +10,9 @@ import "golem/worker/worker_error.proto";
 import "golem/worker/public_oplog.proto";
 
 message WorkerExecutionError {
+  reserved 35;
+  reserved "cannot_cancel_running_invocation";
+
   oneof error {
     InvalidRequest invalid_request = 1;
     AgentAlreadyExists agent_already_exists = 2;
@@ -44,7 +47,6 @@ message WorkerExecutionError {
     StaleCursor stale_cursor = 32;
     AgentKeyCollision agent_key_collision = 33;
     InvocationCancelled invocation_cancelled = 34;
-    CannotCancelRunningInvocation cannot_cancel_running_invocation = 35;
     NotAnAgent not_an_agent = 36;
     OplogExpired oplog_expired = 37;
     AgentNeverLive agent_never_live = 38;
@@ -135,8 +137,6 @@ message AgentKeyCollision {
 }
 
 message InvocationCancelled {}
-
-message CannotCancelRunningInvocation {}
 
 message AgentCreationFailed {
   AgentId agent_id = 1;

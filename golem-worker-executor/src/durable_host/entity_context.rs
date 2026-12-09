@@ -129,6 +129,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 "Tool operation is already installed in the entity Store",
             ));
         }
+        if let Some(scope) = self.cancel_scope() {
+            let delivery = cancel_delivery::CancelDelivery::new(scope, self);
+            self.state.invocations.loop_entry_mut().cancel_delivery = delivery.map(Arc::new);
+        }
         Ok(())
     }
 

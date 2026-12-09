@@ -342,7 +342,6 @@ async fn observe<U: Send + 'static, Ctx: WorkerCtx>(
 fn recorded_refusal(error: &WorkerExecutorError) -> Option<InternalRpcError> {
     match error {
         WorkerExecutorError::PermissionDenied { .. }
-        | WorkerExecutorError::CannotCancelRunningInvocation
         | WorkerExecutorError::InvalidRequest { .. } => Some(error.clone().into()),
         _ => None,
     }

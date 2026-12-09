@@ -61,7 +61,7 @@ pub struct BlobOplogArchiveService {
 }
 
 impl BlobOplogArchiveService {
-    const MAX_CHUNK_SIZE: usize = 4096;
+    const MAX_CHUNK_SIZE: usize = super::MAX_ATOMIC_OPLOG_BATCH_SIZE;
     const CACHE_SIZE: usize = 4096;
 
     pub fn new(

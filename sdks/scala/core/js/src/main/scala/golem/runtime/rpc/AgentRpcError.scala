@@ -40,16 +40,12 @@ object AgentRpcError {
    */
   final case class Conflict(detail: String) extends AgentRpcError { val message = s"conflict: $detail" }
 
-  /** The awaited invocation was cancelled before it started. */
+  /**
+   * The awaited invocation was cancelled: withdrawn before it started, or ended
+   * early because a cancel request reached it.
+   */
   final case class Cancelled(detail: String) extends AgentRpcError { val message = s"cancelled: $detail" }
 
-  /**
-   * A cancellation found the invocation already running. Cancelling a running
-   * invocation is not supported.
-   */
-  final case class CannotCancelRunning(detail: String) extends AgentRpcError {
-    val message = s"cannot-cancel-running: $detail"
-  }
   final case class InvalidInput(detail: String)                  extends AgentRpcError { val message = s"invalid-input: $detail"    }
   final case class InvalidMethod(detail: String)                 extends AgentRpcError { val message = s"invalid-method: $detail"   }
   final case class InvalidType(detail: String)                   extends AgentRpcError { val message = s"invalid-type: $detail"     }
@@ -68,6 +64,7 @@ object AgentRpcError {
           case "invalid-method"   => InvalidMethod(String.valueOf(value))
           case "invalid-type"     => InvalidType(String.valueOf(value))
           case "invalid-agent-id" => InvalidAgentId(String.valueOf(value))
+          case "cancelled"        => Cancelled("the invocation was cancelled")
           case "custom-error"     =>
             Custom(
               SchemaWire.typedSchemaValueFromWit(SchemaWireInterop.typedFromJs(value.asInstanceOf[JsTypedSchemaValue]))
@@ -83,7 +80,6 @@ object AgentRpcError {
           case "remote-internal-error" => RemoteInternal(detail)
           case "conflict"              => Conflict(detail)
           case "cancelled"             => Cancelled(detail)
-          case "cannot-cancel-running" => CannotCancelRunning(detail)
           case other                   => Unknown(other, error.message)
         }
     }

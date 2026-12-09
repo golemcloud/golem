@@ -27,10 +27,13 @@ message AgentError {
     EphemeralCannotSuspend ephemeral_cannot_suspend = 18;
     ReadOnlyViolation read_only_violation = 19;
     PermissionDenied permission_denied = 20;
+    Cancelled cancelled = 21;
   }
 }
 
 message StackOverflow { }
+
+message Cancelled { }
 
 message OutOfMemory { }
 

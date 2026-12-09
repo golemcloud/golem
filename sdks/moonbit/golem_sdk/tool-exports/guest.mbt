@@ -44,62 +44,67 @@ pub async fn invoke(
     }
     Ok(_) => ()
   }
-  let result = match (stdout, stderr) {
-    (None, None) =>
-      @tool.invoke_registered_tool(
-        tool_name,
-        command_path,
-        input,
-        stdin,
-        None,
-        None,
-        context,
-      )
-    (Some(writer), None) => {
-      let stdout = @tool.provider_output(writer)
-      @tool.invoke_with_output(stdout, () => {
-        @tool.invoke_registered_tool(
-          tool_name,
-          command_path,
-          input,
-          stdin,
-          Some(stdout),
-          None,
-          context,
-        )
-      })
-    }
-    (None, Some(writer)) => {
-      let stderr = @tool.provider_output(writer)
-      @tool.invoke_with_output(stderr, () => {
+  let result = try {
+    match (stdout, stderr) {
+      (None, None) =>
         @tool.invoke_registered_tool(
           tool_name,
           command_path,
           input,
           stdin,
           None,
-          Some(stderr),
+          None,
           context,
         )
-      })
-    }
-    (Some(stdout_writer), Some(stderr_writer)) => {
-      let stdout = @tool.provider_output(stdout_writer)
-      let stderr = @tool.provider_output(stderr_writer)
-      @tool.invoke_with_output(stdout, () => {
-        @tool.invoke_with_output(stderr, () => {
+      (Some(writer), None) => {
+        let stdout = @tool.provider_output(writer)
+        @tool.invoke_with_output(stdout, () => {
           @tool.invoke_registered_tool(
             tool_name,
             command_path,
             input,
             stdin,
             Some(stdout),
+            None,
+            context,
+          )
+        })
+      }
+      (None, Some(writer)) => {
+        let stderr = @tool.provider_output(writer)
+        @tool.invoke_with_output(stderr, () => {
+          @tool.invoke_registered_tool(
+            tool_name,
+            command_path,
+            input,
+            stdin,
+            None,
             Some(stderr),
             context,
           )
         })
-      })
+      }
+      (Some(stdout_writer), Some(stderr_writer)) => {
+        let stdout = @tool.provider_output(stdout_writer)
+        let stderr = @tool.provider_output(stderr_writer)
+        @tool.invoke_with_output(stdout, () => {
+          @tool.invoke_with_output(stderr, () => {
+            @tool.invoke_registered_tool(
+              tool_name,
+              command_path,
+              input,
+              stdin,
+              Some(stdout),
+              Some(stderr),
+              context,
+            )
+          })
+        })
+      }
     }
+  } catch {
+    @caller.Cancelled => Err(@types.ToolError::Cancelled)
+    error => raise error
   }
   // A result that holds a stream keeps the caller for its producer.
   context.end(

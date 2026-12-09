@@ -28,6 +28,7 @@ use super::{Future, execute_accepted_tool_call};
 impl ToolExecution {
     pub(super) fn new(
         operation: operation::OwnerToolOperation,
+        cancel_scope: Option<golem_common::model::InvocationCancelScope>,
         cancellable: bool,
         producer: Option<std::sync::Weak<crate::worker::suspension::ExternalActivity>>,
     ) -> Arc<Self> {
@@ -38,6 +39,7 @@ impl ToolExecution {
             parent: operation.context().parent.clone(),
             start: invocation.start_index(),
             invocation,
+            cancel_scope,
             operation,
             cancellable,
             state: Mutex::new(ToolExecutionState {
@@ -90,6 +92,40 @@ impl ToolExecution {
             }
             changed.await;
         }
+    }
+
+    pub(super) async fn request_cancel<Ctx: WorkerCtx>(
+        &self,
+        ctx: &mut DurableWorkerCtx<Ctx>,
+    ) -> anyhow::Result<()> {
+        use golem_common::model::oplog::{
+            HostRequestGolemToolCancel, HostResponseGolemToolCancel,
+            host_functions::GolemToolCancel,
+        };
+        let Some(scope) = self.cancel_scope else {
+            return Ok(());
+        };
+        let handle = super::DurableCallSession::<GolemToolCancel, super::NotCancellable>::start(
+            ctx,
+            HostRequestGolemToolCancel {
+                invocation: self.start,
+            },
+            super::DurableFunctionType::WriteLocal,
+        )
+        .await?;
+        handle
+            .run(ctx, async |ctx| -> wasmtime::Result<_> {
+                ctx.owner_execution
+                    .request_entity_cancel(
+                        scope,
+                        ctx.public_state.worker().cancel_requests().clone(),
+                    )
+                    .await
+                    .map_err(|error| wasmtime::Error::from_anyhow(error.into()))?;
+                Ok(HostResponseGolemToolCancel {})
+            })
+            .await?;
+        Ok(())
     }
 
     pub(super) fn cancel(&self) {
@@ -592,6 +628,16 @@ where
     let caller = ToolCaller::capture(accessor)?;
     let execution = ToolExecution::new(
         accepted.operation.clone(),
+        accepted
+            .durability
+            .scope()
+            .enclosing_invocation_id()
+            .map(|id| golem_common::model::InvocationCancelScope {
+                invocation_id: id.id(),
+                entity_parent_start_index: Some(
+                    accepted.durability.scope().invocation_id().start_index(),
+                ),
+            }),
         accepted.durability.scope().mode() != InvocationExecutionMode::ReplayingCompleted,
         caller
             .settlement
@@ -637,12 +683,34 @@ where
             .transpose()?;
         let discard = accepted.durability.call_mode() == EntityCallMode::FireAndForget;
         let EntityInvocationDescriptor::Tool(descriptor) = accepted.durability.operation();
-        let stdout = stdout
-            .map(|output| ctx.table().delete(output))
-            .transpose()?;
-        let stderr = stderr
-            .map(|output| ctx.table().delete(output))
-            .transpose()?;
+        let mut take_output = |output: Option<Resource<ToolOutputEntry>>,
+                               slot|
+         -> anyhow::Result<_> {
+            let output = output
+                .map(|output| ctx.table().delete(output))
+                .transpose()?;
+            if let Some(output) = &output {
+                let writer = output
+                    .producer
+                    .as_ref()
+                    .expect("owned tool output")
+                    .writer();
+                if writer.identity().is_none() {
+                    let identity = golem_common::model::oplog::attachment::ToolAttachmentId {
+                        creation_start: accepted.durability.scope().invocation_id().start_index(),
+                        slot,
+                    };
+                    writer.set_identity(identity);
+                    ctx.state
+                        .replay_state
+                        .register_tool_attachment(identity, &writer.controller())?;
+                }
+            }
+            Ok(output)
+        };
+        use golem_common::model::oplog::attachment::ToolAttachmentSlot;
+        let stdout = take_output(stdout, ToolAttachmentSlot::Stdout)?;
+        let stderr = take_output(stderr, ToolAttachmentSlot::Stderr)?;
         let memory = || {
             AttachmentMemory::for_store(
                 ctx.public_state.worker().active_agents(),

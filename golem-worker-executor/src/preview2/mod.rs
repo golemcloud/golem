@@ -36,6 +36,7 @@ wasmtime::component::bindgen!({
         "golem:rdbms/mysql.[drop]db-transaction": store | async | trappable,
         "golem:rdbms/postgres.[drop]db-transaction": store | async | trappable,
         "golem:rdbms/ignite2.[drop]db-transaction": store | async | trappable,
+        "golem:agent/invocation-context.cancel-requested": store | trappable,
         "golem:agent/durable-streams.[method]durable-stream-reader.read": store | async | trappable,
         "golem:agent/durable-streams.[method]durable-stream-writer.append": store | async | trappable,
         "golem:api/host.create-promise": concurrent | trappable,

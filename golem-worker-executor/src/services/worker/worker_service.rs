@@ -18,6 +18,26 @@ use golem_common::serialization::DecodeError;
 
 #[async_trait]
 impl WorkerService for DefaultWorkerService {
+    fn cancellation_recovery_index(&self) -> Arc<recovery_index::RecoveryIndex> {
+        self.cancellation_recovery_index.clone()
+    }
+
+    async fn protect_awaited_rpc_history(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
+    ) -> Result<(), WorkerExecutorError> {
+        crate::services::oplog::retention::protect_awaited_rpc_history(
+            self.key_value_storage.as_ref(),
+            owned_agent_id,
+            agent_mode,
+            fingerprint,
+        )
+        .await
+        .map_err(Into::into)
+    }
+
     async fn lookup_durable_stream_producer_metadata(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -701,7 +721,7 @@ impl WorkerService for DefaultWorkerService {
                         &status.deleted_regions,
                         &entries,
                         |key, position| {
-                            if !(position.end == InvocationEnd::Cancelled
+                            if !(position.end == InvocationEnd::Withdrawn
                                 && mappings.contains_key(key))
                             {
                                 mappings.insert(*key, position);
@@ -713,7 +733,7 @@ impl WorkerService for DefaultWorkerService {
                     // A withdrawal never replaces a result that an earlier chunk indexed.
                     let withdrawals: Vec<InvocationId> = mappings
                         .iter()
-                        .filter(|(_, position)| position.end == InvocationEnd::Cancelled)
+                        .filter(|(_, position)| position.end == InvocationEnd::Withdrawn)
                         .map(|(key, _)| *key)
                         .collect();
                     for key in withdrawals {

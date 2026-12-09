@@ -967,6 +967,7 @@ enum AfterOwnWork {
     Settle {
         result: InvokeResult,
         uses_streams: bool,
+        stop_safe: bool,
     },
     /// A method whose declared result holds a stream maps the agent error its export returned with: the producers
     /// of the streams in the error ran first.
@@ -998,6 +999,8 @@ pub enum Waited {
     TerminalRead(Result<Option<(OplogIndex, OplogEntry)>, WorkerExecutorError>),
     /// Its own work ended, or the agent is idle.
     Drained,
+    /// Its recorded result can settle without driving the stopped Store.
+    DrainedBeforeStop,
     /// It reached its recorded `AgentInvocationSettled`, or the replay tail.
     Walked(Result<crate::durable_host::replay_state::SettledAt, WorkerExecutorError>),
     /// The result of a method whose declared result holds a stream was materialized.
@@ -1115,6 +1118,9 @@ impl InFlightInvocation {
             .data_mut()
             .durable_ctx_mut()
             .focus_invocation(self.0.call.key);
+        if self.can_settle_before_stop(store).await? {
+            return Ok(Waited::DrainedBeforeStop);
+        }
         match &mut self.0.phase {
             InFlightPhase::Running(export) => run_until_export_returns(store, &mut export.returned)
                 .await
@@ -1180,6 +1186,7 @@ impl InFlightInvocation {
         let deadline = &mut call.deadline;
         let primary_body = &mut call.primary_body;
         let awaited_idle = matches!(phase, InFlightPhase::AwaitingIdle { .. });
+        let stopped = matches!(waited, Ok(Waited::DrainedBeforeStop));
         let next = std::panic::AssertUnwindSafe(async {
             match phase {
                 InFlightPhase::Running(export)
@@ -1299,6 +1306,27 @@ impl InFlightInvocation {
                     }
                 }
                 InFlightPhase::Draining { then, .. } => {
+                    if stopped {
+                        let AfterOwnWork::Settle { result, .. } = then else {
+                            unreachable!("only a recorded result settles before a stop")
+                        };
+                        if let Some(body) = primary_body.take() {
+                            body.complete();
+                        }
+                        let mut ended = settle_before_stop(store, &display_name, result).await;
+                        if let Some(failure) =
+                            store.data().durable_ctx().stopped_settlement_failure()
+                        {
+                            apply_selected_owner_failure(&mut ended, failure);
+                        }
+                        if matches!(
+                            ended,
+                            Ok(InvokeResult::Succeeded { .. } | InvokeResult::MethodFailed { .. })
+                        ) {
+                            recorder.settled_before_stop();
+                        }
+                        return Next::End(ended);
+                    }
                     let drained = waited.map(|waited| match waited {
                         Waited::Drained => (),
                         _ => unreachable!("a draining invocation waits for its own end"),
@@ -1308,6 +1336,7 @@ impl InFlightInvocation {
                             AfterOwnWork::Settle {
                                 result,
                                 uses_streams,
+                                ..
                             },
                             drained,
                         ) => {
@@ -1439,6 +1468,7 @@ impl InFlightInvocation {
             Ok(Next::End(Ok(result)))
                 if overlap == InvocationOverlap::Overlapping
                     && !awaited_idle
+                    && !stopped
                     && matches!(
                         result,
                         InvokeResult::Succeeded { .. } | InvokeResult::MethodFailed { .. }
@@ -1479,6 +1509,88 @@ impl InFlightInvocation {
             _ => None,
         }
     }
+
+    /// Checks only intact Store state, before any drive or after a root interrupt returned
+    /// successfully. A poisoned driver's forced group cleanup cannot prove natural completion.
+    async fn can_settle_before_stop<Ctx: WorkerCtx>(
+        &self,
+        store: &mut StoreContextMut<'_, Ctx>,
+    ) -> Result<bool, GuestCallSettlementError> {
+        if !matches!(
+            self.0.phase,
+            InFlightPhase::Draining {
+                then: AfterOwnWork::Settle {
+                    stop_safe: true,
+                    ..
+                },
+                ..
+            }
+        ) || self.0.call.defers_producer_settlement
+        {
+            return Ok(false);
+        }
+        let previous = store.data().durable_ctx().invocation_key();
+        store
+            .data_mut()
+            .durable_ctx_mut()
+            .focus_invocation(self.0.call.key);
+        let result = async {
+            let ready = |store: &StoreContextMut<'_, Ctx>| {
+                let ctx = store.data().durable_ctx();
+                matches!(
+                    store.data().check_interrupt(),
+                    Some(
+                        InterruptKind::Interrupt(_)
+                            | InterruptKind::Restart
+                            | InterruptKind::Suspend(_)
+                    )
+                ) && ctx.is_interrupting()
+                    && ctx.stopped_settlement_ready()
+                    && ctx.stopped_settlement_failure().is_none()
+                    && self.own_work_ended(&ctx.attribution)
+                    && self.0.call.primary_body.as_ref().is_none_or(|body| {
+                        !store
+                            .data()
+                            .get_public_state()
+                            .worker()
+                            .owner_execution()
+                            .tool_operations()
+                            .has_children(body.invocation())
+                    })
+            };
+            if !ready(store) {
+                return Ok(false);
+            }
+            let worker = store.data().get_public_state().worker();
+            let crate::durable_host::InvocationKey::Invocation(invocation) = self.0.call.key else {
+                return Ok(false);
+            };
+            let ended = store
+                .data()
+                .durable_ctx()
+                .stopped_invocation_calls_ended()
+                .await
+                .map_err(GuestCallSettlementError::Infrastructure)?
+                && worker
+                    .stream_inputs_ended(&invocation)
+                    .await
+                    .map_err(GuestCallSettlementError::Infrastructure)?;
+            Ok(ended
+                && ready(store)
+                && store
+                    .data()
+                    .durable_ctx()
+                    .schema_output_failure()
+                    .map_err(GuestCallSettlementError::Infrastructure)?
+                    .is_none())
+        }
+        .await;
+        store
+            .data_mut()
+            .durable_ctx_mut()
+            .restore_invocation_focus(previous);
+        result
+    }
 }
 
 /// Continues an invocation after its export returned with `result` and, in replay, after its
@@ -1511,6 +1623,7 @@ async fn record_after_terminal<Ctx: WorkerCtx>(
             then: AfterOwnWork::Settle {
                 result,
                 uses_streams,
+                stop_safe: recorder.supports_stopped_settlement(),
             },
         }),
         Err(result) => Next::End(result),
@@ -1747,6 +1860,11 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
     invocations: &mut [&mut InFlightInvocation],
     wake: impl Future<Output = W> + Send,
 ) -> Result<BusyStop<W>, GuestCallSettlementError> {
+    for (index, invocation) in invocations.iter().enumerate() {
+        if invocation.can_settle_before_stop(store).await? {
+            return Ok(BusyStop::Waited(index, Waited::DrainedBeforeStop));
+        }
+    }
     let Some(runtime) = store.data().durable_ctx().runtime_suspension.clone() else {
         return Err(GuestCallSettlementError::Infrastructure(
             WorkerExecutorError::runtime(
@@ -1859,6 +1977,11 @@ pub async fn run_busy_period<Ctx: WorkerCtx, W>(
                 .unwrap_or(oldest),
         ),
         Stop::Interrupted(kind) => {
+            for (index, invocation) in invocations.iter().enumerate() {
+                if invocation.can_settle_before_stop(store).await? {
+                    return Ok(BusyStop::Waited(index, Waited::DrainedBeforeStop));
+                }
+            }
             return Err(GuestCallSettlementError::Interrupted(
                 wasmtime::Error::from_anyhow(anyhow::Error::from(kind)),
             ));
@@ -1958,6 +2081,22 @@ async fn settle_tool_children_before_result<Ctx: WorkerCtx>(
     }
 }
 
+pub(super) fn is_fenced_or_recovery_failure(
+    result: &Result<InvokeResult, WorkerExecutorError>,
+) -> bool {
+    matches!(
+        result,
+        Ok(InvokeResult::Interrupted {
+            interrupt_kind: InterruptKind::ShardLost,
+            ..
+        }) | Err(WorkerExecutorError::Interrupted {
+            kind: InterruptKind::ShardLost
+        } | WorkerExecutorError::OplogFenced { .. }
+            | WorkerExecutorError::RecoveryRequired { .. }
+            | WorkerExecutorError::OplogFailed { .. })
+    )
+}
+
 fn apply_selected_owner_failure(
     result: &mut Result<InvokeResult, WorkerExecutorError>,
     owner_failure: OwnerFailureWinner,
@@ -1970,7 +2109,13 @@ fn apply_selected_owner_failure(
         }) | Err(WorkerExecutorError::Interrupted {
             kind: InterruptKind::ShardLost
         } | WorkerExecutorError::OplogFenced { .. })
-    ) {
+    ) || (matches!(
+        owner_failure,
+        OwnerFailureWinner::Lifecycle(
+            InterruptKind::Interrupt(_) | InterruptKind::Restart | InterruptKind::Suspend(_)
+        )
+    ) && is_fenced_or_recovery_failure(result))
+    {
         return;
     }
     let consumed_fuel = result
@@ -2747,6 +2892,15 @@ pub(crate) async fn run_guest_call_settled_at<Ctx: WorkerCtx, R>(
 pub trait ReturnRecorder<Ctx: WorkerCtx>: Send {
     fn uses_streams(&self) -> bool;
 
+    /// Only a live loop recorder can preserve the worker's stop after settlement.
+    fn supports_stopped_settlement(&self) -> bool {
+        false
+    }
+
+    fn settled_before_stop(&mut self) {
+        unreachable!("this recorder does not own the worker stop")
+    }
+
     /// Records `result`, a `Succeeded` or `MethodFailed` result, and gives it back. `true` means
     /// the result is recorded and the background work drains; `false` means it is not recorded,
     /// and the invocation returns `result` without a drain.
@@ -3297,12 +3451,34 @@ async fn record_at_return<Ctx: WorkerCtx>(
         .mark_result_recorded_at_return();
 
     rearm_fuel_check(store);
-    let current_level = store.get_fuel().unwrap_or(0);
-    let agent_mode = store.data().agent_mode();
-    if let Err(error) = store.data_mut().ensure_fuel(current_level) {
-        return Err(Err(resource_capacity_error(agent_mode, error)));
-    }
     Ok((result, store.data().durable_ctx().tail_work_tracker()))
+}
+
+/// Settles proven-complete work without driving the Store or admitting tool children. The
+/// caller has checked every obligation against intact Store state with admission closed.
+async fn settle_before_stop<Ctx: WorkerCtx>(
+    store: &mut StoreContextMut<'_, Ctx>,
+    display_name: &str,
+    result: InvokeResult,
+) -> Result<InvokeResult, WorkerExecutorError> {
+    let settled_fuel = finish_invocation_and_get_fuel_consumption(store, display_name).await?;
+    if matches!(result, InvokeResult::Succeeded { .. }) {
+        store
+            .data_mut()
+            .durable_ctx_mut()
+            .settle_schema_producers(Ok(()));
+    }
+    let worker = store.data().get_public_state().worker();
+    store
+        .data_mut()
+        .durable_ctx_mut()
+        .on_agent_invocation_settled(settled_fuel, None, true)
+        .await?;
+    worker
+        .commit_deferred_settlement()
+        .await
+        .map_err(WorkerExecutorError::from)?;
+    Ok(result)
 }
 
 /// Ends the drain of an invocation whose result was recorded at the export's return and whose
@@ -3418,7 +3594,7 @@ async fn record_settlement<Ctx: WorkerCtx>(
     store
         .data_mut()
         .durable_ctx_mut()
-        .on_agent_invocation_settled(settled_fuel, walked)
+        .on_agent_invocation_settled(settled_fuel, walked, false)
         .await?;
     if overlap == InvocationOverlap::Overlapping {
         return Ok(result);
@@ -3895,11 +4071,13 @@ fn invoke_result_from_agent_error<Ctx: WorkerCtx>(
             .durable_ctx_mut()
             .settle_schema_producers(Ok(()));
     }
-    Ok(InvokeResult::from_agent_error(
-        kind,
-        consumed_fuel,
-        agent_error,
-    ))
+    let mut result = InvokeResult::from_agent_error(kind, consumed_fuel, agent_error);
+    // A constructor's failure is recorded by the fatal path, which does not replay, so it is
+    // decided here. A method's failure is decided where it is recorded.
+    if let InvokeResult::Failed { error, .. } = &mut result {
+        *error = store.data().durable_ctx().returned_failure(error.clone());
+    }
+    Ok(result)
 }
 
 /// Decodes the optional value returned by `invoke` into the schema-native
@@ -4140,7 +4318,10 @@ impl InvokeResult {
         consumed_fuel: u64,
         error: golem_common::model::agent::AgentError,
     ) -> Self {
-        let error = OplogAgentError::InternalError(error.to_string());
+        let error = match error {
+            golem_common::model::agent::AgentError::Cancelled => OplogAgentError::Cancelled,
+            error => OplogAgentError::InternalError(error.to_string()),
+        };
         if kind == golem_common::model::agent::AgentInvocationKind::AgentMethod {
             Self::MethodFailed {
                 consumed_fuel,
@@ -5092,6 +5273,27 @@ mod tests {
         ));
         apply_selected_owner_failure(&mut ordinary, operations.selected_owner_failure().unwrap());
         assert!(matches!(ordinary, Err(WorkerExecutorError::Runtime { .. })));
+
+        for error in [
+            WorkerExecutorError::recovery_required("settlement storage unavailable"),
+            WorkerExecutorError::oplog_failed(
+                AgentId::from_parts(7, 4),
+                "settlement storage failed",
+            ),
+        ] {
+            let mut result = Err(error.clone());
+            apply_selected_owner_failure(
+                &mut result,
+                OwnerFailureWinner::Lifecycle(InterruptKind::Suspend(
+                    golem_common::model::Timestamp::now_utc(),
+                )),
+            );
+            assert_eq!(result.unwrap_err(), error);
+
+            let mut result = Err(error);
+            apply_selected_owner_failure(&mut result, OwnerFailureWinner::Trap(TrapType::Exit));
+            assert!(matches!(result, Ok(InvokeResult::Exited { .. })));
+        }
     }
 
     #[test]

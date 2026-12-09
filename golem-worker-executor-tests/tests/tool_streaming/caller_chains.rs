@@ -290,6 +290,16 @@ impl Rpc for HoldReportAnswerRpc {
         self.inner.wake_waiter(waiter).await
     }
 
+    async fn relay_awaited_rpc(
+        &self,
+        request: golem_api_grpc::proto::golem::worker::AwaitedRpcRelayRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::worker::awaited_rpc_relay_response::Result,
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
+        self.inner.relay_awaited_rpc(request).await
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &OwnedInvocationId,
@@ -403,6 +413,7 @@ impl Rpc for HoldReportAnswerRpc {
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        awaited_rpc_proof: Option<golem_common::model::oplog::AwaitedRpcProof>,
     ) -> Result<SchemaValue, RpcError> {
         let hold = method_name == "report_and_bump" && {
             let mut dispatches = self.dispatches.lock().unwrap();
@@ -426,6 +437,7 @@ impl Rpc for HoldReportAnswerRpc {
                 config,
                 auth_ctx,
                 scope_card,
+                awaited_rpc_proof,
             )
             .await;
         if hold && result.is_ok() {

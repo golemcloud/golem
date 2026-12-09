@@ -2815,14 +2815,21 @@ pub mod invocation {
             #[arg(long)]
             cursor: Option<String>,
         },
-        /// Cancel a pending or scheduled invocation
+        /// Cancel an invocation
         ///
-        /// Select the invocation by its ID, or by its agent and idempotency key. A running
-        /// invocation cannot be cancelled. Prints the invocation's state after the cancel.
+        /// Select the invocation by its ID, or by its agent and idempotency key. A pending or
+        /// scheduled invocation is withdrawn at once. A started invocation gets a cancel request,
+        /// which its code observes; it keeps running until its code returns. Prints the
+        /// invocation's state after the cancel.
         #[command(after_help = crate::command_examples::INVOCATION_CANCEL)]
         Cancel {
             #[command(flatten)]
             selector: InvocationSelector,
+            /// Wait until the invocation ends. Exits 0 when it ends cancelled or completed, and
+            /// with an error when it ends failed or background-failed. An invocation of an
+            /// interrupted agent ends only after the agent resumes
+            #[arg(long, default_value_t = false)]
+            r#await: bool,
         },
     }
 

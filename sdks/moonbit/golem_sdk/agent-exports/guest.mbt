@@ -13,7 +13,10 @@ pub async fn initialize(
       "initialize", "Agent instance is already initialized",
     )
   } else {
-    @agents.construct_and_set_instance(agent_type, input, context)
+    @agents.construct_and_set_instance(agent_type, input, context) catch {
+      @caller.Cancelled => Err(@common.AgentError::Cancelled)
+      error => raise error
+    }
   }
 }
 
@@ -29,7 +32,11 @@ pub async fn invoke(
   let result = match @agents.get_agent_instance() {
     None =>
       @agents.panic_with_message("invoke", "Agent instance is not initialized")
-    Some(instance) => instance.interface.invoke(method_name, input, context)
+    Some(instance) =>
+      instance.interface.invoke(method_name, input, context) catch {
+        @caller.Cancelled => Err(@common.AgentError::Cancelled)
+        error => raise error
+      }
   }
   // A result that holds a stream keeps the caller for its producer.
   context.end(

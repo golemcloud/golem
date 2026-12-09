@@ -63,7 +63,7 @@ const run = await counter.increment.schedule(Datetime.fromDate(new Date(Date.now
 const withdrawn = await run.cancel();
 ```
 
-`cancel()` resolves to `true` when it withdrew the invocation, `false` when it already finished or was already cancelled, and rejects with a `cannot-cancel-running` `RemoteCallError` when it is running. Awaiting a cancelled invocation with `run.awaitResult()` rejects with `cancelled`.
+`cancel()` resolves to `true` when it withdrew the invocation, or recorded a cancel request for a running one, which its code observes; `false` when it already finished or was already withdrawn. Awaiting a cancelled invocation with `run.awaitResult()` rejects with `cancelled`.
 
 To cancel from a later invocation of the same agent, keep `run.id.toString()` in agent state and rebuild the handle without a remote call:
 
@@ -75,7 +75,7 @@ await Invocation.get(InvocationId.parse(this.pendingRun), Counter.methods.increm
 
 The ID only locates the invocation; it is not authority. Only the agent that scheduled the invocation, or a caller with management permission, can observe or cancel it. `.schedule()` never sends a scope card and rejects methods with streams.
 
-(To withdraw an awaited call, pass `{ signal }` as the trailing option, for example `method(input, { signal })`, and abort it: an abort before the invocation starts withdraws it on a best-effort basis, and an abort after it starts only stops waiting. You can also gate a method on agent state, or cancel from the CLI with a known idempotency key via `golem invocation cancel` — see `golem-cancel-queued-invocation`.)
+(To withdraw an awaited call, pass `{ signal }` as the trailing option, for example `method(input, { signal })`, and abort it: an abort before the invocation starts withdraws it on a best-effort basis, and an abort after it starts sends it a cancel request, which its code may honour or ignore. You can also gate a method on agent state, or cancel from the CLI with a known idempotency key via `golem invocation cancel` — see `golem-cancel-queued-invocation`.)
 
 ## Use Cases
 

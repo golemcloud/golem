@@ -14,12 +14,14 @@
 
 use crate::Tracing;
 use crate::api::MutableResourceLimitsRegistry;
+use crate::execution_observations::WorkerObservations;
 use async_trait::async_trait;
+use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId as GrpcShardId};
 use golem_api_grpc::proto::golem::worker::{
     AgentInvocationMode, AgentTarget, InvocationStart, InvocationStatus, invocation_session_result,
 };
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    CreateWorkerRequest, create_worker_response,
+    AssignShardsRequest, CreateWorkerRequest, assign_shards_response, create_worker_response,
 };
 use golem_common::model::account::AccountId;
 use golem_common::model::account_usage::{AccountUsagePeriod, MonthlyUsageMode};
@@ -41,7 +43,8 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocation, AgentMetadata, AgentStatus, IdempotencyKey,
-    InvocationId, InvocationRequestKey, OwnedAgentId, ShardAssignment, ShardId,
+    InterruptKind, InvocationId, InvocationRequestKey, OwnedAgentId, ShardAssignment, ShardId,
+    Timestamp,
 };
 use golem_common::schema::graph::{SchemaGraph, TypedSchemaValue};
 use golem_common::schema::multimodal::{self, StandardPart};
@@ -56,6 +59,7 @@ use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::{Count, OplogRules, OplogShape, OplogView};
 use golem_worker_executor::services::agent_types::local_type_id;
 use golem_worker_executor::services::golem_config::ResourceUsageMeteringConfig;
+use golem_worker_executor::services::oplog::CommitLevel;
 use golem_worker_executor::services::resource_limits::{
     AtomicResourceEntry, ResourceLimits, ResourceLimitsGrpc,
 };
@@ -69,7 +73,7 @@ use golem_worker_executor_test_utils::{
     TestWorkerExecutor, WorkerExecutorTestDependencies, assert_worker_error, callers,
     copy_agent_oplog_to, copy_create_entry_to, id_target, key_target,
     scheduler_sqlite_storage_config, start, start_with_resource_limits,
-    start_with_resource_limits_and_configure,
+    start_with_resource_limits_and_configure, take_agent_oplog_over_at_epoch,
 };
 use jiff::SignedDuration;
 use pretty_assertions::assert_eq;
@@ -486,6 +490,383 @@ method_failure_test!(
     "declared_error",
     "fail"
 );
+
+#[test]
+#[timeout("3m")]
+async fn a_stop_after_a_method_error_settles_without_repeating_its_mutation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for durable in [true, false] {
+        for restart in [false, true] {
+            let context = TestContext::new(last_unique_id);
+            let mut executor = start(deps, &context).await?;
+            let component = executor
+                .component_dep(&context.default_environment_id, fixture)
+                .store()
+                .await?;
+            let name = agent_key!(
+                if durable {
+                    "RustMethodFailure"
+                } else {
+                    "RustEphemeralMethodFailure"
+                },
+                format!("late-stop-{restart}")
+            );
+            let key = IdempotencyKey::fresh();
+            let id = if durable {
+                executor.start_agent(&component.id, name.clone()).await?
+            } else {
+                ephemeral_agent_id(&executor, component.environment_id, &name, &key, "fail")
+            };
+            let mut result_gate = executor
+                .gate_after_next_append(&id.agent_id, |entry| {
+                    matches!(entry, OplogEntry::AgentInvocationFailed { .. })
+                })
+                .await;
+            let invocation = tokio::spawn({
+                let executor = executor.clone();
+                let component = component.clone();
+                let name = name.clone();
+                let key = key.clone();
+                async move {
+                    executor
+                        .invoke_and_await_agent_with_key(
+                            &component,
+                            &name,
+                            &key,
+                            "fail",
+                            data_value!(),
+                        )
+                        .await
+                }
+            });
+            result_gate.entered().await;
+            let worker = executor.active_agent(&id).await.unwrap().primary();
+            let kind = if restart {
+                InterruptKind::Restart
+            } else {
+                InterruptKind::Interrupt(Timestamp::now_utc())
+            };
+            let mut stopped = worker.set_interrupting(kind).await?.unwrap();
+            worker.join_accepted_stops_for_test().await?;
+            result_gate.release();
+            tokio::time::timeout(Duration::from_secs(30), stopped.recv()).await??;
+            let error = invocation
+                .await?
+                .expect_err("the recorded method error is retained");
+            assert!(format!("{error:#}").contains("method gave up"), "{error:#}");
+            let entries = worker
+                .oplog()
+                .read_exact(
+                    OplogIndex::INITIAL,
+                    worker.oplog().current_oplog_index().await.as_u64(),
+                )
+                .await?;
+            let failed = entries
+                .values()
+                .find_map(|entry| match entry {
+                    OplogEntry::AgentInvocationFailed {
+                        invocation_id,
+                        awaits_settlement: true,
+                        ..
+                    } => Some(*invocation_id),
+                    _ => None,
+                })
+                .expect("the method error was recorded at return");
+            assert_eq!(entries.values().filter(|entry| matches!(entry,
+                OplogEntry::AgentInvocationSettled { invocation_id, .. } if *invocation_id == failed
+            )).count(), 1);
+            assert!(
+                !entries
+                    .values()
+                    .any(|entry| matches!(entry, OplogEntry::Error { .. })),
+                "the lifecycle stop must not fail completed work: {entries:?}"
+            );
+            drop(worker);
+            executor.release().await?;
+            executor = start(deps, &context).await?;
+            let error = executor
+                .invoke_and_await_agent_with_key(&component, &name, &key, "fail", data_value!())
+                .await
+                .expect_err("cold lookup retains the recorded method failure");
+            assert!(format!("{error:#}").contains("method gave up"), "{error:#}");
+            if durable {
+                executor.resume(&id, false).await?;
+                assert_eq!(
+                    executor
+                        .invoke_and_await_agent(&component, &name, "value", data_value!(),)
+                        .await?
+                        .into_typed::<i64>()?,
+                    7,
+                    "reconstruction must not repeat the failed mutation"
+                );
+            }
+            let after = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+            assert_eq!(after.iter().filter(|entry| matches!(&entry.entry,
+                PublicOplogEntry::AgentInvocationSettled(params) if params.invocation_id == failed
+            )).count(), 1, "cold lookup/reconstruction must not settle the method twice");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn a_stronger_stop_during_settlement_proof_leaves_the_result_for_recovery(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    stopped_settlement_proof_loses_authority(last_unique_id, deps, fixture, false).await
+}
+
+#[test]
+#[timeout("2m")]
+async fn a_fenced_settlement_preserves_the_committed_result_for_the_new_owner(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    stopped_settlement_proof_loses_authority(last_unique_id, deps, fixture, true).await
+}
+
+async fn stopped_settlement_proof_loses_authority(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    fixture: &PrecompiledComponent,
+    fence: bool,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let mut executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let name = agent_key!("RustMethodFailure", "stronger-stop-during-settlement");
+    let id = executor.start_agent(&component.id, name.clone()).await?;
+    let mut returned = executor
+        .gate_after_next_append(&id.agent_id, |entry| {
+            matches!(entry, OplogEntry::AgentInvocationFailed { .. })
+        })
+        .await;
+    let key = IdempotencyKey::fresh();
+    let invocation = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let name = name.clone();
+        let key = key.clone();
+        async move {
+            executor
+                .invoke_and_await_agent_with_key(&component, &name, &key, "fail", data_value!())
+                .await
+        }
+    });
+    returned.entered().await;
+    let worker = executor.active_agent(&id).await.unwrap().primary();
+    // Fold the prefix committed by the append gate before isolating the ownership proof's read.
+    worker
+        .commit_oplog_and_update_state(CommitLevel::Always)
+        .await?;
+    let (reading, release_read) = executor.gate_next_oplog_read(&id.agent_id, OplogIndex::INITIAL);
+    let mut receipt = worker
+        .set_interrupting(InterruptKind::Restart)
+        .await?
+        .unwrap();
+    worker.join_accepted_stops_for_test().await?;
+    worker.get_last_known_status().await;
+    returned.release();
+    tokio::time::timeout(Duration::from_secs(30), reading).await??;
+    let prefix = executor.stored_oplog(&id.agent_id).await;
+    if fence {
+        take_agent_oplog_over_at_epoch(deps, &context, &id, 1).await?;
+    } else {
+        worker
+            .set_interrupting(InterruptKind::ShardLost)
+            .await?
+            .expect("shard loss supersedes the pending nonterminal restart");
+        worker.join_accepted_stops_for_test().await?;
+    }
+    release_read.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), receipt.recv()).await??;
+    worker.wait_for_stopped_cleanup_for_test().await?;
+    let failure = invocation
+        .await?
+        .expect_err("the recorded error is retained");
+    assert!(
+        format!("{failure:#}").contains("method gave up"),
+        "{failure:#}"
+    );
+    let entries = executor.stored_oplog(&id.agent_id).await;
+    assert_eq!(
+        entries, prefix,
+        "the retired generation must append nothing"
+    );
+    let failed = entries
+        .iter()
+        .find_map(|entry| match entry {
+            OplogEntry::AgentInvocationFailed { invocation_id, .. } => Some(*invocation_id),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        !entries.iter().any(|entry| matches!(entry,
+            OplogEntry::AgentInvocationSettled { invocation_id, .. } if *invocation_id == failed
+        )),
+        "the retired generation must not settle after its proof read"
+    );
+    assert!(!entries.iter().any(|entry| matches!(
+        entry,
+        OplogEntry::Error { .. } | OplogEntry::Interrupted { .. } | OplogEntry::Suspend { .. }
+    )));
+    drop(worker);
+    executor.release().await?;
+    executor = start(deps, &context).await?;
+    if fence {
+        let assigned = executor
+            .client
+            .clone()
+            .assign_shards(AssignShardsRequest {
+                shard_epochs: vec![ShardEpochEntry {
+                    shard_id: Some(GrpcShardId { value: 0 }),
+                    epoch: 1,
+                }],
+                number_of_shards: 1,
+                revision: 1,
+                incarnation_id: "5eed0000-0000-4000-8000-000000000001".into(),
+                executor_count: 1,
+            })
+            .await?
+            .into_inner();
+        assert!(matches!(
+            assigned.result,
+            Some(assign_shards_response::Result::Success(_))
+        ));
+    }
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &name, "value", data_value!())
+            .await?
+            .into_typed::<i64>()?,
+        7
+    );
+    let after = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        after
+            .iter()
+            .filter(|entry| matches!(&entry.entry,
+                PublicOplogEntry::AgentInvocationSettled(params) if params.invocation_id == failed
+            ))
+            .count(),
+        1,
+        "the replacement generation settles the recorded result once"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn a_stop_after_ephemeral_construction_fails_the_pending_method_without_reexecution(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let name = agent_key!("RustEphemeralMethodFailure", "stop-after-constructor");
+    let key = IdempotencyKey::fresh();
+    let id = ephemeral_agent_id(
+        &executor,
+        component.environment_id,
+        &name,
+        &key,
+        "increment",
+    );
+    let mut constructor = executor
+        .gate_next_invocation_finished_append(&id.agent_id)
+        .await;
+    let invocation = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let name = name.clone();
+        let key = key.clone();
+        async move {
+            executor
+                .invoke_and_await_agent_with_key(
+                    &component,
+                    &name,
+                    &key,
+                    "increment",
+                    data_value!(),
+                )
+                .await
+        }
+    });
+    constructor.entered().await;
+    let worker = executor.active_agent(&id).await.unwrap().primary();
+    let mut receipt = worker
+        .set_interrupting(InterruptKind::Suspend(Timestamp::now_utc()))
+        .await?
+        .unwrap();
+    worker.join_accepted_stops_for_test().await?;
+    constructor.release();
+    tokio::time::timeout(Duration::from_secs(30), receipt.recv()).await??;
+    worker.wait_for_stopped_cleanup_for_test().await?;
+    tokio::time::timeout(Duration::from_secs(30), invocation)
+        .await??
+        .expect_err("discarding a begun ephemeral Store fails its pending method");
+    let before = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+    let constructor_id = before
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                PublicAgentInvocation::AgentInitialization(call) => Some(call.invocation_id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the constructor started");
+    assert_eq!(before.iter().filter(|entry| matches!(&entry.entry,
+        PublicOplogEntry::AgentInvocationSettled(params) if params.invocation_id == constructor_id
+    )).count(), 1, "the constructor settled before the pending method failed");
+    assert_eq!(before.iter().filter(|entry| matches!(&entry.entry,
+        PublicOplogEntry::AgentInvocationFinished(params) if params.invocation_id == constructor_id
+    )).count(), 1, "the constructor retains its successful result");
+    assert!(!before.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::AgentInvocationStarted(params) if matches!(&params.invocation,
+            PublicAgentInvocation::AgentMethodInvocation(method) if method.method_name == "increment"
+        )
+    )));
+    drop(worker);
+    executor.release().await?;
+    let executor = start(deps, &context).await?;
+    executor
+        .invoke_and_await_agent_with_key(&component, &name, &key, "increment", data_value!())
+        .await
+        .expect_err("cold acquisition must not execute a begun ephemeral owner");
+    let after = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        after
+            .iter()
+            .filter(|entry| matches!(&entry.entry,
+                PublicOplogEntry::AgentInvocationStarted(params) if matches!(&params.invocation,
+                    PublicAgentInvocation::AgentMethodInvocation(method) if method.method_name == "increment"
+                )
+            ))
+            .count(),
+        0
+    );
+    Ok(())
+}
 
 /// The input of `A2aHandlerAgent.on_message`: a standard multimodal value with
 /// one text part.
