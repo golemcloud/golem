@@ -1423,6 +1423,9 @@ impl AttemptFailure {
 ///   simply found running on the next - so re-running the whole scan is safe. The restart that
 ///   follows a computed status is treated the same way by the caller.
 ///
+/// The scan also skips an agent whose component revision the registry does not find, because its
+/// environment, application or account is deleted.
+///
 /// Every storage read on this path has already had the key-value retry budget, which is sized to
 /// outlast an AWS failover, so what arrives here as `Err` is what outlived that budget. A worker
 /// that can never be restarted therefore keeps this executor from serving its shards, loudly,

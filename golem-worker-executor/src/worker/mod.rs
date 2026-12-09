@@ -797,12 +797,13 @@ pub(crate) enum RetirementReason {
 /// it is the watch of the worker, set once and later than the rest when it has to be.
 pub(super) struct OwnerRetirement {
     kind: InterruptKind,
-    stop: tokio::sync::OnceCell<
-        futures::future::Shared<
-            futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>>,
-        >,
-    >,
+    /// The shared stop. `None` until the first `interrupt_and_retire`. Only
+    /// `OwnerRetirement::stop_to_await` changes it.
+    stop: std::sync::Mutex<Option<RetirementStop>>,
 }
+
+type RetirementStop =
+    futures::future::Shared<futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>>>;
 
 impl<Ctx: WorkerCtx> std::ops::Deref for Worker<Ctx> {
     type Target = ResolvedWorkerData<Ctx>;

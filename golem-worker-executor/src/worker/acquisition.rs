@@ -950,12 +950,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             )
                             .into()),
                         };
-                        // A never-live agent runs no stream maintenance: it would send
-                        // cancellations and append repairs.
-                        if published.is_ok() && !worker.never_live() {
-                            Self::start_durable_stream_attachment_reconciler(&worker);
+                        if published.is_ok() {
+                            // A never-live agent runs no stream maintenance: it would send
+                            // cancellations and append repairs.
+                            if !worker.never_live() {
+                                Self::start_durable_stream_attachment_reconciler(&worker);
+                            }
+                            worker
+                                .retire_if_environment_deleted_during_construction(instance)
+                                .await;
+                        } else {
+                            drop(instance);
                         }
-                        drop(instance);
                         let resolved = published.is_ok();
                         let _ = sender.send(published);
                         if resolved {
