@@ -757,7 +757,10 @@ fn rpc_waiter_registration_survives_a_revert_of_its_region() {
     let entries: BTreeMap<OplogIndex, OplogEntry> = [
         (11, started_invocation(&key)),
         (12, rpc_waiter_registered(&key, &waiter)),
-        (13, OplogEntry::revert(OplogRegion::from_range(11..=12), ComponentRevision::INITIAL)),
+        (
+            13,
+            OplogEntry::revert(OplogRegion::from_range(11..=12), ComponentRevision::INITIAL),
+        ),
     ]
     .into_iter()
     .map(|(i, e)| (idx(i), e))
