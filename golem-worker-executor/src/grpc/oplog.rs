@@ -21,7 +21,7 @@ use super::{
     get_public_oplog_range_page, golem, min, oplog_page_cursor, oplog_page_start,
     oplog_range_allowance, search_public_oplog_page,
 };
-use crate::worker::status::component_revision_at;
+use crate::worker::status::cached_component_revision_at;
 use golem_common::base_model::caller::ClaimVisibility;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -212,9 +212,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 .worker_service()
                 .read_cached_status(&owned_agent_id, identity.fingerprint, identity.agent_mode)
                 .await?
-                .filter(|status| status.oplog_idx >= oplog_index.previous())
-                .map(|status| {
-                    component_revision_at(
+                .and_then(|status| {
+                    cached_component_revision_at(
                         &status,
                         identity.create_parameters().component_revision,
                         oplog_index,
