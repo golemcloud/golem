@@ -18,10 +18,12 @@ export const Builder = defineAgent({
   methods: {
     async build() {
       // bash calls the bound git, npm, tsc and node tools:
-      const run = await BashClient.newClient().run( //@
+      const run = BashClient.newClient().run( //@
         'git pull && npm install && tsc && node dist/build.js', //@
         '/workspace/site', 600)
-      if (run.exitCode !== 0) throw new Error(run.stderr)
+      const { result } = await run.collect()
+      if (result.status === 'rejected') throw result.reason
+      if (result.value.exitCode !== 0) throw new Error('failed')
       const file = '/workspace/site/dist/report.md'
       return outline.client().outline({ file })
     },

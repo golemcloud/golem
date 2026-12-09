@@ -5794,29 +5794,43 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
                 ],
             },
         );
-        let result = ToolRpc::create("bash")
-            .expect("bash tool RPC creation failed")
-            .invoke_and_await(
-                vec!["run".to_string()],
-                golem_rust::encode_typed_schema_value(&input).expect("encode bash wire input"),
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect("bash result");
-        let value = decode_typed_schema_value_owned(result.result.expect("bash returns its output"))
-            .expect("decode bash output");
+        // Bash streams the script's stdout and stderr, so both are read while the call runs.
+        let (stdout_target, mut stdout) = tool_host::create_output();
+        let (stderr_target, mut stderr) = tool_host::create_output();
+        let rpc = ToolRpc::create("bash").expect("bash tool RPC creation failed");
+        let run = rpc.invoke_and_await(
+            vec!["run".to_string()],
+            golem_rust::encode_typed_schema_value(&input).expect("encode bash wire input"),
+            None,
+            Some(stdout_target),
+            Some(stderr_target),
+        );
+        let read_stdout = async move {
+            let mut bytes = Vec::new();
+            while let Some(item) = stdout.next().await {
+                bytes.extend(item.expect("bash stdout failed"));
+            }
+            String::from_utf8(bytes).expect("bash stdout is UTF-8")
+        };
+        let read_stderr = async move {
+            let mut bytes = Vec::new();
+            while let Some(item) = stderr.next().await {
+                bytes.extend(item.expect("bash stderr failed"));
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let (result, stdout, stderr) = (run, read_stdout, read_stderr).join().await;
+        let result = result.expect("bash result");
+        let value = decode_typed_schema_value_owned(result.result.expect("bash returns its result"))
+            .expect("decode bash result");
         let SchemaValue::Record { fields } = value.value() else {
             panic!("bash returns a record")
         };
-        let [SchemaValue::String(stdout), SchemaValue::String(stderr), SchemaValue::U8(0), _] =
-            fields.as_slice()
-        else {
-            panic!("bash failed: {fields:?}")
+        let [SchemaValue::U8(0), _] = fields.as_slice() else {
+            panic!("bash failed: {fields:?}: {stderr}")
         };
         assert!(stderr.is_empty(), "bash wrote to stderr: {stderr}");
-        stdout.clone()
+        stdout
     }
 
     async fn matrix_core_observation(&self) -> MatrixObservation {

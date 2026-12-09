@@ -18,9 +18,9 @@
 use super::look::{self, Loader, Palette, WayOut};
 
 use std::io::Write;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -67,10 +67,10 @@ pub fn frame(
     Some(format!("\r{line}\x1b[K"))
 }
 
-/// Draws the indicator from its own thread until dropped, then erases it.
+/// Draws the indicator from its own thread until finished or dropped, then erases it.
 pub struct Ticker {
-    stop: Option<mpsc::Sender<()>>,
-    thread: Option<JoinHandle<()>>,
+    stop: Mutex<Option<mpsc::Sender<()>>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
     /// Set once Ctrl+C has asked for the command to be stopped.
     command_stopping: Arc<AtomicBool>,
 }
@@ -90,6 +90,25 @@ impl Ticker {
     /// From here on the line says that the command is being stopped.
     pub fn command_stopping(&self) {
         self.command_stopping.store(true, Ordering::Relaxed);
+    }
+
+    /// Erases the line and draws it no more, before the command's own output reaches the
+    /// screen. Nothing is drawn after this returns.
+    pub fn finish(&self) {
+        drop(
+            self.stop
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        let thread = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
     }
 
     fn start_on(
@@ -136,8 +155,8 @@ impl Ticker {
             }
         });
         Self {
-            stop: Some(stop),
-            thread: Some(thread),
+            stop: Mutex::new(Some(stop)),
+            thread: Mutex::new(Some(thread)),
             command_stopping,
         }
     }
@@ -145,10 +164,7 @@ impl Ticker {
 
 impl Drop for Ticker {
     fn drop(&mut self) {
-        drop(self.stop.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.finish();
     }
 }
 
@@ -320,6 +336,20 @@ mod tests {
             screen.text(),
             format!("\rrunning\u{2026} Ctrl+C to stop waiting\x1b[K{ERASE}")
         );
+    }
+
+    #[test]
+    fn a_finished_line_is_erased_and_never_drawn_again() {
+        let screen = Screen::default();
+        let ticker = Ticker::start_on(screen.clone(), None, false, || 80);
+        std::thread::sleep(Duration::from_millis(600));
+        // The command's first output finishes the line while the command still runs.
+        ticker.finish();
+        let erased = screen.text();
+        assert!(erased.ends_with(ERASE), "{erased:?}");
+        std::thread::sleep(Duration::from_millis(400));
+        drop(ticker);
+        assert_eq!(screen.text(), erased);
     }
 
     #[test]

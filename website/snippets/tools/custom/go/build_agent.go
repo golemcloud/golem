@@ -22,8 +22,9 @@ var _ = Builder.Implement(func(id BuildID) *BuildID {
     run := golem.Must(bash.Run.Call(func(a *bash.RunArgs) { //@
         a.Script, a.Cwd, a.Timeout = script, "/workspace/site", 600
     }))
-    if run.ExitCode != 0 {
-        panic(run.Stderr)
+    out := run.Collect()
+    if out.Err != nil || out.Result.ExitCode != 0 {
+        panic(string(out.Stderr))
     }
     file := "/workspace/site/dist/report.md"
     return golem.Must(Outline.Call(func(a *Args) { a.File = file }))

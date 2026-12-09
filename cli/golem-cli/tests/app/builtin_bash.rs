@@ -9,8 +9,9 @@ use axum::{
     routing::get,
 };
 use golem_cli::{fs, versions};
+use golem_common::model::invocation_session_public::PublicInvocationResult;
 use golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION;
-use golem_common::schema::ExternalTypedSchemaValue;
+use golem_common::schema::{ExternalTypedSchemaValue, TypedSchemaValue};
 use golem_schema::render::json_value::to_json_value;
 use indoc::{formatdoc, indoc};
 use serde::Deserialize;
@@ -23,13 +24,49 @@ use test_r::{test, timeout};
 
 pub(super) const OWNER: &str = r#"BashOwner("acceptance")"#;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A `run` call's result and the output it streamed.
+#[derive(Debug)]
 pub(super) struct BashResult {
     pub(super) stdout: String,
     pub(super) stderr: String,
     pub(super) exit_code: u8,
     pub(super) cwd: String,
+}
+
+/// What `run` returns: its output is streamed, not part of the result.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunResult {
+    exit_code: u8,
+    cwd: String,
+}
+
+/// Where a call's streamed stdout and stderr were written.
+struct Streamed {
+    stdout: std::path::PathBuf,
+    stderr: std::path::PathBuf,
+}
+
+impl Streamed {
+    fn new(ctx: &TestContext) -> Self {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, Ordering::SeqCst);
+        Self {
+            stdout: ctx.cwd_path_join(format!("bash-call-{call}.stdout")),
+            stderr: ctx.cwd_path_join(format!("bash-call-{call}.stderr")),
+        }
+    }
+
+    fn result(&self, result: RunResult) -> BashResult {
+        let read =
+            |path: &std::path::Path| String::from_utf8(std::fs::read(path).unwrap()).unwrap();
+        BashResult {
+            stdout: read(&self.stdout),
+            stderr: read(&self.stderr),
+            exit_code: result.exit_code,
+            cwd: result.cwd,
+        }
+    }
 }
 
 // Start an isolated server with three owners: full access, no sibling binding, and denied sibling files.
@@ -212,12 +249,15 @@ pub(super) async fn invoke(ctx: &TestContext, owner: &str, cwd: &str, script: &s
     invoke_with_key(ctx, owner, cwd, script, &uuid::Uuid::new_v4().to_string()).await
 }
 
+// A call that waits for its result attaches both output streams, which `run` requires, and
+// writes them to the files of `streamed`.
 async fn invoke_raw(
     ctx: &TestContext,
     owner: &str,
     cwd: &str,
     script: &str,
     key: &str,
+    streamed: &Streamed,
 ) -> RawOutput {
     let started = Instant::now();
     let output = tokio::time::timeout(
@@ -233,6 +273,12 @@ async fn invoke_raw(
                 owner,
                 "--idempotency-key",
                 key,
+                "--stdout",
+                "--output",
+                streamed.stdout.to_str().unwrap(),
+                "--stderr",
+                "--stderr-output",
+                streamed.stderr.to_str().unwrap(),
                 "bash",
                 "--",
                 "run",
@@ -257,14 +303,29 @@ async fn invoke_with_key(
     script: &str,
     key: &str,
 ) -> BashResult {
-    let output = invoke_raw(ctx, owner, cwd, script, key).await;
+    let streamed = Streamed::new(ctx);
+    let output = invoke_raw(ctx, owner, cwd, script, key, &streamed).await;
     assert!(output.success(), "{}", output.stderr_text());
-    let response: Value = serde_json::from_slice(output.stdout()).unwrap();
-    decode_result(&response["response"])
+    let session: Value = serde_json::from_slice(output.stdout()).unwrap();
+    streamed.result(decode_session_result(&session))
+}
+
+// The result of a call that streamed its output, from the CLI's session report.
+fn decode_session_result(session: &Value) -> RunResult {
+    match serde_json::from_value(session["result"].clone()).unwrap() {
+        PublicInvocationResult::ToolSuccess {
+            result: Some(value),
+        } => {
+            let typed = TypedSchemaValue::try_from(value).unwrap();
+            let value = to_json_value(typed.graph(), &typed.graph().root, typed.value()).unwrap();
+            serde_json::from_value(value).unwrap()
+        }
+        result => panic!("bash did not succeed: {result:?} in {session:#}"),
+    }
 }
 
 // RPC success and the script exit code are separate; decode the shell result from its envelope.
-fn decode_result(response: &Value) -> BashResult {
+fn decode_result(response: &Value) -> RunResult {
     let result = &response["result"];
     assert_eq!(result["type"], "Success", "{response:#}");
     let typed: ExternalTypedSchemaValue = serde_json::from_value(result["result"].clone()).unwrap();
@@ -273,12 +334,33 @@ fn decode_result(response: &Value) -> BashResult {
     serde_json::from_value(value).unwrap()
 }
 
-// Enqueue a bash run under a request seed and return its accepted invocation ID.
-async fn trigger(ctx: &TestContext, cwd: &str, script: &str, key: &str) -> String {
+/// A triggered `run`: its accepted invocation ID and the files in the owner's filesystem that
+/// hold its stdout and stderr. A triggered call attaches no output streams, so Golem discards
+/// what the script writes to them; the script writes to these files instead.
+struct Triggered {
+    id: String,
+    stdout: String,
+    stderr: String,
+}
+
+// Enqueue a bash run under a request seed and return its accepted invocation.
+async fn trigger(ctx: &TestContext, cwd: &str, script: &str, key: &str) -> Triggered {
     trigger_on(ctx, OWNER, cwd, script, key).await
 }
 
-async fn trigger_on(ctx: &TestContext, owner: &str, cwd: &str, script: &str, key: &str) -> String {
+async fn trigger_on(
+    ctx: &TestContext,
+    owner: &str,
+    cwd: &str,
+    script: &str,
+    key: &str,
+) -> Triggered {
+    let stdout = format!("/tmp/builtin-bash-triggered/{key}.stdout");
+    let stderr = format!("/tmp/builtin-bash-triggered/{key}.stderr");
+    // On the script's first line, so its line numbers do not change.
+    let script =
+        format!("mkdir -p /tmp/builtin-bash-triggered && exec >{stdout} 2>{stderr}; {script}");
+    let script = script.as_str();
     let output = ctx
         .cli_with_input(
             [
@@ -307,10 +389,14 @@ async fn trigger_on(ctx: &TestContext, owner: &str, cwd: &str, script: &str, key
     let document: Value = serde_json::from_slice(output.stdout()).unwrap();
     let accepted = document["response"]["idempotencyKey"].as_str().unwrap();
     uuid::Uuid::parse_str(accepted).expect("trigger returns the accepted invocation UUID");
-    format!(
-        "{}.{accepted}",
-        document["response"]["agentId"].as_str().unwrap()
-    )
+    Triggered {
+        id: format!(
+            "{}.{accepted}",
+            document["response"]["agentId"].as_str().unwrap()
+        ),
+        stdout,
+        stderr,
+    }
 }
 
 // Observe an existing invocation by key; input-free lookup never starts a replacement.
@@ -338,12 +424,8 @@ async fn lookup_on(ctx: &TestContext, owner: &str, key: &str) -> Value {
     response
 }
 
-#[test]
-#[timeout("10 minutes")]
-async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
-    let ctx = context().await;
-    let hosted = invoke_with_key(&ctx, OWNER, "", "echo hosted", "hosted-lookup-key").await;
-    assert_result(&hosted, "hosted\n", "", 0);
+/// The recorded result of the owner's `bash run` call with `key`, read without starting a call.
+async fn recorded_run(ctx: &TestContext, key: &str) -> RunResult {
     let lookup = ctx
         .cli([
             "--format",
@@ -357,13 +439,23 @@ async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
             "--command",
             "run",
             "--idempotency-key",
-            "hosted-lookup-key",
+            key,
         ])
         .await;
     assert!(lookup.success_or_dump());
     let found = lookup.stdout_json::<Value>().pop().unwrap();
     assert_eq!(found["summary"]["operation"], "tool:bash/run");
-    assert_result(&decode_result(&found["result"]), "hosted\n", "", 0);
+    decode_result(&found["result"])
+}
+
+#[test]
+#[timeout("10 minutes")]
+async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
+    let ctx = context().await;
+    let hosted = invoke_with_key(&ctx, OWNER, "", "echo hosted", "hosted-lookup-key").await;
+    assert_result(&hosted, "hosted\n", "", 0);
+    let recorded = recorded_run(&ctx, "hosted-lookup-key").await;
+    assert_eq!((recorded.exit_code, recorded.cwd), (0, hosted.cwd));
     let manifest_path = ctx.cwd_path_join("golem.yaml");
     let mut manifest: Value =
         serde_yaml::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
@@ -398,108 +490,93 @@ async fn component_tool_final_receipt_lookup_does_not_repeat_execution() {
         .await
         .unwrap();
     });
-    let seed = "component-tool-final-lookup-not-a-uuid";
     let script = format!("curl -s -m 10 http://{address}/count");
-    let output = ctx
-        .cli_with_input(
-            [
-                flag::YES,
-                "--format",
-                "json",
-                cmd::TOOL,
-                cmd::INVOKE,
-                "--component",
-                "builtin-bash:owner",
-                "--idempotency-key",
-                seed,
-                "bash",
-                "--",
-                "run",
-                "--timeout",
-                "10",
-                "--",
-                &script,
-            ],
-            &[],
-        )
-        .await;
-    assert!(output.success(), "{}", output.stderr_text());
-    let document: Value = serde_json::from_slice(output.stdout()).unwrap();
-    let receipt = &document["response"];
-    let owner: golem_common::model::AgentId =
-        serde_json::from_value(receipt["agentId"].clone()).unwrap();
-    let key = receipt["idempotencyKey"].as_str().unwrap();
-    assert_ne!(key, seed);
-    uuid::Uuid::parse_str(key).expect("the receipt contains the final invocation UUID");
-    assert_result(&decode_result(receipt), "execution=1\n", "", 0);
-    let owner = owner.to_string();
-    for _ in 0..2 {
-        let found = lookup_on(&ctx, &owner, key).await;
-        assert_eq!(found["summary"]["agentId"], receipt["agentId"]);
-        assert_eq!(found["summary"]["invocationId"], format!("{owner}.{key}"));
-        assert_eq!(found["result"]["result"], receipt["result"]);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
+    // A component-level call: the server picks the owner agent and the final invocation key.
+    let call = async |seed: &str, stdin: Option<&std::path::Path>| {
+        let streamed = Streamed::new(&ctx);
+        let mut args = vec![
+            flag::YES,
+            "--format",
+            "json",
+            cmd::TOOL,
+            cmd::INVOKE,
+            "--component",
+            "builtin-bash:owner",
+            "--idempotency-key",
+            seed,
+            "--stdout",
+            "--output",
+            streamed.stdout.to_str().unwrap(),
+            "--stderr",
+            "--stderr-output",
+            streamed.stderr.to_str().unwrap(),
+        ];
+        if let Some(stdin) = stdin {
+            args.extend(["--stdin", stdin.to_str().unwrap()]);
+        }
+        args.extend(["bash", "--", "run", "--timeout", "10", "--", &script]);
+        let output = ctx.cli_with_input(args, &[]).await;
+        assert!(output.success(), "{}", output.stderr_text());
+        let session: Value = serde_json::from_slice(output.stdout()).unwrap();
+        let result = streamed.result(decode_session_result(&session));
+        (session, result)
+    };
     let live_input = ctx.cwd_path_join("live-tool-stdin");
     std::fs::write(&live_input, []).unwrap();
-    let output = ctx
-        .cli_with_input(
-            [
-                flag::YES,
-                "--format",
-                "json",
-                cmd::TOOL,
-                cmd::INVOKE,
-                "--component",
-                "builtin-bash:owner",
-                "--idempotency-key",
-                "component-tool-live-final-lookup-not-a-uuid",
-                "--stdin",
-                live_input.to_str().unwrap(),
-                "bash",
-                "--",
-                "run",
-                "--timeout",
-                "10",
-                "--",
-                &script,
-            ],
-            &[],
-        )
-        .await;
-    assert!(output.success(), "{}", output.stderr_text());
-    let live: Value = serde_json::from_slice(output.stdout()).unwrap();
-    let invocation_id = live["invocationId"]
-        .as_str()
-        .expect("live receipt has its invocation ID");
-    let key = live["idempotencyKey"].as_str().unwrap();
-    uuid::Uuid::parse_str(key).expect("live receipt contains the accepted invocation UUID");
-    assert_eq!(invocation_id, format!("bash.{key}"));
-    assert_ne!(key, "component-tool-live-final-lookup-not-a-uuid");
-    for _ in 0..2 {
-        let found = lookup_on(&ctx, "", invocation_id).await;
-        assert_eq!(found["summary"]["invocationId"], invocation_id);
-        assert_result(&decode_result(&found["result"]), "execution=2\n", "", 0);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    for (count, seed, stdin) in [
+        (1, "component-tool-final-lookup-not-a-uuid", None),
+        (
+            2,
+            "component-tool-live-final-lookup-not-a-uuid",
+            Some(live_input.as_path()),
+        ),
+    ] {
+        let (session, result) = call(seed, stdin).await;
+        assert_result(&result, &format!("execution={count}\n"), "", 0);
+        let invocation_id = session["invocationId"]
+            .as_str()
+            .expect("the receipt has its invocation ID");
+        let key = session["idempotencyKey"].as_str().unwrap();
+        uuid::Uuid::parse_str(key).expect("the receipt contains the accepted invocation UUID");
+        assert_eq!(invocation_id, format!("bash.{key}"));
+        assert_ne!(key, seed);
+        for _ in 0..2 {
+            let found = lookup_on(&ctx, "", invocation_id).await;
+            assert_eq!(found["summary"]["invocationId"], invocation_id);
+            let recorded = decode_result(&found["result"]);
+            assert_eq!(
+                (recorded.exit_code, recorded.cwd.as_str()),
+                (0, result.cwd.as_str())
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), count);
+        }
     }
     let _ = stop.send(());
     server.await.unwrap();
 }
 
-async fn await_completion(ctx: &TestContext, key: &str) -> BashResult {
-    decode_result(&await_completion_response(ctx, key).await["result"])
+async fn await_completion(ctx: &TestContext, triggered: &Triggered) -> BashResult {
+    await_completion_on(ctx, OWNER, triggered).await
 }
 
-async fn await_completion_on(ctx: &TestContext, owner: &str, key: &str) -> BashResult {
-    decode_result(&await_completion_response_on(ctx, owner, key).await["result"])
-}
-
-// Like `await_completion`, but returns the raw envelope instead of assuming `result.type` is
-// `Success` -- for a call whose outcome (a decodable `BashResult` vs. a trapped `Failure`) is
-// itself part of what the test is proving.
-async fn await_completion_response(ctx: &TestContext, key: &str) -> Value {
-    await_completion_response_on(ctx, OWNER, key).await
+// The triggered call's recorded result, with the output its script wrote to its files.
+async fn await_completion_on(ctx: &TestContext, owner: &str, triggered: &Triggered) -> BashResult {
+    let result =
+        decode_result(&await_completion_response_on(ctx, owner, &triggered.id).await["result"]);
+    let output = invoke(
+        ctx,
+        owner,
+        "",
+        &format!("cat {}; cat {} >&2", triggered.stdout, triggered.stderr),
+    )
+    .await;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    BashResult {
+        stdout: output.stdout,
+        stderr: output.stderr,
+        exit_code: result.exit_code,
+        cwd: result.cwd,
+    }
 }
 
 async fn await_completion_response_on(ctx: &TestContext, owner: &str, key: &str) -> Value {
@@ -648,11 +725,11 @@ pub(super) async fn next_arrival(
 async fn crash_at_checkpoint(
     ctx: &TestContext,
     arrived: &mut tokio::sync::mpsc::UnboundedReceiver<CheckpointArrival>,
-    key: &str,
+    key: &Triggered,
 ) -> BashResult {
     // The parked request proves the sibling already appended `before` and is inside its call.
     let abandoned = next_arrival(arrived).await;
-    let pending = lookup(ctx, key).await;
+    let pending = lookup(ctx, &key.id).await;
     assert!(
         matches!(
             pending["summary"]["state"].as_str(),
@@ -682,7 +759,8 @@ async fn closed_stdout_ends_tool_invoke_file_download_and_agent_list_with_the_ex
 {
     let ctx = context().await;
 
-    // A tool that fails prints its failure to stdout, so a closed stdout ends the command.
+    // A tool that fails prints its failure to stdout, so a closed stdout ends the command. The
+    // streams of `run` go to files, so stdout carries only the failure.
     let tool_args = [
         flag::YES,
         "--format",
@@ -691,6 +769,12 @@ async fn closed_stdout_ends_tool_invoke_file_download_and_agent_list_with_the_ex
         cmd::INVOKE,
         "--agent",
         OWNER,
+        "--stdout",
+        "--output",
+        "/dev/null",
+        "--stderr",
+        "--stderr-output",
+        "/dev/null",
         "bash",
         "--",
         "run",
@@ -781,6 +865,7 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
     assert!(help.stdout_text().contains("--timeout"));
 
     // A script past the call's time limit is stopped (TERM, then KILL a second later): exit 124.
+    let streamed = Streamed::new(&ctx);
     let limited = ctx
         .cli_with_input(
             [
@@ -791,6 +876,12 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
                 cmd::INVOKE,
                 "--agent",
                 OWNER,
+                "--stdout",
+                "--output",
+                streamed.stdout.to_str().unwrap(),
+                "--stderr",
+                "--stderr-output",
+                streamed.stderr.to_str().unwrap(),
                 "bash",
                 "--",
                 "run",
@@ -803,8 +894,8 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
         )
         .await;
     assert!(limited.success(), "{}", limited.stderr_text());
-    let response: Value = serde_json::from_slice(limited.stdout()).unwrap();
-    let result = decode_result(&response["response"]);
+    let session: Value = serde_json::from_slice(limited.stdout()).unwrap();
+    let result = streamed.result(decode_session_result(&session));
     assert_result(
         &result,
         "start\n",
@@ -868,40 +959,43 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
     .await;
     assert_result(&result, "prefix:sub", "", 0);
 
-    // Invoke the bound bash tool from bash itself and extract stdout from the nested result.
+    // Invoke the bound bash tool from bash itself: the nested script's stdout is the command's.
     let result = invoke(
         &ctx,
         OWNER,
         "",
-        r#"bash run --cwd / "printf nested" | jq .stdout"#,
+        r#"bash run --cwd / "printf nested" | tr a-z A-Z"#,
     )
     .await;
-    assert_result(&result, "\"nested\"\n", "", 0);
+    assert_result(&result, "NESTED", "", 0);
 
     // A small provider output attachment must arrive intact.
     let result = invoke(&ctx, OWNER, "", "fixture emit 16 | cat").await;
     assert_result(&result, "xxxxxxxxxxxxxxxx", "", 0);
-    // Exceed the 16 MiB limit by one byte, first on tool input and then on tool output. The output
-    // is stopped by the server's limit or by the shell's own; either line names the command.
-    for (script, diagnostic) in [
-        (
-            "{ for i in {1..256}; do printf '%65536s' x; done; printf x; } | fixture transfer '' >/dev/null",
-            "16 MiB command input limit",
-        ),
-        ("fixture emit 16777217 >/dev/null", "fixture emit: stdout"),
-    ] {
-        let limited = invoke(&ctx, OWNER, "", script).await;
-        assert_ne!(
-            limited.exit_code, 0,
-            "attachment limit was not enforced: {limited:?}"
-        );
-        assert_eq!(limited.stdout, "");
-        assert!(limited.stderr.contains(diagnostic), "{limited:?}");
-        assert!(!limited.stderr.contains("ByteStreamFailure"), "{limited:?}");
-        // An attachment failure must not leave stale input or poison the next invocation.
-        let result = invoke(&ctx, OWNER, "", "printf fresh | fixture transfer ''").await;
-        assert_result(&result, "fresh", "", 0);
-    }
+    // Exceed the 16 MiB limit of tool input by one byte; the line names the command.
+    let limited = invoke(
+        &ctx,
+        OWNER,
+        "",
+        "{ for i in {1..256}; do printf '%65536s' x; done; printf x; } | fixture transfer '' >/dev/null",
+    )
+    .await;
+    assert_ne!(
+        limited.exit_code, 0,
+        "attachment limit was not enforced: {limited:?}"
+    );
+    assert_eq!(limited.stdout, "");
+    assert!(
+        limited.stderr.contains("16 MiB command input limit"),
+        "{limited:?}"
+    );
+    assert!(!limited.stderr.contains("ByteStreamFailure"), "{limited:?}");
+    // An attachment failure must not leave stale input or poison the next invocation.
+    let result = invoke(&ctx, OWNER, "", "printf fresh | fixture transfer ''").await;
+    assert_result(&result, "fresh", "", 0);
+    // Tool output has no limit: the shell passes it on as it arrives.
+    let result = invoke(&ctx, OWNER, "", "fixture emit 16777217 | wc -c").await;
+    assert_result(&result, "16777217\n", "", 0);
 
     // The sibling writes a file that bash reads, then reads back bash's appended bytes.
     let result = invoke(
@@ -991,13 +1085,17 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
             cwd,
             "printf bad >/tmp/builtin-bash/invalid-cwd",
             &uuid::Uuid::new_v4().to_string(),
+            &Streamed::new(&ctx),
         )
         .await;
         // The CLI prints a tool's failure as its result, then exits with status 1.
         assert_eq!(invalid.exit_code(), Some(1), "{}", invalid.stderr_text());
         let invalid: Value = serde_json::from_slice(invalid.stdout()).unwrap();
-        assert_eq!(
-            invalid["response"]["result"]["type"], "Failure",
+        assert!(
+            matches!(
+                serde_json::from_value(invalid["result"].clone()).unwrap(),
+                PublicInvocationResult::ToolFailure { .. }
+            ),
             "{invalid:#}"
         );
         assert!(invalid.to_string().contains("invalid-cwd"), "{invalid:#}");
@@ -1329,10 +1427,17 @@ async fn bound_bash_executes_scripts_tools_and_recovers() {
         .cli([flag::YES, cmd::AGENT, "simulate-crash", OWNER])
         .await;
     assert!(crash.success_or_dump());
-    // The same key must recover the original result without appending a second x.
-    let recovered = invoke_with_key(&ctx, OWNER, "", script, "bash-replay").await;
-    assert_result(&recovered, "x", "", 0);
-    assert_eq!(recovered.cwd, before.cwd);
+    // The key still finds the recorded result after the crash. A second `run` with the key is a
+    // new streamed attempt, which the server refuses: it never appends a second x.
+    let recovered = recorded_run(&ctx, "bash-replay").await;
+    assert_eq!((recovered.exit_code, recovered.cwd), (0, before.cwd));
+    let repeated = invoke_raw(&ctx, OWNER, "", script, "bash-replay", &Streamed::new(&ctx)).await;
+    assert!(!repeated.success());
+    assert!(
+        repeated.stderr_text().contains("attempt-conflict"),
+        "{}",
+        repeated.stderr_text()
+    );
     // A new request confirms exactly one append and a working pipeline after recovery.
     let result = invoke(
         &ctx,
@@ -1551,22 +1656,44 @@ async fn bound_bash_routes_a_siblings_stderr() {
     .await;
     assert_result(&incoming, "", "", 0);
     let cwd = incoming.cwd.as_str();
-    let both = "out-1\nout-2\nerr-1\nerr-2\n";
     for (script, stdout, stderr) in [
         ("fixture interleave ok", "out-1\nout-2\n", "err-1\nerr-2\n"),
         ("fixture interleave ok 2>/dev/null", "out-1\nout-2\n", ""),
-        // Nothing records how the channels interleaved: stdout comes first.
-        ("fixture interleave ok 2>&1", both, ""),
-        ("fixture interleave ok |& cat", both, ""),
         (
             "fixture interleave ok | tr a-z A-Z",
             "OUT-1\nOUT-2\n",
             "err-1\nerr-2\n",
         ),
-        ("fixture interleave ok 2>err; cat err", both, ""),
     ] {
         let result = invoke(&ctx, OWNER, cwd, script).await;
         assert_result(&result, stdout, stderr, 0);
+    }
+    // Merged, the channels interleave as their chunks arrive; each keeps its own order.
+    for script in [
+        "fixture interleave ok 2>&1",
+        "fixture interleave ok |& cat",
+        "fixture interleave ok 2>err; cat err",
+    ] {
+        let result = invoke(&ctx, OWNER, cwd, script).await;
+        assert_eq!(
+            (result.stderr.as_str(), result.exit_code),
+            ("", 0),
+            "{result:?}"
+        );
+        let lines: Vec<&str> = result.stdout.lines().collect();
+        assert_eq!(lines.len(), 4, "{result:?}");
+        for channel in ["out-", "err-"] {
+            let own: Vec<&str> = lines
+                .iter()
+                .copied()
+                .filter(|line| line.starts_with(channel))
+                .collect();
+            assert_eq!(
+                own,
+                [format!("{channel}1"), format!("{channel}2")],
+                "{result:?}"
+            );
+        }
     }
     // A declared error follows the provider's stderr, with its declared status.
     let result = invoke(&ctx, OWNER, cwd, "fixture interleave fail").await;
@@ -1711,7 +1838,7 @@ async fn bound_bash_http_crash_recovery_resends_an_incomplete_request() {
     let first_get = next_http_arrival(&mut arrived).await;
     assert_eq!(first_get.method, "GET");
     assert!(!first_get.idempotency_key.is_empty());
-    let pending = lookup(&ctx, &get_key).await;
+    let pending = lookup(&ctx, &get_key.id).await;
     assert!(
         matches!(
             pending["summary"]["state"].as_str(),
@@ -1752,7 +1879,7 @@ async fn bound_bash_http_crash_recovery_resends_an_incomplete_request() {
         let first_post = next_http_arrival(&mut arrived).await;
         assert_eq!(first_post.method, "POST", "cycle {cycle}");
         assert!(!first_post.idempotency_key.is_empty(), "cycle {cycle}");
-        let pending = lookup_on(&ctx, &owner, &post_key).await;
+        let pending = lookup_on(&ctx, &owner, &post_key.id).await;
         assert!(
             matches!(
                 pending["summary"]["state"].as_str(),
@@ -1790,7 +1917,7 @@ async fn bound_bash_http_crash_recovery_resends_an_incomplete_request() {
     let keyed_key = trigger_on(&ctx, keyed_owner, "", &keyed_script, keyed_key).await;
     let first_keyed = next_http_arrival(&mut arrived).await;
     assert_eq!(first_keyed.idempotency_key, "order-42");
-    let pending = lookup_on(&ctx, keyed_owner, &keyed_key).await;
+    let pending = lookup_on(&ctx, keyed_owner, &keyed_key.id).await;
     assert!(
         matches!(
             pending["summary"]["state"].as_str(),

@@ -1021,7 +1021,7 @@ mod test {
     #[test]
     fn tool_help_is_what_the_argument_parser_answers() {
         let tool: golem_common::schema::tool::Tool =
-            serde_json::from_str(include_str!("command_handler/ssh/bash-0.3.0.json")).unwrap();
+            serde_json::from_str(include_str!("command_handler/ssh/bash-0.4.0.json")).unwrap();
         let parse = |args: &[&str]| {
             golem_schema::tool::argv::parse(
                 &tool,

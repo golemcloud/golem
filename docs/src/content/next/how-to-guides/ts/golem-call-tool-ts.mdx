@@ -8,15 +8,24 @@ add it to the consumer's `dependencies.tools`, and configure its runtime binding
 bridge selection. Wire the generated package into the consumer. Do not copy the
 existing tool's schema into `toolDefinition`.
 
-For the built-in `bash` release `0.2.1`, call from an agent method:
+For the built-in `bash` release `0.4.0`, call from an agent method:
 
 ```typescript
 import { BashClient } from 'bash-tool-guest-client';
 
-const result = await BashClient.newClient().run("printf 'hello\\n'", '', 600);
-if (result.exitCode !== 0) throw new Error(result.stderr);
-return result.stdout;
+const run = BashClient.newClient().run("printf 'hello\\n'", '', 600);
+const { result, stdout, stderr } = await run.collect();
+if (result.status === 'rejected') throw result.reason;
+if (stdout.status === 'rejected') throw stdout.reason;
+if (stderr.status === 'rejected') throw stderr.reason;
+const text = (bytes?: Uint8Array) => new TextDecoder().decode(bytes);
+if (result.value.exitCode !== 0) throw new Error(text(stderr.value));
+return text(stdout.value);
 ```
+
+Bash streams the script's stdout and stderr while it runs; its result holds only
+`exitCode` and `cwd`. Read `run.stdout` and `run.stderr` yourself to see output
+as it arrives.
 
 CLI-generated methods take positional arguments, not the object used by
 definition-owned clients below. Non-streaming methods return a Promise of the

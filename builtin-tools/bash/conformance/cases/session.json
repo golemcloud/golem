@@ -1,0 +1,186 @@
+{
+  "tier": "pr",
+  "description": "Interactive session cases: each script is the input of the tool's `session`, compared with `bash --norc --noediting -i` reading the same input with empty PS1 and PS2.\n\n`bash -i` reads its piped input ahead of the command it runs, so no case may read the session's input from a command (`read`, `cat` without a file); the bash-shell crate tests cover that, the prompt, `test -t` and history.",
+  "cases": [
+    {
+      "name": "session: directory, variables, functions, aliases and options carry from one line to the next",
+      "script": "cd /tmp\nexport N=5\nf() { echo \"f$N\"; }\nalias g='echo g'\nshopt -s nullglob\nx=1\nf; g; pwd; echo $x; env | grep '^N='; echo /tmp/none*; shopt -q nullglob && echo on\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a command continues over several lines",
+      "script": "for i in 1 2; do\necho $i\ndone\nif true\nthen echo yes\nfi\necho 'a\nb'\necho one \\\ntwo\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: only an unescaped backslash outside a comment continues a line",
+      "script": "echo esc \\\\\necho c # x \\\necho d\necho odd \\\\\\\ne\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a here-document reads the lines that follow it",
+      "script": "cat <<EOF\nline $((1 + 1))\nEOF\necho after\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: comments and blank lines run nothing",
+      "script": "echo a # not shown\n\n# only a comment\n   \necho b\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: an error ends its command, not the session",
+      "script": "echo ${y:?unset}; echo skipped\necho after $?\nnosuch-command\necho status $?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a syntax error ends its line, not the session",
+      "script": "echo )\necho after $?\nif then\necho again\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: exit ends it with its status and runs the EXIT trap",
+      "script": "trap 'echo bye' EXIT\n(exit 4); echo \"sub $?\"\nexit 3\necho never\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a child shell, a subshell and a substitution exit without writing exit",
+      "script": "bash -c 'exit 3'; echo \"child $?\"\nsh -c 'exit 4'; echo \"sh $?\"\n(exit 5); echo \"subshell $?\"\nx=$(exit 6); echo \"substitution $?\"\necho \"$(bash -c 'exit 7'; echo nested $?)\"\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: the end of the input ends it with the last status",
+      "script": "echo last\nfalse\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: set -e ends it at the first failure",
+      "script": "set -e\necho before\nfalse\necho never\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: exec ends it",
+      "script": "echo before\nexec true\necho never\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a function's return and a loop's break stay inside the line",
+      "script": "f() { return 3; echo no; }\nf; echo $?\nfor i in 1 2 3; do [ $i = 2 ] && break; echo $i; done\necho done\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a failed exec ends its command, not the session",
+      "script": "exec nosuch-cmd\necho alive $?\nexec nosuch-cmd; echo same $?\nexec /tmp\necho dir $?\nshopt execfail\n( exec nosuch-cmd; echo no ); echo sub $?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: exec redirections stay from one line to the next",
+      "script": "exec 3>/tmp/s.log\necho hi >&3\nexec 3>&-\ncat /tmp/s.log\nexec 4>&1 >/tmp/o\necho into\nexec 1>&4 4>&-\ncat /tmp/o\nexec 4>&1 1>&-\necho lost\nexec 1>&4 4>&-\necho back\nexec 5</tmp/s.log\nread -r l <&5; echo \"read $l\"\nexec 6>&2 2>&1\nls /nosuch\nexec 2>&6 6>&-\necho restored >&2\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a fatal error in a function ends the rest of its line",
+      "script": "f() { echo ${q:?m}; }\nf; echo same\necho next $?\nfor i in 1 2; do echo $i ${q:?loop}; done; echo after-loop\necho status $?\n( echo ${q:?sub}; echo in-sub ); echo sub $?\ng() { echo \"${BASH_SOURCE[0]} $FUNCNAME\"; }; g\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a diagnostic names the shell, also in a function or a sourced file",
+      "script": "printf 'echo ${q:?s}\\necho in-src\\ncd /nosuch\\n' > /tmp/src.sh\n. /tmp/src.sh; echo after-src $?\nh() { cd /nosuch; echo in-h; }; h; echo after-h\nk() { local -i n; n='1 +'; }; k; echo after-k $?\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    },
+    {
+      "name": "session: a fatal error in a function leaves no loop or local option behind",
+      "script": "f() { echo ${q:?m}; }\nfor i in 1; do f; done; echo no\nbreak; echo b $?\ng() { local -; set -u; echo ${q:?m}; }; g\n[[ $- == *u* ]] && echo u-on || echo u-off\nwhile true; do f; done; echo no2\necho end\n",
+      "tags": [
+        "state.session"
+      ],
+      "options": {
+        "session": true
+      }
+    }
+  ]
+}
