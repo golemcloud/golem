@@ -73,7 +73,10 @@ impl Diffable for PluginInstallation {
 pub struct PluginInstallationDiff {
     /// A different grant, or a different processor component.
     pub source_changed: bool,
-    /// The same grant or processor component, with another build of the processor Wasm.
+    /// The version of the installation differs. For a grant, it is the version of the plugin. For
+    /// a processor component, it is the hash of the whole component revision, so a change of the
+    /// Wasm, the environment, the files, the configuration or the permissions sets it. It is
+    /// independent of `source_changed`: both are set when the source and the version differ.
     pub version_changed: bool,
     pub priority_changed: bool,
     pub parameters_changed: bool,

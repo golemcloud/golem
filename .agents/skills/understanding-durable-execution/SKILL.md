@@ -4183,8 +4183,9 @@ checks the policy before appending its `Start`. P3 imports that await before the
 (`reserve_invocation_id_before_await`). Test:
 `tests/scope_cards.rs::denied_filesystem_imports_are_recorded_and_replayed_after_restart`.
 
-RDBMS connection query-stream and transaction query, execute and query-stream authorize through
-`start_with_options_and_authorize`, after replay and protocol readiness resolve but before `Start`.
+RDBMS operations authorize through the `permission_check` of `start_access_with_options`
+(`rdbms/access.rs`); the SQL targets are computed outside the Store, and the denial is recorded on
+the `Start` with the `RDBMS permission denied` wording.
 Their denial builders record the same query-execution failure for all database engines.
 SQL authorization analyzes the statement first and checks every extracted table target. A denied
 table check never falls back. Only unsupported analysis checks the explicit `rdbms` verb
@@ -4560,6 +4561,18 @@ threads, so a second connection of the same Store gets `SQLITE_BUSY` at once.
   (`SnapshotBoundaryBlocker::HeldFileLock`).
 
 Tests: `tool_streaming::file_locks`, and the units in `worker::file_locks`.
+
+### RDBMS concurrency
+
+Every `golem:rdbms` function except the `get` methods of `lazy-db-value` and
+`lazy-db-column-type` is an `async func`, implemented as an
+accessor import using the shared durable async helpers (`durable_host/rdbms/access.rs`, `ops.rs`).
+
+- **Overlap.** Pool calls on one connection handle may overlap. There is no issue-order guarantee for overlapping operations and no host FIFO. The adapters' existing locks serialize transaction connection and cursor access. Resource identity checks remain in place.
+- **Dispatch and cancellation.** Dispatched database work remains Store-owned through its `End`, even if the guest discards the future. Cancellation before dispatch uses the shared helpers. Cancellation does not promise to withdraw driver-blocked SQL after dispatch, and one operation does not persist another operation's cancellation before its own effect.
+- **Streams.** PostgreSQL and MySQL transaction cursors retain the physical SQLx connection until exhaustion or drop. Their existing cursor mutex and `OnceCell` remain. Read or drop such a stream before awaiting another statement on that transaction from the same task. On Ignite, another statement may run between `get-next` calls. Connection-level streams do not block other pool calls on the connection handle.
+- **Transaction terminals.** A sticky closer selection before the first await gives one commit, rollback or drop operation protocol ownership. Duplicate terminal calls receive a typed refusal after selection. SQLx closes application statement admission under its existing connection lock during precommit or pre-rollback preparation; native finalization is still permitted. No application statement runs after closure. There is no active-operation counter or child-`End` drain: a transaction terminal may record before an already-executed child statement's `End`. Replay resolves each call by its own `Start`.
+- **Recovery.** Resource-loss handling and transaction protocol/status recovery are unchanged. Removing host ordering does not reopen lost streams or transactions or repeat completed effects.
 
 ## Streaming invocations
 

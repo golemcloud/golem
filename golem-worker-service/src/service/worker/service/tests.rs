@@ -26,8 +26,8 @@ use super::{
 };
 use crate::api::agents::{
     AgentInvocationMode, AgentInvocationRequest, AgentKeyRequest, CreateAgentRequest,
-    NativeToolDescribeRequest, NativeToolInvocationMode, NativeToolInvocationRequest,
-    NativeToolResult,
+    NativeToolDefinition, NativeToolDescribeRequest, NativeToolInvocationMode,
+    NativeToolInvocationRequest, NativeToolResult,
 };
 use crate::service::agent_resolution_cache::AgentResolutionCache;
 use crate::service::agent_types::AgentTypeResolver;
@@ -7724,6 +7724,197 @@ mod audit {
         );
     }
 
+    #[test]
+    async fn a_simulated_crash_writes_one_record_of_its_own_operation() {
+        let sink = TestAuditSink::keeping();
+        let mut harness = RestHarness::new(AgentMode::Durable);
+        harness.worker_service.audit = audit_into(sink.clone());
+        harness
+            .worker_client
+            .set_metadata_component_revision(ComponentRevision::INITIAL);
+        let agent_id = harness.keyed_agent_id();
+        // Today's check of a simulated crash is the interrupt check.
+        let auth_ctx = auth_ctx_with_permissions(vec![agent_target(
+            &agent_id,
+            AgentVerb::Interrupt,
+            AgentResourcePattern::Empty,
+        )]);
+
+        harness
+            .worker_service
+            .interrupt(
+                &harness.owned(&agent_id),
+                true,
+                None,
+                auth_ctx,
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+
+        let records = sink.records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].operation, CatalogOperation::SimulateCrash.name());
+        assert_eq!(records[0].parts[0].verb, "simulate-crash");
+        assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+    }
+
+    /// May view every agent, which today's check of a tool description asks.
+    fn agent_viewer() -> AuthCtx {
+        auth_ctx_with_permissions(vec![PermissionTarget::Agent(ClassPermissionTarget {
+            owner: AgentOwnerPattern::AnyAgents,
+            verb: Some(AgentVerb::View),
+            resource: AgentResourcePattern::Any,
+        })])
+    }
+
+    async fn describe_weather(
+        harness: &RestHarness,
+        agent_id: Option<AgentId>,
+        component_id: Option<ComponentId>,
+        auth: AuthCtx,
+    ) -> WorkerResult<NativeToolDefinition> {
+        describe_tool(harness, "weather", agent_id, component_id, auth).await
+    }
+
+    async fn describe_tool(
+        harness: &RestHarness,
+        tool_name: &str,
+        agent_id: Option<AgentId>,
+        component_id: Option<ComponentId>,
+        auth: AuthCtx,
+    ) -> WorkerResult<NativeToolDefinition> {
+        harness
+            .worker_service
+            .describe_tool_rest(
+                harness.environment_id,
+                NativeToolDescribeRequest {
+                    agent_id,
+                    component_id,
+                    tool_name: tool_name.into(),
+                },
+                auth,
+                Surface::Rest,
+            )
+            .await
+    }
+
+    #[test]
+    async fn a_description_of_a_component_tool_writes_one_record_of_view_tool() {
+        let sink = TestAuditSink::keeping();
+        let (mut harness, _) = tool_description_harness().await;
+        harness.worker_service.audit = audit_into(sink.clone());
+        let component_id = Some(harness.component_id);
+
+        describe_weather(&harness, None, component_id, agent_viewer())
+            .await
+            .unwrap();
+        let denied = describe_weather(
+            &harness,
+            None,
+            component_id,
+            auth_ctx_with_permissions(Vec::new()),
+        )
+        .await
+        .unwrap_err();
+
+        // The denial keeps today's error.
+        assert!(
+            matches!(
+                denied,
+                WorkerServiceError::AuthError(AuthServiceError::Unauthorized(
+                    AuthorizationError::PermissionNotAllowed(_)
+                ))
+            ),
+            "{denied:?}"
+        );
+        let records = sink.records();
+        assert_eq!(records.len(), 2, "{records:?}");
+        for record in &records {
+            assert_eq!(record.operation, CatalogOperation::ViewTool.name());
+            assert_eq!(record.parts.len(), 1);
+            assert_eq!(record.parts[0].target.kind, "tool");
+            assert_eq!(record.parts[0].target.id, "weather");
+            assert_eq!(record.target_environment_id(), Some(harness.environment_id));
+        }
+        assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+        assert!(records[1].outcome != AuditOutcome::Allowed);
+    }
+
+    #[test]
+    async fn a_description_of_a_component_tool_whose_record_cannot_be_written_describes_nothing() {
+        let (mut harness, components) = tool_description_harness().await;
+        harness.worker_service.audit = audit_into(TestAuditSink::failing());
+
+        let error = describe_weather(&harness, None, Some(harness.component_id), agent_viewer())
+            .await
+            .unwrap_err();
+
+        assert!(is_audit_unavailable(&error), "{error:?}");
+        assert!(components.tool_queries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    async fn a_description_of_a_hosted_tool_writes_one_record_of_view_hosted_tool() {
+        let sink = TestAuditSink::keeping();
+        let (mut harness, _) = tool_description_harness().await;
+        harness.worker_service.audit = audit_into(sink.clone());
+        harness
+            .worker_client
+            .set_metadata_component_revision(ComponentRevision::INITIAL);
+        let agent_id = harness.keyed_agent_id();
+
+        describe_weather(&harness, Some(agent_id), None, agent_viewer())
+            .await
+            .unwrap();
+
+        let records = sink.records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        let record = &records[0];
+        assert_eq!(record.operation, CatalogOperation::ViewHostedTool.name());
+        assert_eq!(record.outcome, AuditOutcome::Allowed);
+        let targets = record
+            .parts
+            .iter()
+            .map(|part| (part.target.kind.as_str(), part.target.id.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            targets,
+            [
+                ("agent", agent_id.as_uuid().to_string()),
+                ("tool", "weather".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    async fn a_description_of_a_malformed_tool_name_is_refused_before_any_check() {
+        let sink = TestAuditSink::keeping();
+        let (mut harness, components) = tool_description_harness().await;
+        harness.worker_service.audit = audit_into(sink.clone());
+        harness
+            .worker_client
+            .set_metadata_component_revision(ComponentRevision::INITIAL);
+        let agent_id = harness.keyed_agent_id();
+
+        for (agent_id, component_id) in [(None, Some(harness.component_id)), (Some(agent_id), None)]
+        {
+            for auth in [agent_viewer(), auth_ctx_with_permissions(Vec::new())] {
+                let error = describe_tool(&harness, "Not_Kebab", agent_id, component_id, auth)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(error, WorkerServiceError::TypeChecker(_)),
+                    "{agent_id:?} {component_id:?}: {error:?}"
+                );
+            }
+        }
+
+        let records = sink.records();
+        assert!(records.is_empty(), "{records:?}");
+        assert!(components.tool_queries.lock().unwrap().is_empty());
+    }
+
     fn is_type_not_found(error: &WorkerServiceError) -> bool {
         matches!(
             error,
@@ -7921,6 +8112,31 @@ mod audit {
         assert_eq!(records[0].operation, CatalogOperation::ListAgents.name());
         assert_eq!(records[0].surface, "rest");
         assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+    }
+
+    #[test]
+    async fn a_listing_whose_record_cannot_be_written_fails_as_audit_unavailable() {
+        let mut harness = RestHarness::new(AgentMode::Durable);
+        harness.worker_service.audit = audit_into(TestAuditSink::failing());
+
+        let error = harness
+            .worker_service
+            .find_metadata(
+                harness.environment_id,
+                &harness.agent_type_name,
+                None,
+                None,
+                ScanCursor::default(),
+                10,
+                false,
+                None,
+                scoped_invocation_auth(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(is_audit_unavailable(&error), "{error:?}");
     }
 
     #[test]
@@ -8141,6 +8357,126 @@ mod audit {
     }
 
     #[test]
+    async fn a_listing_of_a_type_with_two_registrations_writes_one_record() {
+        let sink = TestAuditSink::keeping();
+        let (harness, sees_current) = harness_with_a_hidden_older_registration(sink.clone()).await;
+        let older = harness
+            .worker_service
+            .component_service
+            .get_revision(
+                ComponentId(Uuid::from_u128(0x01d)),
+                harness.component_revision,
+            )
+            .await
+            .unwrap();
+        let current = harness
+            .worker_service
+            .component_service
+            .get_revision(harness.component_id, harness.component_revision)
+            .await
+            .unwrap();
+        // One card for each registration, so that the record names the cards that allow it.
+        let (card_of_current, card_of_older) = (CardId::new(), CardId::new());
+        let with_cards = |cards: Vec<(CardId, PermissionTarget)>| {
+            let (source_card_ids, lower) = cards
+                .into_iter()
+                .map(|(card_id, check)| {
+                    (
+                        card_id,
+                        GrantSurface {
+                            positive: vec![check],
+                            negative: Vec::new(),
+                        },
+                    )
+                })
+                .unzip();
+            AuthCtx::agent_with_effective_surface(
+                AccountId::new(),
+                AccountEmail::new("caller@golem"),
+                EffectiveSurface {
+                    source_card_ids,
+                    lower,
+                    upper: Vec::new(),
+                },
+            )
+        };
+        let current_check = super::super::agent_type_check(&current, &harness.agent_type_name);
+        let older_check = super::super::agent_type_check(&older, &harness.agent_type_name);
+        let sees_older = with_cards(vec![(card_of_older, older_check.clone())]);
+        let sees_both = with_cards(vec![
+            (card_of_current, current_check),
+            (card_of_older, older_check),
+        ]);
+        let sees_none = auth_ctx_with_permissions(Vec::new());
+
+        for (caller, auth, allowed, grantors) in [
+            (
+                "a caller that sees the current registration",
+                sees_current,
+                true,
+                vec![],
+            ),
+            (
+                "a caller that sees the older registration",
+                sees_older,
+                true,
+                vec![card_of_older],
+            ),
+            (
+                "a caller that sees both registrations",
+                sees_both,
+                true,
+                vec![card_of_current, card_of_older],
+            ),
+            (
+                "a caller that sees no registration",
+                sees_none,
+                false,
+                vec![],
+            ),
+        ] {
+            let before = sink.records().len();
+            let listed = harness
+                .worker_service
+                .find_metadata(
+                    harness.environment_id,
+                    &harness.agent_type_name,
+                    None,
+                    None,
+                    ScanCursor::default(),
+                    10,
+                    false,
+                    None,
+                    auth,
+                    Surface::Rest,
+                )
+                .await;
+
+            assert_eq!(listed.is_ok(), allowed, "{caller}: {listed:?}");
+            let records = sink.records().split_off(before);
+            assert_eq!(records.len(), 1, "{caller}: {records:?}");
+            assert_eq!(records[0].operation, CatalogOperation::ListAgents.name());
+            assert_eq!(
+                records[0].outcome == AuditOutcome::Allowed,
+                allowed,
+                "{caller}: {records:?}"
+            );
+            // The record names every card that allows a registration that the listing
+            // scans.
+            let named = records[0]
+                .grantors
+                .iter()
+                .map(|grantor| grantor.card_id)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                named,
+                grantors.into_iter().collect::<BTreeSet<_>>(),
+                "{caller}"
+            );
+        }
+    }
+
+    #[test]
     async fn an_invoke_by_agent_id_writes_no_denial_for_another_registration_of_its_type() {
         let sink = TestAuditSink::keeping();
         let (harness, auth) = harness_with_a_hidden_older_registration(sink.clone()).await;
@@ -8252,7 +8588,7 @@ fn call_site_accesses() -> Vec<(&'static str, super::AgentAccess)> {
         ),
         (
             "describe a tool of an agent",
-            agent(Op::ViewAgent, AgentVerb::View, R::Any),
+            AgentAccess::hosted_tool(ToolName::try_from("weather").unwrap()),
         ),
         (
             "delete",
@@ -8261,6 +8597,10 @@ fn call_site_accesses() -> Vec<(&'static str, super::AgentAccess)> {
         (
             "interrupt",
             agent(Op::InterruptAgent, AgentVerb::Interrupt, R::Empty),
+        ),
+        (
+            "simulate a crash",
+            agent(Op::SimulateCrash, AgentVerb::Interrupt, R::Empty),
         ),
         (
             "resume",
@@ -8383,9 +8723,13 @@ fn assert_checks_belong_to_parts(
     for (part, part_checks) in parts.iter().zip(checks) {
         let PartChecks::Checks(part_checks) = part_checks else {
             assert!(
-                operation.name() == CatalogOperation::HostedExec
-                    && part.verb == Verb::Tool(ToolVerb::Invoke),
-                "{site}: only the tool part of a hosted exec is not checked today"
+                matches!(
+                    (operation.name(), part.verb),
+                    (CatalogOperation::HostedExec, Verb::Tool(ToolVerb::Invoke))
+                        | (CatalogOperation::ViewHostedTool, Verb::Tool(ToolVerb::View))
+                ),
+                "{site}: only the tool part of a hosted exec or a hosted tool's description \
+                 is not checked today"
             );
             continue;
         };

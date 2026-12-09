@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::context::{TestContext, echoed_config};
+use super::context::{TestContext, default_secrets, echoed_config};
 use crate::Tracing;
 use golem_client::Error;
 use golem_client::api::RegistryServiceDeployEnvironmentError;
@@ -121,7 +121,9 @@ async fn deployment_rejects_missing_required_rpc_callee_config(
         .await?;
 
     let plan = test.plan().await?;
-    let result = test.deploy(&deployment_from_plan(&plan, "0.0.1")).await;
+    let mut deployment = deployment_from_plan(&plan, "0.0.1");
+    deployment.agent_secret_defaults = default_secrets(ctx, json!("fixture"));
+    let result = test.deploy(&deployment).await;
     assert_api_error(&result, 400, error_code::deployment_validation::FAILED);
     let Err(Error::Item(RegistryServiceDeployEnvironmentError::Error400(body))) = result else {
         unreachable!("assert_api_error checked the deployment error");

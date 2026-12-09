@@ -14,6 +14,7 @@
 
 mod agent_config;
 mod api;
+mod audit_staging;
 mod capabilities;
 mod custom_api;
 mod environment_probe;

@@ -91,13 +91,7 @@ pub fn fixture_agent_secret_defaults(wasm_name: &str) -> Vec<DeploymentAgentSecr
     use serde_json::json;
 
     let defaults = match wasm_name {
-        "golem_it_agent_sdk_rust_release" => vec![
-            ("secret", json!("fixture")),
-            ("complex_secret", json!({"foo": "fixture", "bar": 1})),
-            ("nested.nested_secret", json!(42)),
-            ("secret_path", json!("fixture")),
-        ],
-        "golem_it_agent_sdk_ts" => vec![
+        "golem_it_agent_sdk_rust_release" | "golem_it_agent_sdk_ts" => vec![
             ("secret", json!("fixture")),
             ("complexSecret", json!({"foo": "fixture", "bar": 1})),
             ("nested.nestedSecret", json!(42)),
@@ -106,9 +100,10 @@ pub fn fixture_agent_secret_defaults(wasm_name: &str) -> Vec<DeploymentAgentSecr
         "golem_it_tool_streaming_rust_caller_release" => {
             vec![
                 ("secret", json!("fixture")),
-                ("tool_secret", json!("fixture")),
+                ("toolSecret", json!("fixture")),
             ]
         }
+        "it_agent_update_v2_release" => vec![("probe", json!(null))],
         "golem_it_external_durable_streams_release" => vec![("bearer", json!("fixture"))],
         _ => Vec::new(),
     };
@@ -586,7 +581,12 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
             .await?;
 
         if self.auto_deploy_enabled {
-            self.deploy_environment(component.environment_id).await?;
+            self.deploy_environment_with(component.environment_id, |deployment| {
+                deployment.agent_secret_defaults = wasm_name
+                    .map(fixture_agent_secret_defaults)
+                    .unwrap_or_default();
+            })
+            .await?;
         }
 
         Ok(component)

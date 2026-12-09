@@ -59,10 +59,11 @@ use golem_common::model::agent::{
 };
 use golem_common::model::application::ApplicationName;
 use golem_common::model::authority::{
-    AgentTarget as DecisionAgentTarget, AuthorizationRequest, CatalogOperation, DesignatedKind,
-    EntityIdText, EnvironmentTarget, Grantors, InvocationOwner as DecisionInvocationOwner,
-    InvocationTarget, Operation, OperationShapeError, PromiseOwner, PromiseTarget, Resource,
-    Target as DecisionTarget, ToolTarget,
+    AgentTarget as DecisionAgentTarget, AgentVerb as DecisionAgentVerb, AuthorizationRequest,
+    CatalogOperation, DesignatedKind, EntityIdText, EnvironmentTarget, Grantors,
+    InvocationOwner as DecisionInvocationOwner, InvocationTarget, Operation, OperationPart,
+    OperationShapeError, PromiseOwner, PromiseTarget, Resource, Target as DecisionTarget,
+    ToolTarget, ToolVerb as DecisionToolVerb,
 };
 use golem_common::model::caller::{Caller, ClaimVisibility};
 use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
@@ -461,27 +462,23 @@ fn list_agents(component: &Component) -> WorkerResult<Operation> {
     .map_err(|error| WorkerServiceError::Internal(error.to_string()))
 }
 
-/// Authorizes a request to every agent of a component, such as describing its baseline tools.
-fn authorize_component_agents(
-    auth_ctx: &AuthCtx,
+/// Today's check of a request to every agent of a component, such as describing its baseline
+/// tools.
+fn component_agents_check(
     component: &Component,
     verb: AgentVerb,
     resource: AgentResourcePattern,
-) -> WorkerResult<()> {
-    auth_ctx
-        .authorize_permission(&PermissionTarget::Agent(ClassPermissionTarget {
-            owner: AgentOwnerPattern::ComponentAgents {
-                account: component.account_email.clone(),
-                application: component.application_name.clone(),
-                environment: component.environment_name.clone(),
-                component: component.component_name.clone(),
-            },
-            verb: Some(verb),
-            resource,
-        }))
-        .map_err(AuthServiceError::Unauthorized)?;
-
-    Ok(())
+) -> PermissionTarget {
+    PermissionTarget::Agent(ClassPermissionTarget {
+        owner: AgentOwnerPattern::ComponentAgents {
+            account: component.account_email.clone(),
+            application: component.application_name.clone(),
+            environment: component.environment_name.clone(),
+            component: component.component_name.clone(),
+        },
+        verb: Some(verb),
+        resource,
+    })
 }
 
 /// An agent operation as the decision request names it, with the card checks that today's code
@@ -514,6 +511,9 @@ enum AccessTarget {
         tool: ToolName,
         command: String,
     },
+    /// The tool part of the description of a tool bound to the agent. It has no card check
+    /// today.
+    HostedTool(ToolName),
     /// No decision yet; see `AgentAccess::unclassified`.
     Unclassified,
 }
@@ -717,6 +717,19 @@ impl AgentAccess {
         }
     }
 
+    /// The description of a tool bound to the agent: `agent : view` on the agent, which today's
+    /// `view : *` answers, and `tool : view`, which today's REST path does not check.
+    fn hosted_tool(tool: ToolName) -> Self {
+        Self {
+            other: AccessTarget::HostedTool(tool),
+            ..Self::agent(
+                CatalogOperation::ViewHostedTool,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )
+        }
+    }
+
     /// The error of a denial of this access on `agent_id`. Its target is the target that the
     /// request names, so that REST answers as for a missing target of that kind: a promise, an
     /// invocation, or else the agent (5.3 Rule 21, D27).
@@ -729,9 +742,10 @@ impl AgentAccess {
                 DesignatedKind::Invocation,
                 OwnedInvocationId::new(owner.clone().unwrap_or_else(|| agent_id.into()), *id),
             ),
-            AccessTarget::Agent | AccessTarget::HostedExec { .. } | AccessTarget::Unclassified => {
-                UnknownId::new(DesignatedKind::Agent, agent_id)
-            }
+            AccessTarget::Agent
+            | AccessTarget::HostedExec { .. }
+            | AccessTarget::HostedTool(_)
+            | AccessTarget::Unclassified => UnknownId::new(DesignatedKind::Agent, agent_id),
         };
         WorkerServiceError::AgentAccessDenied { agent_id, target }
     }
@@ -789,6 +803,30 @@ impl AgentAccess {
                         vec![exec_check(owner.clone())].into(),
                         PartChecks::NotCheckedToday,
                     ],
+                ))
+            }
+            AccessTarget::HostedTool(tool) => {
+                let tool = ToolTarget {
+                    environment_id: agent.environment_id,
+                    tool_name: tool.clone(),
+                };
+                Ok((
+                    Operation::new(
+                        CatalogOperation::ViewHostedTool,
+                        vec![
+                            OperationPart::new(
+                                DecisionAgentVerb::View,
+                                Resource::None,
+                                DecisionTarget::Agent(agent),
+                            ),
+                            OperationPart::new(
+                                DecisionToolVerb::View,
+                                Resource::None,
+                                DecisionTarget::Tool(tool),
+                            ),
+                        ],
+                    )?,
+                    vec![checks.into(), PartChecks::NotCheckedToday],
                 ))
             }
         }
@@ -935,8 +973,8 @@ impl ManagedAgent {
 /// Why a request asks whether its caller may see the agents of a type.
 #[derive(Clone, Copy, Debug)]
 enum TypeQuestion {
-    /// The request lists agents. The listing decides itself, so its decision has its audit
-    /// record, allowed or denied.
+    /// The request lists agents. The listing makes one decision of its own, whatever the number
+    /// of registrations of the type, so it has one audit record, allowed or denied.
     Listing(Surface),
     /// A lookup before another operation, which decides and records itself. The lookup writes
     /// nothing; its caller records the refusal that answers the request, and only that one.
@@ -1051,13 +1089,13 @@ impl WorkerService {
     }
 
     /// Whether the caller may list the agents of `agent_type`, which `component` implements, as
-    /// today's type-wide `agent : view` check answers. A listing asks it before it scans.
+    /// today's type-wide `agent : view` check answers. It writes no record: a listing and a
+    /// lookup ask it for each registration of the type, and record their own answer.
     async fn may_list_agent_type(
         &self,
         auth: &AuthCtx,
         component: &Component,
         agent_type: &AgentTypeName,
-        question: TypeQuestion,
     ) -> WorkerResult<bool> {
         if auth.is_system() {
             return Ok(true);
@@ -1065,34 +1103,49 @@ impl WorkerService {
         let Ok(operation) = list_agents(component) else {
             return Ok(false);
         };
-        let check = agent_type_check(component, agent_type);
-        match question {
-            TypeQuestion::Listing(surface) => {
-                match self
-                    .decide_with(
-                        &self.audit,
-                        auth,
-                        self.entry_request(auth, operation),
-                        vec![vec![check].into()],
-                        surface,
-                    )
-                    .await
-                {
-                    Ok(_) => Ok(true),
-                    Err(error @ AuthorizationError::AuditUnavailable(_)) => Err(error.into()),
-                    Err(_) => Ok(false),
-                }
-            }
-            TypeQuestion::Lookup(_) => {
-                let authorizer = CompatibilityAuthorizer::new(auth, Vec::new())
-                    .with_type_checks([(agent_type.clone(), vec![check])]);
-                let request = self.entry_request(auth, operation);
-                Ok(authorizer
-                    .scope(&request)
-                    .await
-                    .agent_types
-                    .contains(agent_type))
-            }
+        let authorizer = CompatibilityAuthorizer::new(auth, Vec::new()).with_type_checks([(
+            agent_type.clone(),
+            vec![agent_type_check(component, agent_type)],
+        )]);
+        let request = self.entry_request(auth, operation);
+        Ok(authorizer
+            .scope(&request)
+            .await
+            .agent_types
+            .contains(agent_type))
+    }
+
+    /// Decides the listing of the agents of `agent_type` in the components that implement it,
+    /// with the type-wide check of each of them and its audit record. A listing makes this one
+    /// decision, whatever the number of registrations of the type, so its record names every card
+    /// that allows a registration that the listing scans.
+    async fn decide_type_listing(
+        &self,
+        auth: &AuthCtx,
+        components: &[&Component],
+        agent_type: &AgentTypeName,
+        surface: Surface,
+    ) -> WorkerResult<bool> {
+        let Some(Ok(operation)) = components.first().map(|component| list_agents(component)) else {
+            return Ok(false);
+        };
+        let checks = components
+            .iter()
+            .map(|component| agent_type_check(component, agent_type))
+            .collect::<Vec<_>>();
+        match self
+            .decide_with(
+                &self.audit,
+                auth,
+                self.entry_request(auth, operation),
+                vec![checks.into()],
+                surface,
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error @ AuthorizationError::AuditUnavailable(_)) => Err(error.into()),
+            Err(_) => Ok(false),
         }
     }
 
@@ -1533,12 +1586,7 @@ impl WorkerService {
             return Err(not_found());
         }
         if !self
-            .may_list_agent_type(
-                auth_ctx,
-                &component,
-                agent_type_name,
-                TypeQuestion::Lookup(surface),
-            )
+            .may_list_agent_type(auth_ctx, &component, agent_type_name)
             .await?
         {
             self.record_type_refusal(auth_ctx, &component, agent_type_name, surface)
@@ -1550,8 +1598,9 @@ impl WorkerService {
 
     /// Authorizes the retained namespace before scanning agents, without requiring its
     /// current implementer. Every returned agent still needs its recorded owner's permission.
-    /// A lookup that the caller may make on no registration is not found, and its first refusal
-    /// is the answer that gets a record.
+    /// A listing makes one decision, on every registration that the caller may see, else on the
+    /// first registration. A lookup that the caller may make on no registration is not found,
+    /// and its first refusal is the answer that gets a record.
     async fn retained_agent_types(
         &self,
         environment_id: EnvironmentId,
@@ -1559,31 +1608,52 @@ impl WorkerService {
         auth: &AuthCtx,
         question: TypeQuestion,
     ) -> WorkerResult<Vec<(RegisteredAgentType, Component)>> {
+        let not_found =
+            || RegistryServiceError::NotFound(format!("Agent type {name} not found")).into();
         let (allowed, refused) = self
-            .split_retained_agent_types(environment_id, name, auth, question)
+            .split_retained_agent_types(environment_id, name, auth)
             .await?;
-        if allowed.is_empty() {
-            if let (TypeQuestion::Lookup(surface), Some((_, component))) =
-                (question, refused.first())
-            {
-                self.record_type_refusal(auth, component, name, surface)
-                    .await;
+        match question {
+            TypeQuestion::Listing(surface) => {
+                let decided = if allowed.is_empty() {
+                    &refused[..refused.len().min(1)]
+                } else {
+                    &allowed[..]
+                };
+                let components = decided
+                    .iter()
+                    .map(|(_, component)| component)
+                    .collect::<Vec<_>>();
+                if !components.is_empty()
+                    && !self
+                        .decide_type_listing(auth, &components, name, surface)
+                        .await?
+                {
+                    return Err(not_found());
+                }
             }
-            return Err(
-                RegistryServiceError::NotFound(format!("Agent type {name} not found")).into(),
-            );
+            TypeQuestion::Lookup(surface) => {
+                if allowed.is_empty()
+                    && let Some((_, component)) = refused.first()
+                {
+                    self.record_type_refusal(auth, component, name, surface)
+                        .await;
+                }
+            }
+        }
+        if allowed.is_empty() {
+            return Err(not_found());
         }
         Ok(allowed)
     }
 
     /// The retained registrations of the type that the caller may see, and the ones it may not
-    /// see. A lookup records no refusal here: its caller records the one that answers it.
+    /// see. It records nothing: its caller records the decision that answers the request.
     async fn split_retained_agent_types(
         &self,
         environment_id: EnvironmentId,
         name: &AgentTypeName,
         auth: &AuthCtx,
-        question: TypeQuestion,
     ) -> WorkerResult<(
         Vec<(RegisteredAgentType, Component)>,
         Vec<(RegisteredAgentType, Component)>,
@@ -1598,10 +1668,7 @@ impl WorkerService {
                     registered.implemented_by.component_revision,
                 )
                 .await?;
-            if self
-                .may_list_agent_type(auth, &component, name, question)
-                .await?
-            {
+            if self.may_list_agent_type(auth, &component, name).await? {
                 allowed.push((registered, component));
             } else {
                 refused.push((registered, component));
@@ -1975,16 +2042,19 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<()> {
+        // An interrupt that recovers immediately is a simulated crash, which today's interrupt
+        // check allows.
+        let operation = if recover_immediately {
+            CatalogOperation::SimulateCrash
+        } else {
+            CatalogOperation::InterruptAgent
+        };
         let agent = self
             .managed_agent(
                 agent_id,
                 expected_fingerprint,
                 &auth_ctx,
-                &AgentAccess::agent(
-                    CatalogOperation::InterruptAgent,
-                    AgentVerb::Interrupt,
-                    AgentResourcePattern::Empty,
-                ),
+                &AgentAccess::agent(operation, AgentVerb::Interrupt, AgentResourcePattern::Empty),
                 surface,
             )
             .await?;
@@ -5163,6 +5233,10 @@ impl WorkerService {
         auth: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<NativeToolDefinition> {
+        // A tool name that is not valid names no tool, so the request is refused before any
+        // check, and reveals nothing.
+        let tool_name = ToolName::try_from(request.tool_name.as_str())
+            .map_err(WorkerServiceError::TypeChecker)?;
         let (component, owner) = match (request.agent_id, request.component_id) {
             (Some(agent_id), None) => {
                 self.require_agent_address(
@@ -5178,11 +5252,7 @@ impl WorkerService {
                         &OwnedAgentId::new(environment_id, &agent_id),
                         None,
                         &auth,
-                        &AgentAccess::agent(
-                            CatalogOperation::ViewAgent,
-                            AgentVerb::View,
-                            AgentResourcePattern::Any,
-                        ),
+                        &AgentAccess::hosted_tool(tool_name.clone()),
                         surface,
                     )
                     .await?;
@@ -5207,12 +5277,8 @@ impl WorkerService {
                 let component = self
                     .creating_component(environment_id, Some(component_id))
                     .await?;
-                authorize_component_agents(
-                    &auth,
-                    &component,
-                    AgentVerb::View,
-                    AgentResourcePattern::Any,
-                )?;
+                self.authorize_component_tool(&auth, &component, &tool_name, surface)
+                    .await?;
                 (
                     component,
                     ToolBindingOwner::ComponentBaseline { component_id },
@@ -5225,13 +5291,44 @@ impl WorkerService {
             }
         };
         let (definition, deployment_revision) = self
-            .effective_tool_definition(&component, &owner, &request.tool_name)
+            .effective_tool_definition(&component, &owner, tool_name.as_str())
             .await?;
         Ok(NativeToolDefinition {
             definition,
             component_revision: component.revision,
             deployment_revision,
         })
+    }
+
+    /// Decides the description of a tool of `component`'s environment by name: `tool : view` on
+    /// the tool, which today's `view : *` on every agent of the component answers.
+    async fn authorize_component_tool(
+        &self,
+        auth: &AuthCtx,
+        component: &Component,
+        tool_name: &ToolName,
+        surface: Surface,
+    ) -> WorkerResult<()> {
+        let check = component_agents_check(component, AgentVerb::View, AgentResourcePattern::Any);
+        let operation = Operation::single(
+            CatalogOperation::ViewTool,
+            Resource::None,
+            DecisionTarget::Tool(ToolTarget {
+                environment_id: component.environment_id,
+                tool_name: tool_name.clone(),
+            }),
+        )
+        .map_err(|error| WorkerServiceError::Internal(error.to_string()))?;
+        self.decide_with(
+            &self.audit,
+            auth,
+            self.entry_request(auth, operation),
+            vec![vec![check].into()],
+            surface,
+        )
+        .await
+        .map_err(AuthServiceError::Unauthorized)?;
+        Ok(())
     }
 
     /// The definition of the tool named `tool_name` as `owner` of `component` sees it, with the
@@ -5437,12 +5534,7 @@ impl WorkerService {
             match (request.agent_id, request.parameters) {
                 (Some(agent_id), None) => {
                     let (retained, refused) = self
-                        .split_retained_agent_types(
-                            environment_id,
-                            agent_type_name,
-                            &auth,
-                            TypeQuestion::Lookup(surface),
-                        )
+                        .split_retained_agent_types(environment_id, agent_type_name, &auth)
                         .await
                         .map_err(|error| match error {
                             WorkerServiceError::RegistryServiceError(

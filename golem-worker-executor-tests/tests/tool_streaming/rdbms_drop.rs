@@ -6,11 +6,13 @@ use super::*;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::OplogPayload;
+use golem_common::model::oplog::payload::types::SerializableRdbmsTransactionTerminal;
+use golem_common::model::oplog::{HostResponse, OplogPayload};
 use golem_service_base::storage::blob::{BlobStorageNamespace, NormalizedBlobPath};
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_worker_executor::services::oplog::OplogOps;
 use golem_worker_executor_test_utils::{
     BlobStorageDecorator, BlobStorageInner, WrappedBlobStorage, assert_worker_error,
 };
@@ -36,7 +38,16 @@ async fn trapped_tool_transaction_drop_survives_replay_store_disposal(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    transaction_drop_disposal(last_unique_id, deps, postgres_drop, provider, caller, false).await
+    transaction_drop_disposal(
+        last_unique_id,
+        deps,
+        postgres_drop,
+        provider,
+        caller,
+        "drop",
+        false,
+    )
+    .await
 }
 
 #[test]
@@ -49,7 +60,82 @@ async fn trapped_tool_transaction_drop_retains_terminal_read_failure_after_dispo
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    transaction_drop_disposal(last_unique_id, deps, postgres_drop, provider, caller, true).await
+    transaction_drop_disposal(
+        last_unique_id,
+        deps,
+        postgres_drop,
+        provider,
+        caller,
+        "drop",
+        true,
+    )
+    .await
+}
+
+#[test]
+#[timeout("3m")]
+async fn trapped_tool_partial_cursor_rolls_back_after_store_disposal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    postgres_drop: &DockerPostgresRdb,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    transaction_drop_disposal(
+        last_unique_id,
+        deps,
+        postgres_drop,
+        provider,
+        caller,
+        "cursor-drop",
+        false,
+    )
+    .await
+}
+
+#[test]
+#[timeout("3m")]
+async fn trapped_tool_partial_cursor_retains_selected_commit_after_store_disposal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    postgres_drop: &DockerPostgresRdb,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    transaction_drop_disposal(
+        last_unique_id,
+        deps,
+        postgres_drop,
+        provider,
+        caller,
+        "cursor-commit",
+        false,
+    )
+    .await
+}
+
+#[test]
+#[timeout("3m")]
+async fn trapped_tool_selected_commit_retains_terminal_read_failure_after_disposal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    postgres_drop: &DockerPostgresRdb,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    transaction_drop_disposal(
+        last_unique_id,
+        deps,
+        postgres_drop,
+        provider,
+        caller,
+        "cursor-commit",
+        true,
+    )
+    .await
 }
 
 async fn transaction_drop_disposal(
@@ -58,6 +144,7 @@ async fn transaction_drop_disposal(
     postgres_drop: &DockerPostgresRdb,
     provider: &PrecompiledComponent,
     caller: &PrecompiledComponent,
+    behavior: &str,
     fail_terminal_read: bool,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -75,6 +162,7 @@ async fn transaction_drop_disposal(
         configure: Some(Arc::new(|config| {
             config.oplog.max_payload_size = 0;
             config.retry.max_attempts = 0;
+            config.rdbms.query.query_batch = 2;
             config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
         })),
         ..Default::default()
@@ -120,6 +208,7 @@ async fn transaction_drop_disposal(
         &agent,
         &database,
         &terminal_read,
+        behavior,
     )
     .await?;
 
@@ -140,7 +229,15 @@ async fn transaction_drop_disposal(
         fail_terminal_read,
     )
     .await?;
-    assert_retained_history(&executor, &worker, &trapped, &database, fail_terminal_read).await?;
+    assert_retained_history(
+        &executor,
+        &worker,
+        &trapped,
+        &database,
+        behavior,
+        fail_terminal_read,
+    )
+    .await?;
     executor.delete_worker(&worker).await?;
     Ok(())
 }
@@ -212,8 +309,8 @@ impl TrappedTransaction {
     }
 }
 
-/// The tool opens a transaction, inserts a row and traps: the live Store is disposed, the
-/// transaction rolls back and both the transaction and the trapped entity settle once.
+/// The tool inserts a row and traps with its transaction and optional partial cursor retained.
+/// Store cleanup rolls back unless the guest selected Commit before trapping.
 async fn record_trapped_transaction(
     executor: &TestWorkerExecutor,
     component: &ComponentDto,
@@ -221,6 +318,7 @@ async fn record_trapped_transaction(
     agent: &ParsedAgentKey,
     database: &DropDatabase,
     terminal_read: &TerminalReadGate,
+    behavior: &str,
 ) -> anyhow::Result<TrappedTransaction> {
     let mut disposed = executor.probe_entity_store_disposal(&worker.agent_id);
     let evidence: StreamEvidence = executor
@@ -229,7 +327,10 @@ async fn record_trapped_transaction(
             agent,
             "collect",
             data_value!(
-                format!("rdbms-drop-trap:{}|{}", database.address, database.table),
+                format!(
+                    "rdbms-drop-trap:{behavior}|{}|{}",
+                    database.address, database.table
+                ),
                 Vec::<u8>::new(),
                 1u32
             ),
@@ -239,6 +340,10 @@ async fn record_trapped_transaction(
     assert!(
         evidence.completion.contains("Failed") || evidence.completion.contains("RemoteInternal"),
         "{evidence:?}"
+    );
+    assert_eq!(
+        evidence.output, b"transaction-ready",
+        "the tool reached the intended trap after preparing its transaction and cursor"
     );
     let entity = within(
         SETTLE_TIMEOUT,
@@ -268,6 +373,37 @@ async fn record_trapped_transaction(
         .expect("transaction scope");
 
     let before = executor.stored_oplog(&worker.agent_id).await;
+    let terminal_payload = before
+        .iter()
+        .find_map(|entry| match entry {
+            OplogEntry::End {
+                start_index,
+                response: Some(payload),
+                ..
+            } if *start_index == transaction => Some(payload.clone()),
+            _ => None,
+        })
+        .expect("transaction terminal");
+    let active = executor.active_agent(worker).await.expect("active caller");
+    let HostResponse::GolemRdbmsTransactionTerminal(terminal) = active
+        .execution()
+        .oplog()
+        .download_payload(terminal_payload)
+        .await
+        .map_err(anyhow::Error::msg)?
+    else {
+        panic!("expected transaction terminal");
+    };
+    match behavior {
+        "cursor-commit" => assert!(matches!(
+            terminal.outcome,
+            SerializableRdbmsTransactionTerminal::Commit(Ok(()))
+        )),
+        _ => assert!(matches!(
+            terminal.outcome,
+            SerializableRdbmsTransactionTerminal::Drop(Ok(()))
+        )),
+    }
     let terminal_path = before
         .iter()
         .find_map(|entry| match entry {
@@ -294,13 +430,24 @@ async fn record_trapped_transaction(
         transaction,
         before,
     };
-    assert_eq!(
-        trapped.terminals(&trapped.before).len(),
-        2,
-        "transaction and isolated trap each settle once"
-    );
+    for start in [trapped.transaction, trapped.entity] {
+        assert_eq!(
+            trapped
+                .before
+                .iter()
+                .filter(|entry| matches!(entry,
+                    OplogEntry::End { start_index, .. } if *start_index == start
+                ))
+                .count(),
+            1,
+            "transaction and isolated trap each settle once"
+        );
+    }
 
-    assert_eq!(database.row_count().await?, 0);
+    assert_eq!(
+        database.row_count().await?,
+        i64::from(behavior == "cursor-commit")
+    );
     assert_eq!(
         database.effects().await?,
         (1, true),
@@ -380,6 +527,7 @@ async fn assert_retained_history(
     worker: &OwnedAgentId,
     trapped: &TrappedTransaction,
     database: &DropDatabase,
+    behavior: &str,
     fail_terminal_read: bool,
 ) -> anyhow::Result<()> {
     let before = &trapped.before;
@@ -404,7 +552,10 @@ async fn assert_retained_history(
         (1, true),
         "completed replay must not execute the insert again"
     );
-    assert_eq!(database.row_count().await?, 0);
+    assert_eq!(
+        database.row_count().await?,
+        i64::from(behavior == "cursor-commit")
+    );
     Ok(())
 }
 
