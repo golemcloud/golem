@@ -441,6 +441,89 @@ async fn an_internal_interrupt_names_no_requester(
     Ok(())
 }
 
+/// A simulated crash always names its requester: without a caller it is refused before the
+/// agent is looked up, for a running, an idle and a missing agent alike.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_simulated_crash_without_a_caller_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        InterruptWorkerRequest, interrupt_worker_response,
+    };
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
+    use golem_service_base::model::auth::AuthCtx;
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let crash_without_caller = |worker_id: OwnedAgentId| {
+        let executor = executor.clone();
+        async move {
+            let response = executor
+                .client
+                .clone()
+                .interrupt_worker(InterruptWorkerRequest {
+                    agent_id: Some(worker_id.agent_id.into()),
+                    environment_id: Some(worker_id.environment_id.into()),
+                    recover_immediately: true,
+                    auth_ctx: Some(AuthCtx::System.into()),
+                    caller: None,
+                    expected_fingerprint: None,
+                })
+                .await?
+                .into_inner();
+            let Some(interrupt_worker_response::Result::Failure(failure)) = response.result else {
+                anyhow::bail!("a simulated crash without a caller was accepted: {response:?}");
+            };
+            let error = WorkerExecutorError::try_from(failure).map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                matches!(&error, WorkerExecutorError::InvalidRequest { details } if details == "caller is missing"),
+                "unexpected failure: {error:?}"
+            );
+            anyhow::Ok(())
+        }
+    };
+
+    let agent = agent_key!("Counter", "crash-without-caller-running");
+    let running = executor.start_agent(&component.id, agent.clone()).await?;
+    let call = start_long_call(&executor, &component, &agent, &running, 2_000).await?;
+    crash_without_caller(running.clone()).await?;
+    assert_eq!(call.await??, 1);
+
+    let agent = agent_key!("Counter", "crash-without-caller-idle");
+    let idle = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+        .await?;
+    crash_without_caller(idle.clone()).await?;
+
+    let missing = OwnedAgentId::new(
+        context.default_environment_id,
+        &golem_common::model::AgentId::from_parts(7, 0x1405),
+    );
+    crash_without_caller(missing).await?;
+
+    for worker_id in [&running, &idle] {
+        let oplog = executor.stored_oplog(&worker_id.agent_id).await;
+        assert!(
+            !oplog.iter().any(|entry| matches!(
+                entry,
+                OplogEntry::SimulatedCrash { .. } | OplogEntry::Restart { .. }
+            )),
+            "{oplog:#?}"
+        );
+    }
+    Ok(())
+}
+
 /// A management resume of a suspended or an idle agent does not continue an interrupted
 /// invocation, so it writes no `Resumed` and the agent keeps its status.
 #[test]

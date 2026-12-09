@@ -216,6 +216,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     where
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
     {
+        if recover_immediately && requester.is_none() {
+            return Err(WorkerExecutorError::invalid_request("caller is missing"));
+        }
         let worker = match Self::get_existing_suspended(deps, owned_agent_id).await {
             Ok(worker) => worker,
             Err(WorkerExecutorError::AgentNotFound { .. }) => return Ok(()),
@@ -291,13 +294,27 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         Ok(())
     }
 
+    /// Simulates a crash by `requester` in a task of its own: a request that is dropped after
+    /// the commit of its `SimulatedCrash` started still registers the `Restart`.
+    pub(in crate::worker) async fn simulate_crash(
+        self: &Arc<Self>,
+        requester: Caller,
+    ) -> Result<Option<tokio::sync::broadcast::Receiver<()>>, WorkerExecutorError> {
+        let worker = self.clone();
+        tokio::spawn(async move { worker.record_and_queue_crash(requester).await })
+            .await
+            .map_err(|error| {
+                WorkerExecutorError::runtime(format!("Simulated crash failed: {error}"))
+            })?
+    }
+
     /// Registers the `Restart` of a simulated crash and records it as `SimulatedCrash` by
     /// `requester`, both under the instance lock and the interrupt lock, as `queue_interrupt`
     /// takes them. A `Restart` that the interrupt queue refuses is not recorded.
     ///
     /// A stored `SimulatedCrash` always gets its `Restart`. When the status after the commit does
     /// not read, the restart still goes ahead and the read error is returned after it.
-    pub(in crate::worker) async fn simulate_crash(
+    async fn record_and_queue_crash(
         self: &Arc<Self>,
         requester: Caller,
     ) -> Result<Option<tokio::sync::broadcast::Receiver<()>>, WorkerExecutorError> {

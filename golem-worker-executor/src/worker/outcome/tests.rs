@@ -1323,6 +1323,38 @@ async fn a_simulated_crash_after_a_failed_report_still_registers_its_restart() {
     resident.stop().await;
 }
 
+/// A simulated crash whose request is dropped after its first poll still completes: it stores
+/// one `SimulatedCrash` and registers its `Restart`.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_dropped_simulated_crash_request_still_registers_its_restart() {
+    use crate::worker::WorkerInterruptState;
+    use futures::FutureExt;
+    use golem_common::model::InterruptKind;
+
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let tail = resident.oplog.current_oplog_index().await;
+    let _ = worker.simulate_crash(Caller::anonymous()).now_or_never();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !matches!(
+            &*worker.interrupt_signal.lock().await,
+            WorkerInterruptState::Pending(pending) if pending.kind == InterruptKind::Restart
+        ) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the dropped simulated crash must register its restart");
+    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
+    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    assert!(
+        matches!(&recorded, OplogEntry::SimulatedCrash { .. }),
+        "{recorded:?}"
+    );
+    resident.stop().await;
+}
+
 /// A recovery failure that is not a read and that names its retry point adds its error entry,
 /// also when the error history does not read: the history is read only for a retry point. A
 /// recovery failure without a retry point needs the history, so it adds no entry while the

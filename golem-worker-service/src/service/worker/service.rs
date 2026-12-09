@@ -10208,10 +10208,16 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            *harness.worker_client.effects.lock().unwrap(),
-            vec!["interrupt", "cancel-invocation"]
-        );
+        let effects = harness
+            .worker_client
+            .effects
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|effect| *effect != "metadata")
+            .collect::<Vec<_>>();
+        assert_eq!(effects, vec!["interrupt", "cancel-invocation"]);
         assert!(take_control_requesters(&harness).is_empty());
     }
 

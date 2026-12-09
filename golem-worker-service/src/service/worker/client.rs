@@ -4508,6 +4508,7 @@ mod rejection_mapping_tests {
         delete_requests: Arc<std::sync::Mutex<Vec<DeleteWorkerRequest>>>,
         delete_sharding_error: bool,
         cancel_requests: Arc<std::sync::Mutex<Vec<CancelInvocationRequest>>>,
+        interrupt_requests: Arc<std::sync::Mutex<Vec<InterruptWorkerRequest>>>,
         handle_requests: Arc<std::sync::Mutex<Vec<InvocationHandleRequest>>>,
         handle_responses: Arc<
             std::sync::Mutex<std::collections::VecDeque<Result<InvocationHandleResponse, Status>>>,
@@ -4651,11 +4652,22 @@ mod rejection_mapping_tests {
             CompletePromiseRequest,
             CompletePromiseResponse
         );
-        unimplemented_unary!(
-            interrupt_worker,
-            InterruptWorkerRequest,
-            InterruptWorkerResponse
-        );
+        async fn interrupt_worker(
+            &self,
+            request: Request<InterruptWorkerRequest>,
+        ) -> Result<Response<InterruptWorkerResponse>, Status> {
+            self.interrupt_requests
+                .lock()
+                .unwrap()
+                .push(request.into_inner());
+            Ok(Response::new(InterruptWorkerResponse {
+                result: Some(
+                    golem_api_grpc::proto::golem::workerexecutor::v1::interrupt_worker_response::Result::Success(
+                        Default::default(),
+                    ),
+                ),
+            }))
+        }
         unimplemented_unary!(revoke_shards, RevokeShardsRequest, RevokeShardsResponse);
         unimplemented_unary!(assign_shards, AssignShardsRequest, AssignShardsResponse);
         unimplemented_unary!(
@@ -5801,6 +5813,64 @@ mod rejection_mapping_tests {
             .clone()
             .expect("executor rejects a missing caller");
         Caller::try_from(caller).expect("executor rejects a malformed caller");
+    }
+
+    /// An interrupt and a cancel carry their requester to the executor as the `caller`, and
+    /// the worker service's own work, which has no requester, sends none.
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn interrupt_and_cancel_requests_carry_exactly_their_requester() {
+        let executor = RejectingExecutor::default();
+        let interrupts = executor.interrupt_requests.clone();
+        let cancels = executor.cancel_requests.clone();
+        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+        let requester = Caller::anonymous();
+        for sent in [Some(requester.clone()), None] {
+            client
+                .interrupt(
+                    &agent_id,
+                    false,
+                    EnvironmentId::new(),
+                    golem_common::model::AgentFingerprint(uuid::Uuid::new_v4()),
+                    sent.clone(),
+                    AuthCtx::system(),
+                )
+                .await
+                .unwrap();
+            client
+                .cancel_invocation(
+                    &agent_id,
+                    &golem_common::model::InvocationId(uuid::Uuid::new_v4()),
+                    EnvironmentId::new(),
+                    sent,
+                    AuthCtx::system(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let decoded = |caller: Option<golem_api_grpc::proto::golem::component::Caller>| {
+            caller.map(|caller| Caller::try_from(caller).expect("a decodable caller"))
+        };
+        let expected = vec![Some(requester), None];
+        assert_eq!(
+            interrupts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| decoded(request.caller.clone()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            cancels
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| decoded(request.caller.clone()))
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]
