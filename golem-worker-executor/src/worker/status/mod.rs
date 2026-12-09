@@ -157,6 +157,19 @@ pub(crate) fn component_revision_at(
     decoding_revision_at(status, index).unwrap_or(create_revision)
 }
 
+/// The component revision to decode the entry at `index` with, from a cached status:
+/// [`component_revision_at`] when `status` covers the entries before `index`, and `None`
+/// otherwise. A status that ends earlier misses the revision switches between its end and
+/// `index`, so the reader must scan the oplog instead.
+pub(crate) fn cached_component_revision_at(
+    status: &AgentStatusRecord,
+    create_revision: ComponentRevision,
+    index: OplogIndex,
+) -> Option<ComponentRevision> {
+    (status.oplog_idx >= index.previous())
+        .then(|| component_revision_at(status, create_revision, index))
+}
+
 // update a worker status with new entries. Returns None if the status cannot be calculated from the new entries alone and needs to be recalculated from the beginning.
 pub fn update_status_with_new_entries(
     agent_mode: AgentMode,
