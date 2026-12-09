@@ -186,25 +186,27 @@ async fn find(
         return Ok(Found::Rejected(FileReadHead::NotRegular));
     }
     let record = read_record(directory, snapshot).await?;
-    let first_of = |path: &Path| {
-        record.link_groups.iter().find_map(|group| {
-            group
-                .others
-                .iter()
-                .any(|other| &**other == path)
-                .then_some(&*group.first)
-        })
-    };
-    let left_out = |path: &Path| record.left_out.iter().any(|left_out| &**left_out == path);
+    // The record indexed once, so the work of a read grows linearly with the size of the record.
+    let mut firsts = HashMap::<&Path, &Path>::new();
+    for group in &record.link_groups {
+        for other in &group.others {
+            firsts.entry(&**other).or_insert(&*group.first);
+        }
+    }
+    let left_out = record
+        .left_out
+        .iter()
+        .map(|left_out| &**left_out)
+        .collect::<HashSet<_>>();
     // A name above the path that the record makes a file is no directory.
     if relative
         .ancestors()
         .skip(1)
-        .any(|ancestor| left_out(ancestor) || first_of(ancestor).is_some())
+        .any(|ancestor| left_out.contains(ancestor) || firsts.contains_key(ancestor))
     {
         return Ok(Found::Rejected(FileReadHead::NotRegular));
     }
-    if left_out(relative) {
+    if left_out.contains(relative) {
         // `read_record` checked that a read-only declaration of the record has the path.
         let declared = record
             .initial_files
@@ -228,7 +230,7 @@ async fn find(
             saved_time: false,
         });
     }
-    let saved = first_of(relative).unwrap_or(relative);
+    let saved = firsts.get(relative).copied().unwrap_or(relative);
     let into = directory.path().join("file");
     tokio::fs::create_dir(&into)
         .await
