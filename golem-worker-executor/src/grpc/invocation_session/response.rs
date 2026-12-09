@@ -483,7 +483,7 @@ pub fn resume_preparation_failure(
 /// Ends the attachment unless its durable authority still holds it, and returns whether it ended.
 /// A later epoch or a detach fences the attachment, which sends `AttachmentRevoked` with
 /// `details`. A failed authority read, such as an unreadable oplog, is no replacement: it aborts
-/// the attachment with the typed cause, so the client does not reattach to a lost session.
+/// the attachment with the typed cause.
 pub async fn end_unless_current_attachment(
     responses: &super::InvocationSessionSender,
     streams: &StreamSession,
