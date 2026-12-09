@@ -1935,6 +1935,11 @@ owner leaves by:
   - The directory `{agent}/` of a blob level holds only chunk objects, their reservations and
     small named records, such as `retention`. Every listing of the agent pages through it, and a
     scan charges each of its keys, so larger data of an agent goes to a namespace of its own.
+  - A blob-level delete removes only the keys that it listed while its fence stood, never the
+    directory `{agent}/`: once the fence is gone, a newer owner can record its epoch and publish
+    there. Chunk keys hold a fresh UUID for each publication, so a newer incarnation's chunks are
+    never in an older delete's listing (`BlobOplogArchiveService::delete`). A record at a fixed
+    name, such as `retention`, has no such protection.
   - The blob record `{agent}/retention` holds the retention of the released agent only. A
     release whose handle has no retention record removes it
     (`OplogArchive::keep_released_retention`), so a record that an earlier incarnation left is
@@ -1952,8 +1957,8 @@ owner leaves by:
   and the transfer removes the claim at its end. A transfer that is aborted or crashes leaves its
   claim until the next transfer takes it over or the agent is deleted. Deleting the primary oplog
   (`delete_with_epoch` on its `OpLog` key) removes the claim in the same step, so a request still
-  on its way writes nothing. Blob chunks need no claim: a late replacement finds its reservation removed with
-  the directory. A transfer between levels after the primary handle is gone runs without a claim,
+  on its way writes nothing. Blob chunks need no claim: the delete's listing holds every key that the stopped
+  transfer reserved, so a late replacement finds its reservation removed. A transfer between levels after the primary handle is gone runs without a claim,
   under the level fences alone.
 - **Release of a fully archived oplog.** The drop of the last holder of a `MultiLayerOplog` that
   writes as the owner of an epoch, and that no retirement, executor shutdown, delete or fence

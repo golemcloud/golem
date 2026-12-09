@@ -29,7 +29,7 @@ use golem_common::model::type_id::TypeId;
 use golem_common::model::{OwnedAgentId, RetryConfig, ScanCursor, ShardEpoch};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::storage::blob::{
-    BlobStorage, BlobStorageLabelledApi, BlobStorageNamespace, agent_path_segment,
+    BlobStorage, BlobStorageLabelledApi, BlobStorageNamespace,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -133,10 +133,13 @@ impl OplogArchiveService for BlobOplogArchiveService {
         self.open(owned_agent_id, agent_mode, shard_epoch).await
     }
 
-    /// Retires the `Create` chunks, then removes the fence with its recorded generation, then
-    /// every object of the agent. A writer checks the fence after it reserves a key, so a writer
-    /// whose check passed reserved its key before the fence went, and the directory delete
-    /// removes the reservation: its replacement can no longer land.
+    /// Retires the `Create` chunks, lists every object of the agent, removes the fence with its
+    /// recorded generation, and then removes the listed objects by key. It never removes the
+    /// directory: a newer owner can publish there once the fence is gone, and its keys are fresh,
+    /// so they are not in the listing. The agent's transfer stopped before the delete, so every
+    /// key it reserved is in the listing, and a replacement still on its way finds its
+    /// reservation removed. A reservation that lands after the listing has zero bytes; listings
+    /// ignore it, and the next writable open retires it.
     ///
     /// With `Some(expected_epoch)`, a level that holds `Create` gives it up only to that epoch.
     /// The delete reads each `Create` chunk with its validator before it checks the epoch, and
@@ -189,17 +192,21 @@ impl OplogArchiveService for BlobOplogArchiveService {
                 }
             }
         }
-        // A newer owner that recorded its epoch since refuses the removal of its record, and the
-        // directory stays.
+        // The listing comes while the fence still stands: a newer owner records its epoch before
+        // it reserves a key, so a key in the listing is this incarnation's, or its owner's record
+        // refuses the fence removal below and nothing is removed.
+        let objects = discovery::agent_objects(
+            self.blob_storage.as_ref(),
+            &namespace,
+            &owned_agent_id.agent_id,
+        )
+        .await
+        .map_err(|error| maintenance("list", &error))?;
         fence.delete(expected_epoch).await?;
         self.blob_storage
             .with("blob_oplog", "delete")
-            .delete_dir(
-                self.namespace(owned_agent_id, agent_mode),
-                Path::new(&agent_path_segment(&owned_agent_id.agent_id)),
-            )
+            .delete_many(namespace, &objects)
             .await
-            .map(|_| ())
             .map_err(|error| maintenance("drop", &error))
     }
 
@@ -775,8 +782,8 @@ impl OplogArchive for BlobOplogArchive {
     /// touches storage, and an open of the agent created again waits for the old handle's close,
     /// so no publication of the deleted incarnation starts after the delete. A request already on
     /// its way can land late: a reservation is a zero-byte object that listings ignore and the
-    /// next writable open retires, and a replacement finds its reservation removed with the
-    /// directory.
+    /// next writable open retires, and a replacement finds its reservation removed by the delete,
+    /// whose listing holds every key that the stopped transfer reserved.
     async fn append_claimed(
         &self,
         chunk: &[(OplogIndex, OplogEntry)],

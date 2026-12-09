@@ -1561,7 +1561,6 @@ pub(crate) struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
     lose_put_reply: Option<usize>,
     fail_delete_after: AtomicUsize,
     fail_delete_after_commit: AtomicUsize,
-    fail_delete_dir_once: AtomicBool,
     /// Keeps the next replacement back and reports a lost connection; `land_held_puts` sends
     /// it later, as a request that outlives the call that issued it.
     hold_put: AtomicBool,
@@ -1583,6 +1582,12 @@ pub(crate) struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
         )>,
     >,
     pause_chunk_get: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    pause_delete: std::sync::Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
             tokio::sync::oneshot::Receiver<()>,
@@ -1624,7 +1629,6 @@ impl<B> ReadCountingBlobStorage<B> {
             lose_put_reply: None,
             fail_delete_after: AtomicUsize::new(0),
             fail_delete_after_commit: AtomicUsize::new(0),
-            fail_delete_dir_once: AtomicBool::new(false),
             hold_put: AtomicBool::new(false),
             held_puts: std::sync::Mutex::new(Vec::new()),
             hold_reserve: AtomicBool::new(false),
@@ -1632,6 +1636,7 @@ impl<B> ReadCountingBlobStorage<B> {
             pause_put: std::sync::Mutex::new(None),
             pause_read: std::sync::Mutex::new(None),
             pause_chunk_get: std::sync::Mutex::new(None),
+            pause_delete: std::sync::Mutex::new(None),
         }
     }
 
@@ -1697,10 +1702,6 @@ impl<B> ReadCountingBlobStorage<B> {
             .store(successful_deletes + 1, Ordering::Relaxed);
     }
 
-    fn fail_next_delete_dir(&self) {
-        self.fail_delete_dir_once.store(true, Ordering::Relaxed);
-    }
-
     /// Holds the next read of a whole archive chunk with its validator before it reaches the
     /// storage, until the returned sender fires.
     fn pause_next_chunk_get(
@@ -1712,6 +1713,20 @@ impl<B> ReadCountingBlobStorage<B> {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         *self.pause_chunk_get.lock().unwrap() = Some((started_tx, release_rx));
+        (started_rx, release_tx)
+    }
+
+    /// Holds the next removal, of one object or of a directory, before it reaches the storage,
+    /// until the returned sender fires.
+    fn pause_next_delete(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.pause_delete.lock().unwrap() = Some((started_tx, release_rx));
         (started_rx, release_tx)
     }
 
@@ -1962,6 +1977,11 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<(), anyhow::Error> {
+        let pause = self.pause_delete.lock().unwrap().take();
+        if let Some((started, release)) = pause {
+            let _ = started.send(());
+            let _ = release.await;
+        }
         if self
             .fail_delete_after
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
@@ -2033,8 +2053,10 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<Option<u64>, anyhow::Error> {
-        if self.fail_delete_dir_once.swap(false, Ordering::Relaxed) {
-            return Err(anyhow::anyhow!("injected blob directory delete failure"));
+        let pause = self.pause_delete.lock().unwrap().take();
+        if let Some((started, release)) = pause {
+            let _ = started.send(());
+            let _ = release.await;
         }
         self.inner
             .delete_dir_at(target_label, op_label, namespace, path)
@@ -7078,6 +7100,57 @@ async fn a_delete_paused_before_its_anchor_step_loses_to_a_takeover(_tracing: &T
     assert_eq!(blob_objects(&blobs, &owned, 1).await, 2);
 }
 
+/// A delete that removed the blob level's fence record and then pauses before it removes the
+/// agent's objects, while a newer owner records its epoch and publishes a new incarnation in the
+/// same directory: the delete removes only its own incarnation's objects.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_delete_paused_after_its_fence_keeps_the_chunks_of_a_newer_incarnation(
+    _tracing: &Tracing,
+) {
+    let (indexed, blob_storage, owned, metadata, _) =
+        blob_anchored_agent("delete-after-fence-versus-recreate").await;
+    let deleting = blob_archive(indexed.clone(), blob_storage.clone(), 1);
+    let (removal_started, release_removal) = blob_storage.pause_next_delete();
+    let delete = tokio::spawn({
+        let owned = owned.clone();
+        async move {
+            deleting
+                .delete(&owned, AgentMode::Durable, Some(ShardEpoch(5)))
+                .await
+        }
+    });
+    removal_started.await.unwrap();
+
+    let recreated = BTreeMap::from([
+        (OplogIndex::INITIAL, anchor_create_entry(&owned, &metadata)),
+        (OplogIndex::from_u64(2), OplogEntry::suspend().rounded()),
+    ]);
+    let newer = blob_archive(indexed.clone(), blob_storage.clone(), 1);
+    newer
+        .open(&owned, AgentMode::Durable, Some(ShardEpoch(6)))
+        .await
+        .unwrap()
+        .append(&recreated.clone().into_iter().collect::<Vec<_>>())
+        .await
+        .unwrap();
+    release_removal.send(()).unwrap();
+    let _ = delete.await.unwrap();
+
+    assert!(
+        newer.exists(&owned, AgentMode::Durable).await.unwrap(),
+        "the newer incarnation's `Create` chunk survives the old delete"
+    );
+    let reopened = newer
+        .open(&owned, AgentMode::Durable, Some(ShardEpoch(6)))
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.get_last_index().await.unwrap(),
+        OplogIndex::from_u64(2)
+    );
+}
+
 /// A delete that reads the blob `Create` while a newer owner opens and pins it: the delete reads
 /// the pinned chunk, and the newer owner's epoch record refuses it, so the anchor stays.
 #[test]
@@ -9871,22 +9944,29 @@ async fn blob_prefix_drop_does_not_delete_the_whole_directory(_tracing: &Tracing
             .open_fresh(&owned_agent_id, agent_mode, None)
             .await
             .unwrap();
+        let entries = transfer_test_entries();
         target
-            .append(&transfer_test_entries().into_iter().collect::<Vec<_>>())
+            .append(&entries.clone().into_iter().collect::<Vec<_>>())
             .await
             .unwrap();
-        storage.fail_next_delete_dir();
 
+        assert_eq!(target.drop_prefix(OplogIndex::INITIAL).await.unwrap(), 1);
+        let reopened = service
+            .open(&owned_agent_id, agent_mode, None)
+            .await
+            .unwrap();
         assert_eq!(
-            target.drop_prefix(OplogIndex::from_u64(2)).await.unwrap(),
-            2
-        );
-        assert!(
-            service
-                .delete(&owned_agent_id, agent_mode, None)
+            reopened
+                .read_source(OplogIndex::INITIAL, 2)
                 .await
-                .is_err(),
-            "the injected recursive delete failure must remain unused by prefix cleanup"
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            entries
+                .into_iter()
+                .filter(|(index, _)| *index == OplogIndex::from_u64(2))
+                .collect::<Vec<_>>(),
+            "the prefix drop removes only the chunks up to its index"
         );
     }
 }
@@ -10009,17 +10089,25 @@ async fn archive_service_delete_failures_are_returned_for_retry(_tracing: &Traci
         blob_storage.clone(),
         2,
     );
-    blob_storage.fail_next_delete_dir();
+    blob.open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .await
+        .unwrap()
+        .append(&transfer_test_entries().into_iter().collect::<Vec<_>>())
+        .await
+        .unwrap();
+    blob_storage.fail_next_delete();
     assert!(
         blob.delete(&owned_agent_id, AgentMode::Durable, None)
             .await
             .unwrap_err()
             .to_string()
-            .contains("injected blob directory delete failure")
+            .contains("injected blob delete failure")
     );
     blob.delete(&owned_agent_id, AgentMode::Durable, None)
         .await
         .unwrap();
+    let blobs: Arc<dyn BlobStorage + Send + Sync> = blob_storage.clone();
+    assert_eq!(blob_objects(&blobs, &owned_agent_id, 2).await, 0);
 }
 
 #[test]

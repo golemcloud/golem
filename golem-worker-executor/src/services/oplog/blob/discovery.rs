@@ -139,6 +139,28 @@ async fn visit_agent_blobs(
     }
 }
 
+/// Every object below the agent's directory, whatever it holds.
+pub async fn agent_objects(
+    storage: &dyn BlobStorage,
+    namespace: &BlobStorageNamespace,
+    agent_id: &AgentId,
+) -> OplogArchiveResult<Vec<std::path::PathBuf>> {
+    let mut objects = Vec::new();
+    visit_agent_blobs(
+        storage,
+        namespace,
+        agent_id,
+        "list_objects",
+        MAX_PAGE_KEYS,
+        |blob| {
+            objects.push(blob.path.to_path_buf());
+            ControlFlow::Continue(())
+        },
+    )
+    .await?;
+    Ok(objects)
+}
+
 /// Visits the published chunks of the agent.
 async fn visit_agent_chunks(
     storage: &dyn BlobStorage,
