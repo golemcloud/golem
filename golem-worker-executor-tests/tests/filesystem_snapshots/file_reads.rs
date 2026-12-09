@@ -545,22 +545,17 @@ async fn read_wallet(
     }
 }
 
-/// Asserts that a listing in either mode, a `Live` mode file read and a wallet read of `fork` are
+/// Asserts that a `Live` mode listing, a `Live` mode file read and a wallet read of `fork` are
 /// refused with `AgentNeverLive`.
-async fn assert_inspections_refused(
+async fn assert_live_inspections_refused(
     executor: &TestWorkerExecutor,
     fork: &OwnedAgentId,
 ) -> anyhow::Result<()> {
-    for latest in [false, true] {
-        let listing = executor
-            .list_files(fork, "/", latest)
-            .await
-            .expect_err("a never-live fork gives no listing");
-        assert!(
-            is_never_live_refusal(&listing, fork),
-            "latest: {latest}: {listing:#}"
-        );
-    }
+    let listing = executor
+        .list_files_in_mode(fork, "/", FileReadMode::Live)
+        .await
+        .expect_err("a never-live fork has no live listing");
+    assert!(is_never_live_refusal(&listing, fork), "{listing:#}");
     let live = executor
         .read_file_in_mode(fork, "/a.txt", FileReadMode::Live)
         .await
@@ -573,14 +568,44 @@ async fn assert_inspections_refused(
     Ok(())
 }
 
-/// Reads `/logs/a.txt` of each of `forks` in both modes, and asserts that each read gives the
-/// file of the snapshot record at `index` and starts nothing. A listing, a `Live` mode file read
-/// and a wallet read are refused also with a snapshot.
+/// Asserts that a file read of `/a.txt` and a listing of `/` of `fork` give
+/// `FilesNotReconstructible` in both modes.
+async fn assert_files_not_reconstructible(
+    executor: &TestWorkerExecutor,
+    fork: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    for latest in [false, true] {
+        let read = executor
+            .read_file(fork, "/a.txt", latest)
+            .await
+            .expect_err("the fork has no snapshot to read");
+        assert!(
+            read.to_string()
+                .contains("FILE_READ_ERROR_FILES_NOT_RECONSTRUCTIBLE"),
+            "latest: {latest}: {read:#}"
+        );
+        let listing = executor
+            .list_files(fork, "/", latest)
+            .await
+            .expect_err("the fork has no snapshot to list");
+        assert_eq!(
+            listing.downcast_ref::<FileReadError>(),
+            Some(&FileReadError::FilesNotReconstructible),
+            "latest: {latest}: {listing:#}"
+        );
+    }
+    Ok(())
+}
+
+/// Reads `/logs/a.txt` and lists `/logs` of each of `forks` in both modes, and asserts that each
+/// read and listing gives the snapshot record at `index` and starts nothing. A `Live` mode listing,
+/// a `Live` mode file read and a wallet read are refused also with a snapshot.
 async fn assert_snapshot_reads_without_a_start(
     executor: &TestWorkerExecutor,
     forks: &[OwnedAgentId],
     index: OplogIndex,
 ) -> anyhow::Result<()> {
+    let saved = vec![("a.txt".to_string(), AgentFileSystemNodeKind::File, Some(5))];
     for fork in forks {
         let tip = crate::never_live::tip(executor, fork).await?;
         for latest in [false, true] {
@@ -590,8 +615,14 @@ async fn assert_snapshot_reads_without_a_start(
                 (FileReadSource::Snapshot { index }, b"saved".as_slice()),
                 "{fork}, latest: {latest}"
             );
+            let (source, nodes) = executor.list_files(fork, "/logs", latest).await?;
+            assert_eq!(
+                (source, listed(&nodes)),
+                (FileReadSource::Snapshot { index }, saved.clone()),
+                "{fork}, latest: {latest}"
+            );
         }
-        assert_inspections_refused(executor, fork).await?;
+        assert_live_inspections_refused(executor, fork).await?;
         assert_not_started(executor, fork, tip).await?;
     }
     Ok(())
@@ -646,8 +677,8 @@ async fn a_never_live_fork_gives_the_file_of_its_snapshot_without_a_start(
     .await
 }
 
-/// A never-live fork without a filesystem snapshot has no readable files: a file read in either
-/// mode gives `FilesNotReconstructible` and does not start the fork.
+/// A never-live fork without a filesystem snapshot has no readable files: a file read and a listing
+/// in either mode give `FilesNotReconstructible` and do not start the fork.
 #[test]
 #[timeout("4m")]
 async fn a_never_live_fork_without_a_snapshot_has_no_readable_files(
@@ -672,18 +703,7 @@ async fn a_never_live_fork_without_a_snapshot_has_no_readable_files(
         let fork = never_live_fork(&executor, &agent).await?;
         let tip = crate::never_live::tip(&executor, &fork).await?;
 
-        for latest in [false, true] {
-            let error = executor
-                .read_file(&fork, "/a.txt", latest)
-                .await
-                .expect_err("a never-live fork without a snapshot has no readable files");
-            assert!(
-                error
-                    .to_string()
-                    .contains("FILE_READ_ERROR_FILES_NOT_RECONSTRUCTIBLE"),
-                "latest: {latest}: {error:#}"
-            );
-        }
+        assert_files_not_reconstructible(&executor, &fork).await?;
         assert_not_started(&executor, &fork, tip).await?;
         Ok(())
     })
@@ -1170,11 +1190,11 @@ async fn an_unloaded_agent_lists_its_newest_snapshot_and_latest_loads_it(
     .await
 }
 
-/// A never-live fork refuses a listing in either mode, a `Live` mode file read and a wallet read
-/// with `AgentNeverLive`, and none of them starts it, also after a real executor restart.
+/// A never-live fork refuses a `Live` mode listing, a `Live` mode file read and a wallet read with
+/// `AgentNeverLive`, and none of them starts it, also after a real executor restart.
 #[test]
 #[timeout("4m")]
-async fn a_never_live_fork_refuses_listings_live_reads_and_wallet_reads(
+async fn a_never_live_fork_refuses_live_reads_and_wallet_reads(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("initial_file_system")] initial_file_system: &PrecompiledComponent,
@@ -1196,10 +1216,10 @@ async fn a_never_live_fork_refuses_listings_live_reads_and_wallet_reads(
         let fork = never_live_fork(&executor, &agent).await?;
         let tip = crate::never_live::tip(&executor, &fork).await?;
 
-        assert_inspections_refused(&executor, &fork).await?;
+        assert_live_inspections_refused(&executor, &fork).await?;
         assert_not_started(&executor, &fork, tip).await?;
         let executor = executor.restart(Teardown::Release).await?;
-        assert_inspections_refused(&executor, &fork).await?;
+        assert_live_inspections_refused(&executor, &fork).await?;
         assert_not_started(&executor, &fork, tip).await?;
         Ok(())
     })
@@ -1207,10 +1227,11 @@ async fn a_never_live_fork_refuses_listings_live_reads_and_wallet_reads(
 }
 
 /// A never-live fork with a queued automatic update starts only to apply that update, so no read
-/// starts it. A file read in either mode reads the snapshot that the start of the update would
-/// restore. The start of an automatic update to the current revision selects no snapshot record,
-/// so the read gives `FilesNotReconstructible`. A listing, a `Live` mode file read and a wallet read
-/// are refused with `AgentNeverLive`. The update stays pending.
+/// starts it. A file read and a listing in either mode read the snapshot that the start of the
+/// update would restore. The start of an automatic update to the current revision selects no
+/// snapshot record, so the read and the listing give `FilesNotReconstructible`. A `Live` mode
+/// listing, a `Live` mode file read and a wallet read are refused with `AgentNeverLive`. The update
+/// stays pending.
 #[test]
 #[timeout("4m")]
 async fn no_read_starts_a_never_live_fork_with_a_pending_update(
@@ -1248,19 +1269,8 @@ async fn no_read_starts_a_never_live_fork_with_a_pending_update(
         );
         let tip = crate::never_live::tip(&executor, &fork).await?;
 
-        for latest in [false, true] {
-            let error = executor
-                .read_file(&fork, "/a.txt", latest)
-                .await
-                .expect_err("the start of the update restores no snapshot");
-            assert!(
-                error
-                    .to_string()
-                    .contains("FILE_READ_ERROR_FILES_NOT_RECONSTRUCTIBLE"),
-                "latest: {latest}: {error:#}"
-            );
-        }
-        assert_inspections_refused(&executor, &fork).await?;
+        assert_files_not_reconstructible(&executor, &fork).await?;
+        assert_live_inspections_refused(&executor, &fork).await?;
         assert_not_started(&executor, &fork, tip).await?;
         assert!(
             has_pending_update(&executor, &fork).await?,
@@ -1272,11 +1282,11 @@ async fn no_read_starts_a_never_live_fork_with_a_pending_update(
 }
 
 /// A never-live fork that is starting for its update, held after its generation prepared the
-/// instance, reads like an unloaded fork: a file read in either mode gives at once what the
-/// selection gives, and takes neither the resident nor the live path. The pending automatic
-/// update to the current revision selects no snapshot record, so the read gives
-/// `FilesNotReconstructible`. The read starts nothing more, and the update completes after the
-/// hold.
+/// instance, reads like an unloaded fork: a file read and a listing in either mode give at once
+/// what the selection gives, and take neither the resident nor the live path. The pending
+/// automatic update to the current revision selects no snapshot record, so the read and the
+/// listing give `FilesNotReconstructible`. They start nothing more, and the update completes after
+/// the hold.
 #[test]
 #[timeout("4m")]
 async fn a_never_live_fork_starting_for_its_update_reads_without_the_live_path(
@@ -1317,21 +1327,12 @@ async fn a_never_live_fork_starting_for_its_update_reads_without_the_live_path(
             prepared,
         )
         .await??;
-        for latest in [false, true] {
-            let error = within(
-                CALL_TIMEOUT,
-                "a file read of the starting fork",
-                executor.read_file(&fork, "/a.txt", latest),
-            )
-            .await?
-            .expect_err("the start of the update restores no snapshot");
-            assert!(
-                error
-                    .to_string()
-                    .contains("FILE_READ_ERROR_FILES_NOT_RECONSTRUCTIBLE"),
-                "latest: {latest}: {error:#}"
-            );
-        }
+        within(
+            CALL_TIMEOUT,
+            "a file read and a listing of the starting fork",
+            assert_files_not_reconstructible(&executor, &fork),
+        )
+        .await??;
         let _ = release.send(());
 
         let outcomes = crate::never_live::settled_update_outcomes(&executor, &fork, forked).await?;
