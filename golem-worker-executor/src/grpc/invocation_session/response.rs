@@ -392,20 +392,36 @@ pub(super) async fn send_protocol_failure(
     }
 }
 
+/// The answer to a failure while preparing an attachment, before it is ready. A request that the
+/// executor has not decided yet gets the keyed rejection that `reject` builds. An attachment that
+/// a queued `Accepted` already announced is aborted with the cause: the invocation stays accepted,
+/// and a resume reads its outcome, so the failure is neither a rejection nor a completion.
+pub fn preparation_failure(
+    queued_accepted: bool,
+    error: WorkerExecutorError,
+    reject: impl FnOnce(WorkerExecutorError) -> InvocationRejected,
+) -> Result<InvocationResponse, tonic::Status> {
+    if queued_accepted {
+        Err(worker_failure_status(error))
+    } else {
+        Ok(InvocationResponse {
+            response: Some(invocation_response::Response::Rejected(reject(error))),
+        })
+    }
+}
+
+fn worker_failure_status(error: WorkerExecutorError) -> tonic::Status {
+    use prost::Message;
+    let status: tonic::Status = error.clone().into();
+    let details = WorkerExecutionError::from(error).encode_to_vec();
+    tonic::Status::with_details(status.code(), status.message(), details.into())
+}
+
 pub async fn abort_worker_failure(
     responses: &super::InvocationSessionSender,
     error: WorkerExecutorError,
 ) {
-    use prost::Message;
-    let status: tonic::Status = error.clone().into();
-    let details = WorkerExecutionError::from(error).encode_to_vec();
-    responses
-        .abort(tonic::Status::with_details(
-            status.code(),
-            status.message(),
-            details.into(),
-        ))
-        .await;
+    responses.abort(worker_failure_status(error)).await;
 }
 
 pub(super) async fn send_worker_failure(

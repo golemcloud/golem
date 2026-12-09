@@ -846,3 +846,87 @@ fn an_undecodable_prepared_input_names_its_entry_without_the_decoder_text() {
     assert_eq!(*source, OplogReadSource::Other("prepared session input"));
     assert_eq!(detail, "invalid prepared session input at oplog index 43");
 }
+
+#[test]
+async fn a_preparation_failure_is_rejected_before_the_decision_and_aborts_a_queued_attachment() {
+    use futures::StreamExt;
+    use golem_api_grpc::proto::golem::worker::ResumeAttach;
+
+    let uuid = |low_bits| golem_schema::proto::golem::common::Uuid {
+        high_bits: 0,
+        low_bits,
+    };
+    let key = Some(uuid(6));
+    let failures = [
+        SessionError::Failed("corrupt input history".into()),
+        SessionError::Unreadable(unreadable()),
+    ];
+    for failure in failures {
+        let error = failure.into_worker_executor_error(WorkerExecutorError::runtime);
+        let reject = |error: WorkerExecutorError| InvocationRejected {
+            reason: pre_acceptance_rejection_reason(&error) as i32,
+            error: error.to_string(),
+            idempotency_key: key,
+            worker_error: Some(error.into()),
+            ..Default::default()
+        };
+
+        // Before the decision, the start and the resume both get a keyed rejection that the
+        // protocol accepts as the end of the session.
+        let rejection = preparation_failure(false, error.clone(), reject).unwrap();
+        for request in [
+            invocation_request::Request::Start(InvocationStart {
+                method_name: Some("run".into()),
+                input: Some(
+                    golem_schema::proto::golem::schema::SchemaValue::try_from(SchemaValue::Tuple {
+                        elements: vec![],
+                    })
+                    .unwrap(),
+                ),
+                idempotency_key: Some(
+                    golem_common::model::IdempotencyKey::new("prepared".into()).into(),
+                ),
+                ..Default::default()
+            }),
+            invocation_request::Request::ResumeAttach(ResumeAttach {
+                idempotency_key: key,
+                agent_id: Some(AgentId::from_parts(7, 1).into()),
+                environment_id: Some(golem_api_grpc::proto::golem::common::EnvironmentId {
+                    value: Some(uuid(3)),
+                }),
+                attachment_id: Some(uuid(1)),
+                attempt_id: Some(uuid(5)),
+                expected_callee_fingerprint: Some(uuid(4)),
+                expected_epoch: 1,
+                operation: golem_api_grpc::proto::golem::worker::ResumeOperation::Resume as i32,
+                ..Default::default()
+            }),
+        ] {
+            let mut state = InvocationSessionState::default();
+            state
+                .validate_trusted_request(&InvocationRequest {
+                    request: Some(request),
+                })
+                .unwrap();
+            state.validate_response(&rejection).unwrap();
+            assert!(state.is_complete());
+        }
+        let Some(invocation_response::Response::Rejected(rejected)) = &rejection.response else {
+            panic!("expected a rejection, got {rejection:?}");
+        };
+        assert_eq!(rejected.worker_error, Some(error.clone().into()));
+
+        // After a queued acceptance, the attachment ends with the cause instead of a frame.
+        let status = preparation_failure(true, error.clone(), reject).unwrap_err();
+        let (responses, received) = InvocationSessionSender::channel(1);
+        responses.abort(status).await;
+        let mut stream = retained_response_stream(received, ResponseLease::default());
+        let aborted = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(aborted.message(), error.to_string());
+        assert_eq!(
+            WorkerExecutionError::decode(aborted.details()).unwrap(),
+            error.into()
+        );
+        assert!(stream.next().await.is_none());
+    }
+}

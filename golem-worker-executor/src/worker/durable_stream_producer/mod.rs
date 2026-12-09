@@ -91,7 +91,7 @@ impl DurableStreamProducerSlot {
     }
 
     /// Whether admitted projections are still open. After `close_projection_admission` the count
-    /// only falls, so a `false` answer stays true.
+    /// only falls, so once this returns `false`, it stays `false`.
     pub fn has_open_projections(&self) -> bool {
         let state = self.state.lock().unwrap();
         !state.retired && state.projections > 0

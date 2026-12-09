@@ -19,9 +19,9 @@ use super::{
     UsesAllDeps, WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, build_resume_attempt,
     detach_durable_attachment, durable_stream_mapping_to_proto, ends_only_the_attachment,
     invocation_response, is_attachment_termination, persisted_result_and_finished,
-    pre_acceptance_rejection_reason, resumed_input_schema, route_durable_request,
-    send_attachment_revocation, send_protocol_failure, send_resumed_finished,
-    until_response_closed, with_input_server_terminals,
+    pre_acceptance_rejection_reason, preparation_failure, resumed_input_schema,
+    route_durable_request, send_attachment_revocation, send_protocol_failure,
+    send_resumed_finished, until_response_closed, with_input_server_terminals,
 };
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -39,6 +39,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let rejection_identity = (resume.idempotency_key, resume.agent_id);
         let mut was_queued = false;
         let mut attachment_ended = false;
+        let mut queued_resume_failed = false;
         let mut captured_method_input = None;
         let result = async {
             Self::validate_auth_ctx(&resume.auth_ctx)?;
@@ -131,6 +132,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 let projection = streams.projection_lease().expect("queued attachment retains its projection admission");
                 let result = worker.resume_durable_streaming_invocation_with_projection(attempt, projection).await;
                 if result.is_err() {
+                    queued_resume_failed = true;
                     detach_durable_attachment(Some(streams)).await;
                 }
                 result
@@ -145,6 +147,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 if attachment_ended {
                     return;
                 }
+                if queued_resume_failed {
+                    super::abort_worker_failure(&outward, error).await;
+                    return;
+                }
                 if was_queued {
                     super::send_worker_failure(&outward, error).await;
                     return;
@@ -156,16 +162,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     "Durable invocation session resume was rejected"
                 );
                 let rejection = InvocationResponse {
-                    response: Some(invocation_response::Response::Rejected(
-                        InvocationRejected {
-                            reason: pre_acceptance_rejection_reason(&error) as i32,
-                            error: error.to_string(),
-                            idempotency_key: rejection_identity.0,
-                            agent_id: rejection_identity.1,
-                            component_revision: None,
-                            worker_error: Some(error.into()),
-                        },
-                    )),
+                    response: Some(invocation_response::Response::Rejected(resume_rejection(
+                        error,
+                        rejection_identity,
+                    ))),
                 };
                 if protocol_state.validate_response(&rejection).is_ok() {
                     let _ = outward.send(rejection).await;
@@ -228,23 +228,16 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     agent_id = ?resume.agent_id,
                     attempt_id = ?resume.attempt_id,
                     error = %error,
-                    "Durable invocation session resume preparation was rejected"
+                    "Durable invocation session resume preparation failed"
                 );
-                let rejection = InvocationResponse {
-                    response: Some(invocation_response::Response::Rejected(
-                        InvocationRejected {
-                            reason: pre_acceptance_rejection_reason(&error) as i32,
-                            error: error.to_string(),
-                            idempotency_key: rejection_identity.0,
-                            agent_id: rejection_identity.1,
-                            component_revision: None,
-                            worker_error: Some(error.into()),
-                        },
-                    )),
-                };
-                if protocol_state.validate_response(&rejection).is_ok() {
-                    let _ = outward.send(rejection).await;
-                }
+                answer_preparation_failure(
+                    &outward,
+                    &mut protocol_state,
+                    was_queued,
+                    error,
+                    rejection_identity,
+                )
+                .await;
                 return;
             }
         };
@@ -268,12 +261,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             Ok::<_, SessionError>((high_waters, stream_mappings))
         }
         .await;
-        // A resume that was not queued has not sent Accepted yet, so it rejects a failed read of
-        // its input streams with the typed cause: the caller reroutes a routing miss and keeps
-        // any other cause. A queued resume already sent Accepted, so the failure below ends only
-        // its attachment.
-        let input_streams = match input_streams {
-            Err(error) if !was_queued => {
+        let (high_waters, stream_mappings) = match input_streams {
+            Ok(input_streams) => input_streams,
+            Err(error) => {
                 let error = error.into_worker_executor_error(WorkerExecutorError::runtime);
                 tracing::warn!(
                     agent_id = ?resume.agent_id,
@@ -281,24 +271,16 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     error = %error,
                     "Durable invocation session resume could not read its input streams"
                 );
-                let rejection = InvocationResponse {
-                    response: Some(invocation_response::Response::Rejected(
-                        InvocationRejected {
-                            reason: pre_acceptance_rejection_reason(&error) as i32,
-                            error: error.to_string(),
-                            idempotency_key: rejection_identity.0,
-                            agent_id: rejection_identity.1,
-                            component_revision: None,
-                            worker_error: Some(error.into()),
-                        },
-                    )),
-                };
-                if protocol_state.validate_response(&rejection).is_ok() {
-                    let _ = outward.send(rejection).await;
-                }
+                answer_preparation_failure(
+                    &outward,
+                    &mut protocol_state,
+                    was_queued,
+                    error,
+                    rejection_identity,
+                )
+                .await;
                 return;
             }
-            input_streams => input_streams,
         };
 
         let state = Arc::new(tokio::sync::Mutex::new(protocol_state));
@@ -337,15 +319,6 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .filter(|mapping| mapping.role.direction() == SessionStreamRole::Output)
             .map(|mapping| mapping.transport_stream_id)
             .collect::<Vec<_>>();
-        let (high_waters, stream_mappings) = match input_streams {
-            Ok(input_streams) => input_streams,
-            Err(error) => {
-                send_protocol_failure(&responses, error).await;
-                drop(responses);
-                let _ = forwarder.await;
-                return;
-            }
-        };
         if responses
             .send(InvocationResponse {
                 response: Some((if was_queued { invocation_response::Response::Ready } else { invocation_response::Response::Accepted })(
@@ -631,5 +604,45 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         })
         .await;
         detach_durable_attachment(Some(durable_attachment)).await;
+    }
+}
+
+/// The keyed rejection of a resume that failed before the executor decided.
+fn resume_rejection(
+    error: WorkerExecutorError,
+    (idempotency_key, agent_id): RejectionIdentity,
+) -> InvocationRejected {
+    InvocationRejected {
+        reason: pre_acceptance_rejection_reason(&error) as i32,
+        error: error.to_string(),
+        idempotency_key,
+        agent_id,
+        component_revision: None,
+        worker_error: Some(error.into()),
+    }
+}
+
+type RejectionIdentity = (
+    Option<golem_schema::proto::golem::common::Uuid>,
+    Option<golem_api_grpc::proto::golem::worker::AgentId>,
+);
+
+/// Sends the answer to a failure while preparing the resumed attachment (`preparation_failure`).
+async fn answer_preparation_failure(
+    outward: &super::InvocationSessionSender,
+    protocol_state: &mut InvocationSessionState,
+    queued_accepted: bool,
+    error: WorkerExecutorError,
+    identity: RejectionIdentity,
+) {
+    match preparation_failure(queued_accepted, error, |error| {
+        resume_rejection(error, identity)
+    }) {
+        Ok(rejection) => {
+            if protocol_state.validate_response(&rejection).is_ok() {
+                let _ = outward.send(rejection).await;
+            }
+        }
+        Err(status) => outward.abort(status).await,
     }
 }

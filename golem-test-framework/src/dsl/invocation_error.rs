@@ -22,9 +22,11 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::fmt::{Display, Formatter};
 
 /// The error of an invocation session that the executor or the worker service rejected before
-/// acceptance, that finished with a failure, or whose attachment the executor aborted. Only a
-/// rejection or a failure is the outcome of the invocation; an abort ends this attachment and
-/// says nothing about whether the invocation completes. The DSL returns it inside an
+/// acceptance, that finished with a failure, or whose attachment the executor aborted. A failure
+/// is the outcome of the invocation. A rejection refuses only the request that got it: a rejected
+/// start did not start the invocation, and a rejected resume refuses that attach without changing
+/// the invocation. An abort ends this attachment and says nothing about whether the invocation
+/// completes. The DSL returns it inside an
 /// [`anyhow::Error`]; read it with [`InvocationErrorExt`] or check it with
 /// [`crate::assert_worker_error!`].
 #[derive(Debug)]

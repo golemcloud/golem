@@ -349,6 +349,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         error = %error,
                         "Invocation session input high-water lookup failed"
                     );
+                    if was_queued {
+                        abort_worker_failure(
+                            &responses,
+                            error.into_worker_executor_error(WorkerExecutorError::runtime),
+                        )
+                        .await;
+                        return;
+                    }
                     send_rejection_with_worker_error(
                         &responses,
                         InvocationRejectionReason::Internal,
@@ -388,6 +396,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         error = %error,
                         "Invocation session input terminal lookup failed"
                     );
+                    if was_queued {
+                        abort_worker_failure(
+                            &responses,
+                            error.into_worker_executor_error(WorkerExecutorError::runtime),
+                        )
+                        .await;
+                        return;
+                    }
                     send_rejection_with_worker_error(
                         &responses,
                         InvocationRejectionReason::Internal,
