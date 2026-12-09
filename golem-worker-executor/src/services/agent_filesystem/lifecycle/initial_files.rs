@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::effects::{SeedDecision, decide_seed_failure};
 use super::*;
 use crate::filesystem::errors::OperationContext;
 use crate::filesystem::host_directories::HostPath;
@@ -534,38 +535,20 @@ pub(super) async fn seed_with_retry<Adapter: SandboxFilesystemAdapter>(
         let mut budget = budget?;
         let outcome = match sandbox.seed(Box::new([entry.clone()])).await {
             Ok(()) => Some(Ok(())),
-            Err(error) => {
-                match decide_write_effect(generation, &error, EffectEvidence::NoEffect, budget)
-                    .await
-                {
-                    EffectDecision::RetryAfterProvenNoEffect if budget.consume() => {
-                        match prepare_retry(sandbox, preparation).await {
-                            Ok(()) => None,
-                            Err(failure) => {
-                                tracing::warn!(
-                                    error = %failure,
-                                    "Failed to prepare the retry of an initial-file seed"
-                                );
-                                generation.invalidate();
-                                Some(Err(Error::RuntimeInvalidated))
-                            }
-                        }
-                    }
-                    EffectDecision::ReturnFailure(cause) => {
-                        Some(Err(classified_error(cause, error)))
-                    }
-                    EffectDecision::ReclaimCapacityThenRetry => {
-                        Some(Err(Error::PhysicalCapacity(error)))
-                    }
-                    EffectDecision::Invalidate
-                    | EffectDecision::RetryAfterProvenNoEffect
-                    | EffectDecision::RetryUnwrittenSuffix
-                    | EffectDecision::Succeed => {
+            Err(error) => match decide_seed_failure(generation, error, &mut budget).await {
+                SeedDecision::Retry(error) => match prepare_retry(sandbox, preparation).await {
+                    Ok(()) => None,
+                    Err(failure) => {
+                        tracing::warn!(
+                            error = %failure,
+                            "Failed to prepare the retry of an initial-file seed"
+                        );
                         generation.invalidate();
-                        Some(Err(Error::RuntimeInvalidated))
+                        Some(Err(Error::Sandbox(error.with_cleanup_failure(failure))))
                     }
-                }
-            }
+                },
+                SeedDecision::Fail(error) => Some(Err(error)),
+            },
         };
         let next = outcome.is_none().then_some(budget);
         Some((outcome, next))
@@ -1156,7 +1139,7 @@ async fn install_resident<Adapter: SandboxFilesystemAdapter>(
     let old = state.declarations();
     let states = observe(sandbox.as_ref(), &old, new, &state.installed)
         .await
-        .map_err(|source| classify_query_error(generation, source))?;
+        .map_err(|source| classify_startup_error(generation, source))?;
     install(
         generation,
         sandbox.as_ref(),
