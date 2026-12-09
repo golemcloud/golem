@@ -845,7 +845,7 @@ pub fn union_branch<'a>(ty: &'a SchemaType, value: &Value) -> Option<&'a SchemaT
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{IntoSchema, SchemaTypeDef};
+    use crate::schema::{IntoSchema, SchemaTypeDef, SecretSpec, TextRestrictions};
     use test_r::test;
 
     #[test]
@@ -894,6 +894,66 @@ mod tests {
     }
 
     #[test]
+    fn processor_config_rejects_nonstatic_and_unbounded_declarations() {
+        let mut declaration = OplogProcessorConfigDeclaration {
+            schema: SchemaGraph::empty(),
+            fields: vec![AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                path: vec!["value".into()],
+                value_type: SchemaType::string(),
+                default_value: None,
+            }],
+        };
+        declaration.validate().unwrap();
+
+        for (ty, message) in [
+            (
+                SchemaType::list(SchemaType::secret(SecretSpec::default())),
+                "processor config cannot use Secret types",
+            ),
+            (
+                SchemaType::list(SchemaType::stream(Some(SchemaType::string()))),
+                "processor config fields must contain static data",
+            ),
+            (
+                SchemaType::list(SchemaType::quota_token(Default::default())),
+                "processor config fields must contain static data",
+            ),
+            (
+                (0..32).fold(SchemaType::string(), |ty, _| SchemaType::list(ty)),
+                "processor config schema exceeds the nesting limit",
+            ),
+            (
+                SchemaType::tuple(vec![SchemaType::u32(); 4096]),
+                "processor config schema exceeds the expanded type size limit",
+            ),
+        ] {
+            declaration.fields[0].value_type = ty;
+            assert_eq!(declaration.validate().unwrap_err().message, message);
+        }
+
+        declaration.fields[0].value_type = SchemaType::string();
+        declaration.fields[0].source = AgentConfigSource::Secret;
+        assert_eq!(
+            declaration.validate().unwrap_err().message,
+            "processor config fields must contain static data"
+        );
+
+        declaration.fields[0].source = AgentConfigSource::Local;
+        declaration.fields[0].path = vec!["x".into(); 33];
+        assert_eq!(
+            declaration.validate().unwrap_err().message,
+            "processor config field path exceeds the nesting limit"
+        );
+
+        declaration.fields[0].path = vec!["x".repeat(256 * 1024)];
+        assert_eq!(
+            declaration.validate().unwrap_err().message,
+            "processor config declaration exceeds the 256 KiB size limit"
+        );
+    }
+
+    #[test]
     fn processor_config_fill_rejects_unknown_duplicate_and_missing_fields() {
         let declaration = OplogProcessorConfigDeclaration {
             schema: SchemaGraph::empty(),
@@ -929,6 +989,81 @@ mod tests {
             assert_eq!(error.origin.path, error_path);
             assert_eq!(error.message, message);
         }
+    }
+
+    #[test]
+    fn processor_config_requires_json_and_an_object_for_an_optional_fields_group() {
+        let declaration = OplogProcessorConfigDeclaration {
+            schema: SchemaGraph::empty(),
+            fields: vec![AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                path: vec!["tls".into(), "ca".into()],
+                value_type: SchemaType::option(SchemaType::string()),
+                default_value: None,
+            }],
+        };
+        for (parameters, message) in [
+            (BTreeMap::new(), "required config group is missing"),
+            (
+                BTreeMap::from([("tls".into(), "false".into())]),
+                "config group must be an object",
+            ),
+            (
+                BTreeMap::from([("tls.ca".into(), "certificate".into())]),
+                "expected a JSON config value",
+            ),
+        ] {
+            assert_eq!(
+                declaration.fill(&parameters, "audit").unwrap_err().message,
+                message
+            );
+        }
+        assert!(
+            declaration
+                .fill(&BTreeMap::from([("tls".into(), "{}".into())]), "audit")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            declaration
+                .fill(
+                    &BTreeMap::from([("tls.ca".into(), r#""certificate""#.into())]),
+                    "audit"
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn processor_config_validates_restrictions_after_decoding_json() {
+        let declaration = OplogProcessorConfigDeclaration {
+            schema: SchemaGraph::empty(),
+            fields: vec![AgentConfigDeclarationSchema {
+                source: AgentConfigSource::Local,
+                path: vec!["label".into()],
+                value_type: SchemaType::text(TextRestrictions {
+                    max_length: Some(3),
+                    ..Default::default()
+                }),
+                default_value: None,
+            }],
+        };
+        let parameters = |label: &str| {
+            BTreeMap::from([(
+                "label".into(),
+                serde_json::json!({ "text": label }).to_string(),
+            )])
+        };
+        assert!(declaration.fill(&parameters("abc"), "audit").is_ok());
+        assert_eq!(
+            declaration
+                .fill(&parameters("abcd"), "audit")
+                .unwrap_err()
+                .message,
+            "value does not match its declared config type"
+        );
     }
 
     #[test]
