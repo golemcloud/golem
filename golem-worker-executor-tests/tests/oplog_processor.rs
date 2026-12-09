@@ -23,7 +23,9 @@ use golem_common::agent_key;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentKey, AgentMode, OwnerKind, ParsedAgentKey};
 use golem_common::model::caller::Caller;
+use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::{ComponentDto, InstalledPlugin, PluginPriority};
+use golem_common::model::component_metadata::ComponentProvisionConfig;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
@@ -230,9 +232,8 @@ async fn processor_foreign_secret_results_require_cards_including_mixed_batches(
     use golem_common::model::agent_secret::{
         AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
     };
+    use golem_common::model::card::StoredCard;
     use golem_common::model::card::owner::EnvironmentOwnerPattern;
-    use golem_common::model::card::{StoredCard, parse_polymorphic_permission};
-    use golem_common::model::component_metadata::ComponentProvisionConfig;
     use golem_common::model::environment::EnvironmentId;
     use golem_common::model::oplog::PublicOplogEntry;
     use golem_common::schema::{
