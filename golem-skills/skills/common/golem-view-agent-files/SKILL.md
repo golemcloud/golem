@@ -15,9 +15,9 @@ The `<AGENT_ID>` format depends on the agent's language — refer to the languag
 golem agent files <AGENT_ID> [PATH] [--latest]
 ```
 
-Lists the files and directories in the given agent's virtual filesystem. If `[PATH]` is omitted it defaults to `/` (the root directory). A never-live agent, such as a sandbox fork, is never started for a listing and gives the error `AGENT_NEVER_LIVE`.
+Lists the files and directories in the given agent's virtual filesystem. If `[PATH]` is omitted it defaults to `/` (the root directory).
 
-A loaded agent lists its live directory. An unloaded or failed agent lists the directory of its newest filesystem snapshot, without a start of the agent, and `agent file-contents` reads each listed file from the same snapshot. A snapshot listing leaves out symbolic links, and a read-only initial file that the snapshot leaves out has the modification time 0. An unloaded agent without a snapshot is loaded and lists its live directory. A failed agent without a snapshot gives the error `AGENT_FILES_NOT_RECONSTRUCTIBLE`.
+A loaded agent lists its live directory. An unloaded or failed agent lists the directory of its newest filesystem snapshot, without a start of the agent, and `agent file-contents` reads each listed file from the same snapshot. A snapshot listing leaves out symbolic links, and a read-only initial file that the snapshot leaves out has the modification time 0. An unloaded agent without a snapshot is loaded and lists its live directory. A failed agent without a snapshot gives the error `AGENT_FILES_NOT_RECONSTRUCTIBLE`. A never-live agent, such as a sandbox fork, lists like a failed agent, without a start.
 
 ### Arguments
 
@@ -25,7 +25,7 @@ A loaded agent lists its live directory. An unloaded or failed agent lists the d
 |----------|-------------|
 | `<AGENT_ID>` | The agent to inspect, e.g. `CounterAgent("c1")` |
 | `[PATH]` | Directory path to list (default: `/`) |
-| `--latest` | Load an unloaded agent and list its live directory instead of its newest snapshot. A failed agent still lists the directory of its newest snapshot. |
+| `--latest` | Load an unloaded agent and list its live directory instead of its newest snapshot. A failed or never-live agent still lists the directory of its newest snapshot. |
 
 ### Examples
 

@@ -507,8 +507,7 @@ message GetFileSystemNodeRequest {
   reserved 6;
   reserved "principal";
   golem.component.Caller caller = 7;
-  // Where the listing finds the files, as for a file read. LIVE is not used. A never-live agent
-  // refuses the listing with AgentNeverLive in both modes.
+  // Where the listing finds the files, as for a file read. LIVE is not used.
   golem.worker.FileReadMode mode = 8;
 }
 
