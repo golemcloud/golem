@@ -23,11 +23,12 @@ use std::fmt::{Display, Formatter};
 
 /// The error of an invocation session that the executor or the worker service rejected before
 /// acceptance, that finished with a failure, or whose attachment the executor aborted. A failure
-/// is the outcome of the invocation. A rejection refuses only the request that got it: a rejected
-/// start did not start the invocation, and a rejected resume refuses that attach without changing
-/// the invocation. An abort ends this attachment and says nothing about whether the invocation
-/// completes. The DSL returns it inside an
-/// [`anyhow::Error`]; read it with [`InvocationErrorExt`] or check it with
+/// is the outcome of the invocation. A rejection is the answer the session gave to the request
+/// that got it, before any acceptance: the caller holds no invocation from it. It does not prove
+/// that nothing was admitted, because the executor can already have started work, for example
+/// for an external streaming start. A rejected resume refuses only that attach. An abort ends
+/// this attachment and says nothing about whether the invocation completes. The DSL returns it
+/// inside an [`anyhow::Error`]; read it with [`InvocationErrorExt`] or check it with
 /// [`crate::assert_worker_error!`].
 #[derive(Debug)]
 pub enum InvocationError {

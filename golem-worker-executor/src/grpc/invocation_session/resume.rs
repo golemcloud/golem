@@ -13,14 +13,14 @@
 // limitations under the License.
 
 use super::{
-    Arc, HasAll, HashMap, InvocationAccepted, InvocationRejected, InvocationRequest,
-    InvocationResponse, InvocationSessionResult, InvocationSessionState, InvocationStart,
-    PersistedInvocationTarget, ResponseLease, ResumeAttach, SessionError, SessionStreamRole,
-    UsesAllDeps, WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, build_resume_attempt,
-    detach_durable_attachment, durable_stream_mapping_to_proto, ends_only_the_attachment,
-    invocation_response, is_attachment_termination, persisted_result_and_finished,
-    pre_acceptance_rejection_reason, preparation_failure, resumed_input_schema,
-    route_durable_request, send_attachment_revocation, send_protocol_failure,
+    Arc, HasAll, HashMap, InvocationAccepted, InvocationRequest, InvocationResponse,
+    InvocationSessionResult, InvocationSessionState, InvocationStart, PersistedInvocationTarget,
+    ResponseLease, ResumeAttach, ResumeIdentity, SessionError, SessionStreamRole, UsesAllDeps,
+    WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, build_resume_attempt,
+    detach_durable_attachment, durable_stream_mapping_to_proto, end_unless_current_attachment,
+    ends_only_the_attachment, invocation_response, is_attachment_termination,
+    persisted_result_and_finished, resume_preparation_failure, resume_rejection,
+    resumed_input_schema, route_durable_request, send_attachment_revocation, send_protocol_failure,
     send_resumed_finished, until_response_closed, with_input_server_terminals,
 };
 
@@ -121,8 +121,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     detach_durable_attachment(Some(streams)).await;
                     return Err(error);
                 }
-                if streams.ensure_current_attachment().await.is_err() {
-                    send_attachment_revocation(&outward, Ok(())).await;
+                if end_unless_current_attachment(
+                    &outward,
+                    &streams,
+                    "the durable attachment was fenced by a later epoch",
+                )
+                .await
+                {
                     attachment_ended = true;
                     return Err(WorkerExecutorError::runtime("queued resume attachment was fenced"));
                 }
@@ -376,18 +381,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         {
             return;
         }
-        if acceptance.replayed && streams.ensure_current_attachment().await.is_err() {
-            let _ = responses
-                .send(InvocationResponse {
-                    response: Some(invocation_response::Response::AttachmentRevoked(
-                        golem_api_grpc::proto::golem::worker::AttachmentRevoked {
-                            details:
-                                "the replayed attachment attempt has been fenced by a later epoch"
-                                    .to_string(),
-                        },
-                    )),
-                })
-                .await;
+        if acceptance.replayed
+            && end_unless_current_attachment(
+                &responses,
+                &streams,
+                "the replayed attachment attempt has been fenced by a later epoch",
+            )
+            .await
+        {
             drop(responses);
             let _ = forwarder.await;
             return;
@@ -607,37 +608,15 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     }
 }
 
-/// The keyed rejection of a resume that failed before the executor decided.
-fn resume_rejection(
-    error: WorkerExecutorError,
-    (idempotency_key, agent_id): RejectionIdentity,
-) -> InvocationRejected {
-    InvocationRejected {
-        reason: pre_acceptance_rejection_reason(&error) as i32,
-        error: error.to_string(),
-        idempotency_key,
-        agent_id,
-        component_revision: None,
-        worker_error: Some(error.into()),
-    }
-}
-
-type RejectionIdentity = (
-    Option<golem_schema::proto::golem::common::Uuid>,
-    Option<golem_api_grpc::proto::golem::worker::AgentId>,
-);
-
-/// Sends the answer to a failure while preparing the resumed attachment (`preparation_failure`).
+/// Sends the answer to a failure while preparing the resumed attachment.
 async fn answer_preparation_failure(
     outward: &super::InvocationSessionSender,
     protocol_state: &mut InvocationSessionState,
     queued_accepted: bool,
     error: WorkerExecutorError,
-    identity: RejectionIdentity,
+    identity: ResumeIdentity,
 ) {
-    match preparation_failure(queued_accepted, error, |error| {
-        resume_rejection(error, identity)
-    }) {
+    match resume_preparation_failure(queued_accepted, error, identity) {
         Ok(rejection) => {
             if protocol_state.validate_response(&rejection).is_ok() {
                 let _ = outward.send(rejection).await;

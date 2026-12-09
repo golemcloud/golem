@@ -213,11 +213,11 @@ use request::{effective_session_identity, require_expected_callee_fingerprint};
 
 mod response;
 use response::{
-    abort_worker_failure, persisted_invocation_result, persisted_result_and_finished,
-    pre_acceptance_rejection_reason, preparation_failure, rejection_worker_error,
-    send_attachment_revocation, send_protocol_failure, send_rejection,
-    send_rejection_with_worker_error, send_resumed_finished, send_unvalidated_rejection,
-    send_worker_failure,
+    ResumeIdentity, abort_worker_failure, end_unless_current_attachment,
+    persisted_invocation_result, persisted_result_and_finished, pre_acceptance_rejection_reason,
+    resume_preparation_failure, resume_rejection, send_attachment_revocation, send_or_abort,
+    send_protocol_failure, send_rejection, send_rejection_with_worker_error, send_resumed_finished,
+    send_unvalidated_rejection, send_worker_failure, start_preparation_failure,
 };
 
 mod attachment;

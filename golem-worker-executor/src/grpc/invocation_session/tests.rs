@@ -57,6 +57,18 @@ async fn routed_stream_session(
     Arc<tokio::sync::Mutex<InvocationSessionState>>,
     golem_common::model::durable_stream::DurableStreamHandle,
 ) {
+    routed_stream_session_on(Arc::new(TestOplog::default()), role).await
+}
+
+/// A stream session attached at epoch 1 with one mapped stream of `role`, kept in `oplog`.
+async fn routed_stream_session_on(
+    oplog: Arc<TestOplog>,
+    role: SessionStreamRole,
+) -> (
+    StreamSession,
+    Arc<tokio::sync::Mutex<InvocationSessionState>>,
+    golem_common::model::durable_stream::DurableStreamHandle,
+) {
     use crate::durable_host::durable_stream::DurableStreamStore;
     use crate::durable_host::durable_stream::tests::{identity, registration};
     use crate::services::oplog::Oplog;
@@ -68,7 +80,6 @@ async fn routed_stream_session(
     use golem_common::model::oplog::{OplogEntry, payload::OplogPayload};
 
     let identity = identity();
-    let oplog = Arc::new(TestOplog::default());
     let producer = DurableStreamStore::load(
         oplog.clone(),
         identity.environment_id,
@@ -499,11 +510,11 @@ fn a_rejection_for_an_unreadable_oplog_carries_the_agent_failure() {
     let unreadable = unreadable();
     let expected: WorkerExecutionError = WorkerExecutorError::from(unreadable.clone()).into();
     assert_eq!(
-        rejection_worker_error(&SessionError::Unreadable(unreadable)),
+        response::rejection_worker_error(&SessionError::Unreadable(unreadable)),
         Some(expected)
     );
     assert_eq!(
-        rejection_worker_error(&SessionError::Failed("boom".to_string())),
+        response::rejection_worker_error(&SessionError::Failed("boom".to_string())),
         None
     );
 }
@@ -857,51 +868,59 @@ async fn a_preparation_failure_is_rejected_before_the_decision_and_aborts_a_queu
         low_bits,
     };
     let key = Some(uuid(6));
-    let failures = [
+    let start = InvocationStart {
+        method_name: Some("run".into()),
+        input: Some(
+            golem_schema::proto::golem::schema::SchemaValue::try_from(SchemaValue::Tuple {
+                elements: vec![],
+            })
+            .unwrap(),
+        ),
+        idempotency_key: Some(golem_common::model::IdempotencyKey::new("prepared".into()).into()),
+        ..Default::default()
+    };
+    let resume = ResumeAttach {
+        idempotency_key: key,
+        agent_id: Some(AgentId::from_parts(7, 1).into()),
+        environment_id: Some(golem_api_grpc::proto::golem::common::EnvironmentId {
+            value: Some(uuid(3)),
+        }),
+        attachment_id: Some(uuid(1)),
+        attempt_id: Some(uuid(5)),
+        expected_callee_fingerprint: Some(uuid(4)),
+        expected_epoch: 1,
+        operation: golem_api_grpc::proto::golem::worker::ResumeOperation::Resume as i32,
+        ..Default::default()
+    };
+    for failure in [
         SessionError::Failed("corrupt input history".into()),
         SessionError::Unreadable(unreadable()),
-    ];
-    for failure in failures {
-        let error = failure.into_worker_executor_error(WorkerExecutorError::runtime);
-        let reject = |error: WorkerExecutorError| InvocationRejected {
-            reason: pre_acceptance_rejection_reason(&error) as i32,
-            error: error.to_string(),
-            idempotency_key: key,
-            worker_error: Some(error.into()),
-            ..Default::default()
+    ] {
+        let error = failure
+            .clone()
+            .into_worker_executor_error(WorkerExecutorError::runtime);
+        let answers = |queued| {
+            [
+                (
+                    invocation_request::Request::Start(start.clone()),
+                    start_preparation_failure(queued, failure.clone(), &start),
+                ),
+                (
+                    invocation_request::Request::ResumeAttach(resume.clone()),
+                    resume_preparation_failure(
+                        queued,
+                        error.clone(),
+                        (resume.idempotency_key, resume.agent_id),
+                    ),
+                ),
+            ]
         };
 
-        // Before the decision, the start and the resume both get a keyed rejection that the
-        // protocol accepts as the end of the session.
-        let rejection = preparation_failure(false, error.clone(), reject).unwrap();
-        for request in [
-            invocation_request::Request::Start(InvocationStart {
-                method_name: Some("run".into()),
-                input: Some(
-                    golem_schema::proto::golem::schema::SchemaValue::try_from(SchemaValue::Tuple {
-                        elements: vec![],
-                    })
-                    .unwrap(),
-                ),
-                idempotency_key: Some(
-                    golem_common::model::IdempotencyKey::new("prepared".into()).into(),
-                ),
-                ..Default::default()
-            }),
-            invocation_request::Request::ResumeAttach(ResumeAttach {
-                idempotency_key: key,
-                agent_id: Some(AgentId::from_parts(7, 1).into()),
-                environment_id: Some(golem_api_grpc::proto::golem::common::EnvironmentId {
-                    value: Some(uuid(3)),
-                }),
-                attachment_id: Some(uuid(1)),
-                attempt_id: Some(uuid(5)),
-                expected_callee_fingerprint: Some(uuid(4)),
-                expected_epoch: 1,
-                operation: golem_api_grpc::proto::golem::worker::ResumeOperation::Resume as i32,
-                ..Default::default()
-            }),
-        ] {
+        // Before the decision, each request gets a rejection that ends its session. An ordinary
+        // start has no final invocation ID yet; a resume echoes the ID it requested.
+        for (request, answer) in answers(false) {
+            let resumed = matches!(request, invocation_request::Request::ResumeAttach(_));
+            let rejection = answer.unwrap();
             let mut state = InvocationSessionState::default();
             state
                 .validate_trusted_request(&InvocationRequest {
@@ -910,22 +929,77 @@ async fn a_preparation_failure_is_rejected_before_the_decision_and_aborts_a_queu
                 .unwrap();
             state.validate_response(&rejection).unwrap();
             assert!(state.is_complete());
+            let Some(invocation_response::Response::Rejected(rejected)) = rejection.response else {
+                panic!("expected a rejection, got {rejection:?}");
+            };
+            assert_eq!(rejected.idempotency_key, if resumed { key } else { None });
+            assert_eq!(
+                rejected.agent_id,
+                resumed.then(|| AgentId::from_parts(7, 1).into())
+            );
+            if resumed || matches!(failure, SessionError::Unreadable(_)) {
+                assert_eq!(rejected.worker_error, Some(error.clone().into()));
+            }
         }
-        let Some(invocation_response::Response::Rejected(rejected)) = &rejection.response else {
-            panic!("expected a rejection, got {rejection:?}");
-        };
-        assert_eq!(rejected.worker_error, Some(error.clone().into()));
 
         // After a queued acceptance, the attachment ends with the cause instead of a frame.
-        let status = preparation_failure(true, error.clone(), reject).unwrap_err();
-        let (responses, received) = InvocationSessionSender::channel(1);
-        responses.abort(status).await;
+        for (_, answer) in answers(true) {
+            let (responses, received) = InvocationSessionSender::channel(1);
+            send_or_abort(&responses, answer).await;
+            let mut stream = retained_response_stream(received, ResponseLease::default());
+            let aborted = stream.next().await.unwrap().unwrap_err();
+            assert_eq!(aborted.message(), error.to_string());
+            assert_eq!(
+                WorkerExecutionError::decode(aborted.details()).unwrap(),
+                error.clone().into()
+            );
+            assert!(stream.next().await.is_none());
+        }
+    }
+}
+
+#[test]
+async fn only_a_fence_revokes_an_attachment_and_an_unreadable_authority_aborts_it() {
+    use futures::StreamExt;
+
+    let details = "the durable attachment was fenced by a later epoch";
+    // A detach fences the attachment, which the client sees as a revocation.
+    let (streams, _, _) =
+        routed_stream_session_on(Arc::new(TestOplog::default()), SessionStreamRole::Output).await;
+    let (responses, received) = InvocationSessionSender::channel(2);
+    assert!(!end_unless_current_attachment(&responses, &streams, details).await);
+    assert!(streams.detach_current().await.unwrap());
+    assert!(end_unless_current_attachment(&responses, &streams, details).await);
+    drop(responses);
+    let mut stream = retained_response_stream(received, ResponseLease::default());
+    assert_eq!(
+        stream.next().await.unwrap().unwrap().response,
+        Some(invocation_response::Response::AttachmentRevoked(
+            golem_api_grpc::proto::golem::worker::AttachmentRevoked {
+                details: details.to_string(),
+            }
+        ))
+    );
+    assert!(stream.next().await.is_none());
+
+    // A failed read of the attachment authority is no replacement: it aborts with its cause.
+    for failure in [
+        SessionError::Unreadable(unreadable()),
+        SessionError::Failed("attachment authority read failed".into()),
+    ] {
+        let oplog = Arc::new(TestOplog::default());
+        let (streams, _, _) =
+            routed_stream_session_on(oplog.clone(), SessionStreamRole::Output).await;
+        oplog.make_session_status_unreadable(failure.clone());
+        let (responses, received) = InvocationSessionSender::channel(2);
+        assert!(end_unless_current_attachment(&responses, &streams, details).await);
         let mut stream = retained_response_stream(received, ResponseLease::default());
         let aborted = stream.next().await.unwrap().unwrap_err();
-        assert_eq!(aborted.message(), error.to_string());
+        let expected = failure.into_worker_executor_error(WorkerExecutorError::runtime);
+        assert_eq!(aborted.message(), expected.to_string());
         assert_eq!(
             WorkerExecutionError::decode(aborted.details()).unwrap(),
-            error.into()
+            expected.into()
         );
         assert!(stream.next().await.is_none());
     }

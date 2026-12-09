@@ -18,14 +18,14 @@ use super::{
     InvocationSessionResult, InvocationSessionState, ResponseLease, SessionError,
     SessionStreamRole, StreamSession, UsesAllDeps, WorkerCtx, WorkerExecutorError,
     WorkerExecutorImpl, abort_worker_failure, detach_durable_attachment,
-    durable_stream_mapping_to_proto, end_attachment_on_failure, ends_only_the_attachment,
-    invocation_request, invocation_response, invocation_session_completion,
-    invocation_session_result, persisted_invocation_result, pre_acceptance_rejection_reason,
-    proto_agent_id_string, race_invocation_acceptance, rejection_worker_error, request_agent_id,
-    request_idempotency_key, route_durable_request, send_attachment_revocation,
-    send_protocol_failure, send_rejection, send_rejection_with_worker_error,
-    send_unvalidated_rejection, send_worker_failure, until_response_closed,
-    with_input_server_terminals,
+    durable_stream_mapping_to_proto, end_attachment_on_failure, end_unless_current_attachment,
+    ends_only_the_attachment, invocation_request, invocation_response,
+    invocation_session_completion, invocation_session_result, persisted_invocation_result,
+    pre_acceptance_rejection_reason, proto_agent_id_string, race_invocation_acceptance,
+    request_agent_id, request_idempotency_key, route_durable_request, send_attachment_revocation,
+    send_or_abort, send_protocol_failure, send_rejection, send_rejection_with_worker_error,
+    send_unvalidated_rejection, send_worker_failure, start_preparation_failure,
+    until_response_closed, with_input_server_terminals,
 };
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -298,9 +298,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 Ok((prepared, streams)) => {
                     if let Some(queued) = &accepted.durable_streams
                         && !accepted.joined_origin_observer
-                        && queued.ensure_current_attachment().await.is_err()
+                        && end_unless_current_attachment(
+                            &responses,
+                            queued,
+                            "the durable attachment was fenced by a later epoch",
+                        )
+                        .await
                     {
-                        send_attachment_revocation(&responses, Ok(())).await;
                         return;
                     }
                     accepted.component_revision =
@@ -349,22 +353,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         error = %error,
                         "Invocation session input high-water lookup failed"
                     );
-                    if was_queued {
-                        abort_worker_failure(
-                            &responses,
-                            error.into_worker_executor_error(WorkerExecutorError::runtime),
-                        )
+                    send_or_abort(&responses, start_preparation_failure(was_queued, error, &start))
                         .await;
-                        return;
-                    }
-                    send_rejection_with_worker_error(
-                        &responses,
-                        InvocationRejectionReason::Internal,
-                        error.to_string(),
-                        rejection_worker_error(&error),
-                        &start,
-                    )
-                    .await;
                     return;
                 }
             }
@@ -396,22 +386,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         error = %error,
                         "Invocation session input terminal lookup failed"
                     );
-                    if was_queued {
-                        abort_worker_failure(
-                            &responses,
-                            error.into_worker_executor_error(WorkerExecutorError::runtime),
-                        )
+                    send_or_abort(&responses, start_preparation_failure(was_queued, error, &start))
                         .await;
-                        return;
-                    }
-                    send_rejection_with_worker_error(
-                        &responses,
-                        InvocationRejectionReason::Internal,
-                        error.to_string(),
-                        rejection_worker_error(&error),
-                        &start,
-                    )
-                    .await;
                     return;
                 }
             },
@@ -554,19 +530,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         }
         if accepted.durable_replayed
             && let Some(streams) = &accepted.durable_streams
-            && streams.ensure_current_attachment().await.is_err()
+            && end_unless_current_attachment(
+                &responses,
+                streams,
+                "the replayed start attachment has been fenced by a later epoch",
+            )
+            .await
         {
-            let _ = responses
-                .send(InvocationResponse {
-                    response: Some(invocation_response::Response::AttachmentRevoked(
-                        golem_api_grpc::proto::golem::worker::AttachmentRevoked {
-                            details:
-                                "the replayed start attachment has been fenced by a later epoch"
-                                    .to_string(),
-                        },
-                    )),
-                })
-                .await;
             return;
         }
 

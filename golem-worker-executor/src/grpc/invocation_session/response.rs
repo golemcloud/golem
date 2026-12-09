@@ -281,11 +281,31 @@ pub(super) async fn send_rejection_with_worker_error(
     worker_error: Option<WorkerExecutionError>,
     start: &InvocationStart,
 ) {
-    send_unvalidated_rejection(
-        responses,
-        reason,
+    let _ = responses
+        .send(InvocationResponse {
+            response: Some(invocation_response::Response::Rejected(start_rejection(
+                reason,
+                error,
+                worker_error,
+                start,
+            ))),
+        })
+        .await;
+}
+
+/// The rejection of a start. Only a lookup names the final invocation ID, because an ordinary
+/// start has not got one yet.
+fn start_rejection(
+    reason: InvocationRejectionReason,
+    error: String,
+    worker_error: Option<WorkerExecutionError>,
+    start: &InvocationStart,
+) -> InvocationRejected {
+    InvocationRejected {
+        reason: reason as i32,
         error,
-        (start.mode == golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32)
+        idempotency_key: (start.mode
+            == golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32)
             .then(|| {
                 start
                     .idempotency_key
@@ -296,10 +316,10 @@ pub(super) async fn send_rejection_with_worker_error(
                     .map(Into::into)
             })
             .flatten(),
-        super::request::start_agent_id(start),
+        agent_id: super::request::start_agent_id(start),
+        component_revision: None,
         worker_error,
-    )
-    .await;
+    }
 }
 
 async fn send_failure(
@@ -393,20 +413,117 @@ pub(super) async fn send_protocol_failure(
 }
 
 /// The answer to a failure while preparing an attachment, before it is ready. A request that the
-/// executor has not decided yet gets the keyed rejection that `reject` builds. An attachment that
-/// a queued `Accepted` already announced is aborted with the cause: the invocation stays accepted,
-/// and a resume reads its outcome, so the failure is neither a rejection nor a completion.
-pub fn preparation_failure(
+/// executor has not decided yet gets `rejection`. An attachment that a queued `Accepted` already
+/// announced is aborted with the cause: the invocation stays accepted, and a resume reads its
+/// outcome, so the failure is neither a rejection nor a completion.
+fn preparation_failure(
     queued_accepted: bool,
     error: WorkerExecutorError,
-    reject: impl FnOnce(WorkerExecutorError) -> InvocationRejected,
+    rejection: InvocationRejected,
 ) -> Result<InvocationResponse, tonic::Status> {
     if queued_accepted {
         Err(worker_failure_status(error))
     } else {
         Ok(InvocationResponse {
-            response: Some(invocation_response::Response::Rejected(reject(error))),
+            response: Some(invocation_response::Response::Rejected(rejection)),
         })
+    }
+}
+
+/// The answer to a failed input read while a start prepares its attachment.
+pub fn start_preparation_failure(
+    queued_accepted: bool,
+    error: SessionError,
+    start: &InvocationStart,
+) -> Result<InvocationResponse, tonic::Status> {
+    let rejection = start_rejection(
+        InvocationRejectionReason::Internal,
+        error.to_string(),
+        rejection_worker_error(&error),
+        start,
+    );
+    preparation_failure(
+        queued_accepted,
+        error.into_worker_executor_error(WorkerExecutorError::runtime),
+        rejection,
+    )
+}
+
+/// The idempotency key and agent ID that a resume requested, which its rejection echoes.
+pub type ResumeIdentity = (
+    Option<golem_schema::proto::golem::common::Uuid>,
+    Option<golem_api_grpc::proto::golem::worker::AgentId>,
+);
+
+/// The keyed rejection of a resume that failed before the executor decided.
+pub fn resume_rejection(
+    error: WorkerExecutorError,
+    (idempotency_key, agent_id): ResumeIdentity,
+) -> InvocationRejected {
+    InvocationRejected {
+        reason: pre_acceptance_rejection_reason(&error) as i32,
+        error: error.to_string(),
+        idempotency_key,
+        agent_id,
+        component_revision: None,
+        worker_error: Some(error.into()),
+    }
+}
+
+/// The answer to a failure while a resume prepares its attachment.
+pub fn resume_preparation_failure(
+    queued_accepted: bool,
+    error: WorkerExecutorError,
+    identity: ResumeIdentity,
+) -> Result<InvocationResponse, tonic::Status> {
+    let rejection = resume_rejection(error.clone(), identity);
+    preparation_failure(queued_accepted, error, rejection)
+}
+
+/// Ends the attachment unless its durable authority still holds it, and returns whether it ended.
+/// A later epoch or a detach fences the attachment, which sends `AttachmentRevoked` with
+/// `details`. A failed authority read, such as an unreadable oplog, is no replacement: it aborts
+/// the attachment with the typed cause, so the client does not reattach to a lost session.
+pub async fn end_unless_current_attachment(
+    responses: &super::InvocationSessionSender,
+    streams: &StreamSession,
+    details: &str,
+) -> bool {
+    match streams.ensure_current_attachment().await {
+        Ok(()) => false,
+        Err(error) if error.starts_with("StaleEpoch:") => {
+            let _ = responses
+                .send(InvocationResponse {
+                    response: Some(invocation_response::Response::AttachmentRevoked(
+                        golem_api_grpc::proto::golem::worker::AttachmentRevoked {
+                            details: details.to_string(),
+                        },
+                    )),
+                })
+                .await;
+            true
+        }
+        Err(error) => {
+            abort_worker_failure(
+                responses,
+                error.into_worker_executor_error(WorkerExecutorError::runtime),
+            )
+            .await;
+            true
+        }
+    }
+}
+
+/// Sends a decided answer, or aborts the attachment with its status.
+pub async fn send_or_abort(
+    responses: &super::InvocationSessionSender,
+    answer: Result<InvocationResponse, tonic::Status>,
+) {
+    match answer {
+        Ok(response) => {
+            let _ = responses.send(response).await;
+        }
+        Err(status) => responses.abort(status).await,
     }
 }
 
