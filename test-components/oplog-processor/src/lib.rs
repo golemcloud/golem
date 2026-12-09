@@ -1,4 +1,4 @@
-use golem_rust::agentic::Config;
+use golem_rust::agentic::{Config, ConfigValueError};
 use golem_rust::bindings::golem::api::oplog::{
     AgentInvocation, OplogEntry, OplogIndex, PublicCaller, PublicOplogEntry, PublicPrincipal,
     enrich_oplog_entries,
@@ -15,7 +15,7 @@ use golem_rust::{
 };
 use uuid::Uuid;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 #[agent_client]
@@ -77,6 +77,7 @@ struct BatchCallback {
     caller: CallerRecord,
     secret_probe: Option<Result<Vec<String>, String>>,
     settings: Option<Settings>,
+    initializer_config_denied: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -198,6 +199,7 @@ struct DurableEntryRecord {
 thread_local! {
     static CURRENT_INVOCATIONS: RefCell<HashMap<String, StartedInvocation>> =
         RefCell::new(HashMap::new());
+    static INITIALIZER_CONFIG_DENIED: Cell<bool> = const { Cell::new(false) };
 }
 
 struct OplogProcessorComponent;
@@ -216,6 +218,16 @@ struct ProcessorConfig {
 struct Settings {
     batch_limit: u32,
     labels: Vec<String>,
+}
+
+#[ctor::ctor]
+fn probe_config_before_batch() {
+    if std::env::var_os("PROBE_PROCESSOR_CONFIG_ON_INIT").is_some() {
+        INITIALIZER_CONFIG_DENIED.set(matches!(
+            Config::<ProcessorConfig>::new().get(),
+            Err(ConfigValueError::PermissionDenied)
+        ));
+    }
 }
 
 impl OplogProcessorGuest for OplogProcessorComponent {
@@ -389,6 +401,7 @@ impl OplogProcessorGuest for OplogProcessorComponent {
                 },
                 secret_probe,
                 settings,
+                initializer_config_denied: INITIALIZER_CONFIG_DENIED.get(),
             };
             let json = serde_json::to_string(&batch).map_err(|err| err.to_string())?;
             send_http_post(&url, json.into_bytes()).await?;

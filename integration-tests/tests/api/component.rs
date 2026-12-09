@@ -1463,6 +1463,17 @@ async fn processor_declaration_is_required_and_validated_on_upload(
         .client
         .update_component(
             &processor.id.0,
+            &component_update(processor.revision),
+            Some(wasm.clone()),
+            None::<Vec<u8>>,
+        )
+        .await;
+    assert_api_error(&result, 400, error_code::COMPONENT_PROCESSING_ERROR);
+
+    let result = test
+        .client
+        .update_component(
+            &processor.id.0,
             &ComponentUpdate {
                 oplog_processor_config: Some(invalid(SchemaType::secret(SecretSpec::default()))),
                 ..component_update(processor.revision)

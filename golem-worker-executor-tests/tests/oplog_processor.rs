@@ -748,6 +748,10 @@ async fn recover_accepted_batch(
     assert_eq!(callback["first_entry_index"], 1);
     assert_eq!(callback["entry_count"], 1);
     assert_eq!(
+        callback["initializer_config_denied"], true,
+        "the host denied config access from the processor's initializer"
+    );
+    assert_eq!(
         callback["settings"],
         serde_json::json!({"batch_limit": 17, "labels": ["west", "staging"]})
     );
@@ -888,7 +892,21 @@ async fn processor_only_owner_recovers_accepted_batch_and_deduplicates(
     } = GatedExecutor::start(deps, last_unique_id).await?;
     let processor = executor
         .component_dep(&context.default_environment_id, processor_component)
+        .unique()
         .store()
+        .await?;
+    let mut config = ComponentProvisionConfig::default();
+    config
+        .env
+        .insert("PROBE_PROCESSOR_CONFIG_ON_INIT".into(), "1".into());
+    config
+        .initial_permissions
+        .lower_positive
+        .push(parse_polymorphic_permission(
+            "env(?agent) @ * : read : PROBE_PROCESSOR_CONFIG_ON_INIT",
+        )?);
+    deps.component_writer
+        .set_component_provision_config(&processor.id, processor.revision, config)
         .await?;
     let processor = deps
         .component_writer
