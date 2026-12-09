@@ -4679,7 +4679,7 @@ async fn entity_secret_policy_denies_unrevealable_owner_secret_at_reveal(
         .secret_keys(
             SecretKeyScope::Keys(BTreeSet::from([
                 CanonicalAgentSecretPath(vec!["secret".to_string()]),
-                CanonicalAgentSecretPath(vec!["nested".to_string(), "nested_secret".to_string()]),
+                CanonicalAgentSecretPath(vec!["nested".to_string(), "nestedSecret".to_string()]),
             ])),
             SecretKeyScope::Keys(BTreeSet::new()),
         )
@@ -4903,7 +4903,7 @@ async fn start_secret_policy_executor(
     let nested_secret = owner_secret(
         environment_id,
         AgentSecretId::new(),
-        CanonicalAgentSecretPath(vec!["nested".to_string(), "nested_secret".to_string()]),
+        CanonicalAgentSecretPath(vec!["nested".to_string(), "nestedSecret".to_string()]),
         42_i32,
     )?;
     let environment_state = Arc::new(TestEnvironmentStateService::default());

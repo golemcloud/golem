@@ -255,7 +255,7 @@ async fn fixture(
             owner: AgentSecretOwner::Environment,
             destinations: vec![],
             environment_id,
-            path: CanonicalAgentSecretPath(vec!["context_secret".to_string()]),
+            path: CanonicalAgentSecretPath(vec!["contextSecret".to_string()]),
             revision: AgentSecretRevision::INITIAL,
             secret_type: SchemaGraph::anonymous(SchemaType::string()),
             secret_value: Some(SchemaValue::String(value.to_string())),
