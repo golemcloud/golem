@@ -394,23 +394,18 @@ impl KeyValueStorage for PostgresKeyValueStorage {
         self.pool
             .with_tx(svc_name, api_name, move |tx| {
                 async move {
-                    // The expiry row is locked first, as the sweep locks it before the rows. Its
-                    // deadline changes only when the compare matches, below: a refused write
+                    // The expiry row is locked first, as the sweep locks it before the rows. One
+                    // upsert inserts and locks it, also when the sweep removed it after this
+                    // transaction began, so a write that matches always finds the row to renew.
+                    // Its deadline changes only when the compare matches, below: a refused write
                     // writes nothing, so it does not keep the namespace alive.
                     if let Some(expires_at) = expires_at {
                         tx.execute(
                             sqlx::query(
-                                "INSERT INTO kv_namespace_expiry (namespace, expires_at) VALUES ($1, $2) ON CONFLICT (namespace) DO NOTHING;",
+                                "INSERT INTO kv_namespace_expiry (namespace, expires_at) VALUES ($1, $2) ON CONFLICT (namespace) DO UPDATE SET expires_at = kv_namespace_expiry.expires_at;",
                             )
                             .bind(&namespace)
                             .bind(expires_at),
-                        )
-                        .await?;
-                        tx.execute(
-                            sqlx::query(
-                                "SELECT 1 FROM kv_namespace_expiry WHERE namespace = $1 FOR UPDATE;",
-                            )
-                            .bind(&namespace),
                         )
                         .await?;
                     }
