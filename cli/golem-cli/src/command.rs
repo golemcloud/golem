@@ -2042,6 +2042,7 @@ pub mod worker {
             path: String,
             /// List the live directory: load an unloaded agent instead of listing its newest
             /// filesystem snapshot. A failed agent still lists the directory of its newest snapshot.
+            /// A never-live agent gives AGENT_NEVER_LIVE in both modes.
             #[arg(long)]
             latest: bool,
         },

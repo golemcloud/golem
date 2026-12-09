@@ -1666,8 +1666,9 @@ update with `AgentNeverLive`, because a manual update runs the save hook as a li
 No management read starts it, also while an update is pending: a file read in `NewestSnapshot` or
 `Latest` mode reads the filesystem snapshot that `filesystem_snapshot_of_start` selects, as for a
 failed agent, or gives `FilesNotReconstructible` without one
-(`grpc/filesystem.rs::read_file_without_start`), and `get_existing_running` refuses a listing, a
-wallet read and a `Live` mode file read with `AgentNeverLive` before `start_if_needed`.
+(`grpc/filesystem.rs::without_start`), and `get_existing_running` refuses a listing, a wallet read
+and a `Live` mode file read with `AgentNeverLive` before `start_if_needed`. A listing leaves a
+never-live agent to that refusal: it calls `without_start` without `never_live_snapshot`.
 Its replay cursor never publishes Live: settling
 ends in `ReplayTransitionPhase::Ended`, which releases the replay events, and every consumer of
 `FinishReplayToLive::Ended` stops with `InterruptKind::NeverLive`, which writes nothing. Ordinary

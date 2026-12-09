@@ -506,7 +506,8 @@ impl WorkerApi {
     /// without a snapshot is loaded and lists its live directory. A failed agent without a
     /// snapshot gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. With `latest`, an agent that can run is
     /// loaded and lists its live directory. The `source` field is `live`, or `snapshot` with the
-    /// oplog index of the snapshot.
+    /// oplog index of the snapshot. A never-live agent, such as a sandbox fork, gives
+    /// `AGENT_NEVER_LIVE` without a start, also when it has a snapshot.
     #[oai(
         path = "/:environment_id/agents/:agent_id/files/:file_name",
         method = "get",
