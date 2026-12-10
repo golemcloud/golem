@@ -2063,6 +2063,14 @@ fn an_invocation_wallet_holds_only_the_cards_of_its_invocation() {
         },
         confined(child.clone(), &i8),
         Card {
+            bounds: vec![],
+            ..child.clone()
+        },
+        Card {
+            bounds: vec![Bound::Invocation(i8.clone())],
+            ..child.clone()
+        },
+        Card {
             id: CardId::Lent {
                 invocation: i8.clone(),
                 ordinal: 0,

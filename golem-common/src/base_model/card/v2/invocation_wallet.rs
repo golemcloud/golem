@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{Card, CardId, InvocationRef};
+use super::{Bound, Card, CardId, InvocationRef};
 
 /// The cards that one invocation holds on top of its principal's wallet. They end with the
 /// invocation.
@@ -26,7 +26,7 @@ pub struct InvocationWallet {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InvocationWalletError {
-    #[error("the child must have a lent card ID of the invocation and be confined to it")]
+    #[error("the child must have a lent card ID of the invocation and be bound and confined to it")]
     Child,
     #[error("an agent invocation installs into the agent's wallet")]
     AgentInstall,
@@ -51,8 +51,13 @@ impl InvocationWallet {
             Some(Card {
                 id: CardId::Lent { invocation: of, .. },
                 confinement: Some(confined),
+                bounds,
                 ..
-            }) if *of == invocation && *confined == invocation => {}
+            }) if *of == invocation
+                && *confined == invocation
+                && bounds
+                    .iter()
+                    .any(|bound| matches!(bound, Bound::Invocation(to) if *to == invocation)) => {}
             Some(_) => return Err(InvocationWalletError::Child),
             None => {}
         }
