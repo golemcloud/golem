@@ -679,15 +679,13 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     let mut runtime = agent.runtime.store.lock().await;
                     match &self.parent.parsed_agent_id {
                         // Only a Wasm primary has guest invocations that overlap.
-                        Some(agent_id) if runtime.wasm_mut().is_ok() => {
+                        Some(agent_id) if runtime.wasm_mut().is_ok() => runtime.with_data(|ctx| {
                             InvocationOverlap::of_agent_type(
-                                runtime
-                                    .data()
-                                    .component_metadata()
+                                ctx.component_metadata()
                                     .metadata
                                     .find_agent_type_by_name_ref(&agent_id.agent_type),
                             )
-                        }
+                        }),
                         _ => InvocationOverlap::Serial,
                     }
                 };
@@ -708,9 +706,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                             .store
                             .lock()
                             .await
-                            .data()
-                            .durable_ctx()
-                            .last_state_change(),
+                            .with_data(|ctx| ctx.durable_ctx().last_state_change()),
                         SnapshotPolicy::EveryNInvocation { .. } | SnapshotPolicy::Disabled => None,
                     };
                     let mut inner_loop = InnerInvocationLoop {
@@ -799,12 +795,9 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                 suspend,
                             } => {
                                 store.mark_primary_execution_stopped();
-                                store
-                                    .lock()
-                                    .await
-                                    .data()
-                                    .durable_ctx()
-                                    .begin_stream_runtime_teardown();
+                                store.lock().await.with_data(|ctx| {
+                                    ctx.durable_ctx().begin_stream_runtime_teardown()
+                                });
                                 if let Some(active_agent) =
                                     self.parent.active_agent_for_this_owner().await
                                 {

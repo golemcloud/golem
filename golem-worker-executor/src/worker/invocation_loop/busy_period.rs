@@ -175,13 +175,11 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     /// The index of the invocation that a failed run stops
     /// ([`crate::durable_host::InvocationAttribution::trapped_among`]).
     async fn trapped_invocation(&self) -> usize {
-        self.store
-            .lock()
-            .await
-            .data()
-            .durable_ctx()
-            .attribution
-            .trapped_among(self.busy.invocations.iter().map(BusyInvocation::key))
+        self.store.lock().await.with_data(|ctx| {
+            ctx.durable_ctx()
+                .attribution
+                .trapped_among(self.busy.invocations.iter().map(BusyInvocation::key))
+        })
     }
 
     /// Takes the step of the invocation of the busy period at `index` with `waited`.
@@ -211,7 +209,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     /// invocation that runs alone get their turn.
     async fn busy_invocation_ended(&mut self, outcome: CommandOutcome) -> CommandOutcome {
         if self.busy.is_empty() {
-            self.store.lock().await.data().set_suspended();
+            self.store.lock().await.with_data(|ctx| ctx.set_suspended());
             self.busy.alone_waits = false;
             self.deferred_wakeups.extend(self.busy.held.drain(..));
         }

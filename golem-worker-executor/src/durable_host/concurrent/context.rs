@@ -462,35 +462,14 @@ impl<Ctx> SharedDurableContext<Ctx> {
         }
     }
 
-    pub fn try_into_primary(self) -> Result<Ctx, (Self, WorkerExecutorError)> {
-        let Self {
-            ctx,
-            custom_invocation_scope,
-        } = self;
-        match Arc::try_unwrap(ctx) {
-            Ok(SharedNativeContext { ctx, _registration }) => match ctx.into_inner() {
-                Ok(ctx) => Ok(ctx),
-                Err(poisoned) => Err((
-                    Self {
-                        ctx: Arc::new(SharedNativeContext {
-                            ctx: std::sync::Mutex::new(poisoned.into_inner()),
-                            _registration,
-                        }),
-                        custom_invocation_scope,
-                    },
-                    WorkerExecutorError::runtime("native primary context mutex poisoned"),
-                )),
-            },
-            Err(ctx) => Err((
-                Self {
-                    ctx,
-                    custom_invocation_scope,
-                },
-                WorkerExecutorError::runtime(
-                    "native primary context is still shared after helper joins",
-                ),
-            )),
-        }
+    /// The context, when this is its only handle: no helper can use it any more.
+    pub fn exclusive(&mut self) -> Option<&mut Ctx> {
+        Arc::get_mut(&mut self.ctx).map(|shared| {
+            shared
+                .ctx
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
     }
 }
 
@@ -753,21 +732,16 @@ mod tests {
     use test_r::test;
 
     #[test]
-    fn primary_recovery_retains_the_actual_context_when_a_helper_still_shares_it() {
-        let context = super::SharedDurableContext::primary(Box::new(37));
+    fn primary_is_exclusive_only_after_its_helpers_release_it() {
+        let mut context = super::SharedDurableContext::primary(Box::new(37));
         let helper = context.clone();
-        let address = helper.ctx.ctx.lock().unwrap().as_ref() as *const i32;
-        let (retained, _) = context
-            .try_into_primary()
-            .expect_err("helper still owns context");
-        assert_eq!(Arc::strong_count(&retained.ctx), 2);
+        assert!(
+            context.exclusive().is_none(),
+            "the helper still shares the context"
+        );
         drop(helper);
-        let recovered = retained
-            .try_into_primary()
-            .ok()
-            .expect("helper released context");
-        assert_eq!(recovered.as_ref() as *const i32, address);
-        assert_eq!(*recovered, 37);
+        let ctx = context.exclusive().expect("helper released the context");
+        assert_eq!(**ctx, 37);
     }
 
     #[test]

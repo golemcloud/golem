@@ -330,7 +330,8 @@ pub async fn invoke_primary_live<Ctx: WorkerCtx>(
     stream_session: Option<&InvocationId>,
     recorder: Option<&mut dyn ReturnRecorder<Ctx>>,
 ) -> Result<Option<InvokeResult>, WorkerExecutorError> {
-    let Some(lowered) = start_live_invocation(lowered, runtime.data_mut(), invocation).await?
+    let Some(lowered) =
+        start_live_invocation(lowered, &mut *runtime.exclusive()?, invocation).await?
     else {
         return Ok(None);
     };
@@ -379,44 +380,64 @@ pub async fn invoke_primary_observed<Ctx: WorkerCtx>(
             "native primary only executes external tools",
         ));
     };
-    let was_live = runtime.data().is_live();
+    let was_live = runtime.exclusive_ref()?.is_live();
     let body = runtime
-        .data()
+        .exclusive_ref()?
         .durable_ctx()
         .enter_primary_invocation_body()
         .await?;
-    runtime.data_mut().set_running();
+    runtime.exclusive()?.set_running();
     runtime
-        .data()
+        .exclusive_ref()?
         .get_public_state()
         .worker()
         .publish_interrupt_queued_before_running()
         .await;
-    runtime.data_mut().reset_invocation_call_counts();
-    if let Some(key) = runtime.data().get_current_idempotency_key().await {
+    runtime.exclusive()?.reset_invocation_call_counts();
+    if let Some(key) = runtime.exclusive_ref()?.get_current_idempotency_key().await {
         runtime
-            .data()
+            .exclusive_ref()?
             .get_public_state()
             .event_service()
             .emit_invocation_start(&display_name, &key, was_live);
     }
     runtime
-        .data_mut()
+        .exclusive()?
         .durable_ctx_mut()
         .set_invocation_caller(Some(caller.clone()));
     runtime
-        .data_mut()
+        .exclusive()?
         .durable_ctx_mut()
         .set_invocation_id(true)?;
-    let deadline = runtime.data().durable_ctx().arm_invocation_deadline();
-    let _usage = runtime.data().durable_ctx().begin_guest_resource_usage();
-    runtime.data().durable_ctx().activate_live_resource_usage();
-    let execution = runtime.data().get_public_state().worker().owner_execution();
-    let interrupt = runtime.data().durable_ctx().create_interrupt_signal();
-    let suspension = runtime.data().durable_ctx().runtime_suspension.clone();
-    let policy = runtime.data().durable_ctx().suspension_policy();
+    let deadline = runtime
+        .exclusive_ref()?
+        .durable_ctx()
+        .arm_invocation_deadline();
+    let _usage = runtime
+        .exclusive_ref()?
+        .durable_ctx()
+        .begin_guest_resource_usage();
+    runtime
+        .exclusive_ref()?
+        .durable_ctx()
+        .activate_live_resource_usage();
+    let execution = runtime
+        .exclusive_ref()?
+        .get_public_state()
+        .worker()
+        .owner_execution();
+    let interrupt = runtime
+        .exclusive_ref()?
+        .durable_ctx()
+        .create_interrupt_signal();
+    let suspension = runtime
+        .exclusive_ref()?
+        .durable_ctx()
+        .runtime_suspension
+        .clone();
+    let policy = runtime.exclusive_ref()?.durable_ctx().suspension_policy();
     let teardown_signal = runtime
-        .data()
+        .exclusive_ref()?
         .durable_ctx()
         .stream_runtime_teardown_signal();
     let PrimaryRuntime::Host(host) = runtime else {
@@ -573,14 +594,14 @@ pub async fn invoke_primary_observed<Ctx: WorkerCtx>(
         return result;
     }
     runtime
-        .data_mut()
+        .exclusive()?
         .durable_ctx_mut()
         .set_invocation_caller(None);
     runtime
-        .data_mut()
+        .exclusive()?
         .durable_ctx_mut()
         .set_invocation_id(false)?;
-    runtime.data_mut().on_agent_invocation_finished().await;
+    runtime.exclusive()?.on_agent_invocation_finished().await;
     record_invocation_outcome(was_live, &result);
     result
 }

@@ -1163,7 +1163,7 @@ impl RunningWorker {
         let runtime = match runtime {
             Ok(mut store) => {
                 match store
-                    .data_mut()
+                    .exclusive()?
                     .durable_ctx_mut()
                     .finish_bootstrap_phase()
                     .await
@@ -1278,7 +1278,7 @@ impl RunningWorker {
                 .store
                 .lock()
                 .await
-                .data_mut()
+                .exclusive()?
                 .durable_ctx_mut()
                 .activate_resident_generation_handle(filesystem_generation.clone());
             filesystem_publication.commit(filesystem_generation);

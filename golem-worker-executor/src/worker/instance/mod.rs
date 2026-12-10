@@ -20,6 +20,7 @@ use super::owner_wallet::{OwnerWallet, WalletBaseline};
 use super::state_actor::OwnerCommitController;
 use super::tasks::RuntimeAppendTasks;
 use super::{ObservedPrimaryStore, Worker};
+use crate::durable_host::concurrent::SharedDurableContext;
 use crate::durable_host::durability::GuestTaskContext;
 use crate::durable_host::replay_state::{ReplayOverlap, ReplayState};
 use crate::durable_host::tool::operation::OwnerToolOperations;
@@ -221,16 +222,40 @@ pub enum PrimaryRuntime<Ctx: WorkerCtx> {
     Host(HostPrimary<Ctx>),
 }
 
+/// Exclusive access to the context of a primary: no native work of an invocation shares it.
+pub struct ExclusivePrimary<'a, Ctx>(&'a mut Ctx);
+
+impl<Ctx> Deref for ExclusivePrimary<'_, Ctx> {
+    type Target = Ctx;
+
+    fn deref(&self) -> &Ctx {
+        self.0
+    }
+}
+
+impl<Ctx> DerefMut for ExclusivePrimary<'_, Ctx> {
+    fn deref_mut(&mut self) -> &mut Ctx {
+        self.0
+    }
+}
+
+fn context_shared() -> WorkerExecutorError {
+    WorkerExecutorError::runtime("native work of an invocation still shares the primary context")
+}
+
+/// A host primary keeps its context in a shared handle for its whole life. Native work of an
+/// invocation shares the handle; the primary has exclusive access while it is the only holder.
 pub struct HostPrimary<Ctx: WorkerCtx> {
-    state: HostContext<Ctx>,
+    context: SharedDurableContext<Ctx>,
+    state: HostState,
     deferred_failure: Option<Box<crate::durable_host::DeferredPrimaryFailure<Ctx>>>,
 }
 
-enum HostContext<Ctx> {
-    Exclusive(Option<Ctx>),
+/// Whether native work of an invocation shares the context of a host primary.
+enum HostState {
+    Exclusive,
     Sharing {
         tasks: crate::worker::tasks::NativeReconstructionTasks,
-        context: Option<crate::durable_host::concurrent::SharedDurableContext<Ctx>>,
         finalization: async_lock::Mutex<
             Option<futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>>>,
         >,
@@ -241,60 +266,39 @@ enum HostContext<Ctx> {
 impl<Ctx: WorkerCtx> HostPrimary<Ctx> {
     fn new(context: Ctx) -> Self {
         Self {
-            state: HostContext::Exclusive(Some(context)),
+            context: SharedDurableContext::primary(context),
+            state: HostState::Exclusive,
             deferred_failure: None,
         }
     }
 
-    fn data(&self) -> &Ctx {
-        match &self.state {
-            HostContext::Exclusive(Some(ctx)) => ctx,
-            _ => unreachable!("exclusive primary callback requires joined native work"),
+    fn exclusive(&mut self) -> Result<&mut Ctx, WorkerExecutorError> {
+        match self.state {
+            HostState::Exclusive => self.context.exclusive().ok_or_else(context_shared),
+            HostState::Sharing { .. } => Err(context_shared()),
         }
     }
 
-    fn data_mut(&mut self) -> &mut Ctx {
-        match &mut self.state {
-            HostContext::Exclusive(Some(ctx)) => ctx,
-            _ => unreachable!("exclusive primary callback requires joined native work"),
-        }
+    fn is_exclusive(&self) -> bool {
+        matches!(self.state, HostState::Exclusive)
     }
-}
 
-impl<Ctx: WorkerCtx> HostPrimary<Ctx> {
     pub fn share(
         &mut self,
         finalization: impl Future<Output = Result<(), WorkerExecutorError>> + Send + 'static,
     ) -> Result<
         (
-            crate::durable_host::concurrent::SharedDurableContext<Ctx>,
+            SharedDurableContext<Ctx>,
             crate::worker::tasks::NativeReconstructionSpawner,
             crate::worker::tasks::NativeReconstructionMonitor,
         ),
         WorkerExecutorError,
     > {
-        let HostContext::Exclusive(Some(context)) = &self.state else {
-            return Err(WorkerExecutorError::runtime(
-                "native primary still owns an unsettled invocation",
-            ));
-        };
-        let tasks = crate::worker::tasks::NativeReconstructionTasks::new(
-            &context.get_public_state().worker().tasks,
-        )?;
-        let HostContext::Exclusive(context) = &mut self.state else {
-            return Err(WorkerExecutorError::runtime(
-                "native primary still owns an unsettled invocation",
-            ));
-        };
-        let context = crate::durable_host::concurrent::SharedDurableContext::primary(
-            context.take().ok_or_else(|| {
-                WorkerExecutorError::runtime("native primary lost its exclusive context")
-            })?,
-        );
-        let result = (context.clone(), tasks.spawner(), tasks.monitor());
-        self.state = HostContext::Sharing {
+        let worker_tasks = self.exclusive()?.get_public_state().worker().tasks.clone();
+        let tasks = crate::worker::tasks::NativeReconstructionTasks::new(&worker_tasks)?;
+        let result = (self.context.clone(), tasks.spawner(), tasks.monitor());
+        self.state = HostState::Sharing {
             tasks,
-            context: Some(context),
             finalization: async_lock::Mutex::new(Some(Box::pin(finalization))),
             failure: None,
         };
@@ -302,9 +306,8 @@ impl<Ctx: WorkerCtx> HostPrimary<Ctx> {
     }
 
     pub async fn finish(&mut self) -> Result<(), WorkerExecutorError> {
-        let HostContext::Sharing {
+        let HostState::Sharing {
             tasks,
-            context,
             finalization,
             failure,
         } = &mut self.state
@@ -316,10 +319,7 @@ impl<Ctx: WorkerCtx> HostPrimary<Ctx> {
         }
         let result = async {
             use crate::durable_host::concurrent::DurableContext;
-            let mut shared = context
-                .as_ref()
-                .ok_or_else(|| WorkerExecutorError::runtime("native primary lost its context"))?
-                .clone();
+            let mut shared = self.context.clone();
             let mut finalization = finalization.lock().await;
             if let Some(pending) = finalization.as_mut() {
                 shared.drain().await.map_err(|error| error.source)?;
@@ -335,23 +335,15 @@ impl<Ctx: WorkerCtx> HostPrimary<Ctx> {
             *failure = Some(Box::new(error.clone()));
             return Err(error);
         }
-        // No await separates removing the shared handle from restoring either owned state.
-        let Some(shared) = context.take() else {
-            let error = WorkerExecutorError::runtime("native primary lost its context");
+        if self.context.exclusive().is_none() {
+            let error = WorkerExecutorError::runtime(
+                "native primary context is still shared after helper joins",
+            );
             *failure = Some(Box::new(error.clone()));
             return Err(error);
-        };
-        match shared.try_into_primary() {
-            Ok(context) => {
-                self.state = HostContext::Exclusive(Some(context));
-                Ok(())
-            }
-            Err((retained, error)) => {
-                *context = Some(retained);
-                *failure = Some(Box::new(error.clone()));
-                Err(error)
-            }
         }
+        self.state = HostState::Exclusive;
+        Ok(())
     }
 }
 
@@ -413,17 +405,31 @@ impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
         }
     }
 
-    pub fn data(&self) -> &Ctx {
+    /// The context of a Wasm primary, for work that only a Wasm primary does.
+    pub fn wasm_data(&self) -> Result<&Ctx, WorkerExecutorError> {
         match self {
-            Self::Wasm { store, .. } => store.data(),
-            Self::Host(context) => context.data(),
+            Self::Wasm { store, .. } => Ok(store.data()),
+            Self::Host(_) => Err(WorkerExecutorError::runtime(
+                "a host primary has no guest instance to run",
+            )),
         }
     }
 
-    pub fn data_mut(&mut self) -> &mut Ctx {
+    /// Read access to the context while no native work of an invocation shares it. A host
+    /// primary whose native invocation did not reclaim its context gives an error.
+    pub fn exclusive_ref(&mut self) -> Result<&Ctx, WorkerExecutorError> {
         match self {
-            Self::Wasm { store, .. } => store.data_mut(),
-            Self::Host(context) => context.data_mut(),
+            Self::Wasm { store, .. } => Ok(store.data()),
+            Self::Host(host) => host.exclusive().map(|ctx| &*ctx),
+        }
+    }
+
+    /// Exclusive access to the context, as [`Self::exclusive_ref`]. Code that may run while
+    /// native work shares the context uses [`Self::with_data`] instead.
+    pub fn exclusive(&mut self) -> Result<ExclusivePrimary<'_, Ctx>, WorkerExecutorError> {
+        match self {
+            Self::Wasm { store, .. } => Ok(ExclusivePrimary(store.data_mut())),
+            Self::Host(host) => host.exclusive().map(ExclusivePrimary),
         }
     }
 
@@ -436,13 +442,10 @@ impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
     }
 
     pub fn is_exclusive(&self) -> bool {
-        !matches!(
-            self,
-            Self::Host(HostPrimary {
-                state: HostContext::Sharing { .. },
-                ..
-            })
-        )
+        match self {
+            Self::Wasm { .. } => true,
+            Self::Host(host) => host.is_exclusive(),
+        }
     }
 
     pub fn dispose(&mut self)
@@ -471,15 +474,8 @@ impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
 
     pub fn with_data<R>(&mut self, f: impl FnOnce(&mut Ctx) -> R) -> R {
         match self {
-            Self::Host(HostPrimary {
-                state:
-                    HostContext::Sharing {
-                        context: Some(context),
-                        ..
-                    },
-                ..
-            }) => context.with_worker_ctx(f),
-            _ => f(self.data_mut()),
+            Self::Wasm { store, .. } => f(store.data_mut()),
+            Self::Host(host) => host.context.with_worker_ctx(f),
         }
     }
 }

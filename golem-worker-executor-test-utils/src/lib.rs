@@ -4922,7 +4922,7 @@ impl ExternalOperations<TestWorkerCtx> for TestWorkerCtx {
         store: &mut golem_worker_executor::worker::instance::PrimaryRuntime<TestWorkerCtx>,
     ) -> Result<PreparedInstance, WorkerExecutorError> {
         let probes = store
-            .data()
+            .exclusive_ref()?
             .additional_test_deps
             .instance_preparation_probes
             .lock()
@@ -4952,11 +4952,10 @@ impl ExternalOperations<TestWorkerCtx> for TestWorkerCtx {
             };
             after(store).await?;
         }
-        if !store.is_exclusive() {
+        let Ok(ctx) = store.exclusive_ref() else {
             return result;
-        }
-        let gate = store
-            .data()
+        };
+        let gate = ctx
             .additional_test_deps
             .prepared_instance_gates
             .lock()
