@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest"
-import { Effect, Layer, Option, Redacted, Schema } from "effect"
+import { Context, Effect, Layer, Option, Redacted, Schema, SchemaGetter } from "effect"
 import type * as CoreTypes from "golem:core/types@2.0.0"
 import * as Bridge from "../src/Bridge.js"
 import { ConfigError, compileConfig, defineConfig, encodeOverrides } from "../src/Config.js"
@@ -32,6 +32,116 @@ const secretsLayer = (
   )
 
 describe("Config 1.6", () => {
+  it.effect("uses decoder services lazily and caches local values per shape", () =>
+    Effect.gen(function* () {
+      class Prefix extends Context.Service<Prefix, string>()("test/ConfigPrefix") {}
+      let decodes = 0
+      let reads = 0
+      const schema = Schema.String.pipe(
+        Schema.decodeTo(Schema.String, {
+          decode: SchemaGetter.transformEffect((value) =>
+            Effect.map(Prefix, (prefix) => {
+              decodes++
+              return `${prefix}:${value}`
+            }),
+          ),
+          encode: SchemaGetter.transform((value) => value),
+        }),
+      )
+      const Settings = defineConfig("ServicefulLocalConfig", {
+        database: Schema.optional(Schema.Struct({ label: schema })),
+      })
+      const hosts = configLayer(() => {
+        reads++
+        return {
+          root: 1,
+          valueNodes: [
+            { tag: "string-value", val: "stored" },
+            { tag: "option-value", val: 0 },
+          ],
+        }
+      })
+      const compiled = yield* Settings.__compile()
+      const shape = yield* compiled.buildShape().pipe(Effect.provide(hosts))
+      expect(reads).toBe(0)
+      expect(decodes).toBe(0)
+      expect(yield* shape.database.label.pipe(Effect.provideService(Prefix, "first"))).toBe(
+        "first:stored",
+      )
+      expect(yield* shape.database.label.pipe(Effect.provideService(Prefix, "second"))).toBe(
+        "first:stored",
+      )
+      const next = yield* compiled.buildShape().pipe(Effect.provide(hosts))
+      expect(yield* next.database.label.pipe(Effect.provideService(Prefix, "second"))).toBe(
+        "second:stored",
+      )
+      expect(reads).toBe(2)
+      expect(decodes).toBe(2)
+    }),
+  )
+
+  it.effect("uses fresh decoder services for every secret read but not for borrowing", () =>
+    Effect.gen(function* () {
+      class Prefix extends Context.Service<Prefix, string>()("test/SecretConfigPrefix") {}
+      const payload = Schema.String.pipe(
+        Schema.decodeTo(Schema.String, {
+          decode: SchemaGetter.transformEffect((value) =>
+            Effect.map(Prefix, (prefix) => `${prefix}:${value}`),
+          ),
+          encode: SchemaGetter.transform((value) => value),
+        }),
+      )
+      const Settings = defineConfig("ServicefulSecretConfig", {
+        token: Schema.Redacted(payload),
+      })
+      let reveals = 0
+      const hosts = Layer.merge(
+        configLayer(() => ({
+          root: 0,
+          valueNodes: [{ tag: "secret-value", val: {} as CoreTypes.Secret }],
+        })),
+        secretsLayer(() => {
+          reveals++
+          return { root: 0, valueNodes: [{ tag: "string-value", val: "stored" }] }
+        }),
+      )
+      const compiled = yield* Settings.__compile()
+      const shape = yield* compiled.buildShape().pipe(Effect.provide(hosts))
+      yield* shape.token.borrow
+      expect(reveals).toBe(0)
+      const first = yield* shape.token.get.pipe(Effect.provideService(Prefix, "first"))
+      const second = yield* shape.token.get.pipe(Effect.provideService(Prefix, "second"))
+      expect(Redacted.value(first)).toBe("first:stored")
+      expect(Redacted.value(second)).toBe("second:stored")
+      expect(reveals).toBe(2)
+    }),
+  )
+
+  it.effect("preserves encoder services through compiled nested overrides", () =>
+    Effect.gen(function* () {
+      class Prefix extends Context.Service<Prefix, string>()("test/OverridePrefix") {}
+      const schema = Schema.String.pipe(
+        Schema.decodeTo(Schema.String, {
+          decode: SchemaGetter.transform((value) => value),
+          encode: SchemaGetter.transformEffect((value) =>
+            Effect.map(Prefix, (prefix) => `${prefix}:${value}`),
+          ),
+        }),
+      )
+      const compiled = yield* compile({ database: Schema.Struct({ label: schema }) })
+      for (const prefix of ["first", "second"]) {
+        const entries = yield* encodeOverrides(compiled, { database: { label: "value" } }).pipe(
+          Effect.provideService(Prefix, prefix),
+        )
+        expect(entries[0]!.path).toEqual(["database", "label"])
+        expect(entries[0]!.value.value).toEqual({
+          root: 0,
+          valueNodes: [{ tag: "string-value", val: `${prefix}:value` }],
+        })
+      }
+    }),
+  )
+
   it.effect("flattens nested fields and emits graph indices", () =>
     Effect.gen(function* () {
       const compiled = yield* compile({

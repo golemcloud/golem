@@ -1,10 +1,18 @@
-import { Effect, Redacted, Schema } from "effect"
+import { Context, Effect, Redacted, Schema, SchemaGetter } from "effect"
+import { expectTypeOf } from "vitest"
 import {
+  compileConfig,
   defineConfig,
+  encodeOverrides,
   static as staticField,
+  type CompiledConfig,
   type ConfigError,
   type NonSecretOverride,
 } from "../src/Config.js"
+import type { Secret } from "../src/Capability.js"
+import { SecretsClient } from "../src/host/SecretsClient.js"
+import * as Secrets from "../src/Secrets.js"
+import type { UnsupportedSchemaError } from "../src/WitCodec.js"
 
 const OptionalNestedConfig = defineConfig("OptionalNestedConfig", {
   database: Schema.optional(
@@ -73,3 +81,71 @@ Effect.gen(function* () {
     config.settings
   void settings
 })
+
+class Decoder extends Context.Service<Decoder, string>()("test/ConfigDecoder") {}
+class Encoder extends Context.Service<Encoder, string>()("test/ConfigEncoder") {}
+const serviceful = Schema.String.pipe(
+  Schema.decodeTo(Schema.String, {
+    decode: SchemaGetter.transformEffect((value) =>
+      Effect.map(Decoder, (prefix) => `${prefix}:${value}`),
+    ),
+    encode: SchemaGetter.transformEffect((value) =>
+      Effect.map(Encoder, (prefix) => `${prefix}:${value}`),
+    ),
+  }),
+)
+const ServicefulConfig = defineConfig("ServicefulConfigTypes", {
+  label: serviceful,
+  optional: Schema.optional(serviceful),
+  nested: Schema.optional(Schema.Struct({ label: serviceful })),
+  token: Schema.Redacted(serviceful),
+  optionalToken: Schema.optional(Schema.Redacted(serviceful)),
+  staticLabel: staticField(serviceful),
+})
+
+Effect.gen(function* () {
+  const compiled = yield* ServicefulConfig.__compile()
+  const erased: CompiledConfig = compiled
+  void erased
+  const shape = yield* compiled.buildShape()
+  expectTypeOf(shape.label).toEqualTypeOf<Effect.Effect<string, ConfigError, Decoder>>()
+  expectTypeOf(shape.optional).toEqualTypeOf<
+    Effect.Effect<string | undefined, ConfigError, Decoder>
+  >()
+  expectTypeOf(shape.nested.label).toEqualTypeOf<
+    Effect.Effect<string | undefined, ConfigError, Decoder>
+  >()
+  expectTypeOf(shape.staticLabel).toEqualTypeOf<Effect.Effect<string, ConfigError, Decoder>>()
+  expectTypeOf(shape.token.get).toEqualTypeOf<
+    Effect.Effect<Redacted.Redacted<string>, ConfigError, Decoder>
+  >()
+  expectTypeOf(shape.optionalToken.get).toEqualTypeOf<
+    Effect.Effect<Redacted.Redacted<string | undefined>, ConfigError, Decoder>
+  >()
+  expectTypeOf<Effect.Services<typeof shape.token.borrow>>().toEqualTypeOf<never>()
+  expectTypeOf<
+    Effect.Services<ReturnType<(typeof compiled.leaves)[0]["codec"]["decode"]>>
+  >().toEqualTypeOf<Decoder>()
+  const overrides = encodeOverrides(compiled, { label: "value" })
+  expectTypeOf<Effect.Services<typeof overrides>>().toEqualTypeOf<Encoder>()
+  void overrides
+})
+
+Effect.gen(function* () {
+  const compiled = yield* compileConfig({ nested: Schema.Struct({ label: serviceful }) }, "types")
+  const overrides = encodeOverrides(compiled, { nested: { label: "value" } })
+  expectTypeOf<Effect.Services<typeof overrides>>().toEqualTypeOf<Encoder>()
+  void overrides
+})
+
+const checkReveal = (secret: Secret) => {
+  const reveal = Secrets.reveal(secret, serviceful)
+  expectTypeOf(reveal).toEqualTypeOf<
+    Effect.Effect<
+      string,
+      Secrets.SecretsHostError | Schema.SchemaError | UnsupportedSchemaError,
+      SecretsClient | Decoder
+    >
+  >()
+}
+void checkReveal

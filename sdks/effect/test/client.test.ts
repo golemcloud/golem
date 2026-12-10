@@ -613,6 +613,8 @@ describe("Client 1.6 durable lifecycle", () => {
           input,
         ) as Effect.Effect<CoreTypes.SchemaValueTree | undefined, unknown, never>
         const runtime = makeRuntime({ response })
+        // This heterogeneous fixture contains only service-free methods; indexing erases their types.
+        // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion
         const actual = yield* RawOutputs.client.upsert({}).pipe(
           Effect.flatMap((remote) => (remote[methodName] as any)({})),
           Effect.scoped,
@@ -672,6 +674,8 @@ describe("Client 1.6 durable lifecycle", () => {
           never
         >
         const runtime = makeRuntime({ response })
+        // This heterogeneous fixture contains only service-free methods; indexing erases their types.
+        // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion
         const actual = yield* RawResults.client.upsert({}).pipe(
           Effect.flatMap((remote) => (remote[methodName] as any)({})),
           Effect.scoped,

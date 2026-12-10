@@ -12,9 +12,10 @@ use golem_common::model::card::owner::{
 use golem_common::model::card::*;
 use sqlparser::ast::{
     AlterTableOperation, ArrayElemTypeDef, BinaryOperator, ColumnDef, ColumnOption,
-    CreateTableLikeKind, DataType, Expr, FromTable, FunctionArguments, ObjectName, ObjectNamePart,
-    ObjectType, Query, RenameTableNameKind, Select, SetExpr, Spanned, Statement, TableConstraint,
-    TableFactor, TableObject, UnaryOperator, Value, Visit, Visitor,
+    CreateTableLikeKind, DataType, Expr, FromTable, FunctionArg, FunctionArgExpr,
+    FunctionArguments, ObjectName, ObjectNamePart, ObjectType, Query, RenameTableNameKind, Select,
+    SetExpr, Spanned, Statement, TableConstraint, TableFactor, TableObject, UnaryOperator, Value,
+    Visit, Visitor,
 };
 use sqlparser::dialect::{GenericDialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::keywords::Keyword;
@@ -382,7 +383,7 @@ fn validate_cast_parameters(
         Ok(())
     } else {
         Err(TargetError::SqlNotStaticallyExtractable(
-            "trusted casts require a built-in text parameter at each referenced position"
+            "trusted casts and relation lookups require a built-in text parameter at each referenced position"
                 .to_string(),
         ))
     }
@@ -520,16 +521,17 @@ impl Visitor for SqlNamespaceQualifier {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-        if let Expr::Cast {
-            expr,
-            data_type: DataType::Custom(name, _),
-            ..
-        } = expr
-            && catalog_name(name, "regclass")
-            && let Expr::Value(value) = expr.as_ref()
-        {
+        let source = match expr {
+            Expr::Cast {
+                expr,
+                data_type: DataType::Custom(name, _),
+                ..
+            } if catalog_name(name, "regclass") => Some(expr.as_ref()),
+            _ => to_regclass_argument(expr),
+        };
+        if let Some(Expr::Value(value)) = source {
             self.relation_lookups
-                .push((expr.span(), value.value.clone()));
+                .push((value.span, value.value.clone()));
         }
         ControlFlow::Continue(())
     }
@@ -851,7 +853,10 @@ impl Visitor for TrustedDispatchQualifier {
         if let Expr::Function(function) = expr
             && let [ObjectNamePart::Identifier(name)] = function.name.0.as_slice()
             && ((self.engine == RdbmsEngine::Postgres
-                && sql_identifier(name, self.engine) == "now")
+                && matches!(
+                    sql_identifier(name, self.engine).as_str(),
+                    "now" | "to_regclass"
+                ))
                 || (self.engine == RdbmsEngine::Mysql && name.value.eq_ignore_ascii_case("now")))
             && (self.engine == RdbmsEngine::Postgres || name.quote_style.is_none())
         {
@@ -1437,6 +1442,23 @@ fn catalog_name(name: &ObjectName, expected: &str) -> bool {
             && sql_identifier(name, RdbmsEngine::Postgres) == expected)
 }
 
+fn to_regclass_argument(expr: &Expr) -> Option<&Expr> {
+    let Expr::Function(function) = expr else {
+        return None;
+    };
+    if !catalog_name(&function.name, "to_regclass") {
+        return None;
+    }
+    let FunctionArguments::List(args) = &function.args else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] = args.args.as_slice() else {
+        return None;
+    };
+    (args.clauses.is_empty() && args.duplicate_treatment.is_none() && text_cast_source(arg).is_ok())
+        .then_some(arg)
+}
+
 fn text_cast_source(expr: &Expr) -> Result<Option<usize>, ()> {
     let Expr::Value(value) = expr else {
         return Err(());
@@ -1464,8 +1486,12 @@ impl Visitor for SqlCastParameters {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-        if let Expr::Cast { expr, .. } = expr
-            && let Ok(Some(index)) = text_cast_source(expr)
+        let source = match expr {
+            Expr::Cast { expr, .. } => Some(expr.as_ref()),
+            _ => to_regclass_argument(expr),
+        };
+        if let Some(source) = source
+            && let Ok(Some(index)) = text_cast_source(source)
         {
             self.0.push(index);
         }
@@ -1638,17 +1664,21 @@ impl Visitor for SqlExpressionValidator {
             Expr::Function(function) => {
                 let current_timestamp = matches!(function.name.0.as_slice(),
                     [ObjectNamePart::Identifier(name)] if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("current_timestamp"));
-                ((self.engine == RdbmsEngine::Postgres && catalog_name(&function.name, "now"))
+                let timestamp = ((self.engine == RdbmsEngine::Postgres
+                    && catalog_name(&function.name, "now"))
                     || (self.engine == RdbmsEngine::Mysql && current_timestamp)
                     || (self.engine == RdbmsEngine::Postgres
                         && current_timestamp
                         && matches!(function.args, FunctionArguments::None)))
-                    && !function.uses_odbc_syntax
-                    && matches!(function.parameters, FunctionArguments::None)
                     && (matches!(&function.args, FunctionArguments::List(args)
                     if args.args.is_empty() && args.clauses.is_empty() && args.duplicate_treatment.is_none())
                         || ((self.engine == RdbmsEngine::Mysql || current_timestamp)
-                            && matches!(function.args, FunctionArguments::None)))
+                            && matches!(function.args, FunctionArguments::None)));
+                (timestamp
+                    || (self.engine == RdbmsEngine::Postgres
+                        && to_regclass_argument(expr).is_some()))
+                    && !function.uses_odbc_syntax
+                    && matches!(function.parameters, FunctionArguments::None)
                     && function.filter.is_none()
                     && function.null_treatment.is_none()
                     && function.over.is_none()
@@ -3302,17 +3332,24 @@ mod tests {
         for (sql, source) in [
             ("SELECT $1::regclass", "$1"),
             ("SELECT CAST($1 AS pg_catalog.regclass)", "$1"),
+            ("SELECT to_regclass($1)", "$1"),
+            ("SELECT pg_catalog.to_regclass($2)", "$2"),
         ] {
             let expected_operand = format!(
                 "(CASE WHEN pg_catalog.regexp_match({source}, E'^[ \\t\\n\\r\\013\\014]*(?:\"(?:[^\"]|\"\")*\"[^.]*|[^\". \\t\\n\\r\\013\\014][^.]*)$') IS NOT NULL THEN pg_catalog.format('public.%s', {source}) ELSE {source} END)"
             );
             let expected = if sql.contains("CAST(") {
                 format!("SELECT CAST({expected_operand} AS pg_catalog.regclass)")
+            } else if sql.contains("to_regclass(") {
+                format!("SELECT pg_catalog.to_regclass({expected_operand})")
             } else {
                 format!("SELECT {expected_operand}::pg_catalog.regclass")
             };
             assert_eq!(
-                rdbms_sql_execution(RdbmsEngine::Postgres, sql, |index| index == 1).unwrap(),
+                rdbms_sql_execution(RdbmsEngine::Postgres, sql, |index| {
+                    source == format!("${index}")
+                })
+                .unwrap(),
                 expected
             );
         }
@@ -3357,10 +3394,95 @@ mod tests {
                 "SELECT '\"O''Brien\"'::regclass",
                 "SELECT E'public.\"O''Brien\"'::pg_catalog.regclass",
             ),
+            (
+                "SELECT to_regclass('accounts')",
+                "SELECT pg_catalog.to_regclass(E'public.accounts')",
+            ),
+            (
+                "SELECT TO_REGCLASS /* keep */ ('tenant.accounts') -- keep\n",
+                "SELECT pg_catalog.TO_REGCLASS /* keep */ ('tenant.accounts') -- keep\n",
+            ),
+            (
+                "SELECT \"pg_catalog\".\"to_regclass\"($$\"a.b\"$$)",
+                "SELECT \"pg_catalog\".\"to_regclass\"(E'public.\"a.b\"')",
+            ),
+            (
+                "SELECT \"to_regclass\"('\"Tenant\".\"Accounts\"')",
+                "SELECT pg_catalog.\"to_regclass\"('\"Tenant\".\"Accounts\"')",
+            ),
+            (
+                "SELECT to_regclass('\"O''Brien\"')",
+                "SELECT pg_catalog.to_regclass(E'public.\"O''Brien\"')",
+            ),
+            (
+                "SELECT to_regclass(E'accounts')",
+                "SELECT pg_catalog.to_regclass(E'public.accounts')",
+            ),
+            (
+                "SELECT to_regclass('migration-log')",
+                "SELECT pg_catalog.to_regclass(E'public.migration-log')",
+            ),
         ] {
             assert_eq!(
                 rdbms_sql_execution(RdbmsEngine::Postgres, sql, |_| false).unwrap(),
                 expected
+            );
+        }
+    }
+
+    #[test]
+    fn sql_relation_lookup_rejects_untrusted_dispatch_without_hiding_table_targets() {
+        assert_sql_tables("SELECT 1 AS found WHERE to_regclass($1) IS NOT NULL", &[]);
+        assert_sql_tables(
+            "SELECT to_regclass($1), $1 FROM protected",
+            &[(RdbmsVerb::Query, "protected")],
+        );
+        assert_sql_tables(
+            "UPDATE protected SET id = 1 WHERE to_regclass($1) IS NOT NULL",
+            &[(RdbmsVerb::Mutate, "protected")],
+        );
+        for sql in [
+            "SELECT public.to_regclass('protected')",
+            "SELECT \"PG_CATALOG\".to_regclass('protected')",
+            "SELECT \"TO_REGCLASS\"('protected')",
+            "SELECT pg_catalog.\"TO_REGCLASS\"('protected')",
+            "SELECT db.pg_catalog.to_regclass('protected')",
+            "SELECT to_regclass()",
+            "SELECT to_regclass('protected', 'other')",
+            "SELECT to_regclass(name => 'protected')",
+            "SELECT to_regclass(name := 'protected')",
+            "SELECT to_regclass(VARIADIC $1)",
+            "SELECT to_regclass(DISTINCT 'protected')",
+            "SELECT to_regclass(ALL 'protected')",
+            "SELECT to_regclass('protected' ORDER BY id) FROM allowed",
+            "SELECT to_regclass('protected') FILTER (WHERE true)",
+            "SELECT to_regclass('protected') OVER ()",
+            "SELECT to_regclass('protected') WITHIN GROUP (ORDER BY id) FROM allowed",
+            "SELECT to_regclass(NULL)",
+            "SELECT to_regclass(1)",
+            "SELECT to_regclass(id) FROM allowed",
+            "SELECT to_regclass($0)",
+            "SELECT to_regclass($999999999999999999999999)",
+            "SELECT to_regclass($1::public.payload)",
+            "SELECT to_regclass('public.' || $1)",
+            "SELECT to_regclass((SELECT name FROM protected))",
+            "SELECT to_regclass(pg_catalog.now())",
+            "SELECT to_regclass(protected_reader())",
+            "SELECT {fn to_regclass('protected')}",
+        ] {
+            assert!(
+                rdbms_sql_analysis(env("prod"), RdbmsEngine::Postgres, "db", "public", sql)
+                    .is_err(),
+                "{sql}"
+            );
+            assert!(
+                rdbms_sql_execution(RdbmsEngine::Postgres, sql, |_| true).is_err(),
+                "{sql}"
+            );
+        }
+        for engine in [RdbmsEngine::Mysql, RdbmsEngine::Ignite] {
+            assert!(
+                rdbms_sql_execution(engine, "SELECT to_regclass('allowed')", |_| true).is_err()
             );
         }
     }
@@ -3513,6 +3635,9 @@ mod tests {
             "SELECT $2::regclass, $1::uuid, $2::pg_catalog.regclass",
             "SELECT (SELECT $1::uuid) FROM allowed WHERE id = $2::regclass",
             "INSERT INTO allowed(id) VALUES (1) ON CONFLICT (id) WHERE $2::regclass = $1::regclass DO NOTHING",
+            "SELECT to_regclass($2), $1::uuid, pg_catalog.to_regclass($2)",
+            "SELECT (SELECT to_regclass($1)) FROM allowed WHERE to_regclass($2) IS NOT NULL",
+            "INSERT INTO allowed(id) VALUES (1) ON CONFLICT (id) WHERE to_regclass($2) = to_regclass($1) DO NOTHING",
         ] {
             let analysis =
                 rdbms_sql_analysis(env("prod"), RdbmsEngine::Postgres, "db", "public", sql)

@@ -4,7 +4,7 @@
  * and error classification.
  */
 import { beforeEach, expect, layer } from "@effect/vitest"
-import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Stream } from "effect"
 import { ConnectionError, SqlError, SqlSyntaxError, UnknownError } from "effect/sql/SqlError"
 import { vi } from "vitest"
 import { PostgresHostClient } from "../src/host/PostgresHostClient.js"
@@ -261,6 +261,46 @@ layer(PgStub)("PgClient (mocked golem:rdbms/postgres@1.5.0)", (it) => {
       )
       expect(out).toBe(42)
     }),
+  )
+
+  it.effect("a failed begin releases the lock for the next transaction", () =>
+    Effect.gen(function* () {
+      const sql = yield* PgClient.make({ connectionAddress: ADDR })
+      vi.spyOn(MockPg.DbConnection.prototype, "beginTransaction").mockRejectedValueOnce({
+        tag: "query-execution-failure",
+        val: "begin failed",
+      })
+      const exit = yield* Effect.exit(sql.withTransaction(Effect.void))
+      expect(failureValue(exit)).toBeInstanceOf(SqlError)
+      expect(yield* sql.withTransaction(Effect.succeed("ok"))).toBe("ok")
+    }),
+  )
+
+  it.effect(
+    "interrupting a queued transaction does not release the active transaction's lock",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* PgClient.make({ connectionAddress: ADDR })
+        const started = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const begin = vi.spyOn(MockPg.DbConnection.prototype, "beginTransaction")
+        const active = yield* Effect.forkChild(
+          sql.withTransaction(
+            Effect.andThen(Deferred.succeed(started, undefined), Deferred.await(release)),
+          ),
+        )
+        yield* Deferred.await(started)
+        const queued = yield* Effect.forkChild(sql.withTransaction(Effect.void))
+        yield* Effect.yieldNow
+        yield* Fiber.interrupt(queued)
+        const next = yield* Effect.forkChild(sql.withTransaction(Effect.void))
+        yield* Effect.yieldNow
+        expect(begin).toHaveBeenCalledTimes(1)
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(active)
+        yield* Fiber.join(next)
+        expect(begin).toHaveBeenCalledTimes(2)
+      }),
   )
 
   it.effect("withTransaction rolls back on failure", () =>

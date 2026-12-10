@@ -1,8 +1,9 @@
 import { describe, expect, it, beforeEach } from "@effect/vitest"
 import { vi } from "vitest"
 import { parseUuid } from "golem:core/types@2.0.0"
-import { Effect, Fiber, Redacted, Ref, Schema } from "effect"
+import { Effect, Fiber, Redacted, Ref, Schema, SchemaGetter } from "effect"
 import { defineAgent, __resetAgents, dispatchSaveSnapshot } from "../src/Agent.js"
+import { EnvironmentClient } from "../src/host/EnvironmentClient.js"
 import { SelfAgentId } from "../src/SelfAgentId.js"
 import * as Snapshot from "../src/Snapshot.js"
 import { decodeEnvelope } from "../src/internal/snapshotEnvelope.js"
@@ -20,6 +21,7 @@ import {
   __setGetConfigValueImpl as __setGetConfigValueForTest,
 } from "./mocks/golem-agent-host.js"
 import { __setCaller, callerReads, withCaller } from "./mocks/golem-agent-invocation-context.js"
+import { __resetEnvironment, __setEnvironment } from "./mocks/wasi-cli-environment.js"
 
 const secretHost = vi.hoisted(() => ({
   reveal: (_handle: unknown, _expected: unknown): unknown => {
@@ -193,6 +195,7 @@ describe("agent-guest exports", () => {
   beforeEach(async () => {
     await __resetAgents()
     __resetGetConfigValueForTest()
+    __resetEnvironment()
     // Touch the agent values so this test file isn't dead-code-eliminated
     // (their `defineAgent` calls auto-register at import time).
     void Greeter
@@ -640,6 +643,47 @@ describe("agent-guest exports", () => {
         expect(revealCount).toBe(1)
       }),
   )
+
+  it("runs asynchronous constructor and method codecs with the dispatcher host services", async () => {
+    const hostString = Schema.String.pipe(
+      Schema.decodeTo(Schema.String, {
+        decode: SchemaGetter.transformEffect((value) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() => Promise.resolve())
+            const host = yield* EnvironmentClient
+            const env = yield* host.getEnvironment
+            return `${value}/${env.find(([key]) => key === "CODEC_SUFFIX")?.[1]}`
+          }),
+        ),
+        encode: SchemaGetter.transformEffect((value) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() => Promise.resolve())
+            const host = yield* EnvironmentClient
+            const env = yield* host.getEnvironment
+            return `${value}/${env.find(([key]) => key === "CODEC_SUFFIX")?.[1]}`
+          }),
+        ),
+      }),
+    )
+    defineAgent({
+      name: "HostCodecAgent",
+      id: { name: hostString },
+      methods: { read: method({ input: { value: hostString }, success: hostString }) },
+    }).implement({
+      init: ({ name }) => Effect.succeed(name),
+      methods: (name) => ({ read: ({ value }) => Effect.succeed(`${name}:${value}`) }),
+    })
+
+    __setEnvironment([["CODEC_SUFFIX", "init"]])
+    await withCaller(anonymousPrincipal, () =>
+      guest.initialize("HostCodecAgent", wire(v.string("name"))),
+    )
+    __setEnvironment([["CODEC_SUFFIX", "invoke"]])
+    const result = await withCaller(anonymousPrincipal, () =>
+      guest.invoke("read", wire(v.string("value"))),
+    )
+    expect(read<string>(result!)).toBe("name/init:value/invoke/invoke")
+  })
 
   it("reads self identity afresh within a method and snapshot, without rewriting saved state", async () => {
     const metadata = ApiHostMock.getSelfMetadata()

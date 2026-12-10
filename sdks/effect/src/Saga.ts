@@ -365,10 +365,10 @@ const makeSagaContextValue = (
 // interruption. Keep the saga outcome outside those boundaries. The exit
 // finalizer polls pending cancellation and combines it with the saved outcome.
 const preserveInterruptedOutcome = <A, E, R>(
-  run: (remember: (cause: Cause.Cause<unknown> | undefined) => void) => Effect.Effect<A, E, R>,
+  run: (remember: (cause: Cause.Cause<E> | undefined) => void) => Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E, R> =>
   Effect.suspend(() => {
-    let outcome: Cause.Cause<unknown> | undefined
+    let outcome: Cause.Cause<E> | undefined
     let pollCancellation: Effect.Effect<void> = Effect.void
     return Effect.uninterruptibleMask((restore) => {
       pollCancellation = restore(Effect.void)
@@ -386,7 +386,7 @@ const preserveInterruptedOutcome = <A, E, R>(
           }
         }),
       ),
-    ) as Effect.Effect<A, E, R>
+    )
   })
 
 // ---------------------------------------------------------------------------
@@ -412,8 +412,9 @@ const preserveInterruptedOutcome = <A, E, R>(
  * outcome in the final cause. Partial rollback retains both the body cause
  * and the compensation failure.
  *
- * Defects (`Effect.die` / unexpected throws) propagate unchanged after
- * compensation. Partial rollback retains the original cause in `error`.
+ * Defects (`Effect.die` / unexpected throws) and interruption propagate after
+ * compensation. Typed failures in mixed causes retain their rollback outcome.
+ * Partial rollback retains the original cause in `error`.
  *
  * Nesting another saga inside the body raises {@link NestedSagaError}.
  *
@@ -440,7 +441,7 @@ export const fallibleTransaction = <A, E, R>(
         Effect.gen(function* () {
           const exit = yield* Effect.exit(
             restore(
-              (body as Effect.Effect<A, E, R | Scope.Scope>).pipe(
+              body.pipe(
                 Effect.provideService(InsideSagaRef, contextValue),
                 Effect.provideService(CauseStoreRef, causeStore),
                 Scope.provide(scope),
@@ -460,7 +461,12 @@ export const fallibleTransaction = <A, E, R>(
             (reason) => Cause.isDieReason(reason) || Cause.isInterruptReason(reason),
           )
           if (unexpected && Option.isNone(compensationFailure)) {
-            return yield* Effect.failCause(exit.cause)
+            return yield* Effect.failCause(
+              Cause.map(exit.cause, (error) => ({
+                _tag: "FailedAndRolledBackCompletely" as const,
+                error,
+              })),
+            )
           }
           const error = !unexpected && failures.length > 0 ? failures[0]!.error : exit.cause
           if (Option.isSome(compensationFailure)) {
@@ -488,11 +494,7 @@ export const fallibleTransaction = <A, E, R>(
         ),
       )
     }),
-  ) as Effect.Effect<
-    A,
-    TransactionFailure<E | Cause.Cause<E>> | NestedSagaError,
-    Exclude<R, Scope.Scope> | AgentHostClient
-  >
+  )
 
 // ---------------------------------------------------------------------------
 // infallibleTransaction
@@ -544,7 +546,7 @@ export const infallibleTransaction = <A, E, R>(
           Effect.gen(function* () {
             const exit = yield* Effect.exit(
               restore(
-                (body as Effect.Effect<A, E, R | Scope.Scope>).pipe(
+                body.pipe(
                   Effect.provideService(InsideSagaRef, contextValue),
                   Effect.provideService(CauseStoreRef, causeStore),
                   Scope.provide(scope),
@@ -553,7 +555,7 @@ export const infallibleTransaction = <A, E, R>(
             )
             if (exit._tag === "Success") {
               remember(undefined)
-              return { value: exit.value }
+              return { _tag: "Success" as const, value: exit.value }
             }
 
             causeStore.cause = exit.cause
@@ -593,7 +595,7 @@ export const infallibleTransaction = <A, E, R>(
             state = decision.state
             if (decision.delay === undefined)
               return yield* Effect.fail(new SagaRetryFailure(exit.cause))
-            return { delay: decision.delay }
+            return { _tag: "Retry" as const, delay: decision.delay }
           }).pipe(
             Effect.onExit((exit) => Scope.close(scope, exit)),
             Effect.onExit((exit) =>
@@ -603,7 +605,7 @@ export const infallibleTransaction = <A, E, R>(
             ),
           ),
         )
-        if ("value" in attempt) return attempt.value
+        if (attempt._tag === "Success") return attempt.value
         let milliseconds = (attempt.delay + 999_999n) / 1_000_000n
         while (milliseconds > 0n) {
           const chunk = Number(milliseconds > 2_147_483_647n ? 2_147_483_647n : milliseconds)
@@ -612,8 +614,4 @@ export const infallibleTransaction = <A, E, R>(
         }
       }
     }),
-  ) as Effect.Effect<
-    A,
-    NestedSagaError | SagaRetryFailure,
-    Exclude<R, Scope.Scope> | AgentHostClient | RetryClient
-  >
+  )

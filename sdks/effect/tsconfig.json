@@ -19,10 +19,26 @@
     "declaration": true,
     "sourceMap": true,
     "types": ["node"],
-    "baseUrl": ".",
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "allowedUnstableApis": [
+          "effect/sql",
+          "effect/reactivity",
+          "effect/http",
+          "effect/http-api",
+          "effect/ai",
+          "effect/socket",
+          "effect/ErrorReporter",
+          "effect/Path",
+          "effect/FileSystem",
+          "@effect/vitest"
+        ]
+      }
+    ],
     "paths": {
       "@golemcloud/effect-golem": ["./src/index.ts"],
-      "effect": ["./node_modules/effect/dist/index.d.ts"]
+      "effect": ["./node_modules/effect"]
     }
   },
   "include": ["src/**/*", "test/**/*", "golem-types/**/*"],

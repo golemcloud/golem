@@ -23,7 +23,7 @@ export const reveal = <S extends Schema.Top>(
 ): Effect.Effect<
   S["Type"],
   SecretsHostError | Schema.SchemaError | UnsupportedSchemaError,
-  SecretsClient
+  SecretsClient | S["DecodingServices"]
 > =>
   Effect.gen(function* () {
     yield* Effect.try({
@@ -43,8 +43,4 @@ export const reveal = <S extends Schema.Top>(
       catch: (cause) => new SecretsHostError(cause),
     })
     return yield* codec.decode(value)
-  }) as Effect.Effect<
-    S["Type"],
-    SecretsHostError | Schema.SchemaError | UnsupportedSchemaError,
-    SecretsClient
-  >
+  })

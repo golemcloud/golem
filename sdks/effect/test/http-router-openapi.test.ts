@@ -126,6 +126,8 @@ describe("real Effect HttpApi and generated provider", () => {
               released++
             }),
           )
+          // The initialized router is itself an Effect handler.
+          // oxlint-disable-next-line effecttsgo/return-effect-in-gen
           return Effect.succeed(
             HttpServerResponse.stream(Stream.succeed(new TextEncoder().encode("wire-body"))),
           )

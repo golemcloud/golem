@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest"
-import { Effect, Layer, Schema, SchemaGetter } from "effect"
+import { Context, Effect, Layer, Schema, SchemaGetter } from "effect"
 import type { SchemaValueTree, Secret as RawSecret } from "golem:core/types@2.0.0"
 import { vi } from "vitest"
 import * as Secrets from "../src/Secrets.js"
@@ -9,6 +9,45 @@ import { GuestSecretHandle } from "../src/internal/schema-model/secretHandle.js"
 import { decodeFromWire, toWitCodec } from "../src/WitCodec.js"
 
 describe("secret capability validation", () => {
+  it.effect("reveals using the payload decoder service from the caller", () =>
+    Effect.gen(function* () {
+      class Prefix extends Context.Service<Prefix, string>()("test/RevealPrefix") {}
+      const payload = Schema.String.pipe(
+        Schema.decodeTo(Schema.String, {
+          decode: SchemaGetter.transformEffect((value) =>
+            Effect.map(Prefix, (prefix) => `${prefix}:${value}`),
+          ),
+          encode: SchemaGetter.transform((value) => value),
+        }),
+      )
+      const codec = yield* toWitCodec(WitTypes.Secret(Schema.String))
+      const secret = yield* decodeFromWire(codec.codec, {
+        root: 0,
+        valueNodes: [{ tag: "secret-value", val: {} as RawSecret }],
+      })
+      let reveals = 0
+      const host = Layer.succeed(
+        SecretsClient,
+        SecretsClient.of({
+          reveal: () => {
+            reveals++
+            return { root: 0, valueNodes: [{ tag: "string-value", val: "stored" }] }
+          },
+          id: () => ({}) as never,
+          metadata: () => ({}) as never,
+        }),
+      )
+      for (const prefix of ["first", "second"]) {
+        const value = yield* Secrets.reveal(secret, payload).pipe(
+          Effect.provide(host),
+          Effect.provideService(Prefix, prefix),
+        )
+        expect(value).toBe(`${prefix}:stored`)
+      }
+      expect(reveals).toBe(2)
+    }),
+  )
+
   it("decodes a foreign secret wire node across bundled SDK module copies", async () => {
     vi.resetModules()
     const foreignTypes = await import("../src/WitTypes.js")

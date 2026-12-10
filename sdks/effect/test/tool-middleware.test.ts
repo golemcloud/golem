@@ -18,11 +18,11 @@ import { DurabilityLive } from "../src/host/DurabilityClient.js"
 import { CustomInvocationContextLive } from "../src/host/CustomInvocationContextClient.js"
 import * as Host from "./mocks/golem-durability.js"
 
-const wire = <A>(schema: Schema.Schema<A>, value: A) => {
+const wire = <A>(schema: Schema.Codec<A, unknown>, value: A) => {
   const codec = Effect.runSync(compile(schema))
   return {
     graph: codec.schemaGraph,
-    value: Effect.runSync(codec.encode(value) as Effect.Effect<any, any>),
+    value: Effect.runSync(codec.encode(value)),
   }
 }
 
