@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio::sync::OwnedSemaphorePermit;
@@ -588,10 +588,13 @@ fn component_node(node: &SavedNode, name: &OsStr) -> Option<ComponentFileSystemN
     })
 }
 
-/// The body of a read of `length` bytes from `offset` of `file`. The body holds `file` and `hold`
-/// until it ends or drops. A client that stops to read does not poll the body, so a task of its own
-/// closes the file and ends the hold when the body waits `idle_timeout` for its next read. The next
-/// read of the body then gives `Busy`, because the read gave its slot to other reads.
+/// The body of a read of `length` bytes from `offset` of `file`. A task of its own owns `file` and
+/// `hold`, and reads each chunk when the body asks for it, also when the client stops to poll the
+/// body during a read. The task waits at most `idle_timeout` for the next request of the body.
+/// When the body ends, drops or does not ask in time, the task closes the file and removes the
+/// directory, and only then gives the slot back. The body gets its end only after that. A body
+/// whose task stopped to wait before the body got every byte gives `Busy`, because the read gave
+/// its slot to other reads.
 fn body(
     file: tokio::fs::File,
     offset: u64,
@@ -599,25 +602,61 @@ fn body(
     hold: ScratchDirectory,
     idle_timeout: Duration,
 ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<Bytes, FileReadError>> + Send>> {
-    let lease = Arc::new(std::sync::Mutex::new(Lease {
-        file: Some(file),
-        hold: Some(hold),
-        read_at: tokio::time::Instant::now(),
-    }));
-    let expiry = AbortOnDrop(tokio::spawn(expire(Arc::downgrade(&lease), idle_timeout)));
-    let state = Some((offset, length, lease, expiry));
-    futures::stream::unfold(state, |state| async move {
-        let (offset, remaining, lease, expiry) = state?;
-        if remaining == 0 {
-            let hold = lease.lock().unwrap().end();
-            if let Some(hold) = hold {
-                hold.discard().await;
-            }
-            return None;
-        }
-        let Some(mut file) = Lease::take_file(&lease) else {
-            return Some((Err(FileReadError::Busy), None));
+    let (requests, received) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(serve(file, offset, length, hold, idle_timeout, received));
+    futures::stream::unfold(Some((requests, length)), |state| async move {
+        let (requests, remaining) = state?;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        // The task drops its requests only after it removed the directory, so a body that got
+        // every byte ends after the removal also when the task stopped to wait.
+        let answer = match requests.send(reply).await {
+            Ok(()) => answer.await.ok(),
+            Err(_) => None,
         };
+        match answer {
+            Some(Some(Ok(bytes))) => {
+                let rest = remaining.saturating_sub(bytes.len() as u64);
+                Some((Ok(bytes), Some((requests, rest))))
+            }
+            Some(Some(Err(error))) => Some((Err(error), None)),
+            Some(None) => None,
+            None if remaining == 0 => None,
+            None => Some((Err(FileReadError::Busy), None)),
+        }
+    })
+    .boxed()
+}
+
+/// The answer of the task of a body to one request: a chunk, a failure, or `None` at the end.
+type Chunk = Option<Result<Bytes, FileReadError>>;
+
+/// Answers the requests of a body with the chunks of `file`, as [`body`] says.
+async fn serve(
+    mut file: tokio::fs::File,
+    mut offset: u64,
+    mut remaining: u64,
+    hold: ScratchDirectory,
+    idle_timeout: Duration,
+    mut requests: tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<Chunk>>,
+) {
+    loop {
+        let reply = match tokio::time::timeout(idle_timeout, requests.recv()).await {
+            Ok(Some(reply)) => reply,
+            Ok(None) => break,
+            Err(_) => {
+                tracing::info!(
+                    ?idle_timeout,
+                    "A snapshot read gave its slot back, because its client did not read"
+                );
+                break;
+            }
+        };
+        if remaining == 0 {
+            drop(file);
+            hold.discard().await;
+            let _ = reply.send(None);
+            return;
+        }
         let chunk = remaining.min(FILE_READ_CHUNK_SIZE as u64) as usize;
         let read = async {
             file.seek(std::io::SeekFrom::Start(offset)).await?;
@@ -627,93 +666,26 @@ fn body(
         }
         .await;
         match read {
-            Ok(bytes) if Lease::return_file(&lease, file) => Some((
-                Ok(Bytes::from(bytes)),
-                Some((
-                    offset + chunk as u64,
-                    remaining - chunk as u64,
-                    lease,
-                    expiry,
-                )),
-            )),
-            Ok(_) => Some((Err(FileReadError::Busy), None)),
-            Err(error) => Some((
-                Err(storage("read the file of a snapshot read", error)),
-                None,
-            )),
-        }
-    })
-    .boxed()
-}
-
-/// The open file and the hold of the body of a read, and the time of its last read. A read takes
-/// the file out while it reads, so an expiry during the read leaves the file to the read.
-struct Lease {
-    file: Option<tokio::fs::File>,
-    hold: Option<ScratchDirectory>,
-    read_at: tokio::time::Instant,
-}
-
-impl Lease {
-    /// Takes the file for a read now, or gives `None` when the body already gave its hold back.
-    fn take_file(lease: &std::sync::Mutex<Self>) -> Option<tokio::fs::File> {
-        let mut lease = lease.lock().unwrap();
-        lease.read_at = tokio::time::Instant::now();
-        lease.hold.as_ref()?;
-        lease.file.take()
-    }
-
-    /// Gives the file back after a read. Gives `false`, and closes the file, when the body gave its
-    /// hold back during the read.
-    fn return_file(lease: &std::sync::Mutex<Self>, file: tokio::fs::File) -> bool {
-        let mut lease = lease.lock().unwrap();
-        lease.read_at = tokio::time::Instant::now();
-        if lease.hold.is_none() {
-            return false;
-        }
-        lease.file = Some(file);
-        true
-    }
-
-    /// Closes the file and gives the hold, if the body still has it.
-    fn end(&mut self) -> Option<ScratchDirectory> {
-        self.file = None;
-        self.hold.take()
-    }
-}
-
-/// Closes the file and ends the hold of `lease` when its body did not read for `idle_timeout`. The
-/// task holds the lease weakly, so a body that drops ends its hold at once.
-async fn expire(lease: Weak<std::sync::Mutex<Lease>>, idle_timeout: Duration) {
-    let mut deadline = tokio::time::Instant::now() + idle_timeout;
-    loop {
-        tokio::time::sleep_until(deadline).await;
-        let Some(lease) = lease.upgrade() else {
-            return;
-        };
-        let mut leased = lease.lock().unwrap();
-        deadline = leased.read_at + idle_timeout;
-        if deadline <= tokio::time::Instant::now() {
-            let hold = leased.end();
-            drop(leased);
-            if hold.is_some() {
-                tracing::info!(
-                    ?idle_timeout,
-                    "A snapshot read gave its slot back, because its client did not read"
-                );
+            Ok(bytes) => {
+                offset += chunk as u64;
+                remaining -= chunk as u64;
+                if reply.send(Some(Ok(Bytes::from(bytes)))).is_err() {
+                    break;
+                }
             }
-            return;
+            Err(error) => {
+                drop(file);
+                hold.discard().await;
+                let _ = reply.send(Some(Err(storage(
+                    "read the file of a snapshot read",
+                    error,
+                ))));
+                return;
+            }
         }
     }
-}
-
-/// Aborts the task when the value drops.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
+    drop(file);
+    hold.discard().await;
 }
 
 /// The directory of one read or listing, with its slot. A blocking task removes the directory and

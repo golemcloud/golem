@@ -520,15 +520,18 @@ async fn a_read_whose_client_stops_to_read_gives_its_slot_back_after_the_idle_ti
     let store = InitialFileStore::new().await;
     let scratch = scratch_directory().await;
     let chunk = golem_common::model::filesystem::FILE_READ_CHUNK_SIZE;
-    let saved = vec![7u8; 4 * chunk];
+    let saved = vec![7u8; 10 * chunk];
+    let idle_timeout = Duration::from_millis(400);
     let restore = CaptureRestore::with_idle_timeout(
         &[("a.txt", &saved)],
         &record(&[], serde_json::json!([]), serde_json::json!([])),
         1,
-        Duration::from_millis(500),
+        idle_timeout,
     );
 
-    // A client that reads every 100 ms reads for longer than the timeout and keeps its slot.
+    // A client that reads every 100 ms reads for longer than the timeout and keeps its slot: the
+    // timeout bounds each wait for the next read, not the whole read.
+    let started = tokio::time::Instant::now();
     let mut body = read(&store, &scratch, &restore, "/a.txt")
         .await
         .unwrap()
@@ -538,6 +541,7 @@ async fn a_read_whose_client_stops_to_read_gives_its_slot_back_after_the_idle_ti
         read_on.extend_from_slice(&next.unwrap());
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(started.elapsed() > 2 * idle_timeout);
     assert_eq!(read_on, saved);
 
     // A client that stops to read gives its slot back to the next read.
@@ -575,6 +579,97 @@ async fn a_read_whose_client_stops_to_read_gives_its_slot_back_after_the_idle_ti
         Some(Err(FileReadError::Busy))
     );
     assert!(stalled.next().await.is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_stopped_during_its_file_read_closes_its_file_after_the_idle_timeout() {
+    one_blocking_thread().block_on(async {
+        let store = InitialFileStore::new().await;
+        let scratch = scratch_directory().await;
+        let restore = CaptureRestore::with_idle_timeout(
+            &[("a.txt", b"saved")],
+            &record(&[], serde_json::json!([]), serde_json::json!([])),
+            1,
+            Duration::from_millis(300),
+        );
+        let mut body = read(&store, &scratch, &restore, "/a.txt")
+            .await
+            .unwrap()
+            .body;
+        let (release, blocker) = hold_the_blocking_thread().await;
+
+        // The client asks once, while the read of the file waits for the blocking thread, and
+        // then stops to poll the body, which it keeps.
+        let asked = futures::poll!(body.next());
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        let mut state = (0, 1, 1);
+        for _ in 0..500 {
+            state = (
+                restore.slots.available_permits(),
+                entries(&scratch).len(),
+                open_files_below(scratch.path().as_path()),
+            );
+            if state == (1, 0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The read gives back its slot, its directory and its open file, so a body that stopped
+        // during a read of its file keeps no disk space.
+        assert!(asked.is_pending());
+        assert_eq!(state, (1, 0, 0));
+        drop(body);
+    });
+}
+
+#[test]
+fn a_read_whose_body_ends_after_the_idle_timeout_gives_its_slot_back_before_the_end() {
+    one_blocking_thread().block_on(async {
+        let store = InitialFileStore::new().await;
+        let scratch = scratch_directory().await;
+        let restore = CaptureRestore::with_idle_timeout(
+            &[("a.txt", b"saved")],
+            &record(&[], serde_json::json!([]), serde_json::json!([])),
+            1,
+            Duration::from_millis(300),
+        );
+        let mut body = read(&store, &scratch, &restore, "/a.txt")
+            .await
+            .unwrap()
+            .body;
+        let chunk = body.next().await.map(|chunk| chunk.unwrap().to_vec());
+        let (release, blocker) = hold_the_blocking_thread().await;
+        // The idle timeout passes, and the removal of the directory waits for the blocking thread.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        let end = tokio::spawn({
+            let restore = Arc::clone(&restore);
+            let scratch = Arc::clone(&scratch);
+            async move {
+                let end = body.next().await.map(drop);
+                (
+                    end,
+                    restore.slots.available_permits(),
+                    entries(&scratch).len(),
+                )
+            }
+        });
+        // An end that the removal of the directory does not hold back comes in this time.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let ended_before_the_removal = end.is_finished();
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        let at_the_end = end.await.unwrap();
+
+        // The body read the whole file, so it ends without an error, and only after the read gave
+        // its slot back, as a body that ends before the idle timeout does.
+        assert_eq!(chunk, Some(b"saved".to_vec()));
+        assert!(!ended_before_the_removal);
+        assert_eq!(at_the_end, (None, 1, 0));
+    });
 }
 
 #[test]
