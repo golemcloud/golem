@@ -324,19 +324,20 @@ impl OutputLines {
         let continues_pending = !self.pending.is_empty();
         let lines = message.lines().collect::<Vec<_>>();
         for (idx, line) in lines.iter().enumerate() {
-            let (text, id) = if idx == 0 && continues_pending {
-                (
-                    format!("{}{line}", std::mem::take(&mut self.pending)),
-                    self.pending_invocation_id.take(),
-                )
+            let stays_pending = idx == lines.len() - 1 && !message.ends_with('\n');
+            if idx == 0 && continues_pending {
+                self.pending.push_str(line);
+                if !stays_pending {
+                    complete.push((
+                        std::mem::take(&mut self.pending),
+                        self.pending_invocation_id.take(),
+                    ));
+                }
+            } else if stays_pending {
+                self.pending = line.to_string();
+                self.pending_invocation_id = invocation_id.clone();
             } else {
-                (line.to_string(), invocation_id.clone())
-            };
-            if idx == lines.len() - 1 && !message.ends_with('\n') {
-                self.pending = text;
-                self.pending_invocation_id = id;
-            } else {
-                complete.push((text, id));
+                complete.push((line.to_string(), invocation_id.clone()));
             }
         }
         complete
