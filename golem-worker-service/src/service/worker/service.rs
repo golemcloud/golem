@@ -2438,7 +2438,7 @@ impl WorkerService {
             expected_fingerprint,
             &auth_ctx,
             &AgentAccess::agent(
-                CatalogOperation::ViewAgent,
+                CatalogOperation::ReadAgentOutput,
                 AgentVerb::View,
                 AgentResourcePattern::Empty,
             ),
@@ -13435,6 +13435,33 @@ mod tests {
             assert_eq!(records[0].surface, "rest");
             assert_eq!(records[0].outcome, AuditOutcome::Allowed);
             assert!(read_the_oplog(&harness));
+        }
+
+        #[test]
+        async fn an_allowed_agent_log_read_reads_the_output_without_an_audit_record() {
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+            let (owned, _) = oplog_reader(&harness);
+            let viewer = auth_ctx_with_permissions(vec![agent_target(
+                &owned.agent_id,
+                AgentVerb::View,
+                AgentResourcePattern::Empty,
+            )]);
+
+            harness
+                .worker_service
+                .get_agent_log(&owned, None, 10, None, viewer, Surface::Rest)
+                .await
+                .unwrap();
+
+            assert!(
+                harness
+                    .worker_client
+                    .effects
+                    .lock()
+                    .unwrap()
+                    .contains(&"agent-log")
+            );
         }
 
         #[test]
