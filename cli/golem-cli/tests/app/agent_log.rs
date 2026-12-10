@@ -256,6 +256,17 @@ async fn agent_log_reads_an_agent_by_its_id_without_listing_the_agents_of_its_ty
         log.success_or_dump(),
         "the read of the agent's output by its typed ID"
     );
+    let other_typed_id = format!("OtherCounter[{agent_id}]");
+    let log = ctx.cli([cmd::AGENT, "log", &other_typed_id]).await;
+    assert!(
+        !log.success(),
+        "the read of the agent's output by its ID with another type fails"
+    );
+    assert!(
+        log.stderr_contains("does not belong to the"),
+        "the failed read names the type mismatch:\n{}",
+        log.stderr_text()
+    );
     let page = ctx
         .cli([cmd::AGENT, "log", &agent_id, "--page", flag::FORMAT, "json"])
         .await;
