@@ -1613,6 +1613,26 @@ fn matcher_matches_span_started_trace_context() {
 }
 
 #[test]
+fn matcher_matches_a_log_line_by_the_invocation_that_wrote_it() {
+    let writer = crate::model::InvocationId::new();
+    let line = |invocation_id| {
+        PublicOplogEntry::Log(LogParams {
+            timestamp: Timestamp::now_utc().rounded(),
+            invocation_id,
+            level: LogLevel::Stdout,
+            context: String::new(),
+            message: "hello".to_string(),
+            trace_context: None,
+        })
+    };
+    let query = Query::parse(&writer.to_string()).unwrap();
+
+    assert!(line(Some(writer)).matches(&query));
+    assert!(!line(Some(crate::model::InvocationId::new())).matches(&query));
+    assert!(!line(None).matches(&query));
+}
+
+#[test]
 fn matcher_matches_all_structured_span_terminal_fields() {
     let span_id = SpanId::from_string("0000000000000001").unwrap();
     let attribute_span_id = SpanId::from_string("0000000000000002").unwrap();
