@@ -7587,10 +7587,11 @@ async fn an_oplog_enrichment_repair_reads_no_divergence_that_its_grant_check_omi
     Ok(())
 }
 
-/// A target agent whose oplog holds the `Start` of an RPC at 140 and its `RemoteResult` session
-/// record at 150, and the serialized response of a forged RPC `End` at 160 that refers to that
-/// record. Its readers pass the forged `End` to `enrich-oplog-entries`, so the public form of the
-/// `End` reads both entries outside the passed entries.
+/// A target agent whose oplog holds the `Start` of an RPC at 60, its `RemoteResult` session record
+/// at 70, and a forged RPC `End` at 120 whose response refers to that record. Its readers read the
+/// `End` with `get-oplog` or `search-oplog`, or pass it to `enrich-oplog-entries`. The public form
+/// of the `End` reads both entries, which are outside a batch from the `End` and outside the search
+/// window of the `End`.
 struct ForgedRpcEnd {
     context: TestContext,
     authority: Arc<ScopeCardAuthority>,
@@ -7606,13 +7607,28 @@ struct ForgedRpcEndReader {
     id: OwnedAgentId,
 }
 
+/// How a [`ForgedRpcEndReader`] reads the `End` of a [`ForgedRpcEnd`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ForgedRpcEndRead {
+    /// Passes the `End` to `enrich-oplog-entries`.
+    Enrich,
+    /// Passes the `End` to `enrich-oplog-entries`, and loses the `End` of that call, so that the
+    /// retry repairs the call from its `Start`.
+    EnrichRepaired,
+    /// Reads a `get-oplog` batch from the `End`.
+    GetOplog,
+    /// Opens a `search-oplog` search for `End` entries, whose first batch reads the window before
+    /// the `End`, and in a second call reads its other batches.
+    SearchOplog,
+}
+
 impl ForgedRpcEnd {
-    const RPC_START: OplogIndex = OplogIndex::from_u64(140);
-    const SESSION: OplogIndex = OplogIndex::from_u64(150);
-    const END: OplogIndex = OplogIndex::from_u64(160);
+    const RPC_START: OplogIndex = OplogIndex::from_u64(60);
+    const SESSION: OplogIndex = OplogIndex::from_u64(70);
+    const END: OplogIndex = OplogIndex::from_u64(120);
 
     /// Starts an executor with agent sockets and the overrides that `extend` adds, and a target
-    /// agent named after `name` whose oplog holds the `Start` and the session record.
+    /// agent named after `name` whose oplog holds the `Start`, the session record and the `End`.
     async fn start(
         deps: &WorkerExecutorTestDependencies,
         last_unique_id: &LastUniqueId,
@@ -7651,9 +7667,15 @@ impl ForgedRpcEnd {
             .await?;
 
         let session_key = StreamRegistrationInvocation::Local(uuid::Uuid::new_v4().into());
+        let response = HostResponse::from(HostResponseGolemRpcInvokeAndAwait {
+            result: RecordedRpcResult::Remote(RemoteResultReference {
+                index: Self::SESSION,
+                session_key: session_key.clone(),
+            }),
+        });
         let tip = executor.get_oplog_last_index(&target).await?;
         assert!(tip < Self::RPC_START.as_u64());
-        for index in (tip + 1)..=Self::SESSION.as_u64() {
+        for index in (tip + 1)..=Self::END.as_u64() {
             let timestamp = golem_common::model::Timestamp::now_utc();
             let entry = if index == Self::RPC_START.as_u64() {
                 OplogEntry::Start {
@@ -7687,6 +7709,14 @@ impl ForgedRpcEnd {
                     ))),
                     summary: None,
                 }
+            } else if index == Self::END.as_u64() {
+                OplogEntry::end(
+                    Self::RPC_START,
+                    Some(OplogPayload::Inline(Box::new(response.clone()))),
+                    false,
+                    None,
+                    None,
+                )
             } else {
                 OplogEntry::Log {
                     timestamp,
@@ -7705,15 +7735,8 @@ impl ForgedRpcEnd {
         // The stop writes the status of the target now. A later background write would read the
         // oplog of the target and look up its retention during a call of the test.
         executor.stop_when_idle(&target, GATE_TIMEOUT).await?;
-        let response = golem_common::serialization::serialize(&HostResponse::from(
-            HostResponseGolemRpcInvokeAndAwait {
-                result: RecordedRpcResult::Remote(RemoteResultReference {
-                    index: Self::SESSION,
-                    session_key,
-                }),
-            },
-        ))
-        .map_err(|error| anyhow::anyhow!(error))?;
+        let response = golem_common::serialization::serialize(&response)
+            .map_err(|error| anyhow::anyhow!(error))?;
         Ok(Self {
             context,
             authority,
@@ -7723,28 +7746,19 @@ impl ForgedRpcEnd {
         })
     }
 
-    /// Starts a reader agent named `name`, whose grant covers the session record and the `End`,
-    /// and also the `Start` when `start_granted`.
+    /// Starts a reader agent named `name`, whose grant covers the indexes of the oplog of the
+    /// target in `windows`.
     async fn reader(
         &self,
         host_api_tests: &PrecompiledComponent,
         name: &str,
-        start_granted: bool,
+        windows: &[(OplogIndex, OplogIndex)],
     ) -> anyhow::Result<ForgedRpcEndReader> {
-        let mut grants = vec![
-            "agent(?agent) @ * : view : *".to_string(),
-            format!(
-                "oplog(?env/*/*) @ * : read : start={}:end={}",
-                Self::SESSION,
-                Self::END
-            ),
-        ];
-        if start_granted {
-            grants.push(format!(
-                "oplog(?env/*/*) @ * : read : start={0}:end={0}",
-                Self::RPC_START
-            ));
-        }
+        let grants = std::iter::once("agent(?agent) @ * : view : *".to_string())
+            .chain(windows.iter().map(|(start, end)| {
+                format!("oplog(?env/*/*) @ * : read : start={start}:end={end}")
+            }))
+            .collect::<Vec<_>>();
         let component = self
             .executor
             .component_dep(&self.context.default_environment_id, host_api_tests)
@@ -7771,30 +7785,84 @@ impl ForgedRpcEnd {
         })
     }
 
-    /// Enriches the forged `End` as `reader`, and returns the result with the reads of the oplog
-    /// of the target that the invocation started.
-    async fn enrich(
+    /// Reads the `End` as `reader` in the way `read` names, and gives `Ok(())` when the read
+    /// succeeds. `before` runs before the call that reads the `End`, or for
+    /// [`ForgedRpcEndRead::EnrichRepaired`] while the executor holds the `End` of the call.
+    async fn read(
         &self,
         reader: &ForgedRpcEndReader,
-    ) -> anyhow::Result<(Result<(), String>, Vec<(OplogIndex, u64)>)> {
+        read: ForgedRpcEndRead,
+        before: impl FnOnce(),
+    ) -> Result<(), String> {
         let target = self.target.agent_id();
-        let reads = self.executor.oplog_service_reads(&target).len();
-        let enriched = self
-            .executor
-            .invoke_and_await_typed::<Result<(), String>>(
+        let enrich = || {
+            self.executor.invoke_and_await_typed::<Result<(), String>>(
                 &reader.component,
                 &reader.agent,
                 "enrich_forged_end",
                 data_value!(
-                    target,
+                    target.clone(),
                     Self::END.as_u64(),
                     Self::RPC_START.as_u64(),
                     self.response.clone()
                 ),
             )
-            .await?;
-        let reads = self.executor.oplog_service_reads(&target)[reads..].to_vec();
-        Ok((enriched, reads))
+        };
+        let result = match read {
+            ForgedRpcEndRead::Enrich => {
+                before();
+                enrich().await
+            }
+            ForgedRpcEndRead::EnrichRepaired => {
+                invoke_losing_end(
+                    &self.executor,
+                    &reader.id.agent_id,
+                    HostFunctionName::GolemApiEnrichOplogEntries,
+                    enrich(),
+                    before,
+                )
+                .await
+            }
+            ForgedRpcEndRead::GetOplog => {
+                before();
+                self.executor
+                    .invoke_and_await_typed::<Result<Option<u64>, String>>(
+                        &reader.component,
+                        &reader.agent,
+                        "read_oplog_batch_size",
+                        data_value!(target.clone(), Self::END.as_u64()),
+                    )
+                    .await
+                    .map(|batch| batch.map(|_| ()))
+            }
+            ForgedRpcEndRead::SearchOplog => {
+                let opened = self
+                    .executor
+                    .invoke_and_await_typed::<Result<Option<Vec<u64>>, String>>(
+                        &reader.component,
+                        &reader.agent,
+                        "search_oplog_result",
+                        data_value!(target.clone(), "end"),
+                    )
+                    .await;
+                match opened {
+                    Ok(Ok(Some(_))) => {
+                        before();
+                        self.executor
+                            .invoke_and_await_typed::<Result<Vec<u64>, String>>(
+                                &reader.component,
+                                &reader.agent,
+                                "continue_kept_oplog_search",
+                                data_value!(5u64),
+                            )
+                            .await
+                            .map(|found| found.map(|_| ()))
+                    }
+                    opened => Ok(Err(format!("the search did not open: {opened:?}"))),
+                }
+            }
+        };
+        result.unwrap_or_else(|error| Err(format!("the invocation failed: {error:#}")))
     }
 }
 
@@ -7823,11 +7891,16 @@ async fn oplog_enrichment_checks_the_grant_for_an_rpc_start_that_its_attribution
     )
     .await?;
     let target = forged.target.agent_id();
+    let session_and_end = (ForgedRpcEnd::SESSION, ForgedRpcEnd::END);
+    let start = (ForgedRpcEnd::RPC_START, ForgedRpcEnd::RPC_START);
 
     let mut results = Vec::new();
     let mut all_reads = Vec::new();
-    for (name, start_granted) in [("rpc-start-ungranted", false), ("rpc-start-granted", true)] {
-        let reader = forged.reader(host_api_tests, name, start_granted).await?;
+    for (name, windows) in [
+        ("rpc-start-ungranted", vec![session_and_end]),
+        ("rpc-start-granted", vec![session_and_end, start]),
+    ] {
+        let reader = forged.reader(host_api_tests, name, &windows).await?;
         // The grant check, the attribution and the public form each look up the retention once.
         forged
             .executor
@@ -7836,7 +7909,9 @@ async fn oplog_enrichment_checks_the_grant_for_an_rpc_start_that_its_attribution
             &target,
             retention_at(ForgedRpcEnd::RPC_START.as_u64() + 1),
         );
-        let (enriched, reads) = forged.enrich(&reader).await?;
+        let reads = forged.executor.oplog_service_reads(&target).len();
+        let enriched = forged.read(&reader, ForgedRpcEndRead::Enrich, || {}).await;
+        let reads = forged.executor.oplog_service_reads(&target)[reads..].to_vec();
         results.push((name, enriched, reads_index(&reads, ForgedRpcEnd::RPC_START)));
         all_reads.push((name, reads));
     }
@@ -7856,17 +7931,17 @@ async fn oplog_enrichment_checks_the_grant_for_an_rpc_start_that_its_attribution
     Ok(())
 }
 
-/// A failure of the grant check backend in `enrich-oplog-entries` traps the call, which leaves its
-/// `Start` for the retry to repair. The reader passes the `End` of a [`ForgedRpcEnd`] with a grant
-/// for every entry that the call reads. Each read of an agent mode in a call fails once in turn, in a
-/// live call and in the repair of a call whose `End` was lost. The grant checks of the read set, of
-/// the attribution and of the public form read the agent mode of the target. A failure in one of
-/// them traps the call once, and the retry enriches the entry. A failure in another read reaches the
-/// caller. No call leaves its `Start` without a terminal.
+/// A failure of the grant check backend in a guest oplog read traps the call, which leaves its
+/// `Start` for the retry to repair. The reader reads the `End` of a [`ForgedRpcEnd`] in each way of
+/// [`ForgedRpcEndRead`], with a grant for the whole oplog of the target. The grant checks of the
+/// read set, of the attribution, of the public form and of the divergences read the agent mode of
+/// the target. Each read of an agent mode in a call fails once in turn. A failure in a grant check
+/// traps the call once, and the retry reads the `End`. A failure in another read reaches the caller.
+/// No call leaves its `Start` without a terminal.
 #[test]
 #[timeout("10m")]
 #[tracing::instrument]
-async fn an_oplog_enrichment_retries_a_grant_check_that_its_backend_failed(
+async fn a_guest_oplog_read_retries_a_grant_check_that_its_backend_failed(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -7874,9 +7949,17 @@ async fn an_oplog_enrichment_retries_a_grant_check_that_its_backend_failed(
 ) -> anyhow::Result<()> {
     const AGENT_MODE_READ: &str = "read_cached_agent_mode";
     const FAILURE: &str = "the key-value storage failed";
+    const READS: [ForgedRpcEndRead; 4] = [
+        ForgedRpcEndRead::Enrich,
+        ForgedRpcEndRead::EnrichRepaired,
+        ForgedRpcEndRead::GetOplog,
+        ForgedRpcEndRead::SearchOplog,
+    ];
+    // A search reads windows of 100 indexes, and a get-oplog batch from the End checks the grant for
+    // a page of 100 indexes from it.
+    let windows = [(OplogIndex::INITIAL, OplogIndex::from_u64(300))];
 
-    /// The `Error` entries of the oplog of `reader`, and its enrichment `Start`s without a
-    /// terminal.
+    /// The `Error` entries of the oplog of `reader`, and its `Start`s without a terminal.
     async fn reader_oplog(
         executor: &TestWorkerExecutor,
         reader: &ForgedRpcEndReader,
@@ -7888,15 +7971,11 @@ async fn an_oplog_enrichment_retries_a_grant_check_that_its_backend_failed(
             .count();
         let unfinished = oplog
             .iter()
-            .filter_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(start)
-                    if start.function_name == "golem::api::oplog::enrich-oplog-entries"
-                        && oplog.call(entry.oplog_index).ends.is_empty() =>
-                {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
+            .filter(|entry| {
+                matches!(entry.entry, PublicOplogEntry::Start(_))
+                    && oplog.call(entry.oplog_index).ends.is_empty()
             })
+            .map(|entry| entry.oplog_index)
             .collect();
         Ok((errors, unfinished))
     }
@@ -7917,80 +7996,60 @@ async fn an_oplog_enrichment_retries_a_grant_check_that_its_backend_failed(
     )
     .await?;
 
-    // The calls of another reader count the reads of an agent mode in a live call, and in the
-    // repair of a call from the loss of its End. They also count the Error entries that the loss
-    // of the End adds.
+    // The reads of another reader count the reads of an agent mode in each way of reading, and
+    // the Error entries that a read adds without a failure, such as the loss of an End.
     let counter = forged
-        .reader(host_api_tests, "grant-backend-failure-counter", true)
+        .reader(host_api_tests, "grant-backend-failure-counter", &windows)
         .await?;
-    let before = faults.calls(AGENT_MODE_READ);
-    let (enriched, _) = forged.enrich(&counter).await?;
-    assert_eq!(enriched, Ok(()), "the reader has every grant that it needs");
-    let live_reads = faults.calls(AGENT_MODE_READ) - before;
-    let (live_errors, _) = reader_oplog(&forged.executor, &counter).await?;
-    let lost = std::sync::Mutex::new(0);
-    let (enriched, _) = invoke_losing_end(
-        &forged.executor,
-        &counter.id.agent_id,
-        HostFunctionName::GolemApiEnrichOplogEntries,
-        forged.enrich(&counter),
-        || *lost.lock().unwrap() = faults.calls(AGENT_MODE_READ),
-    )
-    .await?;
-    assert_eq!(enriched, Ok(()), "the repair of a granted call enriches");
-    let repair_reads = faults.calls(AGENT_MODE_READ) - *lost.lock().unwrap();
-    let (errors, _) = reader_oplog(&forged.executor, &counter).await?;
-    let lost_end_errors = errors - live_errors;
+    let mut calls = Vec::new();
+    for read in READS {
+        let (errors_before, _) = reader_oplog(&forged.executor, &counter).await?;
+        let start = std::sync::Mutex::new(0);
+        let result = forged
+            .read(&counter, read, || {
+                *start.lock().unwrap() = faults.calls(AGENT_MODE_READ)
+            })
+            .await;
+        assert_eq!(
+            result,
+            Ok(()),
+            "the reader has every grant that it needs: {read:?}"
+        );
+        let reads = faults.calls(AGENT_MODE_READ) - *start.lock().unwrap();
+        let (errors, _) = reader_oplog(&forged.executor, &counter).await?;
+        calls.push((read, reads, errors - errors_before));
+    }
 
     let mut outcomes = Vec::new();
-    for (repaired, reads, base_errors) in [
-        (false, live_reads, live_errors),
-        (true, repair_reads, lost_end_errors),
-    ] {
+    for (read, reads, base_errors) in calls {
         for failed in 0..reads {
             let reader = forged
                 .reader(
                     host_api_tests,
-                    &format!("grant-backend-failure-{repaired}-{failed}"),
-                    true,
+                    &format!("grant-backend-failure-{read:?}-{failed}").to_lowercase(),
+                    &windows,
                 )
                 .await?;
-            let fail = || {
-                faults.fail_after(
-                    AGENT_MODE_READ,
-                    failed,
-                    1,
-                    KeyValueStorageError::Other(FAILURE.to_string()),
-                )
-            };
-            let enriched = if repaired {
-                invoke_losing_end(
-                    &forged.executor,
-                    &reader.id.agent_id,
-                    HostFunctionName::GolemApiEnrichOplogEntries,
-                    forged.enrich(&reader),
-                    fail,
-                )
-                .await
-            } else {
-                fail();
-                forged.enrich(&reader).await
-            };
+            let result = forged
+                .read(&reader, read, || {
+                    faults.fail_after(
+                        AGENT_MODE_READ,
+                        failed,
+                        1,
+                        KeyValueStorageError::Other(FAILURE.to_string()),
+                    )
+                })
+                .await;
             faults.clear();
-            let enriched = match enriched {
-                Ok((enriched, _)) => enriched,
-                Err(error) => Err(format!("the invocation failed: {error:#}")),
-            };
             let (errors, unfinished) = reader_oplog(&forged.executor, &reader).await?;
-            let traps = errors - base_errors;
-            outcomes.push((repaired, failed, enriched, traps, unfinished));
+            outcomes.push((read, failed, result, errors - base_errors, unfinished));
         }
     }
 
     let unexpected = outcomes
         .iter()
-        .filter(|(_, _, enriched, traps, unfinished)| {
-            let expected = match enriched {
+        .filter(|(_, _, result, traps, unfinished)| {
+            let expected = match result {
                 Ok(()) => *traps == 1,
                 Err(error) => error.contains(FAILURE) && *traps == 0,
             };
@@ -7999,17 +8058,15 @@ async fn an_oplog_enrichment_retries_a_grant_check_that_its_backend_failed(
         .collect::<Vec<_>>();
     assert!(
         unexpected.is_empty(),
-        "each failure traps the call once and the retry enriches, or it reaches the caller, and \
-         each Start gets a terminal: {unexpected:?} of {outcomes:?}"
+        "each failure traps the call once and the retry reads, or it reaches the caller, and each \
+         Start gets a terminal: {unexpected:?} of {outcomes:?}"
     );
-    for repaired in [false, true] {
+    for read in READS {
         assert!(
-            outcomes
-                .iter()
-                .any(|(call_repaired, _, enriched, traps, _)| {
-                    *call_repaired == repaired && enriched.is_ok() && *traps == 1
-                }),
-            "a failure reaches a grant check of the call (repaired: {repaired}): {outcomes:?}"
+            outcomes.iter().any(|(call_read, _, result, traps, _)| {
+                *call_read == read && result.is_ok() && *traps == 1
+            }),
+            "a failure reaches a grant check of the call: {read:?}: {outcomes:?}"
         );
     }
     Ok(())
