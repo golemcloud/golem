@@ -24,7 +24,6 @@ use async_trait::async_trait;
 use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
 
 use crate::rdbms_guest::{Statement, StatementAction};
-use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, assign_shards_response,
 };
@@ -91,6 +90,7 @@ use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::services::oplog::OplogOps;
 use golem_worker_executor::workerctx::WorkerCtx;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+use golem_worker_executor_test_utils::every_shard_at;
 use golem_worker_executor_test_utils::{
     AgentInitializationEnqueueGateHandle, LastUniqueId, PrecompiledComponent, Teardown,
     TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
@@ -10604,11 +10604,7 @@ async fn secret_disguise_refused_commit_publishes_no_token_or_success(
         .client
         .clone()
         .assign_shards(AssignShardsRequest {
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(ShardId { value: 0 }),
-                epoch: TAKEOVER_EPOCH,
-            }],
-            number_of_shards: 1,
+            shard_epochs: every_shard_at(TAKEOVER_EPOCH),
             revision: 1,
             incarnation_id: REASSIGNING_INCARNATION_ID.into(),
             executor_count: 1,

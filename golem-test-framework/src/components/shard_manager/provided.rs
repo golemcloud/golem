@@ -52,7 +52,7 @@ impl ShardManager for ProvidedShardManager {
         // Nothing to do — we do not own this shard manager process.
     }
 
-    async fn restart(&self, _number_of_shards_override: Option<usize>) {
+    async fn restart(&self) {
         // Nothing to do — we do not own this shard manager process.
     }
 }

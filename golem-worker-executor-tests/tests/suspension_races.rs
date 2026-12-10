@@ -8,7 +8,6 @@
 
 use crate::Tracing;
 use async_trait::async_trait;
-use golem_api_grpc::proto::golem::shardmanager::ShardEpochEntry;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
 };
@@ -27,6 +26,7 @@ use golem_worker_executor::storage::keyvalue::fault_injecting::{
 use golem_worker_executor_test_utils::scheduler_storage_decorator::{
     InnerSchedulerStorage, SchedulerStorageDecorator,
 };
+use golem_worker_executor_test_utils::{every_shard, every_shard_at};
 
 use golem_common::agent_key;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
@@ -89,13 +89,7 @@ async fn run_retirement_during_insert(
         let response = client
             .assign_shards(AssignShardsRequest {
                 executor_count: 1,
-                number_of_shards: 1,
-                shard_epochs: vec![ShardEpochEntry {
-                    shard_id: Some(golem_api_grpc::proto::golem::shardmanager::ShardId {
-                        value: 0,
-                    }),
-                    epoch: 1,
-                }],
+                shard_epochs: every_shard_at(1),
                 revision: 1,
                 incarnation_id: incarnation.into(),
             })
@@ -146,7 +140,7 @@ async fn run_retirement_during_insert(
             Duration::from_secs(10),
             "the shard revoke",
             client.revoke_shards(RevokeShardsRequest {
-                shard_ids: vec![golem_api_grpc::proto::golem::shardmanager::ShardId { value: 0 }],
+                shard_ids: every_shard(),
                 revision: 1,
                 incarnation_id: incarnation.into(),
                 executor_count: 1,
@@ -183,13 +177,7 @@ async fn run_retirement_during_insert(
         let response = client
             .assign_shards(AssignShardsRequest {
                 executor_count: 1,
-                number_of_shards: 1,
-                shard_epochs: vec![ShardEpochEntry {
-                    shard_id: Some(golem_api_grpc::proto::golem::shardmanager::ShardId {
-                        value: 0,
-                    }),
-                    epoch: 2,
-                }],
+                shard_epochs: every_shard_at(2),
                 revision: 2,
                 incarnation_id: incarnation.into(),
             })

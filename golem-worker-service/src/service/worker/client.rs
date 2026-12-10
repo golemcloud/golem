@@ -4940,7 +4940,6 @@ mod rejection_mapping_tests {
 
     fn routing_table_without_executors() -> RoutingTable {
         GrpcRoutingTable {
-            number_of_shards: 1,
             shard_assignments: vec![],
         }
         .try_into()
@@ -5310,7 +5309,6 @@ mod rejection_mapping_tests {
         });
 
         GrpcRoutingTable {
-            number_of_shards: 1,
             shard_assignments: vec![RoutingTableEntry {
                 shard_id: Some(ShardId { value: 0 }),
                 pod: Some(GrpcPod {

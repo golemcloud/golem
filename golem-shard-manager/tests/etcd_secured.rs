@@ -317,7 +317,6 @@ async fn inspection_client_tls(url: &str, pki: &TestPki) -> etcd_client::Client 
 
 fn config(etcd: EtcdConfig) -> ShardManagerConfig {
     ShardManagerConfig {
-        number_of_shards: 16,
         http_port: 0,
         grpc: GrpcApiConfig {
             port: 0,

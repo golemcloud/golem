@@ -237,10 +237,10 @@ async fn shard_revocation_leaves_an_open_input_session_unfinished(
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::shardmanager::ShardId;
     use golem_api_grpc::proto::golem::workerexecutor::v1::{
         RevokeShardsRequest, revoke_shards_response,
     };
+    use golem_worker_executor_test_utils::every_shard;
 
     let context = TestContext::new(last_unique_id);
     let session = open_input_session(deps, &context, agent_rpc_rust, "shard-revocation").await?;
@@ -250,7 +250,7 @@ async fn shard_revocation_leaves_an_open_input_session_unfinished(
         .client
         .clone()
         .revoke_shards(RevokeShardsRequest {
-            shard_ids: vec![ShardId { value: 0 }],
+            shard_ids: every_shard(),
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
             executor_count: 1,

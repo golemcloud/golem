@@ -1770,6 +1770,50 @@ fn removed_server_settings_are_rejected_by_both_loaders() {
     });
 }
 
+/// The shard count is fixed. Both loaders refuse the key that set the count, also with the
+/// value 1024. Without the refusal, a configuration that has the key loads and ignores it.
+#[test]
+fn advanced_shard_manager_number_of_shards_is_rejected_by_both_loaders() {
+    let key = "advanced.shard_manager.number_of_shards";
+    [false, true].into_iter().for_each(|from_env| {
+        Jail::expect_with(|jail| {
+            jail.clear_env();
+            jail.create_dir("config")?;
+            let files = ["config/shard-manager.toml", "settings.toml"];
+            files
+                .into_iter()
+                .try_for_each(|file| jail.create_file(file, "").map(|_| ()))?;
+            let args = RunArgs {
+                config: Some("settings.toml".into()),
+                ..run_args_with_data_dir("/data")
+            };
+            load(None, &args).unwrap();
+            golem_shard_manager::config::make_config_loader().load()?;
+            if from_env {
+                jail.set_env("GOLEM_ADVANCED__SHARD_MANAGER__NUMBER_OF_SHARDS", "1024");
+            } else {
+                files.into_iter().try_for_each(|file| {
+                    jail.create_file(file, "[advanced.shard_manager]\nnumber_of_shards = 1024\n")
+                        .map(|_| ())
+                })?;
+            }
+            [
+                golem_shard_manager::config::make_config_loader()
+                    .load()
+                    .map(|_| ())
+                    .map_err(anyhow::Error::from),
+                load(None, &args).map(|_| ()),
+            ]
+            .into_iter()
+            .for_each(|result| {
+                let error = result.expect_err("the fixed shard count must not load as a setting");
+                assert!(format!("{error:#}").contains(key), "{error:#}");
+            });
+            Ok(())
+        });
+    });
+}
+
 #[test]
 fn server_settings_choices_and_switches_name_the_accepted_values() {
     [

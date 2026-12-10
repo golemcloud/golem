@@ -652,7 +652,6 @@ fn proto_conversion_emits_one_entry_per_routable_shard() {
     assert!(shard_state.check_invariants().is_err());
 
     let proto: golem::shardmanager::RoutingTable = shard_state.into();
-    assert_eq!(proto.number_of_shards, 8);
     assert_eq!(proto.shard_assignments.len(), 3);
     for entry in &proto.shard_assignments {
         assert!(entry.pod.is_some());

@@ -21,7 +21,6 @@ use super::{
     wait_for_update_outcomes,
 };
 use crate::Tracing;
-use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
 };
@@ -33,7 +32,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start_with_overrides,
+    WorkerExecutorTestDependencies, every_shard, every_shard_at, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
@@ -129,11 +128,7 @@ async fn push_shards(
         .client
         .clone()
         .assign_shards(AssignShardsRequest {
-            number_of_shards: 1,
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(ShardId { value: 0 }),
-                epoch,
-            }],
+            shard_epochs: every_shard_at(epoch),
             revision,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
             executor_count: 1,
@@ -150,7 +145,7 @@ async fn push_shards(
 /// Never-live forks whose folded status is `Idle`, `Running` (cut inside an
 /// invocation) and `Interrupted` each report `Sandboxed` over that status, and each applies a
 /// first and a second automatic update to its own revision: one `SuccessfulUpdate` per update and
-/// no live entry. After the shard of the forks is revoked and assigned again, each applies a third.
+/// no live entry. After every shard is revoked and assigned again, each applies a third.
 /// After a cold restart of the executor, no fork starts by itself, and each applies a fourth.
 /// Each fork appends only the entries of its updates: no `Resumed` for the interrupted
 /// invocation, and no live work.
@@ -223,7 +218,7 @@ async fn every_folded_status_of_a_never_live_fork_applies_updates_also_after_sha
         .client
         .clone()
         .revoke_shards(RevokeShardsRequest {
-            shard_ids: vec![ShardId { value: 0 }],
+            shard_ids: every_shard(),
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
             executor_count: 1,

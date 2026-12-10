@@ -28,7 +28,9 @@ use golem_common::model::oplog::{
     PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
 use golem_common::model::tool::ToolFilesystemAccess;
-use golem_common::model::{AgentFingerprint, AgentStatus, IdempotencyKey, OplogIndex, PromiseId};
+use golem_common::model::{
+    AgentFingerprint, AgentStatus, IdempotencyKey, NUMBER_OF_SHARDS, OplogIndex, PromiseId,
+};
 use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use golem_common::{agent_key, data_value};
 use golem_service_base::model::auth::AuthCtx;
@@ -146,8 +148,9 @@ fn batch_matches(expected: usize, metrics: &[String]) -> anyhow::Result<Option<(
 }
 
 /// Both earlier executors report two, then three within one lease from the third launch.
-/// One shard leaves the second executor empty, so no assignment can refresh its count.
-/// Startup and metrics polling run together.
+/// The first executor holds all shards before the second starts, and a rebalance threshold of
+/// 1.0 never moves a shard to an executor that joins later. The second executor stays empty, so
+/// no assignment can refresh its count. Startup and metrics polling run together.
 #[test]
 #[timeout("600s")]
 async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_tracing: &Tracing) {
@@ -155,7 +158,7 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
         .contains("advanced.shard_manager.rebalance_threshold")
     {
         panic!(
-            "GOLEM_ADVANCED__SHARD_MANAGER__REBALANCE_THRESHOLD is not supported by this fixture; use the checked manager configuration"
+            "GOLEM_ADVANCED__SHARD_MANAGER__REBALANCE_THRESHOLD is not supported by this fixture; the fixture sets the threshold to 1.0"
         );
     }
     if let Some(variable) = ["REDIS_PORT", "REGISTRY_HTTP_PORT"]
@@ -166,7 +169,7 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
     }
     let config = EnvBasedTestDependenciesConfig {
         worker_executor_cluster_size: 1,
-        number_of_shards_override: Some(1),
+        shard_manager_rebalance_threshold: Some(JOIN_WITHOUT_REBALANCE),
         db_type: DbType::Sqlite,
         redis_host: "127.0.0.1".to_string(),
         redis_port: 23100,
@@ -210,19 +213,32 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
         .unwrap();
     let manager_config = ConfigLoader::<ShardManagerConfig>::new(&manager_config)
         .figment()
-        .merge(("number_of_shards", 1usize))
         .extract::<ShardManagerConfig>()
         .expect("the effective shard manager configuration must load");
-    assert_eq!(
-        manager_config.rebalance_threshold, 0.1,
-        "the fixture requires the manager's 10% rebalance threshold"
-    );
     let lease_duration = manager_config.shard_lease_duration;
     // Dependency setup flushes Redis. The fixture requires an isolated test endpoint.
     let redis_port = std::net::TcpListener::bind((config.redis_host.as_str(), config.redis_port))
         .expect("the fixture refuses an occupied Redis endpoint before dependency setup");
     drop(redis_port);
     let deps = EnvBasedTestDependencies::new(config).await.unwrap();
+    // The second executor must register after the first holds every shard. In one pass the
+    // manager would split the shards between them.
+    poll_until(
+        ROUTING_TABLE_TIMEOUT,
+        Duration::from_millis(200),
+        "the first executor to hold every shard",
+        || async {
+            let table = deps.shard_manager().get_routing_table().await?;
+            let counts: Vec<usize> = table.shards_per_pod().into_values().collect();
+            Ok(if counts == [NUMBER_OF_SHARDS] {
+                Ok(())
+            } else {
+                Err(format!("{table}"))
+            })
+        },
+    )
+    .await
+    .expect("the first executor must hold all 1024 shards before the second starts");
     let spawn = |http_port, grpc_port| {
         SpawnedWorkerExecutor::new(
             &executable,
@@ -273,8 +289,9 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
         .collect::<anyhow::Result<Box<[_]>>>()
     };
 
-    // The manager never moves the only shard at the 10% threshold. The empty executor
-    // receives no assignment or revoke, including a pending fan-out or its retry.
+    // At a rebalance threshold of 1.0 the manager never moves a shard between live executors.
+    // The empty executor receives no assignment or revoke, including a pending fan-out or its
+    // retry.
     let before = within(
         ROUTING_TABLE_TIMEOUT,
         "the before-join routing table",
@@ -348,12 +365,9 @@ impl Tracing {
 
 #[test_dep(scope = Hosted, worker = both(WorkerExecutorClusterControl))]
 pub async fn create_deps() -> EnvBasedTestDependencies {
-    let deps = EnvBasedTestDependencies::new(EnvBasedTestDependenciesConfig {
-        number_of_shards_override: Some(16),
-        ..EnvBasedTestDependenciesConfig::new()
-    })
-    .await
-    .unwrap();
+    let deps = EnvBasedTestDependencies::new(EnvBasedTestDependenciesConfig::new())
+        .await
+        .unwrap();
 
     deps.redis_monitor().assert_valid();
 
@@ -367,6 +381,9 @@ pub fn tracing() -> Tracing {
 
 /// How long the shard manager may take to return its routing table.
 const ROUTING_TABLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The rebalance threshold at which the manager gives a joining executor no shard while the
+/// other executors are live.
+const JOIN_WITHOUT_REBALANCE: f64 = 1.0;
 
 /// How long each invocation of a sharding scenario may take to finish, counted per join.
 const INVOCATION_JOIN_TIMEOUT: Duration = Duration::from_secs(180);
@@ -437,7 +454,6 @@ async fn coordinated_scenario_01_01(
     coordinated_scenario(
         deps,
         cluster_control,
-        5,
         4,
         vec![
             Scenario::case_1(Duration::from_secs(3)),
@@ -462,7 +478,6 @@ async fn coordinated_scenario_01_02(
     coordinated_scenario(
         deps,
         cluster_control,
-        5,
         30,
         vec![
             Scenario::case_1(Duration::from_secs(5)),
@@ -487,7 +502,6 @@ async fn coordinated_scenario_02_01(
     coordinated_scenario(
         deps,
         cluster_control,
-        5,
         10,
         vec![
             Scenario::case_2(),
@@ -512,7 +526,6 @@ async fn coordinated_scenario_03_01(
     coordinated_scenario(
         deps,
         cluster_control,
-        5,
         10,
         vec![
             Scenario::case_3(Duration::from_secs(3)),
@@ -535,7 +548,7 @@ async fn service_is_responsive_to_shard_changes(
     _tracing: &Tracing,
 ) {
     let cluster = ShardingCluster::new(deps, cluster_control);
-    cluster.reset(16).await;
+    cluster.reset().await;
     let workers = cluster.create_component_and_start_workers(4).await;
 
     let chaos_cluster = cluster.clone();
@@ -563,15 +576,55 @@ async fn service_is_responsive_to_shard_changes(
     chaos.await.unwrap();
 }
 
+/// A setting path that is left behind would start the cluster with another shard count.
+#[test]
+#[timeout(240000)]
+async fn the_executors_together_hold_each_of_the_1024_shards_once(
+    deps: &EnvBasedTestDependencies,
+    cluster_control: &WorkerExecutorClusterControlStub,
+    _tracing: &Tracing,
+) {
+    let cluster = ShardingCluster::new(deps, cluster_control);
+    cluster.reset().await;
+    let executors = cluster_control.started_indices().await.len();
+
+    let shard_ids = poll_until(
+        ROUTING_TABLE_TIMEOUT,
+        Duration::from_millis(200),
+        "every executor to hold shards",
+        || async {
+            let table = deps.shard_manager().get_routing_table().await?;
+            if table.shards_per_pod().len() < executors {
+                return Ok(Err(format!("{table}")));
+            }
+            let table: golem_api_grpc::proto::golem::shardmanager::RoutingTable = table.into();
+            Ok(Ok(table
+                .shard_assignments
+                .iter()
+                .map(|entry| entry.shard_id.as_ref().unwrap().value)
+                .collect::<Vec<_>>()))
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut shard_ids = shard_ids;
+    shard_ids.sort_unstable();
+    assert_eq!(
+        shard_ids,
+        (0..NUMBER_OF_SHARDS as i64).collect::<Vec<_>>(),
+        "the assignment sets must together hold ids 0 to 1023, each id in exactly one set"
+    );
+}
+
 async fn coordinated_scenario(
     deps: &EnvBasedTestDependencies,
     cluster_control: &WorkerExecutorClusterControlStub,
-    number_of_shard: usize,
     number_of_workers: usize,
     steps: Vec<Step>,
 ) {
     let cluster = ShardingCluster::new(deps, cluster_control);
-    cluster.reset(number_of_shard).await;
+    cluster.reset().await;
     let workers = Arc::new(
         cluster
             .create_component_and_start_workers(number_of_workers)
@@ -685,14 +738,14 @@ impl ShardingCluster {
     }
 
     /// Stops every service of the cluster, clears the shard manager's state and Redis, and
-    /// starts the shard manager with `number_of_shards` and every executor again.
-    async fn reset(&self, number_of_shards: usize) {
+    /// starts the shard manager and every executor again.
+    async fn reset(&self) {
         info!("Reset started");
         self.stop_all_worker_executors().await;
         self.stop_shard_manager().await;
         self.clean_shard_manager_state().await;
         self.flush_redis_db().await;
-        self.start_shard_manager(Some(number_of_shards)).await;
+        self.start_shard_manager().await;
         self.start_all_worker_executors().await;
         info!("Reset done");
     }
@@ -834,13 +887,8 @@ impl ShardingCluster {
         }
     }
 
-    async fn start_shard_manager(&self, number_of_shards: Option<usize>) {
-        self.cluster_control
-            .start_shard_manager(
-                number_of_shards
-                    .map(|n| u16::try_from(n).expect("number_of_shards does not fit into u16")),
-            )
-            .await;
+    async fn start_shard_manager(&self) {
+        self.cluster_control.start_shard_manager().await;
     }
 
     async fn stop_shard_manager(&self) {
@@ -1060,7 +1108,7 @@ async fn coordinated_environment(
                 cluster.stop_all_worker_executors().await;
             }
             EnvCommand::StartShardManager => {
-                cluster.start_shard_manager(None).await;
+                cluster.start_shard_manager().await;
             }
             EnvCommand::StopShardManager => {
                 cluster.stop_shard_manager().await;
@@ -1168,7 +1216,7 @@ struct ProcessorCounterFixture {
 
 impl ProcessorCounterFixture {
     async fn new(cluster: &ShardingCluster) -> anyhow::Result<Self> {
-        cluster.reset(16).await;
+        cluster.reset().await;
 
         let user = cluster.deps.admin().await;
         let (_, env) = user.app_and_env().await?;
@@ -1402,7 +1450,7 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let cluster = ShardingCluster::new(deps, cluster_control);
-    cluster.reset(16).await;
+    cluster.reset().await;
     let user = deps.admin().await;
     let (_, env) = user.app_and_env().await?;
     let mut checkpoints = ProviderCheckpoints::start().await?;
@@ -1782,7 +1830,7 @@ mod unix {
         _tracing: &Tracing,
     ) {
         let cluster = ShardingCluster::new(deps, cluster_control);
-        cluster.reset(16).await;
+        cluster.reset().await;
         let admin = deps.admin().await;
         let fenced = start_fenced_agents(&admin).await;
 

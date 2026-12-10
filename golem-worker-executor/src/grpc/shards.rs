@@ -18,6 +18,7 @@ use super::{
     ShardLeaseRevision, UsesAllDeps, WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, golem,
     retired_by_assignment, shard_epochs_from_proto,
 };
+use golem_common::model::NUMBER_OF_SHARDS;
 use golem_common::model::protobuf::executor_count_from_proto;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -74,8 +75,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     }
 
     /// Full replace: the request carries this executor's complete shard set
-    /// with epochs and the cluster's shard count. Anything absent from the
-    /// set is dropped, and any agent whose shard went away is given up.
+    /// with epochs. Anything absent from the set is dropped, and any agent
+    /// whose shard went away is given up.
     pub(super) async fn assign_shards_internal(
         &self,
         request: golem::workerexecutor::v1::AssignShardsRequest,
@@ -87,24 +88,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             shard_epochs_from_proto(request.shard_epochs)
                 .map_err(WorkerExecutorError::invalid_request)?;
 
-        let number_of_shards: usize = request
-            .number_of_shards
-            .try_into()
-            .map_err(|_| WorkerExecutorError::invalid_request("Invalid number of shards"))?;
-
-        // `ShardId::from_agent_id` divides by it.
-        if number_of_shards == 0 {
-            return Err(WorkerExecutorError::invalid_request(
-                "AssignShardsRequest.number_of_shards must not be 0",
-            ));
-        }
-
         let revision = ShardLeaseRevision::from_wire(&request.incarnation_id, request.revision)
             .map_err(|error| {
                 WorkerExecutorError::invalid_request(format!("AssignShardsRequest.{error}"))
             })?;
         match self.shard_service().assign_shards(
-            number_of_shards,
+            NUMBER_OF_SHARDS,
             &shard_epochs,
             revision,
             executor_count_from_proto(request.executor_count, "AssignShardsRequest.executor_count")

@@ -44,7 +44,6 @@ pub struct ShardManagerConfig {
     #[serde(with = "humantime_serde")]
     pub runtime_metrics_sampling_interval: Duration,
     pub grpc: GrpcApiConfig,
-    pub number_of_shards: usize,
     pub rebalance_threshold: f64,
     #[serde(with = "humantime_serde")]
     pub shard_lease_duration: Duration,
@@ -103,7 +102,6 @@ impl SafeDisplay for ShardManagerConfig {
         let _ = writeln!(&mut result, "grpc:");
         let _ = writeln!(&mut result, "{}", self.grpc.to_safe_string_indented());
 
-        let _ = writeln!(&mut result, "number of shards: {}", self.number_of_shards);
         let _ = writeln!(
             &mut result,
             "rebalance threshold: {}",
@@ -158,7 +156,6 @@ impl Default for ShardManagerConfig {
             http_port: 8081,
             runtime_metrics_sampling_interval: Duration::from_secs(5),
             grpc: GrpcApiConfig::default(),
-            number_of_shards: 1024,
             rebalance_threshold: 0.1,
             shard_lease_duration: Duration::from_secs(60),
             state_read_timeout: crate::sharding::shard_management::DEFAULT_STATE_READ_TIMEOUT,

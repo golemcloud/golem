@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod campaign_shutdown;
+mod database_startup;
 mod etcd_backed;
 mod etcd_secured;
 mod fake_registry;

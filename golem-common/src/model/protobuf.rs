@@ -20,9 +20,9 @@ use crate::model::{
     AgentCreatedAtFilter, AgentEnvFilter, AgentEvent, AgentFilePermissions, AgentFilter,
     AgentFingerprint, AgentIdFilter, AgentKeyFilter, AgentModeFilter, AgentNotFilter,
     AgentRevisionFilter, AgentStatus, AgentStatusFilter, FilterComparator, IdempotencyKey,
-    IdempotencyScope, InvocationId, InvocationRequestKey, LogLevel, NumberOfShards, PageScanGrant,
-    PageScanRequest, Pod, PromiseId, RoutingTable, RoutingTableEntry, ScanCursor, ShardEpoch,
-    ShardId, StringFilterComparator, Timestamp,
+    IdempotencyScope, InvocationId, InvocationRequestKey, LogLevel, NUMBER_OF_SHARDS,
+    NumberOfShards, PageScanGrant, PageScanRequest, Pod, PromiseId, RoutingTable,
+    RoutingTableEntry, ScanCursor, ShardEpoch, ShardId, StringFilterComparator, Timestamp,
 };
 use applying::Apply;
 use golem_api_grpc::proto::golem;
@@ -286,7 +286,6 @@ impl TryFrom<GrpcRoutingTableEntry> for RoutingTableEntry {
 impl From<RoutingTable> for GrpcRoutingTable {
     fn from(value: RoutingTable) -> Self {
         Self {
-            number_of_shards: value.number_of_shards.value as u32,
             shard_assignments: value
                 .shard_assignments
                 .into_iter()
@@ -302,10 +301,7 @@ impl TryFrom<GrpcRoutingTable> for RoutingTable {
     fn try_from(value: GrpcRoutingTable) -> Result<Self, Self::Error> {
         Ok(Self {
             number_of_shards: NumberOfShards {
-                value: value
-                    .number_of_shards
-                    .try_into()
-                    .map_err(|_| "failed converting number_of_shards to usize")?,
+                value: NUMBER_OF_SHARDS,
             },
             shard_assignments: value
                 .shard_assignments

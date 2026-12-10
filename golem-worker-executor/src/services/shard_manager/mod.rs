@@ -20,6 +20,7 @@ use crate::services::shutdown::{self, Shutdown};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use golem_common::base_model::shard_lease;
+use golem_common::model::NUMBER_OF_SHARDS;
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::{
     ShardAssignment, ShardDeliveryOutcome, ShardEpoch, ShardId, ShardLeaseRevision,
@@ -554,7 +555,7 @@ impl GrpcShardManagerService {
         (cadence, announcement_owed)
     }
 
-    /// [`ShardManagerService::register`], returning the grant itself: the number of shards and the
+    /// [`ShardManagerService::register`], returning the shard count of the cluster and the granted
     /// lease, with the revision it was delivered at.
     async fn register_granted(
         &self,
@@ -568,22 +569,6 @@ impl GrpcShardManagerService {
             .client
             .register(endpoint, pod_name, self.executor_id())
             .await?;
-
-        let number_of_shards: usize = registration.number_of_shards.try_into().map_err(|_| {
-            ShardManagerError::ConversionError(format!(
-                "RegisterSuccess.number_of_shards {} does not fit a usize",
-                registration.number_of_shards
-            ))
-        })?;
-
-        // `ShardId::from_agent_id` divides by it, so a zero would abort this executor on its
-        // first routing decision rather than fail the registration. `AssignShards` refuses one
-        // for the same reason; this is the other door the count comes through.
-        if number_of_shards == 0 {
-            return Err(ShardManagerError::ConversionError(
-                "RegisterSuccess.number_of_shards must not be 0".to_string(),
-            ));
-        }
 
         // Started here rather than by the caller because this is the first
         // point at which a lease exists, and started unconditionally so that a
@@ -611,7 +596,7 @@ impl GrpcShardManagerService {
             return Err(error);
         }
 
-        Ok((number_of_shards, registration.lease))
+        Ok((NUMBER_OF_SHARDS, registration.lease))
     }
 
     /// [`ShardManagerService::renew_shard_lease`], minus running the announcement it can end up
@@ -853,8 +838,8 @@ impl ShardManagerService for GrpcShardManagerService {
     }
 }
 
-/// Single-shard implementation for local development. Returns a single shard
-/// assignment without contacting a real shard manager.
+/// Implementation for a cluster with one executor and no shard manager. The
+/// executor holds each of the `NUMBER_OF_SHARDS` shards.
 pub struct ShardManagerServiceSingleShard;
 
 #[async_trait]
@@ -866,7 +851,10 @@ impl ShardManagerService for ShardManagerServiceSingleShard {
         _pod_name: Option<String>,
     ) -> Result<ShardAssignment, ShardManagerError> {
         // This adapter has no shard manager to renew against, so its assignment never expires.
-        Ok(ShardAssignment::unexpiring(1, [ShardId::new(0)]))
+        Ok(ShardAssignment::unexpiring(
+            NUMBER_OF_SHARDS,
+            (0..NUMBER_OF_SHARDS as i64).map(ShardId::new),
+        ))
     }
 
     /// No lease to renew, and no expiry to poll against: the loop this service

@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::Level;
 use tracing::{info, warn};
@@ -28,7 +28,6 @@ use tracing::{info, warn};
 pub struct SpawnedShardManager {
     http_port: u16,
     grpc_port: u16,
-    number_of_shards_override: Arc<RwLock<Option<usize>>>,
     process: Arc<Mutex<ProcessState>>,
     lifecycle: Arc<tokio::sync::Mutex<()>>,
     recipe: Arc<ShardLaunch>,
@@ -45,6 +44,7 @@ struct SuiteInputs {
     executable: Box<Path>,
     working_directory: Box<Path>,
     state_write_timeout_override: Option<Duration>,
+    rebalance_threshold_override: Option<f64>,
     rdb: Arc<dyn Rdb>,
     registry_service: Arc<dyn RegistryService>,
     verbosity: Level,
@@ -105,8 +105,8 @@ impl SpawnedShardManager {
     pub async fn new(
         executable: &Path,
         working_directory: &Path,
-        number_of_shards_override: Option<usize>,
         state_write_timeout_override: Option<Duration>,
+        rebalance_threshold_override: Option<f64>,
         automatic_restart: bool,
         http_port: u16,
         grpc_port: u16,
@@ -127,6 +127,7 @@ impl SpawnedShardManager {
             executable: executable.into(),
             working_directory: working_directory.into(),
             state_write_timeout_override,
+            rebalance_threshold_override,
             rdb,
             registry_service,
             verbosity,
@@ -134,7 +135,6 @@ impl SpawnedShardManager {
         })));
         Self::from_recipe(
             recipe,
-            number_of_shards_override,
             automatic_restart,
             http_port,
             grpc_port,
@@ -153,7 +153,6 @@ impl SpawnedShardManager {
         let [http_port, grpc_port] = launch.listeners("shard_manager");
         Self::from_recipe(
             Arc::new(ShardLaunch::Supported(launch)),
-            None,
             automatic_restart,
             http_port,
             grpc_port,
@@ -165,15 +164,13 @@ impl SpawnedShardManager {
 
     async fn from_recipe(
         recipe: Arc<ShardLaunch>,
-        number_of_shards_override: Option<usize>,
         automatic_restart: bool,
         http_port: u16,
         grpc_port: u16,
         out_level: Level,
         err_level: Level,
     ) -> Self {
-        let command =
-            Self::prepare_command(&recipe, http_port, grpc_port, number_of_shards_override).await;
+        let command = Self::prepare_command(&recipe, http_port, grpc_port).await;
         let (child, logger) = Self::start(command, grpc_port, out_level, err_level, None)
             .await
             .expect("Failed to start golem-shard-manager");
@@ -181,7 +178,6 @@ impl SpawnedShardManager {
         let shard_manager = Self {
             http_port,
             grpc_port,
-            number_of_shards_override: Arc::new(RwLock::new(number_of_shards_override)),
             process: Arc::new(Mutex::new(ProcessState {
                 supervision: Supervision::Active,
                 interrupt_restart: tokio::sync::watch::channel(false).0,
@@ -201,26 +197,15 @@ impl SpawnedShardManager {
         shard_manager
     }
 
-    async fn prepare_command(
-        recipe: &ShardLaunch,
-        http_port: u16,
-        grpc_port: u16,
-        number_of_shards_override: Option<usize>,
-    ) -> Command {
+    async fn prepare_command(recipe: &ShardLaunch, http_port: u16, grpc_port: u16) -> Command {
         match recipe {
-            ShardLaunch::Supported(launch) => {
-                assert!(
-                    number_of_shards_override.is_none(),
-                    "supported-settings shard manager cannot override policy"
-                );
-                launch.command(&[])
-            }
+            ShardLaunch::Supported(launch) => launch.command(&[]),
             ShardLaunch::Suite(suite) => {
                 let mut command = Command::new(suite.executable.as_ref());
                 command.current_dir(suite.working_directory.as_ref()).envs(
                     super::env_vars(
-                        number_of_shards_override,
                         suite.state_write_timeout_override,
+                        suite.rebalance_threshold_override,
                         http_port,
                         grpc_port,
                         &suite.rdb,
@@ -327,7 +312,6 @@ impl SpawnedShardManager {
         // A strong reference would keep the recipe's database and registry service alive until
         // this task next wakes up, after the test dependencies are already being dropped.
         let recipe = Arc::downgrade(&self.recipe);
-        let number_of_shards_override = self.number_of_shards_override.clone();
         let http_port = self.http_port;
         let grpc_port = self.grpc_port;
         let out_level = self.out_level;
@@ -368,20 +352,13 @@ impl SpawnedShardManager {
                     continue;
                 }
 
-                let current_number_of_shards_override = *number_of_shards_override.read().unwrap();
                 let interrupt = process.lock().unwrap().interrupt_restart.subscribe();
                 let restarted = loop {
                     let Some(recipe) = recipe.upgrade() else {
                         return;
                     };
                     let restart = std::panic::AssertUnwindSafe(async {
-                        let command = Self::prepare_command(
-                            &recipe,
-                            http_port,
-                            grpc_port,
-                            current_number_of_shards_override,
-                        )
-                        .await;
+                        let command = Self::prepare_command(&recipe, http_port, grpc_port).await;
                         Self::start(
                             command,
                             grpc_port,
@@ -458,22 +435,11 @@ impl ShardManager for SpawnedShardManager {
         self.blocking_kill();
     }
 
-    async fn restart(&self, number_of_shards_override: Option<usize>) {
+    async fn restart(&self) {
         let _lifecycle = self.lifecycle.lock().await;
-        let effective_override =
-            number_of_shards_override.or(*self.number_of_shards_override.read().unwrap());
-        let command = Self::prepare_command(
-            &self.recipe,
-            self.http_port,
-            self.grpc_port,
-            effective_override,
-        )
-        .await;
+        let command = Self::prepare_command(&self.recipe, self.http_port, self.grpc_port).await;
         info!("Restarting golem-shard-manager");
 
-        if let Some(number_of_shards) = number_of_shards_override {
-            *self.number_of_shards_override.write().unwrap() = Some(number_of_shards);
-        }
         let (child, logger) = Self::start(
             command,
             self.grpc_port,

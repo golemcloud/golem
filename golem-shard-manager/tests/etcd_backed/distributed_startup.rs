@@ -24,7 +24,7 @@ use super::proxy::BreakableProxy;
 use anyhow::anyhow;
 use golem_api_grpc::proto::golem::shardmanager::v1::GetRoutingTableRequest;
 use golem_api_grpc::proto::golem::shardmanager::v1::shard_manager_service_client::ShardManagerServiceClient;
-use golem_common::model::RetryConfig;
+use golem_common::model::{NUMBER_OF_SHARDS, RetryConfig};
 use golem_service_base::clients::shard_manager::{
     GrpcShardManager, GrpcShardManagerConfig, ShardManager,
 };
@@ -73,7 +73,8 @@ const REFUSAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Well inside `LEASE_TTL`: a leadership freed only by its lease lapsing is still there when this
 /// closes, which is what distinguishes a revoke from an expiry.
 const REVOKE_WINDOW: Duration = Duration::from_millis(500);
-const NUMBER_OF_SHARDS: usize = 1024;
+/// A count that a stored state of these tests has and the cluster does not.
+const OTHER_SHARD_COUNT: usize = 512;
 const IS_LEADER_METRIC: &str = "golem_shard_manager_is_leader";
 
 fn etcd_config(etcd: &DockerEtcd) -> EtcdConfig {
@@ -87,9 +88,6 @@ fn etcd_config(etcd: &DockerEtcd) -> EtcdConfig {
 
 fn distributed_config(etcd: &DockerEtcd) -> ShardManagerConfig {
     ShardManagerConfig {
-        // Spelled out rather than defaulted: one test starts a second replica differing only
-        // in this field.
-        number_of_shards: NUMBER_OF_SHARDS,
         // Both are 0 because these replicas coexist in one process: a standby binds its HTTP
         // port even though it never reaches its gRPC one.
         http_port: 0,
@@ -635,27 +633,49 @@ async fn a_request_timeout_that_could_outlast_the_lease_is_refused_at_startup(
 
 #[test]
 #[tracing::instrument(skip_all)]
-// Every replica shares the misconfiguration, so catching it after the campaign would have each
+// Every replica reads the same stored state, so catching a mismatch after the campaign would have each
 // winner exit still holding the lease - a deployment-wide crash loop at lease cadence.
-async fn a_shard_count_mismatch_is_refused_before_campaigning(etcd: &Arc<DockerEtcd>) {
+async fn a_stored_shard_count_mismatch_is_refused_before_campaigning(etcd: &Arc<DockerEtcd>) {
     wipe_state(etcd).await;
+    await_election_idle(etcd).await;
 
-    let (leader, leader_ports) = spawn_replica(distributed_config(etcd), CancellationToken::new());
-    timeout(STARTUP_TIMEOUT, leader_ports)
+    // Holds the leadership with no shard manager behind it, and stores a state of 512 shards
+    // under its fence. The keepalive below renews the lease for the whole refusal window, so a
+    // replica that checks only after it is elected is still campaigning when the refusal timeout
+    // fires.
+    let elected = timeout(
+        STARTUP_TIMEOUT,
+        LeaderElection::connect(
+            &etcd_config(etcd),
+            LEADER_ELECTION_NAME,
+            LeaderAddress {
+                host: "127.0.0.1".to_string(),
+                port: 9,
+            },
+        )
         .await
-        .expect("The first replica should win an uncontested campaign and finish starting")
-        .expect("The leader's startup should report its ports");
-    await_state_written(etcd).await;
-
-    let mismatched_shards = NUMBER_OF_SHARDS / 2;
-    let mut config = distributed_config(etcd);
-    config.number_of_shards = mismatched_shards;
+        .expect("Cannot connect to etcd")
+        .campaign_until_elected(),
+    )
+    .await
+    .expect("An uncontested campaign should be won promptly")
+    .expect("The campaign should succeed");
+    let mut stored = ShardLeaseState::new(OTHER_SHARD_COUNT);
+    stored.bump_revision().expect("The revision should advance");
+    EtcdRoutingTablePersistence::new(&etcd_config(etcd), OTHER_SHARD_COUNT, elected.fence.clone())
+        .await
+        .expect("Cannot connect to etcd")
+        .write(&stored, NO_REVISION)
+        .await
+        .expect("Cannot store the shard lease state");
+    let lease_id = elected.lease_id;
+    let keepalive = tokio::spawn(elected.keepalive.run());
 
     let mut join_set: JoinSet<anyhow::Result<()>> = JoinSet::new();
     let result = timeout(
         REFUSAL_TIMEOUT,
         golem_shard_manager::run(
-            &config,
+            &distributed_config(etcd),
             Deployment::Standalone {
                 shutdown: CancellationToken::new(),
             },
@@ -665,29 +685,66 @@ async fn a_shard_count_mismatch_is_refused_before_campaigning(etcd: &Arc<DockerE
     )
     .await;
     join_set.abort_all();
+    let held_throughout = !keepalive.is_finished();
+    keepalive.abort();
+    etcd_client::Client::connect([etcd.client_url()], None)
+        .await
+        .expect("Cannot connect to etcd")
+        .lease_client()
+        .revoke(lease_id)
+        .await
+        .expect("Cannot release the held leadership");
+    wipe_state(etcd).await;
 
-    // The timing is the assertion: the leader below is still holding the leadership, so a replica
-    // that only checked after being elected would still be campaigning when this fires.
+    assert!(
+        held_throughout,
+        "The held leadership was lost during the test, so the refusal above may have been \
+         uncontested."
+    );
+
     let result = result.expect(
-        "The mismatched replica neither started nor failed within the refusal timeout, which means \
-         it reached the campaign and is blocked behind the leader. The shard count must be checked \
-         before campaigning, not after.",
+        "The replica neither started nor failed within the refusal timeout, which means it \
+         reached the campaign and is blocked behind the held leadership. The shard count must be \
+         checked before campaigning, not after.",
     );
-
-    let err = result
-        .err()
-        .expect("A shard count that disagrees with the stored state must be refused at startup");
-    let message = format!("{err:#}");
+    let message = format!(
+        "{:#}",
+        result
+            .err()
+            .expect("A stored state with another shard count must be refused at startup")
+    );
     assert!(
-        message.contains(&format!("configured for {mismatched_shards}")),
-        "The refusal should name the configured shard count it disagreed with, but was: {message}"
+        message.contains(&format!("written with {OTHER_SHARD_COUNT} shards")),
+        "The refusal must name the stored count: {message}"
     );
-
     assert!(
-        !leader.is_finished(),
-        "The leader stopped during the test, so the refusal above may have been uncontested."
+        message.contains(&format!("has {NUMBER_OF_SHARDS} shards")),
+        "The refusal must name the shard count of the cluster: {message}"
     );
-    leader.abort();
+}
+
+#[test]
+#[tracing::instrument(skip_all)]
+async fn an_empty_etcd_store_starts_with_1024_shards(etcd: &Arc<DockerEtcd>) {
+    wipe_state(etcd).await;
+    await_election_idle(etcd).await;
+
+    let shutdown = CancellationToken::new();
+    let (details, join_set) = start_leader(&distributed_config(etcd), shutdown.clone()).await;
+    await_state_written(etcd).await;
+    let stored = EtcdRoutingTablePersistence::stored_number_of_shards(
+        &etcd_client::Client::connect([etcd.client_url()], None)
+            .await
+            .expect("Cannot connect to etcd"),
+    )
+    .await
+    .expect("Cannot read the stored shard count");
+    shutdown.cancel();
+    golem_shard_manager::serve_until_stopped(details, join_set, shutdown)
+        .await
+        .expect("A shutdown is a clean stop, not a failure");
+
+    assert_eq!(stored, Some(NUMBER_OF_SHARDS));
 }
 
 #[test]

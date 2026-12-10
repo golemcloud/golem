@@ -693,6 +693,17 @@ fn service_settings(service: &str, input: &Figment) -> figment::Result<Figment> 
                 Ok(())
             }
         })?;
+    if service == "shard_manager"
+        && value
+            .pointer("/advanced/shard_manager/number_of_shards")
+            .is_some()
+    {
+        return Err(invalid_setting(
+            input,
+            "advanced.shard_manager.number_of_shards",
+            "advanced.shard_manager.number_of_shards is not a setting: every cluster has 1024 shards",
+        ));
+    }
     if value
         .pointer("/filesystem_snapshots/retained_periodic_snapshots")
         .is_some()

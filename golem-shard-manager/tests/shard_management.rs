@@ -1208,7 +1208,6 @@ async fn same_address_reregistration_transfers_shards_and_reconciles() {
 
     // The acknowledgement is the lease itself: the inherited shards with their advanced epochs,
     // and a real expiry.
-    assert_eq!(ack.number_of_shards, 4);
     assert_eq!(
         ack.grant.shard_epochs,
         [
@@ -1274,7 +1273,6 @@ async fn same_address_reregistration_transfers_shards_and_reconciles() {
         .into_iter()
         .collect()
     );
-    assert_eq!(last_push.number_of_shards, 4);
 
     // every persisted state along the way kept all four shards routable
     for (_, written) in persistence.writes.lock().await.iter() {
@@ -2141,13 +2139,14 @@ async fn a_shard_count_mismatch_is_refused_before_the_worker_can_act() {
     .await;
 
     let err = started.err().expect(
-        "A replica configured for a different shard count than the stored state must refuse to \
-         start: the stored value governs routing, so continuing would route at a count this \
-         replica does not believe in.",
+        "A replica must refuse to start on a stored state whose shard count is not its own \
+         count: the stored value governs routing, so continuing would route at a count this \
+         replica does not use.",
     );
     assert!(
-        err.to_string().contains("configured for 8"),
-        "The refusal should name the configured count, but was: {err}"
+        err.to_string().contains("written with 4 shards")
+            && err.to_string().contains("has 8 shards"),
+        "The refusal should name the stored count and the expected count, but was: {err}"
     );
 
     tokio::time::sleep(Duration::from_millis(100)).await;

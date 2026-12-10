@@ -444,12 +444,6 @@ pub struct AgentIdPair {
 
 impl AgentIdPair {
     fn assigned_pods(&self, routing_table: &RoutingTable) -> BenchmarkResultValue<(Pod, Pod)> {
-        if routing_table.number_of_shards.value == 0 {
-            return Err(BenchmarkError::new(
-                "rpc-routing",
-                "Routing table has no shards",
-            ));
-        }
         let parent_pod = routing_table.lookup(&self.parent_agent_id);
         let child_pod = routing_table.lookup(&self.child_agent_id);
 
@@ -1279,14 +1273,13 @@ mod tests {
     use golem_api_grpc::proto::golem::shardmanager::{
         RoutingTable as GrpcRoutingTable, RoutingTableEntry,
     };
-    use golem_common::model::ShardId;
+    use golem_common::model::{NUMBER_OF_SHARDS, ShardId};
     use std::collections::HashSet;
     use test_r::test;
 
     fn routing_table(pods: usize) -> RoutingTable {
         GrpcRoutingTable {
-            number_of_shards: 64,
-            shard_assignments: (0..64)
+            shard_assignments: (0..NUMBER_OF_SHARDS as i64)
                 .map(|shard| RoutingTableEntry {
                     shard_id: Some(ShardId::new(shard).into()),
                     pod: Some(
@@ -1389,18 +1382,6 @@ mod tests {
         );
         let mut incomplete: GrpcRoutingTable = table.into();
         incomplete.shard_assignments.clear();
-        assert!(
-            select_rpc_agent_pairs(
-                environment,
-                ("RpcBenchmarkAgent", parent_type_id),
-                ("BenchmarkAgent", child_type_id),
-                1,
-                0,
-                Some(&incomplete.clone().try_into().unwrap())
-            )
-            .is_err()
-        );
-        incomplete.number_of_shards = 0;
         assert!(
             select_rpc_agent_pairs(
                 environment,

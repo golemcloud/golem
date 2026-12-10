@@ -13,12 +13,11 @@
 // limitations under the License.
 
 use super::support::{
-    DeletionStageHook, TEST_SHARD_MANAGER, assign_shard_zero, promise_id_from_value,
-    revoke_shard_zero,
+    DeletionStageHook, TEST_SHARD_MANAGER, assign_every_shard, promise_id_from_value,
+    revoke_every_shard,
 };
 use super::*;
 use anyhow::Context as _;
-use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, RevokeShardsRequest, assign_shards_response, revoke_shards_response,
 };
@@ -33,6 +32,7 @@ use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
+use golem_worker_executor_test_utils::{every_shard, every_shard_at};
 use pretty_assertions::assert_eq;
 use test_r::{test, timeout};
 
@@ -201,9 +201,8 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
         .wait_for_status(&worker_id, AgentStatus::Running, STATUS_TIMEOUT)
         .await?;
 
-    let shard = ShardId { value: 0 };
     let mut client = executor.client.clone();
-    revoke_shard_zero(&executor).await?;
+    revoke_every_shard(&executor).await?;
     wait_until_loaded_is(
         &executor,
         &owned_agent_id,
@@ -227,11 +226,7 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
     let assigned = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(shard),
-                epoch: 0,
-            }],
-            number_of_shards: 1,
+            shard_epochs: every_shard_at(0),
             revision: 2,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
         })
@@ -252,11 +247,7 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
     let assigned = client
         .assign_shards(AssignShardsRequest {
             executor_count: 1,
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(shard),
-                epoch: 0,
-            }],
-            number_of_shards: 1,
+            shard_epochs: every_shard_at(0),
             revision: 3,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
         })
@@ -324,8 +315,8 @@ async fn a_caller_is_answered_when_its_agents_shard_comes_back(
 
     info!("Revoking the shard, then handing it straight back");
 
-    revoke_shard_zero(&executor).await?;
-    assign_shard_zero(&executor, 0).await?;
+    revoke_every_shard(&executor).await?;
+    assign_every_shard(&executor, 0).await?;
 
     // Answered by the giving-up, not left to the ownership re-check: the revoke reached this
     // executor, so nothing here waits to find out that the agent moved.
@@ -433,7 +424,7 @@ async fn a_caller_is_answered_when_its_agents_shard_is_taken_away(
 
     info!("Revoking the shard that owns the suspended agent, for good");
 
-    revoke_shard_zero(&executor).await?;
+    revoke_every_shard(&executor).await?;
 
     // The agent is somebody else's now. Whatever this executor does about that,
     // the caller holding an open invoke_and_await has to be told something: an
@@ -727,7 +718,7 @@ async fn a_stop_through_a_given_up_generation_leaves_the_next_generation_cached(
         .ok_or_else(|| anyhow!("the agent is not cached after its first invocation"))?
         .primary();
 
-    revoke_shard_zero(&executor).await?;
+    revoke_every_shard(&executor).await?;
     wait_until_uncached(
         &executor,
         &owned_agent_id,
@@ -736,7 +727,7 @@ async fn a_stop_through_a_given_up_generation_leaves_the_next_generation_cached(
     )
     .await?;
 
-    assign_shard_zero(&executor, 0).await?;
+    assign_every_shard(&executor, 0).await?;
     executor
         .invoke_and_await_agent(&component, &agent_id, "sleep_for", data_value!(0.0f64))
         .await?;
@@ -818,7 +809,7 @@ async fn a_retry_scheduled_before_a_revoke_does_not_resume_the_agent(
 
     // The crash schedules the loop's restart; the revoke lands while it is pending.
     let _ = executor.simulated_crash(&worker_id).await;
-    revoke_shard_zero(&executor).await?;
+    revoke_every_shard(&executor).await?;
 
     // Given up, so the pending retry must not bring it back: the agent leaves the cache and stays
     // out of it.
@@ -849,7 +840,7 @@ async fn a_retry_scheduled_before_a_revoke_does_not_resume_the_agent(
     );
 
     // The shard coming back is what may start it again, from the oplog, as a new generation.
-    assign_shard_zero(&executor, 0).await?;
+    assign_every_shard(&executor, 0).await?;
     executor
         .invoke_and_await_agent(&component, &agent_id, "sleep_for", data_value!(0.0f64))
         .await?;
@@ -894,7 +885,7 @@ async fn a_start_through_a_given_up_generation_is_refused(
         .ok_or_else(|| anyhow!("the agent is not cached after its first invocation"))?
         .primary();
 
-    revoke_shard_zero(&executor).await?;
+    revoke_every_shard(&executor).await?;
     wait_until_uncached(
         &executor,
         &owned_agent_id,
@@ -903,7 +894,7 @@ async fn a_start_through_a_given_up_generation_is_refused(
     )
     .await?;
 
-    assign_shard_zero(&executor, 0).await?;
+    assign_every_shard(&executor, 0).await?;
     executor
         .invoke_and_await_agent(&component, &agent_id, "sleep_for", data_value!(0.0f64))
         .await?;
@@ -1220,7 +1211,7 @@ async fn a_deletion_that_outlived_the_shard_leaves_the_agent_to_its_new_owner(
         executor.worker_is_cached(&owned).await,
         "the failed deletion left the cache before its shard left this executor"
     );
-    revoke_shard_zero(&executor).await?;
+    revoke_every_shard(&executor).await?;
     wait_until_uncached(
         &executor,
         &owned,
@@ -1584,9 +1575,8 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
         .wait_for_status(&worker_id, AgentStatus::Running, STATUS_TIMEOUT)
         .await?;
 
-    let shard = ShardId { value: 0 };
     let mut client = executor.client.clone();
-    revoke_shard_zero(&executor).await?;
+    revoke_every_shard(&executor).await?;
     wait_until_loaded_is(
         &executor,
         &owned_agent_id,
@@ -1606,11 +1596,7 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
                 client
                     .assign_shards(AssignShardsRequest {
                         executor_count: 1,
-                        shard_epochs: vec![ShardEpochEntry {
-                            shard_id: Some(shard),
-                            epoch: 0,
-                        }],
-                        number_of_shards: 1,
+                        shard_epochs: every_shard_at(0),
                         revision: 2,
                         incarnation_id: TEST_SHARD_MANAGER.to_string(),
                     })
@@ -1627,7 +1613,7 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
     .await?;
     let revoked = client
         .revoke_shards(RevokeShardsRequest {
-            shard_ids: vec![shard],
+            shard_ids: every_shard(),
             revision: 3,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
             executor_count: 1,

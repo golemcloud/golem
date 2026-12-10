@@ -30,6 +30,10 @@ use uuid::Uuid;
 use crate::grpc_uri;
 use crate::model::{AgentId, ShardId};
 
+/// The number of shards of every Golem cluster. It cannot change on an existing cluster, because
+/// a change moves every keyed agent to another shard.
+pub const NUMBER_OF_SHARDS: usize = 1024;
+
 #[derive(Debug, Clone)]
 pub struct NumberOfShards {
     pub value: usize,

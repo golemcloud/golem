@@ -72,7 +72,8 @@ message RegisterResponse {
 }
 
 message RegisterSuccess {
-  uint32 number_of_shards = 1;
+  reserved 1;
+  reserved "number_of_shards";
   // The shards this executor holds, with their epochs. Empty on a first
   // registration: nothing is assigned yet and AssignShards delivers the
   // initial set.

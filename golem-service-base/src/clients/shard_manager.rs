@@ -168,11 +168,10 @@ impl From<ExecutorEndpoint> for GrpcExecutorEndpoint {
     }
 }
 
-/// What a successful `Register` returns: the installation issuer, the cluster's shard count,
-/// and this executor's shard lease.
+/// What a successful `Register` returns: the installation issuer and this executor's shard
+/// lease.
 #[derive(Debug, Clone)]
 pub struct ShardRegistration {
-    pub number_of_shards: u32,
     pub golem_issuer: GolemIssuer,
     pub lease: ShardLease,
 }
@@ -370,7 +369,6 @@ impl ShardManager for GrpcShardManager {
                         None => Err(ShardManagerError::empty_response()),
                         Some(register_response::Result::Success(success)) => {
                             Ok(ShardRegistration {
-                                number_of_shards: success.number_of_shards,
                                 golem_issuer: success.golem_issuer.parse().map_err(|error| {
                                     ShardManagerError::ConversionError(format!(
                                         "RegisterSuccess.golem_issuer: {error}"
