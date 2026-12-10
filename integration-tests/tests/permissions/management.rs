@@ -131,12 +131,11 @@ const VIEW: Grant = grant("agent", "view", On::Target, "");
 /// A read of the agent's metadata, which the owner gets as a `404` for a
 /// missing agent.
 const VIEW_DENIED: (Grant, LooksLike) = (VIEW, LooksLike::MissingAgent);
-/// The owner's oplog read of a missing agent is a `400` validation error
-/// ("agent … does not exist"), not the unknown-agent `404`. It moves to
-/// `MissingAgent` when the server answers it with the `404`.
+/// A read of the agent's oplog, which the owner gets as a `404` for a missing
+/// agent, also when the agent is deleted after the metadata check.
 const OPLOG_READ: (Grant, LooksLike) = (
     grant("oplog", "read", On::Target, ""),
-    LooksLike::UnknownAgent,
+    LooksLike::MissingAgent,
 );
 const TOOL_VIEW: (Grant, LooksLike) = (grant("tool", "view", On::Tool, ""), LooksLike::Forbidden);
 const TOOL_INVOKE_RUN: (Grant, LooksLike) = (
