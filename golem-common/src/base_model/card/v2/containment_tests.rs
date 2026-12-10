@@ -1296,6 +1296,37 @@ fn attaching_gives_a_child_confined_to_the_callee_invocation() {
     );
     assert_eq!(narrowed.confinement, Some(callee.clone()));
 
+    let literal = Pair::new("example", "literal?env");
+    let quoted = w.card(
+        13,
+        &[
+            "agent(/acme/customer-1/-/shop/prod/Worker(*)) @ (\"example\",\"literal?env\") : invoke : *",
+            "agent(/acme/customer-1/-/shop/prod/Worker(*)) @ /acme/customer-1/-/shop/prod/Support(*) : invoke : *",
+        ],
+        &[],
+    );
+    let copied = quoted
+        .attach(&literal, callee.clone(), id(14), at(NOW), &w)
+        .unwrap();
+    assert_eq!(copied.grants, quoted.grants);
+
+    let tool_self = w.card(
+        11,
+        &["principal-secret({ self }) @ * : hold : upstream.*"],
+        &[],
+    );
+    let for_tool = tool_self
+        .attach(&w.tool_pair(0, "pdf"), callee.clone(), id(12), at(NOW), &w)
+        .unwrap();
+    assert!(
+        for_tool
+            .grants
+            .iter()
+            .all(|grant| matches!(grant.owner(), OwnerPattern::Tool { .. })),
+        "{:?}",
+        for_tool.grants
+    );
+
     let support_only = w.card(
         8,
         &["agent(/acme/customer-1/-/shop/prod/Worker(*)) @ /acme/customer-1/-/shop/prod/Support(*) : invoke : *"],
