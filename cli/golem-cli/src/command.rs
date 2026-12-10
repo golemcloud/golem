@@ -2885,6 +2885,8 @@ pub mod invocation {
         /// function, request and result are the same. A page reads one oplog page of each
         /// invocation's agent, and at most one more to find the end of an open call, so a page
         /// with a cursor can have no pairs while the common part goes on or a call stays open.
+        /// Until it finds the first entry of an invocation, a page also searches the oplog of its
+        /// agent for the invocation ID: at most twice on the first page, and once on a later page.
         #[command(after_help = crate::command_examples::INVOCATION_DIFF)]
         Diff {
             /// The first invocation ID, `<agent ID>.<UUID>`. Both are resolved in the current
