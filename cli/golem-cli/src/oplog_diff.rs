@@ -33,7 +33,9 @@
 //! that start on the two pages. When a call on a page is open at the end of the page, the diff
 //! page reads one more oplog page of the operand to find its end. While the end is not found, the
 //! alignment stops at the open call, and the next page goes on looking where this one stopped,
-//! so each page reads a bounded part of each oplog. The cursor holds where the next item of each
+//! so each page reads a bounded part of each oplog. Until the diff finds the first entry of an
+//! invocation, a page also searches the oplog of its agent for the invocation ID: at most twice
+//! on the first page, and once on a later page. The cursor holds where the next item of each
 //! operand starts, as an oplog cursor with the component revision there, so that the size of the
 //! next page does not matter and the worker does not scan the oplog before the item again. It
 //! also holds the last index of an operand whose oplog ended, on a page or in the look-ahead, so
@@ -772,7 +774,8 @@ async fn read_operand(
 
 /// Reads one page of the diff of `a` and `b`, after `cursor`: the items that start on one oplog
 /// page of at most `count` entries of each operand, with at most one more oplog page of each to
-/// read the ends of their calls. It reads both operands on every page.
+/// read the ends of their calls, and the searches of [`seek`] until it finds the first entry of an
+/// invocation. It reads both operands on every page.
 pub async fn read_diff_page(
     client: &impl WorkerClient,
     a: &DiffOperand,
