@@ -299,24 +299,23 @@ impl EnvironmentPluginGrantService {
             .get_by_ids(environment.id.0, &ids)
             .await?;
 
-        // Build result map, verifying each grant belongs to this environment
+        // Treat grants the caller cannot view as missing when checking the requested IDs.
         let mut result = HashMap::with_capacity(records.len());
         for record in records {
             let grant: EnvironmentPluginGrantWithDetails = record.try_into()?;
-            if grant.environment_id != environment.id {
-                return Err(EnvironmentPluginGrantError::EnvironmentPluginGrantNotFound(
-                    grant.id,
-                ));
+            if grant.environment_id == environment.id
+                && authorize_environment_plugin_grant_permission(
+                    auth,
+                    environment,
+                    EnvironmentPluginGrantVerb::View,
+                    EnvironmentPluginGrantResourcePattern::Name(EnvironmentPluginGrantName(
+                        grant.plugin.name.clone(),
+                    )),
+                )
+                .is_ok()
+            {
+                result.insert(grant.id, grant);
             }
-            authorize_environment_plugin_grant_permission(
-                auth,
-                environment,
-                EnvironmentPluginGrantVerb::View,
-                EnvironmentPluginGrantResourcePattern::Name(EnvironmentPluginGrantName(
-                    grant.plugin.name.clone(),
-                )),
-            )?;
-            result.insert(grant.id, grant);
         }
 
         // Verify every requested ID was found

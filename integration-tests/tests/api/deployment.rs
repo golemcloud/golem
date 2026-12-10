@@ -38,7 +38,9 @@ use golem_common::model::deployment::{
 use golem_common::model::diff::Hash;
 use golem_common::model::domain_registration::{Domain, DomainRegistrationCreation};
 use golem_common::model::environment::{Environment, EnvironmentCurrentDeploymentView};
-use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantWithDetails;
+use golem_common::model::environment_plugin_grant::{
+    EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails,
+};
 use golem_common::model::environment_tool_grant::{
     EnvironmentToolGrantCreation, EnvironmentToolGrantDeletion, EnvironmentToolGrantWithDetails,
 };
@@ -1725,21 +1727,36 @@ async fn remote_tool_processor_installation_accepts_named_grant_view(
     let plan = denied_client
         .get_environment_deployment_plan(&env_id.0)
         .await?;
-    let denied = denied_client
-        .deploy_environment(
-            &env_id.0,
-            &DeploymentBuilder::from_plan(&plan, "denied")
-                .remote_tool(
-                    &fixture.tool,
-                    fixture.request(denied_deployer.account_id, endpoint),
-                )
-                .build()?,
-        )
-        .await;
-    assert_matches!(
-        denied,
-        Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error403(body)))
-            if body.code == error_code::AUTH_FORBIDDEN
+    let mut errors = Vec::new();
+    for (version, grant_id) in [
+        ("hidden", fixture.grant.id),
+        ("missing", EnvironmentPluginGrantId::new()),
+    ] {
+        let mut request = fixture.request(denied_deployer.account_id, endpoint);
+        request.provision.plugins[0].environment_plugin_grant_id = Some(grant_id);
+        let denied = denied_client
+            .deploy_environment(
+                &env_id.0,
+                &DeploymentBuilder::from_plan(&plan, version)
+                    .remote_tool(&fixture.tool, request)
+                    .build()?,
+            )
+            .await;
+        let Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(body))) =
+            denied
+        else {
+            panic!("expected deployment validation error for {version} grant, got {denied:?}");
+        };
+        assert_eq!(body.code, error_code::deployment_validation::FAILED);
+        errors.push(
+            body.errors
+                .join("\n")
+                .replace(&grant_id.to_string(), "<grant>"),
+        );
+    }
+    assert_eq!(
+        errors[0], errors[1],
+        "the grant's existence must stay hidden"
     );
 
     let plan = client.get_environment_deployment_plan(&env_id.0).await?;
@@ -1841,14 +1858,10 @@ async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
                         .build()?,
                 )
                 .await;
-            assert!(
-                matches!(
-                    denied,
-                    Err(golem_client::Error::Item(
-                        RegistryServiceDeployEnvironmentError::Error403(_)
-                    ))
-                ),
-                "installing a new processor requires grant view: {denied:?}"
+            assert_matches!(
+                denied,
+                Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(body)))
+                    if body.code == error_code::deployment_validation::FAILED
             );
         }
         if version != "after-rollback" {
