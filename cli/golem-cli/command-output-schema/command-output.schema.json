@@ -6620,7 +6620,10 @@
         "name": { "type": "string" },
         "version": { "type": "string" },
         "component": { "type": "string" },
-        "parameters": { "$ref": "#/definitions/StringMap" }
+        "parameters": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/JsonValue" }
+        }
       },
       "additionalProperties": false
     },
@@ -8909,7 +8912,17 @@
         "ownerAccountEmail": { "type": "string" },
         "metadataVersion": { "type": "string" },
         "metadataDigest": { "type": "string" },
-        "provision": { "$ref": "#/definitions/ToolProvisionConfig" },
+        "provision": {
+          "type": "object",
+          "required": ["config", "env", "plugins", "files"],
+          "properties": {
+            "config": { "$ref": "#/definitions/JsonValue" },
+            "env": { "$ref": "#/definitions/StringMap" },
+            "plugins": { "type": "array", "items": { "$ref": "#/definitions/DeploymentPluginInstallation" } },
+            "files": { "type": "array", "items": { "$ref": "#/definitions/InitialAgentFile" } }
+          },
+          "additionalProperties": false
+        },
         "componentBindings": {
           "type": "object",
           "additionalProperties": { "$ref": "#/definitions/EffectiveToolBindingDiffPayload" }
@@ -8927,6 +8940,19 @@
           "type": "object",
           "additionalProperties": { "$ref": "#/definitions/ToolMiddlewareBindingInput" }
         }
+      },
+      "additionalProperties": false
+    },
+    "DeploymentPluginInstallation": {
+      "type": "object",
+      "required": ["installationName", "priority", "name", "version", "grantId", "parameters"],
+      "properties": {
+        "installationName": { "type": "string" },
+        "priority": { "type": "integer" },
+        "name": { "type": "string" },
+        "version": { "type": "string" },
+        "grantId": { "type": ["string", "null"], "format": "uuid" },
+        "parameters": { "$ref": "#/definitions/StringMap" }
       },
       "additionalProperties": false
     },

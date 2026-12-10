@@ -24,7 +24,8 @@ use crate::model::config::StaticConfigFieldView;
 use crate::model::environment::ResolvedEnvironmentIdentity;
 use crate::model::language::GuestLanguage;
 use crate::model::masking::{
-    Masked, MaskingConfig, is_sensitive_key, mask_config_bindings, mask_secret, mask_sensitive_map,
+    Masked, MaskingConfig, is_sensitive_key, mask_config_bindings, mask_json_leaf_values,
+    mask_plugin_installation_parameters, mask_secret, mask_sensitive_map,
 };
 use crate::model::text_format::*;
 use anyhow::bail;
@@ -217,7 +218,9 @@ impl Masked for ComponentView {
             provision_config.env = mask_sensitive_map(config, &provision_config.env);
 
             for plugin in &mut provision_config.plugins {
-                plugin.parameters = mask_sensitive_map(config, &plugin.parameters);
+                mask_plugin_installation_parameters(config, &mut plugin.parameters, |_| {
+                    mask_secret()
+                });
             }
 
             if let Some(secret_paths) = secret_config_paths_by_agent_type.get(&agent_type_name.0) {
@@ -238,7 +241,9 @@ impl Masked for ComponentView {
             mask_json_leaf_values(&mut provision.config.0);
             provision.env = mask_sensitive_map(config, &provision.env);
             for plugin in &mut provision.plugins {
-                plugin.parameters = mask_sensitive_map(config, &plugin.parameters);
+                mask_plugin_installation_parameters(config, &mut plugin.parameters, |_| {
+                    mask_secret()
+                });
             }
         }
 
@@ -1776,23 +1781,6 @@ fn log_manifest_trace_rendered(rendered: anyhow::Result<String>) {
             }
         }
         Err(error) => logln(format!("<failed to render manifest trace: {error:#}>")),
-    }
-}
-
-pub(crate) fn mask_json_leaf_values(value: &mut Value) {
-    match value {
-        Value::Null => {}
-        Value::Array(values) => {
-            for value in values {
-                mask_json_leaf_values(value);
-            }
-        }
-        Value::Object(object) => {
-            for value in object.values_mut() {
-                mask_json_leaf_values(value);
-            }
-        }
-        _ => *value = Value::String(mask_secret()),
     }
 }
 

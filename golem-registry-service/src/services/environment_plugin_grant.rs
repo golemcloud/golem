@@ -294,13 +294,6 @@ impl EnvironmentPluginGrantService {
             return Ok(HashMap::new());
         }
 
-        authorize_environment_plugin_grant_permission(
-            auth,
-            environment,
-            EnvironmentPluginGrantVerb::View,
-            EnvironmentPluginGrantResourcePattern::Any,
-        )?;
-
         let records = self
             .environment_plugin_grant_repo
             .get_by_ids(environment.id.0, &ids)
@@ -315,6 +308,14 @@ impl EnvironmentPluginGrantService {
                     grant.id,
                 ));
             }
+            authorize_environment_plugin_grant_permission(
+                auth,
+                environment,
+                EnvironmentPluginGrantVerb::View,
+                EnvironmentPluginGrantResourcePattern::Name(EnvironmentPluginGrantName(
+                    grant.plugin.name.clone(),
+                )),
+            )?;
             result.insert(grant.id, grant);
         }
 

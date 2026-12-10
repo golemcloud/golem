@@ -447,13 +447,13 @@ impl ConfigSchema {
     }
 }
 
+pub(crate) const PROCESSOR_CONFIG_MAX_BYTES: usize = 256 * 1024;
+pub(crate) const PROCESSOR_CONFIG_MAX_NODES: usize = 4096;
+pub(crate) const PROCESSOR_CONFIG_MAX_DEPTH: usize = 32;
+
 impl OplogProcessorConfigDeclaration {
     /// Validate upload metadata before storing it or using it to fill an installation.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        const MAX_DECLARATION_BYTES: usize = 256 * 1024;
-        const MAX_EXPANDED_NODES: usize = 4096;
-        const MAX_DEPTH: usize = 32;
-
         fn check_type<'a>(
             graph: &'a SchemaGraph,
             ty: &'a SchemaType,
@@ -462,7 +462,7 @@ impl OplogProcessorConfigDeclaration {
             active: &mut HashSet<&'a TypeId>,
             depth: usize,
         ) -> Result<(), ConfigError> {
-            if depth == MAX_DEPTH {
+            if depth == PROCESSOR_CONFIG_MAX_DEPTH {
                 return Err(origin.error("processor config schema exceeds the nesting limit"));
             }
             *budget = budget.checked_sub(1).ok_or_else(|| {
@@ -505,11 +505,11 @@ impl OplogProcessorConfigDeclaration {
             layer: "code".into(),
             package: None,
         };
-        let mut serialized = vec![0; MAX_DECLARATION_BYTES];
+        let mut serialized = vec![0; PROCESSOR_CONFIG_MAX_BYTES];
         serde_json::to_writer(serialized.as_mut_slice(), self).map_err(|_| {
             origin.error("processor config declaration exceeds the 256 KiB size limit")
         })?;
-        let mut budget = MAX_EXPANDED_NODES;
+        let mut budget = PROCESSOR_CONFIG_MAX_NODES;
         let mut active = HashSet::new();
         check_type(
             &self.schema,
@@ -535,7 +535,7 @@ impl OplogProcessorConfigDeclaration {
             if field.source != AgentConfigSource::Local {
                 return Err(origin.error("processor config fields must contain static data"));
             }
-            if field.path.len() > MAX_DEPTH {
+            if field.path.len() > PROCESSOR_CONFIG_MAX_DEPTH {
                 return Err(origin.error("processor config field path exceeds the nesting limit"));
             }
             check_type(

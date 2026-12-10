@@ -17,6 +17,9 @@ use crate::model::component_metadata::OplogProcessorConfigDeclaration;
 use crate::model::parsed_function_name::ParsedFunctionName;
 use crate::schema::agent::wit::{decode_agent_error_rejecting_quota_with, decode_agent_type, wire};
 use crate::schema::agent::{AgentConfigDeclarationSchema, AgentTypeSchema};
+use crate::schema::config::{
+    PROCESSOR_CONFIG_MAX_BYTES, PROCESSOR_CONFIG_MAX_DEPTH, PROCESSOR_CONFIG_MAX_NODES,
+};
 use crate::schema::tool::validation::{validate_tool, validate_tool_middleware};
 use crate::schema::tool::wit::tool_middleware_from_wit;
 use crate::schema::tool::wit::wire as tool_wire;
@@ -26,8 +29,8 @@ use anyhow::anyhow;
 use golem_schema::schema::SchemaValueStreamHandleRep;
 use golem_schema::schema::wit::wire as schema_wire;
 use golem_schema::schema::wit::{
-    GraphDecoder, PermissionCardHandleDropper, PermissionCardHandleRep, QuotaTokenHandleDropper,
-    QuotaTokenHandleRep, SecretHandleDropper, SecretHandleRep, decode_graph, decode_value,
+    DecodeBudget, GraphDecoder, PermissionCardHandleDropper, PermissionCardHandleRep,
+    QuotaTokenHandleDropper, QuotaTokenHandleRep, SecretHandleDropper, SecretHandleRep,
 };
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -408,17 +411,43 @@ async fn discover_processor_config(
 ) -> anyhow::Result<OplogProcessorConfigDeclaration> {
     let func = func.typed::<(), (InstallationConfigSchema,)>(&mut *store)?;
     let (description,) = func.call_async(&mut *store, ()).await?;
-    let decoder = GraphDecoder::new(&description.schema)?;
-    let graph = decode_graph(&description.schema)?;
+    decode_processor_config(description)
+}
+
+fn decode_processor_config(
+    description: InstallationConfigSchema,
+) -> anyhow::Result<OplogProcessorConfigDeclaration> {
+    anyhow::ensure!(
+        description.fields.len() < PROCESSOR_CONFIG_MAX_NODES,
+        "Oplog processor config discovery exceeds the expanded size limit"
+    );
+    let budget = DecodeBudget::new(
+        PROCESSOR_CONFIG_MAX_DEPTH,
+        PROCESSOR_CONFIG_MAX_NODES,
+        PROCESSOR_CONFIG_MAX_BYTES,
+    );
+    let decoder = GraphDecoder::new_bounded(&description.schema, &budget)?;
+    let graph = decoder.decode_graph()?;
     let fields = description
         .fields
         .into_iter()
         .map(|field| {
+            anyhow::ensure!(
+                field.path.len() <= PROCESSOR_CONFIG_MAX_DEPTH,
+                "Oplog processor config field path exceeds the nesting limit"
+            );
+            for segment in &field.path {
+                budget.charge_bytes(segment.len() + 1)?;
+            }
             Ok(AgentConfigDeclarationSchema {
                 source: AgentConfigSource::Local,
                 path: field.path,
                 value_type: decoder.decode_type_at(field.value_type)?,
-                default_value: field.default_value.as_ref().map(decode_value).transpose()?,
+                default_value: field
+                    .default_value
+                    .as_ref()
+                    .map(|value| budget.decode_value(value))
+                    .transpose()?,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -864,8 +893,75 @@ struct ResourceEntry;
 
 #[cfg(test)]
 mod tests {
-    use super::ExtractedComponentMetadata;
+    use super::{
+        ExtractedComponentMetadata, InstallationConfigField, InstallationConfigSchema,
+        PROCESSOR_CONFIG_MAX_BYTES, PROCESSOR_CONFIG_MAX_DEPTH, decode_processor_config,
+        schema_wire as wire,
+    };
+    use golem_schema::schema::wit::{DecodeError, encode_graph};
+    use golem_schema::schema::{SchemaGraph, SchemaType};
     use test_r::test;
+
+    #[test]
+    fn processor_discovery_limits_wire_type_expansion() {
+        for (levels, fanout, expected) in [
+            (2, 2, None),
+            (
+                PROCESSOR_CONFIG_MAX_DEPTH,
+                1,
+                Some(DecodeError::ExpansionDepthLimit),
+            ),
+            (13, 2, Some(DecodeError::ExpansionSizeLimit)),
+        ] {
+            let mut graph = encode_graph(&SchemaGraph::anonymous(SchemaType::string())).unwrap();
+            for child in 0..levels {
+                graph.type_nodes.push(wire::SchemaTypeNode {
+                    metadata: graph.type_nodes[0].metadata.clone(),
+                    body: wire::SchemaTypeBody::TupleType(vec![child as _; fanout]),
+                });
+            }
+            let declaration = decode_processor_config(InstallationConfigSchema {
+                schema: graph,
+                fields: vec![InstallationConfigField {
+                    path: vec!["settings".into()],
+                    value_type: levels as _,
+                    default_value: None,
+                }],
+            });
+            match expected {
+                Some(expected) => assert_eq!(
+                    declaration.unwrap_err().downcast::<DecodeError>().unwrap(),
+                    expected
+                ),
+                None => assert_eq!(declaration.unwrap().fields.len(), 1),
+            }
+        }
+    }
+
+    #[test]
+    fn processor_discovery_shares_budget_across_defaults() {
+        let graph = encode_graph(&SchemaGraph::anonymous(SchemaType::string())).unwrap();
+        let declaration = decode_processor_config(InstallationConfigSchema {
+            schema: graph,
+            fields: ["one", "two"]
+                .into_iter()
+                .map(|field| InstallationConfigField {
+                    path: vec![field.into()],
+                    value_type: 0,
+                    default_value: Some(wire::SchemaValueTree {
+                        root: 0,
+                        value_nodes: vec![wire::SchemaValueNode::StringValue(
+                            "x".repeat(PROCESSOR_CONFIG_MAX_BYTES / 2),
+                        )],
+                    }),
+                })
+                .collect(),
+        });
+        assert_eq!(
+            declaration.unwrap_err().downcast::<DecodeError>().unwrap(),
+            DecodeError::ExpansionSizeLimit
+        );
+    }
 
     #[test]
     fn deserializes_component_metadata_object() {

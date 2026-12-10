@@ -48,7 +48,8 @@ pub use host::generated::golem::core::types as wire;
 
 pub(crate) use decode::decode_value_by_ref;
 pub use decode::{
-    DecodeError, GraphDecoder, decode_graph, decode_metadata, decode_typed, decode_value,
+    DecodeBudget, DecodeError, GraphDecoder, decode_graph, decode_metadata, decode_typed,
+    decode_value,
 };
 pub use encode::{
     EncodeError, GraphEncoder, encode_graph, encode_metadata, encode_typed, encode_value,

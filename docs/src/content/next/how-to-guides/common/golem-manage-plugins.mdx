@@ -118,7 +118,7 @@ Use presets and environments to vary plugin parameters across deployment targets
 Use the environment selector `app-env:production`. A plain `production` custom preset can become
 the default custom preset when it is the only one, applying the production endpoint in every environment.
 
-CLI output masking depends on the **parameter name**, not its value or the environment variable used to populate it. The OTLP plugin's `headers` parameter is not a sensitive-looking name, so credentials inside it are **not masked** in output such as `component get`, `component manifest-trace`, and deployment diffs. Environment substitution does not change this. Keep the plugin-defined name `headers`; renaming it to trigger masking breaks plugin configuration. Treat these outputs as sensitive and do not copy credential-bearing output into logs or shared transcripts.
+The CLI masks values inside records and lists in `component get`, `component manifest-trace`, and remote-tool deployment diffs. For scalar parameters, masking depends on the **parameter name**. The OTLP plugin's `headers` parameter is a string with a non-sensitive name, so these outputs can show credentials inside it. Environment substitution does not change this. Keep the plugin-defined name `headers`; renaming it breaks plugin configuration. Do not copy credential-bearing output into logs or shared transcripts.
 
 ```yaml
 components:
