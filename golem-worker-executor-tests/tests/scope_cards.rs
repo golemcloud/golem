@@ -7856,14 +7856,15 @@ async fn oplog_enrichment_checks_the_grant_for_an_rpc_start_that_its_attribution
     Ok(())
 }
 
-/// A failure of the grant check backend while `enrich-oplog-entries` builds the public form of a
-/// passed entry traps the call, which leaves its `Start` for the retry to repair. The reader passes
-/// the `End` of a [`ForgedRpcEnd`] with a grant for every entry that the call reads. The last read
-/// of the agent mode of the target in the call is the grant check of the session record, which the
-/// public form of the `End` makes. That read fails once. The call is retried, enriches the entry,
-/// and completes the `Start` of the failed attempt.
+/// A failure of the grant check backend in `enrich-oplog-entries` traps the call, which leaves its
+/// `Start` for the retry to repair. The reader passes the `End` of a [`ForgedRpcEnd`] with a grant
+/// for every entry that the call reads. Each read of an agent mode in a call fails once in turn, in a
+/// live call and in the repair of a call whose `End` was lost. The grant checks of the read set, of
+/// the attribution and of the public form read the agent mode of the target. A failure in one of
+/// them traps the call once, and the retry enriches the entry. A failure in another read reaches the
+/// caller. No call leaves its `Start` without a terminal.
 #[test]
-#[timeout("3m")]
+#[timeout("10m")]
 #[tracing::instrument]
 async fn an_oplog_enrichment_retries_a_grant_check_that_its_backend_failed(
     last_unique_id: &LastUniqueId,
@@ -7872,6 +7873,34 @@ async fn an_oplog_enrichment_retries_a_grant_check_that_its_backend_failed(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     const AGENT_MODE_READ: &str = "read_cached_agent_mode";
+    const FAILURE: &str = "the key-value storage failed";
+
+    /// The `Error` entries of the oplog of `reader`, and its enrichment `Start`s without a
+    /// terminal.
+    async fn reader_oplog(
+        executor: &TestWorkerExecutor,
+        reader: &ForgedRpcEndReader,
+    ) -> anyhow::Result<(usize, Vec<OplogIndex>)> {
+        let oplog = executor.get_oplog(&reader.id, OplogIndex::INITIAL).await?;
+        let errors = oplog
+            .iter()
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::Error(_)))
+            .count();
+        let unfinished = oplog
+            .iter()
+            .filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(start)
+                    if start.function_name == "golem::api::oplog::enrich-oplog-entries"
+                        && oplog.call(entry.oplog_index).ends.is_empty() =>
+                {
+                    Some(entry.oplog_index)
+                }
+                _ => None,
+            })
+            .collect();
+        Ok((errors, unfinished))
+    }
+
     let faults = KeyValueStorageFaults::default();
     let forged = ForgedRpcEnd::start(
         deps,
@@ -7887,52 +7916,100 @@ async fn an_oplog_enrichment_retries_a_grant_check_that_its_backend_failed(
         },
     )
     .await?;
-    let reader = forged
-        .reader(host_api_tests, "grant-backend-failure-reader", true)
-        .await?;
 
-    // An identical call counts the reads of the agent mode that one call makes.
-    let reads = faults.calls(AGENT_MODE_READ);
-    let (enriched, _) = forged.enrich(&reader).await?;
+    // The calls of another reader count the reads of an agent mode in a live call, and in the
+    // repair of a call from the loss of its End. They also count the Error entries that the loss
+    // of the End adds.
+    let counter = forged
+        .reader(host_api_tests, "grant-backend-failure-counter", true)
+        .await?;
+    let before = faults.calls(AGENT_MODE_READ);
+    let (enriched, _) = forged.enrich(&counter).await?;
     assert_eq!(enriched, Ok(()), "the reader has every grant that it needs");
-    let reads = faults.calls(AGENT_MODE_READ) - reads;
-    faults.fail_after(
-        AGENT_MODE_READ,
-        reads - 1,
-        1,
-        KeyValueStorageError::Other("the grant check backend failed".to_string()),
-    );
-    let (enriched, _) = forged.enrich(&reader).await?;
+    let live_reads = faults.calls(AGENT_MODE_READ) - before;
+    let (live_errors, _) = reader_oplog(&forged.executor, &counter).await?;
+    let lost = std::sync::Mutex::new(0);
+    let (enriched, _) = invoke_losing_end(
+        &forged.executor,
+        &counter.id.agent_id,
+        HostFunctionName::GolemApiEnrichOplogEntries,
+        forged.enrich(&counter),
+        || *lost.lock().unwrap() = faults.calls(AGENT_MODE_READ),
+    )
+    .await?;
+    assert_eq!(enriched, Ok(()), "the repair of a granted call enriches");
+    let repair_reads = faults.calls(AGENT_MODE_READ) - *lost.lock().unwrap();
+    let (errors, _) = reader_oplog(&forged.executor, &counter).await?;
+    let lost_end_errors = errors - live_errors;
 
-    assert_eq!(enriched, Ok(()), "the retry of the trapped call enriches");
-    let oplog = forged
-        .executor
-        .get_oplog(&reader.id, OplogIndex::INITIAL)
-        .await?;
-    assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(entry.entry, PublicOplogEntry::Error(_)))
-            .count(),
-        1,
-        "the failed grant check traps the call once"
-    );
-    let starts = oplog
+    let mut outcomes = Vec::new();
+    for (repaired, reads, base_errors) in [
+        (false, live_reads, live_errors),
+        (true, repair_reads, lost_end_errors),
+    ] {
+        for failed in 0..reads {
+            let reader = forged
+                .reader(
+                    host_api_tests,
+                    &format!("grant-backend-failure-{repaired}-{failed}"),
+                    true,
+                )
+                .await?;
+            let fail = || {
+                faults.fail_after(
+                    AGENT_MODE_READ,
+                    failed,
+                    1,
+                    KeyValueStorageError::Other(FAILURE.to_string()),
+                )
+            };
+            let enriched = if repaired {
+                invoke_losing_end(
+                    &forged.executor,
+                    &reader.id.agent_id,
+                    HostFunctionName::GolemApiEnrichOplogEntries,
+                    forged.enrich(&reader),
+                    fail,
+                )
+                .await
+            } else {
+                fail();
+                forged.enrich(&reader).await
+            };
+            faults.clear();
+            let enriched = match enriched {
+                Ok((enriched, _)) => enriched,
+                Err(error) => Err(format!("the invocation failed: {error:#}")),
+            };
+            let (errors, unfinished) = reader_oplog(&forged.executor, &reader).await?;
+            let traps = errors - base_errors;
+            outcomes.push((repaired, failed, enriched, traps, unfinished));
+        }
+    }
+
+    let unexpected = outcomes
         .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name == "golem::api::oplog::enrich-oplog-entries" =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
+        .filter(|(_, _, enriched, traps, unfinished)| {
+            let expected = match enriched {
+                Ok(()) => *traps == 1,
+                Err(error) => error.contains(FAILURE) && *traps == 0,
+            };
+            !expected || !unfinished.is_empty()
         })
         .collect::<Vec<_>>();
-    assert_eq!(starts.len(), 2, "each call has one Start: {starts:?}");
-    for start in starts {
+    assert!(
+        unexpected.is_empty(),
+        "each failure traps the call once and the retry enriches, or it reaches the caller, and \
+         each Start gets a terminal: {unexpected:?} of {outcomes:?}"
+    );
+    for repaired in [false, true] {
         assert!(
-            !oplog.call(start).ends.is_empty(),
-            "the Start at {start} has a terminal"
+            outcomes
+                .iter()
+                .any(|(call_repaired, _, enriched, traps, _)| {
+                    *call_repaired == repaired && enriched.is_ok() && *traps == 1
+                }),
+            "a failure reaches a grant check of the call (repaired: {repaired}): {outcomes:?}"
         );
     }
     Ok(())
