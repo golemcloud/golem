@@ -1602,6 +1602,12 @@ pub(crate) struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    pause_after_put: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     pause_delete: std::sync::Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
@@ -1652,6 +1658,7 @@ impl<B> ReadCountingBlobStorage<B> {
             pause_read: std::sync::Mutex::new(None),
             pause_chunk_get: std::sync::Mutex::new(None),
             pause_delete: std::sync::Mutex::new(None),
+            pause_after_put: std::sync::Mutex::new(None),
         }
     }
 
@@ -1742,6 +1749,19 @@ impl<B> ReadCountingBlobStorage<B> {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         *self.pause_delete.lock().unwrap() = Some((started_tx, release_rx));
+        (started_rx, release_tx)
+    }
+
+    /// Holds the caller of the next replacement after it landed, until the returned sender fires.
+    fn pause_after_next_put(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.pause_after_put.lock().unwrap() = Some((started_tx, release_rx));
         (started_rx, release_tx)
     }
 
@@ -1945,6 +1965,11 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
             .await?;
         if self.lose_put_reply == Some(put) {
             return Err(anyhow::anyhow!("injected lost reply of blob write {put}"));
+        }
+        let pause = self.pause_after_put.lock().unwrap().take();
+        if let Some((started, release)) = pause {
+            let _ = started.send(());
+            let _ = release.await;
         }
         Ok(replaced)
     }
@@ -7231,6 +7256,63 @@ async fn a_delete_paused_after_its_fence_keeps_the_chunks_of_a_newer_incarnation
     assert_eq!(
         reopened.get_last_index().await.unwrap(),
         OplogIndex::from_u64(2)
+    );
+}
+
+/// A delete that retired the blob `Create` and pauses before it removes the fence, while a newer
+/// owner creates the agent again, publishes it and releases its rows, which removes the level's
+/// epoch record: the delete then passes its fence, and it must not remove the newer
+/// incarnation's chunks.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_delete_paused_after_its_retirement_keeps_a_newer_released_incarnation(
+    _tracing: &Tracing,
+) {
+    let (indexed, blob_storage, owned, metadata, _) =
+        blob_anchored_agent("delete-after-retirement-versus-release").await;
+    let deleting = blob_archive(indexed.clone(), blob_storage.clone(), 1);
+    let (retired, release_delete) = blob_storage.pause_after_next_put();
+    let delete = tokio::spawn({
+        let owned = owned.clone();
+        async move {
+            deleting
+                .delete(
+                    &owned,
+                    AgentMode::Durable,
+                    ArchiveIncarnations::Only(TEST_FINGERPRINT),
+                    Some(ShardEpoch(5)),
+                )
+                .await
+        }
+    });
+    retired.await.unwrap();
+
+    let recreated = BTreeMap::from([
+        (OplogIndex::INITIAL, anchor_create_entry(&owned, &metadata)),
+        (OplogIndex::from_u64(2), OplogEntry::suspend().rounded()),
+    ]);
+    let newer = blob_archive(indexed.clone(), blob_storage.clone(), 1);
+    let handle = newer
+        .open(
+            &owned,
+            AgentMode::Durable,
+            RECREATED_FINGERPRINT,
+            Some(ShardEpoch(6)),
+        )
+        .await
+        .unwrap();
+    handle
+        .append(&recreated.clone().into_iter().collect::<Vec<_>>())
+        .await
+        .unwrap();
+    handle.release_rows().await.unwrap();
+    drop(handle);
+    release_delete.send(()).unwrap();
+    let deleted = delete.await.unwrap();
+
+    assert!(
+        newer.exists(&owned, AgentMode::Durable).await.unwrap(),
+        "the newer incarnation's `Create` chunk survives the old delete, which returned {deleted:?}"
     );
 }
 
