@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_cli::app::version_strategy::{
+use golem_cli::command_handler::version_strategy::{
     AppVersionError, ResolvedAppVersionSource, ResolvedGitMode, ResolvedGitVersionSource,
     compute_version,
 };

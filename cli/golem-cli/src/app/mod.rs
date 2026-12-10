@@ -21,4 +21,3 @@ pub mod manifest_upgrade;
 pub mod manifest_version;
 pub mod remote_components;
 pub mod template;
-pub mod version_strategy;
