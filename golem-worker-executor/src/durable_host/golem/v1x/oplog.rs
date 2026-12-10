@@ -1055,7 +1055,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
 
         let response = 'response: {
             let mut raw_entries = Some(entries);
-            let (handle, owned_agent_id, prepared_entries, authorized) = match begun
+            let (mut handle, owned_agent_id, prepared_entries, authorized) = match begun
                 .resolve(self)
                 .await?
             {
@@ -1131,7 +1131,8 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                         &mut raw_entries,
                         component_revision,
                     )
-                    .await?
+                    .await
+                    .map_err(|error| handle.trap(error))?
                     {
                         Ok(authorized) => authorized,
                         Err((request, denial)) => {
@@ -1183,7 +1184,9 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                     )
                     .await
                     .map_err(guest_oplog_read_error);
-                    access.finish(attributions)?
+                    access
+                        .finish(attributions)
+                        .map_err(|error| handle.trap(error))?
                 }
                 Err(error) => Err(error.clone()),
             };
@@ -1260,7 +1263,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                 serde_json::to_vec(&result).map_err(|error| error.to_string())
             }
             .await;
-            let result = access.finish(result)?;
+            let result = access.finish(result).map_err(|error| handle.trap(error))?;
 
             handle
                 .complete(self, HostResponseGolemApiOplogEntries { result })
