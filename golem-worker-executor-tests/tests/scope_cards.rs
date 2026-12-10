@@ -7818,7 +7818,8 @@ impl ForgedRpcEnd {
     }
 
     /// Reads the `End` as `reader` in the way `read` names, and gives `Ok(())` when the read
-    /// succeeds. `before` runs before the call that reads the `End`, or for
+    /// succeeds and, for `get-oplog` and `search-oplog`, gives the `End` and the `FailedUpdate`.
+    /// `before` runs before the call that reads the `End`, or for
     /// [`ForgedRpcEndRead::EnrichRepaired`] while the executor holds the `End` of the call.
     async fn read(
         &self,
@@ -7865,7 +7866,16 @@ impl ForgedRpcEnd {
                         data_value!(target.clone(), Self::END.as_u64()),
                     )
                     .await
-                    .map(|batch| batch.map(|_| ()))
+                    .map(|batch| match batch {
+                        Ok(Some(size))
+                            if size > Self::FAILED_UPDATE.as_u64() - Self::END.as_u64() =>
+                        {
+                            Ok(())
+                        }
+                        batch => Err(format!(
+                            "the batch does not hold the End and the FailedUpdate: {batch:?}"
+                        )),
+                    })
             }
             ForgedRpcEndRead::SearchOplog => {
                 let opened = self
@@ -7888,7 +7898,18 @@ impl ForgedRpcEnd {
                                 data_value!(5u64),
                             )
                             .await
-                            .map(|found| found.map(|_| ()))
+                            .map(|found| match found {
+                                Ok(found)
+                                    if found.contains(&Self::END.as_u64())
+                                        && found.contains(&Self::FAILED_UPDATE.as_u64()) =>
+                                {
+                                    Ok(())
+                                }
+                                found => Err(format!(
+                                    "the search did not find the End and the FailedUpdate: \
+                                     {found:?}"
+                                )),
+                            })
                     }
                     opened => Ok(Err(format!("the search did not open: {opened:?}"))),
                 }
@@ -7967,9 +7988,10 @@ async fn oplog_enrichment_checks_the_grant_for_an_rpc_start_that_its_attribution
 /// `Start` for the retry to repair. The reader reads the `End` of a [`ForgedRpcEnd`] in each way of
 /// [`ForgedRpcEndRead`], with a grant for the whole oplog of the target. The grant checks of the
 /// read set, of the attribution, of the public form and of the divergences read the agent mode of
-/// the target. Each read of an agent mode in a call fails once in turn. A failure in a grant check
-/// traps the call once, and the retry reads the `End`. A failure in another read reaches the caller.
-/// No call leaves its `Start` without a terminal.
+/// the target, and so do the reads of the target oplog. Each read of an agent mode in a call fails
+/// once in turn. A failure in a grant check traps the call once, and the retry reads the `End`. A
+/// failure in another read reaches the caller, and the test counts these reads for each way of
+/// reading. No call leaves its `Start` without a terminal.
 #[test]
 #[timeout("10m")]
 #[tracing::instrument]
@@ -8093,14 +8115,29 @@ async fn a_guest_oplog_read_retries_a_grant_check_that_its_backend_failed(
         "each failure traps the call once and the retry reads, or it reaches the caller, and each \
          Start gets a terminal: {unexpected:?} of {outcomes:?}"
     );
-    for read in READS {
-        assert!(
-            outcomes.iter().any(|(call_read, _, result, traps, _)| {
-                *call_read == read && result.is_ok() && *traps == 1
-            }),
-            "a failure reaches a grant check of the call: {read:?}: {outcomes:?}"
-        );
-    }
+    // The failures that reach the caller are not in a grant check. The executor resolves the
+    // reader to start the invocation, except in the retry of a repaired call. The call resolves
+    // the target before it reads the target oplog: get-oplog and search-oplog do so for each
+    // batch, and get-oplog also reads the target status for its first batch. The call reports
+    // these failures as read errors. A failure in a grant check that reached the caller would add
+    // to these counts.
+    let caller_failures = READS.map(|read| {
+        let count = outcomes
+            .iter()
+            .filter(|(call_read, _, result, ..)| *call_read == read && result.is_err())
+            .count();
+        (read, count)
+    });
+    assert_eq!(
+        caller_failures,
+        [
+            (ForgedRpcEndRead::Enrich, 2),
+            (ForgedRpcEndRead::EnrichRepaired, 1),
+            (ForgedRpcEndRead::GetOplog, 3),
+            (ForgedRpcEndRead::SearchOplog, 3),
+        ],
+        "only the failures that are not in a grant check reach the caller: {outcomes:?}"
+    );
     Ok(())
 }
 
