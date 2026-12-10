@@ -166,11 +166,15 @@ header h1 {
   display: flex;
   align-items: baseline;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 header h1 .agent {
   font-family: var(--mono);
   font-weight: 500;
   color: var(--accent2);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 header .meta {
   color: var(--fg2);
@@ -1038,13 +1042,14 @@ header .tools {
 }
 .trace-fields {
   display: grid;
-  grid-template-columns: 100px 1fr;
+  grid-template-columns: 100px minmax(0, 1fr);
   gap: 6px 10px;
   font-size: 12px;
   margin: 0 0 14px;
 }
 .trace-fields dt {
   color: var(--fg2);
+  overflow-wrap: anywhere;
 }
 .trace-fields dd {
   margin: 0;
