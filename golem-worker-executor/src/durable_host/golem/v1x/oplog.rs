@@ -653,7 +653,7 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
         )
         .await?;
         let response = 'response: {
-            let (handle, entry) = match begun.resolve(self).await? {
+            let (mut handle, entry) = match begun.resolve(self).await? {
                 ResolvedCall::Live(begun) => {
                     let entry = self.as_wasi_view().table().get(&self_)?.clone();
                     let denied = oplog_read_denied(
@@ -689,7 +689,9 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
                 }
             };
 
-            let mut result = get_oplog_chunk(self, &entry).await?;
+            let mut result = get_oplog_chunk(self, &entry)
+                .await
+                .map_err(|error| handle.trap(error))?;
             if let Ok(chunk) = &mut result
                 && guest_divergences_denied(
                     self,
@@ -698,7 +700,8 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
                     entry.next_oplog_index,
                     entry.page_size,
                 )
-                .await?
+                .await
+                .map_err(|error| handle.trap(error))?
             {
                 result = Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
             }
@@ -859,7 +862,7 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
         )
         .await?;
         let response = 'response: {
-            let (handle, entry) = match begun.resolve(self).await? {
+            let (mut handle, entry) = match begun.resolve(self).await? {
                 ResolvedCall::Live(begun) => {
                     let entry = self.as_wasi_view().table().get(&self_)?.clone();
                     let denied = oplog_read_denied(
@@ -895,7 +898,9 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
                 }
             };
 
-            let mut result = get_search_oplog_chunk(self, &entry).await?;
+            let mut result = get_search_oplog_chunk(self, &entry)
+                .await
+                .map_err(|error| handle.trap(error))?;
             if let Ok(chunk) = &mut result
                 && guest_divergences_denied(
                     self,
@@ -904,7 +909,8 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
                     entry.next_oplog_index,
                     entry.page_size,
                 )
-                .await?
+                .await
+                .map_err(|error| handle.trap(error))?
             {
                 result = Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
             }
