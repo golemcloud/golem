@@ -335,7 +335,8 @@ golden tests pin each one.
 | `AgentId::durable_stream_fork` | environment, root ID, fork name (root's tag) | Durable Streams forks |
 | `AgentId::imported_phantom` | environment, type ID, stored 1.6 name | reserved for the 1.6 import of agents without a key; no caller yet |
 | `AgentId::ephemeral_invocation` / `ephemeral_proxy` / `durable_stream_session` | owner key, constructor, route session | ephemeral instances and `phantomAgent` route sessions only |
-| `AgentId::external_tool_owner` / `random_reserved` | reserved tag | native tool owners on a component; oplog processors |
+| `AgentId::standalone_tool_invocation` | environment, registered tool type ID, invocation UUID | standalone tool owners with the tool's registered type tag |
+| `AgentId::random_reserved` | random (reserved tag) | oplog processors only |
 
 Rules that follow from it:
 
@@ -443,8 +444,7 @@ without replacing an already published outcome. An active `Suspend` also becomes
 so a lowered memory limit or failed monthly monitor cannot leave a method suffix for constructor-only
 replay. Monthly capacity exhaustion retains its specific monthly error, and a monthly-policy outage
 keeps its `Monthly enforcement unavailable` reason. Idle and pre-method suspension remain safe:
-ordinary ephemeral agents keep their outer-loop `TryStop` unchanged;
-ephemeral external-tool owners also treat it as terminal. Startup retries before a Store exists
+ordinary ephemeral agents keep their outer-loop `TryStop` unchanged. Startup retries before a Store exists
 remain unchanged, except that a begun ephemeral agent interrupted by `Restart` or `Jump` before its
 Store exists terminates. A started method never runs again live.
 Replay starts from the chosen snapshot baseline
@@ -1380,11 +1380,18 @@ If normal archival already fenced the owner, lookup joins archival through cache
 resolves an observation-only owner from storage. Archive failure or cancellation rejects the lookup;
 it never grants access to the old poisoned producer or restarts the ephemeral invocation.
 
-Normal archival and explicit interruption share `Worker::quiesce_for_owner_retirement` under
-the owner-cleanup lock: stop execution, then retire the stream producer and drain that retirement
-and lifecycle/forwarding work, commit, then stop status writers. The producer is retired after the
-stop, so an interrupted streaming invocation records its session `Finished` while the stop unwinds
-it; only a lost shard fences the producer when the retirement is recorded, and writes no terminal.
+Owner retirement stops execution before retiring the stream producer, draining lifecycle and
+forwarding work, committing and stopping status writers. Ordinary API Interrupt acknowledges
+stopped execution and terminal establishment without waiting for transport capacity. Its existing
+owned retirement task keeps the cached generation and producer until admitted attachment
+projections finish pagination, nested mapping journals and detach. Queued-to-ready transitions
+transfer the projection lease; generic execution sessions and outward response consumption do not
+hold it. The task releases the owner-cleanup lock while waiting and rechecks ownership and deletion
+after reacquiring it. New projection admission closes at retirement. Normal ephemeral archival
+waits for both response and projection leases. Environment unload, lost shard, shutdown and actual
+producer poisoning can end projection waiting; destructive escalation latches before joining
+cleanup. A lost shard fences immediately and writes no terminal. Normal retirement never leaves an
+old writable projection behind after removing its cached generation.
 An interrupt queued while the Store is suspended reaches no guest; the invocation publishes it when
 it sets the Store running (`publish_interrupt_queued_before_running`), so a guest that blocks on a
 stream read still observes it. Only explicit interruption records a pending terminal interrupt.
@@ -1790,6 +1797,7 @@ they remain `Retrying` without a semantic attempt limit. Known transient startup
 `RecoveryRequired`, so the durable loop backs off and reconstructs automatically while its callers
 wait. Infrastructure errors that stop the loop instead retry on the next demand (invoke, resume,
 scheduler activation, or shard reassignment).
+Sandbox creation failures always request infrastructure recovery and retain rollback cleanup failures. Creation provisions an empty directory on the executor host; its failure does not establish a permanent fault in the agent or fail a pending update. After creation, filesystem startup preserves `FilesystemStorageError::is_terminal_failure`: permission denial, a read-only filesystem, invalid data and blocking-task panics fail the start with their cause instead of requesting unbounded recovery. `decide_seed_failure` selects a retry, a failure without invalidation, or invalidation through the effect policy and retry budget. Metadata reads invalidate the generation only for terminal storage errors. Both paths preserve the storage error, including a failed usage observation after a full-disk error. Permanent failures of a pending update take the outcome table's failed-update path with class `Operational`; transient filesystem failures retry the start. Cancelled blocking tasks retain infrastructure recovery. Rollback cleanup failures keep recovery classification and block startup until cleanup succeeds. Initial-file cache protection or sync failures return `Unavailable`; if removing the persisted file also fails, the error preserves both causes and the loader's cache directory owns the leftover file until shutdown cleanup.
 Invalid components, exports, snapshot baselines, replay divergence, and other permanent failures are terminal.
 An authoritative manual-update or promoted snapshot-assisted baseline that cannot be loaded is
 terminal, because recovery has no compatible replay fallback. A payload download failure is
@@ -4052,6 +4060,8 @@ owner (`InvocationLoop::confirm_filesystem_snapshot_before_an_update`). The loop
 commands that arrive during the wait for the next generation. The unload deadline of the restart
 moves by the time of the wait, so the wait does not use it up.
 
+Each filesystem restore run clears its destination first, even when the root is empty. Windows validates the opened root's canonical local-drive path before enumeration through that same retained handle; UNC and mapped network roots are unsupported. The walker pins ancestor directories against renames and deletes files, links and emptied directories by handle without clearing shared read-only attributes. It checks opened reparse tags and accepts only symbolic links and mount points. An unsupported root or unknown tag is a permanent restore failure. Windows snapshot restore sets times before read-only permissions. Capture does this for directories; regular files set times through their open handles. The initial-file loader persists its cache file before setting it read-only and syncing it, while the cache entry remains locked, so the first lease is read-only too.
+
 `create_instance` restores the tree of the selected baseline. `StartFilesystem::load_and_plan`
 plans the baseline with `plan_start` and makes its restore, and `StartFilesystem::materialize`
 applies it to the new filesystem through `materialize_baseline`: the filesystem snapshot of a
@@ -4851,7 +4861,7 @@ parameters remain inputs to the processor invocation. With both snapshot exports
 otherwise they use `default_snapshotting`. Snapshot lowering branches on the resolved owner:
 a processor passes an empty constructor record to load-snapshot, while an agent passes its
 recorded constructor parameters. A component agent missing those parameters fails owner
-resolution; an ephemeral external-tool owner cannot load a snapshot and has snapshotting disabled.
+resolution; a standalone tool owner cannot load a snapshot and has snapshotting disabled.
 Before sending a batch, the source commits its target,
 range and serialized delivery snapshot in `OplogProcessorCheckpoint`. The snapshot pins the
 installed plugin and source metadata, including the guest-visible status, revision, environment

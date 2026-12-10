@@ -422,83 +422,6 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         Ok(active_agent.primary())
     }
 
-    pub async fn get_or_add_ephemeral_external_tool<T>(
-        &self,
-        deps: &T,
-        component_id: ComponentId,
-        environment_id: EnvironmentId,
-        idempotency_key: &IdempotencyKey,
-        invocation_context_stack: &InvocationContextStack,
-        caller: Caller,
-    ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError>
-    where
-        T: HasAll<Ctx> + Clone + Send + Sync + 'static,
-    {
-        let component = deps
-            .component_service()
-            .get_metadata(component_id, None)
-            .await?;
-        self.get_or_add_ephemeral_external_tool_pinned(
-            deps,
-            component_id,
-            environment_id,
-            idempotency_key,
-            component.revision,
-            invocation_context_stack,
-            caller,
-        )
-        .await
-    }
-
-    pub async fn get_or_add_ephemeral_external_tool_pinned<T>(
-        &self,
-        deps: &T,
-        component_id: ComponentId,
-        environment_id: EnvironmentId,
-        idempotency_key: &IdempotencyKey,
-        component_revision: ComponentRevision,
-        invocation_context_stack: &InvocationContextStack,
-        caller: Caller,
-    ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError>
-    where
-        T: HasAll<Ctx> + Clone + Send + Sync + 'static,
-    {
-        let component = deps
-            .component_service()
-            .get_metadata(component_id, Some(component_revision))
-            .await?;
-        if component.environment_id != environment_id {
-            return Err(WorkerExecutorError::invalid_request(
-                "external tool owner environment does not match the component environment",
-            ));
-        }
-        let owned_agent_id = OwnedAgentId::new(
-            environment_id,
-            &AgentId::external_tool_owner(environment_id, component_id, idempotency_key),
-        );
-        let active_agent = self.get_or_add_unresolved(deps, &owned_agent_id).await?;
-        let worker = active_agent.primary.clone();
-        worker
-            .ensure_created(
-                None,
-                Vec::new(),
-                Some(component_revision),
-                None,
-                invocation_context_stack.clone(),
-                caller,
-                InvocationFreshnessDisposition::MayExist,
-                WorkerCreationMode::EphemeralExternalTool,
-                CreateIntent::Create {
-                    owner: NewOwner::untyped(component_id),
-                    exclusive: false,
-                    idempotency_key: Some(idempotency_key.clone()),
-                },
-            )
-            .in_current_span()
-            .await?;
-        Ok(active_agent.primary())
-    }
-
     pub async fn get_or_add_standalone_tool<T>(
         &self,
         deps: &T,
@@ -973,7 +896,9 @@ pub(crate) struct FilesystemPressureVictim<Ctx: WorkerCtx> {
 #[derive(Debug, Clone)]
 pub(crate) struct EvictionCandidateCost<K> {
     pub memory: u64,
-    pub component: K,
+    /// The shared module charge the candidate holds; `None` when it holds none, as a host
+    /// primary that loads no module.
+    pub component: Option<K>,
     pub module_bytes: u64,
 }
 

@@ -278,7 +278,7 @@ async fn dispatch_invocation_session(
 enum OneShotInvocationSessionResult {
     Success(Box<AgentInvocationOutput>),
     Rejected(InvocationRejected),
-    Failure(InvocationFailure),
+    Failure(WorkerExecutorError),
     ProtocolFailure(String),
 }
 
@@ -352,6 +352,17 @@ fn decode_invocation_rejection(rejected: InvocationRejected) -> WorkerServiceErr
             None => WorkerServiceError::Internal(rejected.error),
         },
         _ => WorkerServiceError::TypeChecker(rejected.error),
+    }
+}
+
+/// An executor aborts a session with a status when the session cannot finish, as when it lost
+/// the agent's shard. The status carries the typed worker error, and the session fails with it,
+/// so routing retries a routing miss on the shard's owner. A status without one stays a
+/// transport error.
+fn aborted_session_outcome(status: Status) -> Result<OneShotInvocationSessionResult, Status> {
+    match WorkerExecutorError::from_status_details(&status) {
+        Some(error) => Ok(OneShotInvocationSessionResult::Failure(error)),
+        None => Err(status),
     }
 }
 
@@ -506,7 +517,11 @@ where
     let mut result = None;
     let mut terminal_outcome = None;
 
-    while let Some(response) = responses.next().await.transpose()? {
+    while let Some(response) = responses.next().await {
+        let response = match response {
+            Ok(response) => response,
+            Err(status) => return aborted_session_outcome(status),
+        };
         if let Err(details) = state.validate_response(&response) {
             return Ok(protocol_failure(details));
         }
@@ -537,7 +552,9 @@ where
                         if failure.kind == InvocationFailureKind::Transport as i32 {
                             Err(Status::unavailable(failure.message))
                         } else {
-                            Ok(OneShotInvocationSessionResult::Failure(failure))
+                            Ok(OneShotInvocationSessionResult::Failure(
+                                decode_invocation_failure(failure),
+                            ))
                         }
                     }
                     None => Ok(protocol_failure("invocation completion has no outcome")),
@@ -3001,9 +3018,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                             None => Err(decode_invocation_rejection(rejected).into()),
                         }
                     }
-                    OneShotInvocationSessionResult::Failure(failure) => {
-                        Err(decode_invocation_failure(failure).into())
-                    }
+                    OneShotInvocationSessionResult::Failure(error) => Err(error.into()),
                     OneShotInvocationSessionResult::ProtocolFailure(details) => {
                         Err(protocol_executor_error(details).into())
                     }
@@ -3141,9 +3156,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         None => Err(decode_invocation_rejection(rejected).into()),
                     }
                 }
-                OneShotInvocationSessionResult::Failure(failure) => {
-                    Err(decode_invocation_failure(failure).into())
-                }
+                OneShotInvocationSessionResult::Failure(error) => Err(error.into()),
                 OneShotInvocationSessionResult::ProtocolFailure(details) => {
                     Err(WorkerExecutorError::invalid_request(details).into())
                 }
@@ -4013,8 +4026,8 @@ mod one_shot_session_tests {
             .unwrap();
         assert!(matches!(
             result,
-            OneShotInvocationSessionResult::Failure(failure)
-                if failure.message == "failed after result"
+            OneShotInvocationSessionResult::Failure(WorkerExecutorError::Unknown { details })
+                if details == "failed after result"
         ));
     }
 
@@ -4104,10 +4117,10 @@ mod one_shot_session_tests {
         let result = collect_one_shot_invocation_session(responses, state_after_start())
             .await
             .unwrap();
-        let OneShotInvocationSessionResult::Failure(failure) = result else {
+        let OneShotInvocationSessionResult::Failure(error) = result else {
             panic!("expected an invocation failure");
         };
-        assert_eq!(decode_invocation_failure(failure), expected);
+        assert_eq!(error, expected);
     }
 
     #[test]
@@ -4180,6 +4193,33 @@ mod one_shot_session_tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
+    }
+
+    #[test]
+    async fn an_aborted_session_fails_with_the_worker_error_of_its_status() {
+        let status: Status = WorkerExecutorError::ShardingNotReady.into();
+        let details = golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError::from(
+            WorkerExecutorError::ShardingNotReady,
+        );
+        let responses = stream::iter([
+            frame(accepted()),
+            Err(Status::with_details(
+                status.code(),
+                status.message(),
+                prost::Message::encode_to_vec(&details).into(),
+            )),
+        ]);
+
+        let result = collect_one_shot_invocation_session(responses, state_after_start())
+            .await
+            .unwrap();
+        let OneShotInvocationSessionResult::Failure(error) = result else {
+            panic!("an abort with a worker error must fail the session, got {result:?}");
+        };
+        assert!(
+            matches!(error, WorkerExecutorError::ShardingNotReady),
+            "routing retries only the typed routing miss"
+        );
     }
 
     #[test]
@@ -6036,6 +6076,121 @@ mod rejection_mapping_tests {
         assert!(
             matches!(public_error.error, Some(agent_error::Error::NotFound(_))),
             "the retried call's answer must be the one surfaced, got {public_error:?}"
+        );
+    }
+
+    #[test]
+    async fn a_rejection_that_is_not_a_routing_miss_is_not_dispatched_again() {
+        // An executor that cannot read a resumed session's input streams rejects the resume with
+        // the storage failure. Another executor would read the same storage, so the caller must
+        // get that cause from the one dispatch instead of retrying.
+        let cause = WorkerExecutorError::oplog_failed(
+            AgentId::from_parts(7, 19),
+            "input terminal is unreadable",
+        );
+        let attempts = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            vec![Ok(InvocationResponse {
+                response: Some(invocation_response::Response::Rejected(
+                    InvocationRejected {
+                        reason: InvocationRejectionReason::Internal as i32,
+                        error: cause.to_string(),
+                        worker_error: Some(cause.clone().into()),
+                        ..Default::default()
+                    },
+                )),
+            })],
+        ])));
+        let executor = RejectingExecutor {
+            one_shot_responses: Some(attempts),
+            ..Default::default()
+        };
+        let calls = executor.calls.clone();
+        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+        let Some(invocation_request::Request::Start(start)) = session_start(&agent_id).request
+        else {
+            unreachable!()
+        };
+
+        let error = client
+            .invoke_agent_session_one_shot(&agent_id, start)
+            .await
+            .expect_err("the fake executor rejects the invocation");
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the rejection must not be retried"
+        );
+        // An oplog failure crosses the wire as a runtime error with the failure's text.
+        let expected = cause.to_string();
+        assert!(
+            matches!(
+                &error,
+                WorkerServiceError::GolemError(WorkerExecutorError::Runtime { details })
+                    if *details == expected
+            ),
+            "the caller must get the rejection's cause, got {error:?}"
+        );
+    }
+
+    #[test]
+    async fn an_attachment_aborted_after_acceptance_keeps_its_cause_and_is_not_dispatched_again() {
+        // Once the executor accepted, a storage failure ends only the attachment. The caller
+        // gets the accepted invocation with the status's cause, and no completion is invented.
+        let owner = AgentId::from_parts(7, 19);
+        let invocation = golem_common::model::InvocationId(uuid::Uuid::from_u128(91));
+        let cause = WorkerExecutorError::oplog_failed(owner, "input terminal is unreadable");
+        let status: Status = cause.clone().into();
+        let details =
+            golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError::from(cause.clone());
+        let attempts = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            vec![
+                Ok(InvocationResponse {
+                    response: Some(invocation_response::Response::Accepted(
+                        InvocationAccepted {
+                            agent_id: Some(owner.into()),
+                            idempotency_key: Some(invocation.into()),
+                            component_revision: Some(3),
+                            ..Default::default()
+                        },
+                    )),
+                }),
+                Err(Status::with_details(
+                    status.code(),
+                    status.message(),
+                    prost::Message::encode_to_vec(&details).into(),
+                )),
+            ],
+        ])));
+        let executor = RejectingExecutor {
+            one_shot_responses: Some(attempts),
+            ..Default::default()
+        };
+        let calls = executor.calls.clone();
+        let (client, target) = client_against(executor, 32 * 1024 * 1024).await;
+
+        let error = invoke_once(&client, target, EnvironmentId::new(), None)
+            .await
+            .expect_err("the attachment was aborted");
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the abort must not be retried"
+        );
+        let WorkerServiceError::AcceptedInvocation { accepted, source } = error else {
+            panic!("the abort must keep the accepted identity, got {error:?}");
+        };
+        assert_eq!(accepted.id.id(), invocation);
+        // An oplog failure crosses the wire as a runtime error with the failure's text.
+        let expected = cause.to_string();
+        assert!(
+            matches!(
+                &*source,
+                WorkerServiceError::GolemError(WorkerExecutorError::Runtime { details })
+                    if *details == expected
+            ),
+            "the caller must get the status's cause, got {source:?}"
         );
     }
 

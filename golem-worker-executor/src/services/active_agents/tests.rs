@@ -1296,7 +1296,7 @@ mod memory_eviction_planning {
     fn candidate(memory: u64, comp: Key, module_bytes: u64) -> EvictionCandidateCost<Key> {
         EvictionCandidateCost {
             memory,
-            component: comp,
+            component: Some(comp),
             module_bytes,
         }
     }
@@ -1398,7 +1398,7 @@ mod memory_eviction_planning {
         let comp = component();
         let mut remaining = HashMap::from([(comp, 1usize)]);
         // Sole resident worker: memory 100, module 200 → frees 300.
-        let freed = credit_eviction_stop(&mut remaining, &comp, 100, 200);
+        let freed = credit_eviction_stop(&mut remaining, Some(&comp), 100, 200);
         assert_eq!(
             freed, 300,
             "stopping the last worker frees its memory and the component's module"
@@ -1413,14 +1413,48 @@ mod memory_eviction_planning {
         let comp = component();
         let mut remaining = HashMap::from([(comp, 2usize)]);
         // First of two workers: memory only.
-        let first = credit_eviction_stop(&mut remaining, &comp, 100, 200);
+        let first = credit_eviction_stop(&mut remaining, Some(&comp), 100, 200);
         assert_eq!(
             first, 100,
             "module not freed while a sibling worker remains"
         );
         // Second worker empties the component: memory + module.
-        let second = credit_eviction_stop(&mut remaining, &comp, 100, 200);
+        let second = credit_eviction_stop(&mut remaining, Some(&comp), 100, 200);
         assert_eq!(second, 300, "module freed once the last worker is stopped");
+    }
+
+    /// A host primary holds no module charge. Stopping it frees only its memory and must not
+    /// count as one of the module's holders, or a later stop of a Wasm holder would be credited
+    /// the module while another Wasm holder still keeps it resident.
+    #[test]
+    fn a_host_without_a_module_charge_leaves_the_holder_count_alone() {
+        let comp = component();
+        // The registry counts only the two Wasm holders; the host has no guard.
+        let refcounts = HashMap::from([(comp, 2usize)]);
+        let host = EvictionCandidateCost {
+            memory: 1,
+            component: None,
+            module_bytes: 0,
+        };
+        let candidates = vec![host, candidate(1, comp, 100), candidate(1, comp, 100)];
+
+        // Need 100: the module is freed only by the second Wasm stop, so all three stop.
+        let stops = plan_memory_eviction_stops(&candidates, &refcounts, 100);
+        assert_eq!(stops, 3);
+
+        let mut remaining = refcounts;
+        let freed: Vec<u64> = candidates
+            .iter()
+            .map(|c| {
+                credit_eviction_stop(
+                    &mut remaining,
+                    c.component.as_ref(),
+                    c.memory,
+                    c.module_bytes,
+                )
+            })
+            .collect();
+        assert_eq!(freed, vec![1, 1, 101]);
     }
 
     /// The freed total accumulated by crediting each successful stop (the stop
@@ -1446,7 +1480,12 @@ mod memory_eviction_planning {
         let mut remaining = refcounts;
         let mut freed = 0u64;
         for c in candidates.iter().take(planned_stops) {
-            freed += credit_eviction_stop(&mut remaining, &c.component, c.memory, c.module_bytes);
+            freed += credit_eviction_stop(
+                &mut remaining,
+                c.component.as_ref(),
+                c.memory,
+                c.module_bytes,
+            );
         }
         // 3 * memory(100) + module of shared(200, on the 2nd stop) + module of
         // solo(200) = 300 + 200 + 200 = 700.

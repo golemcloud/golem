@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::ToolAccess;
 use super::{
     AcceptedToolCall, Accessor, AccountEmail, AgentEntity, ApplicationName, Arc, AtomicBool,
     ClassifiedHostError, ComponentName, DurableWorkerCtx, EntityCallMode,
@@ -274,15 +275,11 @@ pub(super) fn rejected_tool_call(
     }
 }
 
-pub(super) async fn resolve_tool_activation<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+pub async fn resolve_tool_activation<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
     rpc: &ToolRpcEntry,
     binding_owner: &ToolBindingOwner,
-) -> Result<ToolActivationOutcome, ToolDiscoveryError>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
+) -> Result<ToolActivationOutcome, ToolDiscoveryError> {
     use crate::services::environment_state::{
         get_tool_activation_from_deployment, tool_activation_from_mcp,
     };
@@ -294,7 +291,7 @@ where
     )
     .await
     .map_err(ToolDiscoveryError::Retrieval)?;
-    let (service, owner) = accessor.with(|mut access| {
+    let (service, owner) = accessor.with_tool(|mut access| {
         let ctx = access.get();
         (
             ctx.state.environment_state_service.clone(),
@@ -360,8 +357,8 @@ where
     Ok(ToolActivationOutcome::NotRegistered)
 }
 
-pub(super) async fn prepare_tool_call<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+pub async fn prepare_tool_call<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
     attempt: ToolInvocationAttempt,
     command_path: Vec<String>,
     stdin: Option<ToolCallStdin>,
@@ -370,11 +367,7 @@ pub(super) async fn prepare_tool_call<U, Ctx>(
     call_mode: EntityCallMode,
     pinned_activation: Option<Arc<ToolActivationSnapshot>>,
     caller: Caller,
-) -> anyhow::Result<ToolCallPreparation>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
+) -> anyhow::Result<ToolCallPreparation> {
     crate::durable_host::call_coordinator::process_pending_replay_events_access(
         accessor,
         accessor.getter(),
@@ -437,7 +430,7 @@ where
 
     let (effective_definition, activation, plan) = match &target {
         ToolCallTarget::Ambient(rpc) => {
-            let binding_owner = accessor.with(|mut access| {
+            let binding_owner = accessor.with_tool(|mut access| {
                 let state = access.get();
                 let component = state.owner_component_metadata();
                 match state.owner_context() {
@@ -597,7 +590,7 @@ where
     // Every live admission is authorized, including middleware `Underlying` calls: the
     // capability only makes the next layer reachable, so the command and arguments that layer
     // receives after boundary projection must also be permitted under the logical tool name.
-    let permission_target = accessor.with(|mut access| {
+    let permission_target = accessor.with_tool(|mut access| {
         let component = access.get().owner_component_metadata();
         let owner = caller_tool_owner(
             &component.account_email,
@@ -679,7 +672,7 @@ where
     }
 
     let descriptor = EntityInvocationDescriptor::Tool(descriptor);
-    let operation = accessor.with(|mut access| {
+    let operation = accessor.with_tool(|mut access| {
         let ctx = access.get();
         ctx.owner_execution
             .tool_operations()
@@ -706,8 +699,8 @@ where
     }))
 }
 
-pub(super) async fn dispatch_tool_attempt<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+pub async fn dispatch_tool_attempt<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
     attempt: ToolInvocationAttempt,
     command_path: Vec<String>,
     stdin: Option<ToolCallStdin>,
@@ -717,16 +710,13 @@ pub(super) async fn dispatch_tool_attempt<U, Ctx>(
     pinned_activation: Option<Arc<ToolActivationSnapshot>>,
     caller: Caller,
     env_overlay: Option<EnvOverlay>,
-) -> anyhow::Result<ToolCallDispatch>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
+) -> anyhow::Result<ToolCallDispatch> {
     let invocation_id = attempt.invocation_id;
-    if accessor.with(|mut access| !access.get().state.durable_call_is_live()) {
+    if accessor.with_tool(|mut access| !access.get().state.durable_call_is_live()) {
         match EntityInvocationDurability::replay_tool_access(
             accessor,
             accessor.getter(),
+            accessor.guest_accessor(),
             attempt.parent.clone(),
             &attempt.key_context,
             invocation_id,
@@ -745,7 +735,7 @@ where
                 let input = attempt
                     .input
                     .expect("accepted replay validated the attempt input");
-                let operation = accessor.with(|mut access| {
+                let operation = accessor.with_tool(|mut access| {
                     access.get().owner_execution.tool_operations().create(
                         operation::OwnerToolOperationContext {
                             parent: durability.parent().clone(),
@@ -760,7 +750,7 @@ where
                 let operation = operation
                     .accept(durability.scope().invocation_id().clone())
                     .ok_or_else(|| anyhow!("owner generation fenced replayed tool invocation"))?;
-                accessor.with(|mut access| {
+                accessor.with_tool(|mut access| {
                     durability::install_cancellation_effect(access.get(), &operation)
                 })?;
                 return Ok(ToolCallDispatch::Accepted(Box::new(AcceptedToolCall {
@@ -793,6 +783,7 @@ where
             let response = record_tool_rejection_access(
                 accessor,
                 accessor.getter(),
+                accessor.guest_accessor(),
                 parent,
                 *request,
                 invocation_id,
@@ -808,7 +799,7 @@ where
             // nested call sees the overlay of the invocation that started the chain. The
             // primary Store has no entity scope and passes none.
             let env_overlay = env_overlay.unwrap_or_else(|| {
-                accessor.with(|mut access| {
+                accessor.with_tool(|mut access| {
                     access
                         .get()
                         .entity_invocation_scope()
@@ -820,6 +811,7 @@ where
             let durability = EntityInvocationDurability::start_live_access(
                 accessor,
                 accessor.getter(),
+                accessor.guest_accessor(),
                 context.parent.clone(),
                 &key_context,
                 context.activation.entity(),
@@ -836,7 +828,7 @@ where
                 .operation
                 .accept(durability.scope().invocation_id().clone())
                 .ok_or_else(|| anyhow!("owner generation fenced tool invocation"))?;
-            accessor.with(|mut access| {
+            accessor.with_tool(|mut access| {
                 durability::install_cancellation_effect(access.get(), &operation)
             })?;
             let _permit = prepared.permit;
@@ -1000,15 +992,11 @@ impl ExternalToolCall {
     }
 }
 
-pub(super) fn register_tool_admission<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+pub fn register_tool_admission<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
     accepted: &mut AcceptedToolCall,
-) -> anyhow::Result<()>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
-    let lane = accessor.with(|mut access| access.get().owner_execution.lane());
+) -> anyhow::Result<()> {
+    let lane = accessor.with_tool(|mut access| access.get().owner_execution.lane());
     accepted.graph_registration = Some(lane.register_entity(
         accepted.durability.parent().clone(),
         accepted.durability.scope().invocation_id().clone(),

@@ -18,9 +18,21 @@ pub(all) suberror WebsocketError {
   Closed((UInt32, String)?)
   Other(String)
   SessionLost
+  EgressAuth(EgressAuthKind)
 }
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum EgressAuthKind {
+  Destination
+  Hold
+  Network
+  DeletedRevision
+  ConsentPending
+  BodyTooLarge
+  TokenEndpoint
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) enum Message {
   Text(String)

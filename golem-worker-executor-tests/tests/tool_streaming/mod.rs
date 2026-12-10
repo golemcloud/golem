@@ -145,6 +145,7 @@ mod generated_client_matrix;
 mod generated_client_resources;
 mod git_clocks_and_web_fetch;
 mod held_http_crash_recovery;
+mod host_primary;
 mod hosted_owner_replay;
 mod live_cancellation_open_calls;
 mod middleware_and_native;

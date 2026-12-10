@@ -677,14 +677,161 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    standalone_session_reconstruction(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        false,
+        StandaloneRecovery::Executor,
+    )
+    .await
+}
+
+#[test]
+#[timeout("3m")]
+async fn host_primary_session_recovers_across_executor_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    standalone_session_reconstruction(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        true,
+        StandaloneRecovery::Executor,
+    )
+    .await
+}
+
+#[test]
+#[timeout("3m")]
+async fn host_primary_session_recovers_across_repeated_crashes(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    standalone_session_reconstruction(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        true,
+        StandaloneRecovery::Repeated,
+    )
+    .await
+}
+
+#[test]
+#[timeout("3m")]
+async fn host_primary_session_recovers_across_late_crash(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    standalone_session_reconstruction(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        true,
+        StandaloneRecovery::Late,
+    )
+    .await
+}
+
+enum StandaloneRecovery {
+    Executor,
+    Repeated,
+    Late,
+}
+
+/// Holds the first filesystem cleanup of `owner`'s primary until the test sends on the returned
+/// release sender.
+pub struct NativePrimaryDisposalGate {
+    owner: OwnedAgentId,
+    entered: tokio::sync::Semaphore,
+    release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+impl NativePrimaryDisposalGate {
+    pub fn new(owner: OwnedAgentId) -> (Arc<Self>, tokio::sync::oneshot::Sender<()>) {
+        let (release, receiver) = tokio::sync::oneshot::channel();
+        let gate = Arc::new(Self {
+            owner,
+            entered: tokio::sync::Semaphore::new(0),
+            release: std::sync::Mutex::new(Some(receiver)),
+        });
+        (gate, release)
+    }
+
+    /// Waits until the primary's disposal reached the gate.
+    pub async fn entered(&self) {
+        self.entered
+            .acquire()
+            .await
+            .expect("the disposal gate semaphore is never closed")
+            .forget();
+    }
+}
+
+#[async_trait::async_trait]
+impl golem_worker_executor::worker::WorkerDeletionHook for NativePrimaryDisposalGate {
+    async fn before_filesystem_cleanup(&self, owner: &OwnedAgentId) {
+        if owner == &self.owner {
+            let release = self.release.lock().unwrap().take();
+            if let Some(release) = release {
+                self.entered.add_permits(1);
+                let _ = release.await;
+            }
+        }
+    }
+
+    async fn before_stage(
+        &self,
+        _: &OwnedAgentId,
+        _: golem_worker_executor::worker::WorkerDeletionStage,
+    ) -> Result<(), WorkerExecutorError> {
+        Ok(())
+    }
+}
+
+async fn standalone_session_reconstruction(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    host_primary: bool,
+    recovery: StandaloneRecovery,
+) -> anyhow::Result<()> {
+    let late_restart = matches!(recovery, StandaloneRecovery::Late);
     let context = TestContext::new(last_unique_id);
     let environment_state = Arc::new(TestEnvironmentStateService::default());
+    let owner_loads = Arc::new(AtomicUsize::new(0));
+    let observed_loads = owner_loads.clone();
+    let mut streaming = native_streaming_tool_metadata();
+    streaming.commands.nodes[0].name = "native-streaming".to_string();
     let overrides = TestExecutorOverrides {
         environment_state_service: Some(environment_state.clone()),
-        wrap_component_service: Some(Arc::new(|inner| {
+        native_tool_metadata: host_primary.then(|| streaming.clone()),
+        configure: Some(Arc::new(move |config| {
+            if late_restart {
+                config.limits.max_invocation_duration = Some(Duration::from_secs(5));
+                config.retry.max_attempts = 1;
+            }
+        })),
+        wrap_component_service: Some(Arc::new(move |inner| {
             Arc::new(BaselineOwnerComponentService {
                 inner,
-                owner_loads: Default::default(),
+                owner_loads: observed_loads.clone(),
                 http_port: 0,
                 extra_env: Default::default(),
                 plugins: Default::default(),
@@ -698,14 +845,25 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
         mut deployment,
         ..
     } = BaselineToolDeployment::store(&executor, deps, &context, provider, caller).await?;
-    for bindings in deployment.tool_bindings.values_mut() {
-        bindings
-            .get_mut(&ToolName::try_from("streaming").unwrap())
-            .unwrap()
-            .filesystem_access = ToolFilesystemAccess::Allowed;
+    if host_primary {
+        deployment = native_deployment_state(
+            context.account_id,
+            "ToolStreamingCaller",
+            streaming,
+            native_test_tool_metadata(),
+        );
+        standalone_fixture::rebind_to_baseline(&mut deployment, caller_component.id);
     }
-    let tool_type_id =
-        deployment.registered_tools[&ToolName::try_from("streaming").unwrap()].type_id;
+    let tool_name = if host_primary {
+        "native-streaming"
+    } else {
+        "streaming"
+    };
+    let tool = ToolName::try_from(tool_name).unwrap();
+    for bindings in deployment.tool_bindings.values_mut() {
+        bindings.get_mut(&tool).unwrap().filesystem_access = ToolFilesystemAccess::Allowed;
+    }
+    let tool_type_id = deployment.registered_tools[&tool].type_id;
     environment_state.set_tool_deployment(
         context.default_environment_id,
         caller_component.id,
@@ -716,11 +874,11 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
     let mut call = executor.standalone_tool(
         &caller_component,
         tool_type_id,
-        "streaming",
+        tool_name,
         "run",
         &key,
         ToolModeInput {
-            mode: "marker-echo".into(),
+            mode: if host_primary { "echo" } else { "marker-echo" }.into(),
         }
         .into_typed_schema_value()?,
     )?;
@@ -767,11 +925,12 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
     let stdin_stream_id = stdin_mapping.handle.as_ref().unwrap().stream_id;
     let mut output = Vec::new();
     let mut stdout_cursor = None;
+    let prefix = if host_primary { b"native:" } else { b"marker:" };
     within(
         SETTLE_TIMEOUT,
         "the stdout marker to reach the native session before input EOF",
         async {
-            while output.len() < b"marker:".len() {
+            while output.len() < prefix.len() {
                 match responses
                     .message()
                     .await?
@@ -795,7 +954,11 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
         },
     )
     .await??;
-    assert_eq!(output, b"marker:");
+    assert_eq!(output, prefix);
+    if host_primary {
+        assert_eq!(owner_loads.load(Ordering::SeqCst), 0);
+        assert_eq!(executor.native_test_effect_count(), 1);
+    }
     let mut changed = start_request.clone();
     let Some(invocation_request::Request::Start(start)) = &mut changed.request else {
         unreachable!()
@@ -816,9 +979,38 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
         "{rejected:?}"
     );
 
-    // Lose the Store and the transport after the committed marker. Reattach by its offset,
-    // not by replaying the already-observed bytes into the client.
-    let executor = executor.restart(Teardown::Drop).await?;
+    // Reattach by the committed offset after losing the generation, without repeating its prefix.
+    let executor = if !matches!(recovery, StandaloneRecovery::Executor) {
+        let (gate, release) = NativePrimaryDisposalGate::new(call.owned.clone());
+        executor.set_worker_deletion_hook(gate.clone());
+        let first = if late_restart {
+            None
+        } else {
+            Some(
+                executor
+                    .signal_simulated_crash(&call.owned.agent_id)
+                    .await?,
+            )
+        };
+        // A deadline selects failure without a Restart; the late Restart must replace it.
+        within(
+            SETTLE_TIMEOUT,
+            "the native primary to enter disposal",
+            gate.entered(),
+        )
+        .await?;
+        let late = executor
+            .signal_simulated_crash(&call.owned.agent_id)
+            .await?;
+        let _ = release.send(());
+        if let Some(first) = first {
+            within(SETTLE_TIMEOUT, "the first native restart to finish", first).await??;
+        }
+        within(SETTLE_TIMEOUT, "the late native restart to finish", late).await??;
+        executor
+    } else {
+        executor.restart(Teardown::Drop).await?
+    };
     let Some(invocation_request::Request::Start(start)) = start_request.request else {
         unreachable!()
     };
@@ -932,12 +1124,16 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
                 let PublicExternalToolResult::Success(result) = result else {
                     anyhow::bail!("tool failed: {result:?}");
                 };
-                let value = result.result.expect("stream summary");
-                let SchemaValue::Record { fields } = value.value() else {
-                    panic!("summary must be a record")
-                };
-                assert_eq!(fields[1], SchemaValue::U64(bytes.len() as u64));
-                assert_eq!(fields[2], SchemaValue::Bool(false));
+                if host_primary {
+                    assert!(result.result.is_none());
+                } else {
+                    let value = result.result.expect("stream summary");
+                    let SchemaValue::Record { fields } = value.value() else {
+                        panic!("summary must be a record")
+                    };
+                    assert_eq!(fields[1], SchemaValue::U64(bytes.len() as u64));
+                    assert_eq!(fields[2], SchemaValue::Bool(false));
+                }
                 result_seen = true;
             }
             Some(invocation_response::Response::InputAck(_)) => {}
@@ -954,8 +1150,20 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
             other => anyhow::bail!("unexpected native session response: {other:?}"),
         }
     }
-    assert_eq!(output, [b"marker:".as_slice(), bytes.as_slice()].concat());
+    assert_eq!(output, [prefix.as_slice(), bytes.as_slice()].concat());
     assert!(result_seen && ended && finished);
+    if host_primary {
+        assert_eq!(owner_loads.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            executor.native_test_effect_count(),
+            if matches!(recovery, StandaloneRecovery::Executor) {
+                1
+            } else {
+                2
+            },
+            "incomplete reconstruction enters the native body live; its committed stream prefix is not repeated"
+        );
+    }
     drop(sender);
     drop(responses);
     drop(executor);
@@ -1044,7 +1252,18 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
         executor.get_worker_metadata(&worker_id).await?.owner_kind,
         OwnerKind::StandaloneTool
     );
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let oplog = executor
+        .wait_for_oplog(
+            &worker_id,
+            SETTLE_TIMEOUT,
+            "the standalone root invocation to finish durably",
+            |oplog| {
+                oplog
+                    .count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
+                    > 0
+            },
+        )
+        .await?;
     assert_eq!(
         oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationStarted(_))),
         1
@@ -1053,6 +1272,16 @@ async fn native_external_tool_session_delivers_stdout_before_input_eof(
         oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
         1
     );
+    if host_primary {
+        assert_eq!(owner_loads.load(Ordering::SeqCst), 0);
+        assert_eq!(executor.native_test_effect_count(), 0);
+        let history = executor.stored_oplog(&worker_id.agent_id).await;
+        assert!(
+            !history
+                .iter()
+                .any(|entry| matches!(entry, OplogEntry::Snapshot { .. }))
+        );
+    }
     Ok(())
 }
 

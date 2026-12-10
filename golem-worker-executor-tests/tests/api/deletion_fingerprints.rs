@@ -16,7 +16,7 @@ use super::support::DeletionStageHook;
 use super::*;
 use golem_api_grpc::proto::golem::worker::{
     AgentInvocationMode as Mode, ExternalToolInvocation, InvocationFreshnessDisposition,
-    InvocationStart, InvocationStatus,
+    InvocationStart,
 };
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ActivatePluginRequest, CreateWorkerRequest, InterruptWorkerRequest, activate_plugin_response,
@@ -32,6 +32,7 @@ use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
 use golem_worker_executor::storage::scheduler::{ClaimedScheduledAction, SchedulerStorageError};
+use golem_worker_executor_test_utils::assert_worker_error;
 use golem_worker_executor_test_utils::scheduler_storage_decorator::{
     InnerSchedulerStorage, SchedulerStorageDecorator,
 };
@@ -775,8 +776,8 @@ async fn wallet_read_answered_before_a_deletion_gets_the_deletion_refusal(
 // An external-tool lookup that names an incarnation is answered by the existing-only guard for
 // that incarnation: the matching incarnation is looked up, another one is not found, and one whose
 // deletion is running gets the deletion's refusal, for a lookup and for a call, rather than an
-// answer from the deleting generation. A virtual receipt can be looked up without a fingerprint,
-// but that lookup never creates an owner. A fresh owner cannot be named by a fingerprint.
+// answer from the deleting generation. A target without a registered type ID is refused without
+// creating an owner. A fresh owner cannot be named by a fingerprint.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -853,50 +854,46 @@ async fn expected_fingerprint_external_tool_lookup_is_guarded(
         "{unnamed}"
     );
 
-    let virtual_owner = OwnedAgentId::new(
-        context.default_environment_id,
-        &AgentId::external_tool_owner(
-            context.default_environment_id,
-            component.id,
-            &IdempotencyKey::fresh(),
-        ),
-    );
+    let reserved_owner =
+        OwnedAgentId::new(context.default_environment_id, &AgentId::random_reserved());
     assert!(
         executor
-            .get_worker_metadata_opt(&virtual_owner)
+            .get_worker_metadata_opt(&reserved_owner)
             .await?
             .is_none(),
-        "the virtual owner does not exist before the lookups"
+        "the reserved owner does not exist before the lookups"
     );
-    let mut virtual_lookup = lookup(fingerprint);
-    virtual_lookup.target = Some(id_target(&virtual_owner));
-    virtual_lookup.expected_callee_fingerprint = None;
+    let mut reserved_lookup = lookup(fingerprint);
+    reserved_lookup.target = Some(id_target(&reserved_owner));
+    reserved_lookup.expected_callee_fingerprint = None;
     for _ in 0..2 {
-        let result = executor
-            .invoke_agent_session(virtual_lookup.clone())
-            .await?;
-        assert_eq!(result.status, Some(InvocationStatus::Unknown as i32));
+        let error = executor
+            .invoke_agent_session(reserved_lookup.clone())
+            .await
+            .unwrap_err();
+        assert_worker_error!(error, WorkerExecutorError::InvalidRequest { details }
+            if details == "tool target requires a registered type ID");
         assert!(
             executor
-                .get_worker_metadata_opt(&virtual_owner)
+                .get_worker_metadata_opt(&reserved_owner)
                 .await?
                 .is_none(),
-            "a lookup of a virtual receipt never creates its owner"
+            "a lookup of an unregistered target never creates its owner"
         );
     }
-    virtual_lookup.mode = Mode::Await as i32;
-    let virtual_call = answer(executor.invoke_agent_session(virtual_lookup).await);
-    assert!(
-        virtual_call.contains("VALIDATION")
-            && virtual_call.contains("existing tool target must be a real agent"),
-        "{virtual_call}"
-    );
+    reserved_lookup.mode = Mode::Await as i32;
+    let error = executor
+        .invoke_agent_session(reserved_lookup)
+        .await
+        .unwrap_err();
+    assert_worker_error!(error, WorkerExecutorError::InvalidRequest { details }
+        if details == "tool target requires a registered type ID");
     assert!(
         executor
-            .get_worker_metadata_opt(&virtual_owner)
+            .get_worker_metadata_opt(&reserved_owner)
             .await?
             .is_none(),
-        "a refused call on a virtual receipt does not create its owner"
+        "a refused call on an unregistered target does not create its owner"
     );
 
     let owned = worker_id.clone();

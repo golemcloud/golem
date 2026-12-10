@@ -8027,7 +8027,7 @@
         "timestamp": { "type": "string" },
         "agentId": { "$ref": "#/definitions/AgentId" },
         "agentTypeName": { "type": ["string", "null"] },
-        "ownerKind": { "type": "string", "enum": ["component-agent", "ephemeral-external-tool", "oplog-processor", "standalone-tool"] },
+        "ownerKind": { "type": "string", "enum": ["component-agent", "oplog-processor", "standalone-tool"] },
         "agentMode": { "$ref": "#/definitions/AgentMode" },
         "componentRevision": { "type": "integer", "minimum": 0 },
         "env": { "type": "object", "additionalProperties": { "type": "string" } },

@@ -272,6 +272,8 @@ pub(crate) struct TestOplog {
     point_reads: AtomicU64,
     /// Entries whose point read fails as a storage that did not answer.
     unavailable_reads: Mutex<std::collections::BTreeSet<OplogIndex>>,
+    /// The failure that reads of the raw stream session status answer with, when set.
+    unreadable_session_status: Mutex<Option<super::SessionError>>,
 }
 
 impl Debug for TestOplog {
@@ -312,6 +314,12 @@ impl TestOplog {
     /// call replaces the set.
     pub(crate) fn make_reads_unavailable(&self, indices: impl IntoIterator<Item = OplogIndex>) {
         *self.unavailable_reads.lock().unwrap() = indices.into_iter().collect();
+    }
+
+    /// Makes the raw stream session status reads fail with `error`, as an oplog that cannot be
+    /// read does.
+    pub fn make_session_status_unreadable(&self, error: super::SessionError) {
+        *self.unreadable_session_status.lock().unwrap() = Some(error);
     }
 
     pub(crate) fn committed_length(&self) -> u64 {
@@ -425,6 +433,15 @@ impl Oplog for TestOplog {
         session_key: &StreamInvocationId,
     ) -> RawDurableStreamSessionStatus {
         let state = self.state.lock().unwrap();
+        if let Some(error) = self.unreadable_session_status.lock().unwrap().clone() {
+            return RawDurableStreamSessionStatus {
+                watermark: state
+                    .entries
+                    .last_key_value()
+                    .map_or(OplogIndex::NONE, |(i, _)| *i),
+                status: Err(error),
+            };
+        }
         let watermark = state
             .entries
             .last_key_value()

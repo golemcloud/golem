@@ -63,6 +63,11 @@ use golem_common::schema::graph::SchemaGraph;
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::db::{LabelledPoolApi, LabelledPoolTransaction, Pool, PoolApi};
+use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::tool_invocation::{
+    ImportedToolInvocation, ToolTypeIdAllocation, evaluate_tool_type_id,
+};
+use golem_service_base::model::component::Component;
 use golem_service_base::repo::{BindingsStack, Blob, RepoError, RepoResult, ResultExt};
 use indoc::{formatdoc, indoc};
 use sqlx::{Database, Row};
@@ -76,6 +81,15 @@ mod type_ids;
 
 #[async_trait]
 pub trait DeploymentRepo: Send + Sync {
+    /// Retains one selected invocation's identity, serialized with deployment allocation.
+    async fn allocate_imported_tool_type_id(
+        &self,
+        invocation: &ImportedToolInvocation,
+        component: &Component,
+        auth: &AuthCtx,
+        expected_epoch: i64,
+    ) -> Result<ToolTypeIdAllocation, DeployRepoError>;
+
     async fn list_environment_type_ids(
         &self,
         environment_id: Uuid,
@@ -331,6 +345,19 @@ impl<Repo: DeploymentRepo> LoggedDeploymentRepo<Repo> {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl<Repo: DeploymentRepo> DeploymentRepo for LoggedDeploymentRepo<Repo> {
+    async fn allocate_imported_tool_type_id(
+        &self,
+        invocation: &ImportedToolInvocation,
+        component: &Component,
+        auth: &AuthCtx,
+        expected_epoch: i64,
+    ) -> Result<ToolTypeIdAllocation, DeployRepoError> {
+        self.repo
+            .allocate_imported_tool_type_id(invocation, component, auth, expected_epoch)
+            .instrument(Self::span_env(invocation.environment_id.0))
+            .await
+    }
+
     async fn list_environment_type_ids(
         &self,
         environment_id: Uuid,
@@ -885,6 +912,67 @@ impl DbDeploymentRepo<PostgresPool> {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
+    async fn allocate_imported_tool_type_id(
+        &self,
+        invocation: &ImportedToolInvocation,
+        component: &Component,
+        auth: &AuthCtx,
+        expected_epoch: i64,
+    ) -> Result<ToolTypeIdAllocation, DeployRepoError> {
+        let environment_id = invocation.environment_id.0;
+        if let Some(row) = self
+            .get_environment_tool_type_id(environment_id, invocation.tool_name.as_str())
+            .await?
+        {
+            let (_, _, id) = row.into_model()?;
+            return evaluate_tool_type_id(invocation, component, auth, id)
+                .await
+                .map_err(|error| anyhow::anyhow!(error).into());
+        }
+        let invocation = invocation.clone();
+        let component = component.clone();
+        let auth = auth.clone();
+        self.with_tx_err("allocate_imported_tool_type_id", |tx| {
+            async move {
+                // Share deployment's row lock, without changing HTTP routing state.
+                let result = tx.execute(
+                    sqlx::query("UPDATE environments SET http_routing_mutation_epoch = http_routing_mutation_epoch WHERE environment_id = $1 AND deleted_at IS NULL")
+                        .bind(environment_id),
+                ).await?;
+                if result.rows_affected() == 0 {
+                    return Err(anyhow::anyhow!("Environment {environment_id} not found").into());
+                }
+                let epoch: i64 = tx.fetch_one(sqlx::query("SELECT http_routing_mutation_epoch FROM environments WHERE environment_id = $1").bind(environment_id)).await?.try_get("http_routing_mutation_epoch").map_err(RepoError::from)?;
+                if epoch != expected_epoch {
+                    return Err(DeployRepoError::ConcurrentModification);
+                }
+                let rows: Vec<(String, String, i64)> = tx.fetch_all_as(
+                    sqlx::query_as("SELECT kind, name, type_id FROM environment_agent_type_ids WHERE environment_id = $1")
+                        .bind(environment_id),
+                ).await?;
+                let stored = rows.into_iter().map(|(kind, name, id)| {
+                    Ok(((kind.parse().map_err(anyhow::Error::msg)?, name),
+                        TypeId::try_from(id).map_err(anyhow::Error::msg)?))
+                }).collect::<anyhow::Result<std::collections::BTreeMap<_, _>>>()?;
+                let key = (TypeIdKind::Tool, invocation.tool_name.to_string());
+                let retained = stored.get(&key).copied();
+                let id = match retained {
+                    Some(id) => id,
+                    None => type_ids::allocate_type_ids(&stored, [key.clone()])
+                        .map_err(|_| DeployRepoError::TypeIdSpaceExhausted)?[&key],
+                };
+                let decision = evaluate_tool_type_id(&invocation, &component, &auth, id).await.map_err(anyhow::Error::msg)?;
+                if retained.is_none() && matches!(decision, ToolTypeIdAllocation::Allowed(_)) {
+                    tx.execute(
+                        sqlx::query("INSERT INTO environment_agent_type_ids (environment_id, kind, name, type_id) VALUES ($1, $2, $3, $4)")
+                            .bind(environment_id).bind(TypeIdKind::Tool.as_str()).bind(invocation.tool_name.as_str()).bind(i64::from(id)),
+                    ).await?;
+                }
+                Ok(decision)
+            }.boxed()
+        }).await
+    }
+
     async fn list_environment_type_ids(
         &self,
         environment_id: Uuid,

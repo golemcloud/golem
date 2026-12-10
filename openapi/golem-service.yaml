@@ -22322,7 +22322,7 @@ components:
       description: |-
         Select exactly one target: `agentId` for an existing real owner, or `componentId`
         for a fresh owner using that deployed component's baseline without constructing an agent.
-        Component tools use durable owners; host tools use ephemeral owners. Input is required.
+        Standalone component and host tools use durable owners. Input is required.
       type: object
       properties:
         agentId:
@@ -22687,12 +22687,11 @@ components:
       description: |-
         Authoritative kind of an execution owner.
 
-        This is persisted at creation time. External-tool and oplog-processor owners share the
-        reserved type tag, so only this value grants their authority.
+        This is persisted at creation time. Standalone tools have a registered tool type tag;
+        oplog processors use the reserved type tag.
       type: string
       enum:
       - component-agent
-      - ephemeral-external-tool
       - oplog-processor
       - standalone-tool
     PageScanGrant:

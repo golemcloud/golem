@@ -638,6 +638,10 @@ impl LimitService for NoopLimitService {
 
 type RecordedCardTransfer = (AgentId, EnvironmentId, Uuid, CardId, StoredCard, AuthCtx);
 
+/// The type IDs that `TestRegistryService` assigns to the tools `weather` and
+/// `renamed-weather`; the executor addresses of their standalone owners carry these tags.
+const STANDALONE_TOOL_TYPE_IDS: [u32; 2] = [1, 44];
+
 struct RecordingWorkerClient {
     component_id: ComponentId,
     metadata_agent_type_name: Mutex<Option<AgentTypeName>>,
@@ -664,6 +668,7 @@ struct RecordingWorkerClient {
     invocation_output: Mutex<AgentInvocationOutput>,
     invocation_error: Mutex<Option<WorkerExecutorError>>,
     metadata_component_revision: Mutex<Option<ComponentRevision>>,
+    retained_metadata: Mutex<HashMap<AgentId, ExistingAgent>>,
     listed_agents: Mutex<(Option<ScanCursor>, Vec<ExistingAgent>)>,
     file_read_missing: Mutex<bool>,
     find_calls: std::sync::atomic::AtomicUsize,
@@ -711,6 +716,7 @@ impl RecordingWorkerClient {
             invocation_output: Mutex::new(invocation_output),
             invocation_error: Mutex::new(None),
             metadata_component_revision: Mutex::new(None),
+            retained_metadata: Mutex::new(HashMap::new()),
             listed_agents: Mutex::new((None, Vec::new())),
             file_read_missing: Mutex::new(false),
             find_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -746,6 +752,45 @@ impl RecordingWorkerClient {
 
     fn set_invocation_output(&self, output: AgentInvocationOutput) {
         *self.invocation_output.lock().unwrap() = output;
+    }
+
+    /// Whether the standalone tool owner `agent_id` exists: a create or an invocation already
+    /// reached it, or the executor reports the invocation it owns.
+    fn has_tool_owner(&self, environment_id: EnvironmentId, agent_id: &AgentId) -> bool {
+        let reported = self
+            .invocation_summary
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|summary| summary.invocation_id)
+            .zip(agent_id.type_id())
+            .is_some_and(|(invocation_id, type_id)| {
+                AgentId::standalone_tool_invocation(
+                    environment_id,
+                    type_id,
+                    golem_common::model::InvocationId(invocation_id.into()),
+                ) == *agent_id
+            });
+        reported
+            || self.created_agent_ids.lock().unwrap().contains(agent_id)
+            || self
+                .invoked_targets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|target| target.agent_id == *agent_id)
+            || self
+                .invocations
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(invoked, _, _)| invoked == agent_id)
+            || self
+                .invocation_session_starts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(started, _)| started == agent_id)
     }
 
     fn created_agent_id(&self) -> AgentId {
@@ -937,6 +982,18 @@ impl WorkerClient for RecordingWorkerClient {
         {
             return Err(WorkerServiceError::AgentNotFound(*agent_id));
         }
+        if let Some(metadata) = self.retained_metadata.lock().unwrap().get(agent_id) {
+            return Ok(metadata.clone());
+        }
+        // A standalone tool owner exists only once a call created it, as on a real executor,
+        // and then it is a standalone owner with no agent type. A test primes a conflicting
+        // owner through `retained_metadata`.
+        let standalone_tool = agent_id
+            .type_id()
+            .is_some_and(|type_id| STANDALONE_TOOL_TYPE_IDS.contains(&type_id.get()));
+        if standalone_tool && !self.has_tool_owner(environment_id, agent_id) {
+            return Err(WorkerServiceError::AgentNotFound(*agent_id));
+        }
         let canonical_key = self.metadata_canonical_key.lock().unwrap().clone();
         match *self.metadata_component_revision.lock().unwrap() {
             Some(component_revision) => Ok(ExistingAgent {
@@ -968,13 +1025,14 @@ impl WorkerClient for RecordingWorkerClient {
                     deleted_regions: Vec::new(),
                     last_oplog_index: OplogIndex::INITIAL,
                     fingerprint: self.fingerprint,
-                    owner_kind: if agent_id.type_id().is_some() {
-                        OwnerKind::ComponentAgent
+                    owner_kind: if standalone_tool {
+                        OwnerKind::StandaloneTool
                     } else {
-                        OwnerKind::EphemeralExternalTool
+                        OwnerKind::ComponentAgent
                     },
                     agent_type_name: agent_id
                         .type_id()
+                        .filter(|_| !standalone_tool)
                         .and(self.metadata_agent_type_name.lock().unwrap().clone()),
                     origin: if canonical_key.is_some() {
                         golem_common::model::agent::AgentOrigin::Keyed
@@ -6730,11 +6788,7 @@ async fn describe_tool_rejects_unauthorized_reserved_and_unbound_targets() {
     );
     assert!(components.tool_queries.lock().unwrap().is_empty());
     assert!(harness.worker_client.effects.lock().unwrap().is_empty());
-    request.agent_id = Some(AgentId::external_tool_owner(
-        harness.environment_id,
-        harness.component_id,
-        &IdempotencyKey::fresh(),
-    ));
+    request.agent_id = Some(AgentId::from_parts(0, 1));
     request.component_id = None;
     assert!(
         harness
@@ -6783,6 +6837,456 @@ async fn describe_tool_rejects_unauthorized_reserved_and_unbound_targets() {
             .unwrap()
             .is_empty()
     );
+}
+
+async fn mcp_description_harness(
+    statically_registered: bool,
+    bound: bool,
+) -> (
+    RestHarness,
+    Arc<crate::service::component::tests::TestRegistry>,
+) {
+    use crate::config::ComponentServiceConfig;
+    use crate::service::component::RemoteComponentService;
+    use crate::service::component::tests::TestRegistry;
+    use golem_common::model::mcp_import::McpImport;
+
+    let (mut harness, components) = tool_description_harness().await;
+    let mut state = components.tool_state.clone().unwrap();
+    if !statically_registered {
+        state.registered_tools.clear();
+    }
+    if !bound {
+        state.tool_bindings.clear();
+    }
+    state.mcp_imports.push(McpImport {
+        url: "https://upstream.example/mcp".into(),
+        auth: None,
+        security_scheme: None,
+        prefix: None,
+        include: None,
+        exclude: None,
+        version: None,
+    });
+    let component = components
+        .components
+        .iter()
+        .find(|component| component.revision == harness.component_revision)
+        .unwrap()
+        .clone();
+    let registry = Arc::new(TestRegistry::new(
+        components.components.clone(),
+        Some(component),
+    ));
+    *registry.deployed_tools.lock().unwrap() = Some(state);
+    harness.worker_service.component_service = Arc::new(RemoteComponentService::new(
+        registry.clone(),
+        &ComponentServiceConfig::default(),
+    ));
+    (harness, registry)
+}
+
+#[test]
+async fn describe_tool_keeps_static_precedence_over_mcp_imports() {
+    for bound in [true, false] {
+        let (harness, registry) = mcp_description_harness(true, bound).await;
+        let result = harness
+            .worker_service
+            .describe_tool_rest(
+                harness.environment_id,
+                NativeToolDescribeRequest {
+                    agent_id: None,
+                    component_id: Some(harness.component_id),
+                    tool_name: "weather".into(),
+                },
+                scoped_invocation_auth(),
+                Surface::Rest,
+            )
+            .await;
+        if bound {
+            assert_eq!(
+                result.unwrap().definition.commands.nodes[0].doc.summary,
+                "component middleware"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(WorkerServiceError::TypeChecker(message)) if message.contains("not bound"))
+            );
+            let invocation = harness
+                .worker_service
+                .invoke_tool_rest(
+                    harness.environment_id,
+                    harness.tool_request(),
+                    Some(RestHarness::tool_key()),
+                    scoped_invocation_auth(),
+                    Surface::Rest,
+                )
+                .await;
+            assert!(
+                matches!(invocation, Err(WorkerServiceError::TypeChecker(message)) if message.contains("not bound"))
+            );
+        }
+        assert!(registry.mcp_requests().is_empty());
+    }
+}
+
+#[test]
+async fn describe_tool_discovers_with_caller_authority_and_preserves_typed_failures() {
+    use golem_common::model::mcp_import::McpImportSource;
+    use golem_mcp_import::tool::{Limits, ProjectedTool};
+    use golem_service_base::model::mcp_import::McpImportObservation;
+
+    for failure in [
+        None,
+        Some(RegistryServiceError::Unauthorized(
+            "inspection denied".into(),
+        )),
+        Some(RegistryServiceError::NotFound("import missing".into())),
+        Some(RegistryServiceError::BadRequest(vec![
+            "invalid import".into(),
+        ])),
+        Some(RegistryServiceError::InternalServerError(
+            "discovery unavailable".into(),
+        )),
+    ] {
+        let (harness, registry) = mcp_description_harness(false, false).await;
+        let source = McpImportSource {
+            environment_id: harness.environment_id,
+            deployment_revision: DeploymentRevision::INITIAL,
+            import_index: 0,
+            upstream_tool_name: String::new(),
+        };
+        let projection = ProjectedTool::new(
+            &serde_json::json!({
+                "name": "upstream-weather",
+                "description": "projected weather",
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+            }),
+            "weather",
+            Limits::default(),
+        )
+        .unwrap();
+        registry.set_mcp_observation(Some(match &failure {
+            Some(error) => Err(error.clone()),
+            None => Ok(McpImportObservation {
+                source: source.clone(),
+                protocol_version: "2025-06-18".into(),
+                tools: vec![projection.clone()],
+                diagnostics: vec![],
+            }),
+        }));
+        let auth = scoped_invocation_auth();
+        let result = harness
+            .worker_service
+            .describe_tool_rest(
+                harness.environment_id,
+                NativeToolDescribeRequest {
+                    agent_id: None,
+                    component_id: Some(harness.component_id),
+                    tool_name: "weather".into(),
+                },
+                auth.clone(),
+                Surface::Rest,
+            )
+            .await;
+        match failure {
+            Some(expected) => match result {
+                Err(WorkerServiceError::RegistryServiceError(actual)) => {
+                    assert_eq!(
+                        std::mem::discriminant(&actual),
+                        std::mem::discriminant(&expected)
+                    );
+                    assert_eq!(actual.to_string(), expected.to_string());
+                }
+                other => panic!("expected registry failure, got {other:?}"),
+            },
+            None => {
+                let described = result.unwrap();
+                assert_eq!(described.definition, projection.definition);
+                assert_eq!(described.deployment_revision, DeploymentRevision::INITIAL);
+            }
+        }
+        assert_eq!(registry.mcp_requests(), vec![(source, auth, false)]);
+        assert!(harness.worker_client.invocations.lock().unwrap().is_empty());
+        assert!(
+            harness
+                .worker_client
+                .invocation_session_starts
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+async fn mcp_description_checks_environment_before_discovery() {
+    let (harness, registry) = mcp_description_harness(false, false).await;
+    let auth = auth_ctx_with_permissions(vec![PermissionTarget::Agent(ClassPermissionTarget {
+        owner: AgentOwnerPattern::AnyAgents,
+        verb: None,
+        resource: AgentResourcePattern::Any,
+    })]);
+    let result = harness
+        .worker_service
+        .describe_tool_rest(
+            harness.environment_id,
+            NativeToolDescribeRequest {
+                agent_id: None,
+                component_id: Some(harness.component_id),
+                tool_name: "weather".into(),
+            },
+            auth,
+            Surface::Rest,
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(registry.mcp_requests().is_empty());
+    assert!(harness.worker_client.invocations.lock().unwrap().is_empty());
+    assert!(
+        harness
+            .worker_client
+            .invocation_session_starts
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+async fn mcp_description_and_canonicalization_apply_owner_middleware() {
+    use golem_common::model::mcp_import::McpImportSource;
+    use golem_common::model::tool::{ToolBindingInput, ToolFilesystemAccess, ToolProvisionConfig};
+    use golem_common::model::tool_middleware::{
+        RegisteredToolMiddleware, ToolMiddlewareInstallation, ToolMiddlewareName,
+        ToolMiddlewareSource,
+    };
+    use golem_common::schema::tool::{
+        CommandIndex, Doc, MonomorphicToolMiddlewareScope, ToolMiddleware, ToolMiddlewareScope,
+    };
+    use golem_mcp_import::tool::{Limits, ProjectedTool};
+    use golem_service_base::model::mcp_import::McpImportObservation;
+    use std::collections::BTreeMap;
+
+    let (harness, registry) = mcp_description_harness(false, false).await;
+    let projection = ProjectedTool::new(
+        &serde_json::json!({
+            "name": "upstream-weather",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+        }),
+        "weather",
+        Limits::default(),
+    )
+    .unwrap();
+    let mut presented = projection.definition.clone();
+    let mut child = presented.commands.nodes[0].clone();
+    child.name = "execute".into();
+    child.aliases = vec!["run".into()];
+    presented.commands.nodes[0].body = None;
+    presented.commands.nodes[0].subcommands = vec![CommandIndex(1)];
+    presented.commands.nodes.push(child);
+    let name = ToolMiddlewareName::try_from("project").unwrap();
+    let middleware = RegisteredToolMiddleware {
+        deployment_revision: DeploymentRevision::INITIAL,
+        release_id: None,
+        definition: ToolMiddleware {
+            name: name.to_string(),
+            version: "1.0.0".into(),
+            aliases: vec![],
+            doc: Doc::default(),
+            parameter_schema: SchemaGraph::empty(),
+            scope: ToolMiddlewareScope::Monomorphic(Box::new(MonomorphicToolMiddlewareScope {
+                presented: presented.clone(),
+                expected: Some(projection.definition.clone()),
+            })),
+        },
+        provision: ToolProvisionConfig::default(),
+        source: ToolMiddlewareSource::Component {
+            component_id: harness.component_id,
+            component_revision: harness.component_revision,
+            component_name: ComponentName("middleware:project".into()),
+        },
+        owner_account_id: AccountId::new(),
+        owner_account_email: AccountEmail::new("middleware@example.com"),
+        metadata_version: "0.1.0".into(),
+        metadata_digest: Default::default(),
+    };
+    let installation = ToolMiddlewareInstallation {
+        name: name.clone(),
+        version: Some("1.0.0".into()),
+        parameters: NormalizedJsonValue::new(serde_json::json!({})),
+        account: Some(AccountEmail::new("middleware@example.com")),
+        secret_keys_readable: None,
+        secret_keys_revealable: None,
+        filesystem_access: ToolFilesystemAccess::Denied,
+    };
+    {
+        let mut deployed = registry.deployed_tools.lock().unwrap();
+        let state = deployed.as_mut().unwrap();
+        state.registered_tool_middlewares.insert(name, middleware);
+        state.tool_middleware_configuration.agent_bindings.insert(
+            harness.agent_type_name.clone(),
+            BTreeMap::from([(
+                ToolName::try_from("weather").unwrap(),
+                ToolBindingInput {
+                    middleware: Some(vec![installation]),
+                    ..Default::default()
+                },
+            )]),
+        );
+    }
+    registry.set_mcp_observation(Some(Ok(McpImportObservation {
+        source: McpImportSource {
+            environment_id: harness.environment_id,
+            deployment_revision: DeploymentRevision::INITIAL,
+            import_index: 0,
+            upstream_tool_name: String::new(),
+        },
+        protocol_version: golem_common::model::mcp_import::PROTOCOL_VERSION.into(),
+        tools: vec![projection.clone()],
+        diagnostics: vec![],
+    })));
+    harness
+        .worker_client
+        .set_metadata_component_revision(ComponentRevision::INITIAL);
+    let described = harness
+        .worker_service
+        .describe_tool_rest(
+            harness.environment_id,
+            NativeToolDescribeRequest {
+                agent_id: Some(harness.keyed_agent_id()),
+                component_id: None,
+                tool_name: "weather".into(),
+            },
+            scoped_invocation_auth(),
+            Surface::Rest,
+        )
+        .await
+        .unwrap();
+    assert_eq!(described.definition, presented);
+    let component = harness
+        .worker_service
+        .component_service
+        .get_revision(harness.component_id, ComponentRevision::INITIAL)
+        .await
+        .unwrap();
+    let agent = ToolBindingOwner::AgentType {
+        agent_type_name: harness.agent_type_name.clone(),
+    };
+    let baseline = ToolBindingOwner::ComponentBaseline {
+        component_id: harness.component_id,
+    };
+    let auth = scoped_invocation_auth();
+    let service = &harness.worker_service;
+    assert_eq!(
+        service
+            .canonical_tool_command_path(&component, &agent, "weather", &["run".into()], &auth,)
+            .await
+            .unwrap(),
+        vec!["execute".to_string()]
+    );
+    assert!(
+        service
+            .canonical_tool_command_path(&component, &agent, "weather", &[], &auth,)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        service
+            .canonical_tool_command_path(&component, &baseline, "weather", &[], &auth,)
+            .await
+            .unwrap(),
+        Vec::<String>::new()
+    );
+    assert!(
+        service
+            .canonical_tool_command_path(&component, &baseline, "weather", &["run".into()], &auth,)
+            .await
+            .is_err()
+    );
+    assert!(harness.worker_client.invocations.lock().unwrap().is_empty());
+    assert!(
+        harness
+            .worker_client
+            .invocation_session_starts
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+async fn standalone_native_and_dynamic_tools_use_registry_tool_ids() {
+    use golem_common::model::InvocationId;
+    use golem_common::model::tool::{HostToolId, ToolSource};
+    let (mut harness, components) = tool_description_harness().await;
+    let mut components = StaticComponentService {
+        components: components.components.clone(),
+        tool_state: components.tool_state.clone(),
+        tool_queries: Mutex::new(Vec::new()),
+        revision_gate: Mutex::new(None),
+    };
+    let name = ToolName::try_from("weather").unwrap();
+    let source = ToolSource::Host {
+        host_tool_id: HostToolId::try_from("native".to_string()).unwrap(),
+        implementation_version: "1".into(),
+    };
+    let state = components.tool_state.as_mut().unwrap();
+    state
+        .registered_tools
+        .get_mut(&name)
+        .unwrap()
+        .registration
+        .source = source.clone();
+    for bindings in state.tool_bindings.values_mut() {
+        if let Some(binding) = bindings.get_mut(&name) {
+            binding.source = source.clone();
+        }
+    }
+    let component = components.components[0].clone();
+    harness.worker_service.component_service = Arc::new(components);
+    let key = InvocationRequestKey::Unkeyed(Uuid::new_v4());
+    let (native, invocation) = harness
+        .worker_service
+        .standalone_tool_owner(&component, "weather", &[], &key)
+        .await
+        .unwrap();
+    assert_eq!(native.type_id(), Some(1u32.try_into().unwrap()));
+    let InvocationRequestKey::Unkeyed(uuid) = key else {
+        unreachable!()
+    };
+    assert_eq!(
+        native,
+        AgentId::standalone_tool_invocation(
+            harness.environment_id,
+            1u32.try_into().unwrap(),
+            InvocationId(uuid)
+        )
+    );
+    assert_eq!(invocation, Some(IdempotencyKey::new(uuid.to_string())));
+
+    let (harness, registry) = mcp_description_harness(false, false).await;
+    let component = harness
+        .worker_service
+        .component_service
+        .get_current_by_id(harness.component_id)
+        .await
+        .unwrap();
+    let (dynamic, invocation) = harness
+        .worker_service
+        .standalone_tool_owner(&component, "weather", &[], &key)
+        .await
+        .unwrap();
+    assert_eq!(
+        dynamic,
+        AgentId::standalone_tool_invocation(
+            harness.environment_id,
+            1u32.try_into().unwrap(),
+            InvocationId(uuid)
+        )
+    );
+    assert_eq!(invocation, Some(IdempotencyKey::new(uuid.to_string())));
+    assert!(registry.mcp_requests().is_empty());
 }
 
 #[test]
@@ -7215,16 +7719,12 @@ async fn invocation_get_claims_require_permission_for_the_request_entry() {
 }
 
 #[test]
-async fn invocation_get_preserves_final_virtual_owner_and_key() {
+async fn invocation_get_preserves_final_owner_and_key() {
     let harness = RestHarness::new(AgentMode::Durable);
     harness
         .worker_client
         .set_metadata_component_revision(harness.component_revision);
-    let final_owner = AgentId::external_tool_owner(
-        harness.environment_id,
-        harness.component_id,
-        &IdempotencyKey::from("prepared-owner-seed"),
-    );
+    let final_owner = harness.keyed_agent_id();
     let final_key = IdempotencyKey::fresh();
     let id =
         golem_common::model::OwnedInvocationId::new(final_owner, final_key.value.parse().unwrap());
@@ -7264,17 +7764,13 @@ async fn invocation_get_preserves_final_virtual_owner_and_key() {
 }
 
 #[test]
-async fn native_tool_rejects_a_virtual_existing_owner_before_dispatch() {
+async fn native_tool_rejects_an_untyped_existing_owner_before_dispatch() {
     let harness = RestHarness::new(AgentMode::Durable);
     harness
         .worker_client
         .set_metadata_component_revision(harness.component_revision);
     let mut request = harness.tool_request();
-    request.agent_id = Some(AgentId::external_tool_owner(
-        harness.environment_id,
-        harness.component_id,
-        &IdempotencyKey::fresh(),
-    ));
+    request.agent_id = Some(AgentId::from_parts(0, 1));
     request.component_id = None;
 
     let result = harness
@@ -8826,7 +9322,9 @@ async fn scalar_receipts_roundtrip_to_the_same_invocation() {
             let id: OwnedInvocationId = response.invocation_id.parse().unwrap();
             assert_eq!(id.id(), response.idempotency_key);
             let expected = OwnedInvocationId::new(
-                if owner_kind != "component" {
+                // A standalone owner, native or component, is addressed by its tool; only a
+                // call hosted by an existing agent is addressed by that agent.
+                if owner_kind == "hosted" {
                     InvocationOwner::Agent(response.agent_id)
                 } else {
                     InvocationOwner::Tool(ToolName::try_from("weather").unwrap())
@@ -9117,4 +9615,7 @@ fn the_fresh_owner_and_listing_checks_belong_to_their_parts() {
     assert_checks_belong_to_parts("list agents", &listing, &[vec![type_check].into()]);
 }
 
-include!("../tool_lookup_tests.rs");
+#[path = "tests/provisional_dynamic_retry/tests.rs"]
+mod provisional_dynamic_retry;
+#[path = "tests/tool_lookup/tests.rs"]
+mod tool_lookup;

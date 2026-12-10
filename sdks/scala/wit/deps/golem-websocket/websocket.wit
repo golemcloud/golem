@@ -1,6 +1,8 @@
 package golem:websocket@1.5.0;
 
 interface client {
+  use golem:secrets/types@0.1.0.{egress-auth-kind};
+
   enum reconstruction-policy {
     reconnect-automatically,
     report-connection-loss,
@@ -16,6 +18,8 @@ interface client {
     /// The physical session did not survive runtime reconstruction.
     /// An earlier send may still have reached the remote server.
     session-lost,
+    /// Authenticated egress was refused without exposing secret material.
+    egress-auth(egress-auth-kind),
   }
 
   record close-info {

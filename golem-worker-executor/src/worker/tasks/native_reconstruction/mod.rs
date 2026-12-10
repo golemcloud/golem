@@ -17,7 +17,7 @@ use futures::FutureExt;
 use golem_common::model::InterruptKind;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::future::{Future, poll_fn};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
 /// Reconstruction belongs to the native body, not to an individual attachment-call future.
@@ -29,15 +29,16 @@ pub(crate) struct NativeReconstructionTasks {
 }
 
 #[derive(Clone)]
-pub(crate) struct NativeReconstructionSpawner(Weak<Mutex<State>>);
+pub struct NativeReconstructionSpawner(Weak<Mutex<State>>);
 
 /// Drive this monitor alongside the handler, then drop its wait before sealing and draining.
 /// Successful children are reaped without completing the wait; the first failure is retained
 /// independently of any operation-specific receipt.
-pub(crate) struct NativeReconstructionMonitor(Weak<Mutex<State>>);
+pub struct NativeReconstructionMonitor(Weak<Mutex<State>>);
 
 struct State {
     children: Option<JoinedChildren<Result<(), WorkerExecutorError>>>,
+    supervisors: std::collections::VecDeque<tokio::task::JoinHandle<Option<()>>>,
     sealed: bool,
     failure: Option<WorkerExecutorError>,
     monitor: Option<Waker>,
@@ -56,6 +57,7 @@ impl NativeReconstructionTasks {
         Ok(Self {
             shared: Arc::new(Mutex::new(State {
                 children: Some(tasks.children()),
+                supervisors: Default::default(),
                 sealed: false,
                 failure: None,
                 monitor: None,
@@ -74,6 +76,32 @@ impl NativeReconstructionTasks {
         NativeReconstructionMonitor(Arc::downgrade(&self.shared))
     }
 
+    /// Accepted entity supervisors keep the executor's cancellation boundary. These receipts
+    /// prove their physical cleanup without making them abortable children of the host driver.
+    pub async fn join_supervisors(&mut self) -> Result<(), WorkerExecutorError> {
+        poll_fn(|cx| {
+            let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            while let Some(supervisor) = state.supervisors.front_mut() {
+                let result = match std::pin::Pin::new(supervisor).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(result) => result,
+                };
+                state.supervisors.pop_front();
+                match result {
+                    Ok(Some(())) => {}
+                    Ok(None) => return Poll::Ready(Err(closed())),
+                    Err(error) => {
+                        return Poll::Ready(Err(WorkerExecutorError::runtime(format!(
+                            "native tool supervisor failed: {error}"
+                        ))));
+                    }
+                }
+            }
+            Poll::Ready(Ok(()))
+        })
+        .await
+    }
+
     /// Whether no task of the set is left to join.
     pub fn is_idle(&self) -> bool {
         self.shared
@@ -88,7 +116,7 @@ impl NativeReconstructionTasks {
     /// Accepted publications have separate owners and are not children of this set.
     pub(crate) async fn abort_and_join(&mut self) {
         let (children, monitor, body_monitor) = {
-            let mut state = self.shared.lock().unwrap();
+            let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             state.sealed = true;
             (
                 state.children.take(),
@@ -109,9 +137,12 @@ impl NativeReconstructionTasks {
     }
 
     pub(crate) async fn seal_and_drain(&mut self) -> Result<(), WorkerExecutorError> {
-        self.shared.lock().unwrap().sealed = true;
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sealed = true;
         poll_fn(|cx| {
-            let mut state = self.shared.lock().unwrap();
+            let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             state.poll_children(cx).map(|()| match &state.failure {
                 Some(error) => Err(error.clone()),
                 None => Ok(()),
@@ -124,7 +155,7 @@ impl NativeReconstructionTasks {
 impl Drop for NativeReconstructionTasks {
     fn drop(&mut self) {
         let (children, monitor, body_monitor) = {
-            let mut state = self.shared.lock().unwrap();
+            let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             state.sealed = true;
             (
                 state.children.take(),
@@ -144,6 +175,16 @@ impl Drop for NativeReconstructionTasks {
 }
 
 impl NativeReconstructionSpawner {
+    pub fn retain_supervisor_join(&self, supervisor: tokio::task::JoinHandle<Option<()>>) {
+        if let Some(shared) = self.0.upgrade() {
+            shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .supervisors
+                .push_back(supervisor);
+        }
+    }
+
     /// A body outcome is handled by entity finalization. Unlike reconstruction failure, it
     /// must not abort accepted writes that finalization still needs to drain.
     pub(crate) fn report_body_failure(
@@ -155,7 +196,7 @@ impl NativeReconstructionSpawner {
             let error = failure.await;
             if let Some(shared) = shared.upgrade() {
                 let monitor = {
-                    let mut state = shared.lock().unwrap();
+                    let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
                     if state.body_failure.is_none() {
                         state.body_failure = Some(error);
                     }
@@ -175,7 +216,7 @@ impl NativeReconstructionSpawner {
     ) -> Result<(), WorkerExecutorError> {
         let shared = self.0.upgrade().ok_or_else(closed)?;
         let monitor = {
-            let mut state = shared.lock().unwrap();
+            let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
             if state.sealed {
                 return Err(state.failure.clone().unwrap_or_else(closed));
             }
@@ -214,7 +255,7 @@ impl NativeReconstructionMonitor {
             let Some(shared) = self.0.upgrade() else {
                 return Poll::Ready(Err(closed()));
             };
-            let mut state = shared.lock().unwrap();
+            let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
             if state.children.is_none() {
                 return Poll::Ready(Err(closed()));
             }
@@ -227,7 +268,12 @@ impl NativeReconstructionMonitor {
     }
 
     pub(crate) fn take_body_failure(&self) -> Option<WorkerExecutorError> {
-        self.0.upgrade()?.lock().unwrap().body_failure.take()
+        self.0
+            .upgrade()?
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .body_failure
+            .take()
     }
 
     pub(crate) async fn wait_for_body_failure(&self) -> WorkerExecutorError {
@@ -235,7 +281,7 @@ impl NativeReconstructionMonitor {
             let Some(shared) = self.0.upgrade() else {
                 return Poll::Ready(closed());
             };
-            let mut state = shared.lock().unwrap();
+            let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(error) = state.body_failure.take() {
                 Poll::Ready(error)
             } else if state.children.is_none() {
@@ -253,7 +299,7 @@ impl NativeReconstructionMonitor {
             let Some(shared) = self.0.upgrade() else {
                 return Poll::Ready(closed());
             };
-            let mut state = shared.lock().unwrap();
+            let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
             if state.children.is_none() {
                 return Poll::Ready(closed());
             }

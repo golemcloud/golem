@@ -81,9 +81,9 @@ impl<Ctx: WorkerCtx> PhysicalSendRequest<Ctx> {
     }
 }
 
-pub(in crate::durable_host::p3::http) async fn convert_physical_send_request<Ctx, U>(
-    store: &Accessor<U, DurableP3<Ctx>>,
-    req: Resource<Request>,
+pub async fn convert_physical_send_request<Ctx, U, A>(
+    store: &A,
+    req: A::Request,
     send_start_index: OplogIndex,
     recording_enabled: bool,
     restored_body: Option<DurableRequestBody>,
@@ -92,6 +92,7 @@ pub(in crate::durable_host::p3::http) async fn convert_physical_send_request<Ctx
 where
     Ctx: WorkerCtx,
     U: Send + 'static,
+    A: HttpSendAccess<Ctx, U>,
 {
     let (final_transmission_tx, final_transmission_rx) = oneshot::channel();
     let final_transmission_tx = restored_transmission.unwrap_or(final_transmission_tx);
@@ -99,27 +100,7 @@ where
         let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
         (ctx.http_hooks.clone(), ctx.state.oplog.clone())
     });
-    let http_store = store.with_getter::<WasiHttp>(wasi_http_view::<Ctx, U>);
-    let converted = http_store.with(|mut access| {
-        let request = access
-            .get()
-            .table
-            .delete(req)
-            .context("failed to delete p3 HTTP request from table")
-            .map_err(wasmtime::Error::from_anyhow)
-            .map_err(HttpError::trap)?;
-        let converted = request.into_http_with_getter(
-            access.as_context_mut(),
-            async move {
-                final_transmission_rx
-                    .await
-                    .unwrap_or(Ok(()))
-                    .map_err(Into::into)
-            },
-            wasi_http_view::<Ctx, U>,
-        )?;
-        HttpResult::Ok(converted)
-    });
+    let converted = store.convert_request(req, final_transmission_rx).await;
 
     let (http_request, options) = match converted {
         Ok(converted) => converted,
@@ -138,12 +119,7 @@ where
         }
     };
 
-    let options = options.as_deref().copied();
     let (parts, body) = http_request.into_parts();
-    let mut body_hooks = hooks.clone();
-    let body = body
-        .map_err(move |error| body_hooks.transport_error_to_p3(&error))
-        .boxed_unsync();
     let structural_append_tasks = store.with(|mut access| {
         durable_worker_ctx::<Ctx, U>(access.data_mut())
             .public_state
@@ -172,16 +148,17 @@ where
     }))
 }
 
-pub(in crate::durable_host::p3::http) fn response_resource_from_http<Ctx, U>(
-    store: &Accessor<U, DurableP3<Ctx>>,
+pub fn response_resource_from_http<Ctx, U, A>(
+    store: &A,
     response: http::Response<UnsyncBoxBody<Bytes, ErrorCode>>,
     io: Box<dyn Future<Output = Result<(), ErrorCode>> + Send>,
     final_transmission_tx: oneshot::Sender<Result<(), ErrorCode>>,
     recovery: RequestBodyRecovery,
-) -> HttpResult<Resource<Response>>
+) -> HttpResult<A::Response>
 where
     Ctx: WorkerCtx,
     U: Send + 'static,
+    A: HttpSendAccess<Ctx, U>,
 {
     let (parts, body) = response.into_parts();
     let mut io = Box::into_pin(io);
@@ -210,21 +187,5 @@ where
         }
     };
     let response = http::Response::from_parts(parts, body);
-    let http_store = store.with_getter::<WasiHttp>(wasi_http_view::<Ctx, U>);
-    let (response, response_io) = http_store.with(|mut access| {
-        wasmtime_wasi_http::p3::Response::from_http(access.get().hooks, response)
-    });
-    tokio::task::spawn(async move {
-        let result = response_io.await;
-        debug!(?result, "p3 HTTP response body I/O future finished");
-    });
-    http_store.with(|mut access| {
-        access
-            .get()
-            .table
-            .push(response)
-            .context("failed to push p3 HTTP response to table")
-            .map_err(wasmtime::Error::from_anyhow)
-            .map_err(HttpError::trap)
-    })
+    store.response_from_http(response)
 }

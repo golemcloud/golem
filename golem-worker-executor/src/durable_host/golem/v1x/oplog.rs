@@ -1414,7 +1414,6 @@ mod tests {
         for owner_kind in [
             OwnerKind::StandaloneTool,
             OwnerKind::ComponentAgent,
-            OwnerKind::EphemeralExternalTool,
             OwnerKind::OplogProcessor,
         ] {
             let indexes =

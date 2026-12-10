@@ -212,7 +212,7 @@ where
 {
     pub(super) async fn run<U: Send + 'static>(
         self,
-        accessor: &Accessor<U, DurableP3<Ctx>>,
+        accessor: &impl HttpSendAccess<Ctx, U>,
     ) -> wasmtime::Result<()> {
         let HttpConsumeBodyTask {
             mut body,
@@ -866,7 +866,7 @@ where
                         } else {
                             stream
                                 .parent_mut()
-                                .try_trigger_retry_access(
+                                .try_trigger_retry_context(
                                     accessor,
                                     durable_worker_ctx::<Ctx, U>,
                                     &for_retry,
@@ -1154,7 +1154,13 @@ where
             tokio::select! {
                 biased;
                 _ = trailers_tx.closed() => {},
-                result = delivery.prepare_delivery(Some(&activity)) => {
+                result = async {
+                    if accessor.runtime_activity().is_some() {
+                        delivery.prepare_delivery(Some(&activity)).await
+                    } else {
+                        delivery.prepare_host_delivery(Some(&activity)).await
+                    }
+                } => {
                     result.map_err(|error| {
                         wasmtime::Error::from_anyhow(mark_durable_call_trap_context(
                             anyhow::Error::from(error),

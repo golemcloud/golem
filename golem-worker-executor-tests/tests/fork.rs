@@ -1381,12 +1381,35 @@ async fn expiry_phases(
     context: &TestContext,
     fork: &ExportFork,
 ) -> anyhow::Result<()> {
-    // The open input of the first session keeps `source` busy, so this session stays queued
-    // until it expires. Its invocation never starts, so the expiry requests the cancellation of
-    // the invocation and has no streams to cancel.
-    let expired_slot = SlotSession {
+    // Keep input open on a healthy owner, independent of the failed lost-response session.
+    let source = executor
+        .start_agent(
+            &fork.component.id,
+            agent_key!("DurableStreamAgent", "export-fork-expiry"),
+        )
+        .await?;
+    let slot = SlotSession {
+        agent: source.agent_id,
         session: Uuid::new_v4().to_string(),
         ..fork.slot.clone()
+    };
+    create_session(&executor, slot.create(&executor, &fork.component, None)?).await?;
+    within(
+        READY_TIMEOUT,
+        "the healthy expiry session to become ready",
+        read_success(
+            &executor,
+            ReadStreamSlotRequest {
+                max_bytes: 0,
+                ..slot.read(StreamSlotReadAdmission::WaitReady)
+            },
+        ),
+    )
+    .await??;
+    // The session stays queued, so expiry requests cancellation without prepared streams.
+    let expired_slot = SlotSession {
+        session: Uuid::new_v4().to_string(),
+        ..slot.clone()
     };
     let expired_request = expired_slot.create(
         &executor,
@@ -1397,7 +1420,7 @@ async fn expiry_phases(
     let first_key: InvocationId = first.invocation_key.unwrap().into();
     executor
         .wait_for_oplog(
-            &fork.source,
+            &source,
             EXPIRY_TIMEOUT,
             "the scheduled stream expiry to be committed",
             |oplog| {
@@ -1412,7 +1435,7 @@ async fn expiry_phases(
             },
         )
         .await?;
-    let expiry_records = executor.stream_session_records(&fork.source).await?;
+    let expiry_records = executor.stream_session_records(&source).await?;
     assert!(expiry_records.iter().any(|record| {
         matches!(record, StreamSessionRecord::CancelRequested(record)
             if record.session_key.idempotency_key() == &first_key)
@@ -1439,7 +1462,7 @@ async fn expiry_phases(
 
     let restart_slot = SlotSession {
         session: Uuid::new_v4().to_string(),
-        ..fork.slot.clone()
+        ..slot
     };
     let created_before_restart = create_session(
         &executor,
@@ -1456,7 +1479,7 @@ async fn expiry_phases(
     let executor = start_with_local_resume(deps, context, false).await?;
     executor
         .wait_for_oplog(
-            &fork.source,
+            &source,
             EXPIRY_TIMEOUT,
             "the scheduled stream expiry to recover after the restart",
             |oplog| {
