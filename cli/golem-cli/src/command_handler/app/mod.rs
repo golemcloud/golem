@@ -1583,6 +1583,8 @@ impl AppCommandHandler {
                         tool_publications: &deploy_diff.tool_publication_plan,
                         environment_setup: deploy_diff.environment_setup.as_ref(),
                         upload_sizes: &upload_sizes,
+                        deployment_version: Some(deployment_version.0.as_str())
+                            .filter(|version| !version.is_empty()),
                     })?;
                 }
                 if deploy_diff.has_deployment_request_changes() && !deployment_version.0.is_empty()

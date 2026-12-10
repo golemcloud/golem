@@ -4633,6 +4633,7 @@
       "required": [
         "$type",
         "deploymentDiff",
+        "deploymentVersion",
         "environmentSetup",
         "toolPublications",
         "uploadSizes"
@@ -4649,6 +4650,10 @@
         },
         "uploadSizes": {
           "$ref": "#/definitions/UploadSizes"
+        },
+        "deploymentVersion": {
+          "description": "The version that the manifest's version source resolves to, or null when the manifest has no version source.",
+          "type": ["string", "null"]
         },
         "environmentSetup": {
           "oneOf": [

@@ -1348,6 +1348,7 @@ fn deploy_plan_serializers_use_prepared_upload_sizes() {
         tool_publications: &tools,
         environment_setup: None,
         upload_sizes: &sizes,
+        deployment_version: None,
     };
     let expected = json!({
         "components": {
@@ -1377,6 +1378,7 @@ fn deploy_diff_and_plan_structured_outputs_mask_secret_payloads() {
         tool_publications: &Default::default(),
         environment_setup: None,
         upload_sizes: &UploadSizes::default(),
+        deployment_version: None,
     });
 
     for value in [diff_value, plan_value] {
@@ -7743,8 +7745,9 @@ fn arb_deploy_plan_result() -> OutputDocumentStrategy {
             (0u64..1_000_000_000, 0u64..1_000_000_000),
             0..5,
         ),
+        proptest::option::of("v[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}(-dirty)?"),
     )
-        .prop_map(|(include_environment_setup, sizes)| {
+        .prop_map(|(include_environment_setup, sizes, deployment_version)| {
             let deployment_diff = empty_deployment_diff();
             let environment_setup =
                 include_environment_setup.then(crate::model::deploy::EnvironmentSetupPlan::default);
@@ -7768,6 +7771,7 @@ fn arb_deploy_plan_result() -> OutputDocumentStrategy {
                     tool_publications: &Default::default(),
                     environment_setup: environment_setup.as_ref(),
                     upload_sizes: &upload_sizes,
+                    deployment_version: deployment_version.as_deref(),
                 },
                 MaskingConfig::hide_secrets(),
             )

@@ -2171,6 +2171,8 @@ pub struct DeployPlanView<'a> {
     pub tool_publications: &'a ToolPublicationPlan,
     pub environment_setup: Option<&'a EnvironmentSetupPlan>,
     pub upload_sizes: &'a UploadSizes,
+    /// The version that the manifest's version source resolves to, if the manifest has one.
+    pub deployment_version: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -2180,6 +2182,7 @@ struct DeployPlanFields<'a> {
     tool_publications: &'a ToolPublicationPlan,
     environment_setup: Option<&'a EnvironmentSetupDisplay>,
     upload_sizes: &'a UploadSizes,
+    deployment_version: Option<&'a str>,
 }
 
 impl Serialize for DeployPlanView<'_> {
@@ -2198,6 +2201,7 @@ impl Serialize for DeployPlanView<'_> {
             tool_publications: self.tool_publications,
             environment_setup: self.environment_setup.map(|setup| &setup.display),
             upload_sizes: self.upload_sizes,
+            deployment_version: self.deployment_version,
         }
         .serialize(serializer)
     }
@@ -2285,6 +2289,7 @@ impl StructuredOutput for DeployPlanView<'_> {
             tool_publications: self.tool_publications,
             environment_setup: self.environment_setup.map(|setup| &setup.display),
             upload_sizes: self.upload_sizes,
+            deployment_version: self.deployment_version,
         }
         .serialize(serializer)
     }

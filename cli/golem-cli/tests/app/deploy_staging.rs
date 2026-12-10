@@ -1271,6 +1271,50 @@ async fn deploy_rejects_an_existing_version_before_it_changes_the_staging_area()
 
 #[test]
 #[timeout("10 minutes")]
+async fn plan_reports_the_version_resolved_from_a_git_tag() {
+    use serde_json::Value;
+
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+    deploy_app_with_api_deployments(&mut ctx, false).await;
+    // Without the API deployments, the plan has deployment changes, so it reports the version.
+    write_manifest(&ctx, r#"{ git: { tagPattern: "v*" } }"#, false, false);
+
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(ctx.cwd_path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "commit"]);
+    git(&["tag", "v2.0.0"]);
+
+    let plan = ctx.cli([cmd::DEPLOY, "--plan", flag::FORMAT, "json"]).await;
+    assert!(plan.success_or_dump());
+    let documents = plan.stdout_json::<Value>();
+    let plan = documents
+        .iter()
+        .find(|document| document["$type"] == "deploy.plan")
+        .unwrap();
+    assert_eq!(plan["deploymentVersion"], "v2.0.0");
+}
+
+#[test]
+#[timeout("10 minutes")]
 async fn stage_accepts_an_existing_version() {
     let mut ctx = TestContext::new();
     ctx.start_server().await;
