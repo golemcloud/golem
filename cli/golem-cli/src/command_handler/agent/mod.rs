@@ -1206,15 +1206,60 @@ impl AgentCommandHandler {
         })
     }
 
+    /// The environment, ID and display name of the agent whose recorded output a command reads.
+    /// The read needs only the view of the agent, so an agent ID, bare or with its type, is used
+    /// as `agent get` uses it, without the match that lists the agents of the type. The type of a
+    /// typed ID is checked against the agent's metadata, which the view of the agent shows.
+    async fn log_target(
+        &self,
+        agent_id: RawAgentId,
+    ) -> anyhow::Result<(EnvironmentId, AgentId, String)> {
+        let (environment, address) = self.resolve_agent_address(agent_id).await?;
+        if let Some((type_name, agent_id)) = parse_agent_id_address(&address) {
+            let type_name = match type_name {
+                None => None,
+                Some(name) => {
+                    let metadata = self
+                        .ctx
+                        .golem_clients()
+                        .await?
+                        .worker
+                        .get_worker_metadata(&environment.environment_id.0, &agent_id.0, None)
+                        .await
+                        .map_service_error()?;
+                    if metadata
+                        .agent_type_name
+                        .as_ref()
+                        .is_none_or(|actual| actual.0 != name)
+                    {
+                        bail!("Agent ID {agent_id} does not belong to the specified agent type");
+                    }
+                    metadata.agent_type_name
+                }
+            };
+            return Ok((
+                environment.environment_id,
+                agent_id,
+                agent_id_display(type_name.as_ref(), &agent_id),
+            ));
+        }
+        let matched = self
+            .match_agent_id_in_environment(environment, address)
+            .await?;
+        Ok((
+            matched.environment.environment_id,
+            self.agent_id_of(&matched).await?,
+            matched.display_name(),
+        ))
+    }
+
     /// The agent's recorded output, page by page, as one `agent.log` document per entry.
     async fn cmd_log(&self, agent_id: AgentIdArgs) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
-        let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
-        let agent_id = self.agent_id_of(&agent_id_match).await?;
-        let environment_id = agent_id_match.environment.environment_id;
+        let (environment_id, agent_id, agent_name) = self.log_target(agent_id.agent_id).await?;
 
         let structured = self.ctx.format().is_structured();
-        let mut text = AgentLogText::new(Some(agent_id_match.display_name()));
+        let mut text = AgentLogText::new(Some(agent_name));
         let mut cursor = Option::<OplogCursor>::None;
         let mut end = None;
         let mut had_entries = false;
@@ -1281,8 +1326,7 @@ impl AgentCommandHandler {
         cursor: Option<OplogCursor>,
     ) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
-        let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
-        let agent_id = self.agent_id_of(&agent_id_match).await?;
+        let (environment_id, agent_id, agent_name) = self.log_target(agent_id.agent_id).await?;
 
         let page = self
             .ctx
@@ -1290,7 +1334,7 @@ impl AgentCommandHandler {
             .await?
             .worker
             .get_agent_log(
-                &agent_id_match.environment.environment_id.0,
+                &environment_id.0,
                 &agent_id.0,
                 self.ctx.http_batch_size(),
                 cursor.as_ref(),
@@ -1306,7 +1350,7 @@ impl AgentCommandHandler {
                 .filter_map(AgentLogEntryView::from_page_entry)
                 .collect(),
             cursor: page.next.map(|cursor| cursor.to_string()),
-            agent_name: Some(agent_id_match.display_name()),
+            agent_name: Some(agent_name),
         })
     }
 
