@@ -35,7 +35,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -44,8 +45,13 @@ use tokio::sync::OwnedSemaphorePermit;
 /// relative to the capture directory, which holds `tree/` and `record.json`.
 pub(crate) trait RestoreFile: Send + Sync {
     /// Takes a slot of the reads of one file for one read, or gives `None` when every slot is
-    /// taken. The read holds the slot until its body ends or drops.
+    /// taken. The read holds the slot until its body ends or drops, or until its body waits
+    /// longer than [`Self::read_idle_timeout`] for its next read.
     fn try_read_slot(&self) -> Option<OwnedSemaphorePermit>;
+
+    /// How long the body of a read may wait for its next read. After this time without a read, the
+    /// body gives its directory and its slot back, and its next read gives `Busy`.
+    fn read_idle_timeout(&self) -> Duration;
 
     fn restore_file(
         &self,
@@ -106,6 +112,7 @@ pub(crate) async fn read_snapshot_file<Restore: RestoreFile + 'static>(
     validate_file_read_path(path)?;
     selection.validate()?;
     let slot = snapshot.try_read_slot().ok_or(FileReadError::Busy)?;
+    let idle_timeout = snapshot.read_idle_timeout();
     let relative = PathBuf::from(&path[1..]);
     let scratch = scratch.clone();
     tokio::spawn(async move {
@@ -114,7 +121,7 @@ pub(crate) async fn read_snapshot_file<Restore: RestoreFile + 'static>(
             ScratchDirectory::create(&scratch, slot, "make the directory of a snapshot read")
                 .await?;
         match find(&directory, &loader, environment_id, &*snapshot, &relative).await {
-            Ok(found) => respond(found, source, selection, directory).await,
+            Ok(found) => respond(found, source, selection, directory, idle_timeout).await,
             Err(failure) => {
                 directory.discard().await;
                 Err(failure)
@@ -125,12 +132,14 @@ pub(crate) async fn read_snapshot_file<Restore: RestoreFile + 'static>(
     .map_err(|error| storage("find the file of a snapshot read", error))?
 }
 
-/// The response of a read that found `found`. The body holds `hold` until it ends or drops.
+/// The response of a read that found `found`. The body holds `hold` until it ends or drops, or
+/// until it waits `idle_timeout` for its next read.
 async fn respond(
     found: Found,
     source: FileReadSource,
     selection: FileByteSelection,
     hold: ScratchDirectory,
+    idle_timeout: Duration,
 ) -> Result<FileReadResponse, SnapshotReadFailure> {
     let (file, modified) = match found {
         Found::Rejected(head) => {
@@ -167,7 +176,7 @@ async fn respond(
     Ok(FileReadResponse {
         head: FileReadHead::File(head),
         source,
-        body: body(file, offset, length, hold),
+        body: body(file, offset, length, hold, idle_timeout),
     })
 }
 
@@ -579,21 +588,36 @@ fn component_node(node: &SavedNode, name: &OsStr) -> Option<ComponentFileSystemN
     })
 }
 
-/// The body of a read of `length` bytes from `offset` of `file`. The body holds `hold` until it
-/// ends or drops.
+/// The body of a read of `length` bytes from `offset` of `file`. The body holds `file` and `hold`
+/// until it ends or drops. A client that stops to read does not poll the body, so a task of its own
+/// closes the file and ends the hold when the body waits `idle_timeout` for its next read. The next
+/// read of the body then gives `Busy`, because the read gave its slot to other reads.
 fn body(
     file: tokio::fs::File,
     offset: u64,
     length: u64,
     hold: ScratchDirectory,
+    idle_timeout: Duration,
 ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<Bytes, FileReadError>> + Send>> {
-    futures::stream::unfold(Some((file, offset, length, hold)), |state| async move {
-        let (mut file, offset, remaining, hold) = state?;
+    let lease = Arc::new(std::sync::Mutex::new(Lease {
+        file: Some(file),
+        hold: Some(hold),
+        read_at: tokio::time::Instant::now(),
+    }));
+    let expiry = AbortOnDrop(tokio::spawn(expire(Arc::downgrade(&lease), idle_timeout)));
+    let state = Some((offset, length, lease, expiry));
+    futures::stream::unfold(state, |state| async move {
+        let (offset, remaining, lease, expiry) = state?;
         if remaining == 0 {
-            drop(file);
-            hold.discard().await;
+            let hold = lease.lock().unwrap().end();
+            if let Some(hold) = hold {
+                hold.discard().await;
+            }
             return None;
         }
+        let Some(mut file) = Lease::take_file(&lease) else {
+            return Some((Err(FileReadError::Busy), None));
+        };
         let chunk = remaining.min(FILE_READ_CHUNK_SIZE as u64) as usize;
         let read = async {
             file.seek(std::io::SeekFrom::Start(offset)).await?;
@@ -603,10 +627,16 @@ fn body(
         }
         .await;
         match read {
-            Ok(bytes) => Some((
+            Ok(bytes) if Lease::return_file(&lease, file) => Some((
                 Ok(Bytes::from(bytes)),
-                Some((file, offset + chunk as u64, remaining - chunk as u64, hold)),
+                Some((
+                    offset + chunk as u64,
+                    remaining - chunk as u64,
+                    lease,
+                    expiry,
+                )),
             )),
+            Ok(_) => Some((Err(FileReadError::Busy), None)),
             Err(error) => Some((
                 Err(storage("read the file of a snapshot read", error)),
                 None,
@@ -614,6 +644,76 @@ fn body(
         }
     })
     .boxed()
+}
+
+/// The open file and the hold of the body of a read, and the time of its last read. A read takes
+/// the file out while it reads, so an expiry during the read leaves the file to the read.
+struct Lease {
+    file: Option<tokio::fs::File>,
+    hold: Option<ScratchDirectory>,
+    read_at: tokio::time::Instant,
+}
+
+impl Lease {
+    /// Takes the file for a read now, or gives `None` when the body already gave its hold back.
+    fn take_file(lease: &std::sync::Mutex<Self>) -> Option<tokio::fs::File> {
+        let mut lease = lease.lock().unwrap();
+        lease.read_at = tokio::time::Instant::now();
+        lease.hold.as_ref()?;
+        lease.file.take()
+    }
+
+    /// Gives the file back after a read. Gives `false`, and closes the file, when the body gave its
+    /// hold back during the read.
+    fn return_file(lease: &std::sync::Mutex<Self>, file: tokio::fs::File) -> bool {
+        let mut lease = lease.lock().unwrap();
+        lease.read_at = tokio::time::Instant::now();
+        if lease.hold.is_none() {
+            return false;
+        }
+        lease.file = Some(file);
+        true
+    }
+
+    /// Closes the file and gives the hold, if the body still has it.
+    fn end(&mut self) -> Option<ScratchDirectory> {
+        self.file = None;
+        self.hold.take()
+    }
+}
+
+/// Closes the file and ends the hold of `lease` when its body did not read for `idle_timeout`. The
+/// task holds the lease weakly, so a body that drops ends its hold at once.
+async fn expire(lease: Weak<std::sync::Mutex<Lease>>, idle_timeout: Duration) {
+    let mut deadline = tokio::time::Instant::now() + idle_timeout;
+    loop {
+        tokio::time::sleep_until(deadline).await;
+        let Some(lease) = lease.upgrade() else {
+            return;
+        };
+        let mut leased = lease.lock().unwrap();
+        deadline = leased.read_at + idle_timeout;
+        if deadline <= tokio::time::Instant::now() {
+            let hold = leased.end();
+            drop(leased);
+            if hold.is_some() {
+                tracing::info!(
+                    ?idle_timeout,
+                    "A snapshot read gave its slot back, because its client did not read"
+                );
+            }
+            return;
+        }
+    }
+}
+
+/// Aborts the task when the value drops.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// The directory of one read or listing, with its slot. A blocking task removes the directory and

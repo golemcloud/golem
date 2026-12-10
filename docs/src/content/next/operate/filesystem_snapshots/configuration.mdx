@@ -59,6 +59,7 @@ enabled = true
 repository_key = "<128 hex characters>"
 max_concurrent_uploads = 4
 max_concurrent_restores = 8
+snapshot_read_idle_timeout = "60s"
 storage_call_deadline = "60s"
 restore_reader_threads = 6
 save_threads = 2
@@ -92,6 +93,7 @@ The settings in the table belong directly to `[filesystem_snapshots]` and apply 
 | --- | --- | --- |
 | `max_concurrent_uploads` | `4` | Limits concurrent saves, deletes, copies, and listings on one executor. Also limits concurrent clean-ups. |
 | `max_concurrent_restores` | `8` | Limits concurrent restores. Starts wait for a free slot. Snapshot file reads have a separate pool of the same size and fail with `AGENT_FILE_READS_BUSY` when it is full. |
+| `snapshot_read_idle_timeout` | `60s` | Ends a snapshot file read whose client stops reading its body for this time. The read gives its slot back, and its body ends with `AGENT_FILE_READS_BUSY`. |
 | `storage_call_deadline` | `60s` | Deadline for one blob-storage call. Allowed range: `1s`–`112.5s`. Keep it above normal storage latency. |
 | `restore_reader_threads` | `6` | Reader threads per restore. |
 | `save_threads` | `2` | Threads per parallel stage of a save. |

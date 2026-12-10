@@ -30,6 +30,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 struct CaptureRestore {
     capture: tempfile::TempDir,
     slots: Arc<Semaphore>,
+    idle_timeout: Duration,
     /// The paths of the capture directory that the restores of one file wrote, in order.
     restored: std::sync::Mutex<Vec<PathBuf>>,
     /// The hold of the next restore of one file.
@@ -58,11 +59,21 @@ struct HeldRestore {
 
 impl CaptureRestore {
     fn new(files: &[(&str, &[u8])], record: &serde_json::Value, slots: usize) -> Arc<Self> {
+        Self::with_idle_timeout(files, record, slots, Duration::from_secs(60))
+    }
+
+    fn with_idle_timeout(
+        files: &[(&str, &[u8])],
+        record: &serde_json::Value,
+        slots: usize,
+        idle_timeout: Duration,
+    ) -> Arc<Self> {
         let capture = tempfile::tempdir().unwrap();
         write_capture_directory(capture.path(), files, record);
         Arc::new(Self {
             capture,
             slots: Arc::new(Semaphore::new(slots)),
+            idle_timeout,
             restored: std::sync::Mutex::default(),
             held: std::sync::Mutex::default(),
             listed: std::sync::Mutex::default(),
@@ -101,6 +112,10 @@ impl CaptureRestore {
 impl RestoreFile for CaptureRestore {
     fn try_read_slot(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.slots).try_acquire_owned().ok()
+    }
+
+    fn read_idle_timeout(&self) -> Duration {
+        self.idle_timeout
     }
 
     async fn restore_file(&self, path: &Path, into: &Path) -> Result<SavedEntry, anyhow::Error> {
@@ -217,6 +232,16 @@ fn entries(scratch: &HostDirectory) -> Vec<std::ffi::OsString> {
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect()
+}
+
+/// The number of open files of this process below `directory`, also of files that were removed.
+#[cfg(target_os = "linux")]
+fn open_files_below(directory: &Path) -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter(|target| target.starts_with(directory))
+        .count()
 }
 
 /// Reads `path` from the snapshot that `restore` gives.
@@ -488,6 +513,68 @@ fn a_read_whose_body_ends_gives_its_slot_back_before_the_end() {
         assert!(!ended_before_the_removal);
         assert_eq!(at_the_end, (None, 1, 0));
     });
+}
+
+#[test]
+async fn a_read_whose_client_stops_to_read_gives_its_slot_back_after_the_idle_timeout() {
+    let store = InitialFileStore::new().await;
+    let scratch = scratch_directory().await;
+    let chunk = golem_common::model::filesystem::FILE_READ_CHUNK_SIZE;
+    let saved = vec![7u8; 4 * chunk];
+    let restore = CaptureRestore::with_idle_timeout(
+        &[("a.txt", &saved)],
+        &record(&[], serde_json::json!([]), serde_json::json!([])),
+        1,
+        Duration::from_millis(500),
+    );
+
+    // A client that reads every 100 ms reads for longer than the timeout and keeps its slot.
+    let mut body = read(&store, &scratch, &restore, "/a.txt")
+        .await
+        .unwrap()
+        .body;
+    let mut read_on = Vec::new();
+    while let Some(next) = body.next().await {
+        read_on.extend_from_slice(&next.unwrap());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(read_on, saved);
+
+    // A client that stops to read gives its slot back to the next read.
+    let mut stalled = read(&store, &scratch, &restore, "/a.txt")
+        .await
+        .unwrap()
+        .body;
+    assert_eq!(stalled.next().await.unwrap().unwrap().len(), chunk);
+    let busy_at_once = read(&store, &scratch, &restore, "/a.txt").await.map(drop);
+    let mut next_read = read(&store, &scratch, &restore, "/a.txt").await;
+    for _ in 0..500 {
+        if !matches!(
+            next_read,
+            Err(SnapshotReadFailure::Read(FileReadError::Busy))
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        next_read = read(&store, &scratch, &restore, "/a.txt").await;
+    }
+    assert_eq!(
+        busy_at_once,
+        Err(SnapshotReadFailure::Read(FileReadError::Busy))
+    );
+    assert_eq!(content(next_read.unwrap()).await, Ok(saved));
+    // The stalled body, which the client still holds, keeps neither its directory nor its file
+    // open, so its disk space is free as well.
+    assert_eq!(entries(&scratch), Vec::<std::ffi::OsString>::new());
+    #[cfg(target_os = "linux")]
+    assert_eq!(open_files_below(scratch.path().as_path()), 0);
+
+    // The stalled body does not give the rest of the file: it ends with `Busy`.
+    assert_eq!(
+        stalled.next().await.map(|next| next.map(drop)),
+        Some(Err(FileReadError::Busy))
+    );
+    assert!(stalled.next().await.is_none());
 }
 
 #[test]

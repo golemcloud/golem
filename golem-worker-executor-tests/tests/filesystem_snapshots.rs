@@ -95,6 +95,7 @@ fn uploads(confirmation_wait: Duration) -> FilesystemSnapshotUploadConfig {
     FilesystemSnapshotUploadConfig::new(FilesystemSnapshotUploadValues {
         max_concurrent_uploads: 4,
         max_concurrent_restores: 4,
+        snapshot_read_idle_timeout: Duration::from_secs(60),
         confirmation_wait,
         store_check_limit: Duration::from_secs(5),
         capture_wait: Duration::from_secs(5),

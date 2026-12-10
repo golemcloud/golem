@@ -59,7 +59,9 @@ with the same modes and the same snapshot selection.
    filesystem snapshot, of an unloaded or failed agent (`without_start` in
    `grpc/filesystem.rs`), does not start the agent: it takes one of its own
    `max_concurrent_restores` read slots (`StoreRestore::try_read_slot`), holds it until its body
-   ends, and gives `FileReadError::Busy` (`AGENT_FILE_READS_BUSY`, HTTP 429) at once when every
+   ends or until its client stops reading for `snapshot_read_idle_timeout` (a timer task of the
+   body, `lifecycle/snapshot_read.rs::expire`, then gives the slot back and the body ends with
+   `Busy`), and gives `FileReadError::Busy` (`AGENT_FILE_READS_BUSY`, HTTP 429) at once when every
    slot is taken. A listing of such an agent selects the snapshot the same way and lists one
    saved directory with `FilesystemSnapshotStore::list_directory`
    (`lifecycle/snapshot_read.rs::list_snapshot_directory`). It adds the read-only files that the

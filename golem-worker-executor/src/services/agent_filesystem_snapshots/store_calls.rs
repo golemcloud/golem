@@ -381,6 +381,8 @@ pub(super) struct StoreCalls {
     /// The slots of the management reads of one file from a filesystem snapshot. A read holds
     /// its slot until its body ends or drops, and a read without a free slot does not wait.
     snapshot_reads: Arc<Semaphore>,
+    /// How long the body of a read from a filesystem snapshot waits for its client to read on.
+    snapshot_read_idle_timeout: Duration,
     registry: Arc<Registry>,
     /// The tasks of the calls, and of the discards that follow a call whose caller stopped.
     jobs: TaskTracker,
@@ -417,6 +419,7 @@ impl StoreCalls {
             uploads: Arc::new(Semaphore::new(settings.max_concurrent_uploads().get())),
             restores: Arc::new(Semaphore::new(settings.max_concurrent_restores().get())),
             snapshot_reads: Arc::new(Semaphore::new(settings.max_concurrent_restores().get())),
+            snapshot_read_idle_timeout: settings.snapshot_read_idle_timeout(),
             registry,
             jobs,
             shutdown,
@@ -846,6 +849,7 @@ impl StoreCalls {
             agent: agent.clone(),
             name: name.clone(),
             snapshot_reads: Arc::clone(&self.snapshot_reads),
+            snapshot_read_idle_timeout: self.snapshot_read_idle_timeout,
             slots: self.slots(&self.restores, shutdown(), None, Grant::Nothing),
             file_slots: self.slots(
                 &Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
@@ -990,6 +994,8 @@ pub(crate) struct StoreRestore {
     name: FilesystemSnapshotName,
     /// The slots of the reads of one file, as [`RestoreFile::try_read_slot`] takes them.
     snapshot_reads: Arc<Semaphore>,
+    /// [`RestoreFile::read_idle_timeout`].
+    snapshot_read_idle_timeout: Duration,
     /// The slots of the restores of the tree.
     slots: ServiceSlots,
     /// The slots of the restores of one file, which never run out and end at the shutdown.
@@ -1020,6 +1026,10 @@ pub(crate) fn restore_class(failure: &RestoreFailure) -> RestoreClass {
 impl RestoreFile for StoreRestore {
     fn try_read_slot(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.snapshot_reads).try_acquire_owned().ok()
+    }
+
+    fn read_idle_timeout(&self) -> Duration {
+        self.snapshot_read_idle_timeout
     }
 
     /// A call takes no slot of the restores, so it does not wait for the restores of starts.

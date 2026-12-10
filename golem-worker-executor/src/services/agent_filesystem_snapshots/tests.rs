@@ -856,6 +856,7 @@ fn values(max_uploads: usize, max_restores: usize) -> FilesystemSnapshotUploadVa
     FilesystemSnapshotUploadValues {
         max_concurrent_uploads: max_uploads,
         max_concurrent_restores: max_restores,
+        snapshot_read_idle_timeout: Duration::from_secs(60),
         confirmation_wait: Duration::from_secs(60),
         store_check_limit: Duration::from_secs(5),
         capture_wait: Duration::from_secs(5),
