@@ -26,6 +26,7 @@ use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use integration_tests::agents::agent_type_id;
+use integration_tests::registry::{env_path, share_permissions};
 use pretty_assertions::assert_eq;
 use reqwest::StatusCode;
 use test_r::{inherit_test_dep, test, timeout};
@@ -120,6 +121,38 @@ async fn complete(user: &User, environment: &str, promise: &PromiseId) -> anyhow
     send(user, reqwest::Method::POST, &path, Some(body)).await
 }
 
+/// A read of the oplog of an agent.
+#[derive(Clone, Copy, Debug)]
+enum OplogRead {
+    Page,
+    /// The entry at index 1.
+    Entry,
+    Search,
+}
+
+async fn read_oplog(
+    user: &User,
+    environment: Uuid,
+    agent_id: &AgentId,
+    read: OplogRead,
+) -> anyhow::Result<Received> {
+    let worker_service = user.deps.worker_service();
+    let oplog = format!(
+        "http://{}:{}/v1/runtime/envs/{environment}/agents/{agent_id}/oplog",
+        worker_service.http_host(),
+        worker_service.http_port(),
+    );
+    let client = reqwest::Client::new();
+    let request = match read {
+        OplogRead::Page => client.get(oplog).query(&[("count", "10")]),
+        OplogRead::Entry => client.get(format!("{oplog}/1")),
+        OplogRead::Search => client
+            .get(oplog)
+            .query(&[("count", "10"), ("query", "increment")]),
+    };
+    received(request.bearer_auth(user.token.secret()).send().await?).await
+}
+
 async fn received(response: reqwest::Response) -> anyhow::Result<Received> {
     let status = response.status();
     let mut headers = response
@@ -174,6 +207,87 @@ async fn a_denied_agent_id_gets_the_answer_of_an_unknown_agent_id(
         ..denied
     };
     assert_eq!(denied_with_the_unknown_id, unknown_to_owner);
+    Ok(())
+}
+
+/// A caller that may view an agent but not read its oplog cannot tell a missing agent from one
+/// whose oplog it may not read: a page read, an entry read and a search of either agent get the
+/// owner's answer for a missing agent.
+#[test]
+#[timeout("4m")]
+async fn an_oplog_read_without_oplog_read_gets_the_answer_of_an_unknown_agent_id(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let owner = deps.user().await?;
+    let (_, env) = owner.app_and_env().await?;
+    let component = owner
+        .component(&env.id, "it_agent_counters_release")
+        .name("it:agent-counters")
+        .store()
+        .await?;
+    let environment = component.environment_id.0;
+    let counter_type = agent_type_id(&owner, &component, &AgentTypeName("Counter".into())).await?;
+    let key = agent_key!("Counter", "oplog-guarded");
+    let existing = owner
+        .start_agent(&component.id, key.clone())
+        .await?
+        .agent_id;
+    owner
+        .invoke_and_await_agent(&component, &key, "increment", data_value!())
+        .await?;
+    let unknown = AgentId::random(counter_type);
+
+    let viewer = deps.user().await?;
+    let prefix = env_path(&owner, &env);
+    let email = viewer.account_email.as_str();
+    share_permissions(
+        &owner,
+        &viewer,
+        "agent-view-without-oplog-read",
+        vec![
+            format!("environment({prefix}) @ {email} : view :"),
+            format!("component({prefix}/*) @ {email} : view : *"),
+            format!("agent({prefix}/*/*) @ {email} : view : *"),
+        ],
+    )
+    .await?;
+    assert_eq!(
+        get_agent(&viewer, environment, &existing).await?.status,
+        StatusCode::OK,
+        "the viewer may view the existing agent"
+    );
+
+    for read in [OplogRead::Page, OplogRead::Entry, OplogRead::Search] {
+        assert_eq!(
+            read_oplog(&owner, environment, &existing, read)
+                .await?
+                .status,
+            StatusCode::OK,
+            "the owner reads the oplog of the existing agent: {read:?}"
+        );
+        let unknown_to_owner = read_oplog(&owner, environment, &unknown, read).await?;
+        let unknown_to_viewer = read_oplog(&viewer, environment, &unknown, read).await?;
+        let denied = read_oplog(&viewer, environment, &existing, read).await?;
+
+        // The owner's read of a missing agent is not found as an agent.
+        assert_eq!(unknown_to_owner.status, StatusCode::NOT_FOUND, "{read:?}");
+        assert!(
+            unknown_to_owner.body.contains(error_code::AGENT_NOT_FOUND),
+            "{read:?}: {}",
+            unknown_to_owner.body
+        );
+
+        // The viewer gets the same answer for the missing agent, and for the existing agent
+        // differs from it only in the ID that the request named.
+        assert_eq!(unknown_to_viewer, unknown_to_owner, "{read:?}");
+        let denied_with_the_unknown_id = Received {
+            body: denied
+                .body
+                .replace(&existing.to_string(), &unknown.to_string()),
+            ..denied
+        };
+        assert_eq!(denied_with_the_unknown_id, unknown_to_owner, "{read:?}");
+    }
     Ok(())
 }
 
