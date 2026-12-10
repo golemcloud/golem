@@ -63,6 +63,15 @@ pub trait HttpSendAccess<Ctx: WorkerCtx, U: Send + 'static>:
         body: UnsyncBoxBody<Bytes, ErrorCode>,
     ) -> Result<Self::Request, WorkerExecutorError>;
 
+    /// Rebuilds a recorded request for a recovery resend, owned by the host.
+    fn rebuilt_transport_request(
+        &self,
+        head: &SerializableP3HttpClientSend,
+        injected_headers: &[(String, String)],
+        extra_headers: &[(String, String)],
+        body: UnsyncBoxBody<Bytes, ErrorCode>,
+    ) -> HttpResult<TransportHttpRequest>;
+
     fn apply_headers(
         &self,
         request: &mut Self::Request,
@@ -213,6 +222,24 @@ impl<Ctx: WorkerCtx, U: Send + 'static> HttpSendAccess<Ctx, U> for Accessor<U, D
                     .push(request.into_wasi())
                     .map_err(|error| WorkerExecutorError::runtime(error.to_string()))
             })
+    }
+
+    fn rebuilt_transport_request(
+        &self,
+        head: &SerializableP3HttpClientSend,
+        injected_headers: &[(String, String)],
+        extra_headers: &[(String, String)],
+        body: UnsyncBoxBody<Bytes, ErrorCode>,
+    ) -> HttpResult<TransportHttpRequest> {
+        self.with(|mut access| {
+            rebuilt_transport_request(
+                wasi_http_view::<Ctx, U>(access.data_mut()),
+                head,
+                injected_headers,
+                extra_headers,
+                body,
+            )
+        })
     }
 
     fn apply_headers(

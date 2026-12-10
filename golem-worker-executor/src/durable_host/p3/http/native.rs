@@ -242,6 +242,18 @@ impl<Ctx: WorkerCtx> HttpSendAccess<Ctx, Ctx> for NativeToolContext<Ctx> {
             .map_err(WorkerExecutorError::runtime)
     }
 
+    fn rebuilt_transport_request(
+        &self,
+        head: &SerializableP3HttpClientSend,
+        injected: &[(String, String)],
+        extra: &[(String, String)],
+        body: UnsyncBoxBody<Bytes, ErrorCode>,
+    ) -> HttpResult<TransportHttpRequest> {
+        self.shared.with_ctx(|ctx| {
+            rebuilt_transport_request(ctx.as_wasi_http_view_p3(), head, injected, extra, body)
+        })
+    }
+
     fn apply_headers(
         &self,
         request: &mut Self::Request,

@@ -32,8 +32,8 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use http_body_util::BodyExt as _;
 use http_body_util::combinators::UnsyncBoxBody;
 use tracing::debug;
-use wasmtime_wasi_http::FieldMap;
 use wasmtime_wasi_http::p3::bindings::http::types::ErrorCode;
+use wasmtime_wasi_http::{FieldMap, WasiHttpCtxView};
 
 pub(crate) struct P3HttpSendRebuild {
     /// The request head. A replayed response does not carry the substitution metadata of its
@@ -246,6 +246,20 @@ pub(super) fn build_rebuilt_request(
     })
 }
 
+/// Rebuilds a recorded request as a host-owned transport request. A recovery resend never
+/// becomes a guest resource, so it does not need a slot in the guest's resource table.
+pub fn rebuilt_transport_request(
+    view: WasiHttpCtxView<'_>,
+    request: &SerializableP3HttpClientSend,
+    injected_headers: &[(String, String)],
+    extra_headers: &[(String, String)],
+    body: UnsyncBoxBody<Bytes, ErrorCode>,
+) -> super::HttpResult<super::TransportHttpRequest> {
+    build_rebuilt_request(view.hooks, request, injected_headers, extra_headers, body)
+        .map_err(|message| ErrorCode::InternalError(Some(message)))?
+        .into_http(view.hooks, view.ctx.field_size_limit)
+}
+
 pub(super) fn deserialize_http_method(
     method: &SerializableHttpMethod,
 ) -> Result<http::Method, String> {
@@ -406,22 +420,14 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
         }
     };
 
-    let request =
-        match accessor.rebuild_request(&head, &rebuild.injected_headers, extra_headers, body) {
-            Ok(request) => request,
-            Err(error) => {
-                return ResendOutcome::Failed(ErrorCode::InternalError(Some(error.to_string())));
-            }
-        };
-
     let pool = accessor.with(|mut access| {
         durable_worker_ctx::<Ctx, U>(access.data_mut())
             .http_hooks
             .connection_pool
             .clone()
     });
-    let (_, transmission) = tokio::sync::oneshot::channel();
-    let converted = accessor.convert_request(request, transmission).await;
+    let converted =
+        accessor.rebuilt_transport_request(&head, &rebuild.injected_headers, extra_headers, body);
     let (http_request, options) = match converted {
         Ok(converted) => converted,
         Err(error) => {
@@ -579,5 +585,48 @@ mod tests {
             options.between_bytes_timeout,
             Some(std::time::Duration::from_secs(2))
         );
+    }
+
+    /// A recovery resend builds a host-owned request, so it succeeds while the guest's resource
+    /// table is full and leaves the guest's resources in place.
+    #[test]
+    fn rebuilt_transport_request_needs_no_guest_table_slot() {
+        use super::super::test_support::TestHttpCtx;
+        use wasmtime_wasi_http::WasiHttpView;
+
+        let mut ctx = TestHttpCtx::default();
+        let guest_resource = ctx.table.push(17u32).unwrap();
+        ctx.table.set_max_capacity(1);
+        assert!(
+            ctx.table.push(18u32).is_err(),
+            "the guest table must be full"
+        );
+
+        let head = rebuild_head(
+            SerializableHttpMethod::Post,
+            HashMap::from([("x-test".to_string(), vec![b"guest".to_vec()])]),
+        );
+        let (request, _) = rebuilt_transport_request(
+            ctx.http(),
+            &head,
+            &[("idempotency-key".to_string(), "derived-key".to_string())],
+            &[("range".to_string(), "bytes=100-".to_string())],
+            Empty::<Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
+        .expect("the resend must not need a guest table slot");
+
+        assert_eq!(request.method(), http::Method::POST);
+        assert_eq!(
+            request.uri().to_string(),
+            "http://localhost:1234/stream?x=1"
+        );
+        let headers = request.headers();
+        assert_eq!(headers.get("x-test").unwrap(), "guest");
+        assert_eq!(headers.get("idempotency-key").unwrap(), "derived-key");
+        assert_eq!(headers.get("range").unwrap(), "bytes=100-");
+        assert_eq!(headers.get(http::header::HOST).unwrap(), "localhost:1234");
+        assert_eq!(*ctx.table.get(&guest_resource).unwrap(), 17);
     }
 }
