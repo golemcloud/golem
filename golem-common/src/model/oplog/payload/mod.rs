@@ -13,7 +13,9 @@
 // limitations under the License.
 
 pub mod denied;
+pub mod egress_auth;
 pub mod external_durable_stream;
+pub mod public_egress;
 pub mod tool_attachment;
 pub mod types;
 
@@ -39,8 +41,8 @@ use crate::model::oplog::payload::external_durable_stream::{
 };
 use crate::model::oplog::payload::types::{
     FileSystemError, ObjectMetadata, PermissionCardDeriveError, PermissionCardRevokeError,
-    SecretEgressError, SecretRevealAudit, SecretRevealError, SerializableDateTime,
-    SerializableDnsError, SerializableDnsRecord, SerializableDnsRecordType,
+    SecretEgressError, SecretRevealAudit, SecretRevealError, SecretSubstitution,
+    SerializableDateTime, SerializableDnsError, SerializableDnsRecord, SerializableDnsRecordType,
     SerializableFileLockError, SerializableFileStat, SerializableP3FileSystemError,
     SerializableP3IpSocketAddress, SerializableP3SocketErrorCode, SerializableP3UdpDatagram,
     SerializableP3UdpEndpoint, SerializablePermissionCardLiveness, SerializablePermissionError,
@@ -158,6 +160,7 @@ oplog_payload! {
             resource_id: String,
             options: DurableStreamReaderOptions,
             auth: Option<DurableStreamAuth>,
+            substitutions: Vec<SecretSubstitution>,
             checkpoint: DurableStreamCheckpoint,
             transport: DurableStreamTransport,
             content_type: Option<String>,
@@ -166,6 +169,7 @@ oplog_payload! {
             resource_id: String,
             options: DurableStreamWriterOptions,
             auth: Option<DurableStreamAuth>,
+            substitutions: Vec<SecretSubstitution>,
             payload: DurableStreamAppendPayload,
             sequence: u64,
             close: bool,
@@ -251,6 +255,7 @@ oplog_payload! {
             url: String,
             headers: Option<Vec<(String, String)>>,
             reconstruction_policy: SerializableWebsocketReconstructionPolicy,
+            substitutions: Vec<SecretSubstitution>,
         },
         WebsocketSend {
             message: SerializableWebsocketMessage,

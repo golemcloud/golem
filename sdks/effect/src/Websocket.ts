@@ -100,6 +100,7 @@ const WS_TAGS = new Set<WsClient.Error["tag"]>([
   "receive-failure",
   "protocol-error",
   "session-lost",
+  "egress-auth",
   "closed",
   "other",
 ])
@@ -199,6 +200,8 @@ const mapToSocketError = (
         return errorForCallSite(fallback, tagged.val)
       case "session-lost":
         return errorForCallSite(fallback === "open" ? "receive" : fallback, { _tag: "SessionLost" })
+      case "egress-auth":
+        return errorForCallSite(fallback, tagged)
       case "closed": {
         const info = tagged.val as { code?: number; reason?: string } | undefined
         return new Socket.SocketError({

@@ -5532,7 +5532,8 @@ pub async fn test_component_stage(deps: &Deps) {
     let component_name = "test-component";
     let component_id = new_repo_uuid();
 
-    deps.plugin_repo
+    let plugin = deps
+        .plugin_repo
         .create(PluginRecord {
             plugin_id: new_repo_uuid(),
             account_id: app.account_id,
@@ -5554,6 +5555,38 @@ pub async fn test_component_stage(deps: &Deps) {
         .await
         .unwrap()
         .unwrap();
+
+    assert_eq!(
+        deps.plugin_repo
+            .create(PluginRecord {
+                plugin_id: new_repo_uuid(),
+                description: "must not overwrite the existing plugin".into(),
+                ..plugin.clone()
+            })
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        deps.plugin_repo
+            .get_by_name_and_version(app.account_id, "a", "1.0.0")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin,
+        plugin
+    );
+
+    assert_eq!(
+        deps.plugin_repo
+            .create(PluginRecord {
+                name: "same-id-other-name".into(),
+                ..plugin.clone()
+            })
+            .await
+            .unwrap(),
+        None
+    );
 
     deps.plugin_repo
         .create(PluginRecord {

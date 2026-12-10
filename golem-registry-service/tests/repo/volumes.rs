@@ -166,7 +166,7 @@ pub(super) async fn volume_catalog_rest(db: DbConfig, history_db: TestDb) {
         )
         .await
         .unwrap();
-    assert_eq!(typed_secret.path.0, ["aws", "readerAB"]);
+    assert_eq!(typed_secret.path.0, ["aws", "reader-a-b"]);
     services
         .agent_secret_service
         .create(

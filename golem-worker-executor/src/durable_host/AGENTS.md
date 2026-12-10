@@ -176,6 +176,16 @@ recovered Store keeps the locks its history holds and a live waiter waits for th
 records nothing: it has no result, and the guest releases at the same points in every run. A
 Store that holds a file lock is not at a snapshot boundary (`SnapshotBoundaryBlocker::HeldFileLock`).
 
+## RDBMS concurrency
+
+The `golem:rdbms` async accessor imports use the shared durable async helpers (`rdbms/access.rs`, `rdbms/ops.rs`). Pool calls on one connection handle may overlap; overlapping operations have no issue-order guarantee. Resource identity checks still apply. Use the adapters' existing transaction connection and cursor locks, not a host FIFO, active-operation counter or child-`End` drain.
+
+Select the transaction closer before the first await. That sticky selection gives one commit, rollback or drop operation ownership of the protocol; refuse duplicate terminals with a typed error after a closer is selected. SQLx stops admitting application statements under its existing connection lock during precommit or pre-rollback preparation. Native finalization remains permitted, but application statements after closure do not. A transaction terminal may precede the `End` of a child statement whose database work already finished; replay resolves each call by its `Start`, not by cross-operation terminal order.
+
+Retain the selected closer's replay resolution, native finalization and accepted terminal recording in the context-owned resource entry. Trapped-Store cleanup resumes those continuations rather than repeating a native commit or an accepted `End`. Release retained result-stream entries before awaiting transaction cleanup, because a partial SQLx cursor can hold the connection mutex that finalization needs.
+
+Native SQLx transaction cursors retain the physical connection until exhaustion or drop; preserve their cursor mutex and `OnceCell`. On Ignite, another statement can run between stream reads. Dispatched database work remains Store-owned through its `End` even if the guest discards the future. Before dispatch, use the shared helpers' cancellation policy. Do not promise that cancellation withdraws driver-blocked SQL after dispatch, or that another operation persists its cancellation before an effect. Resource-loss handling and transaction protocol/status recovery remain unchanged.
+
 ## Durable streams
 
 - The producer's oplog (`StreamRegistered`/`StreamItems`/`StreamTerminal`) and the

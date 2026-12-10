@@ -37,6 +37,7 @@ use golem_common::model::card::SecretVerb;
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::oplog::DurableFunctionType;
 use golem_common::model::oplog::host_functions::GolemSecretsReveal;
+use golem_common::model::oplog::payload::egress_auth::EgressAuthKind;
 use golem_common::model::oplog::payload::types::{
     SecretRevealAudit, SecretRevealError, SerializableDateTime,
 };
@@ -53,6 +54,34 @@ use golem_service_base::model::agent_secret::AgentSecret;
 use wasmtime::component::{Accessor, Resource};
 
 use crate::durable_host::schema_value_stream::CoreTypesHost;
+
+impl From<EgressAuthKind> for secret_types::EgressAuthKind {
+    fn from(kind: EgressAuthKind) -> Self {
+        match kind {
+            EgressAuthKind::Destination => Self::Destination,
+            EgressAuthKind::Hold => Self::Hold,
+            EgressAuthKind::Network => Self::Network,
+            EgressAuthKind::DeletedRevision => Self::DeletedRevision,
+            EgressAuthKind::ConsentPending => Self::ConsentPending,
+            EgressAuthKind::BodyTooLarge => Self::BodyTooLarge,
+            EgressAuthKind::TokenEndpoint => Self::TokenEndpoint,
+        }
+    }
+}
+
+impl From<secret_types::EgressAuthKind> for EgressAuthKind {
+    fn from(kind: secret_types::EgressAuthKind) -> Self {
+        match kind {
+            secret_types::EgressAuthKind::Destination => Self::Destination,
+            secret_types::EgressAuthKind::Hold => Self::Hold,
+            secret_types::EgressAuthKind::Network => Self::Network,
+            secret_types::EgressAuthKind::DeletedRevision => Self::DeletedRevision,
+            secret_types::EgressAuthKind::ConsentPending => Self::ConsentPending,
+            secret_types::EgressAuthKind::BodyTooLarge => Self::BodyTooLarge,
+            secret_types::EgressAuthKind::TokenEndpoint => Self::TokenEndpoint,
+        }
+    }
+}
 
 pub(super) fn secret_entry<'a, Ctx: WorkerCtx>(
     ctx: &'a mut DurableWorkerCtx<Ctx>,

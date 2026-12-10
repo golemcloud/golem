@@ -57,7 +57,8 @@ pub trait HttpSendAccess<Ctx: WorkerCtx, U: Send + 'static>:
 
     fn rebuild_request(
         &self,
-        rebuild: &P3HttpSendRebuild,
+        head: &SerializableP3HttpClientSend,
+        injected_headers: &[(String, String)],
         extra_headers: &[(String, String)],
         body: UnsyncBoxBody<Bytes, ErrorCode>,
     ) -> Result<Self::Request, WorkerExecutorError>;
@@ -197,15 +198,17 @@ impl<Ctx: WorkerCtx, U: Send + 'static> HttpSendAccess<Ctx, U> for Accessor<U, D
 
     fn rebuild_request(
         &self,
-        rebuild: &P3HttpSendRebuild,
+        head: &SerializableP3HttpClientSend,
+        injected_headers: &[(String, String)],
         extra_headers: &[(String, String)],
         body: UnsyncBoxBody<Bytes, ErrorCode>,
     ) -> Result<Self::Request, WorkerExecutorError> {
         self.with_getter::<WasiHttp>(wasi_http_view::<Ctx, U>)
             .with(|mut access| {
                 let view = access.get();
-                let request = build_rebuilt_request(view.hooks, rebuild, extra_headers, body)
-                    .map_err(WorkerExecutorError::runtime)?;
+                let request =
+                    build_rebuilt_request(view.hooks, head, injected_headers, extra_headers, body)
+                        .map_err(WorkerExecutorError::runtime)?;
                 view.table
                     .push(request.into_wasi())
                     .map_err(|error| WorkerExecutorError::runtime(error.to_string()))

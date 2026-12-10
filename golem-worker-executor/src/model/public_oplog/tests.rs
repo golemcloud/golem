@@ -2476,6 +2476,22 @@ async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() 
 /// them through the WIT representation used by the in-component oplog API.
 #[test]
 async fn p3_payloads_render_through_public_oplog_api_and_wit() {
+    use golem_common::model::oplog::payload::external_durable_stream::{
+        DurableStreamAppendPayload, DurableStreamCheckpoint, DurableStreamError,
+        DurableStreamErrorKind, DurableStreamMode, DurableStreamReaderOptions,
+        DurableStreamTransport, DurableStreamWriterOptions,
+    };
+    use golem_common::model::oplog::payload::types::{
+        SecretSubstitution, SecretSubstitutionAuth, SecretSubstitutionLocation,
+        SerializableWebsocketError, SerializableWebsocketReconstructionPolicy,
+    };
+    use golem_common::model::oplog::{
+        HostRequestDurableStreamAppend, HostRequestDurableStreamRead, HostRequestWebsocketConnect,
+        HostResponseDurableStreamAppend, HostResponseDurableStreamRead,
+        HostResponseWebsocketConnectResponse, ReplayDivergence, ReplayHostCall, ReplayStep,
+    };
+    use golem_common::schema::schema_value::SecretOwner;
+
     let indexed_storage = Arc::new(InMemoryIndexedStorage::new());
     let blob_storage = Arc::new(InMemoryBlobStorage::new());
     let oplog_service = Arc::new(
@@ -2508,7 +2524,99 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
         .await
         .unwrap();
 
+    let substitutions = vec![
+        SecretSubstitution {
+            environment_id,
+            owner: SecretOwner::Environment,
+            secret_id: Uuid::from_u128(33),
+            path: vec!["stripe".into()],
+            revision: 3_u64.try_into().unwrap(),
+            location: SecretSubstitutionLocation::Header("authorization".into()),
+            auth: Some(SecretSubstitutionAuth::OAuthClientCredentials),
+            deployment_revision: Some(12_u64.try_into().unwrap()),
+        },
+        SecretSubstitution {
+            environment_id,
+            owner: SecretOwner::Tool {
+                tool_name: "not-public".into(),
+            },
+            secret_id: Uuid::from_u128(77),
+            path: vec!["github".into(), "u1".into()],
+            revision: 7_u64.try_into().unwrap(),
+            location: SecretSubstitutionLocation::Query,
+            auth: None,
+            deployment_revision: None,
+        },
+    ];
     let cases: Vec<(HostFunctionName, HostRequest, HostResponse)> = vec![
+        (
+            HostFunctionName::WebsocketClientConnect,
+            HostRequestWebsocketConnect {
+                url: "wss://example.com/socket".into(),
+                headers: Some(vec![("x-context".into(), "socket".into())]),
+                reconstruction_policy:
+                    SerializableWebsocketReconstructionPolicy::ReconnectAutomatically,
+                substitutions: substitutions.clone(),
+            }
+            .into(),
+            HostResponseWebsocketConnectResponse {
+                result: Err(SerializableWebsocketError::SessionLost),
+            }
+            .into(),
+        ),
+        (
+            HostFunctionName::GolemAgentDurableStreamReaderRead,
+            HostRequestDurableStreamRead {
+                resource_id: "reader".into(),
+                options: DurableStreamReaderOptions {
+                    url: "https://example.com/read".into(),
+                    mode: DurableStreamMode::Json,
+                    timeout_ms: 91,
+                },
+                auth: None,
+                substitutions: substitutions.clone(),
+                checkpoint: DurableStreamCheckpoint {
+                    offset: "17".into(),
+                    cursor: Some("cursor".into()),
+                },
+                transport: DurableStreamTransport::Sse,
+                content_type: None,
+            }
+            .into(),
+            HostResponseDurableStreamRead {
+                result: Err(DurableStreamError::new(
+                    DurableStreamErrorKind::Fenced,
+                    "read-failed",
+                )),
+            }
+            .into(),
+        ),
+        (
+            HostFunctionName::GolemAgentDurableStreamWriterAppend,
+            HostRequestDurableStreamAppend {
+                resource_id: "writer".into(),
+                options: DurableStreamWriterOptions {
+                    url: "https://example.com/write".into(),
+                    producer_id: "producer".into(),
+                    producer_epoch: 19,
+                    timeout_ms: 92,
+                    content_type: "application/json".into(),
+                },
+                auth: None,
+                substitutions: substitutions.clone(),
+                payload: DurableStreamAppendPayload::Json(vec!["1".into()]),
+                sequence: 31,
+                close: true,
+            }
+            .into(),
+            HostResponseDurableStreamAppend {
+                result: Err(DurableStreamError::new(
+                    DurableStreamErrorKind::Fenced,
+                    "append-failed",
+                )),
+            }
+            .into(),
+        ),
         (
             HostFunctionName::P3HttpClientSend,
             HostRequestP3HttpClientSend {
@@ -2518,6 +2626,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
                     authority: Some("example.com".to_string()),
                     path_with_query: Some("/things?q=1".to_string()),
                     headers: header_map("content-type", b"application/json"),
+                    substitutions: substitutions.clone(),
                     options: Some(SerializableP3HttpRequestOptions {
                         connect_timeout_nanos: Some(1_000_000_000),
                         first_byte_timeout_nanos: None,
@@ -2547,6 +2656,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
                     path_with_query: None,
                     headers: HashMap::new(),
                     options: None,
+                    substitutions: Vec::new(),
                 },
             }
             .into(),
@@ -2655,10 +2765,50 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
 
     let mut expected_starts: BTreeMap<OplogIndex, (String, TypedSchemaValue)> = BTreeMap::new();
     let mut expected_ends: BTreeMap<OplogIndex, TypedSchemaValue> = BTreeMap::new();
+    let mut expected_egress = BTreeMap::new();
 
     for (function_name, request, response) in cases {
         let expected_name = function_name.to_string();
-        let expected_request = request.clone().into_typed_schema_value().unwrap();
+        let expected_request =
+            golem_common::model::oplog::payload::public_egress::host_request_to_public_value(
+                request.clone(),
+            )
+            .unwrap();
+        let egress = matches!(
+            function_name,
+            HostFunctionName::P3HttpClientSend
+                | HostFunctionName::WebsocketClientConnect
+                | HostFunctionName::GolemAgentDurableStreamReaderRead
+                | HostFunctionName::GolemAgentDurableStreamWriterAppend
+        );
+        let expected_value = egress.then(|| {
+            let mut value = request
+                .clone()
+                .into_typed_schema_value()
+                .unwrap()
+                .value()
+                .clone();
+            let SchemaValue::Record { fields } = &mut value else {
+                panic!("expected raw record")
+            };
+            let field = if function_name == HostFunctionName::P3HttpClientSend {
+                let SchemaValue::Record { fields } = &mut fields[0] else {
+                    panic!("expected nested HTTP request")
+                };
+                &mut fields[6]
+            } else {
+                &mut fields[3]
+            };
+            if matches!(field, SchemaValue::List { elements } if !elements.is_empty()) {
+                *field = SchemaValue::List {
+                    elements: vec![
+                        SchemaValue::String("‹secret stripe r3›".into()),
+                        SchemaValue::String("‹secret github.u1 r7›".into()),
+                    ],
+                };
+            }
+            value
+        });
         let expected_response = response.clone().into_typed_schema_value().unwrap();
         let (start_idx, end_idx) = oplog
             .add_completed_host_call(
@@ -2673,6 +2823,9 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
             .unwrap();
         expected_starts.insert(start_idx, (expected_name, expected_request));
         expected_ends.insert(end_idx, expected_response);
+        if let Some(value) = expected_value {
+            expected_egress.insert(start_idx, value);
+        }
     }
 
     // Generic entity calls already carry a self-contained typed terminal. The public oplog must
@@ -2828,6 +2981,10 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
         .unwrap();
 
     let components: Arc<dyn ComponentService> = Arc::new(PanicComponentService);
+    let check_egress = |actual: &TypedSchemaValue, expected: &SchemaValue| {
+        assert_eq!(actual.value(), expected);
+        assert!(!format!("{:?}", actual.graph()).contains("SecretSubstitution"));
+    };
 
     let mut seen_starts = 0;
     let mut seen_ends = 0;
@@ -2858,6 +3015,34 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
                     .unwrap_or_else(|| panic!("unexpected Start entry at {index}"));
                 assert_eq!(&params.function_name, expected_name);
                 assert_eq!(params.request.as_ref(), Some(expected_request));
+                if let Some(expected) = expected_egress.get(&index) {
+                    check_egress(params.request.as_ref().unwrap(), expected);
+                    let divergence = with_expected_request(
+                        Box::new(ReplayDivergence {
+                            oplog_index: index,
+                            expected: ReplayStep::HostCall(ReplayHostCall {
+                                function_name: params.function_name.clone(),
+                                durable_function_type: DurableFunctionType::WriteRemote.into(),
+                                parent_start_index: None,
+                                invocation_id: None,
+                                observational_owner: None,
+                                carries_request: true,
+                                request: None,
+                            }),
+                            actual: ReplayStep::described("different call"),
+                            mismatched: Vec::new(),
+                            replay_start: None,
+                        }),
+                        &(oplog_service.clone() as Arc<dyn OplogService>),
+                        &owned_agent_id,
+                        AgentMode::Durable,
+                    )
+                    .await;
+                    let ReplayStep::HostCall(call) = divergence.expected else {
+                        panic!("expected host call")
+                    };
+                    check_egress(call.request.as_deref().unwrap(), expected);
+                }
                 seen_starts += 1;
             }
             PublicOplogEntry::End(params) => {
@@ -2896,8 +3081,17 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
         // oplog API (oplog processors / golem-api)
         let wit_entry: Result<crate::preview2::golem_api_1_x::oplog::PublicOplogEntry, String> =
             public_entry.try_into();
-        wit_entry
+        let wit_entry = wit_entry
             .unwrap_or_else(|err| panic!("WIT conversion of oplog entry {index} failed: {err}"));
+        if let Some(expected) = expected_egress.get(&index) {
+            let crate::preview2::golem_api_1_x::oplog::PublicOplogEntry::Start(params) = wit_entry
+            else {
+                panic!("expected WIT Start entry")
+            };
+            let decoded =
+                golem_schema::schema::wit::decode_typed(&params.request.unwrap()).unwrap();
+            check_egress(&decoded, expected);
+        }
     }
 
     assert_eq!(seen_starts, expected_starts.len());

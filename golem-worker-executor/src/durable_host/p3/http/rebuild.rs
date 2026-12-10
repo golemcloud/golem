@@ -18,11 +18,12 @@ use super::request_body::{
     RequestBodyRecovery, recorded_request_body_replay, scan_recorded_request_body_frames,
 };
 use super::send::HttpSendAccess;
-use crate::durable_host::concurrent::DurableAccess;
+use crate::durable_host::concurrent::{Cancellable, DurableAccess, DurableCallSession};
 use crate::durable_host::p3::{DurableP3, durable_worker_ctx, wasi_http_view};
 use crate::workerctx::WorkerCtx;
 use bytes::Bytes;
 use golem_common::model::oplog::OplogIndex;
+use golem_common::model::oplog::host_functions::P3HttpClientSend;
 use golem_common::model::oplog::payload::types::{
     SerializableHttpMethod, SerializableP3HttpClientSend, SerializableP3HttpScheme,
 };
@@ -35,6 +36,8 @@ use wasmtime_wasi_http::FieldMap;
 use wasmtime_wasi_http::p3::bindings::http::types::ErrorCode;
 
 pub(crate) struct P3HttpSendRebuild {
+    /// The request head. A replayed response does not carry the substitution metadata of its
+    /// claimed `Start`; a resend after a restart loads it from that `Start`.
     pub(super) request: SerializableP3HttpClientSend,
     pub(super) injected_headers: Vec<(String, String)>,
     /// The recorded response status, used only to log divergence of the fresh
@@ -171,19 +174,18 @@ pub(super) fn recorded_request_body_replayability<Ctx: WorkerCtx, U: 'static>(
 /// or the recorded body streamed from the oplog).
 pub(super) fn build_rebuilt_request(
     hooks: &mut dyn wasmtime_wasi_http::WasiHttpHooks,
-    rebuild: &P3HttpSendRebuild,
+    request: &SerializableP3HttpClientSend,
+    injected_headers: &[(String, String)],
     extra_headers: &[(String, String)],
     body: UnsyncBoxBody<Bytes, ErrorCode>,
 ) -> Result<super::OwnedHttpRequest, String> {
-    let method = deserialize_http_method(&rebuild.request.method)?;
-    let scheme = rebuild
-        .request
+    let method = deserialize_http_method(&request.method)?;
+    let scheme = request
         .scheme
         .as_ref()
         .map(deserialize_uri_scheme)
         .transpose()?;
-    let authority = rebuild
-        .request
+    let authority = request
         .authority
         .as_deref()
         .map(|authority| {
@@ -191,8 +193,7 @@ pub(super) fn build_rebuilt_request(
                 .map_err(|err| format!("invalid recorded request authority {authority}: {err}"))
         })
         .transpose()?;
-    let path_with_query = rebuild
-        .request
+    let path_with_query = request
         .path_with_query
         .as_deref()
         .map(|path| {
@@ -202,7 +203,7 @@ pub(super) fn build_rebuilt_request(
         .transpose()?;
 
     let mut headers = HeaderMap::new();
-    for (name, values) in &rebuild.request.headers {
+    for (name, values) in &request.headers {
         let name = HeaderName::try_from(name.as_str())
             .map_err(|err| format!("invalid recorded request header name {name}: {err}"))?;
         for value in values {
@@ -211,7 +212,7 @@ pub(super) fn build_rebuilt_request(
             headers.append(name.clone(), value);
         }
     }
-    for (name, value) in rebuild.injected_headers.iter().chain(extra_headers) {
+    for (name, value) in injected_headers.iter().chain(extra_headers) {
         let name = HeaderName::try_from(name.as_str())
             .map_err(|err| format!("invalid injected header name {name}: {err}"))?;
         let value = HeaderValue::try_from(value.as_str())
@@ -220,7 +221,7 @@ pub(super) fn build_rebuilt_request(
         headers.append(name, value);
     }
 
-    let options = rebuild.request.options.as_ref().map(|options| {
+    let options = request.options.as_ref().map(|options| {
         std::sync::Arc::new(wasmtime_wasi_http::RequestOptions {
             connect_timeout: options
                 .connect_timeout_nanos
@@ -329,6 +330,7 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
         .as_ref()
         .map(|body| body.recovery.clone())
         .unwrap_or_default();
+    let mut head = rebuild.request.clone();
     let body = if let Some(durable_body) = &rebuild.durable_body {
         // Same-session resend: drain the guest body to its terminal through
         // the live recorder (completing a recording whose terminal frame has
@@ -352,6 +354,19 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
         }
     } else {
         let send_start_index = rebuild.recorded_request_body;
+        // A replayed response does not read its claimed `Start` request: a completed send must
+        // replay even when that payload is unavailable. Only a resend needs the recorded
+        // substitution metadata, so it loads it here.
+        match DurableCallSession::<P3HttpClientSend, Cancellable>::recorded_request_at_access(
+            send_start_index,
+            accessor,
+            durable_worker_ctx::<Ctx, U>,
+        )
+        .await
+        {
+            Ok(recorded) => head.substitutions = recorded.request.substitutions,
+            Err(error) => return ResendOutcome::RecoveryRequired(error),
+        }
         let oplog = accessor.with(|mut access| {
             let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
             ctx.state.oplog.clone()
@@ -391,12 +406,13 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
         }
     };
 
-    let request = match accessor.rebuild_request(rebuild, extra_headers, body) {
-        Ok(request) => request,
-        Err(error) => {
-            return ResendOutcome::Failed(ErrorCode::InternalError(Some(error.to_string())));
-        }
-    };
+    let request =
+        match accessor.rebuild_request(&head, &rebuild.injected_headers, extra_headers, body) {
+            Ok(request) => request,
+            Err(error) => {
+                return ResendOutcome::Failed(ErrorCode::InternalError(Some(error.to_string())));
+            }
+        };
 
     let pool = accessor.with(|mut access| {
         durable_worker_ctx::<Ctx, U>(access.data_mut())
@@ -487,6 +503,7 @@ mod tests {
             path_with_query: Some("/stream?x=1".to_string()),
             headers,
             options: None,
+            substitutions: Vec::new(),
         }
     }
 
@@ -523,7 +540,8 @@ mod tests {
 
         let request = build_rebuilt_request(
             wasmtime_wasi_http::default_hooks(),
-            &rebuild,
+            &rebuild.request,
+            &rebuild.injected_headers,
             &[("range".to_string(), "bytes=100-".to_string())],
             Empty::<Bytes>::new()
                 .map_err(|never| match never {})

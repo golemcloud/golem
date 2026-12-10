@@ -63,11 +63,7 @@ async fn volume_catalog_cli_round_trip(_tracing: &Tracing) -> anyhow::Result<()>
         let user = create_registry_user(&admin, &base, "volume-user").await?;
         let (app, environment) = create_app_and_environment(&user, "volume-catalog").await?;
         let client = registry_client(&base, user.token.secret());
-        let paths = [
-            ("corpus-reader", "corpusReader"),
-            ("archive-r-a", "archiveRA"),
-        ];
-        for (path, stored_segment) in paths {
+        for path in ["corpusReader", "archiveRA"] {
             let created = client
                 .create_agent_secret(
                     &environment.id.0,
@@ -96,7 +92,7 @@ async fn volume_catalog_cli_round_trip(_tracing: &Tracing) -> anyhow::Result<()>
                     },
                 )
                 .await?;
-            assert_eq!(created.path.0, ["aws", stored_segment]);
+            assert_eq!(created.path.0, ["aws", path]);
         }
         Ok::<_, anyhow::Error>((user, app, environment, client))
     })

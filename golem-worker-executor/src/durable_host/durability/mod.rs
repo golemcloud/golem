@@ -27,6 +27,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 mod custom;
+pub use custom::custom_completion_delivery;
 mod errors;
 mod interrupt;
 mod invocation_id;

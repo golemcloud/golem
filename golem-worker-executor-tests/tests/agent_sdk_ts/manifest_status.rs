@@ -234,6 +234,9 @@ async fn start_chaos_post_server(fail_count: usize) -> ChaosPostServer {
                     let mut buf = [0u8; 8192];
                     let mut accumulated: Vec<u8> = Vec::new();
                     let mut requests_on_this_conn = 0usize;
+                    // Framing of the last request answered with 500, whose body the
+                    // server left unread at the front of `accumulated`.
+                    let mut undrained_body: Option<BodyFraming> = None;
 
                     loop {
                         // Read more bytes from the socket (or whatever's leftover from
@@ -245,10 +248,20 @@ async fn start_chaos_post_server(fail_count: usize) -> ChaosPostServer {
                         };
                         accumulated.extend_from_slice(&buf[..n]);
 
-                        // Find the end-of-headers marker.
-                        let header_end = match find_double_crlf(&accumulated) {
-                            Some(idx) => idx,
-                            None => continue, // need more bytes for full headers
+                        // The unread body of the previous request can arrive after its
+                        // 500 response; on its own it is not a request. Only bytes after
+                        // its end are a new request on this connection, which a server
+                        // that did not drain the body parses as garbage.
+                        if let Some(framing) = &undrained_body {
+                            match body_len(framing, &accumulated) {
+                                Some(len) if accumulated.len() > len => {}
+                                _ => continue,
+                            }
+                        }
+
+                        let head = match parse_request_head(&accumulated) {
+                            Ok(httparse::Status::Partial) => continue, // need more bytes for the full head
+                            head => head,
                         };
 
                         let attempt = counter_inner.fetch_add(1, Ordering::SeqCst) + 1;
@@ -260,13 +273,10 @@ async fn start_chaos_post_server(fail_count: usize) -> ChaosPostServer {
                             "chaos-post server: parsed request on this conn"
                         );
 
-                        // Validate the request-line begins with "POST " — if it
-                        // doesn't, this connection is poisoned (leftover body bytes
-                        // fed back into the parser), reply 400 like Node.js does.
-                        let valid_request =
-                            accumulated.starts_with(b"POST ") || accumulated.starts_with(b"GET ");
-
-                        if !valid_request {
+                        // A head that does not parse as an HTTP request means this
+                        // connection is poisoned (leftover body bytes fed back into the
+                        // parser); reply 400 like Node.js does.
+                        let Ok(httparse::Status::Complete((head_len, framing))) = head else {
                             let bad = bad_request_counter_inner.fetch_add(1, Ordering::SeqCst) + 1;
                             tracing::warn!(
                                 attempt,
@@ -281,7 +291,7 @@ async fn start_chaos_post_server(fail_count: usize) -> ChaosPostServer {
                                 )
                                 .await;
                             return;
-                        }
+                        };
 
                         if attempt <= fail_count {
                             tracing::info!(
@@ -305,16 +315,14 @@ async fn start_chaos_post_server(fail_count: usize) -> ChaosPostServer {
                             // Discard the consumed headers; *leave* the body bytes
                             // sitting in `accumulated` (that's the bug-trigger
                             // condition — the body was never drained).
-                            accumulated.drain(..header_end + 4);
+                            undrained_body = Some(framing);
+                            accumulated.drain(..head_len);
                             // Loop and wait for more bytes (the resend) on the same
                             // keep-alive connection.
                         } else {
                             tracing::info!(attempt, "chaos-post server: success path 200");
                             // Drain the request body before responding.
-                            let content_length =
-                                content_length(&accumulated[..header_end]).unwrap_or(0);
-                            let body_start = header_end + 4;
-                            while accumulated.len() < body_start + content_length {
+                            while body_len(&framing, &accumulated[head_len..]).is_none() {
                                 let n = match socket.read(&mut buf).await {
                                     Ok(0) => break,
                                     Ok(n) => n,
@@ -352,17 +360,66 @@ fn find_double_crlf(data: &[u8]) -> Option<usize> {
     data.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn content_length(headers_raw: &[u8]) -> Option<usize> {
-    let s = std::str::from_utf8(headers_raw).ok()?;
-    for line in s.split("\r\n") {
-        let lower = line.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("content-length:")
-            && let Ok(n) = rest.trim().parse::<usize>()
-        {
-            return Some(n);
+/// How the body of a request is delimited.
+enum BodyFraming {
+    Length(usize),
+    Chunked,
+}
+
+/// Parses the request head at the start of `data` into its length and the framing of the body
+/// after it. Bytes that are not an HTTP request head are an error.
+fn parse_request_head(data: &[u8]) -> httparse::Result<(usize, BodyFraming)> {
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut request = httparse::Request::new(&mut headers);
+    let httparse::Status::Complete(head_len) = request.parse(data)? else {
+        return Ok(httparse::Status::Partial);
+    };
+    let header = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|header| header.name.eq_ignore_ascii_case(name))
+            .map(|header| header.value)
+    };
+    let framing = if header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case(b"chunked"))
+    {
+        BodyFraming::Chunked
+    } else {
+        BodyFraming::Length(
+            header("content-length")
+                .and_then(|v| std::str::from_utf8(v).ok()?.trim().parse().ok())
+                .unwrap_or(0),
+        )
+    };
+    Ok(httparse::Status::Complete((head_len, framing)))
+}
+
+/// The length of the body at the start of `data`, or `None` while the body is incomplete.
+fn body_len(framing: &BodyFraming, data: &[u8]) -> Option<usize> {
+    if let BodyFraming::Length(len) = *framing {
+        return (data.len() >= len).then_some(len);
+    }
+    let mut pos = 0;
+    loop {
+        let httparse::Status::Complete((size_line_len, size)) =
+            httparse::parse_chunk_size(&data[pos..]).ok()?
+        else {
+            return None;
+        };
+        pos += size_line_len;
+        if size == 0 {
+            // The last chunk is followed by optional trailers and an empty line.
+            let mut trailers = [httparse::EMPTY_HEADER; 8];
+            return match httparse::parse_headers(&data[pos..], &mut trailers).ok()? {
+                httparse::Status::Complete((trailers_len, _)) => Some(pos + trailers_len),
+                httparse::Status::Partial => None,
+            };
+        }
+        pos += usize::try_from(size).ok()? + 2;
+        if data.len() < pos {
+            return None;
         }
     }
-    None
 }
 
 /// Reproducer for the "V2" manifest-only HTTP 5xx retry path when the

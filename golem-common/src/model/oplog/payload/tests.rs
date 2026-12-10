@@ -14,6 +14,62 @@
 
 use test_r::test;
 
+fn substitution_fixture() -> Vec<super::types::SecretSubstitution> {
+    use super::types::{SecretSubstitution, SecretSubstitutionAuth, SecretSubstitutionLocation};
+    use crate::schema::schema_value::SecretOwner;
+    use uuid::Uuid;
+
+    vec![
+        SecretSubstitution {
+            environment_id: Uuid::from_u128(11).into(),
+            owner: SecretOwner::Environment,
+            secret_id: Uuid::from_u128(31),
+            path: vec!["stripe".into()],
+            revision: 3_u64.try_into().unwrap(),
+            location: SecretSubstitutionLocation::Header("authorization".into()),
+            auth: Some(SecretSubstitutionAuth::OAuthClientCredentials),
+            deployment_revision: Some(12_u64.try_into().unwrap()),
+        },
+        SecretSubstitution {
+            environment_id: Uuid::from_u128(19).into(),
+            owner: SecretOwner::Tool {
+                tool_name: "checkout".into(),
+            },
+            secret_id: Uuid::from_u128(71),
+            path: vec!["github".into(), "u1".into()],
+            revision: 7_u64.try_into().unwrap(),
+            location: SecretSubstitutionLocation::Query,
+            auth: None,
+            deployment_revision: None,
+        },
+    ]
+}
+
+fn assert_public_substitutions(request: super::HostRequest) {
+    use crate::schema::SchemaValue;
+
+    let http = matches!(&request, super::HostRequest::P3HttpClientSend(_));
+    let public = super::public_egress::host_request_to_public_value(request).unwrap();
+    let field = |value: &SchemaValue, index: usize| match value {
+        SchemaValue::Record { fields } => fields.get(index).cloned().unwrap(),
+        _ => panic!("expected a request record, got {value:?}"),
+    };
+    let substitutions = if http {
+        field(&field(public.value(), 0), 6)
+    } else {
+        field(public.value(), 3)
+    };
+    assert_eq!(
+        substitutions,
+        SchemaValue::List {
+            elements: vec![
+                SchemaValue::String("‹secret stripe r3›".into()),
+                SchemaValue::String("‹secret github.u1 r7›".into()),
+            ],
+        }
+    );
+}
+
 mod tool_attachment {
     use crate::base_model::OplogIndex;
     use crate::base_model::durable_stream::StreamConsumerObservation;
@@ -982,7 +1038,9 @@ fn websocket_reconstruction_policy_and_session_loss_roundtrip() {
                 "asymmetric-session".to_string(),
             )]),
             reconstruction_policy,
+            substitutions: substitution_fixture(),
         };
+        assert_public_substitutions(request.clone().into());
         for result in [Ok(()), Err(SerializableWebsocketError::SessionLost)] {
             let response = HostResponseWebsocketConnectResponse { result };
             assert_host_payload_pair_roundtrip::<host_functions::WebsocketClientConnect>(
@@ -1636,8 +1694,15 @@ fn p3_http_client_send_host_payload_pairs_roundtrip() {
             first_byte_timeout_nanos: Some(10_000_000_000),
             between_bytes_timeout_nanos: None,
         }),
+        substitutions: substitution_fixture(),
     };
 
+    assert_public_substitutions(
+        HostRequestP3HttpClientSend {
+            request: request.clone(),
+        }
+        .into(),
+    );
     // Success result: response head and request-body recording state round-trip.
     assert_host_payload_pair_roundtrip::<host_functions::P3HttpClientSend>(
         HostRequestP3HttpClientSend {
@@ -1682,6 +1747,7 @@ fn p3_http_client_send_host_payload_pairs_roundtrip() {
                 path_with_query: None,
                 headers: HashMap::new(),
                 options: None,
+                substitutions: Vec::new(),
             },
         },
         HostResponseP3HttpClientSendResult {
@@ -1801,6 +1867,7 @@ fn p3_http_client_send_recorded_request_body_result_roundtrips() {
             path_with_query: Some("/upload".to_string()),
             headers: HashMap::new(),
             options: None,
+            substitutions: Vec::new(),
         },
     };
 
@@ -2331,6 +2398,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         resource_id: reader_id,
         options: reader.options,
         auth: reader.auth,
+        substitutions: substitution_fixture(),
         checkpoint: DurableStreamCheckpoint {
             offset: "opaque-17".to_string(),
             cursor: Some("cursor-23".to_string()),
@@ -2338,6 +2406,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         transport: DurableStreamTransport::LongPoll,
         content_type: Some("application/octet-stream".to_string()),
     };
+    assert_public_substitutions(read.clone().into());
     let response = HostResponseDurableStreamRead {
         result: Ok(DurableStreamBatch {
             payload: vec![0, 255, 19, 7],
@@ -2383,6 +2452,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         resource_id: writer_id,
         options: writer.options,
         auth: writer.auth,
+        substitutions: substitution_fixture(),
         payload: DurableStreamAppendPayload::Json(vec![
             "[7,3]".to_string(),
             "9007199254740993".to_string(),
@@ -2390,6 +2460,7 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
         sequence: 17,
         close: true,
     };
+    assert_public_substitutions(append.clone().into());
     let mut error = DurableStreamError::new(DurableStreamErrorKind::Fenced, "Producer fenced");
     error.producer_epoch = Some(19);
     error.expected_sequence = Some(23);

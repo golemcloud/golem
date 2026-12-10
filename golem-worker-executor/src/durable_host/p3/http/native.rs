@@ -140,6 +140,7 @@ impl<Ctx: WorkerCtx> HttpSendAccess<Ctx, Ctx> for NativeToolContext<Ctx> {
             path_with_query: request.path_with_query.as_ref().map(ToString::to_string),
             headers: serialize_headers(&request.headers),
             options,
+            substitutions: Vec::new(),
         })
     }
 
@@ -231,12 +232,13 @@ impl<Ctx: WorkerCtx> HttpSendAccess<Ctx, Ctx> for NativeToolContext<Ctx> {
 
     fn rebuild_request(
         &self,
-        rebuild: &P3HttpSendRebuild,
+        head: &SerializableP3HttpClientSend,
+        injected: &[(String, String)],
         extra: &[(String, String)],
         body: UnsyncBoxBody<Bytes, ErrorCode>,
     ) -> Result<Self::Request, WorkerExecutorError> {
         self.shared
-            .with_ctx(|ctx| build_rebuilt_request(&mut ctx.http_hooks, rebuild, extra, body))
+            .with_ctx(|ctx| build_rebuilt_request(&mut ctx.http_hooks, head, injected, extra, body))
             .map_err(WorkerExecutorError::runtime)
     }
 

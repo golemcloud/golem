@@ -831,7 +831,7 @@ async fn finish_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
     Ok(())
 }
 
-fn custom_completion_delivery<Ctx: WorkerCtx>(
+pub fn custom_completion_delivery<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     start_index: OplogIndex,
     replay: Option<concurrent::ReplayDeliveryDisposition>,

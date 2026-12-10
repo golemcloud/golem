@@ -171,7 +171,7 @@ where
     // state — the trace context of the send span (same derived/recorded span
     // id) and the idempotency key derived from the call's own `Start` index
     // or the entity Store's logical key position.
-    let serialized_request = store.request_head(&req).map_err(|err| {
+    let mut serialized_request = store.request_head(&req).map_err(|err| {
         HttpError::trap(WorkerExecutorError::runtime(format!(
             "failed to serialize outgoing p3 HTTP request: {err}"
         )))
@@ -519,6 +519,14 @@ where
             }
             DeferredCallReplayOutcome::Incomplete(live_handle) => {
                 handle = live_handle;
+                serialized_request.substitutions = handle
+                    .recorded_request_access(store, durable_worker_ctx::<Ctx, U>)
+                    .await
+                    .map_err(|error| {
+                        HttpError::trap(wasmtime::Error::from_anyhow(handle.trap(error)))
+                    })?
+                    .request
+                    .substitutions;
                 let continuation = replayed_request_body_drain
                     .as_ref()
                     .and_then(|drain| drain.progress.take_continuation());
@@ -620,7 +628,8 @@ where
                 ));
                 req = store
                     .rebuild_request(
-                        &rebuild,
+                        &rebuild.request,
+                        &rebuild.injected_headers,
                         &[],
                         restored_body.as_ref().unwrap().replayer().boxed_unsync(),
                     )
