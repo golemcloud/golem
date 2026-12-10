@@ -56,6 +56,7 @@ pub(crate) use error_history::{last_error, recover_stderr_logs};
 use filesystem::component_file_node;
 pub(crate) use filesystem::get_file_system_node;
 pub use filesystem::{EffectHistory, EffectRelease, FilesystemDelivery, FilesystemOrder};
+pub use invocation::{DeferredPrimaryCause, DeferredPrimaryFailure};
 #[cfg(test)]
 use invocation::{
     FailureAttribution, drain_give_up_retry_state, ephemeral_terminal_decision,
@@ -319,7 +320,7 @@ use tracing::{Instrument, Level, debug, error, info, span, warn};
 use try_match::try_match;
 use uuid::Uuid;
 use wasmtime::component::{Instance, Resource, ResourceAny};
-use wasmtime::{AsContext, AsContextMut, MemoryKind, Store};
+use wasmtime::{AsContext, AsContextMut, MemoryKind};
 use wasmtime_wasi::{
     I32Exit, IoCtx, IoData, IoView, ResourceTable, WasiCtx, WasiCtxView, WasiView,
 };
@@ -369,7 +370,7 @@ pub(crate) struct LiveAuthorizationPermit {
 /// which live execution and replay agree on. The call site takes these inputs from the begun call
 /// before the `Start` is appended, because the request is built without access to the context.
 #[derive(Debug, Clone)]
-pub(crate) struct IdempotencyKeyPosition {
+pub struct IdempotencyKeyPosition {
     parent: golem_common::model::InvocationId,
     logical: Option<OplogIndex>,
 }
@@ -687,7 +688,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     pub(crate) fn filesystem_generation_handle(&self) -> FilesystemGenerationHandle {
-        self.filesystem_generation_handle.clone()
+        match self
+            .public_state
+            .worker()
+            .owner_runtime_resources()
+            .filesystem_generation_handle()
+        {
+            Ok(published) => self
+                .filesystem_generation_handle
+                .with_published_phase(&published),
+            Err(_) => self.filesystem_generation_handle.clone(),
+        }
     }
 
     pub(crate) fn activate_resident_generation_handle(
@@ -721,7 +732,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.idempotency_key_position(logical).derive(oplog_index)
     }
 
-    fn idempotency_key_position(&self, logical: Option<OplogIndex>) -> IdempotencyKeyPosition {
+    pub fn idempotency_key_position(&self, logical: Option<OplogIndex>) -> IdempotencyKeyPosition {
         IdempotencyKeyPosition {
             parent: self
                 .state
@@ -1430,15 +1441,6 @@ impl PrivateDurableWorkerState {
     /// and runtime overlay.
     pub async fn named_retry_policies(&mut self) -> Vec<NamedRetryPolicy> {
         let mutations = self.retry_policy_mutations();
-        self.named_retry_policies_with(&mutations).await
-    }
-
-    /// The named retry policies for the retry decision of a guest trap: the agent-wide policies
-    /// overlaid with the retry policy scopes that a task of the invocation had open after its
-    /// latest scope change.
-    pub async fn guest_trap_retry_policies(&mut self) -> Vec<NamedRetryPolicy> {
-        let mut mutations = self.runtime_retry_policy_mutations.clone();
-        overlay_retry_policy_scopes(&mut mutations, &self.invocation_state().trap_retry_scopes);
         self.named_retry_policies_with(&mutations).await
     }
 

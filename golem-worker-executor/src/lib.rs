@@ -14,6 +14,18 @@
 
 #![recursion_limit = "256"]
 
+/// The `Ok` value of `$result`, or a return of `$outcome` with the error bound to `$error`,
+/// written as `or_return!(result, |error| outcome)`.
+/// Functions whose result is a loop or replay outcome use it where `?` cannot convert.
+macro_rules! or_return {
+    ($result:expr, |$error:ident| $outcome:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err($error) => return $outcome,
+        }
+    };
+}
+
 pub mod bootstrap;
 pub mod config;
 pub mod durable_host;

@@ -126,7 +126,6 @@ interface oplog {
 
     enum owner-kind {
         component-agent,
-        ephemeral-external-tool,
         oplog-processor,
         standalone-tool,
     }

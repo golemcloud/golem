@@ -152,7 +152,7 @@ declare module 'golem:api/oplog@1.5.0' {
     path: string[];
     value: TypedSchemaValue;
   };
-  export type OwnerKind = "component-agent" | "ephemeral-external-tool" | "oplog-processor" | "standalone-tool";
+  export type OwnerKind = "component-agent" | "oplog-processor" | "standalone-tool";
   /**
    * Identifies a durable call by its place in a call order.
    * `anchor` is the oplog index of the record that numbers the call: the agent invocation, the

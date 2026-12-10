@@ -27,7 +27,7 @@ fn non_agent_owners_cannot_enrich_typed_config() {
         BTreeMap::new(),
     );
 
-    for owner_kind in [OwnerKind::EphemeralExternalTool, OwnerKind::OplogProcessor] {
+    for owner_kind in [OwnerKind::StandaloneTool, OwnerKind::OplogProcessor] {
         let error = UntypedAgentConfigEntry {
             path: vec!["baseline".to_string(), "value".to_string()],
             value: SchemaValue::String("configured".to_string()),

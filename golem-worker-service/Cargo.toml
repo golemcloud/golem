@@ -113,6 +113,7 @@ uuid = { workspace = true }
 [dev-dependencies]
 golem-client = { workspace = true }
 golem-common = { workspace = true, features = ["proptest"] }
+golem-mcp-import = { workspace = true }
 golem-test-framework.workspace = true
 
 assert2 = { workspace = true }

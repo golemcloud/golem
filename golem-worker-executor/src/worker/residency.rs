@@ -192,6 +192,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         Ok(metadata.last_known_status.total_linear_memory_size)
     }
+    /// Whether this owner runs a host (native or MCP-imported) tool body. Its primary has no
+    /// Wasm instance, so it loads no module and has no linear memory.
+    pub fn is_host_primary(&self) -> bool {
+        self.initial_worker_metadata
+            .standalone_tool
+            .as_ref()
+            .is_some_and(|tool| {
+                matches!(
+                    tool.activation.binding.source,
+                    golem_common::model::tool::ToolSource::Host { .. }
+                )
+            })
+    }
+
     /// Startup module-charge requirement for a worker about to be (re)started.
     ///
     /// Returns the component identity and compiled-module size to reserve with
@@ -223,6 +237,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let metadata = self.get_latest_worker_metadata().await;
         let component_id = metadata.component_id;
         let current_revision = metadata.last_known_status.component_revision;
+        if self.is_host_primary() {
+            return startup_component_requirement(component_id, current_revision, 0, 0, 0);
+        }
         let current_size = metadata.last_known_status.component_size;
 
         // Mirror create_instance. Deterministically rejected assisted heads are failed without
@@ -308,16 +325,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// revision; the eviction planner must use that same key and size, otherwise
     /// its refcount lookup and freed-bytes accounting would not match the charge
     /// that is actually released when the worker stops. Infallible: it reads only
-    /// the persisted status, doing no metadata lookup.
+    /// the persisted status, doing no metadata lookup. `None` for a host primary, which
+    /// holds no module charge.
     pub async fn resident_component_charge_requirement(
         &self,
-    ) -> (ComponentId, ComponentRevision, u64) {
+    ) -> Option<(ComponentId, ComponentRevision, u64)> {
+        if self.is_host_primary() {
+            return None;
+        }
         let metadata = self.get_latest_worker_metadata().await;
-        (
+        Some((
             metadata.component_id,
             metadata.last_known_status.component_revision,
             metadata.last_known_status.component_size,
-        )
+        ))
     }
     /// Returns true if the worker is running, but it is not performing any invocations at the moment
     /// (ExecutionStatus::Suspended) and has no pending work that should keep the

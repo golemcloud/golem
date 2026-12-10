@@ -480,6 +480,18 @@ does not distinguish close from drop. Session finalization closes unread inputs 
 before appending its `Finished` record. A stream failing locally does not fail sibling streams or the invocation
 (`tests/rpc.rs::stream_local_output_failure_does_not_fail_sibling_or_invocation`).
 
+Competing invocation finalizers can encounter a retired or poisoned producer after another
+finalizer committed the session's `Finished` record. The worker reads the locator from the persisted
+control projection, independently of status publication, and checks the matching session record
+without reopening the producer. A validated finish satisfies the
+existing finalization obligation; it does not clear producer poisoning or authorize execution
+again. Missing or invalid proof preserves the original failure. An observed shard fence always
+propagates, even when the finish is committed.
+
+An invocation failure drains its output pumps and input cancellations before sending
+`Finished(Failure)`. A failed drain aborts the attachment with the original typed worker error;
+it neither records a new session failure nor invents a stream terminal.
+
 The session's `Finished` stores `Result<(), SessionFailure>`, separate from each stream's terminal. `Invocation` carries no text and is valid only when `lookup_invocation_result` returns `Complete(Err(..))`; resume and joined observers read that authoritative failure. `Interrupted(kind)` retains the interrupt kind, including entity cancellation for a cancelled tool body. `Protocol(text)` retains the message because no invocation record holds it. Start-side failure observers check the invocation lookup before choosing `Invocation`, since admission or startup can fail without an invocation failure record. The first session terminal wins across reconstruction.
 
 `on_invocation_failure` commits the session terminal after the invocation's durable failure record and before publishing its completion. The loop and recovery pass session details only for invocations that use streams; the callback alone decides whether to finish, after ephemeral and monthly-limit trap conversions. A durable Suspend or Restart leaves the session open, including when it interrupts completion recovery. An ephemeral Suspend or Restart becomes an invocation failure; a user Interrupt retains its interrupt kind. A final Jump or ShardLost writes no session terminal. Retry teardown passes no session details. Completion events retain their existing errors, including the runtime error for an interrupt.

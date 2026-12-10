@@ -585,6 +585,8 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 let observational_owner = execution_scope.observational_owner;
                 let invocation_id = execution_scope.invocation_id;
                 let denial = prepared.claim_options.denial.clone();
+                let function_name = prepared.claim_options.function_name::<Pair>();
+                let custom = prepared.claim_options.custom_function_name.is_some();
                 let request_denied = denial.is_some();
                 let span_activity = if span_observer.is_some() {
                     Some(
@@ -684,7 +686,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                             &oplog,
                             StartHeader {
                                 parent_start_index,
-                                function_name: Pair::HOST_FUNCTION_NAME,
+                                function_name,
                                 invocation_id,
                                 observational_owner,
                                 durable_function_type: function_type,
@@ -715,7 +717,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                         .await;
                         drop(boundary);
                         let result = result?;
-                        if initiation_type == DurableFunctionType::WriteRemote {
+                        if custom {
+                            worker.commit_oplog_and_update_state(CommitLevel::Always).await?;
+                        } else if initiation_type == DurableFunctionType::WriteRemote {
                             worker
                                 .commit_oplog_and_update_state(CommitLevel::DurableOnly)
                                 .await?;

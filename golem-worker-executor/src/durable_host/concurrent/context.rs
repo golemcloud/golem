@@ -45,7 +45,10 @@ struct ApplyEntityReplay<T: 'static, Ctx: WorkerCtx> {
 }
 
 impl<T: 'static, Ctx: WorkerCtx> ApplyEntityReplay<T, Ctx> {
-    async fn run<D: HasData + ?Sized>(mut self, store: &Accessor<T, D>) -> wasmtime::Result<()> {
+    async fn run<D: HasData + ?Sized>(
+        mut self,
+        store: &impl DurableAccess<T, D>,
+    ) -> wasmtime::Result<()> {
         let runtime =
             store.with(|mut access| (self.get_ctx)(access.data_mut()).runtime_suspension.clone());
         loop {
@@ -69,6 +72,39 @@ impl<Ctx: WorkerCtx> EntitySettlementContext<Ctx> {
     pub(crate) fn capture<T: 'static, D: HasData + ?Sized>(
         store: &Accessor<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    ) -> wasmtime::Result<Self> {
+        Self::capture_access(store, get_ctx, |task| {
+            store.spawn(async move |store| task.run(store).await)?;
+            Ok(())
+        })
+    }
+
+    pub fn capture_shared(
+        context: &SharedDurableContext<Ctx>,
+        tasks: &crate::worker::tasks::NativeReconstructionSpawner,
+    ) -> wasmtime::Result<Self> {
+        Self::capture_access(
+            context,
+            |ctx| ctx.durable_ctx_mut(),
+            |task| {
+                let captured = context.with_ctx(|ctx| ctx.attribution.capture());
+                let context = context.clone();
+                tasks
+                    .spawn(async move {
+                        captured
+                            .run(task.run(&context))
+                            .await
+                            .map_err(|error| WorkerExecutorError::from(anyhow::Error::from(error)))
+                    })
+                    .map_err(Into::into)
+            },
+        )
+    }
+
+    fn capture_access<T: 'static, D: HasData + ?Sized>(
+        store: &impl DurableAccess<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        spawn: impl FnOnce(ApplyEntityReplay<T, Ctx>) -> wasmtime::Result<()>,
     ) -> wasmtime::Result<Self> {
         let mut captured = store.with(|mut access| {
             let ctx = get_ctx(access.data_mut());
@@ -102,7 +138,7 @@ impl<Ctx: WorkerCtx> EntitySettlementContext<Ctx> {
                 settlement_activity: captured.settlement_activity.clone(),
                 requests,
             };
-            store.spawn(async move |store| task.run(store).await)?;
+            spawn(task)?;
             captured.replay_application = Some(sender);
         }
         Ok(captured)
@@ -187,8 +223,43 @@ impl<Ctx: WorkerCtx> EntitySettlementContext<Ctx> {
 
 /// Synchronous access to real context data. The closure cannot return a borrow of the data,
 /// so neither a Store window nor a mutex guard can escape into an asynchronous operation.
-pub(crate) trait DurableAccess<T: 'static, D: HasData + ?Sized>: Sync {
+pub trait DurableAccess<T: 'static, D: HasData + ?Sized>: Sync {
     fn with<R>(&self, f: impl FnOnce(ContextWindow<'_, T>) -> R) -> R;
+
+    fn deliver_completion(
+        &self,
+        mut delivery: CompletionDelivery,
+    ) -> impl Future<Output = Result<(), WorkerExecutorError>> + Send {
+        async move {
+            delivery.prepare_host_delivery(None).await?;
+            delivery.delivered();
+            Ok(())
+        }
+    }
+
+    /// Initiates a call with this runtime's cancellation ownership. Guest access retains the
+    /// host-owned initiation handshake; native access uses its reconstruction-owned future.
+    fn start_call<Ctx, Pair, P>(
+        &self,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        function_type: DurableFunctionType,
+        options: AccessClaimOptions,
+        request: Pair::Req,
+    ) -> impl Future<Output = anyhow::Result<DurableCallSession<Pair, P>>> + Send
+    where
+        Ctx: WorkerCtx,
+        Pair: HostPayloadPair,
+        P: DropPolicy,
+        D: 'static,
+    {
+        DurableCallSession::start_context_with_options(
+            self,
+            get_ctx,
+            function_type,
+            options,
+            async move |_| Ok(request),
+        )
+    }
 
     fn custom_invocation_scope(&self)
     -> Result<Option<CustomInvocationScope>, WorkerExecutorError>;
@@ -204,7 +275,7 @@ pub(crate) trait DurableAccess<T: 'static, D: HasData + ?Sized>: Sync {
     fn runtime_activity(&self) -> Option<wasmtime::component::RuntimeActivityId>;
 }
 
-pub(crate) struct ContextWindow<'a, T> {
+pub struct ContextWindow<'a, T> {
     data: &'a mut T,
 }
 
@@ -222,6 +293,37 @@ impl<T: 'static, D: HasData + ?Sized> DurableAccess<T, D> for Accessor<T, D> {
                 data: access.data_mut(),
             })
         })
+    }
+
+    async fn deliver_completion(
+        &self,
+        delivery: CompletionDelivery,
+    ) -> Result<(), WorkerExecutorError> {
+        delivery.deliver_at_accessor_terminal(self).await
+    }
+
+    async fn start_call<Ctx, Pair, P>(
+        &self,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        function_type: DurableFunctionType,
+        options: AccessClaimOptions,
+        request: Pair::Req,
+    ) -> anyhow::Result<DurableCallSession<Pair, P>>
+    where
+        Ctx: WorkerCtx,
+        Pair: HostPayloadPair,
+        P: DropPolicy,
+        D: 'static,
+    {
+        DurableCallSession::start_access_with_options(
+            self,
+            get_ctx,
+            function_type,
+            options,
+            request,
+        )
+        .await
+        .map_err(Into::into)
     }
 
     fn custom_invocation_scope(
@@ -249,7 +351,7 @@ impl<T: 'static, D: HasData + ?Sized> DurableAccess<T, D> for Accessor<T, D> {
 
 /// An independently clonable handle to the actual native context, not a WorkerCtx facade.
 /// Only synchronous windows acquire the mutex; protocol waits retain owned handles instead.
-pub(crate) struct SharedDurableContext<Ctx: WorkerCtx> {
+pub struct SharedDurableContext<Ctx> {
     ctx: Arc<SharedNativeContext<Ctx>>,
     custom_invocation_scope: Option<CustomInvocationScope>,
 }
@@ -258,10 +360,10 @@ struct SharedNativeContext<Ctx> {
     // Field order keeps the entity registered until the actual context is destroyed,
     // including when aborted children retain the last shared handle during teardown.
     ctx: std::sync::Mutex<Ctx>,
-    _registration: crate::worker::entity_slot::EntitySlotRegistration,
+    _registration: Option<crate::worker::entity_slot::EntitySlotRegistration>,
 }
 
-impl<Ctx: WorkerCtx> Clone for SharedDurableContext<Ctx> {
+impl<Ctx> Clone for SharedDurableContext<Ctx> {
     fn clone(&self) -> Self {
         Self {
             ctx: self.ctx.clone(),
@@ -279,7 +381,7 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
         Self {
             ctx: Arc::new(SharedNativeContext {
                 ctx: std::sync::Mutex::new(ctx),
-                _registration: registration,
+                _registration: Some(registration),
             }),
             custom_invocation_scope,
         }
@@ -294,7 +396,80 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
             .ctx
             .ctx
             .lock()
-            .expect("shared durable context mutex poisoned"))
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    pub fn with_custom_scope(&self, scope: Option<CustomInvocationScope>) -> Self {
+        Self {
+            ctx: self.ctx.clone(),
+            custom_invocation_scope: scope,
+        }
+    }
+
+    pub fn current_custom_scope(&self) -> Option<CustomInvocationScope> {
+        self.custom_invocation_scope
+    }
+
+    pub fn p3(&self) -> NativeP3Context<Ctx> {
+        NativeP3Context(self.clone())
+    }
+}
+
+/// The same native context projected onto the shared Preview 3 operations.
+pub struct NativeP3Context<Ctx: WorkerCtx>(pub SharedDurableContext<Ctx>);
+
+impl<Ctx: WorkerCtx> Clone for NativeP3Context<Ctx> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<Ctx: WorkerCtx> DurableAccess<Ctx, crate::durable_host::p3::DurableP3<Ctx>>
+    for NativeP3Context<Ctx>
+{
+    fn with<R>(&self, f: impl FnOnce(ContextWindow<'_, Ctx>) -> R) -> R {
+        self.0.with_worker_ctx(|ctx| f(ContextWindow { data: ctx }))
+    }
+
+    fn custom_invocation_scope(
+        &self,
+    ) -> Result<Option<CustomInvocationScope>, WorkerExecutorError> {
+        Ok(self.0.current_custom_scope())
+    }
+
+    fn call_invocation_id<C: WorkerCtx>(
+        &self,
+        get_ctx: fn(&mut Ctx) -> &mut DurableWorkerCtx<C>,
+        observed_by_custom_invocation: bool,
+    ) -> Result<Option<golem_common::model::oplog::DurableInvocationId>, WorkerExecutorError> {
+        self.0
+            .call_invocation_id(get_ctx, observed_by_custom_invocation)
+    }
+
+    fn runtime_activity(&self) -> Option<wasmtime::component::RuntimeActivityId> {
+        None
+    }
+}
+
+impl<Ctx> SharedDurableContext<Ctx> {
+    pub fn primary(ctx: Ctx) -> Self {
+        Self {
+            ctx: Arc::new(SharedNativeContext {
+                ctx: std::sync::Mutex::new(ctx),
+                _registration: None,
+            }),
+            custom_invocation_scope: None,
+        }
+    }
+
+    /// The context, when this is its only handle: no helper can use it any more.
+    pub fn exclusive(&mut self) -> Option<&mut Ctx> {
+        Arc::get_mut(&mut self.ctx).map(|shared| {
+            shared
+                .ctx
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
     }
 }
 
@@ -332,7 +507,7 @@ impl<Ctx: WorkerCtx> DurableAccess<Ctx, wasmtime::component::HasSelf<Ctx>>
 /// Access to the real durable context while the shared call protocol owns its handles.
 /// The borrowed implementation keeps the exclusive borrow across the entire operation;
 /// the accessor implementation opens only synchronous Store windows.
-pub(crate) trait DurableContext<Ctx: WorkerCtx> {
+pub trait DurableContext<Ctx: WorkerCtx> {
     fn with_ctx<R>(&mut self, f: impl FnOnce(&mut DurableWorkerCtx<Ctx>) -> R) -> R;
 
     fn drain(&mut self) -> impl Future<Output = Result<usize, TerminalCallError>> + Send;
@@ -557,6 +732,19 @@ mod tests {
     use test_r::test;
 
     #[test]
+    fn primary_is_exclusive_only_after_its_helpers_release_it() {
+        let mut context = super::SharedDurableContext::primary(Box::new(37));
+        let helper = context.clone();
+        assert!(
+            context.exclusive().is_none(),
+            "the helper still shares the context"
+        );
+        drop(helper);
+        let ctx = context.exclusive().expect("helper released the context");
+        assert_eq!(**ctx, 37);
+    }
+
+    #[test]
     fn shared_context_drops_before_its_registration() {
         let owner = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 1));
         let activation = Arc::new(
@@ -607,7 +795,7 @@ mod tests {
                 slot: slot.clone(),
                 observed: observed.clone(),
             }),
-            _registration: registration,
+            _registration: Some(registration),
         });
         let child = backing.clone();
         drop(backing);

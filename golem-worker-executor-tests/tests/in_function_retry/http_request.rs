@@ -16,18 +16,24 @@ use super::count_oplog_errors_containing;
 use super::http_servers::{HeldAttemptServer, StatusRetryServer, WithheldRetryServer};
 use crate::Tracing;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
-use golem_common::model::{AgentStatus, IdempotencyKey};
+use golem_common::model::{
+    AgentStatus, IdempotencyKey, NamedRetryPolicy, Predicate, PredicateValue, RetryPolicy,
+};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
-use golem_test_framework::dsl::{SETTLE_TIMEOUT, assert_pending_for, within};
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, assert_pending_for, spin_until, within};
+use golem_test_framework::local_http::{RawHttpServer, read_request_headers};
+use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies,
-    start_with_overrides,
+    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
+    WorkerExecutorTestDependencies, start_with_overrides,
 };
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use test_r::{inherit_test_dep, test};
+use test_r::{inherit_test_dep, test, timeout};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -39,6 +45,208 @@ inherit_test_dep!(Tracing);
 
 /// How long the interrupt test waits for the interrupt and for its effects.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[test]
+#[timeout("2m")]
+async fn p3_transport_retry_body_drain_observes_interrupt(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    stop_open_retry_body(last_unique_id, deps, http_tests, false, false).await
+}
+
+#[test]
+#[timeout("2m")]
+async fn p3_transport_retry_body_drain_observes_guest_cancellation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    stop_open_retry_body(last_unique_id, deps, http_tests, true, false).await
+}
+
+#[test]
+#[timeout("2m")]
+async fn p3_status_retry_body_drain_observes_interrupt(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    stop_open_retry_body(last_unique_id, deps, http_tests, false, true).await
+}
+
+#[test]
+#[timeout("2m")]
+async fn p3_status_retry_body_drain_observes_guest_cancellation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    stop_open_retry_body(last_unique_id, deps, http_tests, true, true).await
+}
+
+async fn stop_open_retry_body(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    http_tests: &PrecompiledComponent,
+    guest_cancel: bool,
+    status_retry: bool,
+) -> anyhow::Result<()> {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = RawHttpServer::serve(events.clone(), {
+        let attempts = attempts.clone();
+        move |mut stream| {
+            let events = events.clone();
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let mut request = read_request_headers(&mut stream).await?;
+                while !request.windows(5).any(|bytes| bytes == b"hello") {
+                    let mut buffer = [0; 64];
+                    let read = stream.read(&mut buffer).await?;
+                    anyhow::ensure!(read != 0, "upload closed before its first chunk");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                if status_retry {
+                    stream
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await?;
+                }
+                // End the attempt before the still-open request producer's terminal.
+                drop(stream);
+                events.send(Ok(()))?;
+                Ok(())
+            }
+        }
+    })
+    .await?;
+    let context = TestContext::new(last_unique_id);
+    let environment = Arc::new(TestEnvironmentStateService::default());
+    if status_retry {
+        environment.set_retry_policies(vec![
+            NamedRetryPolicy {
+                name: "open-upload-status".into(),
+                priority: 100,
+                predicate: Predicate::PropEq {
+                    property: "status-code".into(),
+                    value: PredicateValue::Integer(503),
+                },
+                policy: RetryPolicy::CountBox {
+                    max_retries: 2,
+                    inner: Box::new(RetryPolicy::Immediate),
+                },
+            },
+            NamedRetryPolicy {
+                name: "refuse-non-status-retry".into(),
+                priority: 99,
+                predicate: Predicate::True,
+                policy: RetryPolicy::Never,
+            },
+        ]);
+    }
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            environment_state_service: Some(environment),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_key!("HttpClient4");
+    let worker = executor
+        .start_agent_with(&component.id, name.clone(), server.env(), Vec::new())
+        .await?;
+    let method = if guest_cancel {
+        "put_with_p3_small_body_open_until_response"
+    } else {
+        "put_with_p3_body_open_until_response_read"
+    };
+    let key = IdempotencyKey::fresh();
+    let invocation =
+        executor.invoke_and_await_agent_with_key(&component, &name, &key, method, data_value!());
+    tokio::pin!(invocation);
+    tokio::select! {
+        event = received.recv() => event.expect("upload peer stopped")?,
+        result = &mut invocation => panic!("upload completed before transport failure: {result:?}"),
+    }
+    let retry = spin_until(SETTLE_TIMEOUT, "the upload retry decision", || async {
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let send_start = entries.iter().find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start) if start.function_name == "http::client::send" => {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        });
+        Ok(entries
+            .into_iter()
+            .find_map(|entry| match entry.entry {
+                PublicOplogEntry::Error(error) if Some(error.retry_from) == send_start => {
+                    Some(error.retry_from)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| "no retry decision recorded".to_string()))
+    });
+    // Keep driving the guest while the send is waiting for its open request producer.
+    let send_start = if guest_cancel {
+        let result = within(
+            SETTLE_TIMEOUT,
+            "guest cancellation during upload drain",
+            &mut invocation,
+        )
+        .await??;
+        assert_eq!(result.into_typed::<String>()?, "timed-out-before-response");
+        retry.await?
+    } else {
+        let send_start = tokio::select! {
+            result = retry => result?,
+            result = &mut invocation => panic!("upload drain completed before interruption: {result:?}"),
+        };
+        within(
+            INTERRUPT_TIMEOUT,
+            "interrupt during upload drain",
+            executor.interrupt(&worker),
+        )
+        .await??;
+        assert!(
+            within(
+                INTERRUPT_TIMEOUT,
+                "interrupted upload drain",
+                &mut invocation
+            )
+            .await?
+            .is_err()
+        );
+        executor
+            .wait_for_status(&worker, AgentStatus::Interrupted, INTERRUPT_TIMEOUT)
+            .await?;
+        send_start
+    };
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "an unfinished producer cannot be resent"
+    );
+    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(entries.iter().any(|entry| entry.oplog_index == send_start
+        && matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "http::client::send")));
+    assert_eq!(
+        entries.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == send_start)),
+        guest_cancel
+    );
+    Ok(())
+}
 
 #[test]
 #[tracing::instrument]
