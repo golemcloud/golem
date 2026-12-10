@@ -150,9 +150,18 @@ impl Delivery {
         self.confinement.as_ref() == Some(invocation) || self.invocation_bounds.contains(invocation)
     }
 
+    /// Compares whole milliseconds, the precision that the binary snapshot keeps, so a set loaded
+    /// from a snapshot prunes the same deliveries as the live set.
     fn expired_before(&self, at: Timestamp) -> bool {
-        matches!(self.expires_at, Some(expires_at) if expires_at < at)
+        matches!(self.expires_at, Some(expires_at) if whole_millis(expires_at) < whole_millis(at))
     }
+}
+
+fn whole_millis(timestamp: Timestamp) -> i128 {
+    timestamp
+        .0
+        .duration_since(iso8601_timestamp::Timestamp::UNIX_EPOCH)
+        .whole_milliseconds()
 }
 
 /// A fact in the receiver's own oplog that changes its delivered-card set.

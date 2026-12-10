@@ -337,6 +337,29 @@ fn pruning_uses_only_recorded_facts() {
 }
 
 #[test]
+fn a_snapshot_load_prunes_the_same_deliveries_as_the_live_set() {
+    let a = agent(1);
+    let ends: Timestamp = "2026-12-10T12:00:00.000900Z".parse().unwrap();
+    let ending = card(10, vec![Bound::Time(ends)], None);
+    let live = DeliveredCards::fold(a.clone(), [delivered(&ending, &a, DeliveryVia::Input)]);
+    let from_binary: DeliveredCards =
+        desert_rust::deserialize(&desert_rust::serialize_to_byte_vec(&live).unwrap()).unwrap();
+    let from_json: DeliveredCards =
+        serde_json::from_str(&serde_json::to_string(&live).unwrap()).unwrap();
+
+    for mut set in [live, from_binary, from_json] {
+        set.apply(DeliveryEvent::Snapshot {
+            at: "2026-12-10T12:00:00.000500Z".parse().unwrap(),
+        });
+        assert!(set.contains(&ending.id));
+        set.apply(DeliveryEvent::Snapshot {
+            at: "2026-12-10T12:00:00.001100Z".parse().unwrap(),
+        });
+        assert!(!set.contains(&ending.id));
+    }
+}
+
+#[test]
 fn a_reference_prints_its_card_id_and_parses_only_into_a_reference() {
     let c = card(10, vec![], Some(invocation(5)));
     let reference = CardReference::new(c.id.clone());
