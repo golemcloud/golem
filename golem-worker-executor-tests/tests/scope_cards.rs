@@ -7588,10 +7588,13 @@ async fn an_oplog_enrichment_repair_reads_no_divergence_that_its_grant_check_omi
 }
 
 /// A target agent whose oplog holds the `Start` of an RPC at 60, its `RemoteResult` session record
-/// at 70, and a forged RPC `End` at 120 whose response refers to that record. Its readers read the
-/// `End` with `get-oplog` or `search-oplog`, or pass it to `enrich-oplog-entries`. The public form
-/// of the `End` reads both entries, which are outside a batch from the `End` and outside the search
-/// window of the `End`.
+/// at 70, a forged RPC `End` at 120 whose response refers to that record, and a `FailedUpdate` at
+/// 125 whose divergence names the `Start`. Its readers read the `End` with `get-oplog` or
+/// `search-oplog`, or pass it to `enrich-oplog-entries`. The public form of the `End` reads the
+/// `Start` and the session record, which are outside a batch from the `End` and outside the search
+/// window of the `End`. A batch from the `End` and that search window also hold the `FailedUpdate`,
+/// whose details match a search for `End` entries, so their reads check the grant for the
+/// divergence index.
 struct ForgedRpcEnd {
     context: TestContext,
     authority: Arc<ScopeCardAuthority>,
@@ -7626,9 +7629,11 @@ impl ForgedRpcEnd {
     const RPC_START: OplogIndex = OplogIndex::from_u64(60);
     const SESSION: OplogIndex = OplogIndex::from_u64(70);
     const END: OplogIndex = OplogIndex::from_u64(120);
+    const FAILED_UPDATE: OplogIndex = OplogIndex::from_u64(125);
 
     /// Starts an executor with agent sockets and the overrides that `extend` adds, and a target
-    /// agent named after `name` whose oplog holds the `Start`, the session record and the `End`.
+    /// agent named after `name` whose oplog holds the `Start`, the session record, the `End` and
+    /// the `FailedUpdate`.
     async fn start(
         deps: &WorkerExecutorTestDependencies,
         last_unique_id: &LastUniqueId,
@@ -7645,6 +7650,7 @@ impl ForgedRpcEnd {
         };
         use golem_common::model::oplog::{
             DurableFunctionType, HostResponseGolemRpcInvokeAndAwait, LogLevel, OplogPayload,
+            ReplayDivergence, ReplayHostCall, ReplayStep, UpdateFailureClass,
         };
         use prost::Message;
 
@@ -7675,7 +7681,7 @@ impl ForgedRpcEnd {
         });
         let tip = executor.get_oplog_last_index(&target).await?;
         assert!(tip < Self::RPC_START.as_u64());
-        for index in (tip + 1)..=Self::END.as_u64() {
+        for index in (tip + 1)..=Self::FAILED_UPDATE.as_u64() {
             let timestamp = golem_common::model::Timestamp::now_utc();
             let entry = if index == Self::RPC_START.as_u64() {
                 OplogEntry::Start {
@@ -7717,6 +7723,32 @@ impl ForgedRpcEnd {
                     None,
                     None,
                 )
+            } else if index == Self::FAILED_UPDATE.as_u64() {
+                OplogEntry::FailedUpdate {
+                    timestamp,
+                    target_revision: target_component.revision,
+                    details: Some("end".to_string()),
+                    snapshot_assisted_details: None,
+                    update_attempt_index: None,
+                    snapshot_fault: None,
+                    failure_class: UpdateFailureClass::Divergence,
+                    divergence: Some(Box::new(ReplayDivergence {
+                        oplog_index: Self::RPC_START,
+                        expected: ReplayStep::HostCall(ReplayHostCall {
+                            function_name: HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult
+                                .to_string(),
+                            durable_function_type: DurableFunctionType::WriteRemote.into(),
+                            parent_start_index: None,
+                            invocation_id: None,
+                            observational_owner: None,
+                            carries_request: false,
+                            request: None,
+                        }),
+                        actual: ReplayStep::EndOfHistory(golem_schema::Empty {}),
+                        mismatched: vec![],
+                        replay_start: None,
+                    })),
+                }
             } else {
                 OplogEntry::Log {
                     timestamp,
