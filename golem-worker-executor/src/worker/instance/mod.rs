@@ -273,21 +273,23 @@ impl<Ctx: WorkerCtx> HostPrimary<Ctx> {
         ),
         WorkerExecutorError,
     > {
-        let HostContext::Exclusive(context) = &mut self.state else {
+        let HostContext::Exclusive(Some(context)) = &self.state else {
             return Err(WorkerExecutorError::runtime(
                 "native primary still owns an unsettled invocation",
             ));
         };
         let tasks = crate::worker::tasks::NativeReconstructionTasks::new(
-            &context
-                .as_ref()
-                .expect("exclusive primary context")
-                .get_public_state()
-                .worker()
-                .tasks,
+            &context.get_public_state().worker().tasks,
         )?;
+        let HostContext::Exclusive(context) = &mut self.state else {
+            return Err(WorkerExecutorError::runtime(
+                "native primary still owns an unsettled invocation",
+            ));
+        };
         let context = crate::durable_host::concurrent::SharedDurableContext::primary(
-            context.take().expect("exclusive primary context"),
+            context.take().ok_or_else(|| {
+                WorkerExecutorError::runtime("native primary lost its exclusive context")
+            })?,
         );
         let result = (context.clone(), tasks.spawner(), tasks.monitor());
         self.state = HostContext::Sharing {
@@ -314,7 +316,10 @@ impl<Ctx: WorkerCtx> HostPrimary<Ctx> {
         }
         let result = async {
             use crate::durable_host::concurrent::DurableContext;
-            let mut shared = context.as_ref().expect("native primary context").clone();
+            let mut shared = context
+                .as_ref()
+                .ok_or_else(|| WorkerExecutorError::runtime("native primary lost its context"))?
+                .clone();
             let mut finalization = finalization.lock().await;
             if let Some(pending) = finalization.as_mut() {
                 shared.drain().await.map_err(|error| error.source)?;
@@ -331,11 +336,12 @@ impl<Ctx: WorkerCtx> HostPrimary<Ctx> {
             return Err(error);
         }
         // No await separates removing the shared handle from restoring either owned state.
-        match context
-            .take()
-            .expect("native primary retains its context")
-            .try_into_primary()
-        {
+        let Some(shared) = context.take() else {
+            let error = WorkerExecutorError::runtime("native primary lost its context");
+            *failure = Some(Box::new(error.clone()));
+            return Err(error);
+        };
+        match shared.try_into_primary() {
             Ok(context) => {
                 self.state = HostContext::Exclusive(Some(context));
                 Ok(())
@@ -391,6 +397,19 @@ impl<Ctx: WorkerCtx> PrimaryRuntime<Ctx> {
         Self::Wasm {
             instance,
             store: PrimaryStore::new(store),
+        }
+    }
+
+    /// The guest instance and Store of a Wasm primary. A host primary has neither, so the
+    /// caller fails the work that needs them.
+    pub fn wasm_mut(
+        &mut self,
+    ) -> Result<(&mut Instance, &mut PrimaryStore<Ctx>), WorkerExecutorError> {
+        match self {
+            Self::Wasm { instance, store } => Ok((instance, store)),
+            Self::Host(_) => Err(WorkerExecutorError::runtime(
+                "a host primary has no guest instance to run",
+            )),
         }
     }
 

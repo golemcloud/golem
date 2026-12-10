@@ -427,7 +427,8 @@ fn open_live_custom_durable_invocation<U: Send + 'static, Ctx: WorkerCtx>(
     install: bool,
 ) -> anyhow::Result<Resource<LiveCustomDurableInvocation>> {
     accessor.with(|mut access| {
-        let (resource, next) = open_custom_invocation_scope(access.get(), start_index, previous)?;
+        let (resource, next, _) =
+            open_custom_invocation_scope(access.get(), start_index, previous)?;
         if install
             && let Err(err) = GuestTaskContext::install_custom_scopes(
                 access.as_context_mut(),
@@ -450,7 +451,11 @@ fn open_custom_invocation_scope<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     start_index: OplogIndex,
     previous: Option<Arc<GuestTaskContext>>,
-) -> anyhow::Result<(Resource<LiveCustomDurableInvocation>, Arc<GuestTaskContext>)> {
+) -> anyhow::Result<(
+    Resource<LiveCustomDurableInvocation>,
+    Arc<GuestTaskContext>,
+    CustomInvocationScope,
+)> {
     let scope_id = {
         let owner_invocation = ctx
             .state
@@ -493,11 +498,12 @@ fn open_custom_invocation_scope<Ctx: WorkerCtx>(
             .ok_or_else(|| anyhow::anyhow!("custom invocation scope identity space exhausted"))?;
         scope_id
     };
-    let mut next = previous.as_deref().cloned().unwrap_or_default();
-    next.scopes.push(CustomInvocationScope {
+    let scope = CustomInvocationScope {
         scope_id,
         owner_start_index: start_index,
-    });
+    };
+    let mut next = previous.as_deref().cloned().unwrap_or_default();
+    next.scopes.push(scope);
     let next = Arc::new(next);
     let invocation = ctx.attributed_invocation();
     let resource = ctx.table().push(LiveCustomDurableInvocation {
@@ -517,7 +523,7 @@ fn open_custom_invocation_scope<Ctx: WorkerCtx>(
         },
     );
     record_custom_invocation_scope_open();
-    Ok((resource, next))
+    Ok((resource, next, scope))
 }
 
 /// Ownership of a native custom body. Its children use the same scope registry as guest bodies.
@@ -533,7 +539,7 @@ impl<Ctx: WorkerCtx> NativeCustomInvocationScope<Ctx> {
         start_index: OplogIndex,
     ) -> anyhow::Result<Self> {
         let parent = context.current_custom_scope();
-        let (resource, next) = context.with_ctx(|ctx| {
+        let (resource, _, scope) = context.with_ctx(|ctx| {
             let owner = ctx.state.attributed_key();
             ctx.state.active_custom_invocations.insert(
                 start_index,
@@ -560,7 +566,7 @@ impl<Ctx: WorkerCtx> NativeCustomInvocationScope<Ctx> {
         Ok(Self {
             context: context.clone(),
             resource,
-            scope: next.current().expect("new custom scope"),
+            scope,
         })
     }
 

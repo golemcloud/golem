@@ -56,7 +56,7 @@ impl FileReadCursor {
                 .call_when_ready(|handle| {
                     descriptor.with_node(|node| match node {
                         OpenNode::File(file) => agent_filesystem::read_file(handle, file, range),
-                        OpenNode::Directory(_) => unreachable!("read cursor must hold a file"),
+                        OpenNode::Directory(_) => Err(agent_filesystem::AccessError::NotAFile),
                     })
                 })
                 .await

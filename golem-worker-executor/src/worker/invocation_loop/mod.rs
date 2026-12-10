@@ -675,19 +675,21 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 let PreparedAgent::Resident(mut agent) = prepared else {
                     unreachable!("aborted preparation must retain its retry decision");
                 };
-                let overlap = match &self.parent.parsed_agent_id {
-                    None => InvocationOverlap::of_agent_type(None),
-                    Some(agent_id) => InvocationOverlap::of_agent_type(
-                        agent
-                            .runtime
-                            .store
-                            .lock()
-                            .await
-                            .data()
-                            .component_metadata()
-                            .metadata
-                            .find_agent_type_by_name_ref(&agent_id.agent_type),
-                    ),
+                let overlap = {
+                    let mut runtime = agent.runtime.store.lock().await;
+                    match &self.parent.parsed_agent_id {
+                        // Only a Wasm primary has guest invocations that overlap.
+                        Some(agent_id) if runtime.wasm_mut().is_ok() => {
+                            InvocationOverlap::of_agent_type(
+                                runtime
+                                    .data()
+                                    .component_metadata()
+                                    .metadata
+                                    .find_agent_type_by_name_ref(&agent_id.agent_type),
+                            )
+                        }
+                        _ => InvocationOverlap::Serial,
+                    }
                 };
                 let admission_policy = AdmissionPolicy::new(
                     self.parent

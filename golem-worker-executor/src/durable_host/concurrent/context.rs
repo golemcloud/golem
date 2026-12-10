@@ -396,7 +396,7 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
             .ctx
             .ctx
             .lock()
-            .expect("shared durable context mutex poisoned"))
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     pub fn with_custom_scope(&self, scope: Option<CustomInvocationScope>) -> Self {

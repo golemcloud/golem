@@ -94,7 +94,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 _ => None,
             };
             let mut queued_attachment = None;
-            if let Some((attached, epoch, streams)) = worker.resume_queued_method(&attempt).await? {
+            if let Some(crate::worker::QueuedResume { attached, epoch, streams, projection }) = worker.resume_queued_method(&attempt).await? {
                 let pending = InvocationResponse { response: Some(invocation_response::Response::Accepted(InvocationAccepted {
                     agent_id: resume.agent_id,
                     idempotency_key: resume.idempotency_key,
@@ -131,10 +131,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     attachment_ended = true;
                     return Err(WorkerExecutorError::runtime("queued resume attachment was fenced"));
                 }
-                queued_attachment = Some(streams);
+                queued_attachment = Some((streams, projection));
             }
-            if let Some(streams) = queued_attachment {
-                let projection = streams.projection_lease().expect("queued attachment retains its projection admission");
+            if let Some((streams, projection)) = queued_attachment {
                 let result = worker.resume_durable_streaming_invocation_with_projection(attempt, projection).await;
                 if result.is_err() {
                     queued_resume_failed = true;

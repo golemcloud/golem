@@ -89,8 +89,9 @@ impl FilesystemWriteConsumer {
             .ok_or_else(|| wasmtime::Error::msg("filesystem write stream closed"))?
             .send(FilesystemWriteChunk { result_tx, bytes })
             .map_err(|_| wasmtime::Error::msg("filesystem write task dropped"))?;
-        self.pending_chunk = Some(PendingFilesystemWriteChunk { result_rx });
-        let pending = self.pending_chunk.as_mut().unwrap();
+        let pending = self
+            .pending_chunk
+            .insert(PendingFilesystemWriteChunk { result_rx });
         let outcome = std::future::poll_fn(|cx| pending.poll_result(cx)).await;
         self.pending_chunk = None;
         let (written, result) = outcome?;
@@ -341,7 +342,7 @@ pub async fn write_stream_chunk<Ctx: WorkerCtx, U: Send + 'static>(
                     OpenNode::File(file) => {
                         agent_filesystem::write(handle, file, at, bytes.clone())
                     }
-                    OpenNode::Directory(_) => unreachable!("write stream must hold a file"),
+                    OpenNode::Directory(_) => Err(agent_filesystem::AccessError::NotAFile),
                 })
             })
             .await;

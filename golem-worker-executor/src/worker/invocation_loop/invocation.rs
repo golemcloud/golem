@@ -562,13 +562,15 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             span,
         } = busy;
         self.uses_streams = recorder.uses_streams;
-        let PrimaryRuntime::Wasm { store, .. } = &mut *self.store else {
-            unreachable!("only Wasm agent invocations join a busy period")
+        let stepped = match self.store.wasm_mut() {
+            Ok((_, store)) => {
+                in_flight
+                    .step(&mut store.as_context_mut(), waited, &mut recorder)
+                    .instrument(span.clone())
+                    .await
+            }
+            Err(error) => Stepped::Ended(Err(error)),
         };
-        let stepped = in_flight
-            .step(&mut store.as_context_mut(), waited, &mut recorder)
-            .instrument(span.clone())
-            .await;
         match stepped {
             Stepped::Waiting(in_flight) => BusyStep::Waiting(BusyInvocation {
                 in_flight,
@@ -904,19 +906,21 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .map(|result| result.map_or(Invoked::Declined, Invoked::Ended))
             .map_err(InvocationFailure::Execution),
             (Ok(lowered), StartIn::BusyPeriod { .. }) => {
-                let PrimaryRuntime::Wasm { store, instance } = &mut *self.store else {
-                    unreachable!("only Wasm agent invocations join a busy period")
+                let started = match self.store.wasm_mut() {
+                    Ok((instance, store)) => {
+                        start_overlapping_invocation(
+                            lowered,
+                            store,
+                            instance,
+                            invocation,
+                            stream_session,
+                            recorder,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
                 };
-                match start_overlapping_invocation(
-                    lowered,
-                    store,
-                    instance,
-                    invocation,
-                    stream_session,
-                    recorder,
-                )
-                .await
-                {
+                match started {
                     Ok(OverlappingStart::InFlight(in_flight)) => {
                         return Ok(Invoked::InFlight {
                             in_flight,

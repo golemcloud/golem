@@ -81,11 +81,12 @@ impl OwnedHttpRequest {
             uri = uri.path_and_query(path);
         }
         let uri = uri.build().map_err(|_| ErrorCode::HttpRequestUriInvalid)?;
-        let mut request = http::Request::builder().method(method).uri(uri);
-        *request.headers_mut().unwrap() = headers.into();
-        let request = request
+        let mut request = http::Request::builder()
+            .method(method)
+            .uri(uri)
             .body(body)
             .map_err(|error| ErrorCode::InternalError(Some(error.to_string())))?;
+        *request.headers_mut() = headers.into();
         Ok((request, options.as_deref().copied()))
     }
 }

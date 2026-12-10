@@ -420,7 +420,9 @@ pub async fn invoke_primary_observed<Ctx: WorkerCtx>(
         .durable_ctx()
         .stream_runtime_teardown_signal();
     let PrimaryRuntime::Host(host) = runtime else {
-        unreachable!()
+        return Err(WorkerExecutorError::runtime(
+            "an external tool invocation needs a host primary",
+        ));
     };
     let (context, tasks, monitor) = host.share(async move {
         if let Some(body) = body {

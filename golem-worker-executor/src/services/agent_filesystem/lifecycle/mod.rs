@@ -553,6 +553,8 @@ pub(crate) enum AccessError {
     WrongGeneration,
     ReadOnly,
     NotPermitted,
+    /// A file operation on a descriptor of a directory.
+    NotAFile,
 }
 
 impl Display for AccessError {
@@ -565,6 +567,7 @@ impl Display for AccessError {
             }
             Self::ReadOnly => formatter.write_str("filesystem directory lacks mutation capability"),
             Self::NotPermitted => formatter.write_str("filesystem target is read-only"),
+            Self::NotAFile => formatter.write_str("filesystem descriptor is not a file"),
         }
     }
 }

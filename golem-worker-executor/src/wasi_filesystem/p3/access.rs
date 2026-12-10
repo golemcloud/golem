@@ -343,8 +343,8 @@ where
     };
     let terminal_error =
         |error: TerminalCallError| wasmtime::Error::from_anyhow(error.into_marked_anyhow());
-    let live_call = if call.is_live() {
-        Some(call)
+    let mut call = if call.is_live() {
+        call
     } else {
         permit = None;
         match call
@@ -360,10 +360,9 @@ where
                     history,
                 });
             }
-            DeferredCallReplayOutcome::Incomplete(call) => Some(call),
+            DeferredCallReplayOutcome::Incomplete(call) => call,
         }
     };
-    let mut call = live_call.unwrap();
     let response = match denied {
         Some(denied) => denied,
         None => live()

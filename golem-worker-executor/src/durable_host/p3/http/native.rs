@@ -49,12 +49,33 @@ impl Drop for NativeSendTerminal {
 }
 
 pub struct NativeResponse<Ctx: WorkerCtx> {
-    response: Option<http::Response<UnsyncBoxBody<Bytes, ErrorCode>>>,
+    response: http::Response<UnsyncBoxBody<Bytes, ErrorCode>>,
+    registration: NativeResponseRegistration<Ctx>,
+}
+
+impl<Ctx: WorkerCtx> NativeResponse<Ctx> {
+    fn new(
+        response: http::Response<UnsyncBoxBody<Bytes, ErrorCode>>,
+        context: crate::durable_host::concurrent::SharedDurableContext<Ctx>,
+    ) -> Self {
+        Self {
+            response,
+            registration: NativeResponseRegistration {
+                state: None,
+                context,
+            },
+        }
+    }
+}
+
+/// The open response state of a native send. Dropping it before the body is consumed abandons
+/// the send span.
+struct NativeResponseRegistration<Ctx: WorkerCtx> {
     state: Option<OpenP3HttpResponseState>,
     context: crate::durable_host::concurrent::SharedDurableContext<Ctx>,
 }
 
-impl<Ctx: WorkerCtx> Drop for NativeResponse<Ctx> {
+impl<Ctx: WorkerCtx> Drop for NativeResponseRegistration<Ctx> {
     fn drop(&mut self) {
         if let Some(state) = self.state.take()
             && state.span.claim_closure()
@@ -297,15 +318,14 @@ impl<Ctx: WorkerCtx> HttpSendAccess<Ctx, Ctx> for NativeToolContext<Ctx> {
                 FieldMap::new_immutable(&mut ctx.http_hooks, std::mem::take(&mut parts.headers))
                     .into();
         });
-        Ok(NativeResponse {
-            response: Some(http::Response::from_parts(parts, body)),
-            state: None,
-            context: self.shared.clone(),
-        })
+        Ok(NativeResponse::new(
+            http::Response::from_parts(parts, body),
+            self.shared.clone(),
+        ))
     }
 
     fn response_head(&self, response: &Self::Response) -> HttpResult<SerializableResponseHeaders> {
-        let response = response.response.as_ref().unwrap();
+        let response = &response.response;
         Ok(SerializableResponseHeaders {
             status: response.status().as_u16(),
             headers: serialize_headers(response.headers()),
@@ -332,17 +352,13 @@ impl<Ctx: WorkerCtx> HttpSendAccess<Ctx, Ctx> for NativeToolContext<Ctx> {
                     )
                     .map_err(HttpError::trap)?;
                 *response.headers_mut() = deserialize_headers(headers.headers);
-                Ok(NativeResponse {
-                    response: Some(response),
-                    state: None,
-                    context: self.shared.clone(),
-                })
+                Ok(NativeResponse::new(response, self.shared.clone()))
             }
         }
     }
 
     fn register_response(&self, response: &mut Self::Response, state: OpenP3HttpResponseState) {
-        response.state = Some(state);
+        response.registration.state = Some(state);
     }
 
     fn start_transmission(
@@ -351,8 +367,12 @@ impl<Ctx: WorkerCtx> HttpSendAccess<Ctx, Ctx> for NativeToolContext<Ctx> {
         _: Option<OplogIndex>,
         _: InvocationIdSource,
     ) -> wasmtime::Result<()> {
-        debug_assert!(pending.is_none());
-        Ok(())
+        match pending {
+            None => Ok(()),
+            Some(_) => Err(wasmtime::Error::msg(
+                "a native HTTP request has no guest body to transmit",
+            )),
+        }
     }
 }
 
@@ -381,7 +401,7 @@ pub async fn send<Ctx: WorkerCtx>(
             .map_err(|never| match never {})
             .boxed_unsync(),
     };
-    let mut response = match send_with_durability::<Ctx, Ctx, Cancellable, _>(
+    let response = match send_with_durability::<Ctx, Ctx, Cancellable, _>(
         context,
         request,
         DurableFunctionType::WriteRemote,
@@ -396,8 +416,12 @@ pub async fn send<Ctx: WorkerCtx>(
             };
         }
     };
-    let (parts, body) = response.response.take().unwrap().into_parts();
-    let state = response.state.take();
+    let NativeResponse {
+        response,
+        mut registration,
+    } = response;
+    let (parts, body) = response.into_parts();
+    let state = registration.state.take();
     match super::response_body::consume_native(context, body, state, max_body_bytes).await? {
         Ok((body, trailers)) => Ok(Ok(NativeHttpResponse {
             response: http::Response::from_parts(parts, body),

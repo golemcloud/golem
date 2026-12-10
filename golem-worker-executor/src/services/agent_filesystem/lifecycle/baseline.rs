@@ -568,7 +568,8 @@ where
             AccessError::Revoked
             | AccessError::WrongGeneration
             | AccessError::ReadOnly
-            | AccessError::NotPermitted => CaptureError::Invalidated,
+            | AccessError::NotPermitted
+            | AccessError::NotAFile => CaptureError::Invalidated,
         })?;
     let result = match tokio::time::timeout(wait, generation.registry.wait_for_calls()).await {
         Ok(()) => run(Arc::clone(&generation)).await,

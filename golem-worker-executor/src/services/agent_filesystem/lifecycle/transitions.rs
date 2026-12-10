@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::filesystem::errors::OperationContext;
+use std::sync::PoisonError;
 
 impl<Adapter: SandboxFilesystemAdapter> FilesystemGenerationHandle<Adapter> {
     /// Gives one body its own admission and drainage boundary without sealing its siblings.
@@ -61,14 +62,22 @@ impl<Adapter: SandboxFilesystemAdapter> FilesystemGenerationHandle<Adapter> {
             .clone();
         let mut handle = self.clone();
         loop {
-            if registry.state.lock().unwrap().resident {
+            if registry
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .resident
+            {
                 handle.phase = GenerationHandlePhase::Resident;
             }
             match prepare(&handle) {
                 Ok(call) => return call.await,
                 Err(error @ (AccessError::Revoked | AccessError::Transitioning)) => {
                     let handover = {
-                        let state = registry.state.lock().unwrap();
+                        let state = registry
+                            .state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
                         if state.resident && handle.phase == GenerationHandlePhase::Reconstruction {
                             continue;
                         }
@@ -87,7 +96,13 @@ impl<Adapter: SandboxFilesystemAdapter> FilesystemGenerationHandle<Adapter> {
                                     let changed = invocation.activity.changed.notified();
                                     tokio::pin!(changed);
                                     changed.as_mut().enable();
-                                    if invocation.activity.state.lock().unwrap().closed {
+                                    if invocation
+                                        .activity
+                                        .state
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .closed
+                                    {
                                         break;
                                     }
                                     changed.await;
@@ -99,13 +114,21 @@ impl<Adapter: SandboxFilesystemAdapter> FilesystemGenerationHandle<Adapter> {
                         tokio::pin!(changed, invocation_changed);
                         changed.as_mut().enable();
                         let closed = handle.invocation.as_ref().is_some_and(|invocation| {
-                            invocation.activity.state.lock().unwrap().closed
+                            invocation
+                                .activity
+                                .state
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .closed
                         });
                         if closed {
                             return Err(Error::Access(AccessError::Revoked));
                         }
                         {
-                            let state = registry.state.lock().unwrap();
+                            let state = registry
+                                .state
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
                             if !state.admission.can_return_node() {
                                 return Err(Error::Access(AccessError::Revoked));
                             }
@@ -525,7 +548,11 @@ pub(crate) fn finish_reconstruction<Adapter: SandboxFilesystemAdapter>(
             .as_ref()
             .expect("reconstructed filesystem has no generation")
             .registry;
-        registry.state.lock().unwrap().resident = true;
+        registry
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resident = true;
         registry.changed.notify_waiters();
         Ok(filesystem)
     }
@@ -537,10 +564,15 @@ async fn complete_reconstruction<Adapter: SandboxFilesystemAdapter>(
 ) -> Result<ResidentFilesystem<Adapter>, ReconstructionFailure<Adapter>> {
     generation.registry.wait_for_calls().await;
     let result = if stage.initial_files_materialized && stage.replay_drained {
-        generation
-            .observe_usage()
-            .await
-            .and_then(|usage| verify_usage_within_limits(usage, *generation.limits.lock().unwrap()))
+        generation.observe_usage().await.and_then(|usage| {
+            verify_usage_within_limits(
+                usage,
+                *generation
+                    .limits
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            )
+        })
     } else {
         Err(Error::RuntimeInvalidated)
     };
@@ -617,7 +649,10 @@ async fn complete_limit_transition<Adapter: SandboxFilesystemAdapter>(
     limits: ResolvedStorageLimits,
 ) -> Result<LimitTransition<Adapter>, LimitFailure<Adapter>> {
     generation.registry.wait_for_calls().await;
-    let current_limits = *generation.limits.lock().unwrap();
+    let current_limits = *generation
+        .limits
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let sandbox_limits = match (current_limits, limits) {
         (_, ResolvedStorageLimits::Finite(limits)) => Some(limits),
         (ResolvedStorageLimits::Finite(_), ResolvedStorageLimits::Unlimited) => {
@@ -643,7 +678,10 @@ async fn complete_limit_transition<Adapter: SandboxFilesystemAdapter>(
                     source: Error::RuntimeInvalidated,
                 });
             }
-            *generation.limits.lock().unwrap() = limits;
+            *generation
+                .limits
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = limits;
             if installed.is_some_and(|installed| {
                 decide_limit_transition(installed.allocation, installed.limits)
                     == LimitDecision::MustUnload

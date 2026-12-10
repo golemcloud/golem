@@ -281,7 +281,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         if let Some(result) = receipt.borrow_and_update().clone() {
                             return result;
                         }
-                        receipt.changed().await.expect("worker retains retirement receipt");
+                        if receipt.changed().await.is_err() {
+                            // Without a receipt, the completion of the retirement decides.
+                            return std::future::pending().await;
+                        }
                     }
                 } => {
                     result?;

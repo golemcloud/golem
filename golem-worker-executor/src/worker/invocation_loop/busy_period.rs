@@ -123,10 +123,12 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                         receiver.recv().await
                     }
                 };
-                let PrimaryRuntime::Wasm { store, .. } = &mut *store else {
-                    unreachable!("only Wasm agent invocations join a busy period")
-                };
-                run_busy_period(&mut store.as_context_mut(), &mut in_flight, wake).await
+                match store.wasm_mut() {
+                    Ok((_, store)) => {
+                        run_busy_period(&mut store.as_context_mut(), &mut in_flight, wake).await
+                    }
+                    Err(error) => Err(GuestCallSettlementError::Infrastructure(error)),
+                }
             }
         };
         match stop {
@@ -156,10 +158,10 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     pub async fn run_until_guest_blocks(&mut self) -> Option<CommandOutcome> {
         let result = {
             let mut runtime = self.store.lock().await;
-            let PrimaryRuntime::Wasm { store, .. } = &mut *runtime else {
-                unreachable!("only Wasm agent invocations join a busy period")
-            };
-            run_until_guest_blocks(&mut store.as_context_mut()).await
+            match runtime.wasm_mut() {
+                Ok((_, store)) => run_until_guest_blocks(&mut store.as_context_mut()).await,
+                Err(error) => Err(GuestCallSettlementError::Infrastructure(error)),
+            }
         };
         match result {
             Ok(()) => None,
