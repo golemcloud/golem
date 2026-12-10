@@ -225,7 +225,7 @@ use golem_worker_executor::{
 };
 use prometheus::Registry;
 use regex::Regex;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -1322,10 +1322,10 @@ impl TestWorkerExecutor {
             ))
     }
 
-    /// Makes the next `OplogService::retention` lookup of the agent answer `retention` instead of
-    /// the stored retention. Later lookups read the stored retention again. A test uses it to
-    /// move the retained start between two lookups of one call, as deleting and creating the
-    /// agent again does.
+    /// Queues `retention` as the answer of an `OplogService::retention` lookup of the agent,
+    /// instead of the stored retention. Each lookup takes the oldest queued answer, and a lookup
+    /// without a queued answer reads the stored retention. A test uses it to move the retained
+    /// start between two lookups of one call, as deleting and creating the agent again does.
     pub fn answer_next_oplog_retention(
         &self,
         agent_id: &AgentId,
@@ -1335,10 +1335,12 @@ impl TestWorkerExecutor {
             .oplog_retention_answers
             .lock()
             .unwrap()
-            .insert(
-                OwnedAgentId::new(self.context.default_environment_id, agent_id),
-                retention,
-            );
+            .entry(OwnedAgentId::new(
+                self.context.default_environment_id,
+                agent_id,
+            ))
+            .or_default()
+            .push_back(retention);
     }
 
     pub fn oplog_service_call_count(&self, agent_id: &AgentId, api: &'static str) -> usize {
@@ -7564,7 +7566,7 @@ pub struct AdditionalTestDeps {
         std::sync::Mutex<
             HashMap<
                 OwnedAgentId,
-                golem_worker_executor::services::oplog::retention::OplogRetention,
+                VecDeque<golem_worker_executor::services::oplog::retention::OplogRetention>,
             >,
         >,
     >,
@@ -8250,7 +8252,8 @@ impl AdditionalTestDeps {
         self.oplog_retention_answers
             .lock()
             .unwrap()
-            .remove(owned_agent_id)
+            .get_mut(owned_agent_id)
+            .and_then(VecDeque::pop_front)
     }
 
     fn oplog_service_reads(&self, owned_agent_id: &OwnedAgentId) -> Vec<(OplogIndex, u64)> {

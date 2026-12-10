@@ -7577,6 +7577,185 @@ async fn an_oplog_enrichment_repair_reads_no_divergence_that_its_grant_check_omi
     Ok(())
 }
 
+/// `enrich-oplog-entries` checks the grant for the `Start` of a passed RPC `End` whose response
+/// refers to its remote result, before it reads that `Start`. The oplog of the target holds the
+/// `Start` at 140 and the `RemoteResult` session record at 150, and the reader passes the `End`
+/// at 160. The attribution of the `End` reads a retained start after the `Start`, so it neither
+/// checks nor reads the `Start`; the grant check and the public form read the whole oplog. A
+/// reader whose grant covers the session record and the `End` but not the `Start` is refused,
+/// and the call does not read the `Start`. A reader whose grant also covers the `Start` gets the
+/// entry.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn oplog_enrichment_checks_the_grant_for_an_rpc_start_that_its_attribution_omitted(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::durable_stream::{
+        DURABLE_STREAM_FORMAT_VERSION, StreamRegistrationInvocation, StreamSessionRecord,
+        StreamSessionRemoteResultRecord,
+    };
+    use golem_common::model::oplog::payload::types::{RecordedRpcResult, RemoteResultReference};
+    use golem_common::model::oplog::{
+        DurableFunctionType, HostResponseGolemRpcInvokeAndAwait, LogLevel, OplogPayload,
+    };
+    use prost::Message;
+
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    let target_component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let target_agent = agent_key!("GolemHostApi", "omitted-rpc-start-target");
+    configure_scope_card_root(&authority, &target_component, &target_agent)?;
+    let target = executor
+        .start_agent(&target_component.id, target_agent.clone())
+        .await?;
+
+    let (rpc_start, session, end) = (
+        OplogIndex::from_u64(140),
+        OplogIndex::from_u64(150),
+        OplogIndex::from_u64(160),
+    );
+    let session_key = StreamRegistrationInvocation::Local(uuid::Uuid::new_v4().into());
+    let tip = executor.get_oplog_last_index(&target).await?;
+    assert!(tip < rpc_start.as_u64());
+    for index in (tip + 1)..=session.as_u64() {
+        let timestamp = golem_common::model::Timestamp::now_utc();
+        let entry = if index == rpc_start.as_u64() {
+            OplogEntry::Start {
+                timestamp,
+                parent_start_index: None,
+                function_name: HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult,
+                invocation_id: None,
+                observational_owner: None,
+                request: None,
+                durable_function_type: DurableFunctionType::WriteRemote,
+                span_started: None,
+                denial: None,
+            }
+        } else if index == session.as_u64() {
+            let value = golem_common::schema::streaming::encode_recursive_stream_value(
+                &SchemaValue::String("the remote result".into()),
+                |_, _| Ok(0),
+            )
+            .map_err(|error| anyhow::anyhow!(error))?
+            .encode_to_vec();
+            OplogEntry::StreamSession {
+                timestamp,
+                entity_parent_start_index: None,
+                record: OplogPayload::Inline(Box::new(StreamSessionRecord::RemoteResult(
+                    StreamSessionRemoteResultRecord {
+                        format_version: DURABLE_STREAM_FORMAT_VERSION,
+                        session_key: session_key.clone(),
+                        result: value,
+                        stream_mappings: vec![],
+                    },
+                ))),
+                summary: None,
+            }
+        } else {
+            OplogEntry::Log {
+                timestamp,
+                parent_start_index: None,
+                level: LogLevel::Stderr,
+                context: String::new(),
+                message: "filler".to_string(),
+                trace_context: None,
+            }
+        };
+        let added = executor
+            .add_and_commit_oplog_entry(&target.agent_id(), entry)
+            .await?;
+        assert_eq!(added.as_u64(), index);
+    }
+    let response = golem_common::serialization::serialize(&HostResponse::from(
+        HostResponseGolemRpcInvokeAndAwait {
+            result: RecordedRpcResult::Remote(RemoteResultReference {
+                index: session,
+                session_key,
+            }),
+        },
+    ))
+    .map_err(|error| anyhow::anyhow!(error))?;
+
+    let mut results = Vec::new();
+    for (name, start_granted) in [("rpc-start-ungranted", false), ("rpc-start-granted", true)] {
+        let mut grants = vec![
+            "agent(?agent) @ * : view : *".to_string(),
+            format!("oplog(?env/*/*) @ * : read : start={session}:end={end}"),
+        ];
+        if start_granted {
+            grants.push(format!(
+                "oplog(?env/*/*) @ * : read : start={rpc_start}:end={rpc_start}"
+            ));
+        }
+        let reader = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .name(name)
+            .without_default_host_permissions("GolemHostApi")
+            .grant(
+                "GolemHostApi",
+                parse_grants(&grants.iter().map(String::as_str).collect::<Vec<_>>()),
+            )
+            .store()
+            .await?;
+        let reader_agent = agent_key!("GolemHostApi", name);
+        // The target keeps its card as the reader's card becomes the root card.
+        authority.add_card(
+            authority
+                .root_card()
+                .expect("the previous card is the root card"),
+        );
+        configure_scope_card_root(&authority, &reader, &reader_agent)?;
+        executor
+            .start_agent(&reader.id, reader_agent.clone())
+            .await?;
+
+        // The grant check, the attribution and the public form each look up the retention once.
+        executor.answer_next_oplog_retention(&target.agent_id(), OplogRetention::FULL);
+        executor
+            .answer_next_oplog_retention(&target.agent_id(), retention_at(rpc_start.as_u64() + 1));
+        let reads = executor.oplog_service_reads(&target.agent_id()).len();
+        let enriched = executor
+            .invoke_and_await_typed::<Result<(), String>>(
+                &reader,
+                &reader_agent,
+                "enrich_forged_end",
+                data_value!(
+                    target.agent_id(),
+                    end.as_u64(),
+                    rpc_start.as_u64(),
+                    response.clone()
+                ),
+            )
+            .await?;
+        let reads = executor.oplog_service_reads(&target.agent_id())[reads..].to_vec();
+        results.push((name, enriched, reads_index(&reads, rpc_start)));
+    }
+
+    assert_eq!(
+        results,
+        vec![
+            (
+                "rpc-start-ungranted",
+                Err("agent operation permission denied".to_string()),
+                false
+            ),
+            ("rpc-start-granted", Ok(()), true),
+        ],
+        "the call reads the Start of the RPC only with a grant for it"
+    );
+    Ok(())
+}
+
 /// The repair of an incomplete `enrich-oplog-entries` call reads the entries of the current guest
 /// arguments, which an updated guest can change after the recorded `Start` was authorized. So the
 /// repair checks the grant for its read set again: an allowed `Start` whose `End` was lost repairs

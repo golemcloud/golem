@@ -298,6 +298,15 @@ pub trait GolemHostApi {
         entry_index: u64,
         returned_index: u64,
     ) -> Result<(), String>;
+    /// Enriches a forged raw `End` at `entry_index` of the oplog of `agent_id`, whose call starts
+    /// at `start_index` and whose inline response holds the serialized `response`.
+    fn enrich_forged_end(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        start_index: u64,
+        response: Vec<u8>,
+    ) -> Result<(), String>;
     fn get_config_value_result(&self, key: Vec<String>) -> Result<(), String>;
     fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String>;
     fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String>;
@@ -1255,6 +1264,33 @@ impl GolemHostApi for GolemHostApiImpl {
                 component_revision: metadata.component_revision,
             },
         );
+        oplog::enrich_oplog_entries(
+            metadata.environment_id,
+            wire_agent_id(agent_id),
+            vec![(entry_index, entry)],
+            metadata.component_revision,
+        )
+        .map(|_| ())
+    }
+
+    fn enrich_forged_end(
+        &self,
+        agent_id: AgentId,
+        entry_index: u64,
+        start_index: u64,
+        response: Vec<u8>,
+    ) -> Result<(), String> {
+        use gated_host_bindings::golem::api::oplog;
+
+        let metadata = host_api::get_self_metadata().map_err(|error| format!("{error:?}"))?;
+        let entry = oplog::OplogEntry::End(oplog::RawEndParameters {
+            timestamp: golem_rust::wasip3::clocks::system_clock::now(),
+            start_index,
+            response: Some(oplog::OplogPayload::Inline(response)),
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+        });
         oplog::enrich_oplog_entries(
             metadata.environment_id,
             wire_agent_id(agent_id),
