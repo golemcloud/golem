@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{Card, CardId, ParseError, TypeOrTool};
+use super::{Card, CardId, Grant, ParseError, TypeOrTool};
 use crate::base_model::agent::AgentTypeName;
 use crate::base_model::agent_secret::CanonicalAgentSecretPath;
 use crate::base_model::caller::Pair;
@@ -66,7 +66,7 @@ pub fn default_agent_card(
 ) -> Result<Card, ParseError> {
     let secret_grants = secret_paths
         .iter()
-        .map(|path| secret_grant("*", path))
+        .map(|path| secret_grant("?agent", "*", path))
         .collect::<Result<_, _>>()?;
     default_card(
         holder,
@@ -91,8 +91,12 @@ pub fn default_tool_card(
     secret_keys_revealable: &SecretKeyScope,
 ) -> Result<Card, ParseError> {
     let tool_selector = format!("?env/{tool_name}");
-    let mut secret_grants = secret_scope_grants("hold", secret_keys_readable)?;
-    secret_grants.extend(secret_scope_grants("reveal", secret_keys_revealable)?);
+    let mut secret_grants = secret_scope_grants(&tool_selector, "hold", secret_keys_readable)?;
+    secret_grants.extend(secret_scope_grants(
+        &tool_selector,
+        "reveal",
+        secret_keys_revealable,
+    )?);
     default_card(
         holder,
         TypeOrTool::Tool {
@@ -104,44 +108,66 @@ pub fn default_tool_card(
     )
 }
 
-fn secret_scope_grants(verb: &str, scope: &SecretKeyScope) -> Result<Vec<String>, ParseError> {
+fn secret_scope_grants(
+    holder_selector: &str,
+    verb: &str,
+    scope: &SecretKeyScope,
+) -> Result<Vec<Grant>, ParseError> {
     match scope {
-        SecretKeyScope::All => Ok(vec![format!("secret(?env) @ ?agent : {verb} : *")]),
-        SecretKeyScope::Keys(keys) => keys.iter().map(|key| secret_grant(verb, key)).collect(),
+        SecretKeyScope::All => Ok(vec![
+            format!("secret(?env) @ {holder_selector} : {verb} : *").parse()?,
+        ]),
+        SecretKeyScope::Keys(keys) => keys
+            .iter()
+            .map(|key| secret_grant(holder_selector, verb, key))
+            .collect(),
     }
 }
 
-/// A secret grant over one exact key. A segment that is empty or holds `.` or `*` would make the
-/// resource another key or a pattern, so it fails, as it fails in the executor's secret checks.
-fn secret_grant(verb: &str, path: &CanonicalAgentSecretPath) -> Result<String, ParseError> {
+/// A secret grant over one exact key. The holder's selector goes only into the recipient, so it
+/// never rewrites the key. A segment that is empty or holds `.` or `*` would make the resource
+/// another key or a pattern, as it would in the executor's secret checks. The grant parser trims
+/// white space from the resource, so a key that the parsed grant does not print back also fails.
+fn secret_grant(
+    holder_selector: &str,
+    verb: &str,
+    path: &CanonicalAgentSecretPath,
+) -> Result<Grant, ParseError> {
+    let key = path.to_string();
+    let invalid = || ParseError::InvalidResource {
+        class: "secret".into(),
+        resource: key.clone(),
+    };
     let exact = !path.0.is_empty()
         && path
             .0
             .iter()
             .all(|segment| !segment.is_empty() && !segment.contains('.') && !segment.contains('*'));
-    if exact {
-        Ok(format!("secret(?env) @ ?agent : {verb} : {path}"))
-    } else {
-        Err(ParseError::InvalidResource {
-            class: "secret".into(),
-            resource: path.to_string(),
-        })
+    if !exact {
+        return Err(invalid());
     }
+    let grant: Grant = format!("secret(?env) @ {holder_selector} : {verb} : {key}").parse()?;
+    if grant.resource().to_string() != key {
+        return Err(invalid());
+    }
+    Ok(grant)
 }
 
 fn default_card(
     holder: Pair,
     declared_by: TypeOrTool,
     holder_selector: &str,
-    secret_grants: Vec<String>,
+    secret_grants: Vec<Grant>,
 ) -> Result<Card, ParseError> {
-    let grants = LEADING_GRANTS
-        .iter()
-        .map(|line| line.to_string())
-        .chain(secret_grants)
-        .chain(TRAILING_GRANTS.iter().map(|line| line.to_string()))
-        .map(|line| line.replace("?agent", holder_selector).parse())
-        .collect::<Result<_, _>>()?;
+    let fixed = |lines: &[&str]| -> Result<Vec<Grant>, ParseError> {
+        lines
+            .iter()
+            .map(|line| line.replace("?agent", holder_selector).parse())
+            .collect()
+    };
+    let mut grants = fixed(&LEADING_GRANTS)?;
+    grants.extend(secret_grants);
+    grants.extend(fixed(&TRAILING_GRANTS)?);
     Ok(Card {
         id: CardId::Initial {
             holder,

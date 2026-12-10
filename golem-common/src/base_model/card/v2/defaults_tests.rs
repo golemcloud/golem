@@ -216,6 +216,10 @@ fn a_secret_path_that_is_not_one_exact_key_fails() {
         secret_path(&["service.apiKey"]),
         secret_path(&["service", ""]),
         secret_path(&[]),
+        secret_path(&[" lead"]),
+        secret_path(&["trail "]),
+        secret_path(&["service", "apiKey\t"]),
+        secret_path(&["x?agent"]),
     ] {
         assert!(
             default_agent_card(
