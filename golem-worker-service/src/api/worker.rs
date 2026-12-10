@@ -262,6 +262,7 @@ impl WorkerApi {
                 .resume(
                     &agent_id,
                     false,
+                    false,
                     expected_fingerprint.0,
                     auth,
                     Surface::Rest,

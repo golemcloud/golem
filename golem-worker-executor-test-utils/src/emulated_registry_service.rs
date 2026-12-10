@@ -369,6 +369,7 @@ registry_service! {
         resolve_agent_type_by_names(ResolveAgentTypeByNamesRequest) -> ResolveAgentTypeByNamesResponse;
         resolve_type_id(ResolveTypeIdRequest) -> ResolveTypeIdResponse;
         resolve_tool_type_id(ResolveToolTypeIdRequest) -> ResolveToolTypeIdResponse;
+        allocate_imported_tool_type_id(AllocateImportedToolTypeIdRequest) -> AllocateImportedToolTypeIdResponse;
         resolve_agent_type_name(ResolveAgentTypeNameRequest) -> ResolveAgentTypeNameResponse;
         get_deployed_agent_type(GetDeployedAgentTypeRequest) -> GetDeployedAgentTypeResponse;
         get_active_routes_for_domain(GetActiveRoutesForDomainRequest) -> GetActiveRoutesForDomainResponse;

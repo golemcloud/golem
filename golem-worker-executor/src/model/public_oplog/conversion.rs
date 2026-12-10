@@ -17,6 +17,7 @@ use crate::services::oplog::{
     OplogPayloadDownloadError, OplogReadError, OplogReadSource, UnreadableOplog,
 };
 use golem_common::model::durable_stream::StreamSessionRecord;
+use golem_common::model::oplog::payload::public_egress::host_request_to_public_value;
 use golem_common::model::oplog::payload::types::{
     PublicRpcResponse, PublicSecretDisguised, PublicToolOperationTerminal, RecordedRpcResult,
     RecordedToolResult, RemoteResultReference, SerializableCustomToolError, SerializableToolError,
@@ -285,6 +286,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
         component_revision: ComponentRevision,
         claims: ClaimVisibility,
         pinned_plugins: Option<&[InstalledPlugin]>,
+        expected_request_window: Option<&RangeInclusive<OplogIndex>>,
     ) -> Result<Self, PublicEntryError> {
         let standalone = owner_kind == OwnerKind::StandaloneTool;
         let value = match value {
@@ -628,11 +630,13 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     }
                 };
 
+                // The entry records the revision that ran the invocation. A read that starts inside
+                // a region that a revert deleted can hold another revision.
                 let public_result = agent_invocation_result_to_public(
                     components.clone(),
                     owner_component_id,
                     agent_type_name,
-                    component_revision,
+                    entry_component_revision,
                     method_name.clone(),
                     invocation_result,
                 )
@@ -853,16 +857,21 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 update_attempt_index,
                 failure_class,
                 divergence: match divergence {
-                    Some(divergence) => Some(
-                        with_expected_request(
-                            divergence,
-                            &oplog_service,
-                            owned_agent_id,
-                            agent_mode,
+                    Some(divergence)
+                        if expected_request_window
+                            .is_none_or(|window| window.contains(&divergence.oplog_index)) =>
+                    {
+                        Some(
+                            with_expected_request(
+                                divergence,
+                                &oplog_service,
+                                owned_agent_id,
+                                agent_mode,
+                            )
+                            .await,
                         )
-                        .await,
-                    ),
-                    None => None,
+                    }
+                    divergence => divergence,
                 },
                 snapshot_assisted_details: snapshot_assisted_details.map(|details| {
                     PublicFailedSnapshotAssistedUpdateDetails {
@@ -985,9 +994,11 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             OplogEntry::Revert {
                 timestamp,
                 dropped_region,
+                restored_revision,
             } => Ok(PublicOplogEntry::Revert(RevertParams {
                 timestamp,
                 dropped_region,
+                restored_revision,
             })),
             OplogEntry::CancelPendingInvocation {
                 timestamp,
@@ -1080,6 +1091,28 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     filesystem_snapshot: filesystem_snapshot.into(),
                 },
             )),
+            OplogEntry::RpcWaiterRegistered {
+                timestamp,
+                invocation_id,
+                waiter_agent_id,
+                waiter_environment_id,
+                waiter_fingerprint,
+            } => Ok(PublicOplogEntry::RpcWaiterRegistered(
+                RpcWaiterRegisteredParams {
+                    timestamp,
+                    invocation_id,
+                    waiter_agent_id,
+                    waiter_environment_id,
+                    waiter_fingerprint,
+                },
+            )),
+            OplogEntry::RpcWaitersWoken {
+                timestamp,
+                invocation_id,
+            } => Ok(PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+                timestamp,
+                invocation_id,
+            })),
             OplogEntry::SpanClosed {
                 timestamp,
                 resource_start_index,
@@ -1459,9 +1492,7 @@ async fn public_host_request(
                 .into_typed_schema_value()
                 .map_err(|error| error.to_string())?)
         }
-        other => Ok(other
-            .into_typed_schema_value()
-            .map_err(|error| error.to_string())?),
+        other => Ok(host_request_to_public_value(other)?),
     }
 }
 

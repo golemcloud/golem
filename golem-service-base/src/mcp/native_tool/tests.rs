@@ -76,6 +76,48 @@ fn tool(root: CommandNode) -> Tool {
 }
 
 #[test]
+fn native_tool_schema_export_reports_malformed_examples() {
+    let mut command = body();
+    command.result = Some(ResultSpec {
+        type_: SchemaType::string(),
+        doc: Doc::default(),
+        formatters: vec![Formatter {
+            name: "json".into(),
+            doc: Doc::default(),
+        }],
+        default_formatter: "json".into(),
+    });
+    let mut export = compile(&tool(node("root", Some(command))))
+        .unwrap()
+        .remove(0);
+    assert!(export.input_json_schema().is_ok());
+    assert!(export.output_json_schema().is_ok());
+    export.input_schema.root.metadata_mut().examples = vec!["Ada".into()];
+    export.definition.commands.nodes[0]
+        .body
+        .as_mut()
+        .unwrap()
+        .result
+        .as_mut()
+        .unwrap()
+        .type_
+        .metadata_mut()
+        .examples = vec!["Ada".into()];
+    assert!(
+        export
+            .input_json_schema()
+            .unwrap_err()
+            .contains("invalid schema example")
+    );
+    assert!(
+        export
+            .output_json_schema()
+            .unwrap_err()
+            .contains("invalid schema example")
+    );
+}
+
+#[test]
 fn native_json_parameter_projects_inline_and_preserves_object_arguments() {
     let mut command = body();
     command.options = vec![option(

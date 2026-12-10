@@ -33,9 +33,11 @@ use golem_common::model::oplog::{
 use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::{AgentResult, CALL_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within};
+use golem_test_framework::dsl::{
+    AgentResult, CALL_TIMEOUT, SETTLE_TIMEOUT, TestDsl, WorkerLogEventStream, within,
+};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::{Calls, OplogRules, OplogView};
+use golem_test_framework::oplog::{Calls, OplogRules, OplogShape, OplogView};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
@@ -56,6 +58,10 @@ use tokio::sync::{Notify, Semaphore};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(
+    #[tagged_as("snapshot_decline")]
+    PrecompiledComponent
+);
 inherit_test_dep!(
     #[tagged_as("host_api_tests")]
     PrecompiledComponent
@@ -205,6 +211,33 @@ fn snapshots_after_last_finished(oplog: &[PublicOplogEntryWithIndex]) -> usize {
 struct SnapshotFallback {
     rejected: OplogIndex,
     loaded: OplogIndex,
+}
+
+/// Waits for the log event that says why a periodic save wrote no snapshot, and gives its message.
+/// The executor emits this message only for a failed save, which restarts the agent; a declined
+/// save emits no event and continues.
+pub(crate) async fn periodic_snapshot_save_failure(
+    events: &mut UnboundedReceiver<LogEvent>,
+) -> String {
+    let message = within(SNAPSHOT_TIMEOUT, "the periodic save failure", async {
+        while let Some(event) = events.recv().await {
+            if let Ok(AgentEvent::Log {
+                context, message, ..
+            }) = AgentEvent::try_from(event)
+                && context == "save-snapshot"
+            {
+                return message;
+            }
+        }
+        panic!("Worker event stream ended before the periodic save failure");
+    })
+    .await
+    .expect("Timed out waiting for the periodic save failure");
+    assert!(
+        message.starts_with("Periodic snapshot save function failed: "),
+        "the save must fail and restart the agent, not decline: {message}"
+    );
+    message
 }
 
 /// Expects the recovery to reject the snapshot at one index with `expected_error` and then to
@@ -1797,6 +1830,94 @@ async fn automatic_snapshot_disabled(
 
 #[test]
 #[tracing::instrument]
+#[timeout("120s")]
+async fn automatic_snapshot_counts_across_residency_and_executor_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_counters,
+        SnapshotPolicy::EveryNInvocation { count: 3 },
+    )
+    .await?;
+    let agent_id = agent_key!("JsonSnapshotCounter", "every-third-across-restarts");
+    // The constructor is the first completed invocation.
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .wait_for_oplog(
+            &worker_id,
+            STATUS_TIMEOUT,
+            "the constructor to complete",
+            |oplog| {
+                oplog
+                    .count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)))
+                    == 1
+            },
+        )
+        .await?;
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
+    executor
+        .interrupt_loaded_worker(
+            &worker_id.agent_id,
+            golem_common::model::InterruptKind::Suspend(golem_common::model::Timestamp::now_utc()),
+        )
+        .await?;
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Suspended, STATUS_TIMEOUT)
+        .await?;
+    within(STATUS_TIMEOUT, "the suspended agent to unload", async {
+        while executor.worker_is_loaded(&worker_id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    executor.resume(&worker_id, false).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "increment", data_value!())
+            .await?,
+        1
+    );
+    assert_eq!(snapshot_count(&executor, &worker_id).await?, 0);
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "increment", data_value!())
+            .await?,
+        2
+    );
+    executor
+        .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SNAPSHOT_TIMEOUT)
+        .await?;
+    assert_eq!(snapshot_count(&executor, &worker_id).await?, 1);
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+            .await?,
+        2
+    );
+    assert_snapshot_recovery_loaded(&mut events).await;
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
 async fn automatic_snapshot_every_2nd_invocation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -2745,9 +2866,16 @@ async fn snapshot_load_rejects_and_falls_back(
     let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
     executor.resume(&worker_id, false).await?;
+    let host_function = match mode {
+        "write" => "golem::api::create_promise",
+        "http" => "http::client::send",
+        _ => "golem::rpc::wasm-rpc::upsert",
+    };
     let fallback = snapshot_recovery_fell_back(
         &mut events,
-        "Read-only agent method attempted a side effect",
+        &format!(
+            "Read-only agent method 'load-snapshot' attempted side effect via '{host_function}'"
+        ),
     )
     .await;
     assert_eq!(
@@ -2806,6 +2934,114 @@ async fn snapshot_load_rejects_and_falls_back(
     );
 
     drop(executor);
+    Ok(())
+}
+
+/// The periodic save hook runs read-only: a write, an HTTP request and an RPC call in it are
+/// refused with a read-only violation of `save-snapshot` before they reach their peer, and the
+/// save writes no snapshot.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn periodic_snapshot_save_refuses_write_http_and_rpc(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        EVERY_INVOCATION,
+    )
+    .await?;
+    let requests = Arc::new(AtomicU32::new(0));
+    let http_peer = LocalHttpServer::serve(Router::new().route(
+        "/",
+        get({
+            let requests = requests.clone();
+            move || {
+                requests.fetch_add(1, Ordering::SeqCst);
+                async { "ok" }
+            }
+        }),
+    ))
+    .await?;
+
+    for (mode, peer, host_function) in [
+        ("write", String::new(), "golem::api::create_promise"),
+        ("http", http_peer.url("/"), "http::client::send"),
+        (
+            "rpc",
+            "periodic-snapshot-save-rpc-peer".to_string(),
+            "golem::rpc::wasm-rpc::upsert",
+        ),
+    ] {
+        let agent_id = agent_key!("SnapshotSaveProbe", mode, peer.clone());
+        let worker_id = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+        let mut events = executor.capture_output(&worker_id).await?;
+        let incremented = executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?;
+        assert_eq!(incremented.into_typed::<u64>()?, 1);
+        let failure = periodic_snapshot_save_failure(&mut events).await;
+        assert!(
+            failure.contains(&format!(
+                "Read-only agent method 'save-snapshot' attempted side effect via '{host_function}'"
+            )),
+            "{mode}: {failure}"
+        );
+        // The save after `increment` ends before the agent runs `get`.
+        let value = executor
+            .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
+            .await?;
+        assert_eq!(
+            value.into_typed::<u64>()?,
+            1,
+            "{mode}: the agent keeps its state"
+        );
+        // The start loads the instance once; the restart after the refused save loads it again.
+        let loads = executor.instance_load_count(&worker_id.agent_id);
+        assert!(
+            loads >= 2,
+            "{mode}: the refused save restarts the agent before `get`, but it loaded {loads} times"
+        );
+        let snapshots = executor
+            .get_oplog(&worker_id, OplogIndex::INITIAL)
+            .await?
+            .snapshot_indexes();
+        assert_eq!(
+            snapshots,
+            Vec::<OplogIndex>::new(),
+            "{mode}: the refused save writes no snapshot"
+        );
+    }
+
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        0,
+        "the HTTP request must not reach the peer"
+    );
+    let rpc_peer_count = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_key!("ReadonlyAgent", "periodic-snapshot-save-rpc-peer"),
+            "get_count",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(
+        rpc_peer_count.into_typed::<u64>()?,
+        0,
+        "the RPC call must not reach the peer"
+    );
     Ok(())
 }
 
@@ -3340,5 +3576,88 @@ async fn monotonic_clock_now_replay_parity(
         recorded_live, recorded_after_replay,
         "monotonic_clock::now() must replay to the same value recorded live"
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn declined_snapshots_retry_after_the_next_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        snapshot_decline,
+        SnapshotPolicy::EveryNInvocation { count: 2 },
+    )
+    .await?;
+    let key = agent_key!("SnapshotDecline");
+    let worker = executor.start_agent(&component.id, key.clone()).await?;
+    let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let restarts = before.count_of(|entry| matches!(entry, PublicOplogEntry::Restart(_)));
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+
+    for expected in 1..=3 {
+        assert_eq!(
+            executor
+                .invoke_and_await_typed::<u32>(&component, &key, "increment", data_value!())
+                .await?,
+            expected
+        );
+        output
+            .wait_for_stdout("snapshot deliberately declined\n", SNAPSHOT_TIMEOUT)
+            .await?;
+    }
+    let declined = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(
+        declined.snapshot_indexes().is_empty(),
+        "declines must not persist snapshots"
+    );
+    assert_eq!(
+        declined.count_of(|entry| matches!(entry, PublicOplogEntry::Restart(_))),
+        restarts,
+        "declines must not reconstruct the instance"
+    );
+
+    executor
+        .invoke_and_await_agent(&component, &key, "allow", data_value!())
+        .await?;
+    // Allowing is the fifth invocation, not a multiple of N: a decline must retry on this call.
+    executor
+        .wait_for_snapshot_after(&worker, OplogIndex::INITIAL, SNAPSHOT_TIMEOUT)
+        .await?;
+    assert_eq!(snapshot_count(&executor, &worker).await?, 1);
+    drop(output);
+
+    check_declined_snapshot_recovery(
+        executor.restart(Teardown::Drop).await?,
+        &component,
+        &key,
+        &worker,
+    )
+    .await
+}
+
+async fn check_declined_snapshot_recovery(
+    executor: TestWorkerExecutor,
+    component: &ComponentDto,
+    key: &ParsedAgentKey,
+    worker: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    let mut events = executor.capture_output(worker).await?;
+    let result = executor
+        .invoke_and_await_typed::<u32>(component, key, "increment", data_value!())
+        .await?;
+    assert_snapshot_recovery_loaded(&mut events).await;
+    assert_eq!(result, 4, "the saved counter must survive reconstruction");
+    let oplog = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
+    OplogShape::of(&oplog).assert_settled();
     Ok(())
 }

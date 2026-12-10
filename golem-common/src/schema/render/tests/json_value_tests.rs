@@ -58,7 +58,7 @@ proptest! {
     fn json_value_validates_against_json_schema((ty, value) in paired_strategy()) {
         let graph = SchemaGraph::anonymous(ty.clone());
         let json = to_json_value(&graph, &ty, &value).expect("to_json_value");
-        let schema = golem_schema::schema::render::json_schema::to_json_schema(&graph, &ty);
+        let schema = golem_schema::schema::render::json_schema::to_json_schema(&graph, &ty).unwrap();
         let compiled = jsonschema::draft202012::new(&schema).expect("compile schema");
         prop_assert!(
             compiled.is_valid(&json),
@@ -847,7 +847,7 @@ fn permission_card_json_round_trip_matches_schema_and_redacts() {
     let decoded = from_json_value(&graph, &ty, &json).expect("decode permission-card");
     assert_eq!(decoded, value);
 
-    let schema = golem_schema::schema::render::json_schema::to_json_schema(&graph, &ty);
+    let schema = golem_schema::schema::render::json_schema::to_json_schema(&graph, &ty).unwrap();
     let compiled = jsonschema::draft202012::new(&schema).expect("compile permission-card schema");
     assert!(
         compiled.is_valid(&json),

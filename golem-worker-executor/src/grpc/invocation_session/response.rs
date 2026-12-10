@@ -17,7 +17,7 @@ use super::{
     InvocationRejectionReason, InvocationResponse, InvocationSessionCompletion, InvocationStart,
     OplogError, SchemaValueStream, SessionError, StreamSession, ToolInvocationOutput,
     WorkerExecutionError, WorkerExecutorError, decode_recursive_stream_value, invocation_response,
-    invocation_session_completion, invocation_session_result, mpsc,
+    invocation_session_completion, invocation_session_result,
 };
 use crate::model::LookupResult;
 use crate::services::HasAll;
@@ -84,7 +84,7 @@ pub(super) async fn persisted_result_and_finished(
 }
 
 pub(super) async fn send_attachment_revocation(
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     revocation: Result<(), SessionError>,
 ) {
     match revocation {
@@ -165,7 +165,7 @@ pub(super) async fn send_resumed_finished<
     D: HasAll<Ctx> + Clone + Send + Sync + 'static,
 >(
     deps: &D,
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     streams: &StreamSession,
     result: Result<(), SessionFailure>,
 ) {
@@ -242,7 +242,7 @@ pub(super) fn pre_acceptance_rejection_reason(
 }
 
 pub(super) async fn send_unvalidated_rejection(
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     reason: InvocationRejectionReason,
     error: String,
     idempotency_key: Option<golem_schema::proto::golem::common::Uuid>,
@@ -266,7 +266,7 @@ pub(super) async fn send_unvalidated_rejection(
 }
 
 pub(super) async fn send_rejection(
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     reason: InvocationRejectionReason,
     error: String,
     start: &InvocationStart,
@@ -275,17 +275,37 @@ pub(super) async fn send_rejection(
 }
 
 pub(super) async fn send_rejection_with_worker_error(
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     reason: InvocationRejectionReason,
     error: String,
     worker_error: Option<WorkerExecutionError>,
     start: &InvocationStart,
 ) {
-    send_unvalidated_rejection(
-        responses,
-        reason,
+    let _ = responses
+        .send(InvocationResponse {
+            response: Some(invocation_response::Response::Rejected(start_rejection(
+                reason,
+                error,
+                worker_error,
+                start,
+            ))),
+        })
+        .await;
+}
+
+/// The rejection of a start. Only a lookup names the final invocation ID, because an ordinary
+/// start has not got one yet.
+fn start_rejection(
+    reason: InvocationRejectionReason,
+    error: String,
+    worker_error: Option<WorkerExecutionError>,
+    start: &InvocationStart,
+) -> InvocationRejected {
+    InvocationRejected {
+        reason: reason as i32,
         error,
-        (start.mode == golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32)
+        idempotency_key: (start.mode
+            == golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32)
             .then(|| {
                 start
                     .idempotency_key
@@ -296,14 +316,14 @@ pub(super) async fn send_rejection_with_worker_error(
                     .map(Into::into)
             })
             .flatten(),
-        super::request::start_agent_id(start),
+        agent_id: super::request::start_agent_id(start),
+        component_revision: None,
         worker_error,
-    )
-    .await;
+    }
 }
 
 async fn send_failure(
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     kind: InvocationFailureKind,
     code: &str,
     message: String,
@@ -345,7 +365,7 @@ pub(super) fn rejection_worker_error(error: &SessionError) -> Option<WorkerExecu
         SessionError::Unreadable(unreadable) => {
             Some(WorkerExecutorError::from(unreadable.clone()).into())
         }
-        error @ SessionError::IncompleteOutput(_) => Some(
+        error @ (SessionError::IncompleteOutput(_) | SessionError::RecoveryRequired) => Some(
             error
                 .clone()
                 .into_worker_executor_error(WorkerExecutorError::runtime)
@@ -355,11 +375,10 @@ pub(super) fn rejection_worker_error(error: &SessionError) -> Option<WorkerExecu
     }
 }
 
-/// Finishes the session on a failure the protocol reports as text. A refused oplog write is not
-/// one: it goes out as the worker error it is, which the worker service reads as a routing miss
-/// and retries on the shard's new owner.
+/// A protocol failure finishes the session. Infrastructure failures abort the attachment:
+/// its poisoned producer cannot certify the stream terminals required by `Finished`.
 pub(super) async fn send_protocol_failure(
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     error: impl Into<SessionError>,
 ) {
     match error.into() {
@@ -373,7 +392,7 @@ pub(super) async fn send_protocol_failure(
         SessionError::Unreadable(unreadable) => {
             send_worker_failure(responses, WorkerExecutorError::from(unreadable)).await
         }
-        error @ SessionError::IncompleteOutput(_) => {
+        error @ (SessionError::IncompleteOutput(_) | SessionError::RecoveryRequired) => {
             send_worker_failure(
                 responses,
                 error.into_worker_executor_error(WorkerExecutorError::runtime),
@@ -393,10 +412,149 @@ pub(super) async fn send_protocol_failure(
     }
 }
 
-pub(super) async fn send_worker_failure(
-    responses: &mpsc::Sender<InvocationResponse>,
+/// The answer to a failure while preparing an attachment, before it is ready. A request that the
+/// executor has not decided yet gets `rejection`. An attachment that a queued `Accepted` already
+/// announced is aborted with the cause: the invocation stays accepted, and a resume reads its
+/// outcome, so the failure is neither a rejection nor a completion.
+fn preparation_failure(
+    queued_accepted: bool,
+    error: WorkerExecutorError,
+    rejection: InvocationRejected,
+) -> Result<InvocationResponse, tonic::Status> {
+    if queued_accepted {
+        Err(worker_failure_status(error))
+    } else {
+        Ok(InvocationResponse {
+            response: Some(invocation_response::Response::Rejected(rejection)),
+        })
+    }
+}
+
+/// The answer to a failed input read while a start prepares its attachment.
+pub fn start_preparation_failure(
+    queued_accepted: bool,
+    error: SessionError,
+    start: &InvocationStart,
+) -> Result<InvocationResponse, tonic::Status> {
+    let rejection = start_rejection(
+        InvocationRejectionReason::Internal,
+        error.to_string(),
+        rejection_worker_error(&error),
+        start,
+    );
+    preparation_failure(
+        queued_accepted,
+        error.into_worker_executor_error(WorkerExecutorError::runtime),
+        rejection,
+    )
+}
+
+/// The idempotency key and agent ID that a resume requested, which its rejection echoes.
+pub type ResumeIdentity = (
+    Option<golem_schema::proto::golem::common::Uuid>,
+    Option<golem_api_grpc::proto::golem::worker::AgentId>,
+);
+
+/// The keyed rejection of a resume that failed before the executor decided.
+pub fn resume_rejection(
+    error: WorkerExecutorError,
+    (idempotency_key, agent_id): ResumeIdentity,
+) -> InvocationRejected {
+    InvocationRejected {
+        reason: pre_acceptance_rejection_reason(&error) as i32,
+        error: error.to_string(),
+        idempotency_key,
+        agent_id,
+        component_revision: None,
+        worker_error: Some(error.into()),
+    }
+}
+
+/// The answer to a failure while a resume prepares its attachment.
+pub fn resume_preparation_failure(
+    queued_accepted: bool,
+    error: WorkerExecutorError,
+    identity: ResumeIdentity,
+) -> Result<InvocationResponse, tonic::Status> {
+    let rejection = resume_rejection(error.clone(), identity);
+    preparation_failure(queued_accepted, error, rejection)
+}
+
+/// Ends the attachment unless its durable authority still holds it, and returns whether it ended.
+/// A later epoch or a detach fences the attachment, which sends `AttachmentRevoked` with
+/// `details`. A failed authority read, such as an unreadable oplog, is no replacement: it aborts
+/// the attachment with the typed cause.
+pub async fn end_unless_current_attachment(
+    responses: &super::InvocationSessionSender,
+    streams: &StreamSession,
+    details: &str,
+) -> bool {
+    match streams.ensure_current_attachment().await {
+        Ok(()) => false,
+        Err(error) if error.starts_with("StaleEpoch:") => {
+            let _ = responses
+                .send(InvocationResponse {
+                    response: Some(invocation_response::Response::AttachmentRevoked(
+                        golem_api_grpc::proto::golem::worker::AttachmentRevoked {
+                            details: details.to_string(),
+                        },
+                    )),
+                })
+                .await;
+            true
+        }
+        Err(error) => {
+            abort_worker_failure(
+                responses,
+                error.into_worker_executor_error(WorkerExecutorError::runtime),
+            )
+            .await;
+            true
+        }
+    }
+}
+
+/// Sends a decided answer, or aborts the attachment with its status.
+pub async fn send_or_abort(
+    responses: &super::InvocationSessionSender,
+    answer: Result<InvocationResponse, tonic::Status>,
+) {
+    match answer {
+        Ok(response) => {
+            let _ = responses.send(response).await;
+        }
+        Err(status) => responses.abort(status).await,
+    }
+}
+
+fn worker_failure_status(error: WorkerExecutorError) -> tonic::Status {
+    use prost::Message;
+    let status: tonic::Status = error.clone().into();
+    let details = WorkerExecutionError::from(error).encode_to_vec();
+    tonic::Status::with_details(status.code(), status.message(), details.into())
+}
+
+pub async fn abort_worker_failure(
+    responses: &super::InvocationSessionSender,
     error: WorkerExecutorError,
 ) {
+    responses.abort(worker_failure_status(error)).await;
+}
+
+pub(super) async fn send_worker_failure(
+    responses: &super::InvocationSessionSender,
+    error: WorkerExecutorError,
+) {
+    if matches!(
+        error,
+        WorkerExecutorError::ShardingNotReady
+            | WorkerExecutorError::OplogFenced { .. }
+            | WorkerExecutorError::OplogFailed { .. }
+            | WorkerExecutorError::RecoveryRequired { .. }
+    ) {
+        abort_worker_failure(responses, error).await;
+        return;
+    }
     let message = error.to_string();
     send_failure(
         responses,

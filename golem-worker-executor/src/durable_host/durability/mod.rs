@@ -27,14 +27,15 @@ use std::future::Future;
 use std::pin::Pin;
 
 mod custom;
+pub use custom::custom_completion_delivery;
 mod errors;
 mod interrupt;
 mod invocation_id;
 mod retry;
 
 pub(crate) use custom::{
-    ActiveCustomInvocation, CustomInvocationScope, GuestTaskContext, OpenCustomInvocationScope,
-    RetryPolicyScope,
+    ActiveCustomInvocation, CustomInvocationScope, GuestTaskContext, NativeCustomInvocationScope,
+    OpenCustomInvocationScope, RetryPolicyScope,
 };
 pub use custom::{
     CustomBeginLifecycle, CustomInvocationContextSnapshot, LiveCustomDurableInvocation,

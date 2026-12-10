@@ -13,7 +13,7 @@ use golem_common::model::application::Application;
 use golem_common::model::component::ComponentId;
 use golem_common::model::environment::Environment;
 use golem_common::model::{AgentFilter, AgentId, FilterComparator, ScanCursor};
-use golem_test_framework::config::dsl_impl::TestUserContext;
+use golem_test_framework::config::dsl_impl::{TestUserContext, fixture_agent_secret_defaults};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{EnvironmentOptions, TestDsl, TestDslExtended};
 use golem_test_framework::model::IFSEntry;
@@ -244,7 +244,11 @@ impl HttpTestContextBuilder {
             .create_http_api_deployment(&environment.id.0, &http_api_deployment_creation)
             .await?;
 
-        let deployment = user.deploy_environment(environment.id).await?;
+        let deployment = user
+            .deploy_environment_with(environment.id, |deployment| {
+                deployment.agent_secret_defaults = fixture_agent_secret_defaults(&self.wasm_name);
+            })
+            .await?;
         let host_header = HeaderValue::from_str(&domain.0)?;
 
         let client = {

@@ -191,59 +191,6 @@ object GolemServer {
           }
     }
 
-  private def provisionSecrets(dir: File): ZIO[Any, Throwable, Unit] = {
-    val secretValues = Map(
-      "apiKey"      -> """"test-api-key"""",
-      "db.password" -> """"test-password""""
-    )
-
-    runGolemCmd(dir, 30L, "secret", "list", "--format", "json").flatMap { listResult =>
-      if (listResult.exitCode != 0)
-        ZIO.fail(new RuntimeException(s"Failed to list secrets: ${listResult.output}"))
-      else {
-        import scala.util.matching.Regex
-
-        val idPattern: Regex   = """"id"\s*:\s*"([^"]+)"""".r
-        val pathPattern: Regex = """"path"\s*:\s*\[([^\]]*)\]""".r
-
-        // Parse each secret block from the JSON array
-        val secretBlocks = listResult.output.split("""\{""").tail.map("{" + _)
-        ZIO.foreachDiscard(secretBlocks) { block =>
-          val idOpt   = idPattern.findFirstMatchIn(block).map(_.group(1))
-          val pathOpt = pathPattern.findFirstMatchIn(block).map(_.group(1))
-
-          (idOpt, pathOpt) match {
-            case (Some(id), Some(pathStr)) =>
-              val normalizedPath = pathStr.replaceAll(""""|\s""", "").split(",").mkString(".")
-              secretValues.get(normalizedPath) match {
-                case Some(value) =>
-                  runGolemCmd(
-                    dir,
-                    30L,
-                    "secret",
-                    "update",
-                    "--id",
-                    id,
-                    "--value",
-                    value
-                  ).flatMap { result =>
-                    if (result.exitCode == 0) ZIO.unit
-                    else
-                      ZIO.fail(
-                        new RuntimeException(
-                          s"Failed to update secret '$normalizedPath' (exit=${result.exitCode}):\n${result.output}"
-                        )
-                      )
-                  }
-                case None => ZIO.unit
-              }
-            case _ => ZIO.unit
-          }
-        }
-      }
-    }
-  }
-
   private def provisionRetryPolicies(dir: File): ZIO[Any, Throwable, Unit] =
     ZIO.foreachDiscard(scalaCliRetryPolicies) { case (name, priority, predicateJson, policyJson) =>
       runGolemCmd(
@@ -322,7 +269,6 @@ object GolemServer {
         server        = GolemServer(process, examplesDir, tsPackagesPath, logFile, exitReported)
         _            <- deploy(examplesDir)
         _            <- provisionRetryPolicies(examplesDir)
-        _            <- provisionSecrets(examplesDir)
       } yield server
     }
 }
@@ -528,7 +474,7 @@ object GolemExamplesIntegrationSpec extends ZIOSpec[GolemServer] {
     Sample(
       "oplog-inspector",
       "samples/oplog-inspector/repl-oplog-inspector.ts",
-      Contains("=== Oplog Inspector")
+      Contains("=== Oplog Inspector", "] by=agent CREATE")
     ),
     Sample(
       "oplog-search",

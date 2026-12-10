@@ -15,8 +15,8 @@
 use golem_common::model::InvocationId;
 use golem_common::model::caller::Caller;
 
+use super::Worker;
 use super::invocation_loop::{EphemeralStart, ephemeral_start_decision};
-use super::{RetirementReason, Worker};
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::{HasAll, HasOplogService, HasWorkerService};
 use crate::workerctx::WorkerCtx;
@@ -124,6 +124,17 @@ fn update_decision(status: &AgentStatus, mode: UpdateMode, disable_wakeup: bool)
                 UpdateDecision::QueueAndStart
             }
         }
+    }
+}
+
+/// The automatic update decision for a never-live agent. Its folded status says only where its
+/// history stops; it runs no live work to interrupt. So every update queues and starts a replay,
+/// except for an exited agent and with `disable_wakeup`.
+fn never_live_update_decision(status: &AgentStatus, disable_wakeup: bool) -> UpdateDecision {
+    match status {
+        AgentStatus::Exited => UpdateDecision::Ignore,
+        _ if disable_wakeup => UpdateDecision::Queue,
+        _ => UpdateDecision::QueueAndStart,
     }
 }
 
@@ -257,7 +268,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         if decision == InterruptDecision::Interrupt {
             worker
-                .interrupt_and_retire(interrupt_kind, RetirementReason::Requested)
+                .interrupt_and_drain_projections(interrupt_kind)
                 .await?;
         } else if let Some(mut await_interruption) = worker.set_interrupting(interrupt_kind).await?
         {
@@ -279,6 +290,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         worker
             .ensure_management_fingerprint(expected_fingerprint)
             .await?;
+        let worker = worker.unretired_generation().await?;
         worker.ensure_component_agent_ingress("resume")?;
         let metadata = worker.try_get_latest_worker_metadata().await?;
 
@@ -367,11 +379,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ));
         }
 
+        let never_live = metadata.last_known_status.never_live;
+        // A never-live agent replays its history on its current revision too. A manual update is
+        // refused as never-live: it runs the save hook as a live invocation of the current
+        // instance, and a never-live agent runs no guest code live, also not a read-only hook.
+        if never_live && mode == UpdateMode::Manual {
+            return Err(WorkerExecutorError::AgentNeverLive {
+                agent_id: owned_agent_id.agent_id,
+            });
+        }
         // A request that stored its update and then failed to read the status after it is
         // retried by its caller. The duplicate checks and the decision read a repaired status, so
         // the retry finds the stored update instead of a status that lags behind it.
         let status = worker.try_get_repaired_status().await?;
-        if status.component_revision == target_revision {
+        if !never_live && status.component_revision == target_revision {
             return Err(WorkerExecutorError::invalid_request(
                 "Worker is already at the target version",
             ));
@@ -439,7 +460,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
 
-        let decision = update_decision(&status.status, mode, disable_wakeup);
+        let decision = if never_live {
+            never_live_update_decision(&status.status, disable_wakeup)
+        } else {
+            update_decision(&status.status, mode, disable_wakeup)
+        };
         match (mode, decision) {
             (UpdateMode::Automatic, UpdateDecision::Ignore) => Err(
                 WorkerExecutorError::invalid_request("Cannot update an exited worker"),
@@ -456,7 +481,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     }
                     UpdateDecision::QueueAndStart => {
                         debug!("Resuming initialization to perform the update");
-                        Self::start_if_needed(worker).await?;
+                        Self::activate_admitted_update(worker, update_attempt_index).await?;
                     }
                     UpdateDecision::QueueAndRestart => {
                         debug!("Enqueued update for running worker");
@@ -843,6 +868,52 @@ mod tests {
 use crate::worker::*;
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
+    /// Starts the worker for the automatic update that the `PendingUpdate` at `admission_index`
+    /// admitted. Unlike an ordinary start, the admitted update may already be applied: a
+    /// never-live generation that was already running can apply it and stop before this start
+    /// takes the instance lock. The start then finds no pending update and refuses with
+    /// `AgentNeverLive`, and the activation succeeds when the outcome of exactly this admission
+    /// is recorded.
+    pub async fn activate_admitted_update(
+        this: Arc<Self>,
+        admission_index: OplogIndex,
+    ) -> Result<(), WorkerExecutorError> {
+        match Self::start_if_needed(this.clone()).await {
+            Ok(_) => Ok(()),
+            Err(error @ WorkerExecutorError::AgentNeverLive { .. }) => {
+                if this.update_outcome_recorded(admission_index).await? {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether the status records an outcome of the update that the `PendingUpdate` at
+    /// `update_attempt_index` admitted. The read fails instead of panicking when a deletion
+    /// retired the generation after the activation released the instance lock.
+    async fn update_outcome_recorded(
+        &self,
+        update_attempt_index: OplogIndex,
+    ) -> Result<bool, WorkerExecutorError> {
+        let status = self.try_get_last_known_status().await?;
+        let admitted = |update: &Option<PendingUpdateRef>| {
+            update
+                .as_ref()
+                .is_some_and(|update| update.admission_index == update_attempt_index)
+        };
+        Ok(status
+            .successful_updates
+            .iter()
+            .any(|outcome| admitted(&outcome.pending_update))
+            || status
+                .failed_updates
+                .iter()
+                .any(|outcome| admitted(&outcome.pending_update)))
+    }
+
     /// Enqueue attempting an update.
     ///
     /// The update itself is not performed by the invocation queue's processing loop,
@@ -1428,6 +1499,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             start: region_start,
             end: region_end,
         };
+        // The revision that the agent runs the entries after the revert with, as the status fold
+        // gives it: the target of the last successful update that the retained history keeps, or
+        // else the revision of the Create entry. A read of the oplog walks through the dropped
+        // region and switches back to this revision at the revert.
+        let restored_revision = filesystem_snapshots::revision_before(
+            &last_known_status.successful_updates,
+            region_start,
+        )
+        .or_else(|| {
+            entries
+                .get(&OplogIndex::INITIAL)
+                .and_then(OplogEntry::specifies_component_revision)
+        })
+        .ok_or_else(|| WorkerExecutorError::runtime("The oplog has no Create entry"))?;
 
         {
             cut_point::validate_snapshot_update_boundaries(
@@ -1487,7 +1572,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let mut prospective_entries = entries;
             prospective_entries.insert(
                 region_end.next(),
-                OplogEntry::revert(dropped_region.clone()),
+                OplogEntry::revert(dropped_region.clone(), restored_revision),
             );
             let prospective_deleted = crate::worker::status::deleted_regions(
                 last_known_status.deleted_regions.clone(),
@@ -1562,6 +1647,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let mut entries = vec![
                     DurableStreamOplogRecord::InlineEntry(OplogEntry::revert(
                         dropped_region.clone(),
+                        restored_revision,
                     )),
                     DurableStreamOplogRecord::Session(
                         None,
@@ -1600,8 +1686,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             } else {
                 // Through the fence-aware helper: a revert is a write like any other, and if the
                 // shard has a new owner this must surface rather than be discarded.
-                self.add_to_oplog(OplogEntry::revert(dropped_region.clone()))
-                    .await?;
+                self.add_to_oplog(OplogEntry::revert(
+                    dropped_region.clone(),
+                    restored_revision,
+                ))
+                .await?;
             }
             // Below the commit threshold the add only buffers, so this commit is where a new
             // owner of the shard is found. A refused commit gives the error, and the caller then

@@ -16,7 +16,10 @@
 
 package golem.config
 
-import golem.schema.{IntoSchema, SchemaGraph, SchemaType, SchemaTypeBody, SchemaValue, SecretSpec}
+import golem.reflection.SchemaRef
+import golem.schema.*
+import scala.collection.immutable.ListMap
+import zio.blocks.schema.json.Json
 import zio.test._
 
 object ConfigSchemaSpec extends ZIOSpecDefault {
@@ -25,6 +28,54 @@ object ConfigSchemaSpec extends ZIOSpecDefault {
 
   override def spec: Spec[TestEnvironment, Any] =
     suite("ConfigSchemaSpec")(
+      test("config examples follow root, field, case and named-definition projections") {
+        val childExample = MetadataEnvelope(examples = List("{\"HTTPServer\":\"API_KEY\"}"))
+        val child        = t.record(List(t.field("HTTPServer", t.string))).copy(metadata = childExample)
+        val choice       = t.variant(
+          List(
+            VariantCaseType("SEND_MAIL", Some(t.ref("child")), childExample),
+            VariantCaseType("NO_TOKEN")
+          )
+        )
+        val root = t
+          .record(
+            List(
+              NamedFieldType(
+                "Delivery",
+                choice,
+                MetadataEnvelope(examples = List("{\"SEND_MAIL\":{\"HTTPServer\":\"API_KEY\"}}"))
+              ),
+              t.field("Mode", t.`enum`(List("SEND_MAIL", "NO_TOKEN"))),
+              t.field("Entries", t.map(t.string, t.ref("child")))
+            )
+          )
+          .copy(metadata =
+            MetadataEnvelope(examples =
+              List(
+                "{\"Delivery\":{\"SEND_MAIL\":{\"HTTPServer\":\"API_KEY\"}},\"Mode\":\"NO_TOKEN\",\"Entries\":[[\"API_KEY\",{\"HTTPServer\":\"API_KEY\"}]]}"
+              )
+            )
+          )
+        val original      = SchemaGraph(ListMap("child" -> SchemaTypeDef(child)), root)
+        val projected     = ConfigSchema.canonicalGraph(original)
+        val example       = Json.parseUnsafe(projected.root.metadata.examples.head)
+        val fields        = projected.root.body.asInstanceOf[SchemaTypeBody.RecordType].fields
+        val cases         = fields.head.body.body.asInstanceOf[SchemaTypeBody.VariantType].cases
+        val expectedChild = Json.parseUnsafe("{\"httpServer\":\"API_KEY\"}")
+        assertTrue(
+          example == Json.parseUnsafe(
+            "{\"delivery\":{\"sendMail\":{\"httpServer\":\"API_KEY\"}},\"mode\":\"noToken\",\"entries\":[[\"API_KEY\",{\"httpServer\":\"API_KEY\"}]]}"
+          ),
+          SchemaRef(projected).validateJson(example).isRight,
+          Json.parseUnsafe(fields.head.metadata.examples.head) == Json.parseUnsafe(
+            "{\"sendMail\":{\"httpServer\":\"API_KEY\"}}"
+          ),
+          Json.parseUnsafe(cases.head.metadata.examples.head) == expectedChild,
+          Json.parseUnsafe(projected.defs("child/config").body.metadata.examples.head) == expectedChild,
+          original.root.metadata.examples == root.metadata.examples,
+          original.defs("child").body == child
+        )
+      },
       suite("primitive leaf instances")(
         test("String produces local declaration") {
           val decls = ConfigSchema[String].describe(List("key"))

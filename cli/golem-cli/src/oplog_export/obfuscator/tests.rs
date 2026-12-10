@@ -3655,6 +3655,10 @@ fn report_entry_json_shape() {
                     start_index: OplogIndex::from_u64(2),
                     call_mode: golem_common::model::oplog::PublicEntityCallMode::Synchronous,
                     operation: None,
+                    env_overlay: Some(std::collections::BTreeMap::from([(
+                        "COLUMNS".to_string(),
+                        "MARKEROVERLAY".to_string(),
+                    )])),
                 },
                 ancestors: vec![],
             },
@@ -3688,6 +3692,8 @@ fn report_entry_json_shape() {
     assert_eq!(value["attribution"]["case"], "Entity");
     assert_eq!(value["attribution"]["payload"]["kind"], "record");
     assert_no_marker(&value.to_string(), "MARKERTOOL");
+    assert_no_marker(&value.to_string(), "MARKEROVERLAY");
+    assert!(value["attribution"].to_string().contains("COLUMNS"));
 
     let invocation = with_entry(
         4,
@@ -4343,6 +4349,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
                 start: OplogIndex::from_u64(5),
                 end: OplogIndex::from_u64(10),
             },
+            restored_revision: golem_common::model::component::ComponentRevision::new(3).unwrap(),
         }),
         PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
             timestamp: ts(),
@@ -4488,6 +4495,17 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             resource_start_index: Some(OplogIndex::from_u64(12)),
             span_finished: marker_span_finished(),
         }),
+        PublicOplogEntry::RpcWaiterRegistered(RpcWaiterRegisteredParams {
+            timestamp: ts(),
+            invocation_id: invocation_id(),
+            waiter_agent_id: marker_agent,
+            waiter_environment_id: EnvironmentId(secret_uuid(120)),
+            waiter_fingerprint: AgentFingerprint(secret_uuid(121)),
+        }),
+        PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+            timestamp: ts(),
+            invocation_id: invocation_id(),
+        }),
         PublicOplogEntry::Resumed(ResumedParams { timestamp: ts() }),
     ];
     for invocation in invocations {
@@ -4612,6 +4630,10 @@ fn entity_invocation() -> golem_common::model::oplog::PublicEntityInvocation {
         },
         start_index: OplogIndex::from_u64(2),
         call_mode: PublicEntityCallMode::Synchronous,
+        env_overlay: Some(std::collections::BTreeMap::from([(
+            "COLUMNS".to_string(),
+            "MARKER".to_string(),
+        )])),
         operation: Some(PublicEntityInvocationOperation::Tool(
             PublicToolInvocationOperation {
                 command_path: vec!["MARKER".into()],
@@ -4651,7 +4673,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 57, "{kinds:?}");
+    assert_eq!(kinds.len(), 59, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =

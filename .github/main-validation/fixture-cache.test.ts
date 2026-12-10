@@ -47,6 +47,8 @@ beforeEach(async () => {
       "cli/golem-cli/src/lib.rs",
       "sdks/anything/runtime",
       "wit/interface.wit",
+      "dev-tools/go-bindgen/Cargo.lock",
+      "dev-tools/Cargo.lock",
       "test-components/example/golem.yaml",
       "test-components/other/source",
       "test-components/shared.yaml"
@@ -136,6 +138,8 @@ test("source invalidation is per application and language independent; skills re
       "sdks/anything/runtime",
       "cli/golem-cli/src/lib.rs",
       "wit/interface.wit",
+      "dev-tools/go-bindgen/Cargo.lock",
+      "dev-tools/Cargo.lock",
       "test-components/example/golem.yaml",
       "test-components/shared.yaml",
       "golem-skills/skills/common/example/SKILL.md"
@@ -148,6 +152,7 @@ test("source invalidation is per application and language independent; skills re
   }
   await write("test-components/other/source", "changed sibling")
   await write("golem-worker-executor/src/lib.rs", "unrelated")
+  await write("dev-tools/dir-mirror/src/main.rs", "unrelated")
   await track()
   expect(await key()).toBe(baseline)
   expect(await key("example", "quick")).not.toBe(baseline)
@@ -349,6 +354,12 @@ test("real shell cold/warm/check cycles cover every language, benchmarks and fai
     [...m[1]!.matchAll(/"([^"]+)"/g)].map((v) => v[1]!)
   )
   for (const app of declarations.flat()) await write(`test-components/${app}/golem.yaml`, `app: ${app}`)
+  const benchmarkApps = ["agent", "recovery"].flatMap((kind) =>
+    ["scala", "moonbit", "go"].map((sdk) => `benchmark-${kind}-${sdk}`)
+  )
+  for (const app of benchmarkApps) {
+    await write(`test-components/benchmarks/${app}/golem.yaml`, `app: ${app}`)
+  }
   for (
     const directory of [
       "tool-streaming/rust-provider",
@@ -375,6 +386,9 @@ if [[ "$*" == *"--skip-check"* ]]; then
 fi
 if [[ "$*" == *"exec copy"* ]]; then
  printf 'compiled:%s' "\${PWD##*/}" > "../\${PWD##*/}.wasm"
+ if [[ "$*" =~ benchmark-(agent|recovery)-(scala|moonbit|go) ]]; then
+  printf 'compiled:%s' "\${BASH_REMATCH[2]}" > "../benchmark_\${BASH_REMATCH[1]}_\${BASH_REMATCH[2]}.wasm"
+ fi
  case "\${PWD##*/}" in *scala*|*moonbit*)
   name="golem_it_\${PWD##*/}"
   if [[ "\${PWD##*/}" == agent-sdk-moonbit && "$*" == *"--preset release-gc"* ]]; then
@@ -394,6 +408,7 @@ fi
       "bin/cargo",
       `#!/bin/bash
 set -eu
+if [[ "$*" == *generate-sdk-go-bindings* ]]; then printf 'generate\n' >> "$EVENTS.bindings"; fi
 if [ "$1" = metadata ]; then printf '{"target_directory":"%s"}' "$CARGO_MAKE_CRATE_TARGET_DIRECTORY"; fi
 if [ "$1" = build ]; then
  mkdir -p "$CARGO_MAKE_CRATE_TARGET_DIRECTORY/wasm32-wasip2/release"
@@ -427,8 +442,12 @@ fi
   await execute(run(root, cache, "begin"))
   await shell("rebuild")
   await shell("benchmarks", "rebuild")
+  expect(await fs.readFile(`${events}.bindings`, "utf8")).toBe("generate\ngenerate\n")
   const cold = await exports()
   expect(Object.keys(cold).length).toBeGreaterThan(30)
+  for (const app of benchmarkApps) {
+    expect(cold[`${app.replaceAll("-", "_")}.wasm`]).toBe(`compiled:${app.split("-").at(-1)}`)
+  }
   expect(cold["golem_it_agent_sdk_moonbit.wasm"]).toBe("compiled")
   expect(cold["golem_it_agent_sdk_moonbit_gc.wasm"]).toBe("compiled-gc")
   for (
@@ -446,9 +465,14 @@ fi
   expect(await exports()).toEqual(cold)
   await shell("check")
   await shell("benchmarks", "check")
+  expect(await fs.readFile(`${events}.bindings`, "utf8")).toBe("generate\ngenerate\ngenerate\ngenerate\n")
   const lines = (await fs.readFile(events, "utf8")).trim().split("\n")
-  expect(lines.length).toBe(declarations.flat().length + 3)
+  expect(lines.length).toBe(declarations.flat().length + 2 * benchmarkApps.length + 3)
   expect(lines.every((line) => line.includes("--step check"))).toBe(true)
+  for (const app of benchmarkApps) {
+    const call = `benchmarks:-A ${app}/golem.yaml build --step check --yes`
+    expect(lines.filter((line) => line === call)).toEqual([call, call])
+  }
   await write("test-components/agent-sdk-go/golem.yaml", "changed")
   env.FAIL_APP = "agent-sdk-go"
   await expect(shell("go", "rebuild")).rejects.toThrow("(7)")

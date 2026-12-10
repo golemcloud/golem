@@ -1,5 +1,8 @@
 use capable_streaming_tool_guest_client::CapableStreamingClient;
 use clock_race_tool_guest_client::ClockRaceClient;
+use env_overlay_probe_tool_guest_client::{
+    EnvOverlayObservation as ToolEnvOverlayObservation, EnvOverlayProbeClient,
+};
 use environment_probe_tool_guest_client::{
     EnvironmentProbeClient, EnvironmentProbeEvidence as ToolEnvironmentProbeEvidence,
 };
@@ -540,6 +543,9 @@ pub trait ConcurrentStreamingCaller {
 
     fn replay_probe(&self) -> String;
     async fn cancel_run_then_receive(&self, mode: String, websocket_url: String) -> String;
+    async fn native_filesystem_roundtrip(&self, uri: String) -> String;
+    async fn edit_native_file(&self) -> String;
+    fn read_native_file(&self) -> String;
 }
 
 struct ConcurrentStreamingCallerImpl;
@@ -556,6 +562,36 @@ impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
 
     async fn cancel_run_then_receive(&self, mode: String, websocket_url: String) -> String {
         cancel_run_then_receive(mode, websocket_url).await
+    }
+
+    async fn native_filesystem_roundtrip(&self, uri: String) -> String {
+        let rpc = ToolRpc::create("native-streaming").unwrap();
+        let (target, stdout) = tool_host::create_output();
+        let invocation = rpc.async_invoke_and_await(
+            &["run".to_string()],
+            raw_input(&format!("filesystem-overlap:{uri}")),
+            Some(closed_raw_stdin()),
+            Some(target),
+            None,
+        );
+        raw_result(&invocation).await.unwrap();
+        assert_eq!(read_all(stdout).await, b"native-prefix/guest-29/");
+        self.read_native_file()
+    }
+
+    async fn edit_native_file(&self) -> String {
+        let before = self.read_native_file();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open("/native-overlap.txt")
+            .unwrap();
+        file.write_all(b"guest-29/").unwrap();
+        drop(file);
+        before
+    }
+
+    fn read_native_file(&self) -> String {
+        std::fs::read_to_string("/native-overlap.txt").unwrap()
     }
 }
 
@@ -627,6 +663,71 @@ impl EnvironmentProbeCaller for EnvironmentProbeCallerImpl {
             secret,
             reserved,
         }
+    }
+}
+
+#[derive(Debug, Clone, IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub struct EnvOverlayObservation {
+    pub term: Option<String>,
+    pub columns: Option<String>,
+    pub lines: Option<String>,
+    pub golem_agent_id: Option<String>,
+}
+
+/// Calls `env-overlay-probe` from the agent's primary instance.
+#[agent_definition]
+pub trait EnvOverlayCaller {
+    fn new(name: String) -> Self;
+
+    async fn observe_env_overlay(&self) -> EnvOverlayObservation;
+}
+
+struct EnvOverlayCallerImpl;
+
+#[agent_implementation]
+impl EnvOverlayCaller for EnvOverlayCallerImpl {
+    fn new(_name: String) -> Self {
+        Self
+    }
+
+    async fn observe_env_overlay(&self) -> EnvOverlayObservation {
+        let ToolEnvOverlayObservation {
+            term,
+            columns,
+            lines,
+            golem_agent_id,
+        } = EnvOverlayProbeClient::new()
+            .observe()
+            .await
+            .expect("env overlay probe tool invocation succeeds");
+        EnvOverlayObservation {
+            term,
+            columns,
+            lines,
+            golem_agent_id,
+        }
+    }
+}
+
+/// `EnvOverlayCaller` with `serial = false`: its primary calls and the tool invocations it hosts
+/// overlap.
+#[agent_definition(serial = false)]
+pub trait OverlappingEnvOverlayCaller {
+    fn new(name: String) -> Self;
+
+    async fn observe_env_overlay(&self) -> EnvOverlayObservation;
+}
+
+struct OverlappingEnvOverlayCallerImpl;
+
+#[agent_implementation]
+impl OverlappingEnvOverlayCaller for OverlappingEnvOverlayCallerImpl {
+    fn new(_name: String) -> Self {
+        Self
+    }
+
+    async fn observe_env_overlay(&self) -> EnvOverlayObservation {
+        EnvOverlayCallerImpl.observe_env_overlay().await
     }
 }
 
@@ -756,6 +857,12 @@ pub trait ToolStreamingCaller {
     async fn dynamic_mcp_stdout_probe(&self, value: String) -> String;
     async fn clock_races_through_tool_entity(&self) -> Vec<String>;
     async fn long_clock_through_tool_entity(&self) -> Vec<String>;
+    /// Starts three calls that do not end: an RPC call to `wait_long` of the caller agent
+    /// `peer`, a direct call; a P3 HTTP request to `127.0.0.1:http_port`, an accessor call; and a
+    /// tool entity body that sleeps for ten minutes. Never returns while the peers stay silent.
+    async fn overlapping_incomplete_calls(&self, http_port: u16, peer: String);
+    /// Waits ten minutes on a P3 clock.
+    async fn wait_long(&self);
     async fn aggregate_clocks_through_tool_entities(&self) -> Vec<String>;
     async fn local_clocks_then_tool_clocks(&self, local_reads: u32, tool_calls: u32) -> u32;
     async fn filesystem_tool_roundtrip(&self) -> Vec<String>;
@@ -1287,6 +1394,36 @@ async fn raw_chunk(stdout: &mut InputStream) -> Vec<u8> {
     }
 }
 
+/// Sends a P3 HTTP GET to `127.0.0.1:port` and waits for its response.
+async fn silent_http_get(port: u16) {
+    use golem_rust::wasip3::http::{client, types};
+    use golem_rust::wasip3::wit_future;
+
+    let headers = types::Fields::from_list(&[]).expect("valid request fields");
+    let (trailers_tx, trailers_rx) = wit_future::new(|| Ok(None));
+    let (request, transmit) = types::Request::new(headers, None, trailers_rx, None);
+    request
+        .set_scheme(Some(&types::Scheme::Http))
+        .expect("set the scheme");
+    request
+        .set_authority(Some(&format!("127.0.0.1:{port}")))
+        .expect("set the authority");
+    request
+        .set_method(&types::Method::Get)
+        .expect("set the method");
+    request
+        .set_path_with_query(Some("/"))
+        .expect("set the path");
+    let send = async move {
+        let _ = client::send(request).await;
+    };
+    let finish = async move {
+        let _ = trailers_tx.write(Ok(None)).await;
+        let _ = transmit.await;
+    };
+    let ((), ()) = (send, finish).join().await;
+}
+
 async fn wait_at_crash_checkpoint(name: &str) {
     wait_at_unscoped_crash_checkpoint(name).await;
 }
@@ -1545,29 +1682,9 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         match std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() {
-            Ok("stdin") => {
-                for _ in 0..2 {
-                    let (writer, stdin, closed) = tool_host::create_stdin();
-                    writer.write(vec![19, 255, 0]).await.unwrap();
-                    writer.finish().await.unwrap();
-                    assert!(matches!(
-                        closed.wait().await,
-                        tool_host::ByteStreamCloseCause::Finished
-                    ));
-                    drop((writer, stdin, closed));
-                }
-            }
-            Ok("output") => {
-                for _ in 0..2 {
-                    let (target, mut output) = tool_host::create_output();
-                    drop(target);
-                    assert!(matches!(
-                        output.next().await,
-                        Some(Err(ByteStreamFailure::Abandoned))
-                    ));
-                    assert!(output.next().await.is_none());
-                }
-            }
+            Ok("stdin") => drop(tool_host::create_stdin()),
+            Ok("output") => drop(tool_host::create_output()),
+            Ok("stream") => drop(closed_raw_stdin()),
             _ => {}
         }
         Ok(Vec::new())
@@ -1577,19 +1694,16 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         _bytes: Vec<u8>,
         _context: golem_rust::agentic::SnapshotRestoreContext,
     ) -> Result<Self, String> {
-        let result = Self {
+        match std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() {
+            Ok("load-stdin") => drop(tool_host::create_stdin()),
+            Ok("load-output") => drop(tool_host::create_output()),
+            Ok("load-stream") => drop(closed_raw_stdin()),
+            _ => {}
+        }
+        Ok(Self {
             retained_output: std::cell::RefCell::new(None),
             retained_stdin_closed: std::cell::RefCell::new(None),
-        };
-        if std::env::var("SNAPSHOT_ATTACHMENTS").as_deref() == Ok("retained") {
-            let (writer, stdin, closed) = tool_host::create_stdin();
-            writer.finish().await.unwrap();
-            drop((writer, stdin));
-            *result.retained_stdin_closed.borrow_mut() = Some(closed);
-        } else {
-            result.save_snapshot().await?;
-        }
-        Ok(result)
+        })
     }
 
     fn record_native_order(&self, marker: String) -> String {
@@ -3052,6 +3166,25 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             .expect("await long P3 clock");
         let follow_up = client.follow_up().await.expect("clock follow-up");
         vec![timer.to_string(), follow_up]
+    }
+
+    async fn overlapping_incomplete_calls(&self, http_port: u16, peer: String) {
+        let rpc = async move {
+            ToolStreamingCallerClient::upsert(peer).wait_long().await;
+        };
+        let http = silent_http_get(http_port);
+        let body = async {
+            ClockRaceClient::new()
+                .race_p3_sleeps(vec![600])
+                .await
+                .expect("await the long tool clock");
+        };
+        // The body starts first, so its entity call starts before the HTTP send waits.
+        let ((), (), ()) = (body, rpc, http).join().await;
+    }
+
+    async fn wait_long(&self) {
+        golem_rust::wasip3::clocks::monotonic_clock::wait_for(600 * 1_000_000_000).await;
     }
 
     async fn local_clocks_then_tool_clocks(&self, local_reads: u32, tool_calls: u32) -> u32 {
@@ -5705,13 +5838,18 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             )
             .await
             .expect("bash result");
-        let value = decode_typed_schema_value_owned(result.result.expect("bash returns its output"))
-            .expect("decode bash output");
+        let value =
+            decode_typed_schema_value_owned(result.result.expect("bash returns its output"))
+                .expect("decode bash output");
         let SchemaValue::Record { fields } = value.value() else {
             panic!("bash returns a record")
         };
-        let [SchemaValue::String(stdout), SchemaValue::String(stderr), SchemaValue::U8(0), _] =
-            fields.as_slice()
+        let [
+            SchemaValue::String(stdout),
+            SchemaValue::String(stderr),
+            SchemaValue::U8(0),
+            _,
+        ] = fields.as_slice()
         else {
             panic!("bash failed: {fields:?}")
         };
@@ -5965,7 +6103,10 @@ async fn sqlite_scenario(scenario: &str) -> Vec<String> {
         "agent-holds-tool-waits" => {
             let path = "/sqlite-agent-holds.db";
             let connection = sqlite_database(path);
-            assert_eq!(sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ())), "ok");
+            assert_eq!(
+                sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ())),
+                "ok"
+            );
             assert_eq!(
                 sqlite_outcome(connection.execute("INSERT INTO t VALUES ('agent')", ())),
                 "ok"
@@ -5974,10 +6115,12 @@ async fn sqlite_scenario(scenario: &str) -> Vec<String> {
                 sqlite_sleep_ms(500).await;
                 sqlite_outcome(connection.execute("COMMIT", ()))
             };
-            let (tool_outcome, commit) =
-                (tool().sqlite(path.to_string(), "insert:tool".to_string()), commit)
-                    .join()
-                    .await;
+            let (tool_outcome, commit) = (
+                tool().sqlite(path.to_string(), "insert:tool".to_string()),
+                commit,
+            )
+                .join()
+                .await;
             vec![sqlite_tool_outcome(tool_outcome), commit, sqlite_rows(path)]
         }
         // Like the first scenario, with the agent's commit after a promise checkpoint, so the
@@ -5985,7 +6128,10 @@ async fn sqlite_scenario(scenario: &str) -> Vec<String> {
         "restart-while-tool-waits" => {
             let path = "/sqlite-restart.db";
             let connection = sqlite_database(path);
-            assert_eq!(sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ())), "ok");
+            assert_eq!(
+                sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ())),
+                "ok"
+            );
             assert_eq!(
                 sqlite_outcome(connection.execute("INSERT INTO t VALUES ('agent')", ())),
                 "ok"
@@ -5994,10 +6140,12 @@ async fn sqlite_scenario(scenario: &str) -> Vec<String> {
                 wait_at_promise_checkpoint("sqlite-agent-holds").await;
                 sqlite_outcome(connection.execute("COMMIT", ()))
             };
-            let (tool_outcome, commit) =
-                (tool().sqlite(path.to_string(), "insert:tool".to_string()), commit)
-                    .join()
-                    .await;
+            let (tool_outcome, commit) = (
+                tool().sqlite(path.to_string(), "insert:tool".to_string()),
+                commit,
+            )
+                .join()
+                .await;
             vec![sqlite_tool_outcome(tool_outcome), commit, sqlite_rows(path)]
         }
         // A tool body traps with a transaction open: its lock ends with its Store, and the
@@ -6014,8 +6162,7 @@ async fn sqlite_scenario(scenario: &str) -> Vec<String> {
             connection
                 .busy_timeout(std::time::Duration::ZERO)
                 .expect("set the busy timeout");
-            let after =
-                sqlite_outcome(connection.execute("INSERT INTO t VALUES ('after')", ()));
+            let after = sqlite_outcome(connection.execute("INSERT INTO t VALUES ('after')", ()));
             vec![trapped, after, sqlite_rows(path)]
         }
         // Two connections of the agent's own Store: the second writer is refused at once instead
@@ -6025,7 +6172,10 @@ async fn sqlite_scenario(scenario: &str) -> Vec<String> {
             let first = sqlite_database(path);
             let second = rusqlite::Connection::open(path).expect("open the second connection");
             assert_eq!(sqlite_outcome(first.execute("BEGIN IMMEDIATE", ())), "ok");
-            assert_eq!(sqlite_outcome(first.execute("INSERT INTO t VALUES ('a')", ())), "ok");
+            assert_eq!(
+                sqlite_outcome(first.execute("INSERT INTO t VALUES ('a')", ())),
+                "ok"
+            );
             let started = std::time::Instant::now();
             let refused = sqlite_outcome(second.execute("INSERT INTO t VALUES ('b')", ()));
             let waited = if started.elapsed() < std::time::Duration::from_secs(1) {

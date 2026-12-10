@@ -882,11 +882,7 @@ fn raw_create_conversions_flatten_parameters_without_swapping_fields() {
         ("second".to_string(), "2".to_string()),
         ("first".to_string(), "1".to_string()),
     ];
-    for owner_kind in [
-        OwnerKind::ComponentAgent,
-        OwnerKind::EphemeralExternalTool,
-        OwnerKind::OplogProcessor,
-    ] {
+    for owner_kind in [OwnerKind::ComponentAgent, OwnerKind::OplogProcessor] {
         let never_live = owner_kind == OwnerKind::ComponentAgent;
         let entry = OplogEntry::Create {
             timestamp: Timestamp::from(1_700_000_123_456),
@@ -936,10 +932,6 @@ fn raw_create_conversions_flatten_parameters_without_swapping_fields() {
         assert!(matches!(
             (owner_kind, encoded.owner_kind),
             (OwnerKind::ComponentAgent, oplog::OwnerKind::ComponentAgent)
-                | (
-                    OwnerKind::EphemeralExternalTool,
-                    oplog::OwnerKind::EphemeralExternalTool
-                )
                 | (OwnerKind::OplogProcessor, oplog::OwnerKind::OplogProcessor)
         ));
         assert!(matches!(encoded.agent_mode, oplog::AgentMode::Ephemeral));
@@ -1456,4 +1448,76 @@ fn create_agent_config_rejection_drops_owned_stream_and_handles() {
         result.err().as_deref(),
         Some("agent config value must not contain an owned handle: stream at value node 1")
     );
+}
+
+#[test]
+fn rpc_waiter_entries_survive_raw_wit_roundtrip_and_encode_publicly() {
+    use golem_common::model::environment::EnvironmentId;
+    use golem_common::model::oplog::OplogEnrichmentEntry;
+    use golem_common::model::oplog::public_oplog_entry::{
+        RpcWaiterRegisteredParams, RpcWaitersWokenParams,
+    };
+    use golem_common::model::{AgentFingerprint, AgentId, InvocationId};
+
+    let timestamp = Timestamp::now_utc().rounded();
+    let invocation_id = InvocationId(Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10));
+    let waiter_agent_id = AgentId::from_parts(7, 3);
+    let waiter_environment_id = EnvironmentId(Uuid::from_u128(0x11));
+    let waiter_fingerprint = AgentFingerprint(Uuid::from_u128(0x22));
+
+    for entry in [
+        OplogEntry::RpcWaiterRegistered {
+            timestamp,
+            invocation_id,
+            waiter_agent_id,
+            waiter_environment_id,
+            waiter_fingerprint,
+        },
+        OplogEntry::RpcWaitersWoken {
+            timestamp,
+            invocation_id,
+        },
+    ] {
+        let wire: oplog::OplogEntry = entry.clone().try_into().unwrap();
+        assert_eq!(OplogEnrichmentEntry::try_from(wire).unwrap(), entry.into());
+    }
+
+    let oplog::PublicOplogEntry::RpcWaiterRegistered(registered) =
+        oplog::PublicOplogEntry::try_from(PublicOplogEntry::RpcWaiterRegistered(
+            RpcWaiterRegisteredParams {
+                timestamp,
+                invocation_id,
+                waiter_agent_id,
+                waiter_environment_id,
+                waiter_fingerprint,
+            },
+        ))
+        .unwrap()
+    else {
+        panic!("expected rpc-waiter-registered");
+    };
+    assert_eq!(Uuid::from(registered.invocation_id), invocation_id.0);
+    assert_eq!(AgentId::from(registered.waiter_agent_id), waiter_agent_id);
+    assert_eq!(
+        Uuid::from_u64_pair(
+            registered.waiter_environment_id.uuid.high_bits,
+            registered.waiter_environment_id.uuid.low_bits
+        ),
+        waiter_environment_id.0
+    );
+    assert_eq!(
+        Uuid::from(registered.waiter_fingerprint),
+        waiter_fingerprint.0
+    );
+
+    let oplog::PublicOplogEntry::RpcWaitersWoken(woken) = oplog::PublicOplogEntry::try_from(
+        PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+            timestamp,
+            invocation_id,
+        }),
+    )
+    .unwrap() else {
+        panic!("expected rpc-waiters-woken");
+    };
+    assert_eq!(Uuid::from(woken.invocation_id), invocation_id.0);
 }

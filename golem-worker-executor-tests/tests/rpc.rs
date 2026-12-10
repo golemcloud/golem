@@ -38,10 +38,11 @@ use golem_common::model::caller::Caller;
 use golem_common::model::card::{AgentResourcePattern, AgentVerb};
 use golem_common::model::component::{ComponentDto, ComponentId};
 use golem_common::model::durable_stream::{
-    SessionStreamRole, StreamAttachmentFinalizationReason, StreamEndpointSide, StreamError,
-    StreamId, StreamItemsPayload, StreamItemsRecord, StreamRecordReference, StreamSessionRecord,
-    StreamTerminal, StreamTerminalAuthor as RecordedTerminalAuthor, StreamTerminalOrigin,
-    StreamTerminalRecord,
+    AttachmentId, AttemptId, ResumeAttemptDescriptor, SessionStreamRole,
+    StreamAttachmentFinalizationReason, StreamEndpointSide, StreamError, StreamId,
+    StreamItemsPayload, StreamItemsRecord, StreamRecordReference, StreamResumeOperation,
+    StreamSessionKey, StreamSessionRecord, StreamTerminal,
+    StreamTerminalAuthor as RecordedTerminalAuthor, StreamTerminalOrigin, StreamTerminalRecord,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::SpanId;
@@ -92,7 +93,7 @@ use prost::Message;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio_stream::wrappers::ReceiverStream;
@@ -111,6 +112,7 @@ mod kept_handle_deleting_child;
 mod replay_barrier_probe;
 mod task_updates;
 mod transient_remote_failures;
+mod wake_rpc_waiters;
 mod websocket_crash_probe;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -169,7 +171,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Suspends an RPC caller after 1 s and resumes it after 3 s, checking every 100 ms.
 fn fast_rpc_suspension(config: &mut GolemConfig) {
     config.suspend.rpc_suspend_after = Duration::from_secs(1);
-    config.suspend.rpc_resume_after = Duration::from_secs(3);
+    config.suspend.rpc_poll_after = Duration::from_secs(3);
     config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
 }
 
@@ -791,7 +793,7 @@ async fn raw_rpc_suspension_case(
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(|config| {
             config.suspend.rpc_suspend_after = Duration::from_secs(2);
-            config.suspend.rpc_resume_after = Duration::from_secs(1);
+            config.suspend.rpc_poll_after = Duration::from_secs(1);
         })),
         wrap_rpc: Some(
             Arc::new(RecordingRpc::new(
@@ -4937,6 +4939,9 @@ async fn session_failure_causes_survive_executor_restart(
                     .await?
             }
             "recovery-exit" => {
+                // Takeover requires an attached session. Stop the executor while the client
+                // is still connected so it cannot first journal a client-initiated detach.
+                executor.shutdown_and_wait_for_invocation_loops().await?;
                 drop(requests);
                 drop(responses);
                 drop(executor);
@@ -5465,6 +5470,371 @@ async fn handle_await_of_a_queued_streaming_invocation_keeps_its_stream_handles(
         handle_result.component_revision,
         Some(component.revision.get())
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("2 minutes")]
+async fn queued_scalar_session_keeps_its_projection_across_execution_retirement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    queued_scalar_projection_retirement(last_unique_id, deps, agent_rpc_rust, false).await
+}
+
+#[test]
+#[timeout("2 minutes")]
+async fn resumed_queued_scalar_session_keeps_its_projection_across_execution_retirement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    queued_scalar_projection_retirement(last_unique_id, deps, agent_rpc_rust, true).await
+}
+
+async fn queued_scalar_projection_retirement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    agent_rpc_rust: &PrecompiledComponent,
+    resume: bool,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let target = executor
+        .start_agent(
+            &component.id,
+            agent_key!("StreamingRpcTarget", format!("queued-projection-{resume}")),
+        )
+        .await?;
+    let caller = crate::agent::keyed_agent_id(
+        component.environment_id,
+        &agent_key!("StreamingRpcCaller", "queued-projection"),
+    );
+    let fingerprint = executor.get_worker_metadata(&target).await?.fingerprint;
+    let holding = origin_observer_start(
+        &executor,
+        &component,
+        &target,
+        &caller,
+        "StreamingRpcCaller",
+        fingerprint.0,
+        &IdempotencyKey::fresh(),
+        "consume",
+    );
+    let (holding_tx, mut holding_rx, holding) = open_raw_session(&executor, holding).await?;
+    let active = executor.active_agent(&target).await.unwrap();
+    let worker = active.primary();
+    let mut start = origin_observer_start(
+        &executor,
+        &component,
+        &target,
+        &caller,
+        "StreamingRpcCaller",
+        fingerprint.0,
+        &IdempotencyKey::fresh(),
+        "ping",
+    );
+    start.input = Some(
+        data_value!()
+            .value()
+            .clone()
+            .try_into()
+            .map_err(anyhow::Error::msg)?,
+    );
+    let mut opening = InvocationRequest {
+        request: Some(invocation_request::Request::Start(start.clone())),
+    };
+    let (mut frames, receiver) = mpsc::channel(8);
+    frames.send(opening.clone()).await?;
+    let mut responses = executor
+        .client
+        .clone()
+        .invoke_agent_session(ReceiverStream::new(receiver))
+        .await?
+        .into_inner();
+    let mut state = InvocationSessionState::default();
+    state
+        .validate_trusted_request(&opening)
+        .map_err(anyhow::Error::msg)?;
+    let response = responses
+        .message()
+        .await?
+        .expect("queued scalar acceptance");
+    state
+        .validate_response(&response)
+        .map_err(anyhow::Error::msg)?;
+    let Some(invocation_response::Response::Accepted(mut accepted)) = response.response else {
+        anyhow::bail!("expected queued scalar acceptance: {response:?}");
+    };
+    assert!(accepted.component_revision.is_none());
+    assert!(accepted.stream_mappings.is_empty());
+    let session_key = StreamSessionKey {
+        callee_environment_id: component.environment_id,
+        callee: target.agent_id,
+        callee_fingerprint: fingerprint,
+        idempotency_key: accepted.idempotency_key.unwrap().into(),
+    };
+    if resume {
+        drop(frames);
+        drop(responses);
+        // The original Start handler must finish cleanup before the Resume handler can
+        // be the sole authority reader of this prepared scalar session.
+        within(
+            GATE_TIMEOUT,
+            "the original scalar attachment to detach",
+            async {
+                loop {
+                    let oplog = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
+                    if oplog.into_iter().any(|entry| {
+                        matches!(entry.entry, PublicOplogEntry::StreamSession(session)
+                            if matches!(StreamSessionRecord::from_value(session.record.value()),
+                                Ok(StreamSessionRecord::Detached(record))
+                                    if record.session_key == session_key.idempotency_key
+                                        && record.epoch == accepted.epoch))
+                    }) {
+                        return anyhow::Ok(());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await??;
+        opening = InvocationRequest {
+            request: Some(invocation_request::Request::ResumeAttach(ResumeAttach {
+                idempotency_key: accepted.idempotency_key,
+                agent_id: accepted.agent_id,
+                environment_id: start.environment_id,
+                attachment_id: accepted.attachment_id,
+                attempt_id: Some(uuid::Uuid::new_v4().into()),
+                expected_callee_fingerprint: start.expected_callee_fingerprint,
+                expected_epoch: accepted.epoch,
+                operation: ResumeOperation::Resume as i32,
+                cursors: Vec::new(),
+                auth_ctx: start.auth_ctx.clone(),
+                caller: start.caller.clone(),
+            })),
+        };
+        let (resumed_frames, receiver) = mpsc::channel(8);
+        frames = resumed_frames;
+        frames.send(opening.clone()).await?;
+        responses = executor
+            .client
+            .clone()
+            .invoke_agent_session(ReceiverStream::new(receiver))
+            .await?
+            .into_inner();
+        state = InvocationSessionState::default();
+        state
+            .validate_trusted_request(&opening)
+            .map_err(anyhow::Error::msg)?;
+        let response = responses
+            .message()
+            .await?
+            .expect("queued Resume acceptance");
+        state
+            .validate_response(&response)
+            .map_err(anyhow::Error::msg)?;
+        let Some(invocation_response::Response::Accepted(resumed)) = response.response else {
+            anyhow::bail!("expected queued Resume acceptance: {response:?}");
+        };
+        assert!(resumed.component_revision.is_none());
+        assert!(resumed.stream_mappings.is_empty());
+        accepted = resumed;
+    }
+    let attempt = AttemptId(accepted.attempt_id.unwrap().into());
+    let (entered, release) =
+        executor.gate_prepared_session_authority(session_key.clone(), attempt, accepted.epoch);
+    holding_tx
+        .send(InvocationRequest {
+            request: Some(invocation_request::Request::StreamEnd(StreamEnd {
+                transport_stream_id: 1,
+                producer_sequence: 0,
+                direction: StreamDirection::Input as i32,
+                authored_by: StreamTerminalAuthor::Guest as i32,
+                outcome: Some(StreamTerminal::Finished.try_into().unwrap()),
+                durable_stream_id: holding.stream_mappings[0]
+                    .handle
+                    .as_ref()
+                    .unwrap()
+                    .stream_id,
+                epoch: holding.epoch,
+                ..Default::default()
+            })),
+        })
+        .await?;
+    while let Some(response) = holding_rx.message().await? {
+        if matches!(
+            response.response,
+            Some(invocation_response::Response::Finished(_))
+        ) {
+            break;
+        }
+    }
+    within(GATE_TIMEOUT, "the scalar session authority gate", entered).await??;
+    // Keep the handler's prepared authority response paused, but let the scalar execution
+    // finish durably before Interrupt so only its pending projection crosses retirement.
+    let prepared = within(GATE_TIMEOUT, "the scalar result and session to finish durably", async {
+            loop {
+                let mut prepared = None;
+                let mut session_finished = false;
+                let mut invocation_finished = false;
+                for entry in executor.get_oplog(&target, OplogIndex::INITIAL).await? {
+                    match entry.entry {
+                        PublicOplogEntry::AgentInvocationFinished(finished)
+                            if finished.method_name.as_deref() == Some("ping") =>
+                        {
+                            invocation_finished = true;
+                        }
+                        PublicOplogEntry::StreamSession(session) => {
+                            match StreamSessionRecord::from_value(session.record.value())
+                                .map_err(anyhow::Error::msg)?
+                            {
+                                StreamSessionRecord::Prepared(record)
+                                    if record.session_key == session_key.idempotency_key =>
+                                {
+                                    assert!(record.stream_mappings.is_empty());
+                                    prepared = Some(record);
+                                }
+                                StreamSessionRecord::Finished(record)
+                                    if record.session_key
+                                        == golem_common::model::durable_stream::StreamRegistrationInvocation::Local(session_key.idempotency_key) =>
+                                {
+                                    assert_eq!(record.result, Ok(()));
+                                    session_finished = true;
+                                }
+                                StreamSessionRecord::TopologyPrepared(record) => {
+                                    assert_ne!(record.session_key, session_key)
+                                }
+                                StreamSessionRecord::TopologyActivated(record) => {
+                                    assert_ne!(record.session_key, session_key)
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if session_finished && invocation_finished {
+                    return anyhow::Ok(prepared.expect("the scalar session was prepared"));
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await??;
+    // Public Interrupt intentionally ignores an idle worker. Keep a different invocation
+    // running so this request actually retires execution, without changing the scalar session.
+    let control = origin_observer_start(
+        &executor,
+        &component,
+        &target,
+        &caller,
+        "StreamingRpcCaller",
+        fingerprint.0,
+        &IdempotencyKey::fresh(),
+        "consume",
+    );
+    let (_control_frames, _control_responses, _) = open_raw_session(&executor, control).await?;
+    within(
+        GATE_TIMEOUT,
+        "the control invocation to run before interruption",
+        async {
+            while executor.get_worker_metadata(&target).await?.status != AgentStatus::Running {
+                tokio::task::yield_now().await;
+            }
+            anyhow::Ok(())
+        },
+    )
+    .await??;
+    executor.interrupt(&target).await?;
+    assert!(Arc::ptr_eq(
+        &active,
+        &executor.active_agent(&target).await.unwrap()
+    ));
+    let refused = worker
+        .resume_durable_streaming_invocation(ResumeAttemptDescriptor {
+            format_version: 1,
+            operation: StreamResumeOperation::Resume,
+            session_key,
+            attachment_id: AttachmentId(accepted.attachment_id.unwrap().into()),
+            expected_callee_fingerprint: fingerprint,
+            attempt_id: AttemptId(uuid::Uuid::new_v4()),
+            expected_epoch: accepted.epoch,
+            effective_identity: prepared.attempt.effective_identity,
+            cursors: Vec::new(),
+            live_join_buffer_events: 32,
+        })
+        .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(golem_service_base::error::worker_executor::WorkerExecutorError::Runtime { details })
+                if details == "RecoveryRequired"
+        ),
+        "fresh resume after public Interrupt returned {:?}",
+        refused.as_ref().err()
+    );
+    assert!(Arc::ptr_eq(
+        &active,
+        &executor.active_agent(&target).await.unwrap()
+    ));
+    // An explicit resume right after the acknowledged interrupt waits until the retiring
+    // generation has delivered its admitted projection, then starts the next generation instead
+    // of being refused by the retiring one.
+    let resumed = executor.resume(&target, false);
+    tokio::pin!(resumed);
+    tokio::select! {
+        result = &mut resumed => anyhow::bail!(
+            "resume finished while the retiring generation still held its projection: {result:?}"
+        ),
+        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    release.send(()).unwrap();
+    let ready = await_session_readiness(&mut responses, Some(&mut state), accepted).await?;
+    assert_eq!(ready.component_revision, Some(component.revision.get()));
+    assert!(ready.stream_mappings.is_empty());
+    let mut result = None;
+    while !state.is_complete() {
+        let response = responses
+            .message()
+            .await?
+            .expect("admitted scalar projection completion");
+        state
+            .validate_response(&response)
+            .map_err(anyhow::Error::msg)?;
+        match response.response {
+            Some(invocation_response::Response::Result(result_frame)) => {
+                let Some(invocation_session_result::Result::MethodResult(value)) =
+                    result_frame.result
+                else {
+                    anyhow::bail!("missing scalar method result");
+                };
+                result = Some(SchemaValue::try_from(value).map_err(anyhow::Error::msg)?);
+            }
+            Some(invocation_response::Response::Finished(finished)) => assert!(matches!(
+                finished.outcome,
+                Some(invocation_session_completion::Outcome::Success(_))
+            )),
+            other => anyhow::bail!("unexpected scalar projection frame: {other:?}"),
+        }
+    }
+    assert_eq!(result, Some(SchemaValue::U64(42)));
+    within(
+        GATE_TIMEOUT,
+        "the resume after the retiring projection drained",
+        resumed,
+    )
+    .await??;
+    assert!(!Arc::ptr_eq(
+        &active,
+        &executor.active_agent(&target).await.unwrap()
+    ));
+    drop(frames);
     Ok(())
 }
 
@@ -8774,6 +9144,7 @@ async fn typescript_streaming_guest_abi_e2e(
 }
 
 #[test]
+#[test_r::tag(latency)]
 #[timeout("3 minutes")]
 async fn effect_concurrent_stream_with_pending_websocket_readers(
     last_unique_id: &LastUniqueId,
@@ -8781,11 +9152,18 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
     #[tagged_as("tool_streaming_effect_caller")] effect: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    let test_started = Instant::now();
+    tracing::info!(phase = "executor setup", "Concurrent stream probe phase");
     let ExecutorTest {
         executor,
         component,
         ..
     } = ExecutorTest::start(deps, last_unique_id, effect).await?;
+    tracing::info!(
+        phase = "peer setup",
+        elapsed = ?test_started.elapsed(),
+        "Concurrent stream probe phase"
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let (connected_tx, mut connected_rx) = mpsc::unbounded_channel();
@@ -8830,13 +9208,37 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
         }
     });
 
+    let mut completed = 0;
+    let mut setup_elapsed = Duration::ZERO;
+    let mut stream_elapsed = Duration::ZERO;
     // Warm up without readers, then repeat both contended variants with fresh agents.
     for (readers, runs) in [(0, 1), (1, 10), (2, 20)] {
         for run in 0..runs {
+            let iteration_started = Instant::now();
+            let mut phase = "iteration setup";
+            let mut phase_started = iteration_started;
+            let mut record_phase = |next: &'static str| {
+                let now = Instant::now();
+                tracing::info!(
+                    readers,
+                    run,
+                    completed,
+                    phase = next,
+                    previous_phase = phase,
+                    previous_phase_elapsed = ?now.duration_since(phase_started),
+                    iteration_elapsed = ?now.duration_since(iteration_started),
+                    elapsed = ?now.duration_since(test_started),
+                    "Concurrent stream probe phase"
+                );
+                phase = next;
+                phase_started = now;
+            };
             let name = format!("stream-probe-{readers}-{run}");
             let expected = format!("hello-{readers}-{run}");
             let agent_id = agent_key!("ConcurrentStreamProbe", name, readers as f64, port as f64);
+            record_phase("start agent");
             let worker_id = executor.start_agent(&component.id, agent_id).await?;
+            record_phase("worker metadata");
             let metadata = executor.get_worker_metadata(&worker_id).await?;
             let start_key = IdempotencyKey::fresh();
             let start = executor
@@ -8849,17 +9251,26 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                 .expect_fingerprint(metadata.fingerprint.0)
                 .input_record(vec![stream_reference(1)])
                 .build()?;
+            record_phase("open session");
             let mut session = executor.open_session(start).await?;
+            let stream_started = Instant::now();
+            setup_elapsed += stream_started.duration_since(iteration_started);
             // The warm-up run may compile the component; a contended run must not stall.
             let budget = if readers == 0 {
                 RECOVERY_TIMEOUT
             } else {
                 GATE_TIMEOUT
             };
+            let mut ledger = OutputLedger::default();
+            let mut output_stream_id = None;
+            let mut values = Vec::new();
+            let mut ends = 0;
+            let mut finished = false;
             within(
                 budget,
                 format!("the stream with {readers} readers in run {run}"),
                 async {
+                    record_phase("session acceptance");
                     let accepted = session.accepted().await?;
                     let [mapping] = accepted.stream_mappings.as_slice() else {
                         anyhow::bail!("expected one input stream mapping");
@@ -8872,20 +9283,21 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                             .and_then(|handle| handle.stream_id)
                             .is_some()
                     );
+                    record_phase("send input");
                     session
                         .send_input(1, 0, SchemaValue::String(expected.clone()))
                         .await?;
+                    record_phase("finish input");
                     session.finish_input(1, 1).await?;
 
-                    let mut ledger = OutputLedger::default();
-                    let mut output_stream_id = None;
-                    let mut values = Vec::new();
-                    let mut ends = 0;
-                    let mut finished = false;
+                    record_phase("session response");
                     while let Some(response) = session.message().await? {
                         match response.response {
-                            Some(invocation_response::Response::InputAck(_)) => {}
+                            Some(invocation_response::Response::InputAck(_)) => {
+                                record_phase("received input acknowledgement");
+                            }
                             Some(invocation_response::Response::Result(result)) => {
+                                record_phase("received method result");
                                 let Some(invocation_session_result::Result::MethodResult(value)) =
                                     result.result
                                 else {
@@ -8900,6 +9312,7 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                                 output_stream_id = Some(reference.stream_id);
                             }
                             Some(invocation_response::Response::OutputItem(item)) => {
+                                record_phase("received output item");
                                 assert_eq!(Some(item.transport_stream_id), output_stream_id);
                                 ledger.item(&item)?;
                                 let Some(schema_value::Value::StringValue(value)) =
@@ -8910,6 +9323,7 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                                 values.push(value);
                             }
                             Some(invocation_response::Response::StreamEnd(end)) => {
+                                record_phase("received stream end");
                                 ledger.end(&end)?;
                                 assert!(matches!(
                                     end.outcome.and_then(|outcome| outcome.terminal),
@@ -8919,6 +9333,7 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                                 ends += 1;
                             }
                             Some(invocation_response::Response::Finished(completion)) => {
+                                record_phase("received invocation completion");
                                 assert!(matches!(
                                     completion.outcome,
                                     Some(invocation_session_completion::Outcome::Success(_))
@@ -8927,7 +9342,9 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                             }
                             other => anyhow::bail!("unexpected streaming response: {other:?}"),
                         }
+                        record_phase("session response");
                     }
+                    record_phase("session EOF checks");
                     // The echo completes, and each reader connected and the writer sent the input.
                     ledger.ensure_complete()?;
                     assert!(session.is_complete());
@@ -8936,11 +9353,13 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                     assert_eq!(ends, 1);
                     let mut paths = Vec::new();
                     for _ in 0..readers {
+                        record_phase("peer connection");
                         paths.push(connected_rx.recv().await.expect("WebSocket peer stopped"));
                     }
                     paths.sort();
                     assert_eq!(paths, ["/first", "/second"][..readers as usize]);
                     if readers > 0 {
+                        record_phase("peer write");
                         assert_eq!(
                             written_rx.recv().await.expect("WebSocket peer stopped"),
                             expected.as_bytes()
@@ -8949,9 +9368,41 @@ async fn effect_concurrent_stream_with_pending_websocket_readers(
                     Ok::<_, anyhow::Error>(())
                 },
             )
-            .await??;
+            .await
+            .and_then(|result| result)
+            .map_err(|error| {
+                error.context(format!(
+                    "phase={phase}, phase_elapsed={:?}, readers={readers}, run={run}, \
+                     completed={completed}, elapsed={:?}, setup_elapsed={setup_elapsed:?}, \
+                     completed_stream_elapsed={stream_elapsed:?}, current_stream_elapsed={:?}, \
+                     output_stream_id={output_stream_id:?}, output_items={}, \
+                     output_ends={ends}, invocation_finished={finished}",
+                    phase_started.elapsed(),
+                    test_started.elapsed(),
+                    stream_started.elapsed(),
+                    values.len(),
+                ))
+            })?;
+            stream_elapsed += stream_started.elapsed();
+            completed += 1;
+            tracing::info!(
+                readers,
+                run,
+                completed,
+                iteration_elapsed = ?iteration_started.elapsed(),
+                elapsed = ?test_started.elapsed(),
+                setup_elapsed = ?setup_elapsed,
+                stream_elapsed = ?stream_elapsed,
+                "Concurrent stream probe iteration complete"
+            );
         }
     }
+    tracing::info!(
+        phase = "peer cleanup",
+        completed,
+        elapsed = ?test_started.elapsed(),
+        "Concurrent stream probe phase"
+    );
     if let Some(result) = peer.try_join_next() {
         result??;
     }
@@ -9769,7 +10220,7 @@ async fn durable_read_case(
         TestExecutorOverrides::configured(|config| {
             config.suspend.wait_suspend_grace = Duration::from_millis(100);
             config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
-            config.suspend.rpc_resume_after = Duration::from_secs(2);
+            config.suspend.rpc_poll_after = Duration::from_secs(2);
         }),
     )
     .await?;

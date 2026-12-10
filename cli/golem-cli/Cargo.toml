@@ -65,6 +65,7 @@ fd-lock = { workspace = true }
 fs_extra = { workspace = true }
 futures-util = { workspace = true }
 fuzzy-matcher = { workspace = true }
+golem-size-analysis = { workspace = true }
 heck = { workspace = true }
 hmac = { workspace = true }
 http = { workspace = true }

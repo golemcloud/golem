@@ -23,6 +23,7 @@ use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::schema::SchemaValue;
+use golem_test_framework::benchmark::languages::Sdk;
 use golem_test_framework::benchmark::storage_metrics::{StorageMetricsClient, StorageSnapshot};
 use golem_test_framework::benchmark::{
     Benchmark, BenchmarkError, BenchmarkRecorder, BenchmarkResultValue, ResultKey, RunConfig,
@@ -40,15 +41,15 @@ const PHASE_DEADLINE: Duration = Duration::from_secs(120);
 const METRICS_DEADLINE: Duration = Duration::from_secs(10);
 const MEASURED_DOMAIN: u32 = 700_000;
 
-pub struct StreamingRpcHistory {
+pub struct StreamingRpcHistory<const SDK: usize = 0> {
     config: RunConfig,
 }
 
-pub struct StreamingRpcColdIndexed {
-    inner: StreamingRpcCold,
+pub struct StreamingRpcColdIndexed<const SDK: usize = 0> {
+    inner: StreamingRpcCold<SDK>,
 }
 
-struct StreamingRpcCold {
+struct StreamingRpcCold<const SDK: usize> {
     config: RunConfig,
 }
 
@@ -81,8 +82,8 @@ pub struct StreamingColdIteration {
     post_restart: StorageSnapshot,
 }
 
-fn benchmark_error(phase: &str, error: impl std::fmt::Display) -> BenchmarkError {
-    BenchmarkError::new(phase, error)
+fn benchmark_error(phase: &str, error: impl Into<anyhow::Error>) -> BenchmarkError {
+    BenchmarkError::from_error(phase, error.into())
 }
 
 fn spawned_only(mode: &TestMode, name: &str) -> BenchmarkResultValue {
@@ -166,6 +167,7 @@ fn storage_counts(
 
 async fn component_and_environment(
     deps: &BenchmarkTestDependencies,
+    sdk: Sdk,
 ) -> anyhow::Result<(
     TestUserContext<BenchmarkTestDependencies>,
     ComponentDto,
@@ -175,9 +177,10 @@ async fn component_and_environment(
 )> {
     let user = deps.user().await?;
     let (application, environment) = user.app_and_env().await?;
+    let (fixture, name) = sdk.streaming_fixture();
     let component = user
-        .component(&environment.id, "golem_it_agent_rpc_rust_release")
-        .name("golem-it:agent-rpc-rust")
+        .component(&environment.id, fixture)
+        .name(name)
         .unique()
         .store()
         .await?;
@@ -393,12 +396,12 @@ async fn restart_executors(
 }
 
 #[async_trait]
-impl Benchmark for StreamingRpcHistory {
+impl<const SDK: usize> Benchmark for StreamingRpcHistory<SDK> {
     type BenchmarkContext = StreamingHistoryContext;
     type IterationContext = StreamingHistoryIteration;
 
     fn name() -> &'static str {
-        "streaming-rpc-history"
+        Sdk::ALL[SDK].streaming_name(2)
     }
 
     fn description() -> &'static str {
@@ -459,9 +462,10 @@ impl Benchmark for StreamingRpcHistory {
         context: &Self::BenchmarkContext,
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue<Self::IterationContext> {
-        let (user, component, environment_id, _, _) = component_and_environment(&context.deps)
-            .await
-            .map_err(|error| benchmark_error("setup", error))?;
+        let (user, component, environment_id, _, _) =
+            component_and_environment(&context.deps, Sdk::ALL[SDK])
+                .await
+                .map_err(|error| benchmark_error("setup", error))?;
         let warm = golem_common::agent_key!(
             "StreamingRpcCaller",
             format!("warm-{}", uuid::Uuid::new_v4())
@@ -590,14 +594,14 @@ impl Benchmark for StreamingRpcHistory {
 }
 
 macro_rules! cold_benchmark {
-    ($type:ty, $name:literal, $description:expr) => {
+    ($type:ty, $description:expr) => {
         #[async_trait]
-        impl Benchmark for $type {
+        impl<const SDK: usize> Benchmark for $type {
             type BenchmarkContext = StreamingColdContext;
             type IterationContext = StreamingColdIteration;
 
             fn name() -> &'static str {
-                $name
+                Sdk::ALL[SDK].streaming_name(3)
             }
 
             fn description() -> &'static str {
@@ -681,8 +685,7 @@ macro_rules! cold_benchmark {
 }
 
 cold_benchmark!(
-    StreamingRpcColdIndexed,
-    "streaming-rpc-cold-indexed",
+    StreamingRpcColdIndexed<SDK>,
     indoc! {
         "Measures the first new public WebSocket client-to-producer streaming invocation, without
         a guest caller, after restarting all executors while retaining the target agent's persisted stream-session
@@ -698,14 +701,14 @@ cold_benchmark!(
     }
 );
 
-impl StreamingRpcCold {
+impl<const SDK: usize> StreamingRpcCold<SDK> {
     async fn setup_iteration(
         &self,
         context: &StreamingColdContext,
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue<StreamingColdIteration> {
         let (user, component, environment_id, application, environment) =
-            component_and_environment(&context.deps)
+            component_and_environment(&context.deps, Sdk::ALL[SDK])
                 .await
                 .map_err(|error| benchmark_error("setup", error))?;
         let warm = golem_common::agent_key!(

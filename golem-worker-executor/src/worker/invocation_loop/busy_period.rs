@@ -123,7 +123,12 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                         receiver.recv().await
                     }
                 };
-                run_busy_period(&mut store.as_context_mut(), &mut in_flight, wake).await
+                match store.wasm_mut() {
+                    Ok((_, store)) => {
+                        run_busy_period(&mut store.as_context_mut(), &mut in_flight, wake).await
+                    }
+                    Err(error) => Err(GuestCallSettlementError::Infrastructure(error)),
+                }
             }
         };
         match stop {
@@ -151,7 +156,13 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     /// ([`run_until_guest_blocks`]). Gives the outcome when the run failed: the failure stops the
     /// invocations of the busy period as a failed busy-period run does, and nothing starts.
     pub async fn run_until_guest_blocks(&mut self) -> Option<CommandOutcome> {
-        let result = run_until_guest_blocks(&mut self.store.lock().await.as_context_mut()).await;
+        let result = {
+            let mut runtime = self.store.lock().await;
+            match runtime.wasm_mut() {
+                Ok((_, store)) => run_until_guest_blocks(&mut store.as_context_mut()).await,
+                Err(error) => Err(GuestCallSettlementError::Infrastructure(error)),
+            }
+        };
         match result {
             Ok(()) => None,
             Err(error) => {
@@ -164,13 +175,11 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     /// The index of the invocation that a failed run stops
     /// ([`crate::durable_host::InvocationAttribution::trapped_among`]).
     async fn trapped_invocation(&self) -> usize {
-        self.store
-            .lock()
-            .await
-            .data()
-            .durable_ctx()
-            .attribution
-            .trapped_among(self.busy.invocations.iter().map(BusyInvocation::key))
+        self.store.lock().await.with_data(|ctx| {
+            ctx.durable_ctx()
+                .attribution
+                .trapped_among(self.busy.invocations.iter().map(BusyInvocation::key))
+        })
     }
 
     /// Takes the step of the invocation of the busy period at `index` with `waited`.
@@ -182,7 +191,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         let invocation = self.busy.invocations.remove(index);
         let mut store = self.store.lock().await;
         let step = self
-            .invocation(store.deref_mut())
+            .invocation(&mut store)
             .busy_invocation_step(invocation, waited)
             .await;
         drop(store);
@@ -200,18 +209,17 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     /// invocation that runs alone get their turn.
     async fn busy_invocation_ended(&mut self, outcome: CommandOutcome) -> CommandOutcome {
         if self.busy.is_empty() {
-            self.store.lock().await.data().set_suspended();
+            self.store.lock().await.with_data(|ctx| ctx.set_suspended());
             self.busy.alone_waits = false;
             self.deferred_wakeups.extend(self.busy.held.drain(..));
         }
-        self.after_external_invocation(outcome).await
+        self.after_external_invocation(outcome, true).await
     }
 
-    fn invocation<'s>(&'s self, store: &'s mut PrimaryStore<Ctx>) -> Invocation<'s, Ctx> {
+    fn invocation<'s>(&'s self, store: &'s mut PrimaryRuntime<Ctx>) -> Invocation<'s, Ctx> {
         Invocation {
             owned_agent_id: self.owned_agent_id.clone(),
             parent: self.parent.clone(),
-            instance: self.instance,
             store,
             filesystem: self.filesystem,
             filesystem_snapshot_slot: self.filesystem_snapshot_slot,

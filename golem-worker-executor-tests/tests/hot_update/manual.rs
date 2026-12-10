@@ -48,6 +48,10 @@ inherit_test_dep!(
     #[tagged_as("constructor_parameter_echo")]
     PrecompiledComponent
 );
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
 inherit_test_dep!(Tracing);
 
 const ONE_FAILED: UpdateCounts = UpdateCounts::new(0, 0, 1);
@@ -757,9 +761,101 @@ async fn manual_update_on_idle_with_failing_load(
     Ok(())
 }
 
-/// Starts a resident `SaveFaultAgent` whose save hook asks a local server whether to fail: the
-/// server answers with `faults` in order and "ok" after them. Gives the agent, a new revision of
-/// its component to update to, and the count of saves that asked the server.
+/// Answers the read of the key `fault` in the bucket `save-fault`, which the save hook of
+/// `SaveFaultAgent` makes, with `faults` in order and "ok" after them, and counts the reads.
+struct SaveFaultKeyValueService {
+    inner: Arc<dyn KeyValueService>,
+    faults: &'static [&'static str],
+    saves: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl KeyValueService for SaveFaultKeyValueService {
+    async fn get(
+        &self,
+        environment_id: EnvironmentId,
+        bucket: String,
+        key: String,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        if bucket == "save-fault" && key == "fault" {
+            let save = self.saves.fetch_add(1, Ordering::SeqCst);
+            let fault = self.faults.get(save).copied().unwrap_or("ok");
+            return Ok(Some(fault.as_bytes().to_vec()));
+        }
+        self.inner.get(environment_id, bucket, key).await
+    }
+
+    async fn delete(
+        &self,
+        environment_id: EnvironmentId,
+        bucket: String,
+        key: String,
+    ) -> anyhow::Result<()> {
+        self.inner.delete(environment_id, bucket, key).await
+    }
+
+    async fn delete_many(
+        &self,
+        environment_id: EnvironmentId,
+        bucket: String,
+        keys: Arc<[String]>,
+    ) -> anyhow::Result<()> {
+        self.inner.delete_many(environment_id, bucket, keys).await
+    }
+
+    async fn exists(
+        &self,
+        environment_id: EnvironmentId,
+        bucket: String,
+        key: String,
+    ) -> anyhow::Result<bool> {
+        self.inner.exists(environment_id, bucket, key).await
+    }
+
+    async fn get_keys(
+        &self,
+        environment_id: EnvironmentId,
+        bucket: String,
+    ) -> anyhow::Result<Vec<String>> {
+        self.inner.get_keys(environment_id, bucket).await
+    }
+
+    async fn get_many(
+        &self,
+        environment_id: EnvironmentId,
+        bucket: String,
+        keys: Arc<[String]>,
+    ) -> anyhow::Result<Vec<Option<Vec<u8>>>> {
+        self.inner.get_many(environment_id, bucket, keys).await
+    }
+
+    async fn set(
+        &self,
+        environment_id: EnvironmentId,
+        bucket: String,
+        key: String,
+        outgoing_value: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .set(environment_id, bucket, key, outgoing_value)
+            .await
+    }
+
+    async fn set_many(
+        &self,
+        environment_id: EnvironmentId,
+        bucket: String,
+        key_values: Arc<[(String, Vec<u8>)]>,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .set_many(environment_id, bucket, key_values)
+            .await
+    }
+}
+
+/// Starts a resident `SaveFaultAgent` whose save hook reads whether to fail from the key-value
+/// service: the service answers with `faults` in order and "ok" after them. Gives the agent, a new
+/// revision of its component to update to, and the count of saves that read the service.
 async fn start_save_fault_agent(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
@@ -767,19 +863,6 @@ async fn start_save_fault_agent(
     faults: &'static [&'static str],
 ) -> anyhow::Result<SaveFaultAgent> {
     let saves = Arc::new(AtomicUsize::new(0));
-    let route = {
-        let saves = saves.clone();
-        Router::new().route(
-            "/save-fault",
-            get(move || {
-                let save = saves.fetch_add(1, Ordering::SeqCst);
-                async move { faults.get(save).copied().unwrap_or("ok") }
-            }),
-        )
-    };
-    let fault_server = LocalHttpServer::serve(route).await?;
-    let port = fault_server.port();
-
     let executor = start_with_overrides(
         deps,
         context,
@@ -788,6 +871,16 @@ async fn start_save_fault_agent(
                 config.memory.system_memory_override = Some(256 * 1024 * 1024);
                 config.memory.worker_memory_ratio = 1.0;
                 config.memory.component_size_coefficient = 0.0;
+            })),
+            wrap_key_value_service: Some(Arc::new({
+                let saves = saves.clone();
+                move |inner| {
+                    Arc::new(SaveFaultKeyValueService {
+                        inner,
+                        faults,
+                        saves: saves.clone(),
+                    })
+                }
             })),
             ..Default::default()
         },
@@ -800,14 +893,6 @@ async fn start_save_fault_agent(
     let agent_id = agent_key!("SaveFaultAgent", "resident");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
-        .await?;
-    executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "setFaultPort",
-            data_value!(port as f64),
-        )
         .await?;
     for _ in 0..2 {
         executor
@@ -824,7 +909,6 @@ async fn start_save_fault_agent(
         worker_id,
         target_revision: target.revision,
         saves,
-        fault_server,
     })
 }
 
@@ -835,7 +919,6 @@ struct SaveFaultAgent {
     worker_id: OwnedAgentId,
     target_revision: ComponentRevision,
     saves: Arc<AtomicUsize>,
-    fault_server: LocalHttpServer,
 }
 
 impl SaveFaultAgent {
@@ -894,7 +977,6 @@ impl SaveFaultAgent {
         self.executor
             .check_oplog_is_queryable(&self.worker_id)
             .await?;
-        drop(self.fault_server);
         Ok(())
     }
 }
@@ -922,14 +1004,14 @@ async fn a_manual_update_after_a_save_hook_ran_out_of_memory_succeeds(
     agent.retried_update_succeeds().await
 }
 
-/// A save hook that throws traps the guest (the SDK turns the uncaught error into a panic), and
-/// it throws on every save: a restart would not heal it. So the agent keeps its instance after the
-/// failed update, and a second update requested right after it fails without running the hook
-/// again, as before the out-of-memory restart. The server counts each save that reached the hook.
+/// A save hook that traps fails the manual update, and it traps on every save: a restart would not
+/// heal it. So the agent keeps its instance after the failed update, and a second update requested
+/// right after it fails without running the hook again, as before the out-of-memory restart. The
+/// key-value service counts each save that reached the hook.
 #[test]
 #[tracing::instrument]
 #[timeout("2m")]
-async fn a_manual_update_whose_save_hook_threw_keeps_the_instance(
+async fn a_manual_update_whose_save_hook_trapped_keeps_the_instance(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("constructor_parameter_echo")] constructor_parameter_echo: &PrecompiledComponent,
@@ -940,7 +1022,7 @@ async fn a_manual_update_whose_save_hook_threw_keeps_the_instance(
         deps,
         &context,
         constructor_parameter_echo,
-        &["throw", "throw"],
+        &["trap", "trap"],
     )
     .await?;
     let failure = agent.failed_update().await?;
@@ -963,7 +1045,131 @@ async fn a_manual_update_whose_save_hook_threw_keeps_the_instance(
     let saves = agent.saves.load(Ordering::SeqCst);
     assert_eq!(saves, 1, "{:?}", settled.updates);
     assert_ne!(settled.component_revision, agent.target_revision);
-    drop(agent.fault_server);
+    Ok(())
+}
+
+/// A `SnapshotSaveProbe` agent of the read-only test: the call its save hook makes and the host
+/// function that the read-only check names when it refuses that call.
+struct SaveHookSideEffect {
+    mode: &'static str,
+    host_function: &'static str,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+}
+
+/// The save hook of a manual update runs read-only: a write, an HTTP request and an RPC call in
+/// it are refused before they reach their peer, so the update fails and the agent keeps its
+/// revision and its state.
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn a_manual_update_whose_save_hook_makes_a_side_effect_fails_as_read_only(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
+    let requests = Arc::new(AtomicUsize::new(0));
+    let http_peer = LocalHttpServer::serve(Router::new().route(
+        "/",
+        get({
+            let requests = requests.clone();
+            move || {
+                requests.fetch_add(1, Ordering::SeqCst);
+                async { "ok" }
+            }
+        }),
+    ))
+    .await?;
+
+    let mut agents = Vec::new();
+    for (mode, peer, host_function) in [
+        ("write", String::new(), "golem::api::create_promise"),
+        ("http", http_peer.url("/"), "http::client::send"),
+        (
+            "rpc",
+            "manual-update-save-rpc-peer".to_string(),
+            "golem::rpc::wasm-rpc::upsert",
+        ),
+    ] {
+        let agent_id = agent_key!("SnapshotSaveProbe", mode, peer);
+        let worker_id = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?;
+        agents.push(SaveHookSideEffect {
+            mode,
+            host_function,
+            agent_id,
+            worker_id,
+        });
+    }
+    let target = executor
+        .update_component(&component.id, &agent_sdk_rust.wasm_name)
+        .await?;
+
+    for SaveHookSideEffect {
+        mode,
+        host_function,
+        agent_id,
+        worker_id,
+    } in agents
+    {
+        executor
+            .manual_update_worker(&worker_id, target.revision, false)
+            .await?;
+        let failed = executor
+            .wait_for_update_counts(&worker_id, ONE_FAILED, SETTLE_TIMEOUT)
+            .await?;
+        let details = failed_updates(&failed)
+            .find_map(|update| update.details.clone())
+            .unwrap_or_default();
+        assert!(
+            details.starts_with("failed to get a snapshot for manual update: ")
+                && details.contains(&format!(
+                    "Read-only agent method 'save-snapshot' attempted side effect via '{host_function}'"
+                )),
+            "{mode}: {details}"
+        );
+        assert_ne!(
+            failed.component_revision, target.revision,
+            "{mode}: the agent keeps its revision"
+        );
+        let value = executor
+            .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
+            .await?;
+        assert_eq!(
+            value.into_typed::<u64>()?,
+            1,
+            "{mode}: the agent keeps its state"
+        );
+    }
+
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        0,
+        "the HTTP request must not reach the peer"
+    );
+    let rpc_peer_count = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_key!("ReadonlyAgent", "manual-update-save-rpc-peer"),
+            "get_count",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(
+        rpc_peer_count.into_typed::<u64>()?,
+        0,
+        "the RPC call must not reach the peer"
+    );
     Ok(())
 }
 

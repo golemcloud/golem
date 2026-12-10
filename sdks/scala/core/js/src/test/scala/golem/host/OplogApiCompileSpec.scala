@@ -142,6 +142,8 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.SecretStandInCreated(ts, secret) => s"secret-stand-in-created($ts,$secret)"
     case OplogEntry.SpanClosed(ts, idx, sf)          => s"span-closed($ts,$idx,${sf.outcome})"
     case e: OplogEntry.FilesystemOrderingPoint       => s"filesystem-ordering-point(${e.anchor},${e.point})"
+    case e: OplogEntry.RpcWaiterRegistered           => s"rpc-waiter-registered(${e.invocationId},${e.waiterAgentId})"
+    case e: OplogEntry.RpcWaitersWoken               => s"rpc-waiters-woken(${e.invocationId})"
     case OplogEntry.OplogProcessorCheckpoint(p)      => s"checkpoint(${p.confirmedUpTo})"
   }
 
@@ -193,6 +195,8 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.SecretStandInCreated(ts, "‹secret config.api-key›"),
       OplogEntry.SpanClosed(ts, Some(BigInt(7)), SpanFinished("span-1", ts, SpanOutcome.Completed)),
       OplogEntry.FilesystemOrderingPoint(ts, BigInt(21), BigInt(1)),
+      OplogEntry.RpcWaiterRegistered(ts, invocationUuid, mockAgentId, invocationUuid, invocationUuid),
+      OplogEntry.RpcWaitersWoken(ts, invocationUuid),
       OplogEntry.AgentInvocationFinished(
         AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L)
       ),
@@ -244,7 +248,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.Log(LogParameters(ts, LogLevel.Info, "main", "started", Some(LogTraceContext("trace-1", "span-1")))),
       OplogEntry.ActivatePlugin(ActivatePluginParameters(ts, pluginDesc)),
       OplogEntry.DeactivatePlugin(DeactivatePluginParameters(ts, pluginDesc)),
-      OplogEntry.Revert(RevertParameters(ts, BigInt(0), BigInt(10))),
+      OplogEntry.Revert(RevertParameters(ts, BigInt(0), BigInt(10), BigInt(3))),
       OplogEntry.Start(
         StartParameters(
           ts,
@@ -272,7 +276,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   def spec = suite("OplogApiCompileSpec")(
     test("all OplogEntry variants constructed") {
       val distinctTags = allEntries.map(describeEntry).map(_.takeWhile(_ != '(')).distinct
-      assertTrue(distinctTags.size == 42)
+      assertTrue(distinctTags.size == 44)
     },
     test("secret stand-in hint decodes its public redaction") {
       val raw = js.Dynamic.literal(
@@ -347,8 +351,9 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     test("owner kinds preserve the WIT discriminant") {
       assertTrue(
         OwnerKind.fromJs("component-agent") == OwnerKind.ComponentAgent,
-        OwnerKind.fromJs("ephemeral-external-tool") == OwnerKind.EphemeralExternalTool,
-        OwnerKind.fromJs("oplog-processor") == OwnerKind.OplogProcessor
+        OwnerKind.fromJs("oplog-processor") == OwnerKind.OplogProcessor,
+        OwnerKind.fromJs("standalone-tool") == OwnerKind.StandaloneTool,
+        OwnerKind.values.length == 3
       )
     }
   )

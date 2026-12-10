@@ -78,27 +78,29 @@ const toResultSet = (result: DbResult, mode: TemporalDecodeMode): MySqlResultSet
 });
 
 interface QueryTarget {
-  query(statement: string, params: DbValue[]): DbResult;
-  execute(statement: string, params: DbValue[]): bigint;
+  query(statement: string, params: DbValue[]): Promise<DbResult>;
+  execute(statement: string, params: DbValue[]): Promise<bigint>;
 }
 
 const makeQueryApi = (target: QueryTarget, mode: TemporalDecodeMode) => ({
-  query(sql: string, params: ReadonlyArray<unknown> = []): MySqlResultSet {
-    return wrap('query', () => toResultSet(target.query(sql, encodeParams(params)), mode));
+  query(sql: string, params: ReadonlyArray<unknown> = []): Promise<MySqlResultSet> {
+    return wrap('query', async () =>
+      toResultSet(await target.query(sql, encodeParams(params)), mode),
+    );
   },
-  queryValues(sql: string, params: ReadonlyArray<unknown> = []): Array<Array<unknown>> {
-    return wrap('queryValues', () =>
+  queryValues(sql: string, params: ReadonlyArray<unknown> = []): Promise<Array<Array<unknown>>> {
+    return wrap('queryValues', async () =>
       decodeRowsValues(
-        target.query(sql, encodeParams(params)).rows as ReadonlyArray<DbRowLike<DbValue>>,
+        (await target.query(sql, encodeParams(params))).rows as ReadonlyArray<DbRowLike<DbValue>>,
         mysqlDecodeDbValue,
         mode,
       ),
     );
   },
-  execute(sql: string, params: ReadonlyArray<unknown> = []): number {
-    return wrap('execute', () => Number(target.execute(sql, encodeParams(params))));
+  execute(sql: string, params: ReadonlyArray<unknown> = []): Promise<number> {
+    return wrap('execute', async () => Number(await target.execute(sql, encodeParams(params))));
   },
-  run(sql: string, params: ReadonlyArray<unknown> = []): MySqlResultSet | number {
+  run(sql: string, params: ReadonlyArray<unknown> = []): Promise<MySqlResultSet | number> {
     return sqlIsReader(sql) ? this.query(sql, params) : this.execute(sql, params);
   },
 });
@@ -109,10 +111,10 @@ const makeQueryApi = (target: QueryTarget, mode: TemporalDecodeMode) => ({
 
 /** An open mysql transaction. */
 export interface MySqlTransaction {
-  query(sql: string, params?: ReadonlyArray<unknown>): MySqlResultSet;
-  queryValues(sql: string, params?: ReadonlyArray<unknown>): Array<Array<unknown>>;
-  execute(sql: string, params?: ReadonlyArray<unknown>): number;
-  run(sql: string, params?: ReadonlyArray<unknown>): MySqlResultSet | number;
+  query(sql: string, params?: ReadonlyArray<unknown>): Promise<MySqlResultSet>;
+  queryValues(sql: string, params?: ReadonlyArray<unknown>): Promise<Array<Array<unknown>>>;
+  execute(sql: string, params?: ReadonlyArray<unknown>): Promise<number>;
+  run(sql: string, params?: ReadonlyArray<unknown>): Promise<MySqlResultSet | number>;
   commit(): Promise<void>;
   rollback(): Promise<void>;
 }
@@ -131,8 +133,8 @@ const makeTransaction = (
   tx: {
     query: QueryTarget['query'];
     execute: QueryTarget['execute'];
-    commit(): void;
-    rollback(): void;
+    commit(): Promise<void>;
+    rollback(): Promise<void>;
   },
   mode: TemporalDecodeMode,
 ): MySqlTransaction => {
@@ -142,37 +144,22 @@ const makeTransaction = (
     queryValues: (sql, params) => api.queryValues(sql, params),
     execute: (sql, params) => api.execute(sql, params),
     run: (sql, params) => api.run(sql, params),
-    async commit() {
-      wrap('commit', () => tx.commit());
-    },
-    async rollback() {
-      wrap('rollback', () => tx.rollback());
-    },
+    commit: () => wrap('commit', () => tx.commit()),
+    rollback: () => wrap('rollback', () => tx.rollback()),
   };
 };
 
 const makeConnection = (db: DbConnection, mode: TemporalDecodeMode): MySqlConnection => {
   const api = makeQueryApi(db, mode);
-  const begin = (): MySqlTransaction =>
-    makeTransaction(
-      wrap('beginTransaction', () => db.beginTransaction()),
-      mode,
-    );
+  const begin = async (): Promise<MySqlTransaction> =>
+    makeTransaction(await wrap('beginTransaction', () => db.beginTransaction()), mode);
   return {
-    async query(sql, params) {
-      return api.query(sql, params);
-    },
-    async queryValues(sql, params) {
-      return api.queryValues(sql, params);
-    },
-    async execute(sql, params) {
-      return api.execute(sql, params);
-    },
-    async begin() {
-      return begin();
-    },
+    query: (sql, params) => api.query(sql, params),
+    queryValues: (sql, params) => api.queryValues(sql, params),
+    execute: (sql, params) => api.execute(sql, params),
+    begin,
     async transaction(fn) {
-      const tx = begin();
+      const tx = await begin();
       try {
         const out = await fn(tx);
         await tx.commit();
@@ -204,12 +191,11 @@ export interface MySqlOpenOptions {
 /** MySQL entry point + rich-type param helpers. */
 export const MySql = {
   /**
-   * Open a connection to `url` (e.g. `mysql://user:pass@host:3306/db`). Async
-   * for ergonomics although the host call is synchronous. Throws
+   * Open a connection to `url` (e.g. `mysql://user:pass@host:3306/db`). Throws
    * {@link MySqlError}.
    */
   async open(url: string, options: MySqlOpenOptions = {}): Promise<MySqlConnection> {
-    const db = wrap('open', () => DbConnection.open(url));
+    const db = await wrap('open', () => DbConnection.open(url));
     return makeConnection(db, options.decodeTemporal ?? 'raw');
   },
 

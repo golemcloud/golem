@@ -213,6 +213,8 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::SnapshotConfirmed { .. } => {}
             OplogEntry::SpanClosed { .. } => {}
             OplogEntry::SecretStandInCreated { .. } => {}
+            OplogEntry::RpcWaiterRegistered { .. } => {}
+            OplogEntry::RpcWaitersWoken { .. } => {}
             OplogEntry::OplogProcessorCheckpoint { .. } => {}
             OplogEntry::CardEventQueued { .. } => {}
             OplogEntry::CardInstalled { .. } => {}
@@ -245,6 +247,27 @@ pub(super) fn calculate_latest_worker_status(
                     last_error_kind = None;
                 }
             }
+        }
+
+        // A host call that waits out a recorded retry backoff keeps the agent `Retrying` until its
+        // own terminal: the calls that run beside it during the wait do not end it.
+        if status_before_entry == AgentStatus::Retrying
+            && current_status == AgentStatus::Running
+            && !current_retry_at.is_empty()
+            && matches!(
+                entry,
+                OplogEntry::Start { .. }
+                    | OplogEntry::End { .. }
+                    | OplogEntry::Cancelled { .. }
+                    | OplogEntry::Log { .. }
+                    | OplogEntry::BeginRemoteTransaction { .. }
+                    | OplogEntry::PreCommitRemoteTransaction { .. }
+                    | OplogEntry::PreRollbackRemoteTransaction { .. }
+                    | OplogEntry::CommittedRemoteTransaction { .. }
+                    | OplogEntry::RolledBackRemoteTransaction { .. }
+            )
+        {
+            current_status = AgentStatus::Retrying;
         }
 
         if unresolved_recovery

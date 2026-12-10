@@ -34,12 +34,22 @@ It pins the Go backend and core from `golemcloud/wit-bindgen` at one immutable r
 The driver enables package-private memory conversion helpers without upgrading
 `componentize-go`, the Go compiler or the Go bindings runtime.
 
-Run `cargo make generate-sdk-go-bindings` to regenerate the SDK bindings, apply the
-existing fixups, format the output and compile it for WebAssembly. The driver replaces
-only the generated output directory; hand-written `internal/exports` stays separate.
+Git does not track the generated bindings. Run `cargo make generate-sdk-go-bindings` to
+generate the SDK bindings, apply the existing fixups, format the output and compile it for
+WebAssembly. The driver replaces only the generated output directory; hand-written
+`internal/exports` stays separate. The task's last step (`go-bindgen stamp`) writes
+`.wit-inputs` into the output: the SHA-256 of each input `.wit` file, generator source,
+and generated file. Generated paths use `internal/wit/` relative to the SDK even for a
+separate output directory, so the determinism check compares the same record. Both
+go-bindgen and golem-cli refuse missing or modified recorded files. The task skips the generation when
+`go-bindgen check` finds the record current, and it replaces the bindings only after a
+staged generation succeeds. A failure before the swap keeps the previous bindings and
+their record. A wasm build failure after the swap leaves the new bindings without a
+record, which golem-cli refuses.
 Run its checks separately with `--manifest-path dev-tools/go-bindgen/Cargo.toml`:
 `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
-The Go CI job runs these checks because `dev-tools-tests` does not cover this workspace.
+`cargo make validate-sdk-go` runs these checks because `dev-tools-tests` does not cover
+this workspace.
 
 ## Tools
 

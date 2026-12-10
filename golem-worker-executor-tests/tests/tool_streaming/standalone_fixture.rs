@@ -100,24 +100,24 @@ impl ComponentService for BaselineOwnerComponentService {
                 .unwrap()
                 .initial_permissions
                 .clone();
-            component.metadata = component.metadata.with_component_config(
-                Default::default(),
-                ComponentProvisionConfig {
-                    initial_permissions: permissions,
-                    plugins: self.plugins.read().unwrap().baseline.clone(),
-                    env: BTreeMap::from([
-                        (
-                            "NATIVE_ORDER_HTTP_PORT".to_string(),
-                            self.http_port.to_string(),
-                        ),
-                        ("FORBID_AGENT_CONSTRUCTION".to_string(), "true".to_string()),
-                    ])
-                    .into_iter()
-                    .chain(self.extra_env.clone())
-                    .collect(),
-                    ..Default::default()
-                },
-            );
+            component.metadata =
+                component
+                    .metadata
+                    .with_component_provision_config(ComponentProvisionConfig {
+                        initial_permissions: permissions,
+                        plugins: self.plugins.read().unwrap().baseline.clone(),
+                        env: BTreeMap::from([
+                            (
+                                "NATIVE_ORDER_HTTP_PORT".to_string(),
+                                self.http_port.to_string(),
+                            ),
+                            ("FORBID_AGENT_CONSTRUCTION".to_string(), "true".to_string()),
+                        ])
+                        .into_iter()
+                        .chain(self.extra_env.clone())
+                        .collect(),
+                        ..Default::default()
+                    });
             let mut provisions = component.metadata.agent_type_provision_configs().clone();
             provisions
                 .get_mut(&AgentTypeName("ToolStreamingCaller".into()))
@@ -151,7 +151,7 @@ impl ComponentService for BaselineOwnerComponentService {
     }
 }
 
-pub(super) struct BaselineToolDeployment {
+pub struct BaselineToolDeployment {
     pub provider: ComponentDto,
     pub component: ComponentDto,
     pub deployment: ToolDeploymentState,
@@ -236,27 +236,33 @@ pub(super) fn rebind_to_baseline(deployment: &mut ToolDeploymentState, component
     }
 }
 
-pub(super) struct StandaloneFixture {
+pub struct StandaloneFixture {
     pub context: TestContext,
     pub environment: Arc<TestEnvironmentStateService>,
-    pub effect_gate: Arc<NativeOrderEffectGate>,
+    pub(super) effect_gate: Arc<NativeOrderEffectGate>,
     pub effects: Arc<AtomicUsize>,
+    owner_loads: Arc<AtomicUsize>,
     pub checkpoints: CrashCheckpointServer,
     pub promises: PromiseCheckpointServer,
     pub release_wakes: CancellationToken,
     pub storage: Arc<std::sync::Mutex<Option<Arc<dyn SchedulerStorage + Send + Sync>>>>,
-    pub retention_insert: Arc<retention_storage::RetentionInsertGate>,
+    pub(super) retention_insert: Arc<retention_storage::RetentionInsertGate>,
     pub overrides: TestExecutorOverrides,
     pub tools: BaselineToolDeployment,
     _http: LocalHttpServer,
 }
 
-pub(super) struct StandaloneSetup {
+pub struct StandaloneSetup {
     pub fixture: StandaloneFixture,
     pub executor: TestWorkerExecutor,
 }
 
 impl StandaloneFixture {
+    /// How many times an owner loaded the tools' compiled component.
+    pub fn owner_loads(&self) -> usize {
+        self.owner_loads.load(Ordering::SeqCst)
+    }
+
     pub async fn start(
         last_unique_id: &LastUniqueId,
         deps: &WorkerExecutorTestDependencies,
@@ -291,6 +297,8 @@ impl StandaloneFixture {
         let release_wakes = CancellationToken::new();
         let storage = Arc::new(std::sync::Mutex::new(None));
         let retention_insert = Arc::new(retention_storage::RetentionInsertGate::default());
+        let owner_loads = Arc::new(AtomicUsize::new(0));
+        let loads = owner_loads.clone();
         let overrides = TestExecutorOverrides {
             environment_state_service: Some(discovery.unwrap_or_else(|| environment.clone())),
             wrap_scheduler_storage: Some(Arc::new({
@@ -313,7 +321,7 @@ impl StandaloneFixture {
             wrap_component_service: Some(Arc::new(move |inner| {
                 Arc::new(BaselineOwnerComponentService {
                     inner,
-                    owner_loads: Default::default(),
+                    owner_loads: loads.clone(),
                     http_port,
                     plugins: Default::default(),
                     extra_env: checkpoint_env.clone(),
@@ -347,6 +355,7 @@ impl StandaloneFixture {
             environment,
             effect_gate,
             effects,
+            owner_loads,
             checkpoints,
             promises,
             release_wakes,

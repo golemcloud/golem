@@ -37,7 +37,7 @@ fn refs_are_rewritten_to_components_schemas() {
         defs: vec![user_def],
         root: SchemaType::ref_to(user_id.clone()),
     };
-    let bundle = to_openapi_components(&graph, &graph.root);
+    let bundle = to_openapi_components(&graph, &graph.root).unwrap();
     assert!(bundle["components"]["schemas"]["myapp.user"].is_object());
     assert_eq!(
         bundle["root"]["$ref"],
@@ -48,7 +48,7 @@ fn refs_are_rewritten_to_components_schemas() {
 #[test]
 fn root_schema_has_no_dollar_schema_keyword() {
     let graph = SchemaGraph::anonymous(SchemaType::bool());
-    let bundle = to_openapi_components(&graph, &graph.root);
+    let bundle = to_openapi_components(&graph, &graph.root).unwrap();
     assert!(bundle["root"].get("$schema").is_none());
 }
 
@@ -77,7 +77,7 @@ fn openapi_type_id_with_slash_resolves_through_components_pointer() {
         defs: vec![user_def],
         root: SchemaType::ref_to(id),
     };
-    let bundle = to_openapi_components(&graph, &graph.root);
+    let bundle = to_openapi_components(&graph, &graph.root).unwrap();
     let schemas = bundle["components"]["schemas"]
         .as_object()
         .expect("schemas object");
@@ -110,7 +110,7 @@ fn openapi_type_id_with_tilde_resolves_through_components_pointer() {
         defs: vec![user_def],
         root: SchemaType::ref_to(id),
     };
-    let bundle = to_openapi_components(&graph, &graph.root);
+    let bundle = to_openapi_components(&graph, &graph.root).unwrap();
     let schemas = bundle["components"]["schemas"]
         .as_object()
         .expect("schemas object");
@@ -135,7 +135,7 @@ fn openapi_binary_min_max_bytes_are_base64url_no_pad_encoded_lengths() {
     };
     let ty = SchemaType::binary(restrictions);
     let graph = SchemaGraph::anonymous(ty.clone());
-    let bundle = to_openapi_components(&graph, &ty);
+    let bundle = to_openapi_components(&graph, &ty).unwrap();
     let bytes = &bundle["root"]["properties"]["bytes"];
     assert_eq!(bytes["minLength"], json!(2));
     assert_eq!(bytes["maxLength"], json!(6));
@@ -174,7 +174,7 @@ fn union_branch_defs_are_emitted_as_components() {
         ],
     });
     let graph = SchemaGraph::anonymous(ty.clone());
-    let bundle = to_openapi_components(&graph, &ty);
+    let bundle = to_openapi_components(&graph, &ty).unwrap();
     // Discriminator mapping must be rewritten to point at
     // `#/components/schemas/...`, and each rewritten pointer must
     // resolve through JSON Pointer semantics.
@@ -217,7 +217,7 @@ fn nested_refs_inside_schemas_are_rewritten() {
         defs: vec![user_def, group_def.clone()],
         root: SchemaType::ref_to(group_id),
     };
-    let bundle = to_openapi_components(&graph, &graph.root);
+    let bundle = to_openapi_components(&graph, &graph.root).unwrap();
     let group_schema = &bundle["components"]["schemas"]["g"];
     assert_eq!(
         group_schema["items"]["$ref"],

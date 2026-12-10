@@ -13,6 +13,8 @@ import {
 // Values
 pub fn[T : WireSchema] append_wire_type_with(WireTypeEncoder, TypeTag[T]) -> Int32
 
+pub fn canonical_config_graph(@types.SchemaGraph) -> @types.SchemaGraph raise WireError
+
 pub fn check_case_index(UInt32, UInt32, String) -> Unit raise FromSchemaError
 
 pub fn empty_wire_metadata() -> @types.MetadataEnvelope
@@ -22,6 +24,8 @@ pub fn expect_enum(@schema_model.SchemaValue, String) -> UInt32 raise FromSchema
 pub fn expect_no_variant_payload(@schema_model.SchemaValue?, String) -> Unit raise FromSchemaError
 
 pub fn expect_record(@schema_model.SchemaValue, String) -> Array[@schema_model.SchemaValue] raise FromSchemaError
+
+pub fn expect_union(@schema_model.SchemaValue, String) -> (String, @schema_model.SchemaValue) raise FromSchemaError
 
 pub fn expect_variant(@schema_model.SchemaValue, String) -> (UInt32, @schema_model.SchemaValue?) raise FromSchemaError
 
@@ -78,6 +82,8 @@ pub fn wire_payload(Int32?) -> Int32 raise WireError
 pub fn wire_record(WireReader, Int32, Int32, String) -> Array[Int32] raise WireError
 
 pub fn[T : WireSchema] wire_schema(TypeTag[T]) -> @types.SchemaGraph
+
+pub fn wire_union(WireReader, Int32) -> @types.UnionValuePayload raise WireError
 
 pub fn wire_variant(WireReader, Int32, Int32, String) -> @types.VariantValuePayload raise WireError
 
@@ -415,6 +421,14 @@ pub impl[S] FromWire for Text[S]
 pub impl[S : TextSpec] IntoSchema for Text[S]
 pub impl[S] IntoWire for Text[S]
 pub impl[S : TextSpec] WireSchema for Text[S]
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Tuple1[T](T)
+pub impl[T : FromSchema] FromSchema for Tuple1[T]
+pub impl[T : FromWire] FromWire for Tuple1[T]
+pub impl[T : IntoSchema] IntoSchema for Tuple1[T]
+pub impl[T : IntoWire] IntoWire for Tuple1[T]
+pub impl[T : WireSchema] WireSchema for Tuple1[T]
 
 pub(all) struct TypeTag[T] {
 }

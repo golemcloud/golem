@@ -57,6 +57,18 @@ async fn routed_stream_session(
     Arc<tokio::sync::Mutex<InvocationSessionState>>,
     golem_common::model::durable_stream::DurableStreamHandle,
 ) {
+    routed_stream_session_on(Arc::new(TestOplog::default()), role).await
+}
+
+/// A stream session attached at epoch 1 with one mapped stream of `role`, kept in `oplog`.
+async fn routed_stream_session_on(
+    oplog: Arc<TestOplog>,
+    role: SessionStreamRole,
+) -> (
+    StreamSession,
+    Arc<tokio::sync::Mutex<InvocationSessionState>>,
+    golem_common::model::durable_stream::DurableStreamHandle,
+) {
     use crate::durable_host::durable_stream::DurableStreamStore;
     use crate::durable_host::durable_stream::tests::{identity, registration};
     use crate::services::oplog::Oplog;
@@ -68,7 +80,6 @@ async fn routed_stream_session(
     use golem_common::model::oplog::{OplogEntry, payload::OplogPayload};
 
     let identity = identity();
-    let oplog = Arc::new(TestOplog::default());
     let producer = DurableStreamStore::load(
         oplog.clone(),
         identity.environment_id,
@@ -272,7 +283,7 @@ async fn explicit_input_failure_records_the_exact_source_terminal_and_ack() {
             StreamTerminalAuthor::Protocol,
         ] {
             let (streams, state, handle) = routed_stream_session(SessionStreamRole::Input).await;
-            let (responses, mut received) = mpsc::channel(2);
+            let (responses, mut received) = InvocationSessionSender::channel(2);
             request::route_durable_request(
                 &streams,
                 &responses,
@@ -292,7 +303,7 @@ async fn explicit_input_failure_records_the_exact_source_terminal_and_ack() {
             state
                 .lock()
                 .await
-                .validate_response(&received.recv().await.unwrap())
+                .validate_response(&received.recv().await.unwrap().unwrap())
                 .unwrap();
             let request = InvocationRequest {
                 request: Some(invocation_request::Request::StreamEnd(StreamEnd {
@@ -312,7 +323,7 @@ async fn explicit_input_failure_records_the_exact_source_terminal_and_ack() {
             request::route_durable_request(&streams, &responses, &state, request)
                 .await
                 .unwrap();
-            let response = received.recv().await.unwrap();
+            let response = received.recv().await.unwrap().unwrap();
             state.lock().await.validate_response(&response).unwrap();
             let Some(invocation_response::Response::InputAck(ack)) = response.response else {
                 panic!("producer terminal must acknowledge its exact sequence");
@@ -361,7 +372,7 @@ async fn client_output_consumer_cannot_forge_a_producer_terminal() {
     ] {
         let (streams, state, handle) = routed_stream_session(SessionStreamRole::Output).await;
         let before = streams.oplog.current_oplog_index().await;
-        let (responses, mut received) = mpsc::channel(1);
+        let (responses, mut received) = InvocationSessionSender::channel(1);
         let result = request::route_durable_request(
             &streams,
             &responses,
@@ -402,7 +413,7 @@ async fn client_output_cancellation_preserves_author_and_control_origin() {
         let terminal = StreamTerminal::ConsumerCancelled {
             details: Some("reader stopped".into()),
         };
-        let (responses, mut received) = mpsc::channel(1);
+        let (responses, mut received) = InvocationSessionSender::channel(1);
         request::route_durable_request(
             &streams,
             &responses,
@@ -471,7 +482,7 @@ async fn malformed_stream_end_is_rejected_before_any_durable_write() {
             _ => unreachable!(),
         }
         let before = streams.oplog.current_oplog_index().await;
-        let (responses, mut received) = mpsc::channel(1);
+        let (responses, mut received) = InvocationSessionSender::channel(1);
         assert!(
             request::route_durable_request(
                 &streams,
@@ -499,35 +510,49 @@ fn a_rejection_for_an_unreadable_oplog_carries_the_agent_failure() {
     let unreadable = unreadable();
     let expected: WorkerExecutionError = WorkerExecutorError::from(unreadable.clone()).into();
     assert_eq!(
-        rejection_worker_error(&SessionError::Unreadable(unreadable)),
+        response::rejection_worker_error(&SessionError::Unreadable(unreadable)),
         Some(expected)
     );
     assert_eq!(
-        rejection_worker_error(&SessionError::Failed("boom".to_string())),
+        response::rejection_worker_error(&SessionError::Failed("boom".to_string())),
         None
     );
 }
 
 #[test]
-async fn a_protocol_failure_for_an_unreadable_oplog_finishes_as_the_agent_failure() {
+async fn infrastructure_failures_abort_the_attachment_after_queued_frames() {
+    use futures::StreamExt;
     let unreadable = unreadable();
-    let (responses, mut received) = mpsc::channel(1);
-    send_protocol_failure(&responses, SessionError::Unreadable(unreadable.clone())).await;
-    drop(responses);
-
-    let expected = WorkerExecutorError::from(unreadable);
-    let Some(InvocationResponse {
-        response:
-            Some(invocation_response::Response::Finished(InvocationSessionCompletion {
-                outcome: Some(invocation_session_completion::Outcome::Failure(failure)),
-            })),
-    }) = received.recv().await
-    else {
-        panic!("the session must finish with a failure");
-    };
-    assert_eq!(failure.kind, InvocationFailureKind::Execution as i32);
-    assert_eq!(failure.message, expected.to_string());
-    assert_eq!(failure.worker_error, Some(expected.into()));
+    for (failure, expected) in [
+        (
+            SessionError::Unreadable(unreadable.clone()),
+            WorkerExecutorError::from(unreadable),
+        ),
+        (
+            SessionError::from(
+                crate::durable_host::durable_stream::StreamStoreError::RecoveryRequired,
+            ),
+            WorkerExecutorError::recovery_required("durable stream recovery required"),
+        ),
+    ] {
+        let (responses, received) = InvocationSessionSender::channel(3);
+        let frame = InvocationResponse::default();
+        responses.send(frame.clone()).await.unwrap();
+        send_protocol_failure(&responses, failure.clone()).await;
+        // A retained producer cannot prolong an aborted attachment or publish a later frame.
+        responses.send(InvocationResponse::default()).await.unwrap();
+        let mut stream = retained_response_stream(received, ResponseLease::default());
+        assert_eq!(stream.next().await.unwrap().unwrap(), frame);
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert_eq!(error.message(), expected.to_string());
+        assert_eq!(
+            WorkerExecutionError::decode(error.details()).unwrap(),
+            expected.into()
+        );
+        assert!(stream.next().await.is_none());
+        assert!(responses.send(Default::default()).await.is_err());
+    }
 }
 
 async fn local_session(oplog: Arc<TestOplog>) -> StreamSession {
@@ -560,12 +585,12 @@ async fn local_session(oplog: Arc<TestOplog>) -> StreamSession {
 async fn end_attachment(
     error: SessionError,
 ) -> (
-    Vec<InvocationResponse>,
+    Vec<Result<InvocationResponse, Status>>,
     bool,
     Option<Result<(), SessionFailure>>,
 ) {
     let streams = local_session(Arc::default()).await;
-    let (responses, mut received) = mpsc::channel(8);
+    let (responses, mut received) = InvocationSessionSender::channel(8);
     let drained = std::sync::atomic::AtomicBool::new(false);
     end_attachment_on_failure(&streams, &responses, &HashMap::new(), error, async {
         drained.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -583,14 +608,14 @@ async fn end_attachment(
     )
 }
 
-fn failure_of(responses: &[InvocationResponse]) -> &InvocationFailure {
+fn failure_of(responses: &[Result<InvocationResponse, Status>]) -> &InvocationFailure {
     let [
-        InvocationResponse {
+        Ok(InvocationResponse {
             response:
                 Some(invocation_response::Response::Finished(InvocationSessionCompletion {
                     outcome: Some(invocation_session_completion::Outcome::Failure(failure)),
                 })),
-        },
+        }),
     ] = responses
     else {
         panic!("the attachment must finish with one failure, got {responses:?}");
@@ -618,20 +643,24 @@ async fn only_a_protocol_violation_records_a_failed_session_terminal() {
     let permanent = unreadable();
     let (sent, drained, terminal) =
         end_attachment(SessionError::Unreadable(permanent.clone())).await;
-    let failure = failure_of(&sent);
-    assert_eq!(failure.kind, InvocationFailureKind::Execution as i32);
+    let [Err(status)] = sent.as_slice() else {
+        panic!("an unreadable attachment must abort: {sent:?}");
+    };
     assert_eq!(
-        failure.worker_error,
-        Some(WorkerExecutorError::from(permanent).into())
+        WorkerExecutionError::decode(status.details()).unwrap(),
+        WorkerExecutorError::from(permanent).into()
     );
     assert!(!drained);
     assert_eq!(terminal, None);
 
     let fence = crate::durable_host::durable_stream::tests::test_fence();
     let (sent, drained, terminal) = end_attachment(SessionError::Fenced(fence.clone())).await;
+    let [Err(status)] = sent.as_slice() else {
+        panic!("a fenced attachment must abort: {sent:?}");
+    };
     assert_eq!(
-        failure_of(&sent).worker_error,
-        Some(WorkerExecutorError::from(OplogError::Fenced(fence)).into())
+        WorkerExecutionError::decode(status.details()).unwrap(),
+        WorkerExecutorError::from(OplogError::Fenced(fence)).into()
     );
     assert!(!drained);
     assert_eq!(terminal, None);
@@ -641,7 +670,13 @@ async fn only_a_protocol_violation_records_a_failed_session_terminal() {
     let expected = WorkerExecutorError::recovery_required(format!(
         "schema output {stream_id} stopped before its terminal became durable"
     ));
-    assert_eq!(failure_of(&sent).worker_error, Some(expected.into()));
+    let [Err(status)] = sent.as_slice() else {
+        panic!("incomplete output must abort: {sent:?}");
+    };
+    assert_eq!(
+        WorkerExecutionError::decode(status.details()).unwrap(),
+        expected.into()
+    );
     assert!(!drained);
     assert_eq!(terminal, None);
 
@@ -821,4 +856,151 @@ fn an_undecodable_prepared_input_names_its_entry_without_the_decoder_text() {
     };
     assert_eq!(*source, OplogReadSource::Other("prepared session input"));
     assert_eq!(detail, "invalid prepared session input at oplog index 43");
+}
+
+#[test]
+async fn a_preparation_failure_is_rejected_before_the_decision_and_aborts_a_queued_attachment() {
+    use futures::StreamExt;
+    use golem_api_grpc::proto::golem::worker::ResumeAttach;
+
+    let uuid = |low_bits| golem_schema::proto::golem::common::Uuid {
+        high_bits: 0,
+        low_bits,
+    };
+    let key = Some(uuid(6));
+    let start = InvocationStart {
+        method_name: Some("run".into()),
+        input: Some(
+            golem_schema::proto::golem::schema::SchemaValue::try_from(SchemaValue::Tuple {
+                elements: vec![],
+            })
+            .unwrap(),
+        ),
+        idempotency_key: Some(golem_common::model::IdempotencyKey::new("prepared".into()).into()),
+        ..Default::default()
+    };
+    let resume = ResumeAttach {
+        idempotency_key: key,
+        agent_id: Some(AgentId::from_parts(7, 1).into()),
+        environment_id: Some(golem_api_grpc::proto::golem::common::EnvironmentId {
+            value: Some(uuid(3)),
+        }),
+        attachment_id: Some(uuid(1)),
+        attempt_id: Some(uuid(5)),
+        expected_callee_fingerprint: Some(uuid(4)),
+        expected_epoch: 1,
+        operation: golem_api_grpc::proto::golem::worker::ResumeOperation::Resume as i32,
+        ..Default::default()
+    };
+    for failure in [
+        SessionError::Failed("corrupt input history".into()),
+        SessionError::Unreadable(unreadable()),
+    ] {
+        let error = failure
+            .clone()
+            .into_worker_executor_error(WorkerExecutorError::runtime);
+        let answers = |queued| {
+            [
+                (
+                    invocation_request::Request::Start(start.clone()),
+                    start_preparation_failure(queued, failure.clone(), &start),
+                ),
+                (
+                    invocation_request::Request::ResumeAttach(resume.clone()),
+                    resume_preparation_failure(
+                        queued,
+                        error.clone(),
+                        (resume.idempotency_key, resume.agent_id),
+                    ),
+                ),
+            ]
+        };
+
+        // Before the decision, each request gets a rejection that ends its session. An ordinary
+        // start has no final invocation ID yet; a resume echoes the ID it requested.
+        for (request, answer) in answers(false) {
+            let resumed = matches!(request, invocation_request::Request::ResumeAttach(_));
+            let rejection = answer.unwrap();
+            let mut state = InvocationSessionState::default();
+            state
+                .validate_trusted_request(&InvocationRequest {
+                    request: Some(request),
+                })
+                .unwrap();
+            state.validate_response(&rejection).unwrap();
+            assert!(state.is_complete());
+            let Some(invocation_response::Response::Rejected(rejected)) = rejection.response else {
+                panic!("expected a rejection, got {rejection:?}");
+            };
+            assert_eq!(rejected.idempotency_key, if resumed { key } else { None });
+            assert_eq!(
+                rejected.agent_id,
+                resumed.then(|| AgentId::from_parts(7, 1).into())
+            );
+            if resumed || matches!(failure, SessionError::Unreadable(_)) {
+                assert_eq!(rejected.worker_error, Some(error.clone().into()));
+            }
+        }
+
+        // After a queued acceptance, the attachment ends with the cause instead of a frame.
+        for (_, answer) in answers(true) {
+            let (responses, received) = InvocationSessionSender::channel(1);
+            send_or_abort(&responses, answer).await;
+            let mut stream = retained_response_stream(received, ResponseLease::default());
+            let aborted = stream.next().await.unwrap().unwrap_err();
+            assert_eq!(aborted.message(), error.to_string());
+            assert_eq!(
+                WorkerExecutionError::decode(aborted.details()).unwrap(),
+                error.clone().into()
+            );
+            assert!(stream.next().await.is_none());
+        }
+    }
+}
+
+#[test]
+async fn only_a_fence_revokes_an_attachment_and_an_unreadable_authority_aborts_it() {
+    use futures::StreamExt;
+
+    let details = "the durable attachment was fenced by a later epoch";
+    // A detach fences the attachment, which the client sees as a revocation.
+    let (streams, _, _) =
+        routed_stream_session_on(Arc::new(TestOplog::default()), SessionStreamRole::Output).await;
+    let (responses, received) = InvocationSessionSender::channel(2);
+    assert!(!end_unless_current_attachment(&responses, &streams, details).await);
+    assert!(streams.detach_current().await.unwrap());
+    assert!(end_unless_current_attachment(&responses, &streams, details).await);
+    drop(responses);
+    let mut stream = retained_response_stream(received, ResponseLease::default());
+    assert_eq!(
+        stream.next().await.unwrap().unwrap().response,
+        Some(invocation_response::Response::AttachmentRevoked(
+            golem_api_grpc::proto::golem::worker::AttachmentRevoked {
+                details: details.to_string(),
+            }
+        ))
+    );
+    assert!(stream.next().await.is_none());
+
+    // A failed read of the attachment authority is no replacement: it aborts with its cause.
+    for failure in [
+        SessionError::Unreadable(unreadable()),
+        SessionError::Failed("attachment authority read failed".into()),
+    ] {
+        let oplog = Arc::new(TestOplog::default());
+        let (streams, _, _) =
+            routed_stream_session_on(oplog.clone(), SessionStreamRole::Output).await;
+        oplog.make_session_status_unreadable(failure.clone());
+        let (responses, received) = InvocationSessionSender::channel(2);
+        assert!(end_unless_current_attachment(&responses, &streams, details).await);
+        let mut stream = retained_response_stream(received, ResponseLease::default());
+        let aborted = stream.next().await.unwrap().unwrap_err();
+        let expected = failure.into_worker_executor_error(WorkerExecutorError::runtime);
+        assert_eq!(aborted.message(), expected.to_string());
+        assert_eq!(
+            WorkerExecutionError::decode(aborted.details()).unwrap(),
+            expected.into()
+        );
+        assert!(stream.next().await.is_none());
+    }
 }

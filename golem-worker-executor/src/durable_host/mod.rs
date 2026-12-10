@@ -27,10 +27,11 @@ mod execution_state;
 mod file_lock;
 mod filesystem;
 mod invocation;
+pub(crate) mod never_live;
 mod recovery;
 mod replay_to_live;
 mod resources;
-mod snapshots;
+pub(crate) mod snapshots;
 mod wasi;
 pub(crate) use attribution::{InvocationAttribution, InvocationKey, with_import_access};
 pub(crate) use authorization::context::{
@@ -55,6 +56,7 @@ pub(crate) use error_history::{last_error, recover_stderr_logs};
 use filesystem::component_file_node;
 pub(crate) use filesystem::get_file_system_node;
 pub use filesystem::{EffectHistory, EffectRelease, FilesystemDelivery, FilesystemOrder};
+pub use invocation::{DeferredPrimaryCause, DeferredPrimaryFailure};
 #[cfg(test)]
 use invocation::{
     FailureAttribution, drain_give_up_retry_state, ephemeral_terminal_decision,
@@ -72,8 +74,8 @@ use replay_to_live::{
     LiveFinalization, StoreReplayState, begin_local_live_continuation, begin_replay_to_live,
 };
 pub(crate) use replay_to_live::{
-    is_tool_attachment_live_admission_rejection, tool_attachment_live_admission_cancelled_error,
-    tool_attachment_live_admission_rejected_error,
+    is_tool_attachment_live_admission_rejection, never_live_ended_error,
+    tool_attachment_live_admission_cancelled_error, tool_attachment_live_admission_rejected_error,
 };
 #[cfg(test)]
 use resources::validate_unshared_memory_growth;
@@ -318,7 +320,7 @@ use tracing::{Instrument, Level, debug, error, info, span, warn};
 use try_match::try_match;
 use uuid::Uuid;
 use wasmtime::component::{Instance, Resource, ResourceAny};
-use wasmtime::{AsContext, AsContextMut, MemoryKind, Store};
+use wasmtime::{AsContext, AsContextMut, MemoryKind};
 use wasmtime_wasi::{
     I32Exit, IoCtx, IoData, IoView, ResourceTable, WasiCtx, WasiCtxView, WasiView,
 };
@@ -368,7 +370,7 @@ pub(crate) struct LiveAuthorizationPermit {
 /// which live execution and replay agree on. The call site takes these inputs from the begun call
 /// before the `Start` is appended, because the request is built without access to the context.
 #[derive(Debug, Clone)]
-pub(crate) struct IdempotencyKeyPosition {
+pub struct IdempotencyKeyPosition {
     parent: golem_common::model::InvocationId,
     logical: Option<OplogIndex>,
 }
@@ -607,7 +609,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         WakeupScheduler,
         crate::services::golem_config::SuspendConfig,
     )> {
-        (self.agent_mode() == AgentMode::Durable).then(|| {
+        // A never-live owner never suspends: its wakeup would create a promise and schedule its
+        // completion in the shared scheduler.
+        (self.agent_mode() == AgentMode::Durable && !self.state.never_live).then(|| {
             (
                 self.state.wakeup_scheduler(
                     self.public_state
@@ -684,7 +688,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     pub(crate) fn filesystem_generation_handle(&self) -> FilesystemGenerationHandle {
-        self.filesystem_generation_handle.clone()
+        match self
+            .public_state
+            .worker()
+            .owner_runtime_resources()
+            .filesystem_generation_handle()
+        {
+            Ok(published) => self
+                .filesystem_generation_handle
+                .with_published_phase(&published),
+            Err(_) => self.filesystem_generation_handle.clone(),
+        }
     }
 
     pub(crate) fn activate_resident_generation_handle(
@@ -718,7 +732,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.idempotency_key_position(logical).derive(oplog_index)
     }
 
-    fn idempotency_key_position(&self, logical: Option<OplogIndex>) -> IdempotencyKeyPosition {
+    pub fn idempotency_key_position(&self, logical: Option<OplogIndex>) -> IdempotencyKeyPosition {
         IdempotencyKeyPosition {
             parent: self
                 .state
@@ -993,21 +1007,32 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         )
     }
 
+    /// `recorded_start` is the `Start` of a replayed connect: its recorded substitution metadata
+    /// is loaded only when the connection actually reconnects.
     pub(crate) fn register_open_websocket(
         &mut self,
         rep: u32,
-        url: String,
-        headers: Option<Vec<(String, String)>>,
-        reconstruction_policy: SerializableWebsocketReconstructionPolicy,
+        request: golem_common::model::oplog::HostRequestWebsocketConnect,
+        recorded_start: Option<OplogIndex>,
     ) {
         self.state.open_websocket_connections.insert(
             rep,
-            WebSocketConnectionState {
-                url,
-                headers,
-                reconstruction_policy,
+            OpenWebSocketConnection {
+                request,
+                recorded_start,
             },
         );
+    }
+
+    pub(crate) fn adopt_recorded_websocket_substitutions(
+        &mut self,
+        rep: u32,
+        substitutions: Vec<golem_common::model::oplog::payload::types::SecretSubstitution>,
+    ) {
+        if let Some(state) = self.state.open_websocket_connections.get_mut(&rep) {
+            state.request.substitutions = substitutions;
+            state.recorded_start = None;
+        }
     }
 
     pub(crate) fn unregister_open_websocket(&mut self, rep: u32) {
@@ -1019,9 +1044,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .open_websocket_connections
             .get(&rep)
             .map(|state| WebSocketConnectionInfo {
-                url: state.url.clone(),
-                headers: state.headers.clone(),
-                reconstruction_policy: state.reconstruction_policy,
+                url: state.request.url.clone(),
+                headers: state.request.headers.clone(),
+                reconstruction_policy: state.request.reconstruction_policy,
+                recorded_start: state.recorded_start,
             })
     }
 }
@@ -1060,6 +1086,9 @@ pub(crate) enum FinishReplayToLive {
     Live,
     AttachmentAdmissionRejected,
     Cancelled,
+    /// The never-live owner's replay ended. The primary processes its replay events; no
+    /// consumer goes live.
+    Ended,
 }
 
 #[must_use = "replay cleanup must finish before live attachment admission is finalized"]
@@ -1068,6 +1097,8 @@ pub(crate) struct PendingReplayToLive {
     replay_target: OplogIndex,
     finalization: LiveFinalization,
     linear_memory: LinearMemoryTracker,
+    /// The replay of a never-live owner ended: `finish_at` gives `Ended` and admits nothing.
+    ended: bool,
 }
 
 const TOOL_ATTACHMENT_LIVE_ADMISSION_REJECTED: &str =
@@ -1109,17 +1140,16 @@ pub(crate) enum TcpSocketStreamDirection {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct WebSocketConnectionState {
-    pub url: String,
-    pub headers: Option<Vec<(String, String)>>,
-    pub reconstruction_policy: SerializableWebsocketReconstructionPolicy,
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct WebSocketConnectionInfo {
     pub url: String,
     pub headers: Option<Vec<(String, String)>>,
     pub reconstruction_policy: SerializableWebsocketReconstructionPolicy,
+    pub recorded_start: Option<OplogIndex>,
+}
+
+struct OpenWebSocketConnection {
+    request: golem_common::model::oplog::HostRequestWebsocketConnect,
+    recorded_start: Option<OplogIndex>,
 }
 
 struct PrivateDurableWorkerState {
@@ -1183,7 +1213,7 @@ struct PrivateDurableWorkerState {
     pub(crate) p3_http_transmissions: crate::durable_host::p3::http::HttpTransmissionRegistry,
 
     /// WebSocket connection state indexed by websocket resource rep.
-    open_websocket_connections: HashMap<u32, WebSocketConnectionState>,
+    open_websocket_connections: HashMap<u32, OpenWebSocketConnection>,
 
     /// The file streams of `write-via-stream` and `append-via-stream`, by the rep of their
     /// resource. The durable host runs their operations.
@@ -1206,6 +1236,8 @@ struct PrivateDurableWorkerState {
 
     socket_entries: sockets::SocketEntries,
 
+    /// Whether the owner is a never-live sandbox fork. Fixed for the Store's life.
+    never_live: bool,
     snapshotting_mode: bool,
     recovery_snapshot_load: bool,
 
@@ -1412,15 +1444,6 @@ impl PrivateDurableWorkerState {
     /// and runtime overlay.
     pub async fn named_retry_policies(&mut self) -> Vec<NamedRetryPolicy> {
         let mutations = self.retry_policy_mutations();
-        self.named_retry_policies_with(&mutations).await
-    }
-
-    /// The named retry policies for the retry decision of a guest trap: the agent-wide policies
-    /// overlaid with the retry policy scopes that a task of the invocation had open after its
-    /// latest scope change.
-    pub async fn guest_trap_retry_policies(&mut self) -> Vec<NamedRetryPolicy> {
-        let mut mutations = self.runtime_retry_policy_mutations.clone();
-        overlay_retry_policy_scopes(&mut mutations, &self.invocation_state().trap_retry_scopes);
         self.named_retry_policies_with(&mutations).await
     }
 
@@ -1649,6 +1672,71 @@ impl PrivateDurableWorkerState {
                     "the core initializer may make only direct reads outside the permission-card and fork families, because recovery replays its bootstrap block before it loads a snapshot, but it called {call}"
                 ),
             ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Refuses a durable call of `host_function` with `function_type` for a never-live owner when
+    /// the call executes now instead of returning its recorded result, unless it is `ReadLocal`
+    /// ([`never_live::admits`]). A call executes now when the Store is live for it, which a
+    /// never-live Store never is, or when durability is suppressed for a snapshot hook. A call
+    /// that can only return its recorded result is admitted, so recorded replay does not change.
+    /// Unmarked owners are admitted.
+    ///
+    /// The admission functions run this check before the read-only strictness check, so that a
+    /// load hook's refused call is not replayable instead of a read-only violation.
+    pub(crate) fn check_never_live_admission(
+        &self,
+        function_type: &DurableFunctionType,
+        host_function: &HostFunctionName,
+    ) -> Result<(), WorkerExecutorError> {
+        if never_live::admits(
+            self.never_live,
+            self.never_live_call_executes_now(),
+            function_type,
+            host_function,
+        ) {
+            Ok(())
+        } else {
+            Err(never_live::refusal(&host_function.to_string()))
+        }
+    }
+
+    /// Refuses the call at `boundary` for a never-live owner when it executes now, whatever its
+    /// type: a call without a typed durable call of its own, such as an RPC entry point, a
+    /// transaction scope or a positional read.
+    pub(crate) fn check_never_live_execution(
+        &self,
+        boundary: &str,
+    ) -> Result<(), WorkerExecutorError> {
+        if self.never_live && self.never_live_call_executes_now() {
+            Err(never_live::refusal(boundary))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn never_live_call_executes_now(&self) -> bool {
+        self.durable_call_is_live() || self.durability_is_suppressed()
+    }
+
+    /// Whether the owner is a never-live sandbox fork.
+    pub(crate) fn never_live(&self) -> bool {
+        self.never_live
+    }
+
+    /// Refuses a native operation that would reach a peer, such as a TCP connect or a name
+    /// lookup, for a never-live owner. The caller decides when the operation executes: a TCP
+    /// connect, a name lookup and an HTTP send call this only when the operation executes now,
+    /// after their recorded result replays; the quota throttle calls it on every path, because
+    /// a recorded throttle also schedules a `Resume` and suspends.
+    pub(crate) fn refuse_native_peer_effect(
+        &self,
+        boundary: &str,
+    ) -> Result<(), WorkerExecutorError> {
+        if self.never_live {
+            Err(never_live::refusal(boundary))
         } else {
             Ok(())
         }

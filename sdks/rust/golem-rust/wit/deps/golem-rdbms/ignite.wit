@@ -58,16 +58,16 @@ interface ignite2 {
 
   // ── Resources ──────────────────────────────────────────────────────────────
   resource db-result-stream {
-    get-columns: func() -> result<list<db-column>, error>;
-    get-next:    func() -> result<option<list<db-row>>, error>;
+    get-columns: async func() -> result<list<db-column>, error>;
+    get-next:    async func() -> result<option<list<db-row>>, error>;
   }
 
   resource db-transaction {
-    query:        func(statement: string, params: list<db-value>) -> result<db-result, error>;
-    query-stream: func(statement: string, params: list<db-value>) -> result<db-result-stream, error>;
-    execute:      func(statement: string, params: list<db-value>) -> result<s64, error>;
-    commit:       func() -> result<_, error>;
-    rollback:     func() -> result<_, error>;
+    query:        async func(statement: string, params: list<db-value>) -> result<db-result, error>;
+    query-stream: async func(statement: string, params: list<db-value>) -> result<db-result-stream, error>;
+    execute:      async func(statement: string, params: list<db-value>) -> result<s64, error>;
+    commit:       async func() -> result<_, error>;
+    rollback:     async func() -> result<_, error>;
   }
 
   resource db-connection {
@@ -75,10 +75,10 @@ interface ignite2 {
     ///
     /// Address format: `ignite://[user:pass@]host:port[?pool_size=N&tls=true]`
     /// Default port: 10800.
-    open:              static func(address: string) -> result<db-connection, error>;
-    query:             func(statement: string, params: list<db-value>) -> result<db-result, error>;
-    query-stream:      func(statement: string, params: list<db-value>) -> result<db-result-stream, error>;
-    execute:           func(statement: string, params: list<db-value>) -> result<s64, error>;
-    begin-transaction: func() -> result<db-transaction, error>;
+    open:              static async func(address: string) -> result<db-connection, error>;
+    query:             async func(statement: string, params: list<db-value>) -> result<db-result, error>;
+    query-stream:      async func(statement: string, params: list<db-value>) -> result<db-result-stream, error>;
+    execute:           async func(statement: string, params: list<db-value>) -> result<s64, error>;
+    begin-transaction: async func() -> result<db-transaction, error>;
   }
 }

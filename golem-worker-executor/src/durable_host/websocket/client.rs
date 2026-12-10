@@ -143,11 +143,13 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                 SerializableWebsocketReconstructionPolicy::ReportConnectionLoss
             }
         };
-        let request = HostRequestWebsocketConnect {
+        let mut request = HostRequestWebsocketConnect {
             url: url.clone(),
             headers: headers.clone(),
             reconstruction_policy,
+            substitutions: Vec::new(),
         };
+        let start_request = request.clone();
         let live_denial = Arc::new(std::sync::Mutex::new(None));
         let live_denial_for_start = Arc::clone(&live_denial);
         let target_url = url.clone();
@@ -172,7 +174,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                         };
                         *live_denial_for_start.lock().unwrap() = Some(denied);
                     }
-                    Ok(request)
+                    Ok(start_request)
                 })
             },
         ).await?;
@@ -181,6 +183,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
             denied = live_denied;
         }
         if !call.is_live() {
+            let start_index = call.start_index();
             match call
                 .replay_access_deferred(accessor, accessor.getter())
                 .await?
@@ -196,9 +199,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                                 )?;
                                 ctx.register_open_websocket(
                                     resource.rep(),
-                                    url.clone(),
-                                    headers.clone(),
-                                    reconstruction_policy,
+                                    request,
+                                    Some(start_index),
                                 );
                                 Ok::<_, anyhow::Error>(resource)
                             })?;
@@ -209,7 +211,14 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                     delivery.deliver_at_accessor_terminal(accessor).await?;
                     return result;
                 }
-                DeferredCallReplayOutcome::Incomplete(live) => call = live,
+                DeferredCallReplayOutcome::Incomplete(live) => {
+                    call = live;
+                    request.substitutions = call
+                        .recorded_request_access(accessor, accessor.getter())
+                        .await
+                        .map_err(|error| call.trap(error))?
+                        .substitutions;
+                }
             }
         }
 
@@ -242,7 +251,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
             return Ok(Err(Error::Other("permission denied".into())));
         }
 
-        let request = match build_request(&url, headers.as_deref()) {
+        let wire_request = match build_request(&url, headers.as_deref()) {
             Ok(req) => req,
             Err(e) => {
                 let resp = HostResponseWebsocketConnectResponse {
@@ -268,7 +277,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
 
         let interrupt_signal = accessor.with(|mut access| access.get().create_interrupt_signal());
 
-        let connect_fut = connect_async(request);
+        let connect_fut = connect_async(wire_request);
         pin_mut!(connect_fut);
         let connect_result = match futures::future::select(connect_fut, interrupt_signal).await {
             Either::Left((result, _)) => result,
@@ -287,12 +296,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                 let pushed = accessor.with(|mut access| {
                     let ctx = access.get();
                     let resource = ctx.as_wasi_view().table().push(entry)?;
-                    ctx.register_open_websocket(
-                        resource.rep(),
-                        url.clone(),
-                        headers.clone(),
-                        reconstruction_policy,
-                    );
+                    ctx.register_open_websocket(resource.rep(), request, None);
                     Ok::<_, anyhow::Error>(resource)
                 });
                 let resource = match pushed {
@@ -1012,6 +1016,19 @@ async fn ensure_websocket_connection_live_access<U: Send + 'static, Ctx: WorkerC
         return Ok(Err(Error::SessionLost));
     }
 
+    if let Some(start_index) = info.recorded_start {
+        let recorded = DurableCallSession::<
+            host_functions::WebsocketClientConnect,
+            NotCancellable,
+        >::recorded_request_at_access(start_index, accessor, accessor.getter())
+        .await?;
+        accessor.with(|mut access| {
+            access
+                .get()
+                .adopt_recorded_websocket_substitutions(rep, recorded.substitutions)
+        });
+    }
+
     // The read-only side-effect trap fires earlier: every caller of this helper goes through
     // `DurableCallSession::start_access` with `WriteRemote` first, which routes through
     // `DurabilityHost::begin_durable_function` — the single central read-only guard.
@@ -1282,6 +1299,7 @@ fn error_to_serializable(e: &Error) -> SerializableWebsocketError {
         })),
         Error::Other(s) => SerializableWebsocketError::Other(s.clone()),
         Error::SessionLost => SerializableWebsocketError::SessionLost,
+        Error::EgressAuth(kind) => SerializableWebsocketError::EgressAuth((*kind).into()),
     }
 }
 
@@ -1297,6 +1315,7 @@ fn serializable_error_to_error(e: SerializableWebsocketError) -> Error {
         })),
         SerializableWebsocketError::Other(s) => Error::Other(s),
         SerializableWebsocketError::SessionLost => Error::SessionLost,
+        SerializableWebsocketError::EgressAuth(kind) => Error::EgressAuth(kind.into()),
     }
 }
 
@@ -1304,6 +1323,24 @@ fn serializable_error_to_error(e: SerializableWebsocketError) -> Error {
 mod tests {
     use super::*;
     use test_r::{test, timeout};
+
+    #[test]
+    fn egress_auth_websocket_is_a_typed_guest_and_oplog_error() {
+        use crate::preview2::golem::secrets::types::EgressAuthKind as WitKind;
+        use golem_common::model::oplog::payload::egress_auth::EgressAuthKind;
+
+        let error = error_to_serializable(&Error::EgressAuth(WitKind::ConsentPending));
+        assert_eq!(
+            error,
+            SerializableWebsocketError::EgressAuth(EgressAuthKind::ConsentPending)
+        );
+        let bytes = golem_common::serialization::serialize(&error).unwrap();
+        let decoded = golem_common::serialization::deserialize(&bytes).unwrap();
+        assert!(matches!(
+            serializable_error_to_error(decoded),
+            Error::EgressAuth(WitKind::ConsentPending)
+        ));
+    }
 
     #[test]
     #[timeout("10s")]

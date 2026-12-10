@@ -1823,9 +1823,11 @@ impl StreamSession {
             .await;
         match outcome {
             Ok(()) => Ok(()),
+            Err(error @ SessionError::Fenced(_)) => Err(error),
             Err(error) => match self.has_committed_finished().await {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(error),
+                Err(lookup_error @ SessionError::Fenced(_)) => Err(lookup_error),
                 Err(_)
                     if matches!(&error, SessionError::Fenced(_))
                         || matches!(&error, SessionError::Unreadable(unreadable) if unreadable.is_transient()) =>
@@ -1846,13 +1848,29 @@ impl StreamSession {
         let Some(journal) = &self.consumer_journal else {
             return Ok(false);
         };
-        let Some(index) = journal.committed_finished_index(&self.session_key).await? else {
+        Self::has_committed_finished_for(
+            self.oplog.as_ref(),
+            journal.as_ref(),
+            &self.session_key,
+            &self.session_reference,
+        )
+        .await
+    }
+
+    pub async fn has_committed_finished_for(
+        oplog: &dyn Oplog,
+        journal: &dyn DurableStreamConsumerJournal,
+        session_key: &StreamSessionKey,
+        session_reference: &StreamRegistrationInvocation,
+    ) -> Result<bool, SessionError> {
+        let Some(index) = journal.committed_finished_index(session_key).await? else {
             return Ok(false);
         };
-        match self.session_record_at(index).await? {
-            StreamSessionRecord::Finished(record)
-                if record.session_key == self.session_reference =>
-            {
+        let record =
+            DurableStreamStore::read_session_record_from_oplog(oplog, &session_key.callee, index)
+                .await?;
+        match record {
+            StreamSessionRecord::Finished(record) if &record.session_key == session_reference => {
                 Ok(true)
             }
             _ => Err("committed finished metadata points at a different session record".into()),

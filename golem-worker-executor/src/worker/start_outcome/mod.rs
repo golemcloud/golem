@@ -21,6 +21,8 @@
 //! with one of the causes below starts its details with a stable code.
 
 use crate::durable_host::revision_update::UpdateStateError;
+use crate::filesystem::blocking::BlockingTaskError;
+use crate::filesystem::sandbox::FilesystemStorageError;
 use crate::model::{FailureProvenance, SnapshotReplayPurpose};
 use crate::services::agent_filesystem::{Error as FilesystemError, RestoreClass};
 use crate::services::agent_filesystem_snapshots::SnapshotsDisabled;
@@ -59,6 +61,10 @@ pub(crate) const UPDATE_TARGET_REFUSED: &str = "UPDATE_TARGET_REFUSED";
 /// The blob storage refused the executor a read of an initial-file source of the target revision,
 /// at the update point or at the start of a pending snapshot-based manual update.
 pub(crate) const UPDATE_BLOB_STORAGE_REFUSED: &str = "UPDATE_BLOB_STORAGE_REFUSED";
+/// The replay of a never-live agent needs a peer effect, which the agent may not make: a refused
+/// host call, native operation or live continuation in a load hook, the core initializer or the
+/// history.
+pub(crate) const UPDATE_NOT_REPLAYABLE: &str = "UPDATE_NOT_REPLAYABLE";
 
 /// The baseline of a start: the column of the outcome table, without the head of a plain
 /// automatic update, which [`decide`] takes on its own.
@@ -113,6 +119,9 @@ pub(crate) enum SnapshotRecoveryResult {
     /// The payload of the application snapshot of the selected record of a snapshot-assisted
     /// update is missing or does not decode: the record is lost.
     Lost(WorkerExecutorError),
+    /// The load hook of a never-live agent reached a refused peer effect, or a live
+    /// continuation.
+    Refused(WorkerExecutorError),
     Retry(RetryDecision),
 }
 
@@ -158,6 +167,9 @@ pub(crate) enum RawStartError<'a> {
         diverged: bool,
         provenance: Option<FailureProvenance>,
     },
+    /// A never-live agent reached a refused peer effect, or the end of its replay where a live
+    /// continuation would begin, in the history or the core initializer.
+    NeverLiveRefused(&'a WorkerExecutorError),
     /// The update of the instance to the target revision failed.
     UpdateState(&'a UpdateStateError),
     /// The agent filesystem did not finish its reconstruction after the replay, when the update
@@ -187,14 +199,15 @@ pub(crate) enum StartAction {
 }
 
 /// Decides what a start does with `error`. `role` is the baseline of the start, `head` the update
-/// at the head of its queue, `agent_id` the agent, and `lost_shard` whether this executor lost
-/// the shard of the agent.
+/// at the head of its queue, `agent_id` the agent, `lost_shard` whether this executor lost the
+/// shard of the agent, and `never_live` whether the agent is never-live.
 pub(crate) fn decide(
     role: &BaselineRole,
     head: Option<&PendingUpdateRef>,
     error: RawStartError<'_>,
     agent_id: &AgentId,
     lost_shard: bool,
+    never_live: bool,
 ) -> StartAction {
     let Some(column) = column(role, head) else {
         return StartAction::Error(WorkerExecutorError::runtime(format!(
@@ -202,7 +215,19 @@ pub(crate) fn decide(
         )));
     };
     let problem = StartProblem::of(&error);
-    match cell(column, problem) {
+    let cell = match (column, problem) {
+        // A never-live agent starts only to apply its pending update. A failed instantiation
+        // that would retry the start would leave the update pending with no outcome, so it fails
+        // the update instead.
+        (
+            Column::AutomaticPending(_),
+            StartProblem::Instantiation {
+                interrupted: false, ..
+            },
+        ) if never_live => Cell::Fail(Failure::coded(Code::ReplayFailed)),
+        _ => cell(column, problem),
+    };
+    match cell {
         Cell::Skip => periodic_index(role).map_or_else(
             || StartAction::Error(error.passed_through()),
             StartAction::SkipPeriodic,
@@ -218,9 +243,7 @@ pub(crate) fn decide(
                     head,
                     details(failure.code, &cause(column, head, &error)),
                     failure.fault,
-                    // No source records an unrecorded observation of the guest yet, so every
-                    // generation is untainted.
-                    failure_class(problem, &error, false),
+                    failure_class(problem, &error),
                     error.divergence(),
                 ),
                 reject: failure
@@ -292,7 +315,8 @@ pub(crate) fn success_details_of(head: &PendingUpdateRef) -> Option<SnapshotAssi
 }
 
 /// A full agent quota suspends the start. Transient filesystem failures require recovery;
-/// invalid initial files, refused sources and permanent restore failures fail the agent.
+/// invalid initial files, refused sources and permanent storage failures fail the agent.
+/// Failed cleanup requires recovery before a new start can classify the original failure again.
 pub(crate) fn reconstruction_startup_error(error: &FilesystemError) -> WorkerExecutorError {
     match error {
         FilesystemError::AgentQuota(_) => WorkerExecutorError::Interrupted {
@@ -310,8 +334,20 @@ pub(crate) fn reconstruction_startup_error(error: &FilesystemError) -> WorkerExe
                 stderr: String::new(),
             }
         }
+        FilesystemError::Sandbox(source) if permanent_storage_failure(source) => {
+            WorkerExecutorError::InvocationFailed {
+                error: AgentError::InternalError(error.to_string()),
+                stderr: String::new(),
+            }
+        }
         error => WorkerExecutorError::recovery_required(error.to_string()),
     }
+}
+
+fn permanent_storage_failure(source: &FilesystemStorageError) -> bool {
+    source.is_terminal_failure()
+        && !source.cleanup_failed()
+        && !matches!(source.task_error(), Some(BlockingTaskError::Join(error)) if error.is_cancelled())
 }
 
 /// The error of a failed initial-file rule at the update point: a full quota suspends, an
@@ -321,7 +357,8 @@ pub(crate) fn reconstruction_startup_error(error: &FilesystemError) -> WorkerExe
 /// for it.
 ///
 /// The update point can be inside a host call of a replayed invocation, where only a required
-/// recovery stays off the guest's failure path. An unavailable source is transient: the install
+/// recovery stays off the guest's failure path. The outcome table fails the pending update for a
+/// permanent sandbox refusal. An unavailable source is transient: the install
 /// loads every source before its first change, so the agent filesystem and the frozen attempt
 /// stay as they were, and the same attempt runs again.
 pub(crate) fn update_point_filesystem_error(error: &FilesystemError) -> WorkerExecutorError {
@@ -445,6 +482,8 @@ enum StartProblem {
     Disabled,
     Restore(RestoreClass),
     RestoreConflict,
+    PermanentStorage,
+    UpdateStorage,
     Quota,
     Reconstruction,
     /// The instance did not instantiate. `target_trap` tells that the core initializer of the
@@ -484,6 +523,8 @@ enum StartProblem {
     /// the row of every such error, whatever the
     /// step of the start that read the oplog.
     OplogFailed,
+    /// A never-live agent reached a refused peer effect or a live continuation.
+    NeverLiveRefused,
 }
 
 impl StartProblem {
@@ -511,6 +552,9 @@ impl StartProblem {
                 FilesystemError::InitialFileRefused { refusal, .. } => {
                     Self::InitialFileRefused(*refusal)
                 }
+                FilesystemError::Sandbox(source) if permanent_storage_failure(source) => {
+                    Self::PermanentStorage
+                }
                 FilesystemError::AgentQuota(_) => Self::Quota,
                 FilesystemError::Access(_)
                 | FilesystemError::Sandbox(_)
@@ -519,6 +563,7 @@ impl StartProblem {
                 | FilesystemError::RuntimeInvalidated => Self::Reconstruction,
             },
             RawStartError::Finish(_) => Self::AfterReplay,
+            RawStartError::NeverLiveRefused(_) => Self::NeverLiveRefused,
             RawStartError::Instantiation(failure) => Self::Instantiation {
                 interrupted: matches!(failure.error, WorkerExecutorError::Interrupted { .. }),
                 target_trap: failure.stage == InstanceCreationStage::Initializer
@@ -532,6 +577,7 @@ impl StartProblem {
                     _ => Self::LoadUnavailable,
                 },
                 SnapshotRecoveryResult::Lost(_) => Self::LoadLost,
+                SnapshotRecoveryResult::Refused(_) => Self::NeverLiveRefused,
                 SnapshotRecoveryResult::Failed(_, _) => Self::LoadFailed,
                 SnapshotRecoveryResult::Success | SnapshotRecoveryResult::NotAttempted => {
                     Self::ReplayError
@@ -557,7 +603,8 @@ impl StartProblem {
                 Self::UpdateState(FetchProblem::of(error))
             }
             // The initial-file rule at the update point fails the update for a conflict, an invalid
-            // source or a source that the blob storage refuses; other filesystem errors retry the start,
+            // source, a permanent sandbox refusal or a source that the blob storage refuses;
+            // other filesystem errors retry the start,
             // as they do at the restore. The update point restores nothing, so a restore error
             // counts as a reconstruction error. `update_point_filesystem_error` gives the error of
             // each passed one.
@@ -567,6 +614,9 @@ impl StartProblem {
                 }
                 FilesystemError::InitialFileRefused { refusal, .. } => {
                     Self::BlobStorageRefused(*refusal)
+                }
+                FilesystemError::Sandbox(source) if permanent_storage_failure(source) => {
+                    Self::UpdateStorage
                 }
                 FilesystemError::AgentQuota(_) => Self::Quota,
                 FilesystemError::Access(_)
@@ -603,6 +653,7 @@ enum Code {
     TargetRefused(ComponentServiceRefusal),
     TargetUnsupported,
     BlobStorageRefused(BlobRefusal),
+    NotReplayable,
 }
 
 impl Code {
@@ -653,6 +704,10 @@ impl Code {
             Self::BlobStorageRefused(refusal) => format!(
                 "{UPDATE_BLOB_STORAGE_REFUSED}: the executor cannot read blob storage \
                  ({refusal}); request the update again after the storage is fixed"
+            ),
+            Self::NotReplayable => format!(
+                "{UPDATE_NOT_REPLAYABLE}: replaying the agent's history needs a peer effect, \
+                 which a never-live agent may not make"
             ),
         }
     }
@@ -723,6 +778,18 @@ fn cell(column: Column, problem: StartProblem) -> Cell {
         FetchProblem::Other => fail,
     };
     let replay_failed = coded(Code::ReplayFailed);
+    // A refusal of a never-live agent fails the pending update, which is the only reason such
+    // an agent starts. A periodic record is never selected while an update is pending, so the
+    // `Periodic` cell is a contract only: a failed load rejects the record.
+    if problem == Problem::NeverLiveRefused {
+        return match column {
+            Column::Periodic => Cell::Reject,
+            Column::ManualPending | Column::AutomaticPending(_) | Column::AssistedPending => {
+                coded(Code::NotReplayable)
+            }
+            Column::ManualPromoted | Column::AssistedPromoted | Column::InitialFiles => Cell::Pass,
+        };
+    }
     match column {
         Column::Periodic => match problem {
             Problem::Restore(_) => Cell::Skip,
@@ -746,6 +813,8 @@ fn cell(column: Column, problem: StartProblem) -> Cell {
             }
             Problem::ModeChange
             | Problem::RestoreConflict
+            | Problem::PermanentStorage
+            | Problem::UpdateStorage
             | Problem::ManualLoadFailed
             | Problem::ManualLoadExited
             | Problem::LoadUnavailable
@@ -774,10 +843,11 @@ fn cell(column: Column, problem: StartProblem) -> Cell {
             Problem::Target(fetch) | Problem::UpdateState(fetch) => target(fetch),
             Problem::TargetUnsupported => coded(Code::TargetUnsupported),
             Problem::BlobStorageRefused(refusal) => coded(Code::BlobStorageRefused(refusal)),
-            Problem::ModeChange => fail,
+            Problem::ModeChange | Problem::UpdateStorage => fail,
             Problem::Disabled
             | Problem::Restore(_)
             | Problem::RestoreConflict
+            | Problem::PermanentStorage
             | Problem::Quota
             | Problem::Reconstruction
             | Problem::InitialFileRefused(_) => cell(base.column(), problem),
@@ -802,6 +872,8 @@ fn cell(column: Column, problem: StartProblem) -> Cell {
             Problem::StaleSource
             | Problem::ModeChange
             | Problem::RestoreConflict
+            | Problem::PermanentStorage
+            | Problem::UpdateStorage
             | Problem::Instantiation {
                 interrupted: false, ..
             }
@@ -875,21 +947,18 @@ fn failed_update_of(
     )
 }
 
-/// The class of a failed update for `problem`, which `error` raised, in a generation that
-/// `tainted` says observed a result that the oplog does not record. The rules apply in order: an
+/// The class of a failed update for `problem`, which `error` raised. The rules apply in order: an
 /// explicit divergence; the stage of a failed instance creation before its initializer; an
 /// interruption or an exit; a host failure; a failure of the target code; then the class of the
 /// problem, where an inferred divergence is `Divergence`. A load hook that returns an error keeps
-/// the class of its problem. In a tainted generation, a divergence and a failure of the target
-/// code prove no incompatibility, so they are operational failures.
-fn failure_class(
-    problem: StartProblem,
-    error: &RawStartError<'_>,
-    tainted: bool,
-) -> UpdateFailureClass {
+/// the class of its problem.
+fn failure_class(problem: StartProblem, error: &RawStartError<'_>) -> UpdateFailureClass {
     use FailureProvenance as Provenance;
     use UpdateFailureClass as Class;
-    let class = match (error, error.provenance()) {
+    if problem == StartProblem::NeverLiveRefused {
+        return Class::NotReplayable;
+    }
+    match (error, error.provenance()) {
         (
             RawStartError::Replay {
                 error: WorkerExecutorError::UnexpectedOplogEntry { .. },
@@ -912,10 +981,6 @@ fn failure_class(
         (RawStartError::Load(_), Some(Provenance::TargetReturned)) => problem_class(problem),
         (_, Some(Provenance::TargetInstruction | Provenance::TargetReturned)) => Class::TargetTrap,
         (_, None) => problem_class(problem),
-    };
-    match class {
-        Class::Divergence | Class::TargetTrap if tainted => Class::Operational,
-        class => class,
     }
 }
 
@@ -941,6 +1006,8 @@ fn problem_class(problem: StartProblem) -> UpdateFailureClass {
         | Problem::TargetExecutor
         | Problem::Quota
         | Problem::Reconstruction
+        | Problem::PermanentStorage
+        | Problem::UpdateStorage
         | Problem::Instantiation {
             interrupted: false, ..
         }
@@ -951,6 +1018,7 @@ fn problem_class(problem: StartProblem) -> UpdateFailureClass {
         | Problem::ReplayError
         | Problem::AfterReplay
         | Problem::OplogFailed => Class::Operational,
+        Problem::NeverLiveRefused => Class::NotReplayable,
         Problem::StaleSource
         | Problem::Disabled
         | Problem::Restore(_)
@@ -1028,6 +1096,7 @@ fn cause(column: Column, head: &PendingUpdateRef, error: &RawStartError<'_>) -> 
         },
         RawStartError::TargetFetch(_)
         | RawStartError::TargetLoad(_)
+        | RawStartError::NeverLiveRefused(_)
         | RawStartError::TargetUnsupported(_)
         | RawStartError::Disabled
         | RawStartError::Filesystem(_)
@@ -1045,6 +1114,7 @@ fn raw_text(error: &RawStartError<'_>) -> String {
         ),
         RawStartError::TargetFetch(error)
         | RawStartError::TargetLoad(error)
+        | RawStartError::NeverLiveRefused(error)
         | RawStartError::Replay { error, .. } => error.to_string(),
         RawStartError::Instantiation(failure) => failure.error.to_string(),
         RawStartError::TargetUnsupported(reason) => reason.to_string(),
@@ -1054,7 +1124,8 @@ fn raw_text(error: &RawStartError<'_>) -> String {
         RawStartError::Load(result) => match result {
             SnapshotRecoveryResult::Failed(error, _)
             | SnapshotRecoveryResult::Unavailable(error, _)
-            | SnapshotRecoveryResult::Lost(error) => error.to_string(),
+            | SnapshotRecoveryResult::Lost(error)
+            | SnapshotRecoveryResult::Refused(error) => error.to_string(),
             SnapshotRecoveryResult::NotAttempted => {
                 "the update did not attempt its required snapshot".to_string()
             }
@@ -1081,12 +1152,14 @@ impl RawStartError<'_> {
         match self {
             RawStartError::TargetFetch(error)
             | RawStartError::TargetLoad(error)
+            | RawStartError::NeverLiveRefused(error)
             | RawStartError::Replay { error, .. } => Some(*error),
             RawStartError::Instantiation(failure) => Some(&failure.error),
             RawStartError::Load(
                 SnapshotRecoveryResult::Failed(error, _)
                 | SnapshotRecoveryResult::Unavailable(error, _)
-                | SnapshotRecoveryResult::Lost(error),
+                | SnapshotRecoveryResult::Lost(error)
+                | SnapshotRecoveryResult::Refused(error),
             ) => Some(error),
             _ => None,
         }
@@ -1146,6 +1219,7 @@ impl RawStartError<'_> {
             RawStartError::TargetFetch(_)
             | RawStartError::TargetLoad(_)
             | RawStartError::Instantiation(_)
+            | RawStartError::NeverLiveRefused(_)
             | RawStartError::Replay { .. }
             | RawStartError::StaleSource(_)
             | RawStartError::TargetUnsupported(_)

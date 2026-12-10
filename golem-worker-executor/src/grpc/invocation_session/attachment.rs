@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{
-    Future, HashMap, InvocationResponse, SessionError, StreamSession, mpsc, send_protocol_failure,
-};
+use super::{Future, HashMap, SessionError, StreamSession, send_protocol_failure};
 
 pub(super) async fn detach_durable_attachment(streams: Option<StreamSession>) {
     if let Some(streams) = streams
@@ -25,7 +23,7 @@ pub(super) async fn detach_durable_attachment(streams: Option<StreamSession>) {
 }
 
 pub(super) async fn until_response_closed<T>(
-    outward: &mpsc::Sender<InvocationResponse>,
+    outward: &super::InvocationSessionSender,
     forwarder_stopped: &tokio_util::sync::CancellationToken,
     operation: impl std::future::Future<Output = T>,
 ) -> Option<T> {
@@ -46,7 +44,9 @@ pub(super) fn is_attachment_termination(error: &SessionError) -> bool {
 pub(super) fn ends_only_the_attachment(error: &SessionError) -> bool {
     match error {
         SessionError::Unreadable(unreadable) => unreadable.is_transient(),
-        SessionError::Fenced(_) | SessionError::IncompleteOutput(_) => false,
+        SessionError::Fenced(_)
+        | SessionError::IncompleteOutput(_)
+        | SessionError::RecoveryRequired => false,
         SessionError::Failed(_) => is_attachment_termination(error),
     }
 }
@@ -57,7 +57,7 @@ pub(super) fn ends_only_the_attachment(error: &SessionError) -> bool {
 /// they are and record nothing, so the session result stays with the history.
 pub(super) async fn end_attachment_on_failure(
     streams: &StreamSession,
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     high_waters: &HashMap<u64, golem_common::base_model::durable_stream::InputStreamHighWater>,
     error: SessionError,
     drain_outputs: impl Future<Output = ()>,

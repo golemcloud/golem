@@ -52,11 +52,26 @@ components:
   benchmark:agent-rust:
     dir: "benchmark-agent-rust"
     templates: rust-test-build, rust-test-component
+  benchmark:recovery-rust:
+    dir: "benchmark-recovery-rust"
+    templates: rust-test-build, rust-test-component
+  benchmark:recovery-ts:
+    dir: "benchmark-recovery-ts"
+    templates: ts, ts-test-component
+  benchmark:recovery-effect:
+    dir: "benchmark-recovery-effect"
+    templates: effect, effect-test-component
   benchmark:agent-ts:
     dir: "benchmark-agent-ts"
     templates: ts, ts-test-component
   benchmark:agent-effect:
     dir: "benchmark-agent-effect"
+    templates: effect, effect-test-component
+  benchmark:agent-ts-workloads:
+    dir: "benchmark-agent-ts-workloads"
+    templates: ts, ts-test-component
+  benchmark:agent-effect-workloads:
+    dir: "benchmark-agent-effect-workloads"
     templates: effect, effect-test-component
 
 environments:

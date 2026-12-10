@@ -398,6 +398,11 @@ fn linked_operations() -> Vec<(CatalogOperation, Vec<OperationPart>, Vec<Operati
             Target::Agent(agent),
         )
     };
+    let view_agent = |agent: AgentTarget| {
+        OperationPart::new(AgentVerb::View, Resource::None, Target::Agent(agent))
+    };
+    let view_tool =
+        |tool: ToolTarget| OperationPart::new(ToolVerb::View, Resource::None, Target::Tool(tool));
     let set_expiry = |account: Target| {
         OperationPart::new(AccountVerb::SetOverrideExpiry, Resource::None, account)
     };
@@ -447,6 +452,15 @@ fn linked_operations() -> Vec<(CatalogOperation, Vec<OperationPart>, Vec<Operati
             CatalogOperation::HostedExec,
             vec![exec(agent()), invoke_tool(tool())],
             vec![exec(agent()), invoke_tool(tool_of_another_environment())],
+        ),
+        // The description of a tool bound to an agent, with a tool of another environment.
+        (
+            CatalogOperation::ViewHostedTool,
+            vec![view_agent(agent()), view_tool(tool())],
+            vec![
+                view_agent(agent()),
+                view_tool(tool_of_another_environment()),
+            ],
         ),
         // An override expiry on one account, with the usage update on another.
         (
@@ -1298,6 +1312,92 @@ fn reading_another_agents_or_tools_config_or_env_vars_needs_view_on_it() {
             Operation::single(operation, Resource::None, other),
             Err(OperationShapeError::Target { .. })
         ));
+    }
+}
+
+#[test]
+fn tool_descriptions_and_live_agent_output_are_in_the_catalog() {
+    // Appended after inspect-tool-env-vars, in this order.
+    let appended = [
+        CatalogOperation::ViewTool,
+        CatalogOperation::ViewHostedTool,
+        CatalogOperation::ReadAgentOutput,
+    ];
+    for (offset, operation) in appended.iter().enumerate() {
+        assert_eq!(
+            position_in_catalog(*operation),
+            position_in_catalog(CatalogOperation::InspectToolEnvVars) + 1 + offset
+        );
+    }
+
+    let view_tool: Shape = (
+        Class::Tool,
+        "view",
+        ResourceKind::None,
+        vec![TargetKind::Tool],
+        vec![],
+    );
+    let view_agent: Shape = (
+        Class::Agent,
+        "view",
+        ResourceKind::None,
+        vec![TargetKind::Agent],
+        vec![],
+    );
+    assert_eq!(shapes(CatalogOperation::ViewTool), vec![view_tool.clone()]);
+    assert_eq!(
+        shapes(CatalogOperation::ViewHostedTool),
+        vec![view_agent, view_tool]
+    );
+    assert_eq!(
+        CatalogOperation::ViewHostedTool.links(),
+        &[PartLink::SameEnvironment(0, 1)]
+    );
+    // The live output connection names the agent, not one of its invocations.
+    assert_eq!(
+        shapes(CatalogOperation::ReadAgentOutput),
+        vec![(
+            Class::Invocation,
+            "read",
+            ResourceKind::None,
+            vec![TargetKind::Agent],
+            vec![],
+        )]
+    );
+    assert!(matches!(
+        Operation::single(
+            CatalogOperation::ReadAgentOutput,
+            Resource::None,
+            Target::Invocation(agent_invocation()),
+        ),
+        Err(OperationShapeError::Target { .. })
+    ));
+
+    for operation in [
+        Operation::single(
+            CatalogOperation::ViewTool,
+            Resource::None,
+            Target::Tool(tool()),
+        )
+        .unwrap(),
+        Operation::new(
+            CatalogOperation::ViewHostedTool,
+            vec![
+                OperationPart::new(AgentVerb::View, Resource::None, Target::Agent(agent())),
+                OperationPart::new(ToolVerb::View, Resource::None, Target::Tool(tool())),
+            ],
+        )
+        .unwrap(),
+        Operation::single(
+            CatalogOperation::ReadAgentOutput,
+            Resource::None,
+            Target::Agent(agent()),
+        )
+        .unwrap(),
+    ] {
+        let request = AuthorizationRequest::new(sample_caller(), operation);
+        assert_eq!(round_trip_json(&request), request);
+        assert_eq!(round_trip_desert(&request), request);
     }
 }
 

@@ -27,7 +27,7 @@ run_task = [
 
 [tasks.main-validation-prepare]
 private = true
-env = { MAIN_VALIDATION_TASKS = "wit main-validation-builtins main-validation-general-native main-validation-unit-tests build-cli-test-bins prepare-sdk-scala prepare-sdk-ts prepare-sdk-effect main-validation-js-guests prepare-sdk-moonbit main-validation-fixtures main-validation-executor-native", CARGO_BUILD_JOBS = "${MAIN_VALIDATION_BUILD_JOBS}" }
+env = { MAIN_VALIDATION_TASKS = "wit main-validation-builtins main-validation-general-native main-validation-unit-tests build-cli-test-bins prepare-sdk-scala prepare-sdk-ts prepare-sdk-effect main-validation-js-guests prepare-sdk-moonbit prepare-sdk-go main-validation-fixtures main-validation-executor-native", CARGO_BUILD_JOBS = "${MAIN_VALIDATION_BUILD_JOBS}" }
 script_runner = "@duckscript"
 script = '''
 mkdir ${MAIN_VALIDATION_REPORT_DIR}
@@ -88,7 +88,7 @@ for task in ${tasks}
     elif eq ${task} main-validation-js-guests
         requirements = array main-validation-general-native prepare-sdk-ts prepare-sdk-effect
     elif eq ${task} main-validation-fixtures
-        requirements = array build-cli-test-bins prepare-sdk-scala prepare-sdk-ts prepare-sdk-effect prepare-sdk-moonbit main-validation-builtins
+        requirements = array build-cli-test-bins prepare-sdk-scala prepare-sdk-ts prepare-sdk-effect prepare-sdk-moonbit prepare-sdk-go main-validation-builtins
     elif eq ${task} main-validation-executor-native
         requirements = array wit main-validation-builtins
     end
@@ -388,7 +388,7 @@ writefile ${MAIN_VALIDATION_REPORT_DIR}/recovery.status ${code}
 
 [tasks.main-validation-cli-tests]
 private = true
-env = { MAIN_VALIDATION_TASKS = "agents agents-guest-bridge agents-guest-bridge-sources agents-streaming bridge bridge-rust deploy deploy-runtime core", MAIN_VALIDATION_REQUIRES = "main-validation-fixtures build-cli-test-bins prepare-sdk-ts prepare-sdk-effect prepare-sdk-scala prepare-sdk-moonbit", GOLEM_TEST_PORT_OFFSET = "20000" }
+env = { MAIN_VALIDATION_TASKS = "agents agents-guest-bridge agents-guest-bridge-sources agents-streaming bridge bridge-rust deploy deploy-runtime core", MAIN_VALIDATION_REQUIRES = "main-validation-fixtures build-cli-test-bins prepare-sdk-ts prepare-sdk-effect prepare-sdk-scala prepare-sdk-moonbit prepare-sdk-go", GOLEM_TEST_PORT_OFFSET = "20000" }
 script_runner = "@duckscript"
 script = '''
 cm_run_task main-validation-admit
@@ -406,7 +406,7 @@ for group in ${groups}
     # The server log of every CLI test stays in the uploaded reports; a test that times out
     # prints no log tail.
     set_env GOLEM_CLI_TEST_SERVER_LOG_DIR ${MAIN_VALIDATION_REPORT_DIR}/cli-server-logs/${group}
-    code = exec --get-exit-code bun .github/main-validation/progress.ts run cli ${group} -- cargo make --disable-check-for-updates --profile ci --skip-tasks "^(wit|build-sdk-ts|build-sdk-effect|ensure-builtin-artifacts)$" cli-integration-tests-${group}
+    code = exec --get-exit-code bun .github/main-validation/progress.ts run cli ${group} -- cargo make --disable-check-for-updates --profile ci --skip-tasks "^(wit|build-sdk-ts|build-sdk-effect|generate-sdk-go-bindings|ensure-builtin-artifacts)$" cli-integration-tests-${group}
     writefile ${MAIN_VALIDATION_REPORT_DIR}/cli-${group}.status ${code}
     if not eq ${code} 0
         failed = set 1
@@ -417,7 +417,7 @@ writefile ${MAIN_VALIDATION_REPORT_DIR}/cli.status ${failed}
 
 [tasks.main-validation-exclusive]
 private = true
-env = { MAIN_VALIDATION_TASKS = "check-configs diff-openapi check-docs-openapi check-docs-skills check-reflection-conformance check-ai-contract check-builtin-artifacts check-clippy check-clippy-javascript-tool-process-bridge main-validation-schema main-validation-embedded check-rustfmt check-rustfmt-dev-tools check-rustfmt-javascript-tool-process-bridge check-wit test-javascript-tool-process-backend check-shared-crates-versioning validate-sdk-rust-check validate-sdk-rust-tool validate-sdk-rust-ui test-component-middleware-unit-tests main-validation-bash dev-tools-tests check-clippy-dev-tools validate-sdk-go validate-skill-harness validate-sdk-scala validate-sdk-ts validate-sdk-effect validate-sdk-moonbit main-validation-scala main-validation-latency main-validation-xfs main-validation-docker" }
+env = { MAIN_VALIDATION_TASKS = "check-configs diff-openapi check-docs-openapi check-docs-skills check-schema-conformance check-ai-contract check-builtin-artifacts check-clippy check-clippy-javascript-tool-process-bridge main-validation-schema main-validation-embedded check-rustfmt check-rustfmt-dev-tools check-rustfmt-javascript-tool-process-bridge check-wit test-javascript-tool-process-backend check-shared-crates-versioning validate-sdk-rust-check validate-sdk-rust-tool validate-sdk-rust-ui test-component-middleware-unit-tests main-validation-bash dev-tools-tests check-clippy-dev-tools validate-sdk-go validate-skill-harness validate-sdk-scala validate-sdk-ts validate-sdk-effect validate-sdk-moonbit main-validation-scala main-validation-latency main-validation-xfs main-validation-docker" }
 run_task = { name = ["main-validation-final-parallel", "main-validation-privileged"] }
 
 [tasks.main-validation-final-parallel]
@@ -429,7 +429,7 @@ run_task = [
 
 [tasks.main-validation-root-checks]
 private = true
-env = { MAIN_VALIDATION_TASKS = "check-configs diff-openapi check-docs-openapi check-docs-skills check-reflection-conformance check-ai-contract check-builtin-artifacts check-clippy check-clippy-javascript-tool-process-bridge main-validation-schema main-validation-embedded", MAIN_VALIDATION_CHECK_LANE = "root-checks", MAIN_VALIDATION_REQUIRES = "main-validation-general-native main-validation-builtins" }
+env = { MAIN_VALIDATION_TASKS = "check-configs diff-openapi check-docs-openapi check-docs-skills check-schema-conformance check-ai-contract check-builtin-artifacts check-clippy check-clippy-javascript-tool-process-bridge main-validation-schema main-validation-embedded", MAIN_VALIDATION_CHECK_LANE = "root-checks", MAIN_VALIDATION_REQUIRES = "main-validation-general-native main-validation-builtins" }
 run_task = "main-validation-check-tasks"
 
 [tasks.main-validation-source-checks]
@@ -480,7 +480,7 @@ tasks = split ${MAIN_VALIDATION_TASKS} " "
 for task in ${tasks}
     set_env MAIN_VALIDATION_REQUIRES ${lane_requirements}
     if starts_with ${task} validate-sdk-
-        if contains " validate-sdk-ts validate-sdk-effect validate-sdk-scala validate-sdk-moonbit " " ${task} "
+        if contains " validate-sdk-ts validate-sdk-effect validate-sdk-scala validate-sdk-moonbit validate-sdk-go " " ${task} "
             producer = replace ${task} validate-sdk- prepare-sdk-
             set_env MAIN_VALIDATION_REQUIRES ${producer}
         end

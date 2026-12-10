@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod debug_render;
+mod fixture_config;
 pub mod invocation_error;
 pub mod invocation_session;
 pub mod output_ledger;
@@ -45,8 +46,9 @@ use golem_common::model::card::{
 };
 use golem_common::model::component::{
     AgentFilePermissions, AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation,
-    AgentTypeProvisionConfigUpdate, CanonicalFilePath, ComponentDto, ComponentId,
-    ComponentRevision, ComponentUpdate, PluginInstallation, PluginPriority,
+    AgentTypeProvisionConfigUpdate, CanonicalFilePath, ComponentDto, ComponentId, ComponentName,
+    ComponentRevision, ComponentUpdate, PluginComponentSource, PluginGrantSource,
+    PluginInstallation, PluginInstallationSource, PluginPriority,
 };
 use golem_common::schema::{
     FromSchema, IntoSchema, SchemaValue, TypedSchemaValue, try_into_typed_schema_value,
@@ -271,7 +273,6 @@ pub fn component_update(current_revision: ComponentRevision) -> ComponentUpdate 
     ComponentUpdate {
         current_revision,
         package_metadata: None,
-        config_schema: None,
         component_provision_config: None,
         agent_types: None,
         agent_type_provision_config_updates: None,
@@ -486,7 +487,7 @@ pub trait TestDsl {
         environment_id: &EnvironmentId,
         precompiled: &PrecompiledComponent,
     ) -> StoreComponentBuilder<'_, Self> {
-        StoreComponentBuilder::new(self, *environment_id, precompiled.wasm_name.clone())
+        self.component(environment_id, &precompiled.wasm_name)
             .name(&precompiled.package_name)
     }
 
@@ -1264,6 +1265,18 @@ pub trait TestDsl {
         source_agent_id: &OwnedAgentId,
         oplog_index: OplogIndex,
     ) -> anyhow::Result<OwnedAgentId>;
+
+    /// Forks the agent at `oplog_index` into a new never-live sandbox fork. Only the executor
+    /// test DSL can request the mark; the public fork API does not carry it yet.
+    async fn fork_worker_never_live(
+        &self,
+        _source_agent_id: &OwnedAgentId,
+        _oplog_index: OplogIndex,
+    ) -> anyhow::Result<OwnedAgentId> {
+        Err(anyhow::anyhow!(
+            "never-live forks are only available through the executor test DSL"
+        ))
+    }
 }
 
 #[async_trait]
@@ -1353,6 +1366,12 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
     /// Set the name of the component.
     pub fn name(mut self, name: &str) -> Self {
         self.name = name.to_string();
+        self
+    }
+
+    /// Upload another WASM file (without its extension) with this fixture's configuration.
+    pub fn wasm_name(mut self, wasm_name: &str) -> Self {
+        self.wasm_name = wasm_name.to_string();
         self
     }
 
@@ -1481,13 +1500,26 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
 
     pub fn with_agent_config(mut self, agent_type: &str, config: Vec<AgentConfigEntryDto>) -> Self {
         let entry = self.provision_config_entry_mut(agent_type);
-        entry.config = config;
+        entry.config = config
+            .into_iter()
+            .map(|value| golem_common::model::component::ConfigBindingDto {
+                path: value.path,
+                value: value.value,
+                origins: None,
+            })
+            .collect();
         self
     }
 
     pub fn add_agent_config(mut self, agent_type: &str, config_entry: AgentConfigEntryDto) -> Self {
         let entry = self.provision_config_entry_mut(agent_type);
-        entry.config.push(config_entry);
+        entry
+            .config
+            .push(golem_common::model::component::ConfigBindingDto {
+                path: config_entry.path,
+                value: config_entry.value,
+                origins: None,
+            });
         self
     }
 
@@ -1510,7 +1542,31 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
         let entry = self.provision_config_entry_mut(agent_type);
         entry.plugin_installations.push(PluginInstallation {
             installation_name: format!("processor-{priority}"),
-            environment_plugin_grant_id: *environment_plugin_id,
+            source: PluginInstallationSource::Grant(PluginGrantSource {
+                environment_plugin_grant_id: *environment_plugin_id,
+            }),
+            priority: PluginPriority(priority),
+            parameters,
+        });
+        self
+    }
+
+    /// Installs the processor component of the environment under the installation name, at
+    /// the priority, for the agent type.
+    pub fn with_processor_component(
+        mut self,
+        agent_type: &str,
+        installation_name: &str,
+        component_name: &ComponentName,
+        priority: i32,
+        parameters: BTreeMap<String, String>,
+    ) -> Self {
+        let entry = self.provision_config_entry_mut(agent_type);
+        entry.plugin_installations.push(PluginInstallation {
+            installation_name: installation_name.to_string(),
+            source: PluginInstallationSource::Component(PluginComponentSource {
+                component_name: component_name.clone(),
+            }),
             priority: PluginPriority(priority),
             parameters,
         });
@@ -1903,6 +1959,8 @@ pub fn worker_error_message(error: &WorkerExecutorError) -> String {
             "Failed to get current version of component: {:?}: {}",
             component_id, reason
         ),
+        error @ (WorkerExecutorError::AgentNeverLive { .. }
+        | WorkerExecutorError::NeverLiveEffectRefused { .. }) => error.to_string(),
         WorkerExecutorError::PromiseNotFound { promise_id } => {
             format!("Promise not found: {:?}", promise_id)
         }

@@ -387,7 +387,8 @@ impl Handler {
                 environment_id: request.environment_id,
                 auth_ctx: request.auth_ctx,
                 caller: Some(crate::callers::anonymous().into()),
-                expected_fingerprint: None,
+                expected_fingerprint: request.expected_fingerprint,
+                wake: request.wake,
             })
             .await
             .map_err(transport_error)?
@@ -485,6 +486,7 @@ impl Handler {
                 auth_ctx: request.auth_ctx,
                 caller: request.caller,
                 expected_fingerprint: None,
+                never_live: false,
             })
             .await
             .map_err(transport_error)?

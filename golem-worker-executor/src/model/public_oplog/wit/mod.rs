@@ -14,6 +14,7 @@
 
 #[macro_use]
 mod entry_conversion;
+mod attribution;
 mod cards;
 mod public_entries;
 mod raw_entries;
@@ -73,11 +74,11 @@ use golem_common::model::oplog::public_oplog_entry::{
     PublicAttribute, PublicAttributeValue, PublicDurableFunctionType, PublicExternalToolResult,
     PublicSpanAttributes, PublicSpanData, PublicSpanFinished, PublicSpanKind, PublicSpanOutcome,
     PublicSpanStarted, RecoverySucceededParams, RemoveRetryPolicyParams, RestartParams,
-    ResumedParams, RevertParams, RolledBackRemoteTransactionParams, SecretStandInCreatedParams,
-    SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams,
-    StreamItemsParams, StreamRegisteredParams, StreamSessionParams, StreamTerminalParams,
-    StringAttributeValue, SuccessfulUpdateParams, SuspendParams, ToolAttachmentControlParams,
-    ToolAttachmentReadParams,
+    ResumedParams, RevertParams, RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams,
+    RpcWaitersWokenParams, SecretStandInCreatedParams, SetRetryPolicyParams,
+    SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,
+    StreamRegisteredParams, StreamSessionParams, StreamTerminalParams, StringAttributeValue,
+    SuccessfulUpdateParams, SuspendParams, ToolAttachmentControlParams, ToolAttachmentReadParams,
 };
 
 use golem_common::model::Timestamp;

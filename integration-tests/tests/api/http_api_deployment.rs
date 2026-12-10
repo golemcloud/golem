@@ -557,7 +557,15 @@ async fn fetch_in_deployment(deps: &EnvBasedTestDependencies) -> anyhow::Result<
         )
         .await?;
 
-    let deployment = test.user.deploy_environment(test.env.id).await?;
+    let deployment = test
+        .user
+        .deploy_environment_with(test.env.id, |deployment| {
+            deployment.agent_secret_defaults =
+                golem_test_framework::config::dsl_impl::fixture_agent_secret_defaults(
+                    "golem_it_agent_sdk_ts",
+                );
+        })
+        .await?;
 
     {
         let fetched_http_api_deployment = client

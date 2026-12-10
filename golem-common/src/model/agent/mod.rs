@@ -44,8 +44,8 @@ pub use status::{
     InvocationRequestRef, InvocationResultBloom, InvocationResultMembership,
     InvocationResultPosition, MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope,
     OplogProcessorCheckpointState, PendingCardEventRef, PendingUpdateKind, PendingUpdateRef,
-    RunningInvocation, RunningInvocations, RunningPhase, SnapshotFiles, SuccessfulUpdateRecord,
-    UsableAutomaticSnapshot,
+    RpcWaiter, RunningInvocation, RunningInvocations, RunningPhase, SnapshotFiles,
+    SuccessfulUpdateRecord, UsableAutomaticSnapshot,
 };
 
 #[cfg(test)]
@@ -116,9 +116,7 @@ impl ResolvedOwnerContext {
                 .map(Self::Agent)
                 .ok_or_else(|| "A component agent has no agent type".to_string()),
             OwnerKind::ComponentAgent => Err("Component declares no agent types".to_string()),
-            OwnerKind::EphemeralExternalTool | OwnerKind::StandaloneTool => {
-                Ok(Self::ComponentBaseline)
-            }
+            OwnerKind::StandaloneTool => Ok(Self::ComponentBaseline),
             OwnerKind::OplogProcessor if metadata.has_oplog_processor() => Ok(Self::OplogProcessor),
             OwnerKind::OplogProcessor => {
                 Err("Component declares no oplog processor export".to_string())

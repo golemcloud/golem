@@ -28,9 +28,6 @@ before (value) {}
                 oplog::OwnerKind::ComponentAgent => {
                     golem_common::model::agent::OwnerKind::ComponentAgent
                 }
-                oplog::OwnerKind::EphemeralExternalTool => {
-                    golem_common::model::agent::OwnerKind::EphemeralExternalTool
-                }
                 oplog::OwnerKind::OplogProcessor => {
                     golem_common::model::agent::OwnerKind::OplogProcessor
                 }
@@ -356,6 +353,10 @@ before (value) {}
             start: golem_common::model::OplogIndex::from_u64(params.dropped_region.start),
             end: golem_common::model::OplogIndex::from_u64(params.dropped_region.end),
         },
+        restored_revision: params
+        .restored_revision
+        .try_into()
+        .map_err(|e: String| e)?,
     } }
     CancelPendingInvocation { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -559,6 +560,20 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         mapping: serde_json::from_slice(&params.mapping).map_err(|error| error.to_string())?,
     } }
+    RpcWaiterRegistered { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        waiter_agent_id: golem_common::model::AgentId::from(params.waiter_agent_id),
+        waiter_environment_id: EnvironmentId::from(uuid::Uuid::from_u64_pair(
+            params.waiter_environment_id.uuid.high_bits,
+            params.waiter_environment_id.uuid.low_bits,
+        )),
+        waiter_fingerprint: golem_common::model::AgentFingerprint(uuid::Uuid::from(params.waiter_fingerprint)),
+    } }
+    RpcWaitersWoken { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+    } }
 });
 
 golem_common::oplog_entry_metadata!(generate_entry_conversion;
@@ -598,9 +613,6 @@ before (value) {}
                         owner_kind: match owner_kind {
                             golem_common::model::agent::OwnerKind::ComponentAgent => {
                                 oplog::OwnerKind::ComponentAgent
-                            }
-                            golem_common::model::agent::OwnerKind::EphemeralExternalTool => {
-                                oplog::OwnerKind::EphemeralExternalTool
                             }
                             golem_common::model::agent::OwnerKind::OplogProcessor => {
                                 oplog::OwnerKind::OplogProcessor
@@ -823,6 +835,7 @@ before (value) {}
             start: dropped_region.start.into(),
             end: dropped_region.end.into(),
         },
+        restored_revision: restored_revision.get(),
     } }
     CancelPendingInvocation { record () => CancelPendingInvocationParameters {
         timestamp: timestamp.into(),
@@ -1024,5 +1037,16 @@ before (value) {}
     SecretStandInCreated { record () => RawSecretStandInCreatedParameters {
         timestamp: timestamp.into(),
         mapping: serde_json::to_vec(&mapping).map_err(|error| error.to_string())?,
+    } }
+    RpcWaiterRegistered { record () => RpcWaiterRegisteredParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        waiter_agent_id: waiter_agent_id.into(),
+        waiter_environment_id: waiter_environment_id.into(),
+        waiter_fingerprint: waiter_fingerprint.0.into(),
+    } }
+    RpcWaitersWoken { record () => RpcWaitersWokenParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
     } }
 });

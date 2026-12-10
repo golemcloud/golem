@@ -1,5 +1,5 @@
 /**
- * Host service for `golem:rdbms/postgres@1.5.0`. Wraps the synchronous
+ * Host service for `golem:rdbms/postgres@1.5.0`. Wraps the async
  * `DbConnection.open(address)` static entry point so SDK code can
  * acquire a connection via DI rather than reaching into the imported
  * namespace directly.
@@ -8,8 +8,8 @@
  * `DbTransaction`, and `DbResultStream` resources themselves are NOT
  * services — only the constructor / entry point that produces them is.
  * Their methods (`query`, `execute`, `queryStream`, `beginTransaction`,
- * `commit`, `rollback`, …) are still synchronous and called from
- * `src/postgres.ts` inside `Effect.try` wrappers (see the surrounding
+ * `commit`, `rollback`, …) are async imports that the adapter calls
+ * through `hostCall` in `src/internal/rdbmsShared.ts` (see the surrounding
  * adapter for error classification).
  *
  * The user-facing `PgClient` adapter (`src/postgres.ts`) keeps its
@@ -31,10 +31,10 @@ import { DbConnection } from "golem:rdbms/postgres@1.5.0"
 export interface PostgresHostClientShape {
   /**
    * Mirrors the static `DbConnection.open(address)` entry point.
-   * Synchronous; thrown errors propagate as defects until wrapped by
-   * the calling adapter via `Effect.try`.
+   * Rejections propagate as defects until the calling adapter wraps
+   * the call with `hostCall`.
    */
-  readonly open: (address: string) => DbConnection
+  readonly open: (address: string) => Promise<DbConnection>
 }
 
 export class PostgresHostClient extends Context.Service<

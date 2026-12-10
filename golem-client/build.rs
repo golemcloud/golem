@@ -45,6 +45,14 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "golem_common::model::account::AccountCreation",
             ),
             (
+                "AccountDeletionHold",
+                "golem_common::model::account::AccountDeletionHold",
+            ),
+            (
+                "AccountDeletionHoldCreation",
+                "golem_common::model::account::AccountDeletionHoldCreation",
+            ),
+            (
                 "AccountSetPlan",
                 "golem_common::model::account::AccountSetPlan",
             ),
@@ -249,6 +257,12 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "RetryPolicyUpdate",
                 "golem_common::model::retry_policy::RetryPolicyUpdate",
             ),
+            ("Volume", "golem_common::base_model::volume::Volume"),
+            ("VolumeConfig", "golem_common::base_model::volume::VolumeConfig"),
+            ("VolumeConfigInput", "golem_common::base_model::volume::VolumeConfigInput"),
+            ("VolumeKind", "golem_common::base_model::volume::VolumeKind"),
+            ("VolumeCreation", "golem_common::base_model::volume::VolumeCreation"),
+            ("VolumeUpdate", "golem_common::base_model::volume::VolumeUpdate"),
             // auth
             ("Token", "golem_common::model::auth::Token"),
             ("TokenCreation", "golem_common::model::auth::TokenCreation"),
@@ -268,6 +282,26 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
             (
                 "AgentTypeProvisionConfig",
                 "golem_common::base_model::component_metadata::AgentTypeProvisionConfig",
+            ),
+            (
+                "ConfigBinding",
+                "golem_common::base_model::component_metadata::ConfigBinding",
+            ),
+            (
+                "ConfigBindingDto",
+                "golem_common::model::component::ConfigBindingDto",
+            ),
+            (
+                "ConfigBindingSource",
+                "golem_common::base_model::component_metadata::ConfigBindingSource",
+            ),
+            (
+                "ConfigBindingOrigin",
+                "golem_common::base_model::component_metadata::ConfigBindingOrigin",
+            ),
+            (
+                "ConfigOriginLocation",
+                "golem_common::base_model::component_metadata::ConfigOriginLocation",
             ),
             (
                 "AgentTypeProvisionConfigCreation",
@@ -502,6 +536,7 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "golem_common::model::permission_share::PermissionShareUpdate",
             ),
             // login
+            ("OAuth2Login", "golem_common::model::login::OAuth2Login"),
             (
                 "OAuth2WebflowData",
                 "golem_common::model::login::OAuth2WebflowData",

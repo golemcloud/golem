@@ -133,9 +133,9 @@ pub(in crate::durable_host::p3::http) enum ResumeOutcome {
 /// different responses is never an option.
 pub(in crate::durable_host::p3::http) async fn resume_recorded_response<
     Ctx: WorkerCtx,
-    U: 'static,
+    U: Send + 'static,
 >(
-    accessor: &Accessor<U, DurableP3<Ctx>>,
+    accessor: &impl HttpSendAccess<Ctx, U>,
     resend: &P3HttpSendRebuild,
     delivered_bytes: u64,
     delivered: &blake3::Hasher,
