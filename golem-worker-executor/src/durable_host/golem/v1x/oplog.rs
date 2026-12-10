@@ -170,18 +170,14 @@ struct EnrichedEntries<'a, A> {
 
 impl<A: OwnerStartAccess> OwnerStartAccess for EnrichedEntries<'_, A> {
     async fn check(&mut self, index: OplogIndex) -> Result<(), String> {
-        self.retained(index)?;
+        self.retention
+            .check_agent_from(self.agent_id, index)
+            .map_err(|error| WorkerExecutorError::from(error).to_string())?;
         if self.passed.contains(&index) {
             Ok(())
         } else {
             self.access.check(index).await
         }
-    }
-
-    fn retained(&self, index: OplogIndex) -> Result<(), String> {
-        self.retention
-            .check_agent_from(self.agent_id, index)
-            .map_err(|error| WorkerExecutorError::from(error).to_string())
     }
 }
 

@@ -56,19 +56,12 @@ pub trait OwnerStartAccess: Send {
     /// The read fails with [`WorkerExecutorError::Unknown`] that holds the text of the error. The
     /// attribution checks only a `Start` that the oplog keeps, because it does not read a `Start`
     /// below the retained start. The public form of an entry checks each entry that holds a result
-    /// that it refers to, before it reads that entry.
+    /// that it refers to, and the `Start` of an RPC call whose result it refers to, before it
+    /// reads that entry.
     fn check(
         &mut self,
         index: OplogIndex,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send;
-
-    /// Returns an error, which fails the read, when the reader may not read the entry at `index`
-    /// because the oplog no longer keeps it. The public form of an RPC `End` asks this before it
-    /// reads the `Start` of the call, which the attribution of the `End` checks with
-    /// [`Self::check`] only when the oplog keeps it.
-    fn retained(&self, _index: OplogIndex) -> Result<(), String> {
-        Ok(())
-    }
 }
 
 /// The access of a reader that may read every entry of the oplog.

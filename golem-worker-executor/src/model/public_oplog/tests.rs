@@ -7562,9 +7562,10 @@ async fn add_referred_result(
 /// `AgentInvocationReturned` of an `AgentInvocationFinished`, or the `RemoteResult` session record
 /// of an RPC or a tool `End`. A guest batch whose grant check does not cover that entry reads it
 /// only after its access allows it, and fails without reading it when the access refuses it. The
-/// `Start` of an RPC or a tool, which the public form of its `End` also reads, is checked by the
-/// attribution of the `End` before the public form reads it. With an access that allows every
-/// entry, the batch gives the same entry as a remote read.
+/// attribution of the `End` checks the `Start` of the call first. The public form of an RPC `End`
+/// reads that `Start` too, and checks it again, because the attribution reads the retention
+/// separately. With an access that allows every entry, the batch gives the same entry as a remote
+/// read.
 #[test]
 async fn a_guest_batch_reads_a_referred_result_outside_it_only_after_its_access_allows_it() {
     for kind in [
@@ -7632,6 +7633,10 @@ async fn a_guest_batch_reads_a_referred_result_outside_it_only_after_its_access_
         .unwrap()
         .entries;
         assert_eq!(remote.len(), 1, "{kind:?}");
+        let checks = match kind {
+            ReferredResult::RpcSession => vec![reads[0], reads[0], reads[1]],
+            _ => reads.clone(),
+        };
 
         for search in [false, true] {
             let read = async |access: &mut RecordingOwnerStarts| {
@@ -7647,8 +7652,12 @@ async fn a_guest_batch_reads_a_referred_result_outside_it_only_after_its_access_
                 Ok(&remote),
                 "{kind:?}, search {search}"
             );
-            assert_eq!(access.checked, reads, "{kind:?}, search {search}");
-            for (denied, index) in reads.iter().enumerate() {
+            assert_eq!(access.checked, checks, "{kind:?}, search {search}");
+            for index in &reads {
+                let denied = checks
+                    .iter()
+                    .position(|checked| checked == index)
+                    .expect("each read index is checked");
                 let mut access = RecordingOwnerStarts::denying(*index);
                 assert_eq!(
                     read(&mut access).await,
@@ -7657,7 +7666,7 @@ async fn a_guest_batch_reads_a_referred_result_outside_it_only_after_its_access_
                 );
                 assert_eq!(
                     access.checked,
-                    reads[..=denied],
+                    checks[..=denied],
                     "{kind:?}, search {search}: the batch reads nothing after the refused entry"
                 );
             }
