@@ -11,19 +11,39 @@
  * - `<Tag>WorkflowControl` takes every call from outside the run: deferred completions,
  *   interrupts and polls. Its methods never wait, so it answers while the runner waits.
  *
- * An interrupt takes effect when the run next waits for a deferred or a clock, or at once when
- * it already waits. An activity that runs when the interrupt arrives finishes first.
+ * As in Effect's own engines, an interrupt takes effect when the run suspends: when it next waits
+ * for a deferred or a clock, or at once when it already waits. An activity that runs when the
+ * interrupt arrives finishes first.
  *
  * A Golem 1.6 agent runs one invocation at a time, so the two agents follow one call rule: the
  * runner may await the control agent, and the control agent never awaits the runner.
  *
  * {@link layer} provides the `WorkflowEngine` that starts, polls, interrupts and resumes
- * workflows from any agent, and that completes their deferreds by token.
+ * workflows from any agent, and that completes their deferreds by token. With it,
+ * `WorkflowProxyServer.layerHttpApi` serves workflows from an `HttpRouter` agent.
+ *
+ * `DurableQueue.process` works unchanged in a workflow. {@link queueWorker} registers the
+ * queue's worker agents in place of `DurableQueue.worker`.
+ *
+ * Agent type names come from the workflow tag or queue name without its non-alphanumeric
+ * characters: the workflow `Orders/Checkout` runs on `OrdersCheckoutWorkflow`.
  *
  * @since 1.6.0
  */
-import { Clock, Duration, Effect, Exit, Layer, Option, Schema, type Scope } from "effect"
-import { Workflow, WorkflowEngine } from "effect/workflow"
+import {
+  Clock,
+  Context,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Option,
+  Schema,
+  type Scope,
+} from "effect"
+import type { PersistedQueue } from "effect/persistence"
+import { DurableDeferred, type DurableQueue, Workflow, WorkflowEngine } from "effect/workflow"
 import type * as ApiHost from "golem:api/host@1.5.0"
 import { defineAgent } from "./Agent.js"
 import { Promises } from "./Agents.js"
@@ -108,9 +128,19 @@ const encodeWith = (codec: Schema.Codec<unknown, unknown>, value: unknown) =>
 const decodeWith = <A>(codec: Schema.Codec<unknown, unknown>, text: string) =>
   Effect.orDie(Schema.decodeUnknownEffect(codec)(JSON.parse(text))) as Effect.Effect<A>
 
+/**
+ * Turns a workflow tag or queue name, such as `Orders/Checkout`, into an agent type name
+ * prefix, such as `OrdersCheckout`.
+ */
+const agentName = (name: string) =>
+  name
+    .split(/[^A-Za-z0-9]+/)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join("")
+
 const makeSpecs = (tag: string) => ({
   runner: defineAgent({
-    name: `${tag}Workflow`,
+    name: `${agentName(tag)}Workflow`,
     description: `Runs executions of the ${tag} Effect workflow`,
     mode: "durable",
     id: { executionId: Schema.String },
@@ -120,7 +150,7 @@ const makeSpecs = (tag: string) => ({
     },
   }),
   control: defineAgent({
-    name: `${tag}WorkflowControl`,
+    name: `${agentName(tag)}WorkflowControl`,
     description: `Takes deferred completions, interrupts and polls for the ${tag} Effect workflow`,
     mode: "durable",
     id: { executionId: Schema.String },
@@ -129,11 +159,15 @@ const makeSpecs = (tag: string) => ({
         input: { name: Schema.String, promiseId: Schema.String },
         success: Schema.NullOr(Schema.String),
       }),
+      deferredExit: method({
+        input: { name: Schema.String },
+        success: Schema.NullOr(Schema.String),
+      }),
       deferredDone: method({
         input: { name: Schema.String, exit: Schema.String },
         success: Schema.Void,
       }),
-      isInterrupted: method({ input: {}, success: Schema.Boolean }),
+      begin: method({ input: {}, success: Schema.Boolean }),
       interrupt: method({ input: {}, success: Schema.Void }),
       reportResult: method({ input: { result: Schema.String }, success: Schema.Void }),
       poll: method({ input: {}, success: Schema.NullOr(Schema.String) }),
@@ -166,13 +200,18 @@ interface RunnerState {
   readonly outstanding: Map<string, ApiHost.PromiseId>
   payload: string | undefined
   result: string | undefined
+  /** Set when the run learns of an interrupt, which takes effect when the run suspends. */
+  interruptRequested: boolean
 }
 
 interface ControlState {
+  readonly executionId: string
   /** Encoded exits of completed deferreds. The first completion wins. */
   readonly deferreds: Map<string, string>
   /** Encoded promise IDs on which the runner waits for a deferred. */
   readonly waiters: Map<string, string>
+  /** Whether a run of the execution started. An interrupt before the first run does nothing. */
+  started: boolean
   interrupted: boolean
   result: string | undefined
 }
@@ -257,15 +296,20 @@ const makeEngine = (
           return result
         }) as never,
 
+      // `DurableDeferred.await` registers the deferred as awaited before it asks for the
+      // result, and the runner waits until the result exists. Other callers, such as
+      // `DurableDeferred.raceAll` reading a race's recorded winner, only read the result.
       deferredResult: (deferred) =>
         Effect.gen(function* () {
           if (!runner) return yield* notInRunner("DurableDeferred.await")
           const instance = yield* WorkflowEngine.WorkflowInstance
+          const awaited = instance.awaitedDeferreds.has(deferred.name)
           const exit = yield* run(
             Effect.gen(function* () {
+              const control = yield* controlOf(instance.workflow._tag, instance.executionId)
+              if (!awaited) return yield* control.deferredExit({ name: deferred.name })
               const id = yield* Promises.create
               const key = encodePromiseId(id)
-              const control = yield* controlOf(instance.workflow._tag, instance.executionId)
               const done = yield* control.awaitDeferred({ name: deferred.name, promiseId: key })
               if (done !== null) return done
               runner.outstanding.set(key, id)
@@ -274,11 +318,11 @@ const makeEngine = (
               return payload
             }),
           )
+          if (exit === null) return Option.none()
           if (exit === InterruptSignal) {
-            // The run interrupts itself, so `Workflow.intoResult` records an interrupted result.
-            instance.interrupted = true
-            instance.suspended = false
-            return yield* Effect.interrupt
+            // `DurableDeferred.await` suspends the run, and the run then records the interrupt.
+            runner.interruptRequested = true
+            return Option.none()
           }
           return Option.some(decodeExit(exit))
         }),
@@ -321,6 +365,124 @@ const makeEngine = (
 export const layer: Layer.Layer<WorkflowEngine.WorkflowEngine, never, EngineServices> =
   Layer.effect(WorkflowEngine.WorkflowEngine)(makeEngine(undefined))
 
+const QueueFactory = Context.Service<
+  PersistedQueue.PersistedQueueFactory,
+  PersistedQueue.PersistedQueueFactory["Service"]
+>("effect/persistence/PersistedQueue/PersistedQueueFactory")
+
+const makeQueueWorkerSpec = (name: string) =>
+  defineAgent({
+    name: `${agentName(name)}QueueWorker`,
+    description: `Handles the items of the ${name} Effect durable queue`,
+    mode: "durable",
+    id: { shard: Schema.Number },
+    methods: {
+      handle: method({ input: { id: Schema.String, item: Schema.String }, success: Schema.Void }),
+    },
+  })
+
+/** Queue workers of this component, by persisted queue name (`DurableQueue/<name>`). */
+const queueWorkers = new Map<
+  string,
+  { readonly concurrency: number; readonly spec: ReturnType<typeof makeQueueWorkerSpec> }
+>()
+
+const shardOf = (id: string, shards: number) => {
+  let hash = 0
+  for (let i = 0; i < id.length; i++) hash = (Math.imul(hash, 31) + id.charCodeAt(i)) | 0
+  return Math.abs(hash) % shards
+}
+
+/**
+ * The `PersistedQueueFactory` of a workflow run, so that `DurableQueue.process` works unchanged.
+ * An offer triggers the queue's worker agent, which completes the item's deferred.
+ */
+const queueFactory = (services: Context.Context<EngineServices>) =>
+  QueueFactory.of({
+    make: (options) =>
+      Effect.succeed({
+        "~effect/persistence/PersistedQueue": "~effect/persistence/PersistedQueue",
+        offer: (value, offerOptions) =>
+          Effect.gen(function* () {
+            const worker = queueWorkers.get(options.name)
+            if (!worker)
+              return yield* Effect.die(
+                new Error(
+                  `GolemWorkflow: ${options.name} has no worker; register one with GolemWorkflow.queueWorker in this component`,
+                ),
+              )
+            const element = yield* Schema.encodeUnknownEffect(Schema.toCodecJson(options.schema))(
+              value,
+            )
+            const id = offerOptions?.id ?? crypto.randomUUID()
+            yield* Effect.scoped(
+              Effect.flatMap(
+                worker.spec.client.get({ shard: shardOf(id, worker.concurrency) }),
+                (agent) => agent.handle.trigger({ id, item: JSON.stringify(element) }),
+              ),
+            ).pipe(Effect.orDie, Effect.provideContext(services))
+            return id
+          }),
+        take: () =>
+          Effect.die(
+            new Error(
+              `GolemWorkflow: workers of ${options.name} run through GolemWorkflow.queueWorker`,
+            ),
+          ),
+      }),
+  })
+
+/**
+ * Registers the worker agent type of an Effect `DurableQueue` in this component. It replaces
+ * `DurableQueue.worker`: `DurableQueue.process` in a workflow triggers the worker agent, and the
+ * worker completes the workflow's deferred with the handler's exit.
+ *
+ * `concurrency` is the number of worker agents (default 1). An item goes to the agent that its
+ * idempotency key selects, and each agent handles one item at a time. The workflows that offer
+ * items must run in the same component.
+ *
+ * @since 1.6.0
+ * @category constructors
+ */
+export const queueWorker = <
+  Payload extends Schema.Top,
+  Success extends Schema.Top,
+  Error extends Schema.Top,
+  R extends HostServices | WorkflowEngine.WorkflowEngine,
+>(
+  queue: DurableQueue.DurableQueue<Payload, Success, Error>,
+  handler: (payload: Payload["Type"]) => Effect.Effect<Success["Type"], Error["Type"], R>,
+  options?: { readonly concurrency?: number | undefined },
+): void => {
+  const name = `DurableQueue/${queue.name}`
+  const spec = makeQueueWorkerSpec(name)
+  queueWorkers.set(name, { concurrency: Math.max(1, options?.concurrency ?? 1), spec })
+  const item = Schema.toCodecJson(
+    Schema.Struct({ token: DurableDeferred.Token, payload: queue.payloadSchema }),
+  ) as unknown as Schema.Codec<{ readonly token: DurableDeferred.Token; readonly payload: unknown }>
+  const handle = handler as (payload: unknown) => Effect.Effect<unknown, unknown, HostServices>
+
+  spec.implement({
+    init: () => Effect.succeed(new Set<string>()),
+    methods: (handled) => ({
+      handle: ({ id, item: json }) =>
+        Effect.gen(function* () {
+          // `DurableQueue.process` offers again when a suspended execution resumes.
+          if (handled.has(id)) return
+          const { token, payload } = yield* Effect.orDie(
+            Schema.decodeUnknownEffect(item)(JSON.parse(json)),
+          )
+          const exit = yield* Effect.exit(handle(payload))
+          yield* DurableDeferred.done(
+            queue.deferred as unknown as DurableDeferred.DurableDeferred<Schema.Any, Schema.Any>,
+            { token, exit },
+          )
+          handled.add(id)
+        }).pipe(Effect.provide(layer)),
+    }),
+  })
+}
+
 /** Completes every promise that the run left without a waiter, so no host wait stays open. */
 const drain = (runner: RunnerState) =>
   Effect.forEach(
@@ -339,15 +501,23 @@ const runOnce = <R>(
       const engine = yield* makeEngine(runner)
       const control = yield* Effect.orDie(controlOf(workflow._tag, runner.executionId))
       const instance = WorkflowEngine.WorkflowInstance.initial(workflow, runner.executionId)
-      if (yield* Effect.orDie(control.isInterrupted({}))) instance.interrupted = true
+      if (yield* Effect.orDie(control.begin({}))) runner.interruptRequested = true
 
       const payload = yield* decodeWith(codecsOf(workflow).payload, runner.payload!)
-      const result = yield* Effect.suspend(() =>
-        instance.interrupted ? Effect.interrupt : execute(payload, runner.executionId),
-      ).pipe(
+      const result = yield* execute(payload, runner.executionId).pipe(
+        // As in Effect's engines, an interrupt takes effect when the body exits: body
+        // finalizers see a suspension, and workflow finalizers and compensations see the
+        // interrupt that `Workflow.intoResult` records.
+        Effect.onExit(() => {
+          if (!runner.interruptRequested) return Effect.void
+          instance.interrupted = true
+          instance.suspended = false
+          return Effect.withFiber((fiber) => Effect.interruptible(Fiber.interrupt(fiber)))
+        }),
         Workflow.intoResult,
         Effect.provideService(WorkflowEngine.WorkflowInstance, instance),
         Effect.provideService(WorkflowEngine.WorkflowEngine, engine),
+        Effect.provideService(QueueFactory, queueFactory(yield* Effect.context<EngineServices>())),
       )
       yield* drain(runner)
 
@@ -382,6 +552,7 @@ export const implement = <
     | Scope.Scope
     | WorkflowEngine.WorkflowEngine
     | WorkflowEngine.WorkflowInstance
+    | PersistedQueue.PersistedQueueFactory
     | Workflow.Execution<Tag>,
 >(
   workflow: Workflow.Workflow<Tag, Payload, Success, Error>,
@@ -406,6 +577,7 @@ export const implement = <
         outstanding: new Map(),
         payload: undefined,
         result: undefined,
+        interruptRequested: false,
       }),
     methods: (state) => ({
       run: ({ payload }) =>
@@ -425,10 +597,12 @@ export const implement = <
   })
 
   control.implement({
-    init: () =>
+    init: ({ executionId }) =>
       Effect.succeed<ControlState>({
+        executionId,
         deferreds: new Map(),
         waiters: new Map(),
+        started: false,
         interrupted: false,
         result: undefined,
       }),
@@ -441,6 +615,7 @@ export const implement = <
           state.waiters.set(name, promiseId)
           return null
         }),
+      deferredExit: ({ name }) => Effect.sync(() => state.deferreds.get(name) ?? null),
       deferredDone: ({ name, exit }) =>
         Effect.suspend(() => {
           if (state.deferreds.has(name)) return Effect.void
@@ -450,10 +625,19 @@ export const implement = <
           state.waiters.delete(name)
           return Effect.ignore(Promises.complete(decodePromiseId(waiter), toBytes(exit)))
         }),
-      isInterrupted: () => Effect.sync(() => state.interrupted),
+      begin: () =>
+        Effect.sync(() => {
+          state.started = true
+          return state.interrupted
+        }),
+      // As in Effect's engines, an interrupt of an execution that never ran, or that completed,
+      // does nothing. A suspended execution runs again, so that it can record the interrupt.
       interrupt: () =>
         Effect.suspend(() => {
-          if (state.interrupted || state.result !== undefined) return Effect.void
+          if (!state.started || state.interrupted) return Effect.void
+          const suspended =
+            state.result !== undefined && JSON.parse(state.result)._tag === "Suspended"
+          if (state.result !== undefined && !suspended) return Effect.void
           state.interrupted = true
           const waiters = Array.from(state.waiters.values())
           state.waiters.clear()
@@ -462,6 +646,16 @@ export const implement = <
             (waiter) =>
               Effect.ignore(Promises.complete(decodePromiseId(waiter), toBytes(InterruptSignal))),
             { discard: true },
+          ).pipe(
+            Effect.andThen(
+              suspended
+                ? Effect.scoped(
+                    Effect.flatMap(runnerOf(workflow._tag, state.executionId), (r) =>
+                      r.resume.trigger({}),
+                    ),
+                  ).pipe(Effect.orDie)
+                : Effect.void,
+            ),
           )
         }),
       reportResult: ({ result }) =>

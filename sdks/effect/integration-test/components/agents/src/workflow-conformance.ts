@@ -1,0 +1,1383 @@
+/**
+ * Effect workflow conformance scenarios on Golem.
+ *
+ * The workflows are the engine-neutral workflows of Effect 4.0.0's
+ * `packages/effect/test/cluster/ClusterWorkflowEngine.test.ts` and
+ * `packages/effect/test/workflow/WorkflowEngine.test.ts`, with their bodies unchanged except:
+ *
+ * - The tests' in-memory `Flags` map is the `ConformanceFlags` agent, because each execution runs
+ *   in its own agent. Its scope is the execution's `id` (or `scope`) payload field.
+ * - `TestClock` steps are real waits, and a few in-memory sleeps are longer, so that a deferred
+ *   completed by `ConformanceDriver` reliably arrives while the other branch still runs.
+ *
+ * `ConformanceDriver.run` runs one scenario and returns `ok`, or the first difference from the
+ * expected result. Where Golem's result differs from the cluster engine's on purpose, the
+ * scenario says why: Golem runs a waiting execution to the end instead of suspending and
+ * replaying it, so run counters that count replays are 1.
+ */
+import {
+  Cause,
+  DateTime,
+  Duration,
+  Effect,
+  Exit,
+  FileSystem,
+  Layer,
+  Option,
+  Path,
+  Result,
+  Schema,
+} from "effect"
+import { Etag, HttpPlatform, HttpRouter as Routes } from "effect/http"
+import { HttpApi, HttpApiBuilder } from "effect/http-api"
+import {
+  Activity,
+  DurableClock,
+  DurableDeferred,
+  DurableQueue,
+  Workflow,
+  WorkflowEngine,
+  WorkflowProxy,
+  WorkflowProxyServer,
+} from "effect/workflow"
+import { defineAgent, GolemWorkflow, Http, HttpRouter, method } from "@golemcloud/effect-golem"
+
+// ---------------------------------------------------------------------------
+// Flags
+// ---------------------------------------------------------------------------
+
+const Flags = defineAgent({
+  name: "ConformanceFlags",
+  description: "Records what conformance workflows observed",
+  mode: "durable",
+  id: { scope: Schema.String },
+  methods: {
+    set: method({ input: { key: Schema.String, value: Schema.String }, success: Schema.Void }),
+    get: method({ input: { key: Schema.String }, success: Schema.NullOr(Schema.String) }),
+    increment: method({ input: { key: Schema.String }, success: Schema.Number }),
+  },
+}).implement({
+  init: () => Effect.succeed(new Map<string, string>()),
+  methods: (flags) => ({
+    set: ({ key, value }) =>
+      Effect.sync(() => {
+        flags.set(key, value)
+      }),
+    get: ({ key }) => Effect.sync(() => flags.get(key) ?? null),
+    increment: ({ key }) =>
+      Effect.sync(() => {
+        const next = Number(flags.get(key) ?? 0) + 1
+        flags.set(key, String(next))
+        return next
+      }),
+  }),
+})
+
+const flagsOf = (scope: string) => {
+  const call = <A, E, R>(f: (client: FlagsClient) => Effect.Effect<A, E, R>) =>
+    Effect.scoped(Effect.flatMap(Flags.client.get({ scope }), f)).pipe(Effect.orDie)
+  return {
+    set: (key: string, value: string | number | boolean) =>
+      call((f) => f.set({ key, value: String(value) })),
+    get: (key: string) => call((f) => f.get({ key })),
+    increment: (key: string) => call((f) => f.increment({ key })),
+  }
+}
+type FlagsClient = Effect.Success<ReturnType<typeof Flags.client.get>>
+
+// ---------------------------------------------------------------------------
+// ClusterWorkflowEngine.test.ts workflows
+// ---------------------------------------------------------------------------
+
+class SendEmailError extends Schema.TaggedError<SendEmailError>()("SendEmailError", {
+  message: Schema.String,
+}) {}
+
+const EmailWorkflow = Workflow.make("ConfEmail", {
+  payload: { to: Schema.String, id: Schema.String },
+  error: SendEmailError,
+  idempotencyKey: (payload) => payload.id,
+})
+
+const EmailTrigger = DurableDeferred.make("EmailTrigger", { success: Schema.String })
+
+GolemWorkflow.implement(EmailWorkflow, (payload) =>
+  Effect.gen(function* () {
+    const flags = flagsOf(payload.id)
+    yield* Effect.addFinalizer(() => flags.set("finalizer", true))
+
+    yield* Activity.make({
+      name: "SendEmail",
+      error: SendEmailError,
+      execute: Effect.gen(function* () {
+        const attempt = yield* Activity.CurrentAttempt
+        yield* flags.increment("send-attempts")
+        if (attempt !== 5) {
+          return yield* new SendEmailError({
+            message: `Failed to send email for ${payload.id} on attempt ${attempt}`,
+          })
+        }
+      }),
+    }).pipe(
+      EmailWorkflow.withCompensation(() => flags.set("compensation", true)),
+      Activity.retry({ times: 5 }),
+    )
+
+    if (payload.to === "compensation") {
+      return yield* new SendEmailError({ message: `Compensation triggered` })
+    }
+
+    const result = yield* Activity.make({
+      name: "Sleep",
+      success: Schema.DateTimeUtc,
+      execute: Effect.gen(function* () {
+        yield* DurableClock.sleep({
+          name: "Some sleep",
+          duration: "10 seconds",
+          inMemoryThreshold: Duration.zero,
+        })
+        return yield* DateTime.now
+      }),
+    })
+    yield* flags.set("sleep-result-utc", DateTime.isUtc(result))
+
+    yield* flags.set("token", yield* DurableDeferred.token(EmailTrigger))
+    yield* DurableDeferred.await(EmailTrigger).pipe(
+      Effect.catchCause(() => flags.set("catchCause", true)),
+      Effect.ensuring(flags.set("ensuring", true)),
+    )
+  }),
+)
+
+const RaceWorkflow = Workflow.make("ConfRace", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(RaceWorkflow, ({ id }) => {
+  const flags = flagsOf(id)
+  const racer = (name: string, delay: number, flag: string) =>
+    Activity.make({
+      name,
+      success: Schema.String,
+      error: Schema.Never,
+      execute: Effect.onInterrupt(Effect.delay(Effect.succeed(name), delay), () =>
+        flags.set(flag, true),
+      ),
+    })
+  return Activity.raceAll("race", [
+    racer("Activity1", 1000, "interrupt1"),
+    racer("Activity2", 500, "interrupt2"),
+    racer("Activity3", 100, "interrupt3"),
+  ])
+})
+
+const FailureRaceWorkflow = Workflow.make("ConfFailureRace", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  error: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(FailureRaceWorkflow, () =>
+  Activity.raceAll("failure-race", [
+    Activity.make({
+      name: "failure-race-fast",
+      success: Schema.String,
+      error: Schema.String,
+      execute: Effect.fail("boom"),
+    }),
+    Activity.make({
+      name: "failure-race-slow",
+      success: Schema.String,
+      error: Schema.String,
+      execute: Effect.sleep("1 second").pipe(Effect.as("slow")),
+    }),
+  ]),
+)
+
+const DurableRaceWorkflow = Workflow.make("ConfDurableRace", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+const DurableRaceGate = DurableDeferred.make("DurableRaceGate")
+
+GolemWorkflow.implement(DurableRaceWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    const clockActivity = (name: string, duration: number) =>
+      Activity.make({
+        name,
+        success: Schema.String,
+        error: Schema.Never,
+        execute: DurableClock.sleep({ name, duration, inMemoryThreshold: Duration.zero }).pipe(
+          Effect.as(name),
+        ),
+      })
+    const result = yield* Activity.raceAll("race", [
+      clockActivity("Activity1", 50000),
+      clockActivity("Activity2", 10000),
+      clockActivity("Activity3", 1000),
+    ])
+    yield* flagsOf(id).set("durable-race-token", yield* DurableDeferred.token(DurableRaceGate))
+    yield* DurableDeferred.await(DurableRaceGate)
+    return result
+  }),
+)
+
+const MixedRaceWorkflow = Workflow.make("ConfMixedRace", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+const MixedRaceGate = DurableDeferred.make("MixedRaceGate", { success: Schema.String })
+
+GolemWorkflow.implement(MixedRaceWorkflow, () =>
+  DurableDeferred.raceAll({
+    name: "mixed-race",
+    success: Schema.String,
+    error: Schema.Never,
+    effects: [
+      DurableDeferred.await(MixedRaceGate),
+      Activity.make({
+        name: "mixed-race-activity",
+        success: Schema.String,
+        execute: Effect.sleep("10 seconds").pipe(Effect.as("activity")),
+      }),
+    ],
+  }),
+)
+
+const LosingDeferredWorkflow = Workflow.make("ConfLosingDeferred", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+const LosingDeferredGate = DurableDeferred.make("LosingDeferredGate", { success: Schema.String })
+
+GolemWorkflow.implement(LosingDeferredWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    const flags = flagsOf(id)
+    const winner = yield* DurableDeferred.raceAll({
+      name: "losing-deferred",
+      success: Schema.String,
+      error: Schema.Never,
+      effects: [
+        DurableDeferred.await(LosingDeferredGate),
+        Activity.make({
+          name: "losing-deferred-activity",
+          success: Schema.String,
+          execute: Effect.sleep("1 second").pipe(Effect.as("activity")),
+        }),
+      ],
+    })
+    const tail = yield* Activity.make({
+      name: "losing-deferred-tail",
+      success: Schema.String,
+      execute: flags
+        .increment("losing-deferred-tail-runs")
+        .pipe(Effect.andThen(Effect.sleep("10 seconds")), Effect.as("tail")),
+    })
+    return `${winner}:${tail}`
+  }),
+)
+
+/** Races a deferred branch against an activity that sleeps for `seconds`. */
+const gateRace = (
+  tag: string,
+  gate: DurableDeferred.DurableDeferred<typeof Schema.String>,
+  branch: (
+    await_: Effect.Effect<
+      string,
+      never,
+      WorkflowEngine.WorkflowEngine | WorkflowEngine.WorkflowInstance
+    >,
+  ) => Effect.Effect<
+    string,
+    never,
+    WorkflowEngine.WorkflowEngine | WorkflowEngine.WorkflowInstance
+  >,
+  seconds: number,
+) => {
+  const workflow = Workflow.make(tag, {
+    payload: { id: Schema.String },
+    success: Schema.String,
+    idempotencyKey: ({ id }) => id,
+  })
+  GolemWorkflow.implement(workflow, ({ id }) =>
+    Effect.gen(function* () {
+      yield* flagsOf(id).increment("runs")
+      return yield* DurableDeferred.raceAll({
+        name: tag,
+        success: Schema.String,
+        error: Schema.Never,
+        effects: [
+          branch(DurableDeferred.await(gate)),
+          Activity.make({
+            name: `${tag}-activity`,
+            success: Schema.String,
+            execute: Effect.sleep(Duration.seconds(seconds)).pipe(Effect.as("activity")),
+          }),
+        ],
+      })
+    }),
+  )
+  return workflow
+}
+
+const InPlaceWakeGate = DurableDeferred.make("InPlaceWakeGate", { success: Schema.String })
+const InPlaceWakeWorkflow = gateRace("ConfInPlaceWake", InPlaceWakeGate, (a) => a, 15)
+
+const IntoWrapGate = DurableDeferred.make("IntoWrapGate", { success: Schema.String })
+const IntoWrapAux = DurableDeferred.make("IntoWrapAux", { success: Schema.String })
+const IntoWrapWorkflow = gateRace(
+  "ConfIntoWrap",
+  IntoWrapGate,
+  (a) => DurableDeferred.into(a, IntoWrapAux),
+  30,
+)
+
+const MappedGate = DurableDeferred.make("MappedGate", { success: Schema.String })
+const MappedGateWorkflow = gateRace(
+  "ConfMappedGate",
+  MappedGate,
+  (a) => Effect.map(a, (s) => `${s}!`),
+  30,
+)
+
+const PreGate = DurableDeferred.make("PreGate", { success: Schema.String })
+const PreGateWorkflow = gateRace(
+  "ConfPreGate",
+  PreGate,
+  (a) =>
+    Effect.gen(function* () {
+      const act = yield* Activity.make({
+        name: "pre-gate-activity",
+        success: Schema.String,
+        execute: Effect.succeed("act"),
+      })
+      return `${act}:${yield* a}`
+    }),
+  30,
+)
+
+const ClockCaptureWorkflow = Workflow.make("ConfClockCapture", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(ClockCaptureWorkflow, () =>
+  Activity.raceAll("clock-capture", [
+    Activity.make({
+      name: "clock-capture-durable",
+      success: Schema.String,
+      execute: DurableClock.sleep({
+        name: "clock-capture-durable",
+        duration: 5000,
+        inMemoryThreshold: Duration.zero,
+      }).pipe(Effect.as("clock")),
+    }),
+    Activity.make({
+      name: "clock-capture-slow",
+      success: Schema.String,
+      execute: Effect.sleep("30 seconds").pipe(Effect.as("slow")),
+    }),
+  ]),
+)
+
+const BareClockWorkflow = Workflow.make("ConfBareClock", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(BareClockWorkflow, () =>
+  DurableDeferred.raceAll({
+    name: "bare-clock",
+    success: Schema.String,
+    error: Schema.Never,
+    effects: [
+      DurableClock.sleep({
+        name: "bare-clock-timer",
+        duration: 5000,
+        inMemoryThreshold: Duration.zero,
+      }).pipe(Effect.as("clock")),
+      Activity.make({
+        name: "bare-clock-slow",
+        success: Schema.String,
+        execute: Effect.sleep("30 seconds").pipe(Effect.as("slow")),
+      }),
+    ],
+  }),
+)
+
+const TwoStepWorkflow = Workflow.make("ConfTwoStep", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+const TwoStepGateA = DurableDeferred.make("TwoStepGateA", { success: Schema.String })
+const TwoStepGateB = DurableDeferred.make("TwoStepGateB", { success: Schema.String })
+
+GolemWorkflow.implement(TwoStepWorkflow, ({ id }) =>
+  DurableDeferred.raceAll({
+    name: "two-step",
+    success: Schema.String,
+    error: Schema.Never,
+    effects: [
+      Effect.gen(function* () {
+        yield* flagsOf(id).increment("two-step-branch-runs")
+        const a = yield* DurableDeferred.await(TwoStepGateA)
+        const b = yield* DurableDeferred.await(TwoStepGateB)
+        return `${a}:${b}`
+      }),
+      Effect.never,
+    ],
+  }),
+)
+
+const SlowUnwindWorkflow = Workflow.make("ConfSlowUnwind", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+const SlowUnwindGateA = DurableDeferred.make("SlowUnwindGateA", { success: Schema.String })
+const SlowUnwindGateB = DurableDeferred.make("SlowUnwindGateB", { success: Schema.String })
+
+GolemWorkflow.implement(SlowUnwindWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    const flags = flagsOf(id)
+    yield* flags.increment("slow-unwind-runs")
+    return yield* DurableDeferred.raceAll({
+      name: "slow-unwind",
+      success: Schema.String,
+      error: Schema.Never,
+      effects: [DurableDeferred.await(SlowUnwindGateA), DurableDeferred.await(SlowUnwindGateB)],
+    }).pipe(
+      Effect.ensuring(
+        flags.set("slow-unwind-started", true).pipe(Effect.andThen(Effect.sleep("10 seconds"))),
+      ),
+    )
+  }),
+)
+
+const TwoGateWorkflow = Workflow.make("ConfTwoGate", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+const TwoGateA = DurableDeferred.make("TwoGateA", { success: Schema.String })
+const TwoGateB = DurableDeferred.make("TwoGateB", { success: Schema.String })
+
+GolemWorkflow.implement(TwoGateWorkflow, () =>
+  DurableDeferred.raceAll({
+    name: "two-gates",
+    success: Schema.String,
+    error: Schema.Never,
+    effects: [DurableDeferred.await(TwoGateA), DurableDeferred.await(TwoGateB)],
+  }),
+)
+
+const ParentWorkflow = Workflow.make("ConfParent", {
+  payload: { id: Schema.String },
+  idempotencyKey: (payload) => payload.id,
+})
+const ChildWorkflow = Workflow.make("ConfChild", {
+  payload: { id: Schema.String },
+  idempotencyKey: (payload) => payload.id,
+})
+const ChildDeferred = DurableDeferred.make("ChildDeferred")
+
+GolemWorkflow.implement(ParentWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    yield* ChildWorkflow.execute({ id })
+    yield* flagsOf(id).set("parent-end", true)
+  }),
+)
+
+GolemWorkflow.implement(ChildWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    const flags = flagsOf(id)
+    yield* flags.set("child-token", yield* DurableDeferred.token(ChildDeferred))
+    yield* DurableDeferred.await(ChildDeferred)
+    yield* flags.set("child-end", true)
+  }),
+)
+
+const ParallelParentWorkflow = Workflow.make("ConfParallelParent", {
+  payload: {
+    id: Schema.String,
+    childCount: Schema.Number,
+    concurrency: Schema.Number,
+    sleep: Schema.Number,
+  },
+  success: Schema.Array(Schema.String),
+  idempotencyKey: (payload) => payload.id,
+})
+const ParallelDirectWorkflow = Workflow.make("ConfParallelDirect", {
+  payload: { id: Schema.String, childCount: Schema.Number },
+  success: Schema.Array(Schema.String),
+  idempotencyKey: (payload) => payload.id,
+})
+const ParallelChildWorkflow = Workflow.make("ConfParallelChild", {
+  payload: { scope: Schema.String, id: Schema.String, index: Schema.Number, sleep: Schema.Number },
+  success: Schema.String,
+  idempotencyKey: (payload) => payload.id,
+})
+
+GolemWorkflow.implement(ParallelParentWorkflow, (payload) =>
+  Effect.gen(function* () {
+    const flags = flagsOf(payload.id)
+    yield* flags.increment("parallel-runs")
+    const indices = Array.from({ length: payload.childCount }, (_, i) => i)
+    return yield* Activity.make({
+      name: "parallel-children",
+      success: Schema.Array(Schema.String),
+      error: Schema.Never,
+      execute: flags.increment("parallel-activity-runs").pipe(
+        Effect.andThen(
+          Effect.forEach(
+            indices,
+            (index) =>
+              ParallelChildWorkflow.execute({
+                scope: payload.id,
+                id: `${payload.id}-child-${index}`,
+                index,
+                sleep: payload.sleep,
+              }),
+            { concurrency: payload.concurrency },
+          ),
+        ),
+        Effect.ensuring(flags.increment("parallel-activity-releases")),
+      ),
+    })
+  }),
+)
+
+GolemWorkflow.implement(ParallelDirectWorkflow, (payload) =>
+  Effect.gen(function* () {
+    yield* flagsOf(payload.id).increment("parallel-runs")
+    const indices = Array.from({ length: payload.childCount }, (_, i) => i)
+    return yield* Effect.forEach(
+      indices,
+      (index) =>
+        ParallelChildWorkflow.execute({
+          scope: payload.id,
+          id: `${payload.id}-child-${index}`,
+          index,
+          sleep: 2000,
+        }),
+      { concurrency: "unbounded" },
+    )
+  }),
+)
+
+GolemWorkflow.implement(ParallelChildWorkflow, (payload) =>
+  Effect.gen(function* () {
+    yield* flagsOf(payload.scope).set(`parallel-child-start-${payload.index}`, true)
+    yield* DurableClock.sleep({
+      name: "parallel-child",
+      duration: payload.sleep,
+      inMemoryThreshold: Duration.zero,
+    })
+    return `done-${payload.index}`
+  }),
+)
+
+const SuspendOnFailureWorkflow = Workflow.make("ConfSuspendOnFailure", {
+  payload: { id: Schema.String },
+  idempotencyKey: (payload) => payload.id,
+}).annotate(Workflow.SuspendOnFailure, true)
+
+GolemWorkflow.implement(SuspendOnFailureWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    const flags = flagsOf(id)
+    const instance = yield* WorkflowEngine.WorkflowInstance
+    yield* Effect.addFinalizer(() =>
+      flags
+        .increment("runs")
+        .pipe(Effect.andThen(flags.set("suspended", instance.suspended)))
+        .pipe(
+          Effect.andThen(
+            flags.set("cause", instance.cause ? Cause.pretty(instance.cause) : "none"),
+          ),
+        ),
+    )
+    yield* Activity.make({ name: "fail", execute: Effect.die("boom") })
+  }),
+)
+
+const CatchWorkflow = Workflow.make("ConfCatch", {
+  payload: { id: Schema.String },
+  idempotencyKey: (payload) => payload.id,
+})
+
+GolemWorkflow.implement(CatchWorkflow, ({ id }) =>
+  Activity.make({ name: "fail", execute: Effect.die("boom") }).pipe(
+    Effect.catchCause((cause) =>
+      Activity.make({
+        name: "log",
+        execute: flagsOf(id)
+          .set("catch", true)
+          .pipe(Effect.andThen(Effect.log(cause))),
+      }),
+    ),
+  ),
+)
+
+const ErrorDefectWorkflow = Workflow.make("ConfErrorDefect", {
+  payload: { id: Schema.String },
+  idempotencyKey: (payload) => payload.id,
+})
+
+GolemWorkflow.implement(ErrorDefectWorkflow, () =>
+  Activity.make({
+    name: "raw-error-defect",
+    execute: Effect.die(
+      Object.defineProperty(new Error("Batch request error: Request timed out"), "nonJson", {
+        enumerable: true,
+        value: 1n,
+      }),
+    ),
+  }),
+)
+
+const CleanupParent = Workflow.make("ConfCleanupParent", {
+  payload: { id: Schema.String },
+  success: Schema.Array(Schema.Number),
+  idempotencyKey: ({ id }) => id,
+})
+const CleanupChild = Workflow.make("ConfCleanupChild", {
+  payload: { id: Schema.String, index: Schema.Number },
+  success: Schema.Number,
+  idempotencyKey: ({ id, index }) => `${id}-${index}`,
+})
+
+GolemWorkflow.implement(CleanupParent, ({ id }) =>
+  Activity.make({
+    name: "children",
+    success: Schema.Array(Schema.Number),
+    execute: Effect.forEach([0, 1], (index) => CleanupChild.execute({ id, index }), {
+      concurrency: "unbounded",
+    }).pipe(Effect.ensuring(Effect.sleep("3 seconds"))),
+  }),
+)
+
+GolemWorkflow.implement(CleanupChild, ({ index }) =>
+  DurableClock.sleep({
+    name: "wait",
+    duration: "2 seconds",
+    inMemoryThreshold: Duration.zero,
+  }).pipe(Effect.as(index)),
+)
+
+// ---------------------------------------------------------------------------
+// WorkflowEngine.test.ts workflows
+// ---------------------------------------------------------------------------
+
+const IncrementWorkflow = Workflow.make("ConfIncrement", {
+  payload: { value: Schema.Number },
+  success: Schema.Number,
+  idempotencyKey: ({ value }) => String(value),
+})
+
+GolemWorkflow.implement(IncrementWorkflow, ({ value }) => Effect.succeed(value + 1))
+
+class ClassWorkflow extends Workflow.make("ConfClass", {
+  payload: { value: Schema.Number },
+  success: Schema.Number,
+  idempotencyKey: ({ value }) => String(value),
+}) {}
+
+GolemWorkflow.implement(ClassWorkflow, ({ value }) => Effect.succeed(value + 1))
+
+const DeferredRaceGate = DurableDeferred.make("DeferredRaceGate", { success: Schema.String })
+const DeferredRaceWorkflow = Workflow.make("ConfDeferredRace", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(DeferredRaceWorkflow, () =>
+  DurableDeferred.raceAll({
+    name: "memory-deferred-race",
+    success: Schema.String,
+    error: Schema.Never,
+    effects: [
+      DurableDeferred.await(DeferredRaceGate),
+      Effect.sleep("20 seconds").pipe(Effect.as("activity")),
+    ],
+  }),
+)
+
+const InterruptGate = DurableDeferred.make("InterruptGate")
+const InterruptBodyFinalizer = Workflow.make("ConfInterruptBodyFinalizer", {
+  payload: { id: Schema.String },
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(InterruptBodyFinalizer, ({ id }) =>
+  Effect.gen(function* () {
+    const instance = yield* WorkflowEngine.WorkflowInstance
+    return yield* DurableDeferred.await(InterruptGate).pipe(
+      Effect.onExit(() => flagsOf(id).set("observed", instance.interrupted)),
+    )
+  }),
+)
+
+const InterruptWorkflowFinalizer = Workflow.make("ConfInterruptWorkflowFinalizer", {
+  payload: { id: Schema.String },
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(InterruptWorkflowFinalizer, ({ id }) =>
+  Effect.gen(function* () {
+    const instance = yield* WorkflowEngine.WorkflowInstance
+    yield* Workflow.addFinalizer(() => flagsOf(id).set("observed", instance.interrupted))
+    return yield* DurableDeferred.await(InterruptGate)
+  }),
+)
+
+const InterruptUnsafeWorkflow = Workflow.make("ConfInterruptUnsafe", {
+  payload: { id: Schema.String },
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(InterruptUnsafeWorkflow, () => DurableDeferred.await(InterruptGate))
+
+// ---------------------------------------------------------------------------
+// DurableQueue.test.ts workflows (tags with "/" also check the agent type names)
+// ---------------------------------------------------------------------------
+
+const SuccessQueue = DurableQueue.make({
+  name: "ConfQueue/SuccessQueue",
+  payload: { id: Schema.String, value: Schema.Number },
+  success: Schema.Number,
+  error: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+const SuccessQueueWorkflow = Workflow.make("ConfQueue/SuccessWorkflow", {
+  payload: { id: Schema.String, value: Schema.Number },
+  success: Schema.Number,
+  error: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(SuccessQueueWorkflow, ({ id, value }) =>
+  DurableQueue.process(SuccessQueue, { id, value }),
+)
+GolemWorkflow.queueWorker(SuccessQueue, ({ value }) => Effect.succeed(value + 1), {
+  concurrency: 2,
+})
+
+const FailureQueue = DurableQueue.make({
+  name: "ConfQueue/FailureQueue",
+  payload: { id: Schema.String },
+  success: Schema.Void,
+  error: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+const FailureQueueWorkflow = Workflow.make("ConfQueue/FailureWorkflow", {
+  payload: { id: Schema.String },
+  success: Schema.Void,
+  error: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(FailureQueueWorkflow, ({ id }) =>
+  DurableQueue.process(FailureQueue, { id }),
+)
+GolemWorkflow.queueWorker(FailureQueue, () => Effect.fail("boom"))
+
+// ---------------------------------------------------------------------------
+// Golem: concurrent activities across a crash
+// ---------------------------------------------------------------------------
+
+const FanOutWorkflow = Workflow.make("ConfFanOut", {
+  payload: { id: Schema.String },
+  success: Schema.Array(Schema.Number),
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(FanOutWorkflow, ({ id }) => {
+  const flags = flagsOf(id)
+  return Effect.forEach(
+    [0, 1, 2],
+    (index) =>
+      Activity.make({
+        name: `step-${index}`,
+        success: Schema.Number,
+        execute: flags
+          .increment(`start-${index}`)
+          .pipe(
+            Effect.andThen(Effect.sleep("8 seconds")),
+            Effect.andThen(flags.increment(`end-${index}`)),
+            Effect.as(index * 10),
+          ),
+      }),
+    { concurrency: "unbounded" },
+  )
+})
+
+// ---------------------------------------------------------------------------
+// WorkflowProxy: the workflows as an Effect HttpApi group, served by a Golem HTTP router
+// ---------------------------------------------------------------------------
+
+const ProxyWorkflows = [IncrementWorkflow, SuccessQueueWorkflow] as const
+const ProxyApi = HttpApi.make("WorkflowProxy").add(
+  WorkflowProxy.toHttpApiGroup("workflows", ProxyWorkflows),
+)
+const Platform = Layer.mergeAll(
+  Path.layer,
+  Etag.layerWeak,
+  FileSystem.layerNoop({}),
+  HttpPlatform.layer.pipe(Layer.provide(FileSystem.layerNoop({}))),
+)
+
+HttpRouter.define("WorkflowProxyRouter", { mount: Http.mount("/workflow-proxy") }).implement(
+  Routes.toHttpEffect(
+    HttpApiBuilder.layer(ProxyApi).pipe(
+      Layer.provide(WorkflowProxyServer.layerHttpApi(ProxyApi, "workflows", ProxyWorkflows)),
+      Layer.provide(GolemWorkflow.layer),
+      Layer.provide(Platform),
+    ),
+  ),
+)
+
+// ---------------------------------------------------------------------------
+// Driver
+// ---------------------------------------------------------------------------
+
+const check = (condition: boolean, message: string) =>
+  condition ? Effect.void : Effect.fail(message)
+
+const expectEqual = (actual: unknown, expected: unknown, what: string) =>
+  check(
+    JSON.stringify(actual) === JSON.stringify(expected),
+    `${what}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`,
+  )
+
+const describeResult = (result: Option.Option<Workflow.Result<unknown, unknown>>) =>
+  Option.match(result, {
+    onNone: () => "none",
+    onSome: (r) => (r._tag === "Suspended" ? "Suspended" : `Complete(${String(r.exit)})`),
+  })
+
+interface Pollable {
+  readonly _tag: string
+  readonly poll: (
+    executionId: string,
+  ) => Effect.Effect<
+    Option.Option<Workflow.Result<unknown, unknown>>,
+    never,
+    WorkflowEngine.WorkflowEngine
+  >
+}
+
+const pollUntil = (
+  workflow: Pollable,
+  executionId: string,
+  tag: "Complete" | "Suspended",
+  seconds = 90,
+) =>
+  Effect.gen(function* () {
+    let result = Option.none<Workflow.Result<unknown, unknown>>()
+    for (let i = 0; i < seconds * 2; i++) {
+      result = yield* workflow.poll(executionId)
+      if (Option.isSome(result) && result.value._tag === tag) return result.value
+      yield* Effect.sleep("500 millis")
+    }
+    return yield* Effect.fail(
+      `${workflow._tag} ${executionId} did not reach ${tag}: ${describeResult(result)}`,
+    )
+  })
+
+const waitFlag = (scope: string, key: string, seconds = 90) =>
+  Effect.gen(function* () {
+    for (let i = 0; i < seconds * 2; i++) {
+      const value = yield* flagsOf(scope).get(key)
+      if (value !== null) return value
+      yield* Effect.sleep("500 millis")
+    }
+    return yield* Effect.fail(`flag ${key} of ${scope} was not set in ${seconds}s`)
+  })
+
+const succeedGate = (
+  gate: DurableDeferred.DurableDeferred<typeof Schema.String>,
+  workflow: Workflow.Any,
+  executionId: string,
+  value: string,
+) =>
+  DurableDeferred.succeed(gate, {
+    token: DurableDeferred.tokenFromExecutionId(gate, { workflow, executionId }),
+    value,
+  })
+
+const expectComplete = (result: Workflow.Result<unknown, unknown>, value: unknown) =>
+  result._tag === "Complete" && Exit.isSuccess(result.exit)
+    ? expectEqual(result.exit.value, value, "result")
+    : Effect.fail(
+        `expected Complete(${JSON.stringify(value)}), got ${describeResult(Option.some(result))}`,
+      )
+
+const expectInterrupted = (result: Workflow.Result<unknown, unknown>) =>
+  check(
+    result._tag === "Complete" && Exit.isFailure(result.exit) && Exit.hasInterrupts(result.exit),
+    `expected an interrupted result, got ${describeResult(Option.some(result))}`,
+  )
+
+/** Starts a gate race, completes its gate after `delay`, and expects `expected`. */
+const gateScenario = (
+  workflow: ReturnType<typeof gateRace>,
+  gate: DurableDeferred.DurableDeferred<typeof Schema.String>,
+  id: string,
+  expected: string,
+) =>
+  Effect.gen(function* () {
+    const executionId = yield* workflow.execute({ id }, { discard: true })
+    yield* Effect.sleep("2 seconds")
+    yield* succeedGate(gate, workflow, executionId, "signal")
+    yield* expectComplete(yield* pollUntil(workflow, executionId, "Complete"), expected)
+    yield* expectEqual(yield* flagsOf(id).get("runs"), "1", "runs")
+  })
+
+const scenarios = {
+  // executes, resumes, deduplicates, and polls a suspended workflow
+  email: (id: string) =>
+    Effect.gen(function* () {
+      const flags = flagsOf(id)
+      const payload = { id, to: "bob@example.com" }
+      const executionId = yield* EmailWorkflow.execute(payload, { discard: true })
+      const token = yield* waitFlag(id, "token")
+      yield* check(
+        (yield* flags.get("finalizer")) === null,
+        "the finalizer must not run while the run waits",
+      )
+      yield* DurableDeferred.done(EmailTrigger, {
+        token: DurableDeferred.Token.make(token),
+        exit: Exit.succeed("done"),
+      })
+      yield* expectComplete(yield* pollUntil(EmailWorkflow, executionId, "Complete"), undefined)
+      yield* expectEqual(yield* flags.get("send-attempts"), "5", "send attempts")
+      yield* expectEqual(yield* flags.get("sleep-result-utc"), "true", "activity DateTime")
+      yield* expectEqual(yield* flags.get("finalizer"), "true", "finalizer")
+      yield* expectEqual(yield* flags.get("ensuring"), "true", "ensuring")
+      yield* expectEqual(yield* flags.get("compensation"), null, "compensation")
+      yield* expectEqual(yield* flags.get("catchCause"), null, "catchCause")
+      // deduplication
+      yield* EmailWorkflow.execute(payload).pipe(Effect.mapError((e) => e.message))
+      yield* expectEqual(yield* flags.get("send-attempts"), "5", "send attempts after dedupe")
+    }),
+
+  // interrupts a suspended workflow and runs compensation
+  "email-interrupt": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* EmailWorkflow.execute(
+        { id, to: "bob@example.com" },
+        { discard: true },
+      )
+      yield* waitFlag(id, "token")
+      yield* Effect.sleep("1 second")
+      yield* EmailWorkflow.interrupt(executionId)
+      yield* expectInterrupted(yield* pollUntil(EmailWorkflow, executionId, "Complete"))
+      yield* expectEqual(yield* flagsOf(id).get("compensation"), "true", "compensation")
+    }),
+
+  // Workflow.withCompensation runs compensation when the workflow fails
+  "email-compensation": (id: string) =>
+    Effect.gen(function* () {
+      const error = yield* EmailWorkflow.execute({ id, to: "compensation" }).pipe(
+        Effect.flip,
+        Effect.mapError(() => "the workflow must fail"),
+      )
+      yield* check(error instanceof SendEmailError, `expected SendEmailError, got ${String(error)}`)
+      yield* expectEqual(yield* flagsOf(id).get("compensation"), "true", "compensation")
+    }),
+
+  // Activity.raceAll returns the first activity and interrupts losers
+  race: (id: string) =>
+    Effect.gen(function* () {
+      yield* expectEqual(yield* RaceWorkflow.execute({ id }), "Activity3", "result")
+      const flags = flagsOf(id)
+      yield* expectEqual(yield* flags.get("interrupt1"), "true", "interrupt1")
+      yield* expectEqual(yield* flags.get("interrupt2"), "true", "interrupt2")
+      yield* expectEqual(yield* flags.get("interrupt3"), null, "interrupt3")
+    }),
+
+  // Activity.raceAll ignores a failure when another activity can succeed
+  "failure-race": (id: string) =>
+    Effect.gen(function* () {
+      const result = yield* FailureRaceWorkflow.execute({ id }).pipe(
+        Effect.mapError((e) => `failed with ${e}`),
+      )
+      yield* expectEqual(result, "slow", "result")
+    }),
+
+  // Activity.raceAll replays the first durable activity
+  "durable-race": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* DurableRaceWorkflow.execute({ id }, { discard: true })
+      const token = yield* waitFlag(id, "durable-race-token")
+      yield* DurableDeferred.done(DurableRaceGate, {
+        token: DurableDeferred.Token.make(token),
+        exit: Exit.void,
+      })
+      yield* expectComplete(
+        yield* pollUntil(DurableRaceWorkflow, executionId, "Complete"),
+        "Activity3",
+      )
+    }),
+
+  // DurableDeferred.raceAll lets a deferred win while another branch is active
+  "mixed-race": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* MixedRaceWorkflow.execute({ id }, { discard: true })
+      yield* Effect.sleep("2 seconds")
+      yield* succeedGate(MixedRaceGate, MixedRaceWorkflow, executionId, "signal")
+      yield* expectComplete(yield* pollUntil(MixedRaceWorkflow, executionId, "Complete"), "signal")
+    }),
+
+  // DurableDeferred.raceAll lets an active branch win while the deferred stays pending
+  "mixed-race-activity": (id: string) =>
+    Effect.gen(function* () {
+      yield* expectEqual(yield* MixedRaceWorkflow.execute({ id }), "activity", "result")
+    }),
+
+  // DurableDeferred.raceAll replays the run when a losing deferred completes late. The cluster
+  // engine re-runs the tail after the late completion preempts it (2 runs); Golem's run is not
+  // preempted, so the tail runs once.
+  "losing-deferred": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* LosingDeferredWorkflow.execute({ id }, { discard: true })
+      yield* waitFlag(id, "losing-deferred-tail-runs")
+      yield* succeedGate(LosingDeferredGate, LosingDeferredWorkflow, executionId, "signal")
+      yield* expectComplete(
+        yield* pollUntil(LosingDeferredWorkflow, executionId, "Complete"),
+        "activity:tail",
+      )
+      yield* expectEqual(yield* flagsOf(id).get("losing-deferred-tail-runs"), "1", "tail runs")
+    }),
+
+  // DurableDeferred.raceAll wakes the active run by replaying it
+  "in-place-wake": (id: string) => gateScenario(InPlaceWakeWorkflow, InPlaceWakeGate, id, "signal"),
+  // DurableDeferred.raceAll wakes a branch wrapped in DurableDeferred.into
+  "into-wrap": (id: string) => gateScenario(IntoWrapWorkflow, IntoWrapGate, id, "signal"),
+  // DurableDeferred.raceAll runs a branch's transformations on a deferred wake
+  "mapped-gate": (id: string) => gateScenario(MappedGateWorkflow, MappedGate, id, "signal!"),
+  // DurableDeferred.raceAll wakes a branch that ran an activity before its await
+  "pre-gate": (id: string) => gateScenario(PreGateWorkflow, PreGate, id, "act:signal"),
+
+  // DurableDeferred.raceAll does not preempt for deferreds awaited inside activity bodies. On the
+  // cluster engine the clock inside the activity suspends that branch, so the 30-second branch
+  // wins. On Golem an activity blocks on its clock, so the 5-second clock wins.
+  "clock-capture": (id: string) =>
+    Effect.gen(function* () {
+      yield* expectEqual(yield* ClockCaptureWorkflow.execute({ id }), "clock", "result")
+    }),
+
+  // DurableDeferred.raceAll lets a bare durable clock branch win while another branch is active
+  "bare-clock": (id: string) =>
+    Effect.gen(function* () {
+      yield* expectEqual(yield* BareClockWorkflow.execute({ id }), "clock", "result")
+    }),
+
+  // DurableDeferred.raceAll re-runs a multi-await branch once per completion. The cluster engine
+  // replays the branch for each completion; on Golem the branch runs once.
+  "two-step": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* TwoStepWorkflow.execute({ id }, { discard: true })
+      yield* waitFlag(id, "two-step-branch-runs")
+      yield* succeedGate(TwoStepGateA, TwoStepWorkflow, executionId, "a")
+      yield* Effect.sleep("2 seconds")
+      yield* succeedGate(TwoStepGateB, TwoStepWorkflow, executionId, "b")
+      yield* expectComplete(yield* pollUntil(TwoStepWorkflow, executionId, "Complete"), "a:b")
+      yield* expectEqual(yield* flagsOf(id).get("two-step-branch-runs"), "1", "branch runs")
+    }),
+
+  // DurableDeferred.raceAll delivers a completion that lands while a suspension commits
+  "slow-unwind": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* SlowUnwindWorkflow.execute({ id }, { discard: true })
+      yield* Effect.sleep("2 seconds")
+      yield* succeedGate(SlowUnwindGateB, SlowUnwindWorkflow, executionId, "signal-b")
+      yield* expectComplete(
+        yield* pollUntil(SlowUnwindWorkflow, executionId, "Complete"),
+        "signal-b",
+      )
+      yield* expectEqual(yield* flagsOf(id).get("slow-unwind-runs"), "1", "runs")
+    }),
+
+  // DurableDeferred.raceAll suspends when every branch is pending and resumes with the winner
+  "two-gates": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* TwoGateWorkflow.execute({ id }, { discard: true })
+      yield* Effect.sleep("2 seconds")
+      yield* succeedGate(TwoGateB, TwoGateWorkflow, executionId, "signal-b")
+      yield* expectComplete(yield* pollUntil(TwoGateWorkflow, executionId, "Complete"), "signal-b")
+    }),
+
+  // nested workflows
+  nested: (id: string) =>
+    Effect.gen(function* () {
+      const flags = flagsOf(id)
+      const executionId = yield* ParentWorkflow.execute({ id }, { discard: true })
+      const token = yield* waitFlag(id, "child-token")
+      yield* expectEqual(yield* flags.get("parent-end"), null, "parent-end before completion")
+      yield* expectEqual(yield* flags.get("child-end"), null, "child-end before completion")
+      yield* DurableDeferred.done(ChildDeferred, {
+        token: DurableDeferred.Token.make(token),
+        exit: Exit.void,
+      })
+      yield* expectComplete(yield* pollUntil(ParentWorkflow, executionId, "Complete"), undefined)
+      yield* expectEqual(yield* flags.get("parent-end"), "true", "parent-end")
+      yield* expectEqual(yield* flags.get("child-end"), "true", "child-end")
+    }),
+
+  // parallel child workflows inside an activity
+  "parallel-activity": (id: string) =>
+    Effect.gen(function* () {
+      const result = yield* ParallelParentWorkflow.execute({
+        id,
+        childCount: 3,
+        concurrency: 3,
+        sleep: 2000,
+      })
+      yield* expectEqual(result, ["done-0", "done-1", "done-2"], "result")
+      const flags = flagsOf(id)
+      yield* expectEqual(yield* flags.get("parallel-activity-runs"), "1", "activity runs")
+      yield* expectEqual(yield* flags.get("parallel-activity-releases"), "1", "activity releases")
+    }),
+
+  // bounded child concurrency progresses
+  "parallel-bounded": (id: string) =>
+    Effect.gen(function* () {
+      const result = yield* ParallelParentWorkflow.execute({
+        id,
+        childCount: 5,
+        concurrency: 2,
+        sleep: 2000,
+      })
+      yield* expectEqual(result, ["done-0", "done-1", "done-2", "done-3", "done-4"], "result")
+    }),
+
+  // parallel child workflows in the workflow body
+  "parallel-direct": (id: string) =>
+    Effect.gen(function* () {
+      const result = yield* ParallelDirectWorkflow.execute({ id, childCount: 3 })
+      yield* expectEqual(result, ["done-0", "done-1", "done-2"], "result")
+      const flags = flagsOf(id)
+      for (const index of [0, 1, 2])
+        yield* expectEqual(
+          yield* flags.get(`parallel-child-start-${index}`),
+          "true",
+          `child ${index}`,
+        )
+    }),
+
+  // resumes when children complete during activity cleanup
+  "cleanup-children": (id: string) =>
+    Effect.gen(function* () {
+      yield* expectEqual(yield* CleanupParent.execute({ id }), [0, 1], "result")
+    }),
+
+  // SuspendOnFailure. An interrupt runs the suspended execution again, as in Effect's engines,
+  // and the run suspends again because `Workflow.intoResult` applies SuspendOnFailure to the
+  // repeated activity failure.
+  "suspend-on-failure": (id: string) =>
+    Effect.gen(function* () {
+      const flags = flagsOf(id)
+      const executionId = yield* SuspendOnFailureWorkflow.execute({ id }, { discard: true })
+      yield* pollUntil(SuspendOnFailureWorkflow, executionId, "Suspended")
+      yield* expectEqual(yield* flags.get("suspended"), "true", "suspended")
+      const cause = yield* flags.get("cause")
+      yield* check(cause?.includes("boom") === true, `cause must include boom: ${cause}`)
+      yield* expectEqual(yield* flags.get("runs"), "1", "runs before the interrupt")
+      yield* SuspendOnFailureWorkflow.interrupt(executionId)
+      for (let i = 0; i < 60 && (yield* flags.get("runs")) !== "2"; i++)
+        yield* Effect.sleep("500 millis")
+      yield* expectEqual(yield* flags.get("runs"), "2", "runs after the interrupt")
+      yield* pollUntil(SuspendOnFailureWorkflow, executionId, "Suspended")
+    }),
+
+  // catchCause activity
+  "catch-cause": (id: string) =>
+    Effect.gen(function* () {
+      yield* CatchWorkflow.execute({ id })
+      yield* expectEqual(yield* flagsOf(id).get("catch"), "true", "catch")
+    }),
+
+  // can serialize workflow defects
+  "error-defect": (id: string) =>
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(ErrorDefectWorkflow.execute({ id }))
+      yield* check(Exit.isFailure(exit), "the workflow must fail")
+      if (Exit.isFailure(exit)) {
+        const defect = Cause.findDefect(exit.cause)
+        yield* check(
+          Result.isSuccess(defect) && defect.success instanceof Error,
+          "defect must be an Error",
+        )
+        if (Result.isSuccess(defect))
+          yield* expectEqual(
+            (defect.success as Error).message,
+            "Batch request error: Request timed out",
+            "defect message",
+          )
+      }
+    }),
+
+  // layer executes and polls workflows
+  "execute-poll": (id: string) =>
+    Effect.gen(function* () {
+      const value = Number(id.replace(/\D/g, "").slice(0, 9) || "1")
+      const executionId = yield* IncrementWorkflow.execute({ value }, { discard: true })
+      yield* expectEqual(yield* IncrementWorkflow.execute({ value }), value + 1, "result")
+      yield* expectComplete(yield* pollUntil(IncrementWorkflow, executionId, "Complete"), value + 1)
+    }),
+
+  // discard returns the deterministic execution ID
+  "discard-id": (id: string) =>
+    Effect.gen(function* () {
+      const value = Number(id.replace(/\D/g, "").slice(0, 9) || "1") + 1
+      const executionId = yield* IncrementWorkflow.executionId({ value })
+      const discarded = yield* IncrementWorkflow.execute({ value }, { discard: true })
+      yield* expectEqual(discarded, executionId, "execution ID")
+    }),
+
+  // supports class extension
+  "class-extension": (id: string) =>
+    Effect.gen(function* () {
+      const value = Number(id.replace(/\D/g, "").slice(0, 9) || "1")
+      yield* expectEqual(yield* ClassWorkflow.execute({ value }), value + 1, "result")
+    }),
+
+  // wakes an active workflow when a durable deferred completes
+  "memory-deferred-race": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* DeferredRaceWorkflow.execute({ id }, { discard: true })
+      yield* Effect.sleep("2 seconds")
+      yield* succeedGate(DeferredRaceGate, DeferredRaceWorkflow, executionId, "signal")
+      yield* expectComplete(
+        yield* pollUntil(DeferredRaceWorkflow, executionId, "Complete"),
+        "signal",
+      )
+    }),
+
+  // hides deposited interrupts from body finalizers
+  "interrupt-body-finalizer": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* InterruptBodyFinalizer.execute({ id }, { discard: true })
+      yield* Effect.sleep("2 seconds")
+      yield* InterruptBodyFinalizer.interrupt(executionId)
+      yield* expectInterrupted(yield* pollUntil(InterruptBodyFinalizer, executionId, "Complete"))
+      yield* expectEqual(yield* flagsOf(id).get("observed"), "false", "body finalizer interrupted")
+    }),
+
+  // exposes deposited interrupts to workflow finalizers
+  "interrupt-workflow-finalizer": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* InterruptWorkflowFinalizer.execute({ id }, { discard: true })
+      yield* Effect.sleep("2 seconds")
+      yield* InterruptWorkflowFinalizer.interrupt(executionId)
+      yield* expectInterrupted(
+        yield* pollUntil(InterruptWorkflowFinalizer, executionId, "Complete"),
+      )
+      yield* expectEqual(
+        yield* flagsOf(id).get("observed"),
+        "true",
+        "workflow finalizer interrupted",
+      )
+    }),
+
+  // Golem: starts three concurrent activities and returns once all of them run, so that the
+  // harness can crash the runner in the middle of them.
+  "fan-out-start": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* FanOutWorkflow.execute({ id }, { discard: true })
+      for (const index of [0, 1, 2]) yield* waitFlag(id, `start-${index}`)
+      return executionId
+    }),
+
+  // Golem: after the crash, the run completes and each activity's side effects happened once.
+  "fan-out-check": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* FanOutWorkflow.executionId({ id })
+      yield* expectComplete(yield* pollUntil(FanOutWorkflow, executionId, "Complete"), [0, 10, 20])
+      const flags = flagsOf(id)
+      for (const index of [0, 1, 2]) {
+        yield* expectEqual(yield* flags.get(`start-${index}`), "1", `start-${index}`)
+        yield* expectEqual(yield* flags.get(`end-${index}`), "1", `end-${index}`)
+      }
+    }),
+
+  // processes queued items and resumes the workflow
+  "queue-success": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* SuccessQueueWorkflow.execute({ id, value: 41 }, { discard: true })
+      yield* expectComplete(yield* pollUntil(SuccessQueueWorkflow, executionId, "Complete"), 42)
+    }),
+
+  // propagates worker failures to the workflow
+  "queue-failure": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* FailureQueueWorkflow.execute({ id }, { discard: true })
+      const result = yield* pollUntil(FailureQueueWorkflow, executionId, "Complete")
+      const failure =
+        result._tag === "Complete" && Exit.isFailure(result.exit)
+          ? result.exit.cause.reasons.find(Cause.isFailReason)
+          : undefined
+      yield* expectEqual(failure?.error, "boom", "worker failure")
+    }),
+
+  // preserves interruptUnsafe when the deferred completes afterwards
+  "interrupt-unsafe": (id: string) =>
+    Effect.gen(function* () {
+      const engine = yield* WorkflowEngine.WorkflowEngine
+      const executionId = yield* InterruptUnsafeWorkflow.execute({ id }, { discard: true })
+      yield* Effect.sleep("2 seconds")
+      yield* engine.interruptUnsafe(InterruptUnsafeWorkflow, executionId)
+      yield* DurableDeferred.succeed(InterruptGate, {
+        token: DurableDeferred.tokenFromExecutionId(InterruptGate, {
+          workflow: InterruptUnsafeWorkflow,
+          executionId,
+        }),
+        value: void 0,
+      })
+      yield* expectInterrupted(yield* pollUntil(InterruptUnsafeWorkflow, executionId, "Complete"))
+    }),
+}
+
+defineAgent({
+  name: "ConformanceDriver",
+  description: "Runs Effect workflow conformance scenarios",
+  mode: "durable",
+  id: { name: Schema.String },
+  methods: {
+    scenarios: method({ input: {}, success: Schema.Array(Schema.String) }),
+    run: method({ input: { scenario: Schema.String, id: Schema.String }, success: Schema.String }),
+  },
+}).implement({
+  init: () => Effect.void,
+  methods: () => ({
+    scenarios: () =>
+      Effect.succeed(Object.keys(scenarios).filter((name) => !name.startsWith("fan-out-"))),
+    run: ({ scenario, id }) => {
+      const body = (scenarios as Record<string, (typeof scenarios)[keyof typeof scenarios]>)[
+        scenario
+      ]
+      if (!body) return Effect.succeed(`unknown scenario ${scenario}`)
+      return body(id).pipe(
+        Effect.map((value) => (typeof value === "string" ? `ok:${value}` : "ok")),
+        Effect.catchCause((cause) => Effect.succeed(`fail: ${Cause.pretty(cause)}`)),
+        Effect.provide(GolemWorkflow.layer),
+      )
+    },
+  }),
+})
