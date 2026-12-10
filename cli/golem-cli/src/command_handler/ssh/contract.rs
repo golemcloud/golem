@@ -806,28 +806,66 @@ pub fn tools_listing(tools: &[(String, String)]) -> String {
     listing
 }
 
-/// Dims one chunk of a command's stderr at the prompt so it reads apart from stdout. A chunk
-/// that carries its own styling is left alone.
-pub fn dimmed(chunk: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if chunk.is_empty() || chunk.contains(&0x1b) {
-        return std::borrow::Cow::Borrowed(chunk);
+/// Dims a command's stderr at the prompt so it reads apart from stdout. The dim spans stderr's
+/// chunks and ends only where stdout output comes next or the command ends, so nothing is put
+/// inside a character or an escape sequence that a chunk boundary splits. Once stderr carries its
+/// own escape codes, it is left alone for the rest of the command.
+#[derive(Debug, Default)]
+pub struct Dimming {
+    /// Whether the dim code is in effect.
+    on: bool,
+    /// Whether stderr carried its own escape codes.
+    styled: bool,
+}
+
+impl Dimming {
+    const DIM: &[u8] = b"\x1b[2m";
+    const RESET: &[u8] = b"\x1b[0m";
+
+    /// The bytes to write to stderr for one chunk of it.
+    pub fn stderr<'c>(&mut self, chunk: &'c [u8]) -> std::borrow::Cow<'c, [u8]> {
+        use std::borrow::Cow;
+        if chunk.is_empty() || self.styled {
+            return Cow::Borrowed(chunk);
+        }
+        match chunk.iter().position(|&byte| byte == 0x1b) {
+            // The first escape byte starts the command's own styling. Every byte before it was
+            // seen without one, so no escape sequence is open there, and a character never
+            // continues past an escape byte: the reset goes right before it.
+            Some(at) => {
+                self.styled = true;
+                if !std::mem::take(&mut self.on) {
+                    return Cow::Borrowed(chunk);
+                }
+                Cow::Owned([&chunk[..at], Self::RESET, &chunk[at..]].concat())
+            }
+            None if self.on => Cow::Borrowed(chunk),
+            None => {
+                self.on = true;
+                Cow::Owned([Self::DIM, chunk].concat())
+            }
+        }
     }
-    let (body, newline): (&[u8], &[u8]) = match chunk.strip_suffix(b"\n") {
-        Some(body) => (body, b"\n"),
-        None => (chunk, b""),
-    };
-    std::borrow::Cow::Owned([b"\x1b[2m", body, b"\x1b[0m", newline].concat())
+
+    /// The bytes to write to stderr before stdout output, and at the end of the command.
+    pub fn end(&mut self) -> &'static [u8] {
+        if std::mem::take(&mut self.on) {
+            Self::RESET
+        } else {
+            b""
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BashResult, CallFailure, CancelOutcome, Gathered, INTERRUPTED_EXIT, InputMode,
+        BashResult, CallFailure, CancelOutcome, Dimming, Gathered, INTERRUPTED_EXIT, InputMode,
         LocalCommand, NOT_RUN_EXIT, Outcome, PromptPart, banner, check_run_contract,
         classify_cancel, classify_invoke_error, classify_live_error, decode_live_result,
-        decode_result, decorated, dimmed, ended, exit_code, failed_agent_notice, global_args,
-        help_text, input_mode, interrupted_message, local_command, lookup_command, prompt,
-        run_argv, run_can_be_stopped, runs_nothing, sandboxed_agent_notice, strip_cursor_reports,
+        decode_result, decorated, ended, exit_code, failed_agent_notice, global_args, help_text,
+        input_mode, interrupted_message, local_command, lookup_command, prompt, run_argv,
+        run_can_be_stopped, runs_nothing, sandboxed_agent_notice, strip_cursor_reports,
         tools_listing,
     };
     use crate::context::GlobalEnvironmentSelector;
@@ -1836,13 +1874,70 @@ mod tests {
         );
     }
 
+    /// What the screen gets for `pieces`: `true` for a chunk of stderr, `false` for stdout, with
+    /// stdout written as it is.
+    fn dimmed(pieces: &[(bool, &[u8])]) -> Vec<u8> {
+        let mut dimming = Dimming::default();
+        let mut screen = Vec::new();
+        for (stderr, chunk) in pieces {
+            if *stderr {
+                screen.extend_from_slice(&dimming.stderr(chunk));
+            } else {
+                screen.extend_from_slice(dimming.end());
+                screen.extend_from_slice(chunk);
+            }
+        }
+        screen.extend_from_slice(dimming.end());
+        screen
+    }
+
     #[test]
-    fn stderr_is_dimmed_unless_it_is_already_styled() {
-        assert_eq!(&*dimmed(b""), b"");
-        assert_eq!(&*dimmed(b"warn\n"), b"\x1b[2mwarn\x1b[0m\n");
-        assert_eq!(&*dimmed(b"a\nb"), b"\x1b[2ma\nb\x1b[0m");
-        assert_eq!(&*dimmed(b"\x1b[31mred\x1b[0m\n"), b"\x1b[31mred\x1b[0m\n");
+    fn stderr_is_dimmed_as_one_run_that_ends_at_stdout_and_at_the_end() {
+        assert_eq!(dimmed(&[]), b"");
+        assert_eq!(dimmed(&[(true, b"")]), b"");
+        assert_eq!(dimmed(&[(true, b"warn\n")]), b"\x1b[2mwarn\n\x1b[0m");
+        assert_eq!(
+            dimmed(&[
+                (true, b"a\n"),
+                (true, b"b\n"),
+                (false, b"out\n"),
+                (true, b"c\n")
+            ]),
+            b"\x1b[2ma\nb\n\x1b[0mout\n\x1b[2mc\n\x1b[0m"
+        );
         // Bytes that are not UTF-8 pass through inside the dim.
-        assert_eq!(&*dimmed(b"\xff\n"), b"\x1b[2m\xff\x1b[0m\n");
+        assert_eq!(dimmed(&[(true, b"\xff\n")]), b"\x1b[2m\xff\n\x1b[0m");
+    }
+
+    #[test]
+    fn a_character_split_over_two_chunks_of_stderr_stays_whole() {
+        // "é" is 0xC3 0xA9.
+        assert_eq!(
+            dimmed(&[(true, b"caf\xc3"), (true, b"\xa9\n")]),
+            b"\x1b[2mcaf\xc3\xa9\n\x1b[0m"
+        );
+    }
+
+    #[test]
+    fn stderr_with_its_own_escape_codes_is_left_alone_from_its_first_escape_byte() {
+        assert_eq!(
+            dimmed(&[(true, b"\x1b[31mred\x1b[0m\n")]),
+            b"\x1b[31mred\x1b[0m\n"
+        );
+        // An escape sequence split over two chunks gets nothing inside it.
+        assert_eq!(
+            dimmed(&[
+                (true, b"warn "),
+                (true, b"\x1b[3"),
+                (true, b"1mred\n"),
+                (true, b"x\n")
+            ]),
+            b"\x1b[2mwarn \x1b[0m\x1b[31mred\nx\n"
+        );
+        // The reset goes right before the first escape byte of a chunk.
+        assert_eq!(
+            dimmed(&[(true, b"a\n"), (true, b"b\x1b[1mc\n")]),
+            b"\x1b[2ma\nb\x1b[0m\x1b[1mc\n"
+        );
     }
 }

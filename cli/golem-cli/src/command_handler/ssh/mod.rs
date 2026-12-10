@@ -36,12 +36,12 @@ mod syntax;
 use self::completion::{Completions, Fetch};
 pub(crate) use self::contract::NOT_RUN_EXIT;
 use self::contract::{
-    BashResult, CallFailure, CancelOutcome, Gathered, INTERRUPTED_EXIT, InputMode, LocalCommand,
-    Outcome, PromptPart, banner, check_run_contract, classify_cancel, classify_live_error,
-    decode_live_result, decode_result, decorated, dimmed, ended, exit_code, failed_agent_notice,
-    global_args, help_text, input_mode, interrupted_message, local_command, lookup_command, prompt,
-    run_argv, run_can_be_stopped, runs_nothing, sandboxed_agent_notice, strip_cursor_reports,
-    time_limit, tools_listing,
+    BashResult, CallFailure, CancelOutcome, Dimming, Gathered, INTERRUPTED_EXIT, InputMode,
+    LocalCommand, Outcome, PromptPart, banner, check_run_contract, classify_cancel,
+    classify_live_error, decode_live_result, decode_result, decorated, ended, exit_code,
+    failed_agent_notice, global_args, help_text, input_mode, interrupted_message, local_command,
+    lookup_command, prompt, run_argv, run_can_be_stopped, runs_nothing, sandboxed_agent_notice,
+    strip_cursor_reports, time_limit, tools_listing,
 };
 use self::editor::{PLAIN_CONTINUATION, SshPrompt};
 use self::history::{SessionHistory, history_file};
@@ -69,8 +69,8 @@ use golem_common::schema::tool::Tool;
 use golem_schema::tool::argv::{self, ParsedToolArguments};
 use reedline::{Color, Reedline, Signal};
 use std::io::{IsTerminal, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
@@ -1265,104 +1265,153 @@ fn error_response(error: &anyhow::Error) -> Option<(u16, String, Vec<String>)> {
 /// Where a command's output goes while it runs: the process's stdout and stderr, unchanged
 /// unless `dim_stderr` marks stderr at an interactive prompt. The first byte erases the running
 /// line, so that nothing is drawn over the output.
+///
+/// A thread of its own writes the output, so a screen or pipe that does not read never holds the
+/// task that also waits for Ctrl+C. A write of the command waits only while [`SHOWN_QUEUE`]
+/// pieces wait for that thread.
 struct Shown<'a> {
     ticker: Option<&'a Ticker>,
-    dim_stderr: bool,
-    /// The last byte written, on either stream.
-    last: Mutex<Option<u8>>,
-    /// The first write that failed. The rest of the output is dropped.
-    lost: Mutex<Option<std::io::Error>>,
-    /// The reader of the output has gone, as with `| head`: the rest is dropped unreported.
-    closed: AtomicBool,
+    pieces: tokio::sync::mpsc::Sender<Piece>,
+    writer: std::thread::JoinHandle<(Option<u8>, Option<std::io::Error>)>,
+}
+
+/// How many pieces of a command's output may wait for the screen before the command's next
+/// write waits.
+const SHOWN_QUEUE: usize = 16;
+
+/// One chunk of a command's output, on its way to the screen.
+enum Piece {
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
 }
 
 impl<'a> Shown<'a> {
     fn new(ticker: Option<&'a Ticker>, dim_stderr: bool) -> Self {
+        Self::writing_to(ticker, dim_stderr, std::io::stdout(), std::io::stderr())
+    }
+
+    fn writing_to(
+        ticker: Option<&'a Ticker>,
+        dim_stderr: bool,
+        stdout: impl Write + Send + 'static,
+        stderr: impl Write + Send + 'static,
+    ) -> Self {
+        let (pieces, received) = tokio::sync::mpsc::channel(SHOWN_QUEUE);
+        let writer = std::thread::spawn(move || show(received, dim_stderr, stdout, stderr));
         Self {
             ticker,
-            dim_stderr,
-            last: Mutex::new(None),
-            lost: Mutex::new(None),
-            closed: AtomicBool::new(false),
+            pieces,
+            writer,
         }
     }
 
-    fn stdout(&self) -> ShownStream<'_, 'a> {
+    fn stdout(&self) -> ShownStream<'a> {
+        self.stream(false)
+    }
+
+    fn stderr(&self) -> ShownStream<'a> {
+        self.stream(true)
+    }
+
+    fn stream(&self, stderr: bool) -> ShownStream<'a> {
         ShownStream {
-            shown: self,
-            stderr: false,
+            ticker: self.ticker,
+            stderr,
+            pieces: tokio_util::sync::PollSender::new(self.pieces.clone()),
         }
     }
 
-    fn stderr(&self) -> ShownStream<'_, 'a> {
-        ShownStream {
-            shown: self,
-            stderr: true,
-        }
-    }
-
-    /// The last byte written, and the error that lost output, if one did.
+    /// Waits until the output is on the screen. Returns the last byte written, and the error
+    /// that lost output, if one did.
     fn end(self) -> (Option<u8>, Option<std::io::Error>) {
-        (
-            self.last
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner),
-            self.lost
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
+        drop(self.pieces);
+        self.writer
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
+}
 
-    fn write(&self, stderr: bool, chunk: &[u8]) {
-        if chunk.is_empty() || self.closed.load(Ordering::Relaxed) {
-            return;
+/// Writes each piece as it comes. Returns the last byte written, on either stream, and the first
+/// write that failed; the rest of the output is then dropped. A reader that has gone, as with
+/// `| head`, drops the rest unreported.
+fn show(
+    mut pieces: tokio::sync::mpsc::Receiver<Piece>,
+    dim_stderr: bool,
+    mut stdout: impl Write,
+    mut stderr: impl Write,
+) -> (Option<u8>, Option<std::io::Error>) {
+    fn write_to(out: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
         }
-        if let Some(ticker) = self.ticker {
-            ticker.finish();
+        out.write_all(bytes).and_then(|()| out.flush())
+    }
+    let mut dimming = Dimming::default();
+    let mut last = None;
+    let mut lost = None;
+    let mut closed = false;
+    while let Some(piece) = pieces.blocking_recv() {
+        if closed || lost.is_some() {
+            continue;
         }
-        let mut lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
-        if lost.is_some() {
-            return;
-        }
-        let written = if stderr {
-            let text = if self.dim_stderr {
-                dimmed(chunk)
-            } else {
-                chunk.into()
-            };
-            let mut stderr = std::io::stderr().lock();
-            stderr.write_all(&text).and_then(|()| stderr.flush())
-        } else {
-            let mut stdout = std::io::stdout().lock();
-            stdout.write_all(chunk).and_then(|()| stdout.flush())
+        let (written, chunk) = match &piece {
+            Piece::Stdout(chunk) => (
+                write_to(&mut stderr, dimming.end()).and_then(|()| write_to(&mut stdout, chunk)),
+                chunk,
+            ),
+            Piece::Stderr(chunk) => {
+                let text = if dim_stderr {
+                    dimming.stderr(chunk)
+                } else {
+                    chunk.into()
+                };
+                (write_to(&mut stderr, &text), chunk)
+            }
         };
         match written {
-            Ok(()) => {
-                *self.last.lock().unwrap_or_else(PoisonError::into_inner) = chunk.last().copied();
-            }
+            Ok(()) => last = chunk.last().copied().or(last),
             Err(error) if is_closed_pipe(&error) => {
-                self.closed.store(true, Ordering::Relaxed);
+                closed = true;
                 end_for_closed_output();
             }
-            Err(error) => *lost = Some(error),
+            Err(error) => lost = Some(error),
         }
     }
+    if !closed && lost.is_none() {
+        let _ = write_to(&mut stderr, dimming.end());
+    }
+    (last, lost)
 }
 
 /// One stream of [`Shown`]. A write never fails: a failure is kept for the end of the command,
 /// so that the command still runs to its result.
-struct ShownStream<'s, 'a> {
-    shown: &'s Shown<'a>,
+struct ShownStream<'a> {
+    ticker: Option<&'a Ticker>,
     stderr: bool,
+    pieces: tokio_util::sync::PollSender<Piece>,
 }
 
-impl tokio::io::AsyncWrite for ShownStream<'_, '_> {
+impl tokio::io::AsyncWrite for ShownStream<'_> {
     fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        _: &mut std::task::Context<'_>,
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
         chunk: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        self.shown.write(self.stderr, chunk);
+        if chunk.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        // A full queue waits here, so that the task goes on polling the stop.
+        if std::task::ready!(self.pieces.poll_reserve(cx)).is_ok() {
+            if let Some(ticker) = self.ticker {
+                ticker.finish();
+            }
+            let piece = if self.stderr {
+                Piece::Stderr(chunk.to_vec())
+            } else {
+                Piece::Stdout(chunk.to_vec())
+            };
+            let _ = self.pieces.send_item(piece);
+        }
         std::task::Poll::Ready(Ok(chunk.len()))
     }
 
@@ -1635,12 +1684,73 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::contract::{BashResult, CallFailure};
-    use super::{Readiness, Submission, live_submission, readiness, within};
+    use super::{Readiness, SHOWN_QUEUE, Shown, Submission, live_submission, readiness, within};
     use crate::command::{GolemCliCommand, GolemCliSubcommand};
     use clap::Parser;
     use std::cell::Cell;
     use std::time::Duration;
     use test_r::test;
+
+    /// A screen that does not read: its first write waits until `open` gets a message.
+    struct Blocked {
+        open: std::sync::mpsc::Receiver<()>,
+        opened: bool,
+        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl std::io::Write for Blocked {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if !self.opened {
+                let _ = self.open.recv();
+                self.opened = true;
+            }
+            self.written.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A screen that does not read makes the command's writes wait once the queue is full,
+    /// instead of blocking the task that also waits for Ctrl+C. Once the screen reads again,
+    /// all of the output reaches it, in order.
+    #[test]
+    fn a_blocked_screen_makes_a_write_wait_instead_of_blocking_the_task() {
+        use tokio::io::AsyncWrite;
+        let (open, opened) = std::sync::mpsc::channel();
+        let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let screen = Blocked {
+            open: opened,
+            opened: false,
+            written: written.clone(),
+        };
+        let shown = Shown::writing_to(None, false, screen, std::io::sink());
+        let mut stdout = shown.stdout();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut accepted = 0u8;
+        let waited = loop {
+            match std::pin::Pin::new(&mut stdout).poll_write(&mut cx, &[accepted]) {
+                std::task::Poll::Pending => break true,
+                std::task::Poll::Ready(result) => assert_eq!(result.unwrap(), 1),
+            }
+            accepted += 1;
+            if usize::from(accepted) > 2 * SHOWN_QUEUE {
+                break false;
+            }
+        };
+        assert!(waited, "a write never waited for the blocked screen");
+        assert!(
+            usize::from(accepted) <= SHOWN_QUEUE + 1,
+            "{accepted} writes were accepted"
+        );
+        drop(stdout);
+        open.send(()).unwrap();
+        let (last, lost) = shown.end();
+        assert!(lost.is_none());
+        assert_eq!(last, Some(accepted - 1));
+        assert_eq!(*written.lock().unwrap(), (0..accepted).collect::<Vec<_>>());
+    }
 
     #[test]
     fn a_call_that_does_not_answer_in_time_is_given_up() {
