@@ -9529,7 +9529,10 @@ async fn public_oplog_pages_report_a_gap_and_an_unavailable_archive_as_runtime_e
         (gapped.service.clone(), "missing oplog entries"),
         (Arc::new(unavailable), "archive outage"),
     ];
-    let read = |service| {
+    let read = async |service: Arc<dyn OplogService>| {
+        let last_index = service
+            .get_last_index(&gapped.owned_agent_id, AgentMode::Durable)
+            .await?;
         get_public_oplog_page(
             Arc::new(UnusedComponentService),
             service,
@@ -9547,7 +9550,9 @@ async fn public_oplog_pages_report_a_gap_and_an_unavailable_archive_as_runtime_e
                 max_entry_bytes: usize::MAX,
             },
             ClaimVisibility::Hidden,
+            last_index,
         )
+        .await
     };
     for (service, detail) in cases {
         let error = read(service).await.err().unwrap();

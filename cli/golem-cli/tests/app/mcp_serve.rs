@@ -370,6 +370,7 @@ async fn mcp_serve_offers_one_tool_per_management_command() {
                 "omit_payloads",
                 "query",
                 "show_claims",
+                "to",
             ],
         ),
         (
@@ -1607,9 +1608,8 @@ async fn oplog_indexes(client: &RunningService<RoleClient, ()>, agent: &str) -> 
 #[test]
 #[timeout("10 minutes")]
 async fn mcp_serve_exports_one_bounded_oplog_report() {
-    // Pages of 2 and a scan budget of 10 entries: a range read charges the entries before `from`
-    // and the entries of the range, so a range up to index 10 fits the budget only when every page
-    // spends the same budget.
+    // Five pages of two entries fit one ten-entry budget. The entries before `from` do not
+    // count against it, and continuing with a cursor does not reset it.
     let ctx = counters_context_with(
         &["local", "staging"],
         "",
@@ -1663,7 +1663,7 @@ async fn mcp_serve_exports_one_bounded_oplog_report() {
     );
 
     // A range in the middle: both ends included, nothing outside, over five pages of one budget.
-    let range = json!({"agent_id": agent, "from": 3, "to": 10, "keep_shape": true});
+    let range = json!({"agent_id": agent, "from": 3, "to": 12, "keep_shape": true});
     let result = call(&client, "agent_oplog_export", range.clone()).await;
     let report = structured(&result).clone();
     assert!(
@@ -1676,7 +1676,7 @@ async fn mcp_serve_exports_one_bounded_oplog_report() {
     );
     assert_eq!(report["$type"], "agent.oplog-export");
     assert_eq!(report["header"]["from"], 3);
-    assert_eq!(report["header"]["to"], 10);
+    assert_eq!(report["header"]["to"], 12);
     assert_eq!(report["header"]["filtered"], false);
     assert_eq!(report["header"]["keepShape"], true);
     assert_eq!(
@@ -1686,7 +1686,7 @@ async fn mcp_serve_exports_one_bounded_oplog_report() {
             .iter()
             .map(|entry| entry["index"].as_u64().unwrap())
             .collect::<Vec<_>>(),
-        (3..=10).collect::<Vec<_>>()
+        (3..=12).collect::<Vec<_>>()
     );
     assert!(report["coverage"].is_object());
     let text = report.to_string();
@@ -1706,7 +1706,7 @@ async fn mcp_serve_exports_one_bounded_oplog_report() {
     let refused = call(
         &client,
         "agent_oplog_export",
-        json!({"agent_id": agent, "from": 3, "to": 12}),
+        json!({"agent_id": agent, "from": 3, "to": 13}),
     )
     .await;
     assert_eq!(error_code(&refused), "scan-budget-exceeded", "{refused:?}");

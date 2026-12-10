@@ -60,9 +60,9 @@ use golem_worker_executor::storage::scheduler::sqlite::SqliteSchedulerStorage;
 use golem_worker_executor_test_utils::{
     BlobStorageDecorator, BlobStorageInner, LastUniqueId, PrecompiledComponent, TestContext,
     TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies, WrappedBlobStorage,
-    agent_oplog_length, archived_oplog_chunks, scheduler_sqlite_storage_config,
-    sqlite_storage_config, start_with_oplog_config, start_with_overrides,
-    truncate_archived_oplog_chunk,
+    archived_oplog_chunks, scheduler_sqlite_storage_config, sqlite_storage_config,
+    start_with_oplog_config, start_with_overrides, truncate_archived_oplog_chunk,
+    wait_until_archived,
 };
 use pretty_assertions::assert_eq;
 use std::collections::{BTreeMap, HashMap};
@@ -294,29 +294,6 @@ fn assert_fails_with_the_decode_error<T: std::fmt::Debug>(
             && error.contains("invalid data for serialization version 3"),
         "the failure does not name the agent, the archive chunk and the codec version: {error}"
     );
-}
-
-/// Waits until the primary oplog of the agent is empty, so its whole history, `Create` included,
-/// is in the archive.
-async fn wait_until_archived(
-    deps: &WorkerExecutorTestDependencies,
-    context: &TestContext,
-    owned_agent_id: &OwnedAgentId,
-) -> anyhow::Result<()> {
-    poll_until(
-        Duration::from_secs(60),
-        Duration::from_millis(200),
-        format!("the oplog of {owned_agent_id} to be archived"),
-        || async {
-            let length = agent_oplog_length(deps, context, owned_agent_id).await?;
-            Ok(if length > 0 {
-                Err(format!("{length} entries are in the primary oplog"))
-            } else {
-                Ok(())
-            })
-        },
-    )
-    .await
 }
 
 /// Waits until scheduler storage holds no archive action, due or not, leased or not.

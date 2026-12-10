@@ -197,6 +197,11 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         arb_agent_oplog_page_result
     ),
     registry_entry!(
+        "AgentOplogEntriesView",
+        "agent.oplog-entries",
+        arb_agent_oplog_entries_result
+    ),
+    registry_entry!(
         "AgentProcessorToggleResult",
         "agent.processor-toggle",
         arb_agent_processor_toggle_result
@@ -4791,6 +4796,13 @@ fn arb_agent_upsert_result() -> OutputDocumentStrategy {
 
 fn arb_agent_oplog_result() -> OutputDocumentStrategy {
     serialized_output(arb_agent_oplog_entry_view())
+}
+
+fn arb_agent_oplog_entries_result() -> OutputDocumentStrategy {
+    serialized_output(
+        proptest::collection::vec(arb_agent_oplog_entry_view(), 0..3)
+            .prop_map(|entries| crate::model::agent::oplog::AgentOplogEntriesView { entries }),
+    )
 }
 
 fn arb_agent_oplog_page_result() -> OutputDocumentStrategy {

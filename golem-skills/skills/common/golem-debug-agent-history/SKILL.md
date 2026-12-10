@@ -23,8 +23,11 @@ golem agent oplog <AGENT_ID> [OPTIONS]
 
 | Flag | Description |
 |------|-------------|
-| `--from <INDEX>` | Start from a specific oplog entry index. Cannot be combined with `--query` or `--cursor`. The server refuses an index before the retained start of the oplog with `OPLOG_EXPIRED`, which names the index where the oplog starts. |
-| `--query <LUCENE_QUERY>` | Search oplog entries using a Lucene query string. Cannot be combined with `--from`. |
+| `--from <INDEX>` | Start at a specific oplog index. Cannot be combined with `--cursor`. An index below the retained start gives `OPLOG_EXPIRED`, which names the retained start. |
+| `--to <INDEX>` | End the read at a specific oplog entry index, included. An export with `--output` uses the end reported by the first page, capped by `--to`. The CLI refuses a `--to` before `--from`. Cannot be combined with `--html`, `--serve` or `--obfuscate`. |
+| `--query <LUCENE_QUERY>` | Search oplog entries using a Lucene query string. With `--from` and `--to`, the search returns only the matching entries in the range. |
+| `--output <FILE>` | Export the entries to `FILE` in index order using the selected format. With `--format json` and the default records mode, each entry is one compact JSON line. The export follows cursors to the pinned end and writes each entry in full. A failed export leaves `FILE` unchanged. Use `--from`, `--to` and `--query` to select the entries. |
+| `--output-mode <grouped\|records>` | Emit one collection in grouped mode or one record per entry in records mode (the default). Grouped mode holds the entries in memory. This flag does not change the encoding or destination. |
 | `--omit-payloads` | Show the entries that oplog pages omit only by their type, timestamp and size. Oplog pages omit an entry whose encoded form is larger than a server limit (1 MiB by default), for example an entry with a large snapshot, invocation input or host call response. Without this flag the CLI reads each omitted entry in full. |
 | `--serve` | Serve an interactive HTML viewer on a local port and open it in the default browser. The viewer loads the oplog page by page through the API, runs Lucene queries on the server and can follow a running agent, so it works for oplogs of any size. `--from` and `--query` set the initial position and query. Runs until interrupted. |
 | `--port <PORT>` | Port of the served viewer. A free port is chosen when omitted. Requires `--serve`. |
@@ -36,10 +39,10 @@ golem agent oplog <AGENT_ID> [OPTIONS]
 | `--keep-shape` | Requires `--obfuscate`. Show discriminants, presence, and list, map and byte lengths; the values stay tokens. Leaks whether an optional value was present, which case occurred, item counts and payload sizes; map entries are sorted by value, so their order can show which token stands for which value. |
 | `--keep-error-text` | Requires `--obfuscate`. Keep the free text of error messages. Leaks any customer value that the text contains, such as a URL, an input value or a file name. |
 | `--max-entry-bytes <N>` | Requires `--obfuscate`. Read an entry that the oplog page omitted only when its size is at most `N` bytes (default 16777216). A larger entry stays omitted with its size. |
-| `--page` | Read one page of at most 50 entries (the HTTP batch size) and print it as one `agent.oplog-page` document, with a `cursor` when the oplog has entries after the page. A search page can end early at the server's scan budget, so it can have fewer entries, or none, and still have a cursor. Cannot be combined with `--html`, `--serve` or `--obfuscate`. |
-| `--cursor <CURSOR>` | With `--page`: read the page after the one that returned `CURSOR`. Pass the cursor back unchanged, with the same `--query`. The server refuses a cursor of another query, or one past the end of the oplog, with `STALE_CURSOR`. A cursor below the retained start of the oplog gives `OPLOG_EXPIRED`. |
+| `--page` | Read one page of at most 50 entries and print it as one `agent.oplog-page` document. A search or a read with `--to` can stop at the scan budget and return a cursor. That budget includes the scan before `--from` for the component revision, so a page can be empty and still have a cursor. Cannot be combined with `--html`, `--serve` or `--obfuscate`. |
+| `--cursor <CURSOR>` | With `--page`: pass the cursor back unchanged, with the same `--query` and `--to`. A different or missing query gives `STALE_CURSOR`. With the same query, a cursor below the retained start gives `OPLOG_EXPIRED`. A cursor outside the requested range is invalid. A cursor within that range but past the end of the oplog is stale. |
 
-If neither `--from` nor `--query` is provided, the entire retained oplog is streamed, from its retained start. Without `--page`, the CLI follows the cursors to the end of the oplog.
+Without `--from`, the CLI starts at the retained start. Without `--page`, it follows the cursors to the end of the range.
 
 ### Obfuscated export
 
@@ -113,6 +116,18 @@ golem agent oplog <AGENT_ID> --from 100
 Search for specific entries:
 ```shell
 golem agent oplog <AGENT_ID> --query "error"
+```
+
+Search for specific entries in a range:
+```shell
+golem agent oplog <AGENT_ID> --query "error" --from 100 --to 200
+```
+
+Export the complete oplog, or the entries up to index 500, to a JSON Lines file:
+```shell
+golem agent oplog <AGENT_ID> --format json --output oplog.jsonl
+golem agent oplog <AGENT_ID> --to 500 --format json --output oplog.jsonl
+golem agent oplog <AGENT_ID> --format json --output-mode grouped --output oplog.json
 ```
 
 Read a search page by page, passing back the `cursor` of each page until a page has none:

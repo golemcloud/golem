@@ -583,6 +583,11 @@ mod tests {
             start_index,
             Some(ComponentRevision::INITIAL),
             ClaimVisibility::Hidden,
+            super::super::RemoteOplogStart {
+                last_index: start_index,
+                create_revision: ComponentRevision::INITIAL,
+                status: async { panic!("the exact read already has a revision") },
+            },
         )
         .await
         .expect_err("an undecodable entity request must fail the read");

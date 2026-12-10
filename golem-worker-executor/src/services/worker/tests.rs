@@ -848,9 +848,14 @@ async fn remembered_status_baseline_recovers_complete_hash_after_cache_loss() {
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &agent_id);
     let fingerprint = AgentFingerprint::new();
     let namespace = DefaultWorkerService::status_namespace(&owned_agent_id, fingerprint);
+    let switches = vec![
+        (OplogIndex::INITIAL, ComponentRevision::INITIAL),
+        (OplogIndex::from_u64(7), ComponentRevision::new(2).unwrap()),
+    ];
     let status = AgentStatusRecord {
         oplog_idx: OplogIndex::from_u64(10),
         secret_stand_ins: vec![mapping.clone()],
+        component_revision_switches: switches.clone(),
         skipped_regions: DeletedRegions::from_regions([OplogRegion {
             start: OplogIndex::from_u64(3),
             end: OplogIndex::from_u64(5),
@@ -896,6 +901,7 @@ async fn remembered_status_baseline_recovers_complete_hash_after_cache_loss() {
     .unwrap()
     .unwrap();
     assert_eq!(reconstructed.oplog_idx, OplogIndex::from_u64(11));
+    assert_eq!(reconstructed.component_revision_switches, switches);
     assert_eq!(reconstructed.secret_stand_ins, vec![mapping, suffix]);
 }
 
@@ -913,8 +919,13 @@ async fn stale_status_baseline_reconciles_without_mixed_auxiliary_fields() {
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &agent_id);
     let namespace =
         DefaultWorkerService::status_namespace(&owned_agent_id, AgentFingerprint::new());
+    let initial_switch = (OplogIndex::INITIAL, ComponentRevision::INITIAL);
     let persisted = AgentStatusRecord {
         oplog_idx: OplogIndex::from_u64(20),
+        component_revision_switches: vec![
+            initial_switch,
+            (OplogIndex::from_u64(15), ComponentRevision::new(2).unwrap()),
+        ],
         skipped_regions: DeletedRegions::from_regions([OplogRegion {
             start: OplogIndex::from_u64(3),
             end: OplogIndex::from_u64(5),
@@ -923,10 +934,12 @@ async fn stale_status_baseline_reconciles_without_mixed_auxiliary_fields() {
     };
     let remembered = AgentStatusRecord {
         oplog_idx: OplogIndex::from_u64(10),
+        component_revision_switches: vec![initial_switch],
         ..AgentStatusRecord::default()
     };
     let replacement = AgentStatusRecord {
         oplog_idx: OplogIndex::from_u64(30),
+        component_revision_switches: vec![initial_switch],
         ..AgentStatusRecord::default()
     };
 
@@ -1309,6 +1322,19 @@ fn missing_membership_field_is_a_cache_miss() {
         .filter(|(name, _)| name != STATUS_MEMBERSHIP_FIELD)
         .map(|(name, bytes)| (name, Bytes::from(bytes)));
     assert!(reassemble_cached_status(without_membership).is_none());
+}
+
+#[test]
+fn missing_updates_field_is_a_cache_miss() {
+    let mut core = sample_status();
+    let parts = split_status(&mut core);
+    let (sets, _) = compute_status_field_writes(None, &[], &core, &parts).unwrap();
+
+    let without_updates = sets
+        .into_iter()
+        .filter(|(name, _)| name != STATUS_UPDATES_FIELD)
+        .map(|(name, bytes)| (name, Bytes::from(bytes)));
+    assert!(reassemble_cached_status(without_updates).is_none());
 }
 
 #[test]

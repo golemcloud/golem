@@ -19,13 +19,31 @@ use super::{
     WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, check_oplog_cursor_query,
     extract_owned_agent_id, get_public_oplog_entry, get_public_oplog_page,
     get_public_oplog_range_page, golem, min, oplog_page_cursor, oplog_page_start,
-    oplog_range_allowance, search_public_oplog_page,
+    search_public_oplog_remote,
 };
+use crate::model::public_oplog::{RemoteOplogStart, oplog_read_status};
+use crate::services::worker::ResolvedAgentIdentity;
 use golem_common::base_model::caller::ClaimVisibility;
+use golem_common::model::OwnedAgentId;
+use golem_common::model::oplog::OplogRange;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
 {
+    async fn oplog_read_identity(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+    ) -> Result<ResolvedAgentIdentity, WorkerExecutorError> {
+        self.worker_service()
+            .resolve_agent_identity(owned_agent_id)
+            .await?
+            .ok_or_else(|| {
+                WorkerExecutorError::invalid_request(format!(
+                    "agent {owned_agent_id} does not exist"
+                ))
+            })
+    }
+
     /// Limits of an oplog page that this executor returns to a remote caller. They keep the
     /// page below the gRPC message size limit; `GetOplogEntry` returns the omitted entries. A
     /// page of no entries is refused: its cursor would point to where it started, and a caller
@@ -59,19 +77,16 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         let cursor = request.cursor.map(Into::into);
         check_oplog_cursor_query(&owned_agent_id, cursor.as_ref(), None)?;
+        let range = OplogRange::from_indices(
+            request.from_oplog_index.map(|from| from.max(1)),
+            request.to_oplog_index,
+        )
+        .map_err(|error| WorkerExecutorError::invalid_request(error.to_string()))?;
 
         let component_service = self.component_service();
-        let identity = self
-            .worker_service()
-            .resolve_agent_identity(&owned_agent_id)
-            .await?
-            .ok_or_else(|| {
-                WorkerExecutorError::invalid_request(format!(
-                    "agent {owned_agent_id} does not exist"
-                ))
-            })?;
+        let identity = self.oplog_read_identity(&owned_agent_id).await?;
         let agent_mode = identity.agent_mode;
-        let agent_type_name = &identity.create_parameters().agent_type_name;
+        let create = identity.create_parameters();
 
         let limits = self.oplog_query_limits(request.count)?;
         let claims = ClaimVisibility::from_protobuf(request.claims)
@@ -80,26 +95,32 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .oplog_service()
             .retention(&owned_agent_id, agent_mode)
             .await?;
-        if let Some(to) = request.to_oplog_index {
-            let allowance = oplog_range_allowance(
-                request.scan_allowance.map(Into::into),
-                self.services.config().limits.scan_budget,
-            );
+        let last_index = self
+            .oplog_service()
+            .get_last_index(&owned_agent_id, agent_mode)
+            .await?;
+        let read = RemoteOplogStart {
+            last_index,
+            create_revision: create.component_revision,
+            status: oplog_read_status(self, &owned_agent_id, &identity),
+        };
+        if request.to_oplog_index.is_some() {
             let page = get_public_oplog_range_page(
                 component_service,
                 self.oplog_service(),
                 &owned_agent_id,
                 agent_mode,
                 retention,
-                identity.create_parameters().component_id,
-                identity.create_parameters().owner_kind,
-                agent_type_name.as_ref(),
+                create.component_id,
+                create.owner_kind,
+                create.agent_type_name.as_ref(),
                 cursor,
-                request.from_oplog_index.map(OplogIndex::from_u64),
-                OplogIndex::from_u64(to),
+                range,
                 limits,
-                allowance,
+                request.scan_allowance.map(Into::into),
+                self.services.config().limits.scan_budget,
                 claims,
+                read,
             )
             .await?;
             return Ok(GetOplogResponse {
@@ -116,28 +137,22 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 ),
             });
         }
-        let (start, start_component_revision) = oplog_page_start(
-            self.oplog_service(),
-            &owned_agent_id,
-            agent_mode,
-            retention,
-            cursor,
-            request.from_oplog_index.map(OplogIndex::from_u64),
-        )
-        .await?;
+        let (start, start_component_revision) =
+            oplog_page_start(&owned_agent_id, retention, cursor, range, read).await?;
         let chunk = get_public_oplog_page(
             component_service,
             self.oplog_service(),
             &owned_agent_id,
             agent_mode,
             retention,
-            identity.create_parameters().component_id,
-            identity.create_parameters().owner_kind,
-            agent_type_name.as_ref(),
+            create.component_id,
+            create.owner_kind,
+            create.agent_type_name.as_ref(),
             start_component_revision,
             start,
             limits,
             claims,
+            last_index,
         )
         .await?;
 
@@ -172,17 +187,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
 
-        let identity = self
-            .worker_service()
-            .resolve_agent_identity(&owned_agent_id)
-            .await?
-            .ok_or_else(|| {
-                WorkerExecutorError::invalid_request(format!(
-                    "agent {owned_agent_id} does not exist"
-                ))
-            })?;
-        let agent_type_name = &identity.create_parameters().agent_type_name;
-
+        let identity = self.oplog_read_identity(&owned_agent_id).await?;
+        let create = identity.create_parameters();
         let component_revision = request
             .component_revision
             .map(golem_common::model::component::ComponentRevision::try_from)
@@ -197,18 +203,27 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .acquire_owned()
             .await
             .expect("the oplog entry read semaphore is never closed");
+        let last_index = self
+            .oplog_service()
+            .get_last_index(&owned_agent_id, identity.agent_mode)
+            .await?;
         let entry = get_public_oplog_entry(
             self.component_service(),
             self.oplog_service(),
             &owned_agent_id,
             identity.agent_mode,
-            identity.create_parameters().component_id,
-            identity.create_parameters().owner_kind,
-            agent_type_name.as_ref(),
+            create.component_id,
+            create.owner_kind,
+            create.agent_type_name.as_ref(),
             OplogIndex::from_u64(request.oplog_index),
             component_revision,
             ClaimVisibility::from_protobuf(request.claims)
                 .map_err(WorkerExecutorError::invalid_request)?,
+            RemoteOplogStart {
+                last_index,
+                create_revision: create.component_revision,
+                status: oplog_read_status(self, &owned_agent_id, &identity),
+            },
         )
         .await?;
         let entry: golem::worker::OplogEntryWithIndex =
@@ -226,68 +241,54 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         let cursor = request.cursor.map(Into::into);
         check_oplog_cursor_query(&owned_agent_id, cursor.as_ref(), Some(&request.query))?;
+        let range = OplogRange::from_indices(request.from_oplog_index, request.to_oplog_index)
+            .map_err(|error| WorkerExecutorError::invalid_request(error.to_string()))?;
 
         let component_service = self.component_service();
-        let identity = self
-            .worker_service()
-            .resolve_agent_identity(&owned_agent_id)
-            .await?
-            .ok_or_else(|| {
-                WorkerExecutorError::invalid_request(format!(
-                    "agent {owned_agent_id} does not exist"
-                ))
-            })?;
+        let identity = self.oplog_read_identity(&owned_agent_id).await?;
         let agent_mode = identity.agent_mode;
-        let agent_type_name = &identity.create_parameters().agent_type_name;
+        let create = identity.create_parameters();
 
         let limits = self.oplog_query_limits(request.count)?;
         let retention = self
             .oplog_service()
             .retention(&owned_agent_id, agent_mode)
             .await?;
-        let (start, start_component_revision) = oplog_page_start(
-            self.oplog_service(),
-            &owned_agent_id,
-            agent_mode,
-            retention,
-            cursor,
-            None,
-        )
-        .await?;
-        let chunk = search_public_oplog_page(
+        let last_index = self
+            .oplog_service()
+            .get_last_index(&owned_agent_id, agent_mode)
+            .await?;
+        let page = search_public_oplog_remote(
             component_service,
             self.oplog_service(),
             &owned_agent_id,
             agent_mode,
             retention,
-            identity.create_parameters().component_id,
-            identity.create_parameters().owner_kind,
-            agent_type_name.as_ref(),
-            start_component_revision,
-            start,
+            create.component_id,
+            create.owner_kind,
+            create.agent_type_name.as_ref(),
+            cursor,
+            range,
             limits,
             &request.query,
             self.services.config().limits.scan_budget,
             ClaimVisibility::from_protobuf(request.claims)
                 .map_err(WorkerExecutorError::invalid_request)?,
+            RemoteOplogStart {
+                last_index,
+                create_revision: create.component_revision,
+                status: oplog_read_status(self, &owned_agent_id, &identity),
+            },
         )
         .await?;
-
-        let next = oplog_page_cursor(
-            chunk.next_oplog_index,
-            chunk.current_component_revision,
-            chunk.last_index,
-            Some(&request.query),
-        )
-        .map(Into::into);
 
         Ok(SearchOplogResponse {
             result: Some(
                 golem::workerexecutor::v1::search_oplog_response::Result::Success(
                     golem::workerexecutor::v1::SearchOplogSuccessResponse {
-                        entries: chunk.entries,
-                        next,
-                        last_index: chunk.last_index.into(),
+                        entries: page.entries,
+                        next: page.next.map(Into::into),
+                        last_index: page.last_index.into(),
                     },
                 ),
             ),

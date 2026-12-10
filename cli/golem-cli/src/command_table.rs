@@ -557,9 +557,9 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: true,
     },
-    // `--html` writes a host file; the viewer flags serve or open it locally. An obfuscated export
-    // first requests a page at index 1. If the retained start is later, the request expires
-    // before `--from` is used. The export's data pages honor `--from`. It cannot use `--page`.
+    // `--html` and `--output` write a host file; the viewer flags serve or open it locally.
+    // An obfuscated export first requests a page at index 1. If the retained start is later,
+    // the request expires before `--from` is used. Its data pages honor `--from`. It cannot use `--page`.
     // The catalog's `read-agent-oplog` has no resource, so a page, an entry
     // and a search need the same grant.
     CommandRow {
@@ -577,8 +577,11 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
             "keep_shape",
             "keep_error_text",
             "max_entry_bytes",
+            "output",
+            "output_mode",
         ],
         cli_only_output_types: &[
+            "agent.oplog-entries",
             "agent.oplog-export-header",
             "agent.oplog-export-entry",
             "agent.oplog-export-coverage",

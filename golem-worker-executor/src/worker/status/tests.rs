@@ -11423,6 +11423,12 @@ mod update_entry_sequences {
                 );
                 if let Some(split) = split {
                     prop_assert_eq!(update_view(&split), update_view(&status), "checkpoint {}", checkpoint);
+                    prop_assert_eq!(
+                        &split.component_revision_switches,
+                        &status.component_revision_switches,
+                        "checkpoint {}",
+                        checkpoint
+                    );
                 }
                 Ok(())
             })?;
