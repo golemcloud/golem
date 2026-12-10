@@ -732,6 +732,12 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}at:                {}",
                     format_id(&params.timestamp)
                 ));
+                if let Some(invocation_id) = &params.invocation_id {
+                    logln(format!(
+                        "{pad}invocation id:     {}",
+                        format_id(invocation_id)
+                    ));
+                }
                 logln(format!(
                     "{pad}level:             {}",
                     format_id(&format!("{:?}", params.level)),

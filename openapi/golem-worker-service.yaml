@@ -1055,6 +1055,135 @@ paths:
       - Cookie: []
       - Token: []
       operationId: get_oplog_entry
+  /v1/runtime/envs/{environment_id}/agents/{agent_id}/log:
+    get:
+      tags:
+      - Worker
+      summary: Get the recorded output of an agent
+      description: |-
+        Returns a page of the agent's recorded stdout, stderr and `wasi:logging` output: the `Log`
+        entries of its oplog, in oplog order, from the retained start of the oplog. The read never
+        loads the agent, so it also reads an unloaded or failed agent. It needs the permission to
+        view the agent. A page ends early when the server's scan budget ends the read, so a page
+        with a cursor can have fewer entries, or none. Pass the cursor back for the next page.
+        Pages omit large entries as oplog pages do.
+      parameters:
+      - name: environment_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: agent_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: count
+        schema:
+          type: integer
+          format: uint64
+        in: query
+        required: true
+        deprecated: false
+        explode: true
+      - name: cursor
+        schema:
+          $ref: '#/components/schemas/OplogCursor'
+        in: query
+        required: false
+        deprecated: false
+        explode: true
+      - name: expectedFingerprint
+        schema:
+          type: string
+          format: uuid
+        in: query
+        required: false
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/GetOplogResponse'
+        '400':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '413':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '415':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: get_agent_log
   /v1/runtime/envs/{environment_id}/agents/{agent_id}/files/{file_name}:
     get:
       tags:
@@ -13382,6 +13511,9 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          type: string
+          format: uuid
         level:
           $ref: '#/components/schemas/LogLevel'
         context:

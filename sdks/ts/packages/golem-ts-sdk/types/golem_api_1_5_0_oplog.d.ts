@@ -823,6 +823,8 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type LogParameters = {
     timestamp: Datetime;
+    /** The invocation that wrote the line; absent for a line written outside any invocation, such as in a snapshot save or load hook or in oplog processing. */
+    invocationId?: Uuid;
     level: LogLevel;
     context: string;
     message: string;
@@ -1419,6 +1421,17 @@ declare module 'golem:api/oplog@1.5.0' {
     id: AgentResourceId;
     resourceTypeId: ResourceTypeId;
   };
+  export type RawLogParameters = {
+    timestamp: Datetime;
+    /** The entity `start` that encloses the writer. */
+    parentStartIndex?: OplogIndex;
+    /** The `agent-invocation-started` of the agent invocation that wrote the line with no enclosing entity `start`. */
+    invocation?: OplogIndex;
+    level: LogLevel;
+    context: string;
+    message: string;
+    traceContext?: LogTraceContext;
+  };
   export type RawActivatePluginParameters = {
     timestamp: Datetime;
     installationId: PluginInstallationId;
@@ -1577,7 +1590,7 @@ declare module 'golem:api/oplog@1.5.0' {
   /** The agent emitted a log message */
   {
     tag: 'log'
-    val: LogParameters
+    val: RawLogParameters
   } |
   /** The agent has been restarted, forgetting all its history */
   {

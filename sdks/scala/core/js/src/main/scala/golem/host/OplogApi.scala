@@ -400,6 +400,7 @@ object OplogApi {
 
   final case class LogParameters(
     timestamp: ContextApi.DateTime,
+    invocationId: Option[UUID],
     level: LogLevel,
     context: String,
     message: String,
@@ -1278,6 +1279,7 @@ object OplogApi {
   private def parseLogParameters(raw: JsLogParameters): LogParameters =
     LogParameters(
       timestamp = parseDateTime(raw.timestamp),
+      invocationId = raw.invocationId.toOption.map(JsUuid.toUuid),
       level = LogLevel.fromString(raw.level),
       context = raw.context,
       message = raw.message,

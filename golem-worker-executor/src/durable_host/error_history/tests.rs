@@ -94,6 +94,7 @@ impl HasConfig for Retained {
 fn stderr(message: &str) -> OplogEntry {
     OplogEntry::Log {
         timestamp: Timestamp::now_utc(),
+        invocation: None,
         parent_start_index: None,
         level: LogLevel::Stderr,
         context: String::new(),

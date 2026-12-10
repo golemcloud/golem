@@ -23,7 +23,7 @@ use crate::durable_host::concurrent::ResolvedCall;
 use crate::model::public_oplog::OwnerStartAccess;
 use crate::model::public_oplog::PublicOplogEntryOps;
 use crate::model::public_oplog::{
-    enrichment_attributions, get_guest_oplog_chunk, guest_oplog_read_error, read_expected_requests,
+    enrichment_owners, get_guest_oplog_chunk, guest_oplog_read_error, read_expected_requests,
     search_guest_oplog, unread_expected_requests,
 };
 use crate::preview2::golem_api_1_x;
@@ -1109,11 +1109,11 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                 .and_then(|identity| {
                     identity.ok_or_else(|| format!("agent {owned_agent_id} does not exist"))
                 });
-            let attributions = match &identity {
+            let owners = match &identity {
                 Ok(identity) => {
                     let oplog_service = self.state.oplog_service();
                     let mut access = GuestOwnerStarts::new(self, &owned_agent_id);
-                    let attributions = enrichment_attributions(
+                    let owners = enrichment_owners(
                         oplog_service,
                         &owned_agent_id,
                         identity.agent_mode,
@@ -1122,13 +1122,13 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                     )
                     .await
                     .map_err(guest_oplog_read_error);
-                    access.finish(attributions)?
+                    access.finish(owners)?
                 }
                 Err(error) => Err(error.clone()),
             };
             let result = async {
                 let identity = identity?;
-                let attributions = attributions?;
+                let owners = owners?;
                 let component_service = self.state.component_service.clone();
                 let oplog_service = self.state.oplog_service();
                 let mut current_revision = ComponentRevision::try_from(component_revision)?;
@@ -1147,7 +1147,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                         });
 
                 let mut result = Vec::with_capacity(entries.len());
-                for ((index, entry), attribution) in entries.into_iter().zip(attributions) {
+                for ((index, entry), owner) in entries.into_iter().zip(owners) {
                     if let Some(revision) = match &entry {
                         OplogEnrichmentEntry::CreateProjection { parameters, .. } => {
                             Some(parameters.component_revision)
@@ -1174,10 +1174,11 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                     )
                     .await
                     .map_err(|error| error.to_string())?;
+                    let entry = without_installation_parameters(owner.complete(entry));
                     result.push(PublicOplogEntryWithIndex {
                         oplog_index,
-                        attribution,
-                        entry: without_installation_parameters(entry),
+                        attribution: owner.attribution,
+                        entry,
                     });
                 }
                 serde_json::to_vec(&result).map_err(|error| error.to_string())

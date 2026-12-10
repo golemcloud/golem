@@ -510,16 +510,20 @@ oplog_entry! {
     /// The worker emitted a log message
     Log {
         hint: true
-        wit_raw_type: "log-parameters"
+        wit_raw_type: "raw-log-parameters"
         wit_public_type: "log-parameters"
         raw {
+            /// The entity `Start` that encloses the writer.
             parent_start_index: Option<OplogIndex>,
+            /// The `AgentInvocationStarted` of the agent invocation that wrote the line with no enclosing entity `Start`, as a guest read records it.
+            invocation: Option<OplogIndex>,
             level: LogLevel,
             context: String,
             message: String,
             trace_context: Option<LogTraceContext>,
         }
         public {
+            invocation_id: Option<InvocationId>,
             level: LogLevel,
             context: String,
             message: String,

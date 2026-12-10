@@ -852,6 +852,40 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
         Ok(result)
     }
 
+    async fn get_agent_log(
+        &self,
+        agent_id: &OwnedAgentId,
+    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        let client = self
+            .deps
+            .worker_service()
+            .worker_http_client(&self.token)
+            .await;
+
+        let mut result = Vec::new();
+        let mut cursor: Option<golem_client::model::OplogCursor> = None;
+        loop {
+            let response = client
+                .get_agent_log(
+                    &agent_id.environment_id.0,
+                    &agent_id.agent_id.0,
+                    100,
+                    cursor.as_ref(),
+                    None,
+                )
+                .await
+                .map_err(|e| anyhow!("get_agent_log failed for agent {agent_id}: {e}"))?;
+
+            result.extend(full_oplog_entries(&client, agent_id, response.entries, None).await?);
+            match response.next {
+                None => break,
+                Some(next_cursor) => cursor = Some(next_cursor),
+            }
+        }
+
+        Ok(result)
+    }
+
     async fn interrupt_with_optional_recovery(
         &self,
         agent_id: &OwnedAgentId,

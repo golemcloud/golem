@@ -496,6 +496,52 @@ impl WorkerApi {
         record.result(response)
     }
 
+    /// Get the recorded output of an agent
+    ///
+    /// Returns a page of the agent's recorded stdout, stderr and `wasi:logging` output: the `Log`
+    /// entries of its oplog, in oplog order, from the retained start of the oplog. The read never
+    /// loads the agent, so it also reads an unloaded or failed agent. It needs the permission to
+    /// view the agent. A page ends early when the server's scan budget ends the read, so a page
+    /// with a cursor can have fewer entries, or none. Pass the cursor back for the next page.
+    /// Pages omit large entries as oplog pages do.
+    #[oai(
+        path = "/:environment_id/agents/:agent_id/log",
+        method = "get",
+        operation_id = "get_agent_log"
+    )]
+    async fn get_agent_log(
+        &self,
+        environment_id: Path<EnvironmentId>,
+        agent_id: Path<AgentId>,
+        count: Query<u64>,
+        cursor: Query<Option<OplogCursor>>,
+        #[oai(name = "expectedFingerprint")] expected_fingerprint: Query<Option<AgentFingerprint>>,
+        token: GolemSecurityScheme,
+    ) -> Result<SerdeJson<GetOplogResponse>> {
+        let auth = self.auth_service.authenticate_token(token.secret()).await?;
+        let agent_id = OwnedAgentId::new(environment_id.0, &agent_id.0);
+        let record = recorded_http_api_request!("get_agent_log", agent_id = agent_id.to_string());
+
+        let response = async {
+            let response = self
+                .worker_service
+                .get_agent_log(
+                    &agent_id,
+                    cursor.0,
+                    count.0,
+                    expected_fingerprint.0,
+                    auth,
+                    Surface::Rest,
+                )
+                .await?;
+            Ok(SerdeJson(response))
+        }
+        .instrument(record.span.clone())
+        .await;
+
+        record.result(response)
+    }
+
     /// List files in an agent
     #[oai(
         path = "/:environment_id/agents/:agent_id/files/:file_name",

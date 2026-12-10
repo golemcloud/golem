@@ -431,10 +431,28 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val l      = parsed.asInstanceOf[OplogEntry.Log]
       assertTrue(
         parsed.isInstanceOf[OplogEntry.Log],
+        l.params.invocationId.isEmpty,
         l.params.level == LogLevel.Info,
         l.params.context == "main",
         l.params.message == "Agent started",
         l.params.traceContext.contains(LogTraceContext("trace-1", "span-1"))
+      )
+    },
+    test("Log from dynamic keeps the invocation that wrote it") {
+      val raw = wrapEntry(
+        "log",
+        js.Dynamic.literal(
+          timestamp = ts(),
+          invocationId = invocationUuidJs,
+          level = "stdout",
+          context = "",
+          message = "hello"
+        )
+      )
+      val l = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.Log]
+      assertTrue(
+        l.params.invocationId.contains(invocationUuid),
+        l.params.message == "hello"
       )
     },
     test("AgentInvocationReturned retains the early result and its invocation metadata") {

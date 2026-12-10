@@ -1174,6 +1174,7 @@ async fn tail_gated_token_converts_to_live_and_delivered_records_marker() {
         false,
         vec![OplogEntry::Log {
             timestamp: Timestamp::now_utc(),
+            invocation: None,
             parent_start_index: None,
             level: LogLevel::Stdout,
             context: "stdout".to_string(),

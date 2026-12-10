@@ -18,8 +18,8 @@ use golem_api_grpc::proto::golem::worker::v1::{
     StaleCursor, StaleCursorPastEnd, WorkerExecutionError, stale_cursor, worker_execution_error,
 };
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    GetOplogRequest, SearchOplogRequest, SearchOplogSuccessResponse, get_oplog_response,
-    search_oplog_response,
+    GetAgentLogRequest, GetOplogRequest, SearchOplogRequest, SearchOplogSuccessResponse,
+    get_agent_log_response, get_oplog_response, search_oplog_response,
 };
 use golem_common::base_model::worker_filter::StringFilterComparator;
 use golem_common::model::agent::AgentTypeName;
@@ -32,6 +32,7 @@ use golem_common::model::{AgentFilter, OwnedAgentId, PromiseId, ScanCursor};
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
+use golem_worker_executor::model::public_oplog::LOG_PAGE_CURSOR_QUERY;
 use golem_worker_executor::services::golem_config::ScanBudget;
 use golem_worker_executor_test_utils::{
     ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
@@ -565,6 +566,27 @@ async fn search_oplog(
         .ok_or_else(|| anyhow::anyhow!("the oplog search has no result"))
 }
 
+async fn get_agent_log(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    cursor: Option<OplogCursor>,
+) -> anyhow::Result<get_agent_log_response::Result> {
+    executor
+        .client
+        .clone()
+        .get_agent_log(GetAgentLogRequest {
+            agent_id: Some(worker_id.agent_id.into()),
+            environment_id: Some(worker_id.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            cursor,
+            count: PAGE,
+        })
+        .await?
+        .into_inner()
+        .result
+        .ok_or_else(|| anyhow::anyhow!("the agent log read has no result"))
+}
+
 /// The reason of a stale cursor failure for `worker_id` and the cursor index `next`.
 fn stale_reason(
     failure: &WorkerExecutionError,
@@ -652,6 +674,42 @@ async fn a_cursor_past_the_end_of_the_oplog_is_refused_as_stale(
     assert!(
         matches!(&searched, search_oplog_response::Result::Failure(failure) if is_past_end(failure)),
         "expected a stale cursor past the end, got {searched:?}"
+    );
+    Ok(())
+}
+
+/// No search has the query of the recorded-output cursors, so no search hands out a cursor that a
+/// recorded-output read accepts.
+#[test]
+#[timeout("4m")]
+async fn no_search_has_the_query_of_the_recorded_output_cursors(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        Default::default(),
+    )
+    .await?;
+    let worker_id = executor
+        .start_agent(
+            &component.id,
+            agent_key!("GolemHostApi", "log-cursor-query"),
+        )
+        .await?;
+
+    let searched = search_oplog(&executor, &worker_id, None, LOG_PAGE_CURSOR_QUERY, 1).await?;
+    assert!(
+        matches!(&searched, search_oplog_response::Result::Failure(_)),
+        "a search with the query of the recorded-output cursors must be refused, got {searched:?}"
     );
     Ok(())
 }
@@ -789,6 +847,42 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
         matches!(&missing_get, get_oplog_response::Result::Failure(failure)
             if matches!(stale_reason(failure, &missing_id, search_cursor.next_oplog_index), Some(stale_cursor::Reason::QueryMismatch(_)))),
         "a read must refuse the cursor of a search before it resolves the agent, got {missing_get:?}"
+    );
+
+    // A recorded-output read and the reads above refuse the cursors of each other.
+    let log_cursor = OplogCursor {
+        next_oplog_index: 1,
+        current_component_revision: 0,
+        query_hash: CommonOplogCursor::query_hash(Some(LOG_PAGE_CURSOR_QUERY)),
+    };
+    let log = get_agent_log(&executor, &worker_id, Some(log_cursor.clone())).await?;
+    assert!(
+        matches!(&log, get_agent_log_response::Result::Success(_)),
+        "a recorded-output read must continue its own cursor, got {log:?}"
+    );
+    for cursor in [&search_cursor, &get_cursor] {
+        let log = get_agent_log(&executor, &worker_id, Some(cursor.clone())).await?;
+        assert!(
+            matches!(&log, get_agent_log_response::Result::Failure(failure) if is_query_mismatch(failure, cursor)),
+            "a recorded-output read must refuse the cursor {cursor:?}, got {log:?}"
+        );
+    }
+    let get_of_log = get_oplog(&executor, &worker_id, Some(log_cursor.clone()), PAGE).await?;
+    assert!(
+        matches!(&get_of_log, get_oplog_response::Result::Failure(failure) if is_query_mismatch(failure, &log_cursor)),
+        "a read must refuse the cursor of a recorded-output read, got {get_of_log:?}"
+    );
+    let search_of_log = search_oplog(
+        &executor,
+        &worker_id,
+        Some(log_cursor.clone()),
+        RARE_QUERY,
+        PAGE,
+    )
+    .await?;
+    assert!(
+        matches!(&search_of_log, search_oplog_response::Result::Failure(failure) if is_query_mismatch(failure, &log_cursor)),
+        "a search must refuse the cursor of a recorded-output read, got {search_of_log:?}"
     );
     Ok(())
 }

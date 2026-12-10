@@ -67,6 +67,7 @@ fn owned_agent_id(environment_id: EnvironmentId, h: u128) -> OwnedAgentId {
 fn log_entry(message: &str) -> OplogEntry {
     OplogEntry::log(
         None,
+        None,
         LogLevel::Debug,
         "test".to_string(),
         message.to_string(),

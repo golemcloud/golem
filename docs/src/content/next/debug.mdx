@@ -22,7 +22,13 @@ An agent can log messages in various ways:
 - Writing to the standard error (stderr)
 - Using logging APIs
 
-All of these log sources are preserved and can be streamed live by **connecting** to the agent:
+All of these log sources are recorded in the agent's oplog. To read the recorded output, use `agent log`. It does not load the agent, so it also shows the output of a failed agent, and the output from before the agent was unloaded:
+
+```shell copy
+golem agent log <agent_id>
+```
+
+To stream the new output of a running agent live, **connect** to the agent:
 
 ```shell copy
 golem agent stream <agent_id>

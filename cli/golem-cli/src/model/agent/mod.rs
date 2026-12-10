@@ -19,6 +19,7 @@ pub mod invocation_session;
 pub mod oplog;
 pub mod oplog_export_view;
 pub mod oplog_html;
+pub mod recorded_output;
 pub mod stream;
 
 use crate::agent_id_display::SourceLanguage;

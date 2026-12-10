@@ -830,6 +830,8 @@ interface oplog {
 
     record log-parameters {
         timestamp: datetime,
+        /// The invocation that wrote the line; absent for a line written outside any invocation, such as in a snapshot save or load hook or in oplog processing.
+        invocation-id: option<uuid>,
         level: log-level,
         context: string,
         message: string,
@@ -1290,6 +1292,18 @@ interface oplog {
         resource-type-id: resource-type-id,
     }
 
+    record raw-log-parameters {
+        timestamp: datetime,
+        /// The entity `start` that encloses the writer.
+        parent-start-index: option<oplog-index>,
+        /// The `agent-invocation-started` of the agent invocation that wrote the line with no enclosing entity `start`.
+        invocation: option<oplog-index>,
+        level: log-level,
+        context: string,
+        message: string,
+        trace-context: option<log-trace-context>,
+    }
+
     record raw-activate-plugin-parameters {
         timestamp: datetime,
         installation-id: plugin-installation-id
@@ -1383,7 +1397,7 @@ interface oplog {
         /// Dropped a resource instance
         drop-resource(raw-drop-resource-parameters),
         /// The agent emitted a log message
-        log(log-parameters),
+        log(raw-log-parameters),
         /// The agent has been restarted, forgetting all its history
         restart(timestamp),
         /// An unfinished durable invocation was admitted to resume

@@ -6163,6 +6163,7 @@ async fn guest_oplog_search_stops_at_the_granted_window(
     for index in (tip + 1)..=101 {
         let entry = OplogEntry::Log {
             timestamp: golem_common::model::Timestamp::now_utc(),
+            invocation: None,
             parent_start_index: None,
             level: golem_common::model::oplog::LogLevel::Stderr,
             context: String::new(),
@@ -6543,6 +6544,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_divergence_index_outside_it(
                 context: String::new(),
                 message: "filler".to_string(),
                 trace_context: None,
+                invocation: None,
             },
         };
         let added = executor
@@ -6703,6 +6705,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
                 }
                 .to_string(),
                 trace_context: None,
+                invocation: None,
             },
         };
         let added = executor

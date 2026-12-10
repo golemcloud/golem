@@ -254,6 +254,7 @@ fn log_trace_context_binary_and_raw_protobuf_roundtrip() {
 
     let entry = OplogEntry::Log {
         timestamp: Timestamp::now_utc().rounded(),
+        invocation: Some(OplogIndex::from_u64(5)),
         parent_start_index: Some(OplogIndex::from_u64(7)),
         level: LogLevel::Info,
         context: "request".to_string(),
@@ -873,6 +874,7 @@ fn entity_attribution_raw_protobuf_roundtrip() {
         ),
         OplogEntry::Log {
             timestamp: Timestamp::now_utc().rounded(),
+            invocation: None,
             parent_start_index,
             level: LogLevel::Info,
             context: "entity".to_string(),
@@ -1623,6 +1625,26 @@ fn matcher_matches_span_started_trace_context() {
 }
 
 #[test]
+fn matcher_matches_a_log_line_by_the_invocation_that_wrote_it() {
+    let writer = crate::model::InvocationId::new();
+    let line = |invocation_id| {
+        PublicOplogEntry::Log(LogParams {
+            timestamp: Timestamp::now_utc().rounded(),
+            invocation_id,
+            level: LogLevel::Stdout,
+            context: String::new(),
+            message: "hello".to_string(),
+            trace_context: None,
+        })
+    };
+    let query = Query::parse(&writer.to_string()).unwrap();
+
+    assert!(line(Some(writer)).matches(&query));
+    assert!(!line(Some(crate::model::InvocationId::new())).matches(&query));
+    assert!(!line(None).matches(&query));
+}
+
+#[test]
 fn matcher_matches_all_structured_span_terminal_fields() {
     let span_id = SpanId::from_string("0000000000000001").unwrap();
     let attribute_span_id = SpanId::from_string("0000000000000002").unwrap();
@@ -2316,6 +2338,7 @@ fn drop_resource_serialization_poem_serde_equivalence() {
 fn log_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::Log(LogParams {
         timestamp: Timestamp::now_utc().rounded(),
+        invocation_id: Some(crate::model::InvocationId::new()),
         level: LogLevel::Stderr,
         context: "test".to_string(),
         message: "test".to_string(),
@@ -4016,6 +4039,7 @@ mod scope_projection {
                 11,
                 OplogEntry::Log {
                     timestamp: Timestamp::now_utc(),
+                    invocation: None,
                     parent_start_index: Some(idx(10)),
                     level: LogLevel::Info,
                     context: "entity".to_string(),
@@ -4027,6 +4051,7 @@ mod scope_projection {
                 12,
                 OplogEntry::Log {
                     timestamp: Timestamp::now_utc(),
+                    invocation: None,
                     parent_start_index: None,
                     level: LogLevel::Info,
                     context: "owner".to_string(),

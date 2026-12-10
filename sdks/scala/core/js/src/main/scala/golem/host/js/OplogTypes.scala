@@ -629,6 +629,7 @@ sealed trait JsLogTraceContext extends js.Object {
 @js.native
 sealed trait JsLogParameters extends js.Object {
   def timestamp: JsDatetime                       = js.native
+  def invocationId: js.UndefOr[JsUuid]            = js.native
   def level: String                               = js.native
   def context: String                             = js.native
   def message: String                             = js.native

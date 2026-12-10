@@ -162,6 +162,15 @@ const CONNECTION_OUTPUT: (Grant, LooksLike) = (
     grant("invocation", "read", On::TargetInvocations, ""),
     LooksLike::MissingAgent,
 );
+/// The recorded output of `agent log`, which the oplog holds and which names no
+/// invocation: the output of every invocation of the agent, as the live
+/// connection carries it. Without `invocation : read` the server refuses the
+/// read. The read addresses the agent by its ID, so the refusal is the
+/// response for an agent that does not exist.
+const RECORDED_OUTPUT: (Grant, LooksLike) = (
+    grant("invocation", "read", On::TargetInvocations, ""),
+    LooksLike::MissingAgent,
+);
 /// A saved session names its invocation by a server-signed token. The token
 /// is bound to the account and the principal that started the session: the
 /// server refuses it for anyone else with `Unauthorized` before any
@@ -364,6 +373,13 @@ const CASES: &[Case] = &[
         InvocationGrant,
         "read-agent-output @agent",
         &[CONNECTION_OUTPUT],
+    ),
+    case(
+        &["agent", "log"],
+        "read",
+        InvocationGrant,
+        "read-agent-output @agent",
+        &[RECORDED_OUTPUT],
     ),
     case(
         &["agent", "update"],
