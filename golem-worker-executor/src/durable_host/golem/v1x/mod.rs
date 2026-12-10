@@ -796,8 +796,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                             Ok(resolved) => Some(resolved),
                             Err(error) => {
                                 let error = match error {
-                                    WorkerExecutorError::AgentNotFound { .. } => {
-                                        format!("agent {owned_agent_id} does not exist")
+                                    WorkerExecutorError::AgentNotFound { .. }
+                                    | WorkerExecutorError::InvalidRequest { .. } => {
+                                        AGENT_OPERATION_PERMISSION_DENIED.to_string()
                                     }
                                     error => error.to_string(),
                                 };

@@ -4135,10 +4135,9 @@ entries dropped, both when the cut is resolved and when `append_revert` recomput
 stopped oplog; a revert whose recomputed cut differs from the resolved one is stale. A dispatch
 of a resolution that an earlier dispatch already applied (the last `Revert` drops everything
 after the resolved cut, and no invocation started after it) succeeds without writing, so a
-repaired or retried revert reports the revert it applied. Resolution failures use the same
-immutable rejected-call path as permission refusals: `Start.denial` freezes the error and `End`
-returns it. Recovery of either a completed failure or a rejected `Start` without `End` never
-resolves the target again or dispatches the revert.
+repaired or retried revert reports the revert it applied.
+
+For new guest count-based revert calls, resolution `AgentNotFound` and `InvalidRequest` become `PermissionDenied` for every caller. Missing targets and insufficient history therefore match an existing target denied by authorization. Authorized callers also lose those resolution details. Other resolution errors retain their text. The rejected-call path freezes the error in `Start.denial` and returns it in `End`. Recovery preserves that recorded result, including historical missing-target backend errors. It never resolves the target again or dispatches the rejected revert, even when the recorded `Start` has no `End`.
 
 Filesystem metadata has one deliberately deterministic exception to ordinary durable host-call
 recording. P2/P3 `stat` and `stat-at` of Golem's file at the exact path of a **read-only** component
