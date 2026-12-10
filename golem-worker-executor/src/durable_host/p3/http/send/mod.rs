@@ -80,7 +80,7 @@ mod transport;
 pub(super) use headers::*;
 pub(super) use observation::*;
 pub(super) use retry::*;
-pub use runtime::HttpSendAccess;
+pub use runtime::{HttpResendAccess, HttpSendAccess};
 pub(super) use transport::*;
 
 impl<Ctx: WorkerCtx> client::Host for DurableP3View<'_, Ctx> {}

@@ -17,7 +17,7 @@ use super::request_body::{
     DurableRequestBody, DurableRequestBodyDrainOutcome, RecordedRequestBodyTerminal,
     RequestBodyRecovery, recorded_request_body_replay, scan_recorded_request_body_frames,
 };
-use super::send::HttpSendAccess;
+use super::send::HttpResendAccess;
 use crate::durable_host::concurrent::{Cancellable, DurableAccess, DurableCallSession};
 use crate::durable_host::p3::{DurableP3, durable_worker_ctx, wasi_http_view};
 use crate::workerctx::WorkerCtx;
@@ -302,7 +302,7 @@ pub(super) fn deserialize_uri_scheme(
 /// recorded head, already delivered to the guest, stays authoritative; only
 /// the body stream is taken.
 pub async fn reissue_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
-    accessor: &impl HttpSendAccess<Ctx, U>,
+    accessor: &impl HttpResendAccess<Ctx, U>,
     rebuild: &P3HttpSendRebuild,
 ) -> RebuildOutcome {
     match resend_recorded_request(accessor, rebuild, &[]).await {
@@ -335,7 +335,7 @@ pub async fn reissue_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
 /// no oplog entries, does not count against HTTP call limits, and starts no
 /// new span.
 pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
-    accessor: &impl HttpSendAccess<Ctx, U>,
+    accessor: &impl HttpResendAccess<Ctx, U>,
     rebuild: &P3HttpSendRebuild,
     extra_headers: &[(String, String)],
 ) -> ResendOutcome {

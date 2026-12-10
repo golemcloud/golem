@@ -8,9 +8,24 @@ use super::*;
 use crate::durable_host::concurrent::initiation::InitiationAccess;
 use crate::durable_host::concurrent::{AccessStartContext, CompletionDelivery, DurableAccess};
 
+/// The access a recovery resend of a recorded request needs. It offers no way to create a guest
+/// request resource, so a resend never needs a slot in the guest resource table.
+pub trait HttpResendAccess<Ctx: WorkerCtx, U: Send + 'static>:
+    DurableAccess<U, DurableP3<Ctx>>
+{
+    /// Rebuilds a recorded request for a recovery resend, owned by the host.
+    fn rebuilt_transport_request(
+        &self,
+        head: &SerializableP3HttpClientSend,
+        injected_headers: &[(String, String)],
+        extra_headers: &[(String, String)],
+        body: UnsyncBoxBody<Bytes, ErrorCode>,
+    ) -> HttpResult<TransportHttpRequest>;
+}
+
 /// The representation and runtime ownership at the edges of the shared HTTP protocol.
 pub trait HttpSendAccess<Ctx: WorkerCtx, U: Send + 'static>:
-    DurableAccess<U, DurableP3<Ctx>> + Sized
+    HttpResendAccess<Ctx, U> + Sized
 {
     type Request: Send;
     type Response: Send;
@@ -63,15 +78,6 @@ pub trait HttpSendAccess<Ctx: WorkerCtx, U: Send + 'static>:
         body: UnsyncBoxBody<Bytes, ErrorCode>,
     ) -> Result<Self::Request, WorkerExecutorError>;
 
-    /// Rebuilds a recorded request for a recovery resend, owned by the host.
-    fn rebuilt_transport_request(
-        &self,
-        head: &SerializableP3HttpClientSend,
-        injected_headers: &[(String, String)],
-        extra_headers: &[(String, String)],
-        body: UnsyncBoxBody<Bytes, ErrorCode>,
-    ) -> HttpResult<TransportHttpRequest>;
-
     fn apply_headers(
         &self,
         request: &mut Self::Request,
@@ -119,6 +125,26 @@ pub fn charge_http_call<Ctx: WorkerCtx>(
             .map_err(wasmtime::Error::from_anyhow)?;
     }
     Ok(())
+}
+
+impl<Ctx: WorkerCtx, U: Send + 'static> HttpResendAccess<Ctx, U> for Accessor<U, DurableP3<Ctx>> {
+    fn rebuilt_transport_request(
+        &self,
+        head: &SerializableP3HttpClientSend,
+        injected_headers: &[(String, String)],
+        extra_headers: &[(String, String)],
+        body: UnsyncBoxBody<Bytes, ErrorCode>,
+    ) -> HttpResult<TransportHttpRequest> {
+        self.with(|mut access| {
+            rebuilt_transport_request(
+                wasi_http_view::<Ctx, U>(access.data_mut()),
+                head,
+                injected_headers,
+                extra_headers,
+                body,
+            )
+        })
+    }
 }
 
 impl<Ctx: WorkerCtx, U: Send + 'static> HttpSendAccess<Ctx, U> for Accessor<U, DurableP3<Ctx>> {
@@ -222,24 +248,6 @@ impl<Ctx: WorkerCtx, U: Send + 'static> HttpSendAccess<Ctx, U> for Accessor<U, D
                     .push(request.into_wasi())
                     .map_err(|error| WorkerExecutorError::runtime(error.to_string()))
             })
-    }
-
-    fn rebuilt_transport_request(
-        &self,
-        head: &SerializableP3HttpClientSend,
-        injected_headers: &[(String, String)],
-        extra_headers: &[(String, String)],
-        body: UnsyncBoxBody<Bytes, ErrorCode>,
-    ) -> HttpResult<TransportHttpRequest> {
-        self.with(|mut access| {
-            rebuilt_transport_request(
-                wasi_http_view::<Ctx, U>(access.data_mut()),
-                head,
-                injected_headers,
-                extra_headers,
-                body,
-            )
-        })
     }
 
     fn apply_headers(

@@ -98,6 +98,20 @@ impl<Ctx: WorkerCtx> DurableAccess<Ctx, DurableP3<Ctx>> for NativeToolContext<Ct
     }
 }
 
+impl<Ctx: WorkerCtx> HttpResendAccess<Ctx, Ctx> for NativeToolContext<Ctx> {
+    fn rebuilt_transport_request(
+        &self,
+        head: &SerializableP3HttpClientSend,
+        injected: &[(String, String)],
+        extra: &[(String, String)],
+        body: UnsyncBoxBody<Bytes, ErrorCode>,
+    ) -> HttpResult<TransportHttpRequest> {
+        self.shared.with_ctx(|ctx| {
+            rebuilt_transport_request(ctx.as_wasi_http_view_p3(), head, injected, extra, body)
+        })
+    }
+}
+
 impl<Ctx: WorkerCtx> HttpSendAccess<Ctx, Ctx> for NativeToolContext<Ctx> {
     type Request = OwnedHttpRequest;
     type Response = NativeResponse<Ctx>;
@@ -240,18 +254,6 @@ impl<Ctx: WorkerCtx> HttpSendAccess<Ctx, Ctx> for NativeToolContext<Ctx> {
         self.shared
             .with_ctx(|ctx| build_rebuilt_request(&mut ctx.http_hooks, head, injected, extra, body))
             .map_err(WorkerExecutorError::runtime)
-    }
-
-    fn rebuilt_transport_request(
-        &self,
-        head: &SerializableP3HttpClientSend,
-        injected: &[(String, String)],
-        extra: &[(String, String)],
-        body: UnsyncBoxBody<Bytes, ErrorCode>,
-    ) -> HttpResult<TransportHttpRequest> {
-        self.shared.with_ctx(|ctx| {
-            rebuilt_transport_request(ctx.as_wasi_http_view_p3(), head, injected, extra, body)
-        })
     }
 
     fn apply_headers(
