@@ -625,6 +625,7 @@ fn a_read_stopped_during_its_file_read_closes_its_file_after_the_idle_timeout() 
     });
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_read_whose_body_ends_after_the_idle_timeout_gives_its_slot_back_before_the_end() {
     one_blocking_thread().block_on(async {
@@ -641,34 +642,39 @@ fn a_read_whose_body_ends_after_the_idle_timeout_gives_its_slot_back_before_the_
             .unwrap()
             .body;
         let chunk = body.next().await.map(|chunk| chunk.unwrap().to_vec());
+        let open_after_the_chunk = open_files_below(scratch.path().as_path());
         let (release, blocker) = hold_the_blocking_thread().await;
-        // The idle timeout passes, and the removal of the directory waits for the blocking thread.
-        tokio::time::sleep(Duration::from_millis(600)).await;
 
-        let end = tokio::spawn({
-            let restore = Arc::clone(&restore);
-            let scratch = Arc::clone(&scratch);
-            async move {
-                let end = body.next().await.map(drop);
-                (
-                    end,
-                    restore.slots.available_permits(),
-                    entries(&scratch).len(),
-                )
+        // The read closes its file only when the idle timeout passed, before the removal of the
+        // directory, which waits for the blocking thread. So a closed file shows that the timeout
+        // started the clean-up while the read still holds its slot and its directory.
+        let mut open = open_after_the_chunk;
+        for _ in 0..500 {
+            open = open_files_below(scratch.path().as_path());
+            if open == 0 {
+                break;
             }
-        });
-        // An end that the removal of the directory does not hold back comes in this time.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let ended_before_the_removal = end.is_finished();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let while_removing = (restore.slots.available_permits(), entries(&scratch).len());
+        // The body asks for its end while the removal waits, and gets no end before the removal.
+        let end_while_removing = futures::poll!(body.next()).map(|end| end.map(drop));
         release.send(()).unwrap();
         blocker.await.unwrap();
-        let at_the_end = end.await.unwrap();
+        let end = match end_while_removing {
+            std::task::Poll::Ready(end) => end,
+            std::task::Poll::Pending => body.next().await.map(drop),
+        };
+        let at_the_end = (restore.slots.available_permits(), entries(&scratch).len());
 
         // The body read the whole file, so it ends without an error, and only after the read gave
         // its slot back, as a body that ends before the idle timeout does.
         assert_eq!(chunk, Some(b"saved".to_vec()));
-        assert!(!ended_before_the_removal);
-        assert_eq!(at_the_end, (None, 1, 0));
+        assert_eq!((open_after_the_chunk, open), (1, 0));
+        assert_eq!(while_removing, (0, 1));
+        assert!(end_while_removing.is_pending());
+        assert_eq!(end, None);
+        assert_eq!(at_the_end, (1, 0));
     });
 }
 
