@@ -1,6 +1,5 @@
 const traceState = {
   mode: false,
-  model: null,
   invocation: null,
   selected: null,
   tab: 'details',
@@ -8,6 +7,8 @@ const traceState = {
   focus: false,
   calls: false,
   limit: 300,
+  overviewPage: 0,
+  eventPage: 0,
 };
 function setTraceMode(on) {
   traceState.mode = on;
@@ -26,6 +27,7 @@ function setTraceMode(on) {
   else drawMinimap();
 }
 function traceChoose(key) {
+  if (key !== traceState.selected) traceState.eventPage = 0;
   traceState.selected = key;
   traceState.focus = false;
   renderTrace();
@@ -35,12 +37,10 @@ function traceSource(e) {
   goTo(e.index);
 }
 function traceOutcome(n) {
-  if (n.kind === 'event') return n.e.type;
+  if (n.kind === 'event') return n.e.type + (n.missingStart ? '; opening Start not loaded' : '');
   if (n.kind === 'invocation')
     return n.result
-      ? (n.result.type === 'AgentInvocationFailed' || resultError(n.result.entry.result)
-          ? 'Failure result recorded'
-          : 'Success result recorded') +
+      ? (invocationError(n) ? 'Failure result recorded' : 'Success result recorded') +
           (n.settled ? '; settlement observed' : '; execution end unknown')
       : n.settled
         ? 'Settlement observed'
@@ -52,7 +52,7 @@ function traceColor(n) {
     (n.outcome && ['failed', 'denied', 'abandoned', 'cancelled'].includes(n.outcome)) ||
     n.e.type === 'Error' ||
     n.e.type === 'AgentInvocationFailed' ||
-    (n.result && (n.result.type === 'AgentInvocationFailed' || resultError(n.result.entry.result)))
+    invocationError(n)
   )
     return catColor('error');
   return catColor(
@@ -65,12 +65,14 @@ function traceColor(n) {
           : 'lifecycle'
   );
 }
-function renderTrace() {
+function renderTrace(resetOverview = false) {
   if (!traceState.mode) return;
-  if (!traceState.model)
-    traceState.model = buildTrace(state.entries, LIVE ? metadataDroppedRegions() : []);
-  const model = traceState.model,
+  const model = state.relationships,
     root = $('#trace');
+  const scrollTop = root.scrollTop;
+  const overviewScroll = resetOverview
+    ? 0
+    : root.querySelector('.trace-overview-list')?.scrollTop || 0;
   root.replaceChildren();
   if (!model || !state.entries.length) {
     root.append(h('div', { class: 'empty' }, 'No loaded oplog entries.'));
@@ -100,9 +102,41 @@ function renderTrace() {
       `Loaded window #${state.entries[0].index}–#${state.entries[state.entries.length - 1].index}. Trace uses all loaded records, independently of Oplog filters. Missing boundaries remain unknown.`
     )
   );
+  const pageSize = 100;
+  const lastPage = Math.max(0, Math.ceil(model.invocations.length / pageSize) - 1);
+  traceState.overviewPage = Math.min(traceState.overviewPage, lastPage);
+  const pageStart = traceState.overviewPage * pageSize;
+  if (lastPage) {
+    const page = (delta) => {
+      traceState.overviewPage += delta;
+      renderTrace(true);
+      $('#trace-inv-page').focus();
+    };
+    overview.append(
+      h(
+        'div',
+        { class: 'trace-tools' },
+        h(
+          'span',
+          { id: 'trace-inv-page', tabindex: '-1' },
+          `Invocations ${pageStart + 1}–${Math.min(pageStart + pageSize, model.invocations.length)} of ${model.invocations.length}`
+        ),
+        h(
+          'button',
+          { disabled: traceState.overviewPage === 0 ? '' : null, onclick: () => page(-1) },
+          'Previous invocations'
+        ),
+        h(
+          'button',
+          { disabled: traceState.overviewPage === lastPage ? '' : null, onclick: () => page(1) },
+          'Next invocations'
+        )
+      )
+    );
+  }
   const overviewList = h('div', { class: 'trace-overview-list' });
   const fullWidth = Math.max(1, model.hi - model.lo);
-  for (const n of model.invocations) {
+  for (const n of model.invocations.slice(pageStart, pageStart + pageSize)) {
     const left = Math.max(0, (((n.start ?? model.lo) - model.lo) / fullWidth) * 100),
       end = n.end ?? model.hi;
     const track = h(
@@ -110,7 +144,7 @@ function renderTrace() {
       { class: 'trace-overview-track' },
       h('button', {
         class: (n === inv ? 'active ' : '') + (n.end == null ? 'unknown' : ''),
-        style: `left:${left}%;width:${Math.max(0.2, Math.min(100 - left, ((end - (n.start ?? model.lo)) / fullWidth) * 100))}%`,
+        style: `left:min(${left}%, calc(100% - 4px));width:${Math.max(0.2, Math.min(100 - left, ((end - (n.start ?? model.lo)) / fullWidth) * 100))}%`,
         title: traceOutcome(n),
         'aria-label': `Inspect ${n.label} at #${n.e.index}`,
         onclick: () => chooseInvocation(n),
@@ -141,12 +175,13 @@ function renderTrace() {
       )
     );
   root.append(overview);
+  overviewList.scrollTop = overviewScroll;
   const owned = model.calls.filter((n) => n.owner === (inv || null));
   const markers = model.events
     .filter(
       (x) =>
         x.owner === (inv || null) &&
-        [
+        ([
           'AgentInvocationReturned',
           'AgentInvocationFinished',
           'AgentInvocationFailed',
@@ -157,7 +192,13 @@ function renderTrace() {
           'Resumed',
           'Revert',
           'Omitted',
-        ].includes(x.e.type)
+        ].includes(x.e.type) ||
+          (!x.node &&
+            (x.e.type === 'SpanClosed' ||
+              (traceState.calls &&
+                ['End', 'Cancelled', 'CompletionDelivered', 'CompletionDiscarded'].includes(
+                  x.e.type
+                )))))
     )
     .map((x) => ({
       key: 'event:' + x.e.index,
@@ -172,12 +213,20 @@ function renderTrace() {
       historical: x.historical,
       parent: x.node,
       owner: x.owner,
+      missingStart:
+        !x.node &&
+        ['SpanClosed', 'End', 'Cancelled', 'CompletionDelivered', 'CompletionDiscarded'].includes(
+          x.e.type
+        ),
       events: [],
     }));
   const all = [...(inv ? [inv] : []), ...owned, ...markers];
   let selected =
     all.find((n) => n.key === traceState.selected) || owned.find((n) => n.span) || inv || all[0];
-  if (selected) traceState.selected = selected.key;
+  if (selected) {
+    if (selected.key !== traceState.selected) traceState.eventPage = 0;
+    traceState.selected = selected.key;
+  }
   const filtered = all.filter(
     (n) =>
       (traceState.calls || n.kind !== 'call' || n.span || n.key === traceState.selected) &&
@@ -264,6 +313,12 @@ function renderTrace() {
       traceState.focus ? 'Fit invocation' : 'Focus selected'
     )
   );
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => lo + width * f - model.lo);
+  let tickLabels = ticks.map(fmtDur);
+  if (new Set(tickLabels).size < ticks.length) {
+    const precision = Math.min(6, Math.max(0, Math.ceil(Math.log10(4000 / width))));
+    tickLabels = ticks.map((t) => (t / 1000).toFixed(precision) + 's');
+  }
   const waterfall = h(
     'div',
     { class: 'trace-waterfall' },
@@ -280,7 +335,7 @@ function renderTrace() {
       h(
         'div',
         { class: 'trace-ticks' },
-        [0, 0.25, 0.5, 0.75, 1].map((f) => h('span', null, '+' + fmtDur(lo + width * f - model.lo)))
+        tickLabels.map((label) => h('span', null, '+' + label))
       )
     )
   );
@@ -367,6 +422,7 @@ function renderTrace() {
   const inspector = h('aside', { class: 'trace-inspector', 'aria-label': 'Selected operation' });
   if (selected) renderTraceDetails(inspector, selected, model);
   root.append(h('div', { class: 'trace-workbench' }, waterfall, inspector));
+  root.scrollTop = scrollTop;
 }
 function renderTraceDetails(panel, n, model) {
   const p = n.e.entry,
@@ -420,8 +476,6 @@ function renderTraceDetails(panel, n, model) {
       { class: 'trace-event', onclick: () => traceSource(e) },
       '#' + e.index + ' ' + e.type + ' · ' + fmtTime(e.ts)
     );
-  const related =
-    n.kind === 'invocation' ? model.events.filter((x) => x.owner === n).map((x) => x.e) : n.events;
   if (traceState.tab === 'details') {
     const fields = h('dl', { class: 'trace-fields' });
     const add = (key, value) => fields.append(h('dt', null, key), h('dd', null, value));
@@ -498,6 +552,42 @@ function renderTraceDetails(panel, n, model) {
         )
       );
   } else if (traceState.tab === 'events') {
+    const related =
+      n.kind === 'invocation'
+        ? model.events.filter((x) => x.owner === n).map((x) => x.e)
+        : n.events;
+    const pageSize = 100;
+    const lastPage = Math.max(0, Math.ceil(related.length / pageSize) - 1);
+    traceState.eventPage = Math.min(traceState.eventPage, lastPage);
+    const pageStart = traceState.eventPage * pageSize;
+    if (lastPage) {
+      const page = (delta) => {
+        traceState.eventPage += delta;
+        renderTrace();
+        $('#trace-event-page').focus();
+      };
+      body.append(
+        h(
+          'div',
+          { class: 'trace-tools' },
+          h(
+            'span',
+            { id: 'trace-event-page', tabindex: '-1' },
+            `Events ${pageStart + 1}–${Math.min(pageStart + pageSize, related.length)} of ${related.length}`
+          ),
+          h(
+            'button',
+            { disabled: traceState.eventPage === 0 ? '' : null, onclick: () => page(-1) },
+            'Previous events'
+          ),
+          h(
+            'button',
+            { disabled: traceState.eventPage === lastPage ? '' : null, onclick: () => page(1) },
+            'Next events'
+          )
+        )
+      );
+    }
     body.append(
       h(
         'p',
@@ -505,7 +595,7 @@ function renderTraceDetails(panel, n, model) {
         'Events use recorded ownership or span correlation, never timestamp proximity.'
       )
     );
-    for (const e of related) body.append(source(e));
+    for (const e of related.slice(pageStart, pageStart + pageSize)) body.append(source(e));
     if (!related.length)
       body.append(h('p', { class: 'trace-note' }, 'No correlated events loaded.'));
   } else body.append(detailFields(n.e));

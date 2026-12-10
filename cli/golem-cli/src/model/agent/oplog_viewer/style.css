@@ -363,6 +363,10 @@ header .tools {
 .gantt .bar i.err {
   background: var(--c-error);
 }
+.gantt .bar i.unknown {
+  background: repeating-linear-gradient(135deg, transparent 0 4px, var(--bg4) 4px 6px);
+  border-right: 2px dashed var(--fg2);
+}
 .gantt .bar span {
   position: relative;
   z-index: 1;
@@ -801,7 +805,8 @@ header .tools {
   padding: 1px 8px;
   font-size: 11.5px;
 }
-#livebar button:disabled {
+#livebar button:disabled,
+.trace-tools button:disabled {
   opacity: 0.4;
   cursor: default;
 }
@@ -883,7 +888,7 @@ header .tools {
 }
 .trace-overview-track button.active {
   outline: 2px solid var(--accent);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 .trace-overview-track button.unknown {
   background: repeating-linear-gradient(135deg, transparent 0 4px, var(--bg4) 4px 6px);

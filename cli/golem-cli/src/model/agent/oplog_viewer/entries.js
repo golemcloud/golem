@@ -54,6 +54,11 @@ function resultError(r) {
       : JSON.stringify(r.result).slice(0, 200);
   return null;
 }
+function invocationError(n) {
+  return n.result?.type === 'AgentInvocationFailed'
+    ? fieldText(n.result.entry.error) || 'Invocation failed'
+    : resultError(n.result?.entry.result);
+}
 function snapshotText(s) {
   if (!s) return '';
   if (EXPORT)
@@ -138,6 +143,10 @@ function summary(e) {
         inp ? span('val', '(' + typedText(inp, 110) + ')') : null,
       ];
     }
+    case 'AgentInvocationReturned':
+      return [span('val', typedText(p.result, 120)), span('val', ' · export returned')];
+    case 'AgentInvocationFailed':
+      return [span('err', fieldText(p.error, 160))];
     case 'AgentInvocationFinished': {
       const r = p.result;
       const err = resultError(r);
@@ -531,7 +540,7 @@ function detailFields(e) {
 // ---------------------------------------------------------------------------
 // Structure: build a tree of invocations, host calls and entity chains from the flat entry list.
 // ---------------------------------------------------------------------------
-function buildTree(entries, extraDropped) {
+function buildTree(entries, relationships) {
   const root = { kind: 'root', children: [], members: [], parent: null };
   const mk = (kind, e, parent) => {
     const n = { kind, e, children: [], members: [], parent, frames: [] };
@@ -546,25 +555,16 @@ function buildTree(entries, extraDropped) {
     host.members.push(m);
     return m;
   };
-  let invocation = null;
-  const hosts = new Map();
   const hostNodes = new Map();
   const entities = new Map();
-  // An invocation whose result is recorded at the export's return runs background work until its
-  // AgentInvocationSettled. The public oplog does not tell which results await settlement, so the
-  // entries after AgentInvocationFinished render at the top level until a Settled of the same
-  // invocation id arrives before the next AgentInvocationStarted; they then move under the
-  // invocation.
-  let draining = null;
-  const idKey = (v) => (v == null ? null : JSON.stringify(v));
   const errorsByRetry = new Map();
   const nodeOf = new Map();
-  const container = () => invocation || root;
   for (const e of entries) {
     const p = e.entry;
     const t = e.type;
+    const relation = relationships.byIndex.get(e.index) || relationships.eventOf.get(e.index)?.node;
     let n = null;
-    let target = container();
+    let target = relation?.owner ? nodeOf.get(relation.owner.e.index) || root : root;
     if (e.attribution && e.attribution.type === 'Entity') {
       const chain = [...(e.attribution.ancestors || []), e.attribution.invocation];
       let parent = target;
@@ -572,7 +572,7 @@ function buildTree(entries, extraDropped) {
         const key = idxOf(inv.startIndex);
         let g = entities.get(key);
         if (!g) {
-          const host = hosts.get(key) || hostNodes.get(key);
+          const host = hostNodes.get(key);
           g = {
             kind: 'entity',
             inv,
@@ -591,54 +591,27 @@ function buildTree(entries, extraDropped) {
     }
     switch (t) {
       case 'AgentInvocationStarted':
-        if (invocation) invocation.unfinished = true;
-        draining = null;
         n = mk('invocation', e, root);
-        invocation = n;
-        break;
-      case 'AgentInvocationFinished':
-        if (invocation) {
-          invocation.end = e;
-          n = leaf(e, invocation);
-          draining = { node: invocation, from: root.children.length, id: idKey(p.invocationId) };
-          invocation = null;
-        } else {
-          draining = null;
-          n = leaf(e, root);
-        }
-        break;
-      case 'AgentInvocationSettled':
-        if (draining && draining.id != null && draining.id === idKey(p.invocationId)) {
-          const moved = root.children.splice(draining.from);
-          for (const c of moved) {
-            c.parent = draining.node;
-            draining.node.children.push(c);
-          }
-          draining.node.settled = e;
-          n = leaf(e, draining.node);
-          draining = null;
-        } else n = leaf(e, target);
+        n.result = relation.result;
+        n.returned = relation.returned;
+        n.end = relation.settled;
         break;
       case 'Start': {
-        const parent = p.parentStartIndex != null ? hosts.get(idxOf(p.parentStartIndex)) : null;
-        n = mk('host', e, parent || target);
-        hosts.set(e.index, n);
+        const parent = hostNodes.get(traceIndex(p.parentStartIndex));
+        n = mk('host', e, parent && !!parent.e.dropped === !!e.dropped ? parent : target);
+        n.end = relation.callEnd;
         hostNodes.set(e.index, n);
         break;
       }
       case 'End':
       case 'Cancelled': {
-        const s = hosts.get(idxOf(p.startIndex));
-        if (s) {
-          s.end = e;
-          hosts.delete(idxOf(p.startIndex));
-          n = member(e, s);
-        } else n = leaf(e, target);
+        const s = relation?.kind === 'call' ? hostNodes.get(relation.e.index) : null;
+        n = s ? member(e, s) : leaf(e, target);
         break;
       }
       case 'CompletionDelivered':
       case 'CompletionDiscarded': {
-        const s = hostNodes.get(idxOf(p.startIndex));
+        const s = relation?.kind === 'call' ? hostNodes.get(relation.e.index) : null;
         if (s) {
           s.completion = e;
           n = member(e, s);
@@ -646,12 +619,12 @@ function buildTree(entries, extraDropped) {
         break;
       }
       case 'FilesystemOrderingPoint': {
-        const s = hostNodes.get(idxOf(p.anchor));
+        const s = relation?.kind === 'call' ? hostNodes.get(relation.e.index) : null;
         n = s ? member(e, s) : leaf(e, target);
         break;
       }
       case 'HostStreamFrame': {
-        const s = hostNodes.get(idxOf(p.parentStartIndex));
+        const s = relation?.kind === 'call' ? hostNodes.get(relation.e.index) : null;
         if (s) {
           s.frames.push(e);
           n = member(e, s);
@@ -671,22 +644,6 @@ function buildTree(entries, extraDropped) {
     }
     if (n) nodeOf.set(e.index, n);
   }
-  if (invocation) invocation.unfinished = true;
-  // Dropped regions from Revert entries, plus the regions the agent metadata reports
-  // (needed in live mode, where the Revert entry may lie outside the loaded window).
-  const dropped = [...(extraDropped || [])];
-  for (const e of entries) {
-    const p = e.entry;
-    if (e.type === 'Revert' && p.droppedRegion)
-      dropped.push([idxOf(p.droppedRegion.start), idxOf(p.droppedRegion.end), e.index]);
-  }
-  if (dropped.length)
-    for (const e of entries)
-      for (const [s, en, by] of dropped)
-        if (e.index >= s && e.index <= en) {
-          e.dropped = by;
-          break;
-        }
   // Revision dividers.
   let rev = null;
   for (const e of entries) {
@@ -707,7 +664,7 @@ function buildTree(entries, extraDropped) {
 
 function normalize(doc, opts) {
   const exportMode = !!(opts && opts.exportMode);
-  let entries = doc.entries || doc;
+  let entries = Array.isArray(doc) ? doc : doc?.entries || (doc?.entry ? [doc] : []);
   if (!Array.isArray(entries)) entries = [];
   entries = entries
     .filter((x) => x && x.entry && x.entry.type)

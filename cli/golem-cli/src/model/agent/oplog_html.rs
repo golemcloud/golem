@@ -34,7 +34,7 @@ static VIEWER_TEMPLATE: LazyLock<String> = LazyLock::new(|| {
 const VIEWER_SCRIPTS: &[&str] = &[
     include_str!("oplog_viewer/values.js"),
     include_str!("oplog_viewer/entries.js"),
-    include_str!("oplog_viewer/trace-model.js"),
+    include_str!("oplog_viewer/relationships.js"),
     include_str!("oplog_viewer/trace-view.js"),
     include_str!("oplog_viewer/oplog-view.js"),
     include_str!("oplog_viewer/app.js"),

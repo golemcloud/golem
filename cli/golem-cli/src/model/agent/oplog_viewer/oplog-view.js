@@ -109,10 +109,10 @@ function groupHeader(n) {
         { class: 'sum' },
         span('fn', invocationName(inv)),
         inp ? span('val', '(' + typedText(inp, 100) + ')') : null,
-        n.end
+        n.result
           ? (() => {
-              const r = n.end.entry.result;
-              const err = resultError(r);
+              const r = n.result.entry.result;
+              const err = invocationError(n);
               const out = resultOutput(r);
               return err
                 ? [span('err', ' ✗ ' + trunc(err, 80))]
@@ -121,22 +121,17 @@ function groupHeader(n) {
                   : [arrow(), span('ok', 'ok')];
             })()
           : span(
-              beyondWindow() ? 'val' : 'err',
-              beyondWindow() ? ' · continues past the loaded window' : ' · unfinished'
+              'val',
+              n.returned ? ' · export returned; result not loaded' : ' · result not loaded'
             )
       )
     );
-    if (n.end) {
-      right.push(h('span', { class: 'tag dur' }, fmtDur(n.end.ts - e.ts)));
-      if (n.end.entry.consumedFuel)
-        right.push(
-          h(
-            'span',
-            { class: 'tag fuel', title: 'consumed fuel' },
-            '⛽ ' + fieldText(n.end.entry.consumedFuel, 40)
-          )
-        );
-    }
+    right.push(h('span', { class: 'tag dur' }, n.end ? fmtDur(n.end.ts - e.ts) : 'end unknown'));
+    const fuel = (n.end || n.result)?.entry.consumedFuel;
+    if (fuel)
+      right.push(
+        h('span', { class: 'tag fuel', title: 'consumed fuel' }, '⛽ ' + fieldText(fuel, 40))
+      );
     const errs = countErrors(n);
     if (errs) right.push(h('span', { class: 'tag warn' }, errs + ' error' + (errs > 1 ? 's' : '')));
     right.push(h('span', { class: 'tag' }, n.vis + ' entries'));
@@ -557,34 +552,22 @@ function drawMinimap() {
     const x1 = (state.live.hi / last) * W;
     ctx.fillRect(x0, H - 4, Math.max(2, x1 - x0), 4);
   }
-  // Draw invocations as a background band, entries as ticks.
+  // Only settlement establishes an invocation's complete interval.
+  const positions = new Map(state.entries.map((e, i) => [e.index, i]));
+  ctx.fillStyle = colors.invocation;
+  ctx.globalAlpha = 0.18;
+  for (const invocation of state.relationships.invocations) {
+    if (!invocation.settled) continue;
+    const i = positions.get(invocation.e.index),
+      j = positions.get(invocation.settled.index);
+    ctx.fillRect((i / n) * W, 0, Math.max(1, ((j - i + 1) / n) * W), H2);
+  }
+  ctx.globalAlpha = 1;
+  // Entries remain visible whether or not their invocation has a known end.
   for (let i = 0; i < n; i++) {
     const e = state.entries[i];
     const [, cat] = kindInfo(classOf(e));
     const x = (i / n) * W;
-    if (e.type === 'AgentInvocationStarted') {
-      ctx.fillStyle = colors.invocation;
-      ctx.globalAlpha = 0.18;
-      let j = i + 1;
-      while (j < n && state.entries[j].type !== 'AgentInvocationFinished') j++;
-      if (j < n) {
-        const id = JSON.stringify(state.entries[j].entry.invocationId);
-        const settles = (x) =>
-          x.type === 'AgentInvocationSettled' &&
-          id !== undefined &&
-          JSON.stringify(x.entry.invocationId) === id;
-        let k = j + 1;
-        while (
-          k < n &&
-          state.entries[k].type !== 'AgentInvocationStarted' &&
-          !settles(state.entries[k])
-        )
-          k++;
-        if (k < n && settles(state.entries[k])) j = k;
-      }
-      ctx.fillRect(x, 0, Math.max(1, ((j - i + 1) / n) * W), H2);
-      ctx.globalAlpha = 1;
-    }
     const tall = cat === 'error' || cat === 'update' || cat === 'invocation';
     ctx.fillStyle = colors[cat] || '#888';
     ctx.fillRect(x, tall ? 4 : 12, Math.max(px, 1), tall ? H2 - 8 : H2 - 20);
@@ -748,24 +731,28 @@ function renderSidebar() {
     const g = h('div', { class: 'gantt' });
     for (const n of invs) {
       const s = n.e.ts;
-      const en = n.end ? n.end.ts : s;
+      const en = n.end ? n.end.ts : state.t1;
+      const duration = n.end ? fmtDur(en - s) : 'execution end unknown';
       const left = ((s - t0) / span_) * 100;
       const w = Math.max(0.5, ((en - s) / span_) * 100);
-      const err = countErrors(n) > 0 || (n.end && resultError(n.end.entry.result));
+      const err = countErrors(n) > 0 || invocationError(n);
       g.append(
         h(
           'div',
           {
             class: 'bar',
-            title: `#${n.e.index} ${invocationName(n.e.entry.invocation)} · ${fmtDur(en - s)}`,
+            title: `#${n.e.index} ${invocationName(n.e.entry.invocation)} · ${duration}`,
             onclick: () => goTo(n.e.index),
           },
-          h('i', { class: err ? 'err' : '', style: `left:${left}%;width:${w}%` }),
+          h('i', {
+            class: (err ? 'err ' : '') + (n.end ? '' : 'unknown'),
+            style: `left:${left}%;width:${w}%`,
+          }),
           h(
             'span',
             null,
             `#${n.e.index} ${invocationName(n.e.entry.invocation)} `,
-            h('span', { class: 'muted' }, fmtDur(en - s))
+            h('span', { class: 'muted' }, duration)
           )
         )
       );

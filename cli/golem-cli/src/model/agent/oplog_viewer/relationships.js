@@ -23,18 +23,24 @@ const traceTime = (v) => {
   const t = Date.parse(traceValue(v));
   return Number.isFinite(t) ? t : null;
 };
-function buildTrace(entries, extraDropped) {
+function buildRelationships(entries, extraDropped) {
   const invocations = [],
     calls = [],
     events = [],
+    eventOf = new Map(),
     byIndex = new Map(),
     invocationIds = new Map(),
     spans = new Map();
   const regions = [...(extraDropped || [])];
   for (const e of entries)
     if (e.type === 'Revert' && e.entry.droppedRegion)
-      regions.push([idxOf(e.entry.droppedRegion.start), idxOf(e.entry.droppedRegion.end)]);
-  const historical = (e) => regions.some(([lo, hi]) => e.index >= lo && e.index <= hi);
+      regions.push([idxOf(e.entry.droppedRegion.start), idxOf(e.entry.droppedRegion.end), e.index]);
+  for (const e of entries) {
+    delete e.dropped;
+    const region = regions.find(([lo, hi]) => e.index >= lo && e.index <= hi);
+    if (region) e.dropped = region[2] ?? 'the loaded history';
+  }
+  const historical = (e) => !!e.dropped;
   const addCandidate = (map, key, n) => {
     if (key != null) {
       if (!map.has(key)) map.set(key, []);
@@ -120,7 +126,9 @@ function buildTrace(entries, extraDropped) {
         current.e.attribution && current.e.attribution.type === 'Entity'
           ? idxOf(current.e.attribution.invocation.startIndex)
           : null;
-      const target = byIndex.get(anchor ?? traceIndex(p.parentStartIndex) ?? entity);
+      const target = byIndex.get(
+        anchor ?? traceIndex(p.observationalOwner) ?? traceIndex(p.parentStartIndex) ?? entity
+      );
       current = target && target.historical === current.historical ? target : null;
     }
     const resolved = current ? current.owner || current : null;
@@ -148,7 +156,13 @@ function buildTrace(entries, extraDropped) {
         'AgentInvocationSettled',
       ].includes(e.type)
     ) {
-      n = candidate(invocationIds.get(traceId(p.invocationId)), e);
+      if (e.type === 'AgentInvocationFailed') {
+        const start = byIndex.get(traceIndex(p.startIndex));
+        n =
+          start?.kind === 'invocation' && start.id === traceId(p.invocationId)
+            ? candidate([start], e)
+            : null;
+      } else n = candidate(invocationIds.get(traceId(p.invocationId)), e);
       if (n) {
         if (e.type === 'AgentInvocationReturned') n.returned = e;
         else if (e.type === 'AgentInvocationSettled') {
@@ -207,7 +221,9 @@ function buildTrace(entries, extraDropped) {
     if (!n && e.attribution && e.attribution.type === 'Entity')
       n = exactCall(e.attribution.invocation.startIndex, e);
     if (n) n.events.push(e);
-    events.push({ e, node: n, owner: n ? n.owner || owner(n) : null, historical: historical(e) });
+    const event = { e, node: n, owner: n ? n.owner || owner(n) : null, historical: historical(e) };
+    events.push(event);
+    eventOf.set(e.index, event);
   }
   // Trace parentage and durable call parentage are separate. The waterfall prefers span edges.
   for (const n of calls) {
@@ -230,5 +246,5 @@ function buildTrace(entries, extraDropped) {
     lo = times.reduce((a, b) => Math.min(a, b));
     hi = times.reduce((a, b) => Math.max(a, b));
   }
-  return { invocations, calls, events, byIndex, lo, hi };
+  return { invocations, calls, events, eventOf, byIndex, lo, hi };
 }

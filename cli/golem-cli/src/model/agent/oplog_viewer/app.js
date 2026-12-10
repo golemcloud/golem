@@ -1,6 +1,7 @@
 const state = {
   entries: [],
   root: null,
+  relationships: null,
   nodeOf: new Map(),
   t0: 0,
   t1: 0,
@@ -155,7 +156,7 @@ function docMeta(doc) {
   };
 }
 function load(doc) {
-  state.meta = doc.entries ? docMeta(doc) : state.meta.agentId ? state.meta : {};
+  state.meta = Array.isArray(doc.entries) ? docMeta(doc) : state.meta.agentId ? state.meta : {};
   state.openKeys.clear();
   setEntries(normalize(doc));
 }
@@ -169,11 +170,16 @@ function setEntries(entries, opts) {
   const renderedTop = topLevel.length;
   const selectedIndex = state.selected && state.selected.n.e ? state.selected.n.e.index : null;
   state.entries = entries;
-  traceState.model = null;
+  if (!opts.keepScroll && opts.anchorIndex == null) {
+    traceState.overviewPage = 0;
+    traceState.eventPage = 0;
+    $('#trace').replaceChildren();
+  }
+  state.relationships = buildRelationships(entries, LIVE ? metadataDroppedRegions() : []);
   state.t0 = entries.length ? entries[0].ts : 0;
   state.t1 = entries.length ? entries[entries.length - 1].ts : 0;
   state.expandedDefault = entries.length <= 3000;
-  const { root, nodeOf } = buildTree(entries, LIVE ? metadataDroppedRegions() : []);
+  const { root, nodeOf } = buildTree(entries, state.relationships);
   state.root = root;
   state.nodeOf = nodeOf;
   state.selected = null;
@@ -315,13 +321,12 @@ async function loadWindow(params) {
   if (L.loading) return;
   setLoading(true);
   try {
-    L.serverQuery = params.query ? params.query : null;
-    $('#squery').value = L.serverQuery || '';
-    L.from = params.from || null;
-    const { page, entries, coverage } = await fetchEntries(
-      { from: L.from, query: L.serverQuery },
-      () => true
-    );
+    const query = params.query || null;
+    const from = params.from || null;
+    const { page, entries, coverage } = await fetchEntries({ from, query }, () => true);
+    L.serverQuery = query;
+    L.from = from;
+    $('#squery').value = query || '';
     if (EXPORT) {
       L.coverage = coverage;
       renderExportBanner(state.exportHeader, L.coverage);
@@ -585,12 +590,13 @@ function parseDump(text) {
   return out;
 }
 function loadFile(file) {
+  if (LIVE) {
+    toast('File imports are not available in live mode. Open a dump viewer to load a file.');
+    return;
+  }
   file.text().then((t) => {
     const doc = parseDump(t);
-    const wasExport = EXPORT;
-    EXPORT = false;
     const n = normalize(doc).length;
-    EXPORT = wasExport;
     if (!n) {
       toast('No oplog entries found in ' + file.name);
       return;
