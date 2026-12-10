@@ -6945,6 +6945,9 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_referred_result_outside_it(
             .await?;
         assert_eq!(added.as_u64(), index);
     }
+    // The stop writes the status of the target now. A later background write would read the oplog
+    // of the target during a batch of the test.
+    executor.stop_when_idle(&target, GATE_TIMEOUT).await?;
 
     let referred = [rpc_start, session, returned];
     let mut results = Vec::new();
@@ -7329,6 +7332,9 @@ impl TargetOplogReader {
             .await?;
         let granted = executor.get_oplog_last_index(&target).await?;
         assert!(granted > 2);
+        // The stop writes the status of the target now. A later background write would read the
+        // oplog of the target and look up its retention during a call of the test.
+        executor.stop_when_idle(&target, GATE_TIMEOUT).await?;
         let (authority, executor) = if expire {
             executor.release().await?;
             force_oplog_retained_start(deps, &context, &target, OplogIndex::from_u64(granted))
@@ -7676,6 +7682,9 @@ async fn oplog_enrichment_checks_the_grant_for_an_rpc_start_that_its_attribution
             .await?;
         assert_eq!(added.as_u64(), index);
     }
+    // The stop writes the status of the target now. A later background write would read the oplog
+    // of the target and look up its retention during a call of the test.
+    executor.stop_when_idle(&target, GATE_TIMEOUT).await?;
     let response = golem_common::serialization::serialize(&HostResponse::from(
         HostResponseGolemRpcInvokeAndAwait {
             result: RecordedRpcResult::Remote(RemoteResultReference {
