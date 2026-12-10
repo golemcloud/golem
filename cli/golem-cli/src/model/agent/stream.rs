@@ -496,5 +496,15 @@ mod tests {
                 ("call".to_string(), a.clone())
             ]
         );
+        assert_eq!(write("hel", &b), vec![]);
+        assert_eq!(write("lo", &b), vec![]);
+        assert_eq!(
+            write(" world\n", &b),
+            vec![("hello world".to_string(), b.clone())]
+        );
+        assert_eq!(write("ta", &a), vec![]);
+        assert_eq!(write("il", &a), vec![]);
+        assert_eq!(lines.flush(), Some(("tail".to_string(), a.clone())));
+        assert_eq!(lines.flush(), None);
     }
 }
