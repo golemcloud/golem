@@ -250,7 +250,9 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.FailedUpdate(FailedUpdateParameters(ts, BigInt(3), None)),
       OplogEntry.CreateResource(CreateResourceParameters(ts, BigInt(1), "handle", "golem:api")),
       OplogEntry.DropResource(DropResourceParameters(ts, BigInt(1), "handle", "golem:api")),
-      OplogEntry.Log(LogParameters(ts, LogLevel.Info, "main", "started", Some(LogTraceContext("trace-1", "span-1")))),
+      OplogEntry.Log(
+        LogParameters(ts, None, LogLevel.Info, "main", "started", Some(LogTraceContext("trace-1", "span-1")))
+      ),
       OplogEntry.ActivatePlugin(ActivatePluginParameters(ts, pluginDesc, sampleCaller)),
       OplogEntry.DeactivatePlugin(DeactivatePluginParameters(ts, pluginDesc, sampleCaller)),
       OplogEntry.Revert(RevertParameters(ts, BigInt(0), BigInt(10), BigInt(3), sampleCaller)),
