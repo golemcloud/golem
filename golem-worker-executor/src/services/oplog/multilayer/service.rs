@@ -44,15 +44,17 @@ impl MultiLayerOplogService {
     }
 
     /// Removes what a stopped delete left of an earlier incarnation of the agent: entries or
-    /// chunks without the `Create` entry. Runs before a create appends its `Create`, so the new
-    /// incarnation shares no index with them. With `Some(shard_epoch)` it records the epoch on
-    /// every layer first and removes under it, so a newer owner's record refuses it. An agent
-    /// that holds `Create` is left to the create's own checks.
+    /// chunks without the `Create` entry. Runs before a create of the incarnation `fingerprint`
+    /// appends its `Create`, so the new incarnation shares no index with them; a layer that keeps
+    /// incarnations apart keeps the directory of `fingerprint`. With `Some(shard_epoch)` it
+    /// records the epoch on every layer first and removes under it, so a newer owner's record
+    /// refuses it. An agent that holds `Create` is left to the create's own checks.
     pub(super) async fn remove_debris(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
         shard_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError> {
         let unreadable = |error: String| OplogError::Maintenance(error);
@@ -81,7 +83,7 @@ impl MultiLayerOplogService {
                 .await?;
             for layer in &self.lower {
                 let opened = layer
-                    .open(owned_agent_id, agent_mode, Some(epoch))
+                    .open(owned_agent_id, agent_mode, fingerprint, Some(epoch))
                     .await
                     .map_err(|error| unreadable(error.to_string()))?;
                 if let Some(fence) = opened.fence() {
@@ -91,11 +93,22 @@ impl MultiLayerOplogService {
         }
         for layer in self.lower.iter().rev() {
             layer
-                .delete(owned_agent_id, agent_mode, shard_epoch)
+                .delete(
+                    owned_agent_id,
+                    agent_mode,
+                    ArchiveIncarnations::AllExcept(fingerprint),
+                    shard_epoch,
+                )
                 .await?;
         }
         self.primary
-            .delete(lifecycle, owned_agent_id, agent_mode, shard_epoch)
+            .delete(
+                lifecycle,
+                owned_agent_id,
+                agent_mode,
+                fingerprint,
+                shard_epoch,
+            )
             .await
     }
 
@@ -594,6 +607,7 @@ impl OplogService for MultiLayerOplogService {
         lifecycle: &mut OplogLifecycleGuard,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError> {
         lifecycle.assert_agent(&owned_agent_id.agent_id);
@@ -604,7 +618,12 @@ impl OplogService for MultiLayerOplogService {
         // removes after the anchor belongs to a deleted incarnation.
         for (level, layer) in self.lower.iter().enumerate().rev() {
             if let Err(error) = layer
-                .delete(owned_agent_id, agent_mode, expected_epoch)
+                .delete(
+                    owned_agent_id,
+                    agent_mode,
+                    ArchiveIncarnations::Only(fingerprint),
+                    expected_epoch,
+                )
                 .await
             {
                 crate::metrics::oplog::record_archive_maintenance_failure("delete");
@@ -614,7 +633,13 @@ impl OplogService for MultiLayerOplogService {
         }
         if let Err(error) = self
             .primary
-            .delete(lifecycle, owned_agent_id, agent_mode, expected_epoch)
+            .delete(
+                lifecycle,
+                owned_agent_id,
+                agent_mode,
+                fingerprint,
+                expected_epoch,
+            )
             .await
         {
             crate::metrics::oplog::record_archive_maintenance_failure("delete");

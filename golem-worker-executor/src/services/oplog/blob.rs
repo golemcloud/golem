@@ -17,7 +17,8 @@ use crate::services::oplog::multilayer::{OplogArchive, OplogArchiveError, OplogA
 use crate::services::oplog::reader::{OplogReadError, OplogReadSource, verify_persisted_entries};
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{
-    ArchiveClaim, CompressedOplogChunk, OplogArchiveService, OplogError, OplogFence, ScanPage,
+    ArchiveClaim, ArchiveIncarnations, CompressedOplogChunk, OplogArchiveService, OplogError,
+    OplogFence, ScanPage,
 };
 use crate::storage::indexed::{IndexedStorage, IndexedStorageNamespace};
 use async_trait::async_trait;
@@ -26,7 +27,7 @@ use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_common::model::type_id::TypeId;
-use golem_common::model::{OwnedAgentId, RetryConfig, ScanCursor, ShardEpoch};
+use golem_common::model::{AgentFingerprint, OwnedAgentId, RetryConfig, ScanCursor, ShardEpoch};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::storage::blob::{
     BlobStorage, BlobStorageLabelledApi, BlobStorageNamespace,
@@ -38,6 +39,8 @@ use tracing::warn;
 
 mod discovery;
 
+pub use discovery::incarnation_directory;
+
 const FENCE_LABELS: StreamLabels = StreamLabels {
     svc: "blob_oplog",
     entity: "blob_fence",
@@ -48,8 +51,9 @@ const FENCE_LABELS: StreamLabels = StreamLabels {
 /// An oplog archive implementation that stores compressed chunks of the oplog in the configured
 /// blob storage.
 ///
-/// The objects in the agent's directory are the archive: a listing finds the chunks by their
-/// names, which carry their index ranges. A writer publishes a chunk at a fresh key in three
+/// Each incarnation of an agent has a directory of its own, `{agent}/{fingerprint}`, and its
+/// objects are its archive: a listing finds the chunks by their names, which carry their index
+/// ranges. A writer publishes a chunk at a fresh key in three
 /// steps: it reserves the key with zero bytes, checks that its epoch is still the one recorded on
 /// the level's fence in indexed storage, and replaces the reservation only while it is unchanged.
 /// A writer that records a newer epoch first retires every reservation that still holds zero
@@ -99,28 +103,62 @@ impl BlobOplogArchiveService {
     ) -> BlobStorageNamespace {
         BlobOplogArchive::blob_namespace(owned_agent_id, agent_mode, self.level)
     }
+
+    /// The directory of the incarnation that the level holds for the agent, for a read that
+    /// does not know the incarnation; see [`discovery::current_incarnation`].
+    async fn incarnation(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> OplogArchiveResult<Option<String>> {
+        let incarnations = discovery::incarnations(
+            self.blob_storage.as_ref(),
+            &self.namespace(owned_agent_id, agent_mode),
+            &owned_agent_id.agent_id,
+        )
+        .await?;
+        Ok(discovery::current_incarnation(
+            &incarnations,
+            &owned_agent_id.agent_id,
+        ))
+    }
+
+    async fn open_directory(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        directory: String,
+        shard_epoch: Option<ShardEpoch>,
+    ) -> OplogArchiveResult<BlobOplogArchive> {
+        BlobOplogArchive::opened(
+            owned_agent_id.clone(),
+            agent_mode,
+            directory,
+            self.blob_storage.clone(),
+            self.indexed_storage.clone(),
+            self.level,
+            self.retry_config.clone(),
+            shard_epoch,
+        )
+        .await
+    }
 }
 
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl OplogArchiveService for BlobOplogArchiveService {
+    /// The handle reads and writes the directory of the incarnation `fingerprint` only.
     async fn open(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
         shard_epoch: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
+        let directory = discovery::incarnation_directory(&owned_agent_id.agent_id, fingerprint);
         Ok(Arc::new(
-            BlobOplogArchive::opened(
-                owned_agent_id.clone(),
-                agent_mode,
-                self.blob_storage.clone(),
-                self.indexed_storage.clone(),
-                self.level,
-                self.retry_config.clone(),
-                shard_epoch,
-            )
-            .await?,
+            self.open_directory(owned_agent_id, agent_mode, directory, shard_epoch)
+                .await?,
         ))
     }
 
@@ -128,18 +166,20 @@ impl OplogArchiveService for BlobOplogArchiveService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
         shard_epoch: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
-        self.open(owned_agent_id, agent_mode, shard_epoch).await
+        self.open(owned_agent_id, agent_mode, fingerprint, shard_epoch)
+            .await
     }
 
-    /// Retires the `Create` chunks, lists every object of the agent, removes the fence with its
-    /// recorded generation, and then removes the listed objects by key. It never removes the
-    /// directory: a newer owner can publish there once the fence is gone, and its keys are fresh,
-    /// so they are not in the listing. The agent's transfer stopped before the delete, so every
-    /// key it reserved is in the listing, and a replacement still on its way finds its
-    /// reservation removed. A reservation that lands after the listing has zero bytes; listings
-    /// ignore it, and the next writable open retires it.
+    /// Retires the `Create` chunks of the deleted incarnations, removes the fence with its
+    /// recorded generation, then removes the directories of those incarnations. A writer checks
+    /// the fence after it reserves a key, so a writer whose check passed reserved its key before
+    /// the fence went, and the directory delete removes the reservation: its replacement can no
+    /// longer land. The directory of another incarnation stays, so a delete that a newer owner's
+    /// record no longer refuses, as after that owner released its rows, cannot remove the
+    /// objects or the retention record of the agent created again.
     ///
     /// With `Some(expected_epoch)`, a level that holds `Create` gives it up only to that epoch.
     /// The delete reads each `Create` chunk with its validator before it checks the epoch, and
@@ -150,6 +190,7 @@ impl OplogArchiveService for BlobOplogArchiveService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        incarnations: ArchiveIncarnations,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError> {
         let namespace = self.namespace(owned_agent_id, agent_mode);
@@ -160,13 +201,37 @@ impl OplogArchiveService for BlobOplogArchiveService {
                 owned_agent_id.agent_id
             ))
         };
+        let directories = match incarnations {
+            ArchiveIncarnations::Only(fingerprint) => vec![discovery::incarnation_directory(
+                &owned_agent_id.agent_id,
+                fingerprint,
+            )],
+            ArchiveIncarnations::AllExcept(fingerprint) => {
+                let kept = discovery::incarnation_directory(&owned_agent_id.agent_id, fingerprint);
+                discovery::incarnations(
+                    self.blob_storage.as_ref(),
+                    &namespace,
+                    &owned_agent_id.agent_id,
+                )
+                .await
+                .map_err(|error| maintenance("list the incarnations of", &error))?
+                .into_keys()
+                .filter(|directory| *directory != kept)
+                .collect()
+            }
+        };
         if let Some(expected_epoch) = expected_epoch {
             // The read comes before the check: an open that pins after the read changes the
             // bytes, so the replacement below fails, and an open that pinned before it recorded
             // its epoch first, so the check refuses the delete.
-            let anchors = read_anchors(self.blob_storage.as_ref(), &namespace, owned_agent_id)
-                .await
-                .map_err(|error| maintenance("read the anchor of", &error))?;
+            let mut anchors = Vec::new();
+            for directory in &directories {
+                anchors.extend(
+                    read_anchors(self.blob_storage.as_ref(), &namespace, directory)
+                        .await
+                        .map_err(|error| maintenance("read the anchor of", &error))?,
+                );
+            }
             // The delete records its epoch as an open does (a release removed the record with the
             // rows), so a newer owner's record refuses it before it touches the level.
             fence.record_epoch(expected_epoch).await?;
@@ -192,22 +257,17 @@ impl OplogArchiveService for BlobOplogArchiveService {
                 }
             }
         }
-        // The listing comes while the fence still stands: a newer owner records its epoch before
-        // it reserves a key, so a key in the listing is this incarnation's, or its owner's record
-        // refuses the fence removal below and nothing is removed.
-        let objects = discovery::agent_objects(
-            self.blob_storage.as_ref(),
-            &namespace,
-            &owned_agent_id.agent_id,
-        )
-        .await
-        .map_err(|error| maintenance("list", &error))?;
+        // A newer owner that recorded its epoch since refuses the removal of its record, and the
+        // directories stay.
         fence.delete(expected_epoch).await?;
-        self.blob_storage
-            .with("blob_oplog", "delete")
-            .delete_many(namespace, &objects)
-            .await
-            .map_err(|error| maintenance("drop", &error))
+        for directory in directories {
+            self.blob_storage
+                .with("blob_oplog", "delete")
+                .delete_dir(namespace.clone(), Path::new(&directory))
+                .await
+                .map_err(|error| maintenance("drop", &error))?;
+        }
+        Ok(())
     }
 
     async fn read_source(
@@ -217,12 +277,18 @@ impl OplogArchiveService for BlobOplogArchiveService {
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
-        let archive = self
-            .open(owned_agent_id, agent_mode, None)
+        let source = OplogReadSource::Archive(self.level);
+        let Some(directory) = self
+            .incarnation(owned_agent_id, agent_mode)
             .await
-            .map_err(|error| {
-                OplogReadError::of_archive(OplogReadSource::Archive(self.level), error)
-            })?;
+            .map_err(|error| OplogReadError::of_archive(source, error))?
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let archive = self
+            .open_directory(owned_agent_id, agent_mode, directory, None)
+            .await
+            .map_err(|error| OplogReadError::of_archive(source, error))?;
         archive.read_source(idx, n).await
     }
 
@@ -264,10 +330,13 @@ impl OplogArchiveService for BlobOplogArchiveService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> OplogArchiveResult<OplogIndex> {
+        let Some(directory) = self.incarnation(owned_agent_id, agent_mode).await? else {
+            return Ok(OplogIndex::NONE);
+        };
         discovery::last_index(
             self.blob_storage.as_ref(),
             &self.namespace(owned_agent_id, agent_mode),
-            &owned_agent_id.agent_id,
+            &directory,
         )
         .await
     }
@@ -277,7 +346,10 @@ impl OplogArchiveService for BlobOplogArchiveService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> OplogArchiveResult<Option<OplogRetention>> {
-        let key = discovery::retention_key(&owned_agent_id.agent_id);
+        let Some(directory) = self.incarnation(owned_agent_id, agent_mode).await? else {
+            return Ok(None);
+        };
+        let key = discovery::retention_key(&directory);
         let Some(bytes) = self
             .blob_storage
             .with("blob_oplog", "read_retention")
@@ -306,25 +378,22 @@ impl OplogArchiveService for BlobOplogArchiveService {
     }
 }
 
-/// The `Create` chunks of the agent with the validator and the bytes that each holds, without
-/// the chunks that a delete retired since the listing.
+/// The `Create` chunks in the incarnation's directory with the validator and the bytes that each
+/// holds, without the chunks that a delete retired since the listing.
 async fn read_anchors(
     storage: &(dyn BlobStorage + Send + Sync),
     namespace: &BlobStorageNamespace,
-    owned_agent_id: &OwnedAgentId,
+    directory: &str,
 ) -> OplogArchiveResult<Vec<(Box<Path>, String, Vec<u8>)>> {
     let mut anchors = Vec::new();
-    for path in discovery::anchor_chunks(storage, namespace, &owned_agent_id.agent_id).await? {
+    for path in discovery::anchor_chunks(storage, namespace, directory).await? {
         let read = storage
             .get_archive_chunk(namespace, &path)
             .await
             .map_err(|error| {
                 OplogArchiveError::of_blob(
                     &error,
-                    format!(
-                        "failed to read the `Create` chunk of {} in blob storage: {error}",
-                        owned_agent_id.agent_id
-                    ),
+                    format!("failed to read the `Create` chunk in {directory}: {error}"),
                 )
             })?;
         if let Some((bytes, validator)) = read
@@ -340,6 +409,8 @@ async fn read_anchors(
 struct BlobOplogArchive {
     owned_agent_id: OwnedAgentId,
     agent_mode: AgentMode,
+    /// The directory of the incarnation that this handle reads and writes.
+    directory: String,
     blob_storage: Arc<dyn BlobStorage + Send + Sync>,
     indexed_storage: Arc<dyn IndexedStorage + Send + Sync>,
     level: usize,
@@ -369,9 +440,11 @@ impl BlobOplogArchive {
     /// that records its epoch settles the reservations of earlier writers before it is returned,
     /// so it reads the archive only after no former owner's upload can land. A record that fails
     /// for another reason than a newer owner's fails the open.
+    #[allow(clippy::too_many_arguments)]
     async fn opened(
         owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
+        directory: String,
         blob_storage: Arc<dyn BlobStorage + Send + Sync>,
         indexed_storage: Arc<dyn IndexedStorage + Send + Sync>,
         level: usize,
@@ -398,6 +471,7 @@ impl BlobOplogArchive {
         let archive = BlobOplogArchive {
             owned_agent_id,
             agent_mode,
+            directory,
             blob_storage,
             indexed_storage,
             level,
@@ -409,7 +483,7 @@ impl BlobOplogArchive {
             discovery::settle(
                 archive.blob_storage.as_ref(),
                 &archive.namespace(),
-                &archive.owned_agent_id.agent_id,
+                &archive.directory,
             )
             .await?;
             archive.pin_anchor().await?;
@@ -424,8 +498,7 @@ impl BlobOplogArchive {
     /// writes.
     async fn pin_anchor(&self) -> OplogArchiveResult<()> {
         let namespace = self.namespace();
-        let anchors =
-            read_anchors(self.blob_storage.as_ref(), &namespace, &self.owned_agent_id).await?;
+        let anchors = read_anchors(self.blob_storage.as_ref(), &namespace, &self.directory).await?;
         for (path, validator, bytes) in anchors {
             let mut chunk: CompressedOplogChunk = golem_common::serialization::decode(&bytes)
                 .map_err(|error| {
@@ -457,7 +530,7 @@ impl BlobOplogArchive {
             // The chunk changed since it was read: another open pinned it, which pins it for this
             // one too, or a delete retired it, and then the agent this open read is gone.
             if !pinned
-                && !read_anchors(self.blob_storage.as_ref(), &namespace, &self.owned_agent_id)
+                && !read_anchors(self.blob_storage.as_ref(), &namespace, &self.directory)
                     .await?
                     .iter()
                     .any(|(anchor, _, _)| *anchor == path)
@@ -608,11 +681,7 @@ impl BlobOplogArchive {
         last: OplogIndex,
         bytes: &[u8],
     ) -> Result<(), OplogError> {
-        let key = PathBuf::from(discovery::chunk_key(
-            &self.owned_agent_id.agent_id,
-            first,
-            last,
-        ));
+        let key = PathBuf::from(discovery::chunk_key(&self.directory, first, last));
         // One request: a repeat at the same key could restore a reservation that a new owner
         // has already settled. A failure abandons the key, which settlement retires later.
         let validator = self
@@ -700,7 +769,7 @@ impl OplogArchive for BlobOplogArchive {
         let mut chunks = discovery::list_chunks(
             self.blob_storage.as_ref(),
             &self.namespace(),
-            &self.owned_agent_id.agent_id,
+            &self.directory,
             "read",
             |first, last| first <= end && last >= idx,
         )
@@ -782,8 +851,8 @@ impl OplogArchive for BlobOplogArchive {
     /// touches storage, and an open of the agent created again waits for the old handle's close,
     /// so no publication of the deleted incarnation starts after the delete. A request already on
     /// its way can land late: a reservation is a zero-byte object that listings ignore and the
-    /// next writable open retires, and a replacement finds its reservation removed by the delete,
-    /// whose listing holds every key that the stopped transfer reserved.
+    /// next writable open retires, and a replacement finds its reservation removed with the
+    /// incarnation's directory.
     async fn append_claimed(
         &self,
         chunk: &[(OplogIndex, OplogEntry)],
@@ -802,6 +871,7 @@ impl OplogArchive for BlobOplogArchive {
         let uncached = Self::opened(
             self.owned_agent_id.clone(),
             self.agent_mode,
+            self.directory.clone(),
             self.blob_storage.clone(),
             self.indexed_storage.clone(),
             self.level,
@@ -821,7 +891,7 @@ impl OplogArchive for BlobOplogArchive {
         discovery::last_index(
             self.blob_storage.as_ref(),
             &self.namespace(),
-            &self.owned_agent_id.agent_id,
+            &self.directory,
         )
         .await
     }
@@ -833,7 +903,7 @@ impl OplogArchive for BlobOplogArchive {
         let dropped = discovery::list_chunks(
             self.blob_storage.as_ref(),
             &self.namespace(),
-            &self.owned_agent_id.agent_id,
+            &self.directory,
             "drop_prefix",
             |_, last| last <= last_dropped_id,
         )
@@ -869,7 +939,7 @@ impl OplogArchive for BlobOplogArchive {
         Ok(discovery::list_chunks(
             self.blob_storage.as_ref(),
             &self.namespace(),
-            &self.owned_agent_id.agent_id,
+            &self.directory,
             "length",
             |_, _| true,
         )
@@ -899,7 +969,7 @@ impl OplogArchive for BlobOplogArchive {
             return Ok(false);
         }
         self.fence.assert_epoch().await?;
-        let key = discovery::retention_key(&self.owned_agent_id.agent_id);
+        let key = discovery::retention_key(&self.directory);
         match retention {
             Some(retention) => {
                 let encoded = golem_common::serialization::serialize(&retention)

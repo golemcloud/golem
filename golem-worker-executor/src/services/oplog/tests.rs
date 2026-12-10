@@ -172,11 +172,12 @@ impl OplogArchiveService for RecordingArchiveService {
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
+        fingerprint: golem_common::model::AgentFingerprint,
         shard_epoch: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
         self.calls.open.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(RecordingArchive {
-            inner: self.inner.open(id, mode, shard_epoch).await?,
+            inner: self.inner.open(id, mode, fingerprint, shard_epoch).await?,
             calls: self.calls.clone(),
         }))
     }
@@ -184,11 +185,15 @@ impl OplogArchiveService for RecordingArchiveService {
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
+        fingerprint: golem_common::model::AgentFingerprint,
         shard_epoch: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
         self.calls.open_fresh.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(RecordingArchive {
-            inner: self.inner.open_fresh(id, mode, shard_epoch).await?,
+            inner: self
+                .inner
+                .open_fresh(id, mode, fingerprint, shard_epoch)
+                .await?,
             calls: self.calls.clone(),
         }))
     }
@@ -196,9 +201,12 @@ impl OplogArchiveService for RecordingArchiveService {
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
+        incarnations: crate::services::oplog::ArchiveIncarnations,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError> {
-        self.inner.delete(id, mode, expected_epoch).await
+        self.inner
+            .delete(id, mode, incarnations, expected_epoch)
+            .await
     }
     async fn read_source(
         &self,
@@ -299,6 +307,10 @@ pub(super) fn test_type_id() -> golem_common::model::type_id::TypeId {
     golem_common::model::type_id::TypeId::try_from(7u32).unwrap()
 }
 
+/// The incarnation of the agents in these tests. The archive levels keep incarnations apart, so
+/// a test that writes, reads and deletes one agent uses one fingerprint throughout.
+pub const TEST_FINGERPRINT: AgentFingerprint = AgentFingerprint(Uuid::from_u128(0x7e57));
+
 pub(crate) fn make_agent_metadata(
     agent_id: AgentId,
     created_by: AccountId,
@@ -320,7 +332,7 @@ pub(crate) fn make_agent_metadata(
         parent: None,
         last_known_status: AgentStatusRecord::default(),
         constructor_parameters: None,
-        fingerprint: AgentFingerprint::new(),
+        fingerprint: TEST_FINGERPRINT,
         agent_mode: AgentMode::Durable,
         create_request: golem_common::model::oplog::CreateRequest::new(
             golem_common::model::oplog::CreateRequestKind::GetOrCreate,
@@ -390,12 +402,13 @@ impl OplogArchiveService for BlockingArchiveService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: golem_common::model::AgentFingerprint,
         shard_epoch: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
         Ok(Arc::new(BlockingArchive {
             inner: self
                 .inner
-                .open(owned_agent_id, agent_mode, shard_epoch)
+                .open(owned_agent_id, agent_mode, fingerprint, shard_epoch)
                 .await?,
             pause_at: self.pause_at,
             paused: self.paused.clone(),
@@ -408,12 +421,13 @@ impl OplogArchiveService for BlockingArchiveService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: golem_common::model::AgentFingerprint,
         shard_epoch: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
         Ok(Arc::new(BlockingArchive {
             inner: self
                 .inner
-                .open_fresh(owned_agent_id, agent_mode, shard_epoch)
+                .open_fresh(owned_agent_id, agent_mode, fingerprint, shard_epoch)
                 .await?,
             pause_at: self.pause_at,
             paused: self.paused.clone(),
@@ -426,10 +440,11 @@ impl OplogArchiveService for BlockingArchiveService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        incarnations: crate::services::oplog::ArchiveIncarnations,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError> {
         self.inner
-            .delete(owned_agent_id, agent_mode, expected_epoch)
+            .delete(owned_agent_id, agent_mode, incarnations, expected_epoch)
             .await
     }
 
@@ -2058,9 +2073,31 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
             let _ = started.send(());
             let _ = release.await;
         }
-        self.inner
+        if self
+            .fail_delete_after
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                remaining.checked_sub(1)
+            })
+            == Ok(1)
+        {
+            return Err(anyhow::anyhow!("injected blob delete failure"));
+        }
+        let fail_after_commit = self.fail_delete_after_commit.try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |remaining| remaining.checked_sub(1),
+        ) == Ok(1);
+        let removed = self
+            .inner
             .delete_dir_at(target_label, op_label, namespace, path)
-            .await
+            .await?;
+        if fail_after_commit {
+            Err(anyhow::anyhow!(
+                "injected indeterminate blob delete failure"
+            ))
+        } else {
+            Ok(removed)
+        }
     }
 
     async fn exists_at(
@@ -2233,7 +2270,12 @@ async fn an_ephemeral_create_over_the_debris_of_a_stopped_delete_removes_it_firs
         .rounded()
     };
     lower1
-        .open(&owned_agent_id, AgentMode::Ephemeral, None)
+        .open(
+            &owned_agent_id,
+            AgentMode::Ephemeral,
+            TEST_FINGERPRINT,
+            None,
+        )
         .await
         .unwrap()
         .append(&[
@@ -2913,7 +2955,7 @@ async fn a_layered_oplog_length_counts_every_layer(_tracing: &Tracing) {
             .unwrap();
     }
     let archived = lower
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
@@ -3200,7 +3242,7 @@ async fn lifecycle_reader_blocks_delete_and_late_drop_cannot_remove_replacement(
             let mut guard = lock.await;
             old.stop_and_wait().await.unwrap();
             service
-                .delete(&mut guard, &id, AgentMode::Durable, None)
+                .delete(&mut guard, &id, AgentMode::Durable, TEST_FINGERPRINT, None)
                 .await
                 .unwrap();
             let next_lifecycle = service.lock_lifecycle(&id.agent_id);
@@ -4251,6 +4293,7 @@ async fn a_delete_that_outlived_the_shard_leaves_the_oplog_to_its_new_owner(_tra
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
             &owned_agent_id,
             AgentMode::Durable,
+            TEST_FINGERPRINT,
             Some(ShardEpoch(5)),
         )
         .await;
@@ -6099,13 +6142,13 @@ async fn ephemeral_read_exact_across_archive_layers(_tracing: &Tracing) {
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     let secondary_length = secondary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
         .await;
     let tertiary_length = tertiary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
@@ -6854,7 +6897,12 @@ async fn a_late_archive_upload_cannot_land_after_its_append_failed(_tracing: &Tr
     let archive_service = Arc::new(blob_archive(indexed.clone(), blobs.clone(), 1));
     let (_, owned, metadata) = archive_open_agent("cold-late-publication");
     let archive = archive_service
-        .open_fresh(&owned, AgentMode::Durable, Some(ShardEpoch(5)))
+        .open_fresh(
+            &owned,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(5)),
+        )
         .await
         .unwrap();
     let expected = transfer_test_entries();
@@ -6909,7 +6957,12 @@ async fn a_former_owners_paused_upload_cannot_land_after_a_new_owner_opens(_trac
     let blobs: Arc<dyn BlobStorage + Send + Sync> = blob_storage.clone();
     let (_, owned, metadata) = archive_open_agent("cold-late-publication-after-takeover");
     let old = blob_archive(indexed.clone(), blobs.clone(), 1)
-        .open_fresh(&owned, AgentMode::Durable, Some(ShardEpoch(5)))
+        .open_fresh(
+            &owned,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(5)),
+        )
         .await
         .unwrap();
     let expected = transfer_test_entries();
@@ -6925,7 +6978,12 @@ async fn a_former_owners_paused_upload_cannot_land_after_a_new_owner_opens(_trac
     // The old owner has reserved its key and passed its epoch check; its upload is paused.
     let cold_archive_service = Arc::new(blob_archive(indexed.clone(), blobs.clone(), 1));
     let new_owner = cold_archive_service
-        .open(&owned, AgentMode::Durable, Some(ShardEpoch(6)))
+        .open(
+            &owned,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(6)),
+        )
         .await
         .unwrap();
     assert_eq!(blob_objects(&blobs, &owned, 1).await, 0);
@@ -7024,7 +7082,12 @@ async fn blob_anchored_agent(
         (OplogIndex::from_u64(2), OplogEntry::suspend().rounded()),
     ]);
     blob_archive(indexed.clone(), blob_storage.clone(), 1)
-        .open_fresh(&owned, AgentMode::Durable, Some(ShardEpoch(5)))
+        .open_fresh(
+            &owned,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(5)),
+        )
         .await
         .unwrap()
         .append(&expected.clone().into_iter().collect::<Vec<_>>())
@@ -7068,6 +7131,7 @@ async fn a_delete_paused_before_its_anchor_step_loses_to_a_takeover(_tracing: &T
                     &mut deleting.lock_lifecycle(&owned.agent_id).await,
                     &owned,
                     AgentMode::Durable,
+                    TEST_FINGERPRINT,
                     Some(ShardEpoch(5)),
                 )
                 .await
@@ -7100,9 +7164,13 @@ async fn a_delete_paused_before_its_anchor_step_loses_to_a_takeover(_tracing: &T
     assert_eq!(blob_objects(&blobs, &owned, 1).await, 2);
 }
 
+/// The fingerprint of the agent created again after a delete of the [`TEST_FINGERPRINT`]
+/// incarnation.
+const RECREATED_FINGERPRINT: AgentFingerprint = AgentFingerprint(Uuid::from_u128(0x7e58));
+
 /// A delete that removed the blob level's fence record and then pauses before it removes the
-/// agent's objects, while a newer owner records its epoch and publishes a new incarnation in the
-/// same directory: the delete removes only its own incarnation's objects.
+/// deleted incarnation's directory, while a newer owner records its epoch and publishes the agent
+/// created again: the delete removes only its own incarnation's objects.
 #[test]
 #[test_r::timeout("30s")]
 async fn a_delete_paused_after_its_fence_keeps_the_chunks_of_a_newer_incarnation(
@@ -7116,7 +7184,12 @@ async fn a_delete_paused_after_its_fence_keeps_the_chunks_of_a_newer_incarnation
         let owned = owned.clone();
         async move {
             deleting
-                .delete(&owned, AgentMode::Durable, Some(ShardEpoch(5)))
+                .delete(
+                    &owned,
+                    AgentMode::Durable,
+                    ArchiveIncarnations::Only(TEST_FINGERPRINT),
+                    Some(ShardEpoch(5)),
+                )
                 .await
         }
     });
@@ -7128,7 +7201,12 @@ async fn a_delete_paused_after_its_fence_keeps_the_chunks_of_a_newer_incarnation
     ]);
     let newer = blob_archive(indexed.clone(), blob_storage.clone(), 1);
     newer
-        .open(&owned, AgentMode::Durable, Some(ShardEpoch(6)))
+        .open(
+            &owned,
+            AgentMode::Durable,
+            RECREATED_FINGERPRINT,
+            Some(ShardEpoch(6)),
+        )
         .await
         .unwrap()
         .append(&recreated.clone().into_iter().collect::<Vec<_>>())
@@ -7142,7 +7220,12 @@ async fn a_delete_paused_after_its_fence_keeps_the_chunks_of_a_newer_incarnation
         "the newer incarnation's `Create` chunk survives the old delete"
     );
     let reopened = newer
-        .open(&owned, AgentMode::Durable, Some(ShardEpoch(6)))
+        .open(
+            &owned,
+            AgentMode::Durable,
+            RECREATED_FINGERPRINT,
+            Some(ShardEpoch(6)),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -7169,6 +7252,7 @@ async fn a_delete_that_reads_the_anchor_after_a_takeover_pinned_it_is_refused(_t
                     &mut deleting.lock_lifecycle(&owned.agent_id).await,
                     &owned,
                     AgentMode::Durable,
+                    TEST_FINGERPRINT,
                     Some(ShardEpoch(5)),
                 )
                 .await
@@ -7224,6 +7308,7 @@ async fn an_open_whose_pin_loses_to_a_delete_fails_and_the_delete_keeps_the_leve
                     &mut deleting.lock_lifecycle(&owned.agent_id).await,
                     &owned,
                     AgentMode::Durable,
+                    TEST_FINGERPRINT,
                     Some(ShardEpoch(5)),
                 )
                 .await
@@ -7304,7 +7389,12 @@ async fn a_stale_delete_leaves_the_blob_level_of_a_newer_owner_alone(_tracing: &
     drop(created);
     let blobs: Arc<dyn BlobStorage + Send + Sync> = blob_storage.clone();
     let newer_level = blob_archive(indexed.clone(), blobs.clone(), 1)
-        .open(&owned, AgentMode::Durable, Some(ShardEpoch(6)))
+        .open(
+            &owned,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(6)),
+        )
         .await
         .unwrap();
 
@@ -7314,6 +7404,7 @@ async fn a_stale_delete_leaves_the_blob_level_of_a_newer_owner_alone(_tracing: &
                 &mut stale.lock_lifecycle(&owned.agent_id).await,
                 &owned,
                 AgentMode::Durable,
+                TEST_FINGERPRINT,
                 Some(ShardEpoch(5)),
             )
             .await,
@@ -7339,6 +7430,7 @@ async fn an_agent_deleted_before_a_takeover_does_not_exist_for_it(_tracing: &Tra
             &mut deleting.lock_lifecycle(&owned.agent_id).await,
             &owned,
             AgentMode::Durable,
+            TEST_FINGERPRINT,
             Some(ShardEpoch(5)),
         )
         .await
@@ -7386,7 +7478,7 @@ async fn a_create_over_the_debris_of_a_stopped_delete_removes_it_first(_tracing:
             "test",
             "anchor",
             namespace.clone(),
-            Path::new(&agent_path_segment(&owned.agent_id)),
+            Path::new(&incarnation_directory(&owned.agent_id, TEST_FINGERPRINT)),
         )
         .await
         .unwrap()
@@ -7420,7 +7512,10 @@ async fn a_create_over_the_debris_of_a_stopped_delete_removes_it_first(_tracing:
             &owned,
             AgentMode::Durable,
             recreated.clone(),
-            metadata.clone(),
+            AgentMetadata {
+                fingerprint: RECREATED_FINGERPRINT,
+                ..metadata.clone()
+            },
             default_last_known_status(),
             default_execution_status(AgentMode::Durable),
             Some(ShardEpoch(6)),
@@ -7478,6 +7573,7 @@ async fn a_paused_constructor_creates_after_a_newer_owner_deleted_the_agent(_tra
             &mut newer.lock_lifecycle(&owned.agent_id).await,
             &owned,
             AgentMode::Durable,
+            TEST_FINGERPRINT,
             Some(ShardEpoch(6)),
         )
         .await
@@ -8187,7 +8283,7 @@ async fn multilayer_transfers_entries_after_limit_reached(
             .unwrap();
 
         let secondary_length = secondary_layer
-            .open(&owned_agent_id, AgentMode::Durable, None)
+            .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
             .await
             .unwrap()
             .length()
@@ -8224,13 +8320,13 @@ async fn multilayer_transfers_entries_after_limit_reached(
         .await
         .unwrap();
     let secondary_length = secondary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
         .await;
     let tertiary_length = tertiary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
@@ -8383,13 +8479,13 @@ async fn read_from_archive_impl(use_blob: bool) {
         .await
         .unwrap();
     let secondary_length = secondary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
         .await;
     let tertiary_length = tertiary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
@@ -8946,7 +9042,7 @@ async fn transient_compressed_archive_failure_retries_without_losing_source(_tra
     );
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 43));
     let target = service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
 
@@ -8984,7 +9080,7 @@ async fn indeterminate_compressed_archive_write_reconciles_before_dropping_sourc
     let service = CompressedOplogArchiveService::new(storage, 1, immediate_archive_retry_config(1));
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 44));
     let target = service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
 
@@ -9028,7 +9124,7 @@ async fn partial_compressed_archive_write_can_be_retried_without_data_loss(_trac
     let service = CompressedOplogArchiveService::new(storage, 1, immediate_archive_retry_config(1));
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 45));
     let target = service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
     let layers = nev![
@@ -9075,6 +9171,7 @@ async fn permanent_archive_failure_isolated_from_other_agents(_tracing: &Tracing
         .open_fresh(
             &OwnedAgentId::new(environment_id, &AgentId::from_parts(7, 1)),
             AgentMode::Durable,
+            TEST_FINGERPRINT,
             None,
         )
         .await
@@ -9102,6 +9199,7 @@ async fn permanent_archive_failure_isolated_from_other_agents(_tracing: &Tracing
         .open_fresh(
             &OwnedAgentId::new(environment_id, &AgentId::from_parts(7, 2)),
             AgentMode::Durable,
+            TEST_FINGERPRINT,
             None,
         )
         .await
@@ -9350,6 +9448,7 @@ async fn blob_archive_write_failure_preserves_transfer_source(_tracing: &Tracing
         .open_fresh(
             &OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 48)),
             AgentMode::Durable,
+            TEST_FINGERPRINT,
             None,
         )
         .await
@@ -9388,7 +9487,12 @@ async fn a_blob_upload_whose_reply_is_lost_is_read_back(_tracing: &Tracing) {
     let service = blob_archive(Arc::new(InMemoryIndexedStorage::new()), blobs.clone(), 1);
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 200));
     let archive = service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(1)))
+        .open_fresh(
+            &owned_agent_id,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(1)),
+        )
         .await
         .unwrap();
 
@@ -9415,7 +9519,12 @@ async fn a_blob_upload_that_fails_before_it_lands_is_retired_and_its_retry_succe
     let service = blob_archive(Arc::new(InMemoryIndexedStorage::new()), blobs.clone(), 1);
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 201));
     let archive = service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(1)))
+        .open_fresh(
+            &owned_agent_id,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(1)),
+        )
         .await
         .unwrap();
     let entries = expected.clone().into_iter().collect::<Vec<_>>();
@@ -9444,15 +9553,18 @@ async fn a_leftover_blob_reservation_is_never_read_and_a_new_owner_retires_it(_t
     let blobs: Arc<dyn BlobStorage + Send + Sync> = storage.clone();
     let service = blob_archive(Arc::new(InMemoryIndexedStorage::new()), blobs.clone(), 1);
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 202));
-    let key = PathBuf::from(agent_path_segment(&owned_agent_id.agent_id))
-        .join(format!("chunk-1-2-{}", uuid::Uuid::new_v4()));
+    let key = PathBuf::from(incarnation_directory(
+        &owned_agent_id.agent_id,
+        TEST_FINGERPRINT,
+    ))
+    .join(format!("chunk-1-2-{}", uuid::Uuid::new_v4()));
     let validator = storage
         .reserve_archive_chunk_once(&blob_level_namespace(&owned_agent_id, 1), &key, b"")
         .await
         .unwrap();
 
     let reader = service
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
     assert_eq!(reader.length().await.unwrap(), 0);
@@ -9467,7 +9579,12 @@ async fn a_leftover_blob_reservation_is_never_read_and_a_new_owner_retires_it(_t
     assert_eq!(blob_objects(&blobs, &owned_agent_id, 1).await, 1);
 
     service
-        .open(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(1)))
+        .open(
+            &owned_agent_id,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(1)),
+        )
         .await
         .unwrap();
     assert_eq!(blob_objects(&blobs, &owned_agent_id, 1).await, 0);
@@ -9503,7 +9620,12 @@ async fn a_blob_upload_paused_across_a_delete_and_a_same_epoch_recreate_cannot_l
     ));
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 203));
     let incarnation_a = service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(1)))
+        .open_fresh(
+            &owned_agent_id,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(1)),
+        )
         .await
         .unwrap();
     let (started, release) = storage.pause_next_put();
@@ -9515,11 +9637,21 @@ async fn a_blob_upload_paused_across_a_delete_and_a_same_epoch_recreate_cannot_l
     started.await.unwrap();
 
     service
-        .delete(&owned_agent_id, AgentMode::Durable, None)
+        .delete(
+            &owned_agent_id,
+            AgentMode::Durable,
+            ArchiveIncarnations::Only(TEST_FINGERPRINT),
+            None,
+        )
         .await
         .unwrap();
     let incarnation_b = service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(1)))
+        .open_fresh(
+            &owned_agent_id,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(1)),
+        )
         .await
         .unwrap();
     release.send(()).unwrap();
@@ -9548,7 +9680,12 @@ async fn a_late_reservation_of_a_deleted_incarnation_is_invisible_and_retired(_t
     let service = blob_archive(Arc::new(InMemoryIndexedStorage::new()), blobs.clone(), 1);
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 204));
     let incarnation_a = service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(1)))
+        .open_fresh(
+            &owned_agent_id,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(1)),
+        )
         .await
         .unwrap();
     storage.hold_next_reserve();
@@ -9558,11 +9695,21 @@ async fn a_late_reservation_of_a_deleted_incarnation_is_invisible_and_retired(_t
     drop(incarnation_a);
 
     service
-        .delete(&owned_agent_id, AgentMode::Durable, None)
+        .delete(
+            &owned_agent_id,
+            AgentMode::Durable,
+            ArchiveIncarnations::Only(TEST_FINGERPRINT),
+            None,
+        )
         .await
         .unwrap();
     let incarnation_b = service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(1)))
+        .open_fresh(
+            &owned_agent_id,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(1)),
+        )
         .await
         .unwrap();
     incarnation_b.append(&entries).await.unwrap();
@@ -9599,7 +9746,12 @@ async fn a_late_reservation_of_a_deleted_incarnation_is_invisible_and_retired(_t
     drop(incarnation_b);
 
     let reopened = service
-        .open(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(1)))
+        .open(
+            &owned_agent_id,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(1)),
+        )
         .await
         .unwrap();
     assert!(
@@ -9624,7 +9776,12 @@ async fn a_blob_read_lists_once_and_reads_only_the_overlapping_chunks(_tracing: 
     let service = blob_archive(Arc::new(InMemoryIndexedStorage::new()), blobs.clone(), 1);
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 205));
     let writer = service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(1)))
+        .open_fresh(
+            &owned_agent_id,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(1)),
+        )
         .await
         .unwrap();
     let entries = (1..=6)
@@ -9657,7 +9814,7 @@ async fn a_blob_read_lists_once_and_reads_only_the_overlapping_chunks(_tracing: 
 
     storage.reset();
     let reader = service
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
     assert_eq!(
@@ -9691,6 +9848,7 @@ async fn blob_archive_failed_prefix_drop_remains_retryable(_tracing: &Tracing) {
         .open_fresh(
             &OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 49)),
             AgentMode::Durable,
+            TEST_FINGERPRINT,
             None,
         )
         .await
@@ -9720,7 +9878,7 @@ async fn a_listed_blob_chunk_that_does_not_decode_is_corruption(_tracing: &Traci
     let service = blob_archive(Arc::new(InMemoryIndexedStorage::new()), storage.clone(), 1);
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 51));
     service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .append(&transfer_test_entries().into_iter().collect::<Vec<_>>())
@@ -9738,7 +9896,10 @@ async fn a_listed_blob_chunk_that_does_not_decode_is_corruption(_tracing: &Traci
             "blob_oplog",
             "test",
             namespace.clone(),
-            Path::new(&agent_path_segment(&owned_agent_id.agent_id)),
+            Path::new(&incarnation_directory(
+                &owned_agent_id.agent_id,
+                TEST_FINGERPRINT,
+            )),
         )
         .await
         .unwrap();
@@ -9763,7 +9924,7 @@ async fn a_listed_blob_chunk_that_does_not_decode_is_corruption(_tracing: &Traci
             .unwrap();
 
         let error = service
-            .open(&owned_agent_id, AgentMode::Durable, None)
+            .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
             .await
             .unwrap()
             .read_source(OplogIndex::INITIAL, 2)
@@ -9803,14 +9964,14 @@ async fn blob_archive_retry_after_a_failed_source_trim_reads_through_a_duplicate
     let target_service = blob_archive(Arc::new(InMemoryIndexedStorage::new()), storage.clone(), 2);
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 53));
     let source = source_service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
     let entries = expected.clone().into_iter().collect::<Vec<_>>();
     source.append(&entries[..2]).await.unwrap();
     source.append(&entries[2..]).await.unwrap();
     let target = target_service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
     blob_storage.fail_next_delete();
@@ -9824,11 +9985,11 @@ async fn blob_archive_retry_after_a_failed_source_trim_reads_through_a_duplicate
     // The first attempt published the chunk in the target before its source trim failed. The
     // retry publishes the same entries again at a fresh key, and reads keep one entry per index.
     let reopened_source = source_service
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
     let reopened_target = target_service
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
     transfer_between_lower_layers(
@@ -9860,11 +10021,11 @@ async fn blob_archive_indeterminate_object_delete_is_retried_by_the_transfer(_tr
     let target_service = blob_archive(fences, storage.clone(), 2);
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 61));
     let source = source_service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
     let target = target_service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
     source
@@ -9905,7 +10066,7 @@ async fn blob_archive_read_racing_a_drop_sees_the_layer_boundary(_tracing: &Trac
     let service = blob_archive(Arc::new(InMemoryIndexedStorage::new()), storage.clone(), 1);
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 62));
     service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .append(&[(
@@ -9915,7 +10076,7 @@ async fn blob_archive_read_racing_a_drop_sees_the_layer_boundary(_tracing: &Trac
         .await
         .unwrap();
     let archive = service
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
     assert_eq!(archive.length().await.unwrap(), 1);
@@ -9941,7 +10102,7 @@ async fn blob_prefix_drop_does_not_delete_the_whole_directory(_tracing: &Tracing
         let service = blob_archive(Arc::new(InMemoryIndexedStorage::new()), storage.clone(), 1);
         let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 63));
         let target = service
-            .open_fresh(&owned_agent_id, agent_mode, None)
+            .open_fresh(&owned_agent_id, agent_mode, TEST_FINGERPRINT, None)
             .await
             .unwrap();
         let entries = transfer_test_entries();
@@ -9952,7 +10113,7 @@ async fn blob_prefix_drop_does_not_delete_the_whole_directory(_tracing: &Tracing
 
         assert_eq!(target.drop_prefix(OplogIndex::INITIAL).await.unwrap(), 1);
         let reopened = service
-            .open(&owned_agent_id, agent_mode, None)
+            .open(&owned_agent_id, agent_mode, TEST_FINGERPRINT, None)
             .await
             .unwrap();
         assert_eq!(
@@ -9979,7 +10140,7 @@ async fn compressed_archive_cleanup_failure_does_not_fail_completed_drop(_tracin
         CompressedOplogArchiveService::new(storage.clone(), 1, immediate_archive_retry_config(1));
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 64));
     let target = service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
     target
@@ -9993,7 +10154,7 @@ async fn compressed_archive_cleanup_failure_does_not_fail_completed_drop(_tracin
         1
     );
     let reopened = service
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
     assert!(
@@ -10014,7 +10175,12 @@ async fn ephemeral_compressed_prefix_drop_does_not_delete_the_whole_key(_tracing
         CompressedOplogArchiveService::new(storage.clone(), 1, immediate_archive_retry_config(1));
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 65));
     let target = service
-        .open_fresh(&owned_agent_id, AgentMode::Ephemeral, None)
+        .open_fresh(
+            &owned_agent_id,
+            AgentMode::Ephemeral,
+            TEST_FINGERPRINT,
+            None,
+        )
         .await
         .unwrap();
     target
@@ -10026,7 +10192,12 @@ async fn ephemeral_compressed_prefix_drop_does_not_delete_the_whole_key(_tracing
     target.drop_prefix(OplogIndex::from_u64(2)).await.unwrap();
     assert!(
         service
-            .delete(&owned_agent_id, AgentMode::Ephemeral, None)
+            .delete(
+                &owned_agent_id,
+                AgentMode::Ephemeral,
+                ArchiveIncarnations::Only(TEST_FINGERPRINT),
+                None
+            )
             .await
             .is_err(),
         "the injected whole-key delete failure must remain unused by prefix cleanup"
@@ -10040,7 +10211,12 @@ async fn emptied_compressed_archive_accepts_the_same_chunk_id_on_retry(_tracing:
     let service = CompressedOplogArchiveService::new(storage, 1, immediate_archive_retry_config(1));
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 66));
     let target = service
-        .open_fresh(&owned_agent_id, AgentMode::Ephemeral, None)
+        .open_fresh(
+            &owned_agent_id,
+            AgentMode::Ephemeral,
+            TEST_FINGERPRINT,
+            None,
+        )
         .await
         .unwrap();
 
@@ -10072,14 +10248,24 @@ async fn archive_service_delete_failures_are_returned_for_retry(_tracing: &Traci
     indexed_storage.fail_next_delete();
     assert!(
         compressed
-            .delete(&owned_agent_id, AgentMode::Durable, None)
+            .delete(
+                &owned_agent_id,
+                AgentMode::Durable,
+                ArchiveIncarnations::Only(TEST_FINGERPRINT),
+                None
+            )
             .await
             .unwrap_err()
             .to_string()
             .contains("injected indexed delete failure")
     );
     compressed
-        .delete(&owned_agent_id, AgentMode::Durable, None)
+        .delete(
+            &owned_agent_id,
+            AgentMode::Durable,
+            ArchiveIncarnations::Only(TEST_FINGERPRINT),
+            None,
+        )
         .await
         .unwrap();
 
@@ -10089,7 +10275,7 @@ async fn archive_service_delete_failures_are_returned_for_retry(_tracing: &Traci
         blob_storage.clone(),
         2,
     );
-    blob.open_fresh(&owned_agent_id, AgentMode::Durable, None)
+    blob.open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .append(&transfer_test_entries().into_iter().collect::<Vec<_>>())
@@ -10097,15 +10283,25 @@ async fn archive_service_delete_failures_are_returned_for_retry(_tracing: &Traci
         .unwrap();
     blob_storage.fail_next_delete();
     assert!(
-        blob.delete(&owned_agent_id, AgentMode::Durable, None)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("injected blob delete failure")
-    );
-    blob.delete(&owned_agent_id, AgentMode::Durable, None)
+        blob.delete(
+            &owned_agent_id,
+            AgentMode::Durable,
+            ArchiveIncarnations::Only(TEST_FINGERPRINT),
+            None
+        )
         .await
-        .unwrap();
+        .unwrap_err()
+        .to_string()
+        .contains("injected blob delete failure")
+    );
+    blob.delete(
+        &owned_agent_id,
+        AgentMode::Durable,
+        ArchiveIncarnations::Only(TEST_FINGERPRINT),
+        None,
+    )
+    .await
+    .unwrap();
     let blobs: Arc<dyn BlobStorage + Send + Sync> = blob_storage.clone();
     assert_eq!(blob_objects(&blobs, &owned_agent_id, 2).await, 0);
 }
@@ -10133,7 +10329,7 @@ async fn multilayer_partial_delete_stays_retryable(_tracing: &Tracing) {
     let service = MultiLayerOplogService::new(primary, nev![archive.clone()], 100, 100);
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 68));
     archive
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .append(&transfer_test_entries().into_iter().collect::<Vec<_>>())
@@ -10144,7 +10340,13 @@ async fn multilayer_partial_delete_stays_retryable(_tracing: &Tracing) {
     let mut lifecycle = service.lock_lifecycle(&owned_agent_id.agent_id).await;
     assert!(
         service
-            .delete(&mut lifecycle, &owned_agent_id, AgentMode::Durable, None)
+            .delete(
+                &mut lifecycle,
+                &owned_agent_id,
+                AgentMode::Durable,
+                TEST_FINGERPRINT,
+                None
+            )
             .await
             .unwrap_err()
             .to_string()
@@ -10159,7 +10361,13 @@ async fn multilayer_partial_delete_stays_retryable(_tracing: &Tracing) {
     );
 
     service
-        .delete(&mut lifecycle, &owned_agent_id, AgentMode::Durable, None)
+        .delete(
+            &mut lifecycle,
+            &owned_agent_id,
+            AgentMode::Durable,
+            TEST_FINGERPRINT,
+            None,
+        )
         .await
         .unwrap();
     assert!(
@@ -10186,7 +10394,7 @@ async fn check_that_an_unlisted_blob_object_is_never_read<B: BlobStorageBackend 
         agent_mode: AgentMode::Durable,
         level: 1,
     };
-    let segment = agent_path_segment(&agent_id);
+    let segment = incarnation_directory(&agent_id, TEST_FINGERPRINT);
     for (name, bytes) in [
         ("2".to_string(), &b"not-an-oplog-chunk"[..]),
         (
@@ -10216,7 +10424,7 @@ async fn check_that_an_unlisted_blob_object_is_never_read<B: BlobStorageBackend 
             .unwrap()
     );
     let archive = service
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
     assert_eq!(archive.length().await.unwrap(), 0);
@@ -10237,7 +10445,7 @@ async fn check_that_an_unlisted_blob_object_is_never_read<B: BlobStorageBackend 
     storage.reset();
     assert_eq!(
         service
-            .open(&owned_agent_id, AgentMode::Durable, None)
+            .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
             .await
             .unwrap()
             .read_source(OplogIndex::INITIAL, 2)
@@ -10291,7 +10499,7 @@ async fn failed_compressed_append_does_not_publish_unpersisted_cache_entries(_tr
     let service = CompressedOplogArchiveService::new(storage, 1, immediate_archive_retry_config(1));
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 70));
     let archive = service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
     let entries = transfer_test_entries().into_iter().collect::<Vec<_>>();
@@ -10314,7 +10522,7 @@ async fn required_archive_read_reports_storage_failure(_tracing: &Tracing) {
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 71));
     let entries = transfer_test_entries().into_iter().collect::<Vec<_>>();
     service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .append(&entries)
@@ -10329,7 +10537,7 @@ async fn required_archive_read_reports_storage_failure(_tracing: &Tracing) {
         ));
 
     let archive = service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
 
@@ -11204,7 +11412,7 @@ async fn compressed_transfer_verification_bypasses_append_cache(_tracing: &Traci
         CompressedOplogArchiveService::new(indexed_storage.clone(), 1, RetryConfig::default());
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 78));
     let target = service
-        .open_fresh(&owned_agent_id, AgentMode::Durable, None)
+        .open_fresh(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap();
 
@@ -11250,7 +11458,12 @@ async fn blob_transfer_verifies_the_persisted_entry_representation(_tracing: &Tr
     );
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 79));
     let target = target_service
-        .open_fresh(&owned_agent_id, AgentMode::Ephemeral, None)
+        .open_fresh(
+            &owned_agent_id,
+            AgentMode::Ephemeral,
+            TEST_FINGERPRINT,
+            None,
+        )
         .await
         .unwrap();
 
@@ -11336,6 +11549,7 @@ async fn open_multilayer_oplog_retains_stale_index_after_service_deletion(_traci
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
             &owned_agent_id,
             AgentMode::Durable,
+            TEST_FINGERPRINT,
             None,
         )
         .await
@@ -11537,6 +11751,7 @@ async fn deleting_worker_fences_in_flight_archive_transfers_impl(agent_mode: Age
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
             &owned_agent_id,
             agent_mode,
+            TEST_FINGERPRINT,
             None,
         )
         .await
@@ -11793,13 +12008,13 @@ async fn write_after_archive_impl(use_blob: bool, reopen: Reopen) {
         .await
         .unwrap();
     let secondary_length = secondary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
         .await;
     let tertiary_length = tertiary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
@@ -11907,13 +12122,13 @@ async fn write_after_archive_impl(use_blob: bool, reopen: Reopen) {
         .await
         .unwrap();
     let secondary_length = secondary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
         .await;
     let tertiary_length = tertiary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
@@ -12237,13 +12452,13 @@ async fn empty_layer_gets_deleted_impl(use_blob: bool) {
         .await
         .unwrap();
     let secondary_length = secondary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
         .await;
     let tertiary_length = tertiary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
@@ -12395,13 +12610,13 @@ async fn scheduled_archive_impl(use_blob: bool) {
         .await
         .unwrap();
     let secondary_length = secondary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
         .await;
     let tertiary_length = tertiary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
@@ -12463,13 +12678,13 @@ async fn scheduled_archive_impl(use_blob: bool) {
         .await
         .unwrap();
     let secondary_length = secondary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
         .await;
     let tertiary_length = tertiary_layer
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
@@ -13321,6 +13536,7 @@ async fn durable_and_ephemeral_oplogs_are_isolated_for_same_agent_id(_tracing: &
             &mut oplog_service.lock_lifecycle(&owned_agent_id.agent_id).await,
             &owned_agent_id,
             AgentMode::Durable,
+            TEST_FINGERPRINT,
             None,
         )
         .await
@@ -14721,6 +14937,7 @@ async fn deleting_an_oplog_fences_a_writer_that_still_holds_it(_tracing: &Tracin
             &mut service.lock_lifecycle(&owned_agent_id.agent_id).await,
             &owned_agent_id,
             AgentMode::Durable,
+            TEST_FINGERPRINT,
             None,
         )
         .await
@@ -15802,7 +16019,7 @@ async fn archive_level_length(
     level: usize,
 ) -> u64 {
     CompressedOplogArchiveService::new(storage.clone(), level, RetryConfig::default())
-        .open(owned_agent_id, AgentMode::Durable, None)
+        .open(owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .length()
@@ -15835,7 +16052,7 @@ async fn blob_objects(
     level: usize,
 ) -> usize {
     blob_storage
-        .list_dir(
+        .list_blobs_below(
             "test",
             "blob_objects",
             BlobStorageNamespace::CompressedOplog {
@@ -15861,7 +16078,12 @@ async fn level_refuses(
     epoch: u64,
 ) -> bool {
     CompressedOplogArchiveService::new(storage.clone(), level, RetryConfig::default())
-        .open(owned_agent_id, agent_mode, Some(ShardEpoch(epoch)))
+        .open(
+            owned_agent_id,
+            agent_mode,
+            TEST_FINGERPRINT,
+            Some(ShardEpoch(epoch)),
+        )
         .await
         .unwrap()
         .fence()
@@ -16076,6 +16298,7 @@ async fn an_agent_deleted_by_its_new_owner_gets_no_archive_chunks_back(_tracing:
                     .await,
                 &owned_agent_id,
                 AgentMode::Durable,
+                TEST_FINGERPRINT,
                 Some(ShardEpoch(6)),
             )
             .await
@@ -16176,7 +16399,7 @@ async fn a_superseded_owners_transfer_cannot_list_a_chunk_in_the_blob_layer(_tra
         assert_fenced_by(backend, loser.fence(), 5, Some(6));
         let blob = blob_level(&storage, &blob_storage, 2);
         assert_eq!(
-            blob.open(&owned_agent_id, AgentMode::Durable, None)
+            blob.open(&owned_agent_id, AgentMode::Durable, TEST_FINGERPRINT, None)
                 .await
                 .unwrap()
                 .length()
@@ -16224,6 +16447,7 @@ async fn an_agent_deleted_by_its_new_owner_gets_no_blob_chunks_back(_tracing: &T
                     .await,
                 &owned_agent_id,
                 AgentMode::Durable,
+                TEST_FINGERPRINT,
                 Some(ShardEpoch(6)),
             )
             .await
@@ -16302,6 +16526,7 @@ async fn an_agent_created_again_reads_nothing_of_the_one_deleted_under_a_late_bl
                     .await,
                 &owned_agent_id,
                 AgentMode::Durable,
+                TEST_FINGERPRINT,
                 Some(ShardEpoch(6)),
             )
             .await
@@ -16387,6 +16612,7 @@ async fn a_transfer_append_held_across_a_delete_and_a_same_epoch_recreate_leaves
                 .await,
             &owned_agent_id,
             AgentMode::Durable,
+            TEST_FINGERPRINT,
             Some(ShardEpoch(5)),
         )
         .await
@@ -16467,6 +16693,7 @@ async fn a_transfer_trim_held_across_a_delete_and_a_same_epoch_recreate_removes_
                 .await,
             &owned_agent_id,
             AgentMode::Durable,
+            TEST_FINGERPRINT,
             Some(ShardEpoch(5)),
         )
         .await
@@ -16540,16 +16767,31 @@ async fn a_stale_blob_level_handle_can_neither_list_nor_drop_chunks(_tracing: &T
         };
 
         let stale = level
-            .open(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(5)))
+            .open(
+                &owned_agent_id,
+                AgentMode::Durable,
+                TEST_FINGERPRINT,
+                Some(ShardEpoch(5)),
+            )
             .await
             .unwrap();
         stale.append(&entries(1..=3)).await.unwrap();
         let stale_writer = level
-            .open(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(5)))
+            .open(
+                &owned_agent_id,
+                AgentMode::Durable,
+                TEST_FINGERPRINT,
+                Some(ShardEpoch(5)),
+            )
             .await
             .unwrap();
         let owner = level
-            .open(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(6)))
+            .open(
+                &owned_agent_id,
+                AgentMode::Durable,
+                TEST_FINGERPRINT,
+                Some(ShardEpoch(6)),
+            )
             .await
             .unwrap();
 
@@ -16624,11 +16866,21 @@ async fn blob_level_handles_see_each_others_chunks(_tracing: &Tracing) {
         };
 
         let first = level
-            .open(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(5)))
+            .open(
+                &owned_agent_id,
+                AgentMode::Durable,
+                TEST_FINGERPRINT,
+                Some(ShardEpoch(5)),
+            )
             .await
             .unwrap();
         let second = level
-            .open(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(5)))
+            .open(
+                &owned_agent_id,
+                AgentMode::Durable,
+                TEST_FINGERPRINT,
+                Some(ShardEpoch(5)),
+            )
             .await
             .unwrap();
         first.append(&entries(1..=3)).await.unwrap();
@@ -16802,12 +17054,22 @@ async fn a_stale_archive_level_handle_cannot_trim_the_owners_level(_tracing: &Tr
         };
 
         let stale = level
-            .open(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(5)))
+            .open(
+                &owned_agent_id,
+                AgentMode::Durable,
+                TEST_FINGERPRINT,
+                Some(ShardEpoch(5)),
+            )
             .await
             .unwrap();
         stale.append(&entries(1..=3)).await.unwrap();
         let owner = level
-            .open(&owned_agent_id, AgentMode::Durable, Some(ShardEpoch(6)))
+            .open(
+                &owned_agent_id,
+                AgentMode::Durable,
+                TEST_FINGERPRINT,
+                Some(ShardEpoch(6)),
+            )
             .await
             .unwrap();
 

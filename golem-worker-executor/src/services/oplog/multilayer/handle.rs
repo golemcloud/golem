@@ -25,6 +25,7 @@ impl MultiLayerOplog {
         primary: Arc<dyn Oplog>,
         multi_layer_oplog_service: MultiLayerOplogService,
         close: Box<dyn FnOnce() + Send + Sync>,
+        fingerprint: AgentFingerprint,
         shard_epoch: Option<ShardEpoch>,
     ) -> Result<Arc<dyn Oplog>, UnreadableOplog> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -40,7 +41,10 @@ impl MultiLayerOplog {
         let mut lower: Vec<Arc<dyn OplogArchive + Send + Sync>> = Vec::new();
         for (i, layer) in multi_layer_oplog_service.lower.iter().enumerate() {
             // A layer that does not open fails the open of the oplog, and nothing is cached.
-            let raw = match layer.open(&owned_agent_id, agent_mode, shard_epoch).await {
+            let raw = match layer
+                .open(&owned_agent_id, agent_mode, fingerprint, shard_epoch)
+                .await
+            {
                 Ok(raw) => raw,
                 Err(error) => {
                     close();

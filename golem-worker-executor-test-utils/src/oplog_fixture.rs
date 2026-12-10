@@ -19,7 +19,8 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex, PayloadId, RawOplogPayload};
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{
-    AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor, ShardEpoch,
+    AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor,
+    ShardEpoch,
 };
 use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -219,6 +220,7 @@ impl OplogService for OplogFixtureService {
         lifecycle: &mut OplogLifecycleGuard,
         id: &OwnedAgentId,
         mode: AgentMode,
+        fingerprint: AgentFingerprint,
         epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError> {
         let gate = self
@@ -231,7 +233,9 @@ impl OplogService for OplogFixtureService {
             let _ = gate.entered_tx.send(());
             let _ = gate.release_rx.await;
         }
-        self.inner.delete(lifecycle, id, mode, epoch).await
+        self.inner
+            .delete(lifecycle, id, mode, fingerprint, epoch)
+            .await
     }
 
     async fn assert_owning_epoch(

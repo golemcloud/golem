@@ -1874,8 +1874,8 @@ owner leaves by:
   replaces a primary one.
 - **Blob archive layer.** A blob level holds what a listing of the agent's directory finds
   (`services/oplog/blob.rs`, `blob/discovery.rs`): a chunk is the object
-  `{agent}/chunk-{first}-{last}-{uuid}`, and its name carries its index range, so a listing never
-  reads an object's bytes. The level's epoch record is a key in indexed storage
+  `{agent}/{fingerprint}/chunk-{first}-{last}-{uuid}`, and its name carries its index range, so a
+  listing never reads an object's bytes. The level's epoch record is a key in indexed storage
   (`IndexedStorageNamespace::BlobOplogFence`) that holds no entries; a writer checks it with a
   trim up to index 0 (`FencedIndexedStream::assert_epoch`), which passes only for exactly the
   recorded epoch and refuses an absent record. An append publishes each chunk at a fresh key in
@@ -1897,9 +1897,9 @@ owner leaves by:
   Do not use a SQLite cache with `KVStoreSqlite` blob storage. This combination can store durable blobs in the cache database.
 - **Existence anchor.** The agent exists while some layer can read its `Create` entry, index 1
   (`MultiLayerOplogService::exists` reads it); entries without it do not make an agent. A blob
-  level stores `Create` alone in its own chunk `{agent}/chunk-1-1-{uuid}`, which carries a pin
-  counter (`CompressedOplogChunk::pin`). A delete works from the lowest layer up, so the first
-  layer it removes holds `Create` (a transfer moves the oldest entries down). Every level first
+  level stores `Create` alone in its own chunk `{agent}/{fingerprint}/chunk-1-1-{uuid}`, which
+  carries a pin counter (`CompressedOplogChunk::pin`). A delete works from the lowest layer up,
+  so the first layer it removes holds `Create` (a transfer moves the oldest entries down). Every level first
   records the delete's epoch, as an open does (`FencedIndexedStream::delete`; a release, or an
   executor that never opened the level at that epoch, left no such record), so a newer owner's
   record refuses the delete before it touches the level. A compressed level then removes its key
@@ -1932,18 +1932,23 @@ owner leaves by:
   - A layer holds `Create` alone, or in one contiguous run from index 1
     (`validate_transfer_source` in `multilayer/transfer.rs` accepts one run).
   - Only a transfer trim (`drop_prefix`) and a delete remove the chunk that holds `Create`.
-  - The directory `{agent}/` of a blob level holds only chunk objects, their reservations and
-    small named records, such as `retention`. Every listing of the agent pages through it, and a
-    scan charges each of its keys, so larger data of an agent goes to a namespace of its own.
-  - A blob-level delete removes only the keys that it listed while its fence stood, never the
-    directory `{agent}/`: once the fence is gone, a newer owner can record its epoch and publish
-    there. Chunk keys hold a fresh UUID for each publication, so a newer incarnation's chunks are
-    never in an older delete's listing (`BlobOplogArchiveService::delete`). A record at a fixed
-    name, such as `retention`, has no such protection.
-  - The blob record `{agent}/retention` holds the retention of the released agent only. A
-    release whose handle has no retention record removes it
-    (`OplogArchive::keep_released_retention`), so a record that an earlier incarnation left is
-    not read as the retention of the agent.
+  - The directory `{agent}/` of a blob level holds one directory `{agent}/{fingerprint}/` for
+    each incarnation, named by the agent's fingerprint (`incarnation_directory` in
+    `blob/discovery.rs`). An incarnation directory holds only chunk objects, their reservations
+    and small named records, such as `retention`. Every listing of the agent pages through
+    `{agent}/`, and a scan charges each of its keys, so larger data of an agent goes to a
+    namespace of its own.
+  - A writer reads and writes only its own incarnation directory, and a read that does not know
+    the incarnation takes the one with a published `Create` chunk
+    (`discovery::current_incarnation`).
+  - A blob-level delete removes only the directories of the incarnations that it deletes
+    (`ArchiveIncarnations`): the deleted one for a delete of the agent, every other one for the
+    debris removal of a create. Once its fence is gone, a newer owner can record its epoch and
+    publish, but only in its own directory, so a late delete never removes a newer incarnation's
+    chunks or `retention` record (`BlobOplogArchiveService::delete`).
+  - The blob record `{agent}/{fingerprint}/retention` holds the retention of the released
+    incarnation only. A release whose handle has no retention record removes it
+    (`OplogArchive::keep_released_retention`).
 - **Archive write claim.** The epoch alone does not tell two incarnations apart: an agent deleted
   and created again with the same ID can get the same shard epoch, and a request of the old
   incarnation's transfer that lands late would then append its entries to the new incarnation's
@@ -1957,9 +1962,10 @@ owner leaves by:
   and the transfer removes the claim at its end. A transfer that is aborted or crashes leaves its
   claim until the next transfer takes it over or the agent is deleted. Deleting the primary oplog
   (`delete_with_epoch` on its `OpLog` key) removes the claim in the same step, so a request still
-  on its way writes nothing. Blob chunks need no claim: the delete's listing holds every key that the stopped
-  transfer reserved, so a late replacement finds its reservation removed. A transfer between levels after the primary handle is gone runs without a claim,
-  under the level fences alone.
+  on its way writes nothing. Blob chunks need no claim: the delete removes the incarnation
+  directory that holds every key that the stopped transfer reserved, so a late replacement finds
+  its reservation removed. A transfer between levels after the primary handle is gone runs
+  without a claim, under the level fences alone.
 - **Release of a fully archived oplog.** The drop of the last holder of a `MultiLayerOplog` that
   writes as the owner of an epoch, and that no retirement, executor shutdown, delete or fence
   stopped, releases the agent's indexed storage rows when every entry lies in the bottom blob
@@ -1967,7 +1973,7 @@ owner leaves by:
   holds the handle only weakly, so the handle drops with its last holder. The release checks
   that the primary oplog and every compressed level hold no entries. Then it moves the retention
   record: the blob level confirms, with a check that writes nothing, that its epoch record still
-  holds the handle's epoch, and stores the record at `{agent}/retention`
+  holds the handle's epoch, and stores the record at `{agent}/{fingerprint}/retention`
   (`OplogArchive::keep_released_retention`); only then is it removed from
   `AgentOplogRetention`, and only while it holds what the release read. A handle that a newer
   owner replaced, or whose agent another executor deleted, stops at that check and writes no row

@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Finds the chunks of a blob archive level from the names and sizes a listing gives. A chunk is
-//! the object `{agent}/chunk-{first}-{last}-{uuid}`, which holds the entries `first..=last`. A
-//! listing never reads an object's bytes: a reservation has zero bytes and a retired reservation
-//! has [`RETIRED_RESERVATION`], and every encoded chunk is larger than both. The directory also
-//! holds the retention record of a released oplog at [`retention_key`], which is not a chunk.
+//! Finds the chunks of a blob archive level from the names and sizes a listing gives. Each
+//! incarnation of an agent has a directory of its own, `{agent}/{fingerprint}`, so the cleanup of
+//! one incarnation never touches the objects of another one with the same agent ID. A chunk is the
+//! object `{agent}/{fingerprint}/chunk-{first}-{last}-{uuid}`, which holds the entries
+//! `first..=last`. A listing never reads an object's bytes: a reservation has zero bytes and a
+//! retired reservation has [`RETIRED_RESERVATION`], and every encoded chunk is larger than both.
+//! The directory also holds the retention record of a released oplog at [`retention_key`], which
+//! is not a chunk.
 
 use super::BlobOplogArchiveService;
 use crate::services::oplog::multilayer::{OplogArchiveError, OplogArchiveResult};
@@ -26,12 +29,13 @@ use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::type_id::TypeId;
-use golem_common::model::{AgentId, OwnedAgentId, ScanCursor};
+use golem_common::model::{AgentFingerprint, AgentId, OwnedAgentId, ScanCursor};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::storage::blob::{
     BlobListCursor, BlobStorage, BlobStorageLabelledApi, BlobStorageNamespace, ListedBlob,
     agent_path_segment, join_blob_key, normalized_blob_path_text,
 };
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::path::Path;
 use tracing::warn;
@@ -43,16 +47,24 @@ const MAX_PAGE_KEYS: u32 = 1000;
 /// validator, so the replacement of the reservation's writer can no longer land.
 pub const RETIRED_RESERVATION: &[u8] = b"r";
 
-/// The key of the retention record that a release of the agent's oplog rows left. Its name is
-/// not a chunk name, so the listings of the archive pass over it.
-pub fn retention_key(agent: &AgentId) -> String {
-    join_blob_key(&agent_path_segment(agent), "retention")
-}
-
-/// A fresh key for a chunk holding the entries `first..=last`.
-pub fn chunk_key(agent: &AgentId, first: OplogIndex, last: OplogIndex) -> String {
+/// The directory of one incarnation of the agent in a level.
+pub fn incarnation_directory(agent: &AgentId, fingerprint: AgentFingerprint) -> String {
     join_blob_key(
         &agent_path_segment(agent),
+        &fingerprint.0.simple().to_string(),
+    )
+}
+
+/// The key of the retention record that a release of the incarnation's oplog rows left. Its name
+/// is not a chunk name, so the listings of the archive pass over it.
+pub fn retention_key(directory: &str) -> String {
+    join_blob_key(directory, "retention")
+}
+
+/// A fresh key in the incarnation's directory for a chunk holding the entries `first..=last`.
+pub fn chunk_key(directory: &str, first: OplogIndex, last: OplogIndex) -> String {
+    join_blob_key(
+        directory,
         &format!(
             "chunk-{}-{}-{}",
             first.as_u64(),
@@ -70,9 +82,10 @@ fn parse_index(text: &str) -> Option<u64> {
     }
 }
 
-/// The agent directory and the index range of a listed chunk key, whatever the object holds.
+/// The incarnation directory and the index range of a listed chunk key, whatever the object
+/// holds.
 fn chunk_name(blob: &ListedBlob) -> Option<(&str, OplogIndex, OplogIndex)> {
-    let (agent, name) = blob.path.to_str()?.split_once('/')?;
+    let (directory, name) = blob.path.to_str()?.rsplit_once('/')?;
     let (first, rest) = name.strip_prefix("chunk-")?.split_once('-')?;
     let (last, uuid) = rest.split_once('-')?;
     let first = parse_index(first)?;
@@ -85,7 +98,7 @@ fn chunk_name(blob: &ListedBlob) -> Option<(&str, OplogIndex, OplogIndex)> {
         return None;
     }
     Some((
-        agent,
+        directory,
         OplogIndex::from_u64(first),
         OplogIndex::from_u64(last),
     ))
@@ -99,24 +112,23 @@ fn listed_chunk(blob: &ListedBlob) -> Option<(&str, OplogIndex, OplogIndex)> {
     chunk_name(blob)
 }
 
-/// Visits every object below the agent's directory, page by page, until `visit` breaks.
-/// Answers whether it broke.
-async fn visit_agent_blobs(
+/// Visits every object below `directory`, page by page, until `visit` breaks. Answers whether
+/// it broke.
+async fn visit_blobs(
     storage: &dyn BlobStorage,
     namespace: &BlobStorageNamespace,
-    agent_id: &AgentId,
+    directory: &str,
     operation: &'static str,
     page_keys: u32,
     mut visit: impl FnMut(ListedBlob) -> ControlFlow<()>,
 ) -> OplogArchiveResult<bool> {
-    let directory = agent_path_segment(agent_id);
     let mut after = None;
     loop {
         let page = storage
             .with("blob_oplog", operation)
             .list_page(
                 namespace.clone(),
-                Path::new(&directory),
+                Path::new(directory),
                 after.as_ref(),
                 page_keys,
             )
@@ -124,7 +136,7 @@ async fn visit_agent_blobs(
             .map_err(|error| {
                 OplogArchiveError::of_blob(
                     &error,
-                    format!("failed to list the blob oplog chunks of {agent_id}: {error}"),
+                    format!("failed to list the blob oplog chunks of {directory}: {error}"),
                 )
             })?;
         for blob in page.blobs {
@@ -139,46 +151,23 @@ async fn visit_agent_blobs(
     }
 }
 
-/// Every object below the agent's directory, whatever it holds.
-pub async fn agent_objects(
+/// Visits the published chunks in the incarnation's directory.
+async fn visit_chunks(
     storage: &dyn BlobStorage,
     namespace: &BlobStorageNamespace,
-    agent_id: &AgentId,
-) -> OplogArchiveResult<Vec<std::path::PathBuf>> {
-    let mut objects = Vec::new();
-    visit_agent_blobs(
-        storage,
-        namespace,
-        agent_id,
-        "list_objects",
-        MAX_PAGE_KEYS,
-        |blob| {
-            objects.push(blob.path.to_path_buf());
-            ControlFlow::Continue(())
-        },
-    )
-    .await?;
-    Ok(objects)
-}
-
-/// Visits the published chunks of the agent.
-async fn visit_agent_chunks(
-    storage: &dyn BlobStorage,
-    namespace: &BlobStorageNamespace,
-    agent_id: &AgentId,
+    directory: &str,
     operation: &'static str,
     page_keys: u32,
     mut visit: impl FnMut(OplogIndex, OplogIndex, Box<Path>) -> ControlFlow<()>,
 ) -> OplogArchiveResult<bool> {
-    let directory = agent_path_segment(agent_id);
-    visit_agent_blobs(
+    visit_blobs(
         storage,
         namespace,
-        agent_id,
+        directory,
         operation,
         page_keys,
         |blob| match listed_chunk(&blob) {
-            Some((agent, first, last)) if agent == directory => {
+            Some((parent, first, last)) if parent == directory => {
                 visit(first, last, blob.path.clone())
             }
             _ => ControlFlow::Continue(()),
@@ -187,30 +176,121 @@ async fn visit_agent_chunks(
     .await
 }
 
+/// Whether any incarnation of the agent has a published chunk in the level.
 pub async fn exists(
     storage: &dyn BlobStorage,
     namespace: &BlobStorageNamespace,
     agent_id: &AgentId,
 ) -> OplogArchiveResult<bool> {
-    visit_agent_chunks(storage, namespace, agent_id, "exists", 1, |_, _, _| {
-        ControlFlow::Break(())
-    })
+    visit_blobs(
+        storage,
+        namespace,
+        &agent_path_segment(agent_id),
+        "exists",
+        1,
+        |blob| match listed_chunk(&blob) {
+            Some(_) => ControlFlow::Break(()),
+            None => ControlFlow::Continue(()),
+        },
+    )
     .await
 }
 
-/// The published chunks whose index ranges satisfy `select`, in listing order.
-pub async fn list_chunks(
+/// What a listing shows of one incarnation directory of the agent.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct IncarnationListing {
+    /// The directory holds a published chunk.
+    pub published: bool,
+    /// The directory holds a published `Create` chunk, the anchor of a live incarnation.
+    pub anchored: bool,
+}
+
+/// Every incarnation directory of the agent that holds an object, chunk or not.
+pub async fn incarnations(
     storage: &dyn BlobStorage,
     namespace: &BlobStorageNamespace,
     agent_id: &AgentId,
+) -> OplogArchiveResult<BTreeMap<String, IncarnationListing>> {
+    let agent = agent_path_segment(agent_id);
+    let mut incarnations = BTreeMap::<String, IncarnationListing>::new();
+    visit_blobs(
+        storage,
+        namespace,
+        &agent,
+        "incarnations",
+        MAX_PAGE_KEYS,
+        |blob| {
+            let Some(directory) = blob
+                .path
+                .to_str()
+                .and_then(|path| path.rsplit_once('/'))
+                .map(|(directory, _)| directory)
+                .filter(|directory| {
+                    directory
+                        .split_once('/')
+                        .is_some_and(|(parent, name)| parent == agent && !name.contains('/'))
+                })
+            else {
+                return ControlFlow::Continue(());
+            };
+            let listing = incarnations.entry(directory.to_string()).or_default();
+            if let Some((_, first, last)) = listed_chunk(&blob) {
+                listing.published = true;
+                listing.anchored |= first == OplogIndex::INITIAL && last == OplogIndex::INITIAL;
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await?;
+    Ok(incarnations)
+}
+
+/// The incarnation directory that a read reads when it does not know the incarnation: the one
+/// whose `Create` chunk is published, or the one incarnation that has published chunks. A level
+/// where only stopped deletes left chunks without an anchor, in more than one incarnation, has
+/// no current incarnation. A writer knows its incarnation and never uses this.
+pub fn current_incarnation(
+    incarnations: &BTreeMap<String, IncarnationListing>,
+    agent_id: &AgentId,
+) -> Option<String> {
+    let pick = |select: fn(&IncarnationListing) -> bool| {
+        let mut selected = incarnations
+            .iter()
+            .filter(|(_, listing)| select(listing))
+            .map(|(directory, _)| directory);
+        match (selected.next(), selected.next()) {
+            (Some(directory), None) => Some(Some(directory.clone())),
+            (Some(_), Some(_)) => Some(None),
+            (None, _) => None,
+        }
+    };
+    let found = pick(|listing| listing.anchored)
+        .or_else(|| pick(|listing| listing.published))
+        .flatten();
+    if found.is_none() && incarnations.values().any(|listing| listing.published) {
+        warn!(
+            agent_id = %agent_id,
+            incarnations = ?incarnations.keys().collect::<Vec<_>>(),
+            "A blob oplog level holds chunks of more than one incarnation and no single `Create` chunk"
+        );
+    }
+    found
+}
+
+/// The published chunks in the incarnation's directory whose index ranges satisfy `select`, in
+/// listing order.
+pub async fn list_chunks(
+    storage: &dyn BlobStorage,
+    namespace: &BlobStorageNamespace,
+    directory: &str,
     operation: &'static str,
     mut select: impl FnMut(OplogIndex, OplogIndex) -> bool,
 ) -> OplogArchiveResult<Vec<(OplogIndex, OplogIndex, Box<Path>)>> {
     let mut chunks = Vec::new();
-    visit_agent_chunks(
+    visit_chunks(
         storage,
         namespace,
-        agent_id,
+        directory,
         operation,
         MAX_PAGE_KEYS,
         |first, last, path| {
@@ -224,15 +304,16 @@ pub async fn list_chunks(
     Ok(chunks)
 }
 
-/// The published chunks that hold the `Create` entry alone: the anchor of the agent's existence
-/// in this level. A repeated transfer can publish more than one.
+/// The published chunks in the incarnation's directory that hold the `Create` entry alone: the
+/// anchor of the incarnation's existence in this level. A repeated transfer can publish more
+/// than one.
 pub async fn anchor_chunks(
     storage: &dyn BlobStorage,
     namespace: &BlobStorageNamespace,
-    agent_id: &AgentId,
+    directory: &str,
 ) -> OplogArchiveResult<Vec<Box<Path>>> {
     Ok(
-        list_chunks(storage, namespace, agent_id, "anchor", |first, last| {
+        list_chunks(storage, namespace, directory, "anchor", |first, last| {
             first == OplogIndex::INITIAL && last == OplogIndex::INITIAL
         })
         .await?
@@ -242,17 +323,18 @@ pub async fn anchor_chunks(
     )
 }
 
-/// The last index any published chunk of the agent holds, or `OplogIndex::NONE`.
+/// The last index any published chunk in the incarnation's directory holds, or
+/// `OplogIndex::NONE`.
 pub async fn last_index(
     storage: &dyn BlobStorage,
     namespace: &BlobStorageNamespace,
-    agent_id: &AgentId,
+    directory: &str,
 ) -> OplogArchiveResult<OplogIndex> {
     let mut last_index = OplogIndex::NONE;
-    visit_agent_chunks(
+    visit_chunks(
         storage,
         namespace,
-        agent_id,
+        directory,
         "last_index",
         MAX_PAGE_KEYS,
         |_, last, _| {
@@ -264,25 +346,27 @@ pub async fn last_index(
     Ok(last_index)
 }
 
-/// Settles the reservations of earlier writers of the agent, for a writer that has just recorded
-/// its epoch. A reservation that still holds zero bytes is retired, so the replacement its writer
-/// may still send cannot land; a reservation whose chunk landed is a published chunk and stays.
-/// Retired reservations are then removed. A writer whose epoch check passed reserved its key
-/// before this writer recorded its epoch, so this listing sees the key.
+/// Settles the reservations of earlier writers in the incarnation's directory, for a writer that
+/// has just recorded its epoch. A reservation that still holds zero bytes is retired, so the
+/// replacement its writer may still send cannot land; a reservation whose chunk landed is a
+/// published chunk and stays. Retired reservations are then removed. A writer whose epoch check
+/// passed reserved its key before this writer recorded its epoch, so this listing sees the key.
 pub async fn settle(
     storage: &dyn BlobStorage,
     namespace: &BlobStorageNamespace,
-    agent_id: &AgentId,
+    directory: &str,
 ) -> OplogArchiveResult<()> {
     let mut pending = Vec::new();
-    visit_agent_blobs(
+    visit_blobs(
         storage,
         namespace,
-        agent_id,
+        directory,
         "settle",
         MAX_PAGE_KEYS,
         |blob| {
-            if blob.size <= RETIRED_RESERVATION.len() as u64 && chunk_name(&blob).is_some() {
+            if blob.size <= RETIRED_RESERVATION.len() as u64
+                && chunk_name(&blob).is_some_and(|(parent, _, _)| parent == directory)
+            {
                 pending.push(blob);
             }
             ControlFlow::Continue(())
@@ -298,7 +382,7 @@ pub async fn settle(
                     OplogArchiveError::of_blob(
                         &error,
                         format!(
-                            "failed to settle the blob oplog reservation {} of {agent_id}: {error}",
+                            "failed to settle the blob oplog reservation {}: {error}",
                             blob.path.display()
                         ),
                     )
@@ -313,7 +397,7 @@ pub async fn settle(
             .await
         {
             warn!(
-                agent_id = %agent_id,
+                directory = %directory,
                 error = %error,
                 "Failed to remove a retired blob oplog reservation; listings ignore it"
             );
@@ -389,7 +473,8 @@ pub async fn scan_for_type(
     let mut agents = Vec::new();
     let mut last_segment = None;
     for blob in &page.blobs {
-        if let Some((segment, _, _)) = listed_chunk(blob)
+        if let Some((directory, _, _)) = listed_chunk(blob)
+            && let Some((segment, _)) = directory.split_once('/')
             && last_segment != Some(segment)
             && let Ok(agent_id) = segment.parse::<AgentId>()
             && agent_id.type_tag() == type_id.get()

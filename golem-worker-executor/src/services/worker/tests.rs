@@ -196,6 +196,7 @@ impl OplogService for IndexTestOplogService {
         _lifecycle: &mut OplogLifecycleGuard,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
+        _fingerprint: golem_common::model::AgentFingerprint,
         _expected_epoch: Option<golem_common::model::ShardEpoch>,
     ) -> Result<(), crate::services::oplog::OplogError> {
         self.delete_attempts.fetch_add(1, Ordering::Relaxed);
@@ -2343,6 +2344,7 @@ impl OplogService for FakeOplogService {
         _lifecycle: &mut OplogLifecycleGuard,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
+        _fingerprint: golem_common::model::AgentFingerprint,
         _expected_epoch: Option<golem_common::model::ShardEpoch>,
     ) -> Result<(), crate::services::oplog::OplogError> {
         self.delete_attempts.fetch_add(1, Ordering::Relaxed);

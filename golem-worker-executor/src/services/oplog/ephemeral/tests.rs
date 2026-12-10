@@ -189,6 +189,7 @@ impl OplogArchiveService for SingletonArchiveService {
         &self,
         _: &OwnedAgentId,
         _: AgentMode,
+        _: golem_common::model::AgentFingerprint,
         _: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
         Ok(self.0.clone())
@@ -197,6 +198,7 @@ impl OplogArchiveService for SingletonArchiveService {
         &self,
         _: &OwnedAgentId,
         _: AgentMode,
+        _: golem_common::model::AgentFingerprint,
         _: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
         Ok(self.0.clone())
@@ -205,6 +207,7 @@ impl OplogArchiveService for SingletonArchiveService {
         &self,
         _: &OwnedAgentId,
         _: AgentMode,
+        _: crate::services::oplog::ArchiveIncarnations,
         _: Option<golem_common::model::ShardEpoch>,
     ) -> Result<(), crate::services::oplog::OplogError> {
         Ok(())

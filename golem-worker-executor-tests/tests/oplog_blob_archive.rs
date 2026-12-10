@@ -21,15 +21,17 @@ use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{LogLevel, OplogEntry, OplogIndex};
 use golem_common::model::type_id::TypeId;
-use golem_common::model::{AgentId, OwnedAgentId, RetryConfig, ScanCursor};
+use golem_common::model::{AgentFingerprint, AgentId, OwnedAgentId, RetryConfig, ScanCursor};
 use golem_service_base::config::{S3BlobStorageConfig, S3BlobStorageCredentialsConfig};
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use golem_service_base::storage::blob::{
     BlobMetadata, BlobRangeStream, BlobStorage, BlobStorageNamespace, ExistsResult, ListedBlob,
-    NormalizedBlobPath, agent_path_segment, s3,
+    NormalizedBlobPath, s3,
 };
 use golem_test_framework::components::s3::{DockerRustFs, S3Server};
-use golem_worker_executor::services::oplog::{BlobOplogArchiveService, OplogArchiveService};
+use golem_worker_executor::services::oplog::{
+    ArchiveIncarnations, BlobOplogArchiveService, OplogArchiveService, incarnation_directory,
+};
 use golem_worker_executor::storage::indexed::IndexedStorage;
 use golem_worker_executor::storage::indexed::memory::InMemoryIndexedStorage;
 use golem_worker_executor_test_utils::{
@@ -43,6 +45,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use test_r::{define_matrix_dimension, inherit_test_dep, test, test_dep};
 use tokio::sync::Mutex;
+
+const FINGERPRINT: AgentFingerprint = AgentFingerprint(uuid::Uuid::from_u128(0x7e57));
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 
@@ -262,7 +266,7 @@ async fn append_worker(
     agent_mode: AgentMode,
 ) {
     let archive = service
-        .open(owned_agent_id, agent_mode, None)
+        .open(owned_agent_id, agent_mode, FINGERPRINT, None)
         .await
         .unwrap();
     archive
@@ -551,7 +555,7 @@ async fn an_unlisted_blob_object_is_never_read_on_s3() {
                     agent_mode: AgentMode::Durable,
                     level: 0,
                 },
-                &Path::new(&agent_path_segment(&agent_id)).join(name),
+                &Path::new(&incarnation_directory(&agent_id, FINGERPRINT)).join(name),
                 bytes,
             )
             .await
@@ -564,7 +568,7 @@ async fn an_unlisted_blob_object_is_never_read_on_s3() {
         .await
         .unwrap();
     let archive = service
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, FINGERPRINT, None)
         .await
         .unwrap();
     let length = archive.length().await.unwrap();
@@ -579,7 +583,7 @@ async fn an_unlisted_blob_object_is_never_read_on_s3() {
         .await
         .unwrap();
     let appended = service
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, FINGERPRINT, None)
         .await
         .unwrap()
         .read_source(OplogIndex::INITIAL, 2)
@@ -658,14 +662,14 @@ async fn each_level_of_the_compressed_oplog_keeps_its_own_chunks(
     let (first, second) = (level(0), level(1));
     let owned_agent_id = crate::fresh_owned_agent_id();
     first
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, FINGERPRINT, None)
         .await
         .unwrap()
         .append(&[(OplogIndex::INITIAL, log_entry("first"))])
         .await
         .unwrap();
     second
-        .open(&owned_agent_id, AgentMode::Durable, None)
+        .open(&owned_agent_id, AgentMode::Durable, FINGERPRINT, None)
         .await
         .unwrap()
         .append(&[
@@ -680,7 +684,12 @@ async fn each_level_of_the_compressed_oplog_keeps_its_own_chunks(
         durable_entries(&second, &owned_agent_id, 2).await,
     );
     first
-        .delete(&owned_agent_id, AgentMode::Durable, None)
+        .delete(
+            &owned_agent_id,
+            AgentMode::Durable,
+            ArchiveIncarnations::Only(FINGERPRINT),
+            None,
+        )
         .await
         .unwrap();
     let after_delete = (

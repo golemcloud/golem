@@ -357,7 +357,13 @@ impl WorkerService for DefaultWorkerService {
         // Only this incarnation's oplog: a recreated agent's is not the deleting one's to remove.
         if delete_current_oplog {
             self.oplog_service
-                .delete(lifecycle, owned_agent_id, agent_mode, expected_epoch)
+                .delete(
+                    lifecycle,
+                    owned_agent_id,
+                    agent_mode,
+                    fingerprint,
+                    expected_epoch,
+                )
                 .await?;
         }
         after_oplog_delete(fingerprint);

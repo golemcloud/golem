@@ -41,7 +41,9 @@ use golem_common::model::oplog::{
     AtomicOplogIndex, OplogEntry, OplogIndex, PayloadId, RawOplogPayload,
 };
 use golem_common::model::type_id::TypeId;
-use golem_common::model::{AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor};
+use golem_common::model::{
+    AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor,
+};
 use golem_common::read_only_lock;
 use golem_common::related_span;
 use golem_common::tracing::TraceOrigin;
@@ -191,9 +193,24 @@ pub(crate) fn new_transfer_fiber() -> TransferFiber {
     }))
 }
 
+/// The incarnations of an agent that an archive delete removes. A level that keeps the objects
+/// of each incarnation apart removes only these; a level that holds one incarnation at a time
+/// removes what it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveIncarnations {
+    /// The incarnation with this fingerprint, which the agent's delete removes.
+    Only(AgentFingerprint),
+    /// Every incarnation except the one with this fingerprint: the debris of stopped deletes,
+    /// which a create of that incarnation removes before it writes.
+    AllExcept(AgentFingerprint),
+}
+
 #[async_trait]
 pub trait OplogArchiveService: Debug + Send + Sync {
     /// Opens an oplog archive for reading and writing.
+    ///
+    /// `fingerprint` is the incarnation that the caller holds. A level that keeps incarnations
+    /// apart writes a level that holds nothing of the agent for it.
     ///
     /// With `Some(shard_epoch)` the archive records that epoch as its writer generation, as the
     /// primary oplog does at open, and asserts it on every write; a newer owner's record refuses
@@ -203,19 +220,21 @@ pub trait OplogArchiveService: Debug + Send + Sync {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
         shard_epoch: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>>;
 
-    /// Opens a new, known-empty archive without probing persistent storage. The epoch as for
-    /// [`Self::open`].
+    /// Opens a new, known-empty archive of the incarnation without probing persistent storage.
+    /// The epoch as for [`Self::open`].
     async fn open_fresh(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
         shard_epoch: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>>;
 
-    /// Deletes the oplog archive for a worker completely, together with any writer generation
+    /// Deletes `incarnations` of the agent from the archive, together with any writer generation
     /// recorded for it. With `Some(expected_epoch)` the level first checks that its writer
     /// generation is exactly that epoch, and removes the `Create` entry it holds while the check
     /// still holds: a newer owner's record, or a writable open that pinned the `Create` entry
@@ -225,6 +244,7 @@ pub trait OplogArchiveService: Debug + Send + Sync {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        incarnations: ArchiveIncarnations,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError>;
 

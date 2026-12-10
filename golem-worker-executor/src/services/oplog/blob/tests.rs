@@ -15,8 +15,9 @@
 //! The compressed oplog archive through `OplogArchiveService`, on the in-memory, the filesystem
 //! and the SQLite blob storage. Each backend runs in the process of the test.
 
-use super::BlobOplogArchiveService;
+use super::{BlobOplogArchiveService, incarnation_directory};
 use crate::services::oplog::OplogArchiveService;
+use crate::services::oplog::tests::TEST_FINGERPRINT;
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use futures::StreamExt;
 use golem_common::config::DbSqliteConfig;
@@ -28,7 +29,7 @@ use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use golem_service_base::storage::blob::sqlite::SqliteBlobStorage;
-use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace, agent_path_segment};
+use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace};
 use pretty_assertions::assert_eq;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -154,7 +155,7 @@ async fn check_that_each_agent_gets_its_own_archive(storage: Arc<dyn BlobStorage
             let service = &service;
             async move {
                 service
-                    .open(agent, MODE, None)
+                    .open(agent, MODE, TEST_FINGERPRINT, None)
                     .await
                     .unwrap()
                     .append(&[(OplogIndex::INITIAL, entry.clone())])
@@ -166,14 +167,32 @@ async fn check_that_each_agent_gets_its_own_archive(storage: Arc<dyn BlobStorage
     let made = (observe_all().await, scan(&service, environment_id).await);
 
     let first_deleted = &archives[3].0;
-    service.delete(first_deleted, MODE, None).await.unwrap();
+    service
+        .delete(
+            first_deleted,
+            MODE,
+            crate::services::oplog::ArchiveIncarnations::Only(TEST_FINGERPRINT),
+            None,
+        )
+        .await
+        .unwrap();
     let after_one_delete = (observe_all().await, scan(&service, environment_id).await);
 
     futures::stream::iter(archives.iter())
         .filter(|(agent, _)| futures::future::ready(agent != first_deleted))
         .for_each(|(agent, _)| {
             let service = &service;
-            async move { service.delete(agent, MODE, None).await.unwrap() }
+            async move {
+                service
+                    .delete(
+                        agent,
+                        MODE,
+                        crate::services::oplog::ArchiveIncarnations::Only(TEST_FINGERPRINT),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+            }
         })
         .await;
     let after_all_deletes = (observe_all().await, scan(&service, environment_id).await);
@@ -235,7 +254,10 @@ async fn an_archive_that_drop_prefix_empties_comes_back_on_the_next_append() {
     let environment_id = EnvironmentId::new();
     let agent = owned_agent_id(environment_id, 1);
     let second = log_entry("second");
-    let archive = service.open(&agent, MODE, None).await.unwrap();
+    let archive = service
+        .open(&agent, MODE, TEST_FINGERPRINT, None)
+        .await
+        .unwrap();
 
     archive
         .append(&[(OplogIndex::INITIAL, log_entry("first"))])
@@ -299,7 +321,7 @@ async fn a_directory_without_a_published_chunk_holds_no_archive() {
                     agent_mode: MODE,
                     level: 0,
                 },
-                &Path::new(&agent_path_segment(&agent.agent_id)).join(name),
+                &Path::new(&incarnation_directory(&agent.agent_id, TEST_FINGERPRINT)).join(name),
                 bytes,
             )
             .await
@@ -310,7 +332,7 @@ async fn a_directory_without_a_published_chunk_holds_no_archive() {
         scan(&service, environment_id).await,
     );
     service
-        .open(&agent, MODE, None)
+        .open(&agent, MODE, TEST_FINGERPRINT, None)
         .await
         .unwrap()
         .append(&[(OplogIndex::INITIAL, entry.clone())])
@@ -349,7 +371,10 @@ async fn a_scan_charges_every_listed_chunk_of_an_agent() {
         .map(|h| owned_agent_id(environment_id, h))
         .collect::<BTreeSet<_>>();
     for agent in &agents {
-        let archive = service.open(agent, MODE, None).await.unwrap();
+        let archive = service
+            .open(agent, MODE, TEST_FINGERPRINT, None)
+            .await
+            .unwrap();
         for index in 1..=3 {
             archive
                 .append(&[(
@@ -421,7 +446,7 @@ async fn a_release_without_a_retention_record_removes_a_stale_one() {
     let service = blob_archive(Arc::new(InMemoryBlobStorage::new()));
     let agent = owned_agent_id(EnvironmentId::new(), 1);
     let archive = service
-        .open(&agent, MODE, Some(ShardEpoch(1)))
+        .open(&agent, MODE, TEST_FINGERPRINT, Some(ShardEpoch(1)))
         .await
         .unwrap();
     archive

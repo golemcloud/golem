@@ -694,6 +694,7 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
             &mut service.lock_lifecycle(&owner.agent_id).await,
             &owner,
             durable,
+            crate::services::oplog::tests::TEST_FINGERPRINT,
             Some(ShardEpoch(5)),
         )
         .await

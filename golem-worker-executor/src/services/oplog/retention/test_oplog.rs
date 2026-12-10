@@ -42,8 +42,7 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{
-    AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor,
-    ShardEpoch, Timestamp,
+    AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor, ShardEpoch, Timestamp,
 };
 use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -235,7 +234,7 @@ impl RetainedOplog {
             parent: None,
             standalone_tool: None,
             last_known_status: AgentStatusRecord::default(),
-            fingerprint: AgentFingerprint::new(),
+            fingerprint: crate::services::oplog::tests::TEST_FINGERPRINT,
             agent_mode: AgentMode::Durable,
             create_request: CreateRequest::new(
                 CreateRequestKind::GetOrCreate,
@@ -366,6 +365,7 @@ impl RetainedOplog {
                 &mut self.service.lock_lifecycle(self.agent_id()).await,
                 &self.owned_agent_id,
                 AgentMode::Durable,
+                crate::services::oplog::tests::TEST_FINGERPRINT,
                 expected_epoch,
             )
             .await
@@ -806,6 +806,7 @@ impl OplogService for RecordingOplogService {
         lifecycle: &mut OplogLifecycleGuard,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        _fingerprint: golem_common::model::AgentFingerprint,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError> {
         lifecycle.assert_agent(&owned_agent_id.agent_id);

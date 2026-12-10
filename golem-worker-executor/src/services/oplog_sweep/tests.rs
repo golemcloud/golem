@@ -1396,7 +1396,12 @@ async fn seed_layer(
 ) {
     let owned_agent_id = OwnedAgentId::new(environment_id, agent_id);
     let layer = archive
-        .open(&owned_agent_id, AgentMode::Ephemeral, None)
+        .open(
+            &owned_agent_id,
+            AgentMode::Ephemeral,
+            crate::services::oplog::tests::TEST_FINGERPRINT,
+            None,
+        )
         .await
         .unwrap();
     layer
@@ -1816,6 +1821,9 @@ async fn a_completed_pass_drops_the_agents_that_left_the_layer() {
         .delete(
             &OwnedAgentId::new(environment_id, &transient),
             AgentMode::Ephemeral,
+            crate::services::oplog::ArchiveIncarnations::Only(
+                crate::services::oplog::tests::TEST_FINGERPRINT,
+            ),
             None,
         )
         .await
@@ -2081,12 +2089,13 @@ impl OplogArchiveService for Miscounting {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: golem_common::model::AgentFingerprint,
         shard_epoch: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
         Ok(Arc::new(MiscountingArchive {
             inner: self
                 .inner
-                .open(owned_agent_id, agent_mode, shard_epoch)
+                .open(owned_agent_id, agent_mode, fingerprint, shard_epoch)
                 .await?,
             keeps_entries: self.keeps_entries,
             appends: self.appends.clone(),
@@ -2097,12 +2106,13 @@ impl OplogArchiveService for Miscounting {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: golem_common::model::AgentFingerprint,
         shard_epoch: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
         Ok(Arc::new(MiscountingArchive {
             inner: self
                 .inner
-                .open_fresh(owned_agent_id, agent_mode, shard_epoch)
+                .open_fresh(owned_agent_id, agent_mode, fingerprint, shard_epoch)
                 .await?,
             keeps_entries: self.keeps_entries,
             appends: self.appends.clone(),
@@ -2113,10 +2123,11 @@ impl OplogArchiveService for Miscounting {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        incarnations: crate::services::oplog::ArchiveIncarnations,
         expected_epoch: Option<golem_common::model::ShardEpoch>,
     ) -> Result<(), crate::services::oplog::OplogError> {
         self.inner
-            .delete(owned_agent_id, agent_mode, expected_epoch)
+            .delete(owned_agent_id, agent_mode, incarnations, expected_epoch)
             .await
     }
 

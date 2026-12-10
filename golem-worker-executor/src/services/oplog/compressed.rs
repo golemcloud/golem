@@ -14,7 +14,7 @@
 
 use crate::services::oplog::fenced_stream::{FencedIndexedStream, StreamLabels, scan_type_streams};
 use crate::services::oplog::multilayer::{
-    OplogArchive, OplogArchiveError, OplogArchiveResult, OplogArchiveService,
+    ArchiveIncarnations, OplogArchive, OplogArchiveError, OplogArchiveResult, OplogArchiveService,
 };
 use crate::services::oplog::reader::{OplogReadError, OplogReadSource, verify_persisted_entries};
 use crate::services::oplog::{ArchiveClaim, OplogError, OplogFence, ScanPage};
@@ -29,7 +29,7 @@ use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_common::model::type_id::TypeId;
-use golem_common::model::{OwnedAgentId, RetryConfig, ScanCursor, ShardEpoch};
+use golem_common::model::{AgentFingerprint, OwnedAgentId, RetryConfig, ScanCursor, ShardEpoch};
 use golem_common::serialization::serialize;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeMap;
@@ -85,6 +85,7 @@ impl OplogArchiveService for CompressedOplogArchiveService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        _fingerprint: AgentFingerprint,
         shard_epoch: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
         Ok(Arc::new(
@@ -104,16 +105,21 @@ impl OplogArchiveService for CompressedOplogArchiveService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
         shard_epoch: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
-        self.open(owned_agent_id, agent_mode, shard_epoch).await
+        self.open(owned_agent_id, agent_mode, fingerprint, shard_epoch)
+            .await
     }
 
-    /// One step removes the entries, `Create` among them, and the epoch record.
+    /// One step removes the entries, `Create` among them, and the epoch record. The level holds
+    /// one incarnation at a time, so the delete removes what it holds whatever `incarnations`
+    /// names: the atomic epoch check refuses a delete while a newer owner's entries are here.
     async fn delete(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        _incarnations: ArchiveIncarnations,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError> {
         self.stream(owned_agent_id, agent_mode)
@@ -128,12 +134,16 @@ impl OplogArchiveService for CompressedOplogArchiveService {
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
-        let archive = self
-            .open(owned_agent_id, agent_mode, None)
-            .await
-            .map_err(|error| {
-                OplogReadError::of_archive(OplogReadSource::Archive(self.level), error)
-            })?;
+        let archive = CompressedOplogArchive::opened(
+            owned_agent_id.clone(),
+            agent_mode,
+            self.indexed_storage.clone(),
+            self.level,
+            self.retry_config.clone(),
+            None,
+        )
+        .await
+        .map_err(|error| OplogReadError::of_archive(OplogReadSource::Archive(self.level), error))?;
         archive.read_source(idx, n).await
     }
 

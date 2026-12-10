@@ -95,6 +95,7 @@ impl OplogConstructor for CreateOplogConstructor {
                             lifecycle,
                             &self.owned_agent_id,
                             agent_mode,
+                            fingerprint,
                             self.shard_epoch,
                         )
                         .await
@@ -153,6 +154,7 @@ impl OplogConstructor for CreateOplogConstructor {
                     primary,
                     self.service,
                     close,
+                    fingerprint,
                     self.shard_epoch,
                 )
                 .await
@@ -167,6 +169,7 @@ impl OplogConstructor for CreateOplogConstructor {
                             lifecycle,
                             &self.owned_agent_id,
                             agent_mode,
+                            fingerprint,
                             self.shard_epoch,
                         )
                         .await
@@ -183,6 +186,7 @@ impl OplogConstructor for CreateOplogConstructor {
                     &tx,
                     &self.service,
                     self.fresh,
+                    fingerprint,
                     self.shard_epoch,
                 )
                 .await;

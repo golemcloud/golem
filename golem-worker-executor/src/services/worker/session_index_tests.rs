@@ -4831,6 +4831,7 @@ async fn identity_resolution_finds_the_fingerprint_of_a_recreated_agent() {
             &mut oplog_service.lock_lifecycle(&id.agent_id).await,
             &id,
             AgentMode::Durable,
+            crate::services::oplog::tests::TEST_FINGERPRINT,
             None,
         )
         .await

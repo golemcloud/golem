@@ -24,7 +24,7 @@ pub use crate::worker::tasks::WorkerTasks;
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-pub use blob::BlobOplogArchiveService;
+pub use blob::{BlobOplogArchiveService, incarnation_directory};
 pub use compressed::{CompressedOplogArchive, CompressedOplogArchiveService, CompressedOplogChunk};
 use desert_rust::BinaryCodec;
 use futures::FutureExt;
@@ -45,9 +45,9 @@ use golem_common::model::oplog::{
     UpdateDescription,
 };
 use golem_common::model::{
-    AgentId, AgentInvocation, AgentInvocationPayload, AgentInvocationResult, AgentMetadata,
-    AgentStatusRecord, DurableStreamSessionStatus, InvocationRequestOperation, OwnedAgentId,
-    ScanCursor, ShardEpoch, StoredAgentInvocationPayload, Timestamp,
+    AgentFingerprint, AgentId, AgentInvocation, AgentInvocationPayload, AgentInvocationResult,
+    AgentMetadata, AgentStatusRecord, DurableStreamSessionStatus, InvocationRequestOperation,
+    OwnedAgentId, ScanCursor, ShardEpoch, StoredAgentInvocationPayload, Timestamp,
 };
 use golem_common::read_only_lock;
 use golem_common::retries::get_delay;
@@ -57,8 +57,8 @@ use serde::{Deserialize, Serialize};
 
 pub use ephemeral::EphemeralOplog;
 pub use multilayer::{
-    MultiLayerOplog, MultiLayerOplogService, OplogArchive, OplogArchiveError, OplogArchiveResult,
-    OplogArchiveService,
+    ArchiveIncarnations, MultiLayerOplog, MultiLayerOplogService, OplogArchive, OplogArchiveError,
+    OplogArchiveResult, OplogArchiveService,
 };
 pub use primary::PrimaryOplogService;
 #[cfg(test)]
@@ -331,11 +331,15 @@ pub trait OplogService: Debug + Send + Sync {
     /// executor recorded it: otherwise nothing is deleted and the delete is refused with
     /// [`OplogError::Fenced`], as a write at that epoch would be. `None` is an ephemeral oplog,
     /// deleted unconditionally: nothing fences it or the archive layers behind it.
+    /// `fingerprint` is the incarnation being deleted: an archive layer that keeps incarnations
+    /// apart removes only its objects, so a delayed delete cannot remove the objects of the agent
+    /// created again.
     async fn delete(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        fingerprint: AgentFingerprint,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError>;
 
