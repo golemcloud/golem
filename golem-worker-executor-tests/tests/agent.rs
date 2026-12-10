@@ -1271,7 +1271,14 @@ async fn ephemeral_method_failure_keeps_archived_results(
         .await
         .expect_err("an ephemeral method failure must remain terminal");
     assert_ephemeral_method_failure(&failure, incomplete);
-    wait_for_ephemeral_archive(&executor, deps, &context, &worker).await?;
+    if let Err(error) = wait_for_ephemeral_archive(&executor, deps, &context, &worker).await {
+        let cached = executor.worker_is_cached(&worker).await;
+        let layer_rows =
+            crate::oplog_sweep::ephemeral_layer_rows(deps, &context, &worker.agent_id).await?;
+        anyhow::bail!(
+            "ephemeral cleanup failed: incomplete={incomplete}, cached={cached}, layer_rows={layer_rows}: {error}"
+        );
+    }
     let invocation_id = executor
         .external_invocation_key(&worker.agent_id, &key, "fail_after_http")
         .await?;

@@ -52,25 +52,6 @@ pub(in crate::durable_host::p3::http) fn outgoing_http_request_span_attributes(
     ]
 }
 
-/// Selects managed headers from the guest request and resolved trace headers.
-/// Derivation uses the send's `Start` index or its reserved entity logical position.
-/// A guest-provided key suppresses derivation.
-pub(in crate::durable_host::p3::http) fn golem_outgoing_http_headers(
-    request: &wasmtime_wasi_http::p3::Request,
-    trace_headers: Vec<(String, String)>,
-    set_outgoing_http_idempotency_key: bool,
-    start_index: OplogIndex,
-    key_position: &crate::durable_host::IdempotencyKeyPosition,
-) -> Vec<(String, String)> {
-    golem_managed_http_headers(
-        trace_headers,
-        set_outgoing_http_idempotency_key,
-        request.headers.contains_key("idempotency-key"),
-        start_index,
-        key_position,
-    )
-}
-
 /// Applies the injected headers to the actual request resource (replacing any
 /// existing values for the same names) so the network request carries them.
 /// The guest constructed the request with immutable headers, so they are

@@ -1332,6 +1332,10 @@ fn prepare_tool(ctx: &TestContext, sdk: Sdk) -> anyhow::Result<()> {
     if let Some(resources) = source.get("resourceDefaults") {
         yaml["resourceDefaults"] = resources.clone();
     }
+    if matches!(sdk, Sdk::Moonbit | Sdk::Scala) {
+        // These providers share a package with callers that declare the `secret` agent secret.
+        yaml["secretDefaults"] = serde_yaml::from_str("local: {secret: fixture}")?;
+    }
     std::fs::write(manifest, serde_yaml::to_string(&yaml)?)?;
     Ok(())
 }

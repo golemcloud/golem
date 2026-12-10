@@ -28,7 +28,6 @@ use sha2::{Digest, Sha256};
 
 use super::AgentKey;
 use crate::base_model::agent_id::H_MASK;
-use crate::base_model::component::ComponentId;
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::type_id::TypeId;
 use crate::base_model::{
@@ -43,7 +42,6 @@ const DURABLE_STREAM_FORK_DOMAIN: &str = "golem:agent-id:durable-stream-fork:v1"
 const DURABLE_STREAM_SESSION_DOMAIN: &str = "golem:agent-id:durable-stream-session:v1";
 const IMPORTED_PHANTOM_DOMAIN: &str = "golem:agent-id:imported-phantom:v1";
 const ALLOCATED_DOMAIN: &str = "golem:agent-id:allocated:v1";
-const EXTERNAL_TOOL_OWNER_DOMAIN: &str = "golem:agent-id:external-tool-owner:v1";
 const TOOL_INVOCATION_DOMAIN: &str = "golem:agent-id:tool-invocation:v1";
 
 impl AgentId {
@@ -193,26 +191,6 @@ impl AgentId {
                 .fixed(caller.as_uuid().as_bytes())
                 .fixed(caller_fingerprint.0.as_bytes())
                 .variable(call_key.value.as_bytes())
-                .h(),
-        )
-    }
-
-    /// The ID of the owner of a native tool called on a component instead of on an
-    /// agent. It has the reserved tag. `owner_key` is the invocation's owner key
-    /// ([`crate::model::InvocationRequestKey::owner_key`]), which binds the caller scope,
-    /// the operation and the idempotency key; a request without a caller scope has an owner
-    /// key of its own. The first-class tools work replaces these owners.
-    pub fn external_tool_owner(
-        environment_id: EnvironmentId,
-        component_id: ComponentId,
-        owner_key: &IdempotencyKey,
-    ) -> Self {
-        Self::from_parts(
-            RESERVED_TYPE_TAG,
-            HashInput::new(EXTERNAL_TOOL_OWNER_DOMAIN)
-                .environment(environment_id)
-                .fixed(component_id.0.as_bytes())
-                .variable(owner_key.value.as_bytes())
                 .h(),
         )
     }

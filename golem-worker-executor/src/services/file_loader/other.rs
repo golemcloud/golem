@@ -17,3 +17,14 @@ pub(super) fn set_initial_file_read_only(file: &std::fs::File) -> std::io::Resul
     permissions.set_readonly(true);
     file.set_permissions(permissions)
 }
+
+pub(super) fn remove_initial_file(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        // Windows cannot delete a read-only file. Only its final owner may clear protection.
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    std::fs::remove_file(path)
+}

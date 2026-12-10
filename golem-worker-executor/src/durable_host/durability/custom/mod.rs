@@ -287,7 +287,7 @@ impl Drop for CustomBeginTerminalGuard {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CustomInvocationScope {
+pub struct CustomInvocationScope {
     pub scope_id: u64,
     pub owner_start_index: OplogIndex,
 }
@@ -427,86 +427,202 @@ fn open_live_custom_durable_invocation<U: Send + 'static, Ctx: WorkerCtx>(
     install: bool,
 ) -> anyhow::Result<Resource<LiveCustomDurableInvocation>> {
     accessor.with(|mut access| {
-        let scope_id = {
-            let ctx = access.get();
-            let owner_invocation = ctx
-                .state
-                .active_custom_invocations
-                .get(&start_index)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "custom durable invocation {start_index} is not active in live execution"
-                    )
-                })?;
-            if let Some(current) = previous
-                .as_deref()
-                .and_then(GuestTaskContext::current)
-            {
-                let registered = ctx
-                    .state
-                    .custom_invocation_scopes
-                    .get(&current.scope_id)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "inherited custom invocation scope {} is no longer active",
-                            current.scope_id
-                        )
-                    })?;
-                if registered.owner_start_index != current.owner_start_index {
-                    return Err(anyhow::anyhow!(
-                        "inherited custom invocation scope {} has stale attribution",
-                        current.scope_id
-                    ));
-                }
-                if current.owner_start_index != start_index
-                    && owner_invocation.parent_start_index != Some(current.owner_start_index)
-                {
-                    return Err(anyhow::anyhow!(
-                        "custom durable invocation {start_index} is not nested under the current invocation {}",
-                        current.owner_start_index
-                    ));
-                }
-            }
-            let scope_id = ctx.state.next_custom_invocation_scope_id;
-            ctx.state.next_custom_invocation_scope_id = scope_id.checked_add(1).ok_or_else(|| {
-                anyhow::anyhow!("custom invocation scope identity space exhausted")
-            })?;
-            scope_id
-        };
-        let mut next = previous.as_deref().cloned().unwrap_or_default();
-        next.scopes.push(CustomInvocationScope {
-            scope_id,
-            owner_start_index: start_index,
-        });
-        let next = Arc::new(next);
-        let invocation = access.get().attributed_invocation();
-        let resource = access.get().table().push(LiveCustomDurableInvocation {
-            scope_id,
-            start_index: Some(start_index),
-            invocation,
-            context: next.clone(),
-            finishing: false,
-        })?;
-        let owner = access.get().state.attributed_key();
-        access.get().state.custom_invocation_scopes.insert(
-            scope_id,
-            OpenCustomInvocationScope {
-                owner,
-                owner_start_index: start_index,
-                resource_rep: resource.rep(),
-            },
-        );
+        let (resource, next, _) =
+            open_custom_invocation_scope(access.get(), start_index, previous)?;
         if install
-            && let Err(err) =
-                GuestTaskContext::install_custom_scopes(access.as_context_mut(), next.scopes.clone())
-            {
-                let _ = access.get().table().delete(resource);
-                access.get().state.custom_invocation_scopes.remove(&scope_id);
-                return Err(err);
-            }
-        record_custom_invocation_scope_open();
+            && let Err(err) = GuestTaskContext::install_custom_scopes(
+                access.as_context_mut(),
+                next.scopes.clone(),
+            )
+        {
+            let scope_id = access.get().table().delete(resource)?.scope_id;
+            access
+                .get()
+                .state
+                .custom_invocation_scopes
+                .remove(&scope_id);
+            return Err(err);
+        }
         Ok(resource)
     })
+}
+
+fn open_custom_invocation_scope<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    start_index: OplogIndex,
+    previous: Option<Arc<GuestTaskContext>>,
+) -> anyhow::Result<(
+    Resource<LiveCustomDurableInvocation>,
+    Arc<GuestTaskContext>,
+    CustomInvocationScope,
+)> {
+    let scope_id = {
+        let owner_invocation = ctx
+            .state
+            .active_custom_invocations
+            .get(&start_index)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "custom durable invocation {start_index} is not active in live execution"
+                )
+            })?;
+        if let Some(current) = previous.as_deref().and_then(GuestTaskContext::current) {
+            let registered = ctx
+                .state
+                .custom_invocation_scopes
+                .get(&current.scope_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "inherited custom invocation scope {} is no longer active",
+                        current.scope_id
+                    )
+                })?;
+            if registered.owner_start_index != current.owner_start_index {
+                return Err(anyhow::anyhow!(
+                    "inherited custom invocation scope {} has stale attribution",
+                    current.scope_id
+                ));
+            }
+            if current.owner_start_index != start_index
+                && owner_invocation.parent_start_index != Some(current.owner_start_index)
+            {
+                return Err(anyhow::anyhow!(
+                    "custom durable invocation {start_index} is not nested under the current invocation {}",
+                    current.owner_start_index
+                ));
+            }
+        }
+        let scope_id = ctx.state.next_custom_invocation_scope_id;
+        ctx.state.next_custom_invocation_scope_id = scope_id
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("custom invocation scope identity space exhausted"))?;
+        scope_id
+    };
+    let scope = CustomInvocationScope {
+        scope_id,
+        owner_start_index: start_index,
+    };
+    let mut next = previous.as_deref().cloned().unwrap_or_default();
+    next.scopes.push(scope);
+    let next = Arc::new(next);
+    let invocation = ctx.attributed_invocation();
+    let resource = ctx.table().push(LiveCustomDurableInvocation {
+        scope_id,
+        start_index: Some(start_index),
+        invocation,
+        context: next.clone(),
+        finishing: false,
+    })?;
+    let owner = ctx.state.attributed_key();
+    ctx.state.custom_invocation_scopes.insert(
+        scope_id,
+        OpenCustomInvocationScope {
+            owner,
+            owner_start_index: start_index,
+            resource_rep: resource.rep(),
+        },
+    );
+    record_custom_invocation_scope_open();
+    Ok((resource, next, scope))
+}
+
+/// Ownership of a native custom body. Its children use the same scope registry as guest bodies.
+pub struct NativeCustomInvocationScope<Ctx: WorkerCtx> {
+    context: crate::durable_host::concurrent::SharedDurableContext<Ctx>,
+    resource: Resource<LiveCustomDurableInvocation>,
+    scope: CustomInvocationScope,
+}
+
+impl<Ctx: WorkerCtx> NativeCustomInvocationScope<Ctx> {
+    pub fn open(
+        context: &crate::durable_host::concurrent::SharedDurableContext<Ctx>,
+        start_index: OplogIndex,
+    ) -> anyhow::Result<Self> {
+        let parent = context.current_custom_scope();
+        let (resource, _, scope) = context.with_ctx(|ctx| {
+            let owner = ctx.state.attributed_key();
+            ctx.state.active_custom_invocations.insert(
+                start_index,
+                ActiveCustomInvocation {
+                    owner,
+                    parent_start_index: parent.map(|scope| scope.owner_start_index),
+                    initiating_children: Arc::new(AtomicUsize::new(0)),
+                },
+            );
+            let previous = parent.map(|scope| {
+                Arc::new(GuestTaskContext {
+                    scopes: vec![scope],
+                    retry_scopes: Vec::new(),
+                })
+            });
+            match open_custom_invocation_scope(ctx, start_index, previous) {
+                Ok(opened) => Ok(opened),
+                Err(error) => {
+                    ctx.state.active_custom_invocations.remove(&start_index);
+                    Err(error)
+                }
+            }
+        })?;
+        Ok(Self {
+            context: context.clone(),
+            resource,
+            scope,
+        })
+    }
+
+    pub fn context(&self) -> crate::durable_host::concurrent::SharedDurableContext<Ctx> {
+        self.context.with_custom_scope(Some(self.scope))
+    }
+
+    pub fn require_children_finished(&self) -> anyhow::Result<()> {
+        self.context
+            .with_ctx(|ctx| require_custom_children_finished(ctx, self.scope.owner_start_index))
+    }
+}
+
+impl<Ctx: WorkerCtx> Drop for NativeCustomInvocationScope<Ctx> {
+    fn drop(&mut self) {
+        self.context.with_ctx(|ctx| {
+            let _ = ctx
+                .table()
+                .delete(Resource::<LiveCustomDurableInvocation>::new_own(
+                    self.resource.rep(),
+                ));
+            ctx.state
+                .custom_invocation_scopes
+                .remove(&self.scope.scope_id);
+            ctx.state
+                .active_custom_invocations
+                .remove(&self.scope.owner_start_index);
+        });
+    }
+}
+
+fn require_custom_children_finished<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+    start_index: OplogIndex,
+) -> anyhow::Result<()> {
+    let invocation = ctx
+        .state
+        .active_custom_invocations
+        .get(&start_index)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "custom durable invocation {start_index} is not active in live execution"
+            )
+        })?;
+    anyhow::ensure!(
+        !ctx.state
+            .active_custom_invocations
+            .values()
+            .any(|child| child.parent_start_index == Some(start_index)),
+        "cannot finish custom durable invocation {start_index} while a nested custom durable invocation is still active"
+    );
+    anyhow::ensure!(
+        invocation.initiating_children.load(Ordering::Acquire) == 0,
+        "cannot finish custom durable invocation {start_index} while a nested custom durable invocation is being started"
+    );
+    Ok(())
 }
 
 fn close_live_custom_durable_invocation<U: Send + 'static, Ctx: WorkerCtx>(
@@ -634,50 +750,28 @@ async fn finish_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
     async_completion: bool,
 ) -> anyhow::Result<()> {
     let invocation = accessor.with(|mut access| {
-            let ctx = access.get();
-            let live = ctx.table().get(&resource)?;
-            anyhow::ensure!(!live.finishing, "custom durable invocation is already finishing");
-            let start_index = live.start_index.ok_or_else(|| anyhow::anyhow!(
-                "custom durable invocation is already closed"
-            ))?;
-            let invocation = ctx
-                .state
-                .active_custom_invocations
-                .get(&start_index)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "custom durable invocation {start_index} is not active in live execution"
-                    )
-                })?;
-            if ctx
-                .state
-                .active_custom_invocations
-                .values()
-                .any(|invocation| invocation.parent_start_index == Some(start_index))
-            {
-                return Err(anyhow::anyhow!(
-                    "cannot finish custom durable invocation {start_index} while a nested custom durable invocation is still active"
-                ));
-            }
-            if invocation.initiating_children.load(Ordering::Acquire) != 0 {
-                return Err(anyhow::anyhow!(
-                    "cannot finish custom durable invocation {start_index} while a nested custom durable invocation is being started"
-                ));
-            }
-            let response = golem_common::schema::wit::decode_typed_rejecting_quota_with(
-                response, ctx,
-            )
+        let ctx = access.get();
+        let live = ctx.table().get(&resource)?;
+        anyhow::ensure!(
+            !live.finishing,
+            "custom durable invocation is already finishing"
+        );
+        let start_index = live
+            .start_index
+            .ok_or_else(|| anyhow::anyhow!("custom durable invocation is already closed"))?;
+        require_custom_children_finished(ctx, start_index)?;
+        let response = golem_common::schema::wit::decode_typed_rejecting_quota_with(response, ctx)
             .map_err(|e| {
                 anyhow::anyhow!("Failed to decode durable function response schema value: {e}")
             })?;
-            let oplog = ctx.state.oplog.clone();
-            let worker = ctx.public_state.worker();
-            ctx.table().get_mut(&resource)?.finishing = true;
-            if !async_completion {
-                close_live_custom_durable_invocation(&mut access, Resource::new_own(resource.rep()))?;
-            }
-            Ok::<_, anyhow::Error>((start_index, response, oplog, worker))
-        })?;
+        let oplog = ctx.state.oplog.clone();
+        let worker = ctx.public_state.worker();
+        ctx.table().get_mut(&resource)?.finishing = true;
+        if !async_completion {
+            close_live_custom_durable_invocation(&mut access, Resource::new_own(resource.rep()))?;
+        }
+        Ok::<_, anyhow::Error>((start_index, response, oplog, worker))
+    })?;
     let (start_index, response, oplog, worker) = invocation;
 
     concurrent::drain_dropped_call_events_access(accessor, accessor.getter()).await?;

@@ -3908,10 +3908,8 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             _ => None,
         })
         .unwrap();
-    for owner_kind in [
-        golem_common::model::agent::OwnerKind::EphemeralExternalTool,
-        golem_common::model::agent::OwnerKind::OplogProcessor,
-    ] {
+    {
+        let owner_kind = golem_common::model::agent::OwnerKind::OplogProcessor;
         entries.push(PublicOplogEntry::Create(CreateParams {
             owner_kind,
             ..create.clone()

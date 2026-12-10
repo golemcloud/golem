@@ -461,25 +461,88 @@ fn index_test_service_with(
 }
 
 #[test]
-async fn get_recovers_non_agent_external_tool_owner() {
+async fn get_recovers_non_agent_standalone_tool_owner() {
+    use golem_common::model::entity::FilesystemCapability;
+    use golem_common::model::oplog::StandaloneToolInvocation;
+    use golem_common::model::tool::{
+        CompiledToolBinding, ToolActivationSnapshot, ToolBindingOwner, ToolFilesystemAccess,
+        ToolName, ToolRegistration, ToolSource,
+    };
     let component_id = ComponentId::new();
     let environment_id = EnvironmentId::new();
-    let agent_id = AgentId::external_tool_owner(
+    let invocation_id = InvocationId::new();
+    let agent_id = AgentId::standalone_tool_invocation(
         environment_id,
-        component_id,
-        &golem_common::model::IdempotencyKey::new("external-tool-storage-recovery".to_string()),
+        7u32.try_into().unwrap(),
+        invocation_id,
     );
+    let tool_name = ToolName::try_from("stored-tool").unwrap();
+    let source = ToolSource::Component {
+        component_id,
+        component_revision: ComponentRevision::INITIAL,
+        component_name: "test:tool".parse().unwrap(),
+    };
+    let account_id = AccountId::new();
+    let activation = ToolActivationSnapshot {
+        registered_tool: ToolRegistration {
+            deployment_revision: golem_common::model::deployment::DeploymentRevision::INITIAL,
+            release_id: None,
+            definition: golem_common::schema::tool::Tool {
+                version: "1.0.0".into(),
+                requires_filesystem: false,
+                http_mount: None,
+                commands: golem_common::schema::tool::CommandTree { nodes: vec![] },
+                schema: golem_common::schema::SchemaGraph::empty(),
+            },
+            provision: Default::default(),
+            source: source.clone(),
+            owner_account_id: account_id,
+            owner_account_email: "test@golem".into(),
+            metadata_version: String::new(),
+            metadata_digest: Default::default(),
+            component_bindings: Default::default(),
+        },
+        binding: CompiledToolBinding {
+            deployment_revision: golem_common::model::deployment::DeploymentRevision::INITIAL,
+            release_id: None,
+            owner: ToolBindingOwner::ComponentBaseline { component_id },
+            tool_name: tool_name.clone(),
+            version: "1.0.0".into(),
+            metadata_version: String::new(),
+            metadata_digest: Default::default(),
+            account_id,
+            account_email: "test@golem".into(),
+            parameters: golem_common::model::json::NormalizedJsonValue::new(
+                serde_json::Value::Null,
+            ),
+            config_keys_readable: Default::default(),
+            secret_keys_readable: Default::default(),
+            secret_keys_revealable: Default::default(),
+            filesystem_access: ToolFilesystemAccess::Denied,
+            shell: false,
+            source,
+        },
+        filesystem: FilesystemCapability::Incapable,
+        middleware_chain: None,
+        mcp_import: None,
+    };
     let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
     let create = OplogEntry::Create {
         timestamp: Timestamp::now_utc(),
         parameters: Box::new(golem_common::model::oplog::CreateParameters {
-            standalone_tool: None,
+            standalone_tool: Some(Box::new(StandaloneToolInvocation {
+                tool_name,
+                command_path: vec![],
+                invocation_id,
+                caller: golem_common::model::caller::Caller::anonymous(),
+                activation,
+            })),
             agent_id,
             component_id,
             agent_type_name: None,
             canonical_key: None,
-            owner_kind: golem_common::model::agent::OwnerKind::EphemeralExternalTool,
-            agent_mode: AgentMode::Ephemeral,
+            owner_kind: golem_common::model::agent::OwnerKind::StandaloneTool,
+            agent_mode: AgentMode::Durable,
             component_revision: ComponentRevision::INITIAL,
             env: Vec::new(),
             environment_id,

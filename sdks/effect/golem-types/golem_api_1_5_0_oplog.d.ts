@@ -152,7 +152,7 @@ declare module 'golem:api/oplog@1.5.0' {
     path: string[];
     value: TypedSchemaValue;
   };
-  export type OwnerKind = "component-agent" | "ephemeral-external-tool" | "oplog-processor" | "standalone-tool";
+  export type OwnerKind = "component-agent" | "oplog-processor" | "standalone-tool";
   /**
    * Identifies a durable call by its place in a call order.
    * `anchor` is the oplog index of the record that numbers the call: the agent invocation, the
@@ -191,6 +191,10 @@ declare module 'golem:api/oplog@1.5.0' {
    * and blobstore operations — surfaces as a generic `typed-schema-value`
    * tree, identified by `function-name`; there are no per-interface named WIT
    * variants for the payload shapes.
+   * For HTTP send, WebSocket connect and durable stream read and append, the
+   * public request's `substitutions` field is a `list<string>` in recorded
+   * order. Each item is a label of the form `‹secret <path> r<revision>›`.
+   * The raw request carries the structured metadata in its opaque payload.
    * `denial` is the reason the host denied the call before it ran. A denied
    * call never runs its operation, and its `end` holds the denied response.
    */

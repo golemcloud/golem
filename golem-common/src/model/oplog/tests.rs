@@ -990,7 +990,6 @@ fn create_serialization_poem_serde_equivalence() {
     assert_eq!(entry, deserialized);
     for owner_kind in [
         crate::model::agent::OwnerKind::ComponentAgent,
-        crate::model::agent::OwnerKind::EphemeralExternalTool,
         crate::model::agent::OwnerKind::OplogProcessor,
         crate::model::agent::OwnerKind::StandaloneTool,
     ] {
@@ -1150,7 +1149,6 @@ fn authoritative_create_roundtrips_independent_identity_and_optional_keys() {
             assert_eq!(parameters.never_live, agent_type_name.is_some());
             for owner_kind in [
                 OwnerKind::ComponentAgent,
-                OwnerKind::EphemeralExternalTool,
                 OwnerKind::OplogProcessor,
                 OwnerKind::StandaloneTool,
             ] {

@@ -20,6 +20,7 @@ use crate::durable_host::durable_stream::tests::{
 use crate::durable_host::schema_value_stream::ExecutorProjectionStreams;
 use crate::durable_host::stream_bus::LiveStreamEventPayload;
 use crate::durable_host::stream_transport::{output_stream_pair, test_output_stream_pair};
+use crate::grpc::InvocationSessionSender;
 use crate::services::oplog::{CommitLevel, DurableStreamOplogRecord};
 use crate::services::rpc::{DurableStreamRemoteError, RpcDemand, RpcError};
 use crate::worker::target::ResolvedTarget;
@@ -2414,17 +2415,17 @@ async fn output_drains_preserve_typed_terminals_authors_and_source_origin() {
                     .await
                     .unwrap()
                     .with_attachment(1, attempt_id);
-                let (responses, mut received) = mpsc::channel(4);
+                let (responses, mut received) = InvocationSessionSender::channel(4);
                 streams
                     .pump_output_streams_from(&HashMap::new(), &[7], &[7], &responses)
                     .await
                     .unwrap();
                 drop(responses);
                 assert!(matches!(
-                    received.recv().await.unwrap().response,
+                    received.recv().await.unwrap().unwrap().response,
                     Some(invocation_response::Response::OutputItem(_))
                 ));
-                let response = received.recv().await.unwrap();
+                let response = received.recv().await.unwrap().unwrap();
                 let response = golem_api_grpc::proto::golem::worker::InvocationResponse::decode(
                     response.encode_to_vec().as_slice(),
                 )
@@ -5279,7 +5280,7 @@ async fn foreign_cancellation_recovery_applies_persisted_intent_without_delete_r
             .reconcile_foreign_cancellation_intents(Duration::from_millis(10))
             .await
             .unwrap_err();
-        assert_eq!(error.to_string(), "RecoveryRequired");
+        assert_eq!(error, SessionError::RecoveryRequired);
         assert_eq!(remote_oplog.current_oplog_index().await, before);
         assert!(
             streams
@@ -5591,10 +5592,7 @@ async fn retirement_from_foreign_rpc(prepare: bool) {
         .await
         .expect("remote preparation prevented local retirement")
         .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            StreamStoreError::RecoveryRequired.to_string()
-        );
+        assert_eq!(error, SessionError::RecoveryRequired);
         producer.wait_durable_drained().await;
         assert!(streams.session_lock.try_lock().is_ok());
         return;
@@ -5610,10 +5608,7 @@ async fn retirement_from_foreign_rpc(prepare: bool) {
     .await
     .expect("RPC callback could not drain local producer")
     .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        StreamStoreError::RecoveryRequired.to_string()
-    );
+    assert_eq!(error, SessionError::RecoveryRequired);
     assert!(matches!(
         producer.ensure_healthy(),
         Err(StreamStoreError::RecoveryRequired)
@@ -12030,7 +12025,7 @@ async fn forwarded_topology_is_committed_before_visibility_and_replays_exactly()
         )
         .await
         .unwrap();
-    let (responses, mut response_stream) = mpsc::channel(2);
+    let (responses, mut response_stream) = InvocationSessionSender::channel(2);
     assert!(
         streams
             .pump_output_stream_from(18, handle.clone(), None, &responses)
@@ -12039,14 +12034,14 @@ async fn forwarded_topology_is_committed_before_visibility_and_replays_exactly()
             .is_empty()
     );
     let Some(invocation_response::Response::OutputItem(item)) =
-        response_stream.recv().await.unwrap().response
+        response_stream.recv().await.unwrap().unwrap().response
     else {
         panic!("forwarded output must be read through its attached producer")
     };
     assert_eq!(item.transport_stream_id, 18);
     assert_eq!(item.producer_sequence, 0);
     let Some(invocation_response::Response::StreamEnd(end)) =
-        response_stream.recv().await.unwrap().response
+        response_stream.recv().await.unwrap().unwrap().response
     else {
         panic!("forwarded output terminal must be read through its attached producer")
     };
@@ -12862,7 +12857,7 @@ async fn packed_output_keeps_an_unanswered_batch_read_transient_and_resumes_with
     .with_attachment(1, attempt_id);
     oplog.make_reads_unavailable([second_written.value[0].producer_oplog_index()]);
 
-    let (responses, mut receiver) = mpsc::channel(8);
+    let (responses, mut receiver) = InvocationSessionSender::channel(8);
     let error = streams
         .pump_output_streams_from(&HashMap::new(), &[5], &[5], &responses)
         .await
@@ -12879,7 +12874,7 @@ async fn packed_output_keeps_an_unanswered_batch_read_transient_and_resumes_with
     assert_eq!(streams.persisted_finished().await.unwrap(), None);
 
     oplog.make_reads_unavailable([]);
-    let (responses, mut receiver) = mpsc::channel(8);
+    let (responses, mut receiver) = InvocationSessionSender::channel(8);
     streams
         .pump_output_streams_from(&HashMap::new(), &[5], &[5], &responses)
         .await
@@ -12888,7 +12883,7 @@ async fn packed_output_keeps_an_unanswered_batch_read_transient_and_resumes_with
     let mut delivered = Vec::new();
     let mut ends = 0;
     while let Some(response) = receiver.recv().await {
-        match response.response {
+        match response.unwrap().response {
             Some(invocation_response::Response::OutputItem(item)) => {
                 assert_eq!(item.transport_stream_id, 5);
                 assert_eq!(item.producer_sequence, delivered.len() as u64);
@@ -13082,7 +13077,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
             .mapping_for_handle(&nested, SessionStreamRole::Output)
             .is_none()
     );
-    let (responses, mut receiver) = mpsc::channel(4);
+    let (responses, mut receiver) = InvocationSessionSender::channel(4);
     let discovered = streams
         .pump_output_stream_from(7, root.clone(), None, &responses)
         .await
@@ -13098,7 +13093,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
             .source,
         StreamRecordReference::Local(_)
     ));
-    let item = receiver.recv().await.unwrap();
+    let item = receiver.recv().await.unwrap().unwrap();
     let Some(invocation_response::Response::OutputItem(item)) = item.response else {
         panic!("catch-up must emit the enclosing output item first")
     };
@@ -13109,7 +13104,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
     );
     let nested_transport_stream_id = discovered_mapping.transport_stream_id;
 
-    let (packed_responses, mut packed_receiver) = mpsc::channel(2);
+    let (packed_responses, mut packed_receiver) = InvocationSessionSender::channel(2);
     streams
         .pump_output_stream_from(
             nested_transport_stream_id,
@@ -13120,7 +13115,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
         .await
         .unwrap();
     let Some(invocation_response::Response::OutputItem(packed)) =
-        packed_receiver.recv().await.unwrap().response
+        packed_receiver.recv().await.unwrap().unwrap().response
     else {
         panic!("packed durable bytes must produce an output item")
     };
@@ -13134,7 +13129,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
         nested_written.value[1].as_bytes().to_vec()
     );
     let Some(invocation_response::Response::StreamEnd(end)) =
-        packed_receiver.recv().await.unwrap().response
+        packed_receiver.recv().await.unwrap().unwrap().response
     else {
         panic!("packed durable bytes must preserve their terminal")
     };
@@ -13170,7 +13165,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
             },
         )
         .unwrap();
-    let (lone_responses, mut lone_receiver) = mpsc::channel(2);
+    let (lone_responses, mut lone_receiver) = InvocationSessionSender::channel(2);
     let lone_streams = streams.clone();
     let lone_for_pump = lone.clone();
     let lone_pump = tokio::spawn(async move {
@@ -13198,6 +13193,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
     )
     .await
     .expect("a lone packed byte exceeded the bounded output flush delay")
+    .unwrap()
     .unwrap();
     let Some(invocation_response::Response::OutputItem(lone_item)) = lone_item.response else {
         panic!("a lone packed byte must produce an output item")
@@ -13219,7 +13215,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
         .await
         .unwrap();
     let Some(invocation_response::Response::StreamEnd(end)) =
-        lone_receiver.recv().await.unwrap().response
+        lone_receiver.recv().await.unwrap().unwrap().response
     else {
         panic!("a lone packed byte must preserve its terminal")
     };
@@ -13255,7 +13251,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
         (root.stream_id, Some(root_written.value[0])),
         (nested.stream_id, Some(nested_written.value[0])),
     ]);
-    let (responses, mut receiver) = mpsc::channel(8);
+    let (responses, mut receiver) = InvocationSessionSender::channel(8);
     restarted
         .pump_output_streams_from(&cursors, &[7], &[7, nested_transport_stream_id], &responses)
         .await
@@ -13264,7 +13260,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
     let mut replayed_nested_offsets = Vec::new();
     let mut ended_streams = HashSet::new();
     while let Some(response) = receiver.recv().await {
-        match response.response {
+        match response.unwrap().response {
             Some(invocation_response::Response::OutputItem(item)) => {
                 assert_eq!(item.transport_stream_id, nested_transport_stream_id);
                 replayed_nested_offsets.push(item.durable_offset);
@@ -13289,7 +13285,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
         (root.stream_id, Some(root_ended.value)),
         (nested.stream_id, Some(nested_written.value[0])),
     ]);
-    let (responses, mut receiver) = mpsc::channel(8);
+    let (responses, mut receiver) = InvocationSessionSender::channel(8);
     tokio::time::timeout(
         Duration::from_secs(1),
         restarted.pump_output_streams_from(
@@ -13306,7 +13302,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
     let mut replayed_nested = Vec::new();
     let mut ended_streams = HashSet::new();
     while let Some(response) = receiver.recv().await {
-        match response.response {
+        match response.unwrap().response {
             Some(invocation_response::Response::OutputItem(item)) => {
                 replayed_nested.push((item.transport_stream_id, item.packed_u8));
             }
@@ -13324,7 +13320,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
     assert_eq!(ended_streams, HashSet::from([nested_transport_stream_id]));
 
     // Early and result-time traversal may both reach a root or an already announced child.
-    let (responses, mut receiver) = mpsc::channel(8);
+    let (responses, mut receiver) = InvocationSessionSender::channel(8);
     let seen = Default::default();
     let roots = [7];
     let known = [7, nested_transport_stream_id];
@@ -13338,7 +13334,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
     let mut terminals = HashSet::new();
     let mut bytes = Vec::new();
     while let Some(response) = receiver.recv().await {
-        match response.response {
+        match response.unwrap().response {
             Some(invocation_response::Response::OutputItem(item)) => {
                 assert_eq!(item.transport_stream_id, nested_transport_stream_id);
                 bytes.extend(item.packed_u8);
@@ -13360,7 +13356,7 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
         .ensure_nested_mapping(None, root.clone(), SessionStreamRole::Output)
         .await
         .unwrap();
-    let (responses, _receiver) = mpsc::channel(4);
+    let (responses, _receiver) = InvocationSessionSender::channel(4);
     let received_children = restarted
         .pump_output_stream_from(
             received_root.transport_stream_id,
@@ -13684,7 +13680,7 @@ async fn resumed_foreign_parent_and_nested_output_cursors_use_the_accepted_epoch
         (root.stream_id, Some(root_written.value[0])),
         (nested.stream_id, Some(nested_written.value[0])),
     ]);
-    let (responses, mut receiver) = mpsc::channel(8);
+    let (responses, mut receiver) = InvocationSessionSender::channel(8);
     resumed
         .pump_output_streams_from(
             &cursors,
@@ -13701,7 +13697,7 @@ async fn resumed_foreign_parent_and_nested_output_cursors_use_the_accepted_epoch
     let mut replayed_items = Vec::new();
     let mut ended_streams = HashSet::new();
     while let Some(response) = receiver.recv().await {
-        match response.response {
+        match response.unwrap().response {
             Some(invocation_response::Response::OutputItem(item)) => {
                 replayed_items.push((item.transport_stream_id, item.packed_u8));
             }
@@ -13913,42 +13909,97 @@ async fn session_control_metadata_pages_history_and_reads_only_raw_suffix_after_
 
 #[test]
 async fn session_mapping_recovery_pages_once_and_shares_coverage_with_clones() {
-    let identity = identity();
-    let oplog = Arc::new(TestOplog::default());
-    let producer = DurableStreamStore::load(
-        oplog.clone(),
-        identity.environment_id,
-        identity.agent_id,
-        identity.fingerprint,
-        None,
-    )
-    .await
-    .unwrap();
-    let streams = StreamSession::new(
-        producer,
-        oplog.clone(),
-        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
-        [],
-    );
-    for _ in 0..2050 {
-        oplog
+    for fenced in [false, true] {
+        let identity = identity();
+        let oplog = Arc::new(TestOplog::default());
+        let producer = DurableStreamStore::load(
+            oplog.clone(),
+            identity.environment_id,
+            identity.agent_id,
+            identity.fingerprint,
+            None,
+        )
+        .await
+        .unwrap();
+        let streams = StreamSession::new(
+            producer.clone(),
+            oplog.clone(),
+            StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
+            [],
+        );
+        for _ in 0..2050 {
+            oplog
+                .add(OplogEntry::interrupted())
+                .await
+                .expect("oplog write");
+        }
+        streams.recover_session_mappings().await.unwrap();
+        assert_eq!(
+            oplog.take_read_ranges().iter().map(|(_, n)| n).sum::<u64>(),
+            2050
+        );
+        let handle = producer
+            .register(
+                None,
+                registration(
+                    &identity,
+                    StreamRegistrationCoordinate::Root {
+                        invocation_id: identity.invocation.clone(),
+                        root_kind: StreamRootKind::MethodResult,
+                        recursive_value_path: Vec::new(),
+                    },
+                    StreamSourceKind::InvocationOutput,
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+        let binding = producer
+            .local_binding(7, &handle, SessionStreamRole::Output)
+            .await
+            .unwrap();
+        streams.recover_session_mappings().await.unwrap();
+        oplog.take_read_ranges();
+        if fenced {
+            producer.poison_refused(&test_fence());
+        } else {
+            producer.poison();
+        }
+        streams.clone().recover_session_mappings().await.unwrap();
+        assert!(oplog.take_read_ranges().is_empty());
+        let next = oplog
             .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
+        streams.recover_session_mappings().await.unwrap();
+        assert_eq!(oplog.take_read_ranges(), vec![(next, 1)]);
+        streams.clone().recover_session_mappings().await.unwrap();
+        assert!(oplog.take_read_ranges().is_empty());
+        oplog
+            .add(OplogEntry::StreamSession {
+                timestamp: Timestamp::now_utc(),
+                entity_parent_start_index: None,
+                record: OplogPayload::Inline(Box::new(StreamSessionRecord::Mapping(
+                    StreamSessionMappingUpdateRecord {
+                        format_version: DURABLE_STREAM_FORMAT_VERSION,
+                        session_key: StreamRegistrationInvocation::Local(
+                            identity.invocation.idempotency_key,
+                        ),
+                        mapping: binding,
+                    },
+                ))),
+                summary: None,
+            })
+            .await
+            .unwrap();
+        let error = streams.recover_session_mappings().await.unwrap_err();
+        if fenced {
+            assert!(matches!(error, SessionError::Fenced(_)), "{error:?}");
+        } else {
+            assert_eq!(error, SessionError::RecoveryRequired);
+        }
+        assert!(streams.mapping(7).is_none());
     }
-    streams.recover_session_mappings().await.unwrap();
-    assert_eq!(
-        oplog.take_read_ranges().iter().map(|(_, n)| n).sum::<u64>(),
-        2050
-    );
-    streams.clone().recover_session_mappings().await.unwrap();
-    assert!(oplog.take_read_ranges().is_empty());
-    let next = oplog
-        .add(OplogEntry::interrupted())
-        .await
-        .expect("oplog write");
-    streams.recover_session_mappings().await.unwrap();
-    assert_eq!(oplog.take_read_ranges(), vec![(next, 1)]);
 }
 
 #[test]
@@ -14063,11 +14114,12 @@ async fn finalization_after_retirement_requires_matching_committed_finished() {
         }
     }
 
-    for (committed, hide_first, same_fingerprint) in [
-        (true, false, true),
-        (true, true, true),
-        (false, false, true),
-        (true, false, false),
+    for (committed, hide_first, same_fingerprint, fenced) in [
+        (true, false, true, false),
+        (true, true, true, false),
+        (false, false, true, false),
+        (true, false, false, false),
+        (true, true, true, true),
     ] {
         let identity = identity();
         let oplog = Arc::new(TestOplog::default());
@@ -14107,7 +14159,28 @@ async fn finalization_after_retirement_requires_matching_committed_finished() {
         if committed {
             oplog.commit(CommitLevel::Always).await.unwrap();
         }
-        producer.poison();
+        if fenced {
+            producer.poison_refused(&test_fence());
+        } else {
+            producer.poison();
+        }
+        let proof_journal = FinishedJournal {
+            index: committed.then_some(index),
+            hide_first: false,
+            reads: AtomicU64::new(0),
+        };
+        let proof = StreamSession::has_committed_finished_for(
+            oplog.as_ref(),
+            &proof_journal,
+            &identity.invocation,
+            &StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
+        )
+        .await;
+        if same_fingerprint {
+            assert_eq!(proof.unwrap(), committed);
+        } else {
+            assert!(proof.is_err());
+        }
         let journal = Arc::new(FinishedJournal {
             index: committed.then_some(index),
             hide_first,
@@ -14123,11 +14196,19 @@ async fn finalization_after_retirement_requires_matching_committed_finished() {
         let result = streams
             .fail(SessionFailure::Invocation, "execution failed".into())
             .await;
-        assert_eq!(result.is_ok(), committed && same_fingerprint, "{result:?}");
+        if fenced {
+            assert!(matches!(result, Err(SessionError::Fenced(_))), "{result:?}");
+        } else {
+            assert_eq!(result.is_ok(), committed && same_fingerprint, "{result:?}");
+        }
         assert_eq!(oplog.current_oplog_index().await, index);
         assert_eq!(
             journal.reads.load(Ordering::Relaxed),
-            if hide_first || !committed { 2 } else { 1 }
+            if !fenced && (hide_first || !committed) {
+                2
+            } else {
+                1
+            }
         );
         if !committed {
             assert_eq!(oplog.commit(CommitLevel::Always).await.unwrap().len(), 1);
@@ -15437,11 +15518,12 @@ async fn nested_forwarding_respects_recovery_and_concurrent_terminal_fences() {
         let result = drain.await.unwrap();
         assert!(nested_rx.try_recv().is_err());
         if mode == "terminal_failure" || mode == "journal_failure" {
-            assert!(result.unwrap_err().contains(if mode == "terminal_failure" {
-                "RecoveryRequired"
+            let error = result.unwrap_err();
+            if mode == "terminal_failure" {
+                assert_eq!(error, SessionError::RecoveryRequired);
             } else {
-                "injected journal failure"
-            }));
+                assert!(error.contains("injected journal failure"));
+            }
             if mode == "journal_failure" {
                 // A local journal error propagates even when the store could persist a terminal.
                 assert!(!producer.stream_head(&parent).await.unwrap().closed);
@@ -15617,7 +15699,11 @@ async fn nested_forwarding_respects_recovery_and_concurrent_terminal_fences() {
             );
         } else {
             if mode == "cancel_failed_activation" {
-                assert!(result.unwrap_err().contains("RecoveryRequired"));
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(&error, SessionError::Failed(details) if details.contains("Protocol error: RecoveryRequired")),
+                    "{error:?}"
+                );
             } else {
                 result.unwrap();
             }
@@ -16421,10 +16507,7 @@ async fn a_session_write_through_a_retired_producer_is_an_error_not_a_panic() {
         .append_record(None, record)
         .await
         .expect_err("a write through a retired producer must fail");
-    assert!(
-        error.contains("RecoveryRequired"),
-        "the session must be told the producer needs recovery, got: {error}"
-    );
+    assert_eq!(error, SessionError::RecoveryRequired);
 }
 
 #[derive(Default)]
