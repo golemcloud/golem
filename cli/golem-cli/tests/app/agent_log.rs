@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use super::mcp_serve::{counters_context, invoke};
-use super::{TestContext, cmd};
+use super::{TestContext, cmd, flag};
 use axum::http::StatusCode;
+use axum::http::request::Parts;
 use golem_common::model::oplog::public_oplog_entry::LogParams;
 use golem_common::model::oplog::{
     LogLevel, OplogCursor, OplogIndex, PublicOplogEntry, PublicOplogEntryAttribution,
@@ -51,25 +52,37 @@ fn open_write(
 /// Forwards every request to `router`, except the reads of an agent's recorded output: it answers
 /// the first page with `first_page` and every later page, which has a cursor, with an error.
 async fn start_failing_log_proxy(router: String, first_page: Value) -> String {
+    start_proxy(router, move |parts| {
+        parts.uri.path().ends_with("/log").then(|| {
+            if parts.uri.query().unwrap_or_default().contains("cursor=") {
+                (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({
+                        "code": "invalid-request",
+                        "errors": ["scripted failure of a later page"]
+                    })),
+                )
+            } else {
+                (StatusCode::OK, axum::Json(first_page.clone()))
+            }
+        })
+    })
+    .await
+}
+
+/// Forwards every request to `router`, except a request that `answer` answers.
+async fn start_proxy(
+    router: String,
+    answer: impl Fn(&Parts) -> Option<(StatusCode, axum::Json<Value>)> + Clone + Send + Sync + 'static,
+) -> String {
     let client = reqwest::Client::new();
     let proxy = axum::Router::new().fallback(move |request: axum::extract::Request| {
         let client = client.clone();
         let router = router.clone();
-        let first_page = first_page.clone();
+        let answer = answer.clone();
         async move {
             let (parts, body) = request.into_parts();
-            if parts.uri.path().ends_with("/log") {
-                let response = if parts.uri.query().unwrap_or_default().contains("cursor=") {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        axum::Json(json!({
-                            "code": "invalid-request",
-                            "errors": ["scripted failure of a later page"]
-                        })),
-                    )
-                } else {
-                    (StatusCode::OK, axum::Json(first_page))
-                };
+            if let Some(response) = answer(&parts) {
                 return axum::response::IntoResponse::into_response(response);
             }
             let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
@@ -198,4 +211,56 @@ async fn agent_log_shows_the_open_lines_before_the_error_of_a_later_page() {
             "the line that the first page left open shows before the error: {expected}\n{output}"
         );
     }
+}
+
+#[test]
+#[timeout("10 minutes")]
+async fn agent_log_reads_an_agent_by_its_id_without_listing_the_agents_of_its_type() {
+    let mut ctx = counters_context(&["local"]).await;
+    let agent = r#"Counter("agent-log-by-id")"#;
+    invoke(&ctx, "local", agent).await;
+    let metadata = ctx
+        .cli([cmd::AGENT, cmd::GET, agent, flag::FORMAT, "json"])
+        .await;
+    assert!(metadata.success_or_dump());
+    let agent_id = metadata
+        .stdout_json::<Value>()
+        .into_iter()
+        .find(|document| document["$type"] == "agent.get")
+        .unwrap()["metadata"]["agentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A caller that may view the agent, but may not list the agents of its type.
+    let router = ctx.env_mut()["GOLEM_BUILTIN_LOCAL_URL"].clone();
+    let proxy = start_proxy(router, |parts| {
+        parts.uri.path().ends_with("/agents/find").then(|| {
+            (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({ "error": "scripted refusal of the agent listing" })),
+            )
+        })
+    })
+    .await;
+    ctx.add_env_var("GOLEM_BUILTIN_LOCAL_URL", proxy);
+
+    let log = ctx.cli([cmd::AGENT, "log", &agent_id]).await;
+    assert!(
+        log.success_or_dump(),
+        "the read of the agent's output by its ID"
+    );
+    let typed_id = format!("Counter[{agent_id}]");
+    let log = ctx.cli([cmd::AGENT, "log", &typed_id]).await;
+    assert!(
+        log.success_or_dump(),
+        "the read of the agent's output by its typed ID"
+    );
+    let page = ctx
+        .cli([cmd::AGENT, "log", &agent_id, "--page", flag::FORMAT, "json"])
+        .await;
+    assert!(
+        page.success_or_dump(),
+        "the read of a page of the agent's output by its ID"
+    );
 }
