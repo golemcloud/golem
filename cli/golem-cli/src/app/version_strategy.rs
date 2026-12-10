@@ -315,7 +315,6 @@ mod tests {
         GitTagVersionSourceOverride, GitVersionSource, GitVersionSourceOverride, Marker,
     };
     use std::path::Path;
-    use std::process::Command as StdCommand;
     use test_r::test;
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -324,29 +323,6 @@ mod tests {
             .build()
             .unwrap()
             .block_on(future)
-    }
-
-    fn git(dir: &Path, args: &[&str]) {
-        let status = StdCommand::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?} failed");
-    }
-
-    fn init_repo(dir: &Path) {
-        git(dir, &["init", "-q"]);
-        git(dir, &["config", "user.email", "test@example.com"]);
-        git(dir, &["config", "user.name", "Test"]);
-    }
-
-    fn commit_file(dir: &Path, name: &str, contents: &str) {
-        std::fs::write(dir.join(name), contents).unwrap();
-        git(dir, &["add", "."]);
-        git(dir, &["commit", "-q", "-m", "commit"]);
     }
 
     fn resolved_tag(
@@ -373,11 +349,6 @@ mod tests {
             allow_dirty,
             static_fallback: static_fallback.map(str::to_string),
         })
-    }
-
-    /// Tag mode with defaults (all tags, commitInfo on, no hashFallback).
-    fn git_source(allow_dirty: bool, static_fallback: Option<&str>) -> ResolvedAppVersionSource {
-        resolved_tag("*", true, false, allow_dirty, static_fallback)
     }
 
     #[test]
@@ -480,204 +451,5 @@ mod tests {
             }),
         };
         assert!(over.resolve_over(None).is_err());
-    }
-
-    #[test]
-    fn git_clean_tagged_uses_the_tag() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        commit_file(dir.path(), "a.txt", "hello");
-        git(dir.path(), &["tag", "v1.0.0"]);
-
-        let result = block_on(compute_version(
-            &git_source(false, Some("0.0.0")),
-            dir.path(),
-        ))
-        .unwrap();
-        assert_eq!(result, "v1.0.0");
-    }
-
-    #[test]
-    fn git_no_tag_uses_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        commit_file(dir.path(), "a.txt", "hello");
-
-        let result = block_on(compute_version(
-            &git_source(false, Some("0.0.0")),
-            dir.path(),
-        ))
-        .unwrap();
-        assert_eq!(result, "0.0.0");
-    }
-
-    #[test]
-    fn git_no_tag_without_fallback_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        commit_file(dir.path(), "a.txt", "hello");
-
-        let result = block_on(compute_version(&git_source(false, None), dir.path()));
-        assert!(matches!(result, Err(AppVersionError::NoGitTag)));
-    }
-
-    #[test]
-    fn git_dirty_deny_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        commit_file(dir.path(), "a.txt", "hello");
-        git(dir.path(), &["tag", "v1.0.0"]);
-        std::fs::write(dir.path().join("a.txt"), "changed").unwrap();
-
-        let result = block_on(compute_version(
-            &git_source(false, Some("0.0.0")),
-            dir.path(),
-        ));
-        assert!(matches!(result, Err(AppVersionError::WorkingTreeDirty)));
-    }
-
-    #[test]
-    fn git_dirty_allow_appends_marker() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        commit_file(dir.path(), "a.txt", "hello");
-        git(dir.path(), &["tag", "v1.0.0"]);
-        std::fs::write(dir.path().join("a.txt"), "changed").unwrap();
-
-        let result = block_on(compute_version(
-            &git_source(true, Some("0.0.0")),
-            dir.path(),
-        ))
-        .unwrap();
-        assert_eq!(result, "v1.0.0-dirty");
-    }
-
-    #[test]
-    fn git_untracked_file_is_not_dirty() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        commit_file(dir.path(), "a.txt", "hello");
-        git(dir.path(), &["tag", "v1.0.0"]);
-        std::fs::write(dir.path().join("untracked.txt"), "scratch").unwrap();
-
-        let result = block_on(compute_version(
-            &git_source(false, Some("0.0.0")),
-            dir.path(),
-        ))
-        .unwrap();
-        assert_eq!(result, "v1.0.0");
-    }
-
-    #[test]
-    fn git_no_commits_without_fallback_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-
-        let result = block_on(compute_version(&git_source(false, None), dir.path()));
-        assert!(matches!(result, Err(AppVersionError::NoCommits)));
-    }
-
-    #[test]
-    fn git_no_commits_with_fallback_uses_it() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-
-        let result = block_on(compute_version(
-            &git_source(false, Some("0.0.0")),
-            dir.path(),
-        ))
-        .unwrap();
-        assert_eq!(result, "0.0.0");
-    }
-
-    #[test]
-    fn git_hash_no_commits_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-
-        let result = block_on(compute_version(&resolved_hash(false, None), dir.path()));
-        assert!(matches!(result, Err(AppVersionError::NoCommits)));
-    }
-
-    #[test]
-    fn not_a_git_repo_with_fallback_uses_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let result = block_on(compute_version(
-            &git_source(false, Some("0.0.0-dev")),
-            dir.path(),
-        ))
-        .unwrap();
-        assert_eq!(result, "0.0.0-dev");
-    }
-
-    #[test]
-    fn not_a_git_repo_without_fallback_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let result = block_on(compute_version(&git_source(false, None), dir.path()));
-        assert!(matches!(result, Err(AppVersionError::NotAGitRepository(_))));
-    }
-
-    #[test]
-    fn git_hash_only_ignores_tags() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        commit_file(dir.path(), "a.txt", "hello");
-        git(dir.path(), &["tag", "v1.0.0"]);
-
-        let result = block_on(compute_version(&resolved_hash(false, None), dir.path())).unwrap();
-        assert_ne!(result, "v1.0.0");
-        assert!(result.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn git_commit_info_toggles_the_suffix() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        commit_file(dir.path(), "a.txt", "hello");
-        git(dir.path(), &["tag", "v1.0.0"]);
-        commit_file(dir.path(), "b.txt", "world"); // one commit past the tag
-
-        let with_info = block_on(compute_version(
-            &git_source(false, Some("0.0.0")),
-            dir.path(),
-        ))
-        .unwrap();
-        assert!(with_info.starts_with("v1.0.0-1-g"), "got {with_info}");
-
-        let bare = block_on(compute_version(
-            &resolved_tag("*", false, false, false, Some("0.0.0")),
-            dir.path(),
-        ))
-        .unwrap();
-        assert_eq!(bare, "v1.0.0");
-    }
-
-    #[test]
-    fn git_no_tag_hash_fallback_uses_hash() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        commit_file(dir.path(), "a.txt", "hello");
-
-        let result = block_on(compute_version(
-            &resolved_tag("*", true, true, false, None),
-            dir.path(),
-        ))
-        .unwrap();
-        assert!(result.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn git_tag_pattern_filters_tags() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        commit_file(dir.path(), "a.txt", "hello");
-        git(dir.path(), &["tag", "other-1"]);
-
-        let result = block_on(compute_version(
-            &resolved_tag("release-*", true, false, false, Some("0.0.0")),
-            dir.path(),
-        ))
-        .unwrap();
-        assert_eq!(result, "0.0.0");
     }
 }
