@@ -680,9 +680,10 @@ impl S3BlobStorage {
 
     /// Checks the conditional writes needed by the compressed oplog at `level`, in a synthetic
     /// durable archive namespace: the nil environment and the type tag 0. This is an explicit
-    /// check, separate from startup reachability. It needs permission to put and delete the probe
-    /// object below that prefix with the archive client credentials, so a policy that only allows
-    /// the prefixes of real environments fails it.
+    /// check, separate from startup reachability. It needs permission to put, read and delete the
+    /// probe object below that prefix with the archive client credentials (the replacement reads
+    /// the ETag with `HeadObject`), so a policy that only allows the prefixes of real environments
+    /// fails it.
     /// It does not check permissions on worker keys or prove atomicity against concurrent writes.
     ///
     /// Wait for the check to finish so it can delete its exact, never-reused key on failure.
