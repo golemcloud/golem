@@ -51,10 +51,10 @@ const FENCE_LABELS: StreamLabels = StreamLabels {
 /// An oplog archive implementation that stores compressed chunks of the oplog in the configured
 /// blob storage.
 ///
-/// Each incarnation of an agent has a directory of its own, `{agent}/{fingerprint}`, and its
-/// objects are its archive: a listing finds the chunks by their names, which carry their index
-/// ranges. A writer publishes a chunk at a fresh key in three
-/// steps: it reserves the key with zero bytes, checks that its epoch is still the one recorded on
+/// Each incarnation of an agent has a directory of its own, `{agent}/{fingerprint}/`, and its
+/// objects are its archive: a listing finds the chunks
+/// `{agent}/{fingerprint}/chunk-{first}-{last}-{uuid}` by their names, which carry their index
+/// ranges. A writer publishes a chunk at a fresh key in three steps: it reserves the key with zero bytes, checks that its epoch is still the one recorded on
 /// the level's fence in indexed storage, and replaces the reservation only while it is unchanged.
 /// A writer that records a newer epoch first retires every reservation that still holds zero
 /// bytes, so a former owner's upload that is still on its way cannot land after the new owner

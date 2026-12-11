@@ -346,8 +346,9 @@ Rules that follow from it:
 
 - **The ID is the address.** Every storage layer addresses the agent by its environment and agent
   ID (the indexed oplog by `OwnedAgentId::storage_key`, `{environment}/{agent}`; the blob archive
-  by a namespace with the environment and type tag, and a directory per agent ID). The shard comes
-  from `AgentId::routing_hash` (top 63 bits of H, never the tag). No key → ID table exists, and
+  by a namespace with the environment and type tag, a directory per agent ID, and in it a
+  directory per incarnation, `{agent}/{fingerprint}/`). The shard comes from
+  `AgentId::routing_hash` (top 63 bits of H, never the tag). No key → ID table exists, and
   resolving an agent needs no record outside the oplog: it reads the durable oplog first, then the
   ephemeral one. Do not add a record that resolution needs.
 - **Resolution** (`worker/target.rs::resolve_target`). A key target canonicalizes the key against
