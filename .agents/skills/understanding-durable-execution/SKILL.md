@@ -1831,7 +1831,10 @@ agents retain their clean fail-stop lifecycle and never append it. Every other a
 resume (of a suspended, idle or retrying agent, a forced resume, or a resume of an interrupted
 agent without running work) commits the status-neutral `ResumeRequested` hint with its requester
 under the instance lock instead, before it starts or wakes the agent. A refused resume writes
-nothing.
+nothing. `start_if_needed_by` sets `last_resume_request` before it takes the instance lock and
+before its own acceptance checks, so a resume refused by those checks still moves the resume
+timestamp, and the invocation loop can then ignore an older suspension request without a record
+of the resume.
 
 ### Resharding, revocation and the oplog epoch fence
 
