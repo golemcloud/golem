@@ -1323,6 +1323,42 @@ async fn a_simulated_crash_after_a_failed_report_still_registers_its_restart() {
     resident.stop().await;
 }
 
+/// A start that failed publishes its failure before its stop takes the instance lock, so a
+/// management resume can still find the generation running. That resume returns the failure and
+/// writes no `ResumeRequested`. After a start that did not fail, the same resume writes one.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_resume_of_a_running_generation_whose_start_failed_writes_no_resume_requested() {
+    let resident = ResidentWorker::start().await;
+    let worker = &resident.worker;
+    let _commands = resident.install_running().await;
+    let requester = crate::test_callers::sample_caller();
+    let tail = resident.oplog.current_oplog_index().await;
+
+    let failed = worker.startup_attempt.begin(None);
+    worker.complete_startup(failed, Err(WorkerExecutorError::runtime("start failed")));
+    let refused =
+        Worker::start_if_needed_by(worker.clone(), 0, None, Some(requester.clone())).await;
+    assert!(
+        matches!(&refused, Err(WorkerExecutorError::Runtime { details }) if details == "start failed"),
+        "{refused:?}"
+    );
+    assert_eq!(resident.oplog.current_oplog_index().await, tail);
+
+    let succeeded = worker.startup_attempt.begin(None);
+    worker.complete_startup(succeeded, Ok(()));
+    let accepted =
+        Worker::start_if_needed_by(worker.clone(), 0, None, Some(requester.clone())).await;
+    assert!(matches!(accepted, Ok(None)), "{accepted:?}");
+    assert_eq!(resident.oplog.current_oplog_index().await, tail.next());
+    let recorded = resident.oplog.read(tail.next()).await.unwrap();
+    assert!(
+        matches!(&recorded, OplogEntry::ResumeRequested { requester: stored, .. } if **stored == requester),
+        "{recorded:?}"
+    );
+    resident.stop().await;
+}
+
 /// A simulated crash whose request is dropped after its first poll still completes: it stores
 /// one `SimulatedCrash` and registers its `Restart`.
 #[test]
