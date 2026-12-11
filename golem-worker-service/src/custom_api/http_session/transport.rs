@@ -13,7 +13,8 @@ use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::surface::Surface;
 
 use crate::service::worker::{
-    InvocationRequestStream, InvocationResponseStream, WorkerService, WorkerServiceError,
+    InvocationRequestStream, InvocationResponseStream, RequestOrigin, WorkerService,
+    WorkerServiceError,
 };
 #[async_trait]
 pub(super) trait SessionTransport: Send + Sync {
@@ -60,7 +61,14 @@ impl SessionTransport for WorkerService {
         let key = IdempotencyKey::new(key.to_string());
         let cancel =
             self.cancel_invocation(&agent, &key, None, AuthCtx::System, Surface::HttpRoute);
-        let interrupt = self.interrupt(&agent, false, None, AuthCtx::System, Surface::HttpRoute);
+        let interrupt = self.interrupt(
+            &agent,
+            false,
+            None,
+            AuthCtx::System,
+            Surface::HttpRoute,
+            RequestOrigin::EntryPoint,
+        );
         let (cancel, interrupt) = tokio::join!(cancel, interrupt);
         if cancel.is_ok() && interrupt.is_ok() {
             CleanupOutcome::FinishedUnconfirmed

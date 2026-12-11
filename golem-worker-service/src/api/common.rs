@@ -257,6 +257,10 @@ impl DenialRenderer for RestDenials {
             cause: None,
         }))
     }
+
+    fn self_target(&self) -> ApiEndpointError {
+        ApiEndpointError::bad_request(api::error_code::SELF_TARGET, AuthorizationError::SelfTarget)
+    }
 }
 
 impl From<WorkerServiceError> for ApiEndpointError {
@@ -298,6 +302,7 @@ impl From<WorkerServiceError> for ApiEndpointError {
             WorkerServiceError::InvocationNotFound(invocation_id) => {
                 RestDenials.unknown(&UnknownId::new(DesignatedKind::Invocation, invocation_id))
             }
+            WorkerServiceError::SelfTarget => RestDenials.self_target(),
             WorkerServiceError::GolemError(inner) => inner.into(),
             WorkerServiceError::Component(inner) => inner.into(),
             WorkerServiceError::InternalCallError(inner) => inner.into(),
@@ -477,6 +482,7 @@ impl From<AuthorizationError> for ApiEndpointError {
         match value {
             AuthorizationError::PermissionNotAllowed(_)
             | AuthorizationError::PermissionEvaluationFailed { .. } => RestDenials.forbidden(None),
+            AuthorizationError::SelfTarget => RestDenials.self_target(),
             other => Self::forbidden(api::error_code::AUTH_FORBIDDEN, other),
         }
     }

@@ -18,7 +18,8 @@ use super::{
     validate_protobuf_owned_agent_id,
 };
 use crate::service::worker::{
-    InvocationRequestStream, InvocationResponseStream, WorkerService, WorkerServiceError,
+    InvocationRequestStream, InvocationResponseStream, RequestOrigin, WorkerService,
+    WorkerServiceError,
 };
 use futures::{FutureExt, Stream, StreamExt, stream};
 use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
@@ -1081,6 +1082,7 @@ impl WorkerGrpcApi {
                 None,
                 auth,
                 Surface::Internal,
+                RequestOrigin::EntryPoint,
             )
             .await?;
 

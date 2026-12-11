@@ -39,6 +39,23 @@ const CHAOS_QUOTA_RESOURCE: &str = "chaos-quota";
 /// resident pages rather than leaving it as untouched (non-resident) reservation.
 const PAGE_SIZE: usize = 4096;
 
+/// [`busy_loop`] that reads the clock only after about 50 million iterations, so a long run
+/// writes few oplog entries and a scan of a running ephemeral agent stays fast.
+fn quiet_busy_loop(millis: u32) -> u32 {
+    let deadline = std::time::Duration::from_millis(millis as u64);
+    let start = std::time::Instant::now();
+    let mut acc: u32 = 0;
+    loop {
+        for i in 0..50_000_000u32 {
+            acc = std::hint::black_box(acc.wrapping_add(i).wrapping_mul(31).wrapping_add(7));
+        }
+        if start.elapsed() >= deadline {
+            break;
+        }
+    }
+    acc
+}
+
 /// Spins doing cheap arithmetic for approximately `millis` milliseconds, polling
 /// the monotonic clock between batches of work rather than on every iteration so
 /// the workload is CPU-bound, not clock-syscall-bound. Returns an accumulated
@@ -341,6 +358,11 @@ trait EphemeralCounter {
     /// See [`Counter::busy_for`].
     fn busy_for(&mut self, millis: u32) -> u32;
 
+    /// Runs until the durable `Counter(gate)` counts at least one, so a test keeps the agent
+    /// running until it releases it. It works with few oplog entries: it spins and reads the
+    /// gate about twice a second. It panics after `timeout_millis` without a release.
+    async fn spin_until_released(&mut self, gate: String, timeout_millis: u32) -> u32;
+
     /// See [`Counter::allocate_memory`].
     fn allocate_memory(&mut self, bytes: u32) -> u32;
 
@@ -374,6 +396,21 @@ impl EphemeralCounter for EphemeralCounterImpl {
 
     fn busy_for(&mut self, millis: u32) -> u32 {
         let _ = busy_loop(millis);
+        self.count += 1;
+        self.count
+    }
+
+    async fn spin_until_released(&mut self, gate: String, timeout_millis: u32) -> u32 {
+        let timeout = std::time::Duration::from_millis(timeout_millis as u64);
+        let start = std::time::Instant::now();
+        let client = CounterClient::upsert(gate);
+        while client.count().await == 0 {
+            assert!(
+                start.elapsed() < timeout,
+                "not released in {timeout_millis} ms"
+            );
+            let _ = quiet_busy_loop(500);
+        }
         self.count += 1;
         self.count
     }

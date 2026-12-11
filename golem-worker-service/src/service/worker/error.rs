@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::denials::InternalCallDenials;
 use crate::service::auth::AuthServiceError;
 use crate::service::component::ComponentServiceError;
 use crate::service::limit::LimitServiceError;
@@ -26,7 +27,7 @@ use golem_common::model::{AgentId, OwnedInvocationId};
 use golem_service_base::clients::registry::RegistryServiceError;
 use golem_service_base::error::worker_executor::{OplogFailure, WorkerExecutorError};
 use golem_service_base::model::auth::AuthorizationError;
-use golem_service_base::model::auth::denial::UnknownId;
+use golem_service_base::model::auth::denial::{DenialRenderer, UnknownId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptedInvocation {
@@ -70,6 +71,10 @@ pub enum WorkerServiceError {
         agent_id: AgentId,
         target: UnknownId,
     },
+    /// An agent asked to delete, revert, interrupt or crash itself through a management surface.
+    /// No grant removes the refusal, so it is a bad request, never a denial or "not found".
+    #[error("{}", golem_service_base::model::auth::denial::SELF_TARGET_MESSAGE)]
+    SelfTarget,
     #[error("Internal error: {0}")]
     Internal(String),
     #[error("File not found: {0}")]
@@ -113,6 +118,7 @@ impl SafeDisplay for WorkerServiceError {
             Self::AgentNotFound(_) => self.to_string(),
             Self::InvocationNotFound(_) => self.to_string(),
             Self::AgentAccessDenied { .. } => self.to_string(),
+            Self::SelfTarget => self.to_string(),
             Self::Internal(_) => self.to_string(),
             Self::GolemError(inner) => inner.to_safe_string(),
             Self::InternalCallError(inner) => inner.to_safe_string(),
@@ -128,7 +134,10 @@ impl SafeDisplay for WorkerServiceError {
 
 impl From<AuthorizationError> for WorkerServiceError {
     fn from(error: AuthorizationError) -> Self {
-        Self::AuthError(AuthServiceError::Unauthorized(error))
+        match error {
+            AuthorizationError::SelfTarget => Self::SelfTarget,
+            error => Self::AuthError(AuthServiceError::Unauthorized(error)),
+        }
     }
 }
 
@@ -236,6 +245,10 @@ impl From<WorkerServiceError> for golem_api_grpc::proto::golem::worker::v1::agen
                     details: error.to_safe_string(),
                 })),
             }),
+            WorkerServiceError::SelfTarget
+            | WorkerServiceError::AuthError(AuthServiceError::Unauthorized(
+                AuthorizationError::SelfTarget,
+            )) => InternalCallDenials.self_target(),
             WorkerServiceError::TypeChecker(_) => Self::BadRequest(ErrorsBody {
                 errors: vec![error.to_safe_string()],
                 code: api::error_code::TYPE_CHECKER_ERROR.to_string(),
