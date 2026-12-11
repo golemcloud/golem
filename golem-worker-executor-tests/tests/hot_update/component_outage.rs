@@ -180,7 +180,6 @@ async fn reconstruction_applies_an_automatic_update_appended_after_its_status_co
         .wait_for_update_counts(&worker_id, ONE_SUCCEEDED, STEP_TIMEOUT)
         .await?;
     assert_eq!(metadata.component_revision, target.revision);
-    assert_eq!(metadata.retry_count, 0);
     let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let update = entries
         .iter()
@@ -212,6 +211,11 @@ async fn reconstruction_applies_an_automatic_update_appended_after_its_status_co
     assert_eq!(
         entries.count_of(|entry| matches!(entry, PublicOplogEntry::FailedUpdate(_))),
         0
+    );
+    // A successful recovery clears the retry count, so only the oplog shows a retried start.
+    assert!(
+        !entries.iter().any(|entry| entry.oplog_index > horizon
+            && matches!(entry.entry, PublicOplogEntry::Error(_)))
     );
     Ok(())
 }
