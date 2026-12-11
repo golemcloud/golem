@@ -22,6 +22,7 @@ pub fn generate_reexports(
       type_name: None,
       name: make_binder(fn_.user_name),
       is_async: None,
+      nocancel_: None,
       decl_params: Some(to_list(params)),
       params_loc: dummy_loc,
       quantifiers: to_list([]),

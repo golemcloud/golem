@@ -159,7 +159,7 @@ fn pvc_obj(fields : Array[(String, Json)]) -> Json {
 }
 
 ///|
-fn pvc_charge(charge : Ref[Int], amount : Int) -> Unit raise {
+fn pvc_charge(charge : Ref[Int32], amount : Int32) -> Unit raise {
   if amount < 0 || charge.val > 16_777_216 - amount {
     pvc_fail("logical value exceeds 16 MiB")
   }
@@ -167,7 +167,7 @@ fn pvc_charge(charge : Ref[Int], amount : Int) -> Unit raise {
 }
 
 ///|
-fn pvc_collection(charge : Ref[Int], length : Int) -> Unit raise {
+fn pvc_collection(charge : Ref[Int32], length : Int32) -> Unit raise {
   if length > 100_000 {
     pvc_fail("collection exceeds 100000 entries")
   }
@@ -175,7 +175,7 @@ fn pvc_collection(charge : Ref[Int], length : Int) -> Unit raise {
 }
 
 ///|
-fn pvc_utf8_len(value : String) -> Int {
+fn pvc_utf8_len(value : String) -> Int32 {
   @utf8.encode(value).length()
 }
 
@@ -294,7 +294,7 @@ fn pvc_numeric_restrictions(
 }
 
 ///|
-fn pvc_quantity_bound(value : Json) -> (Int64, Int) raise {
+fn pvc_quantity_bound(value : Json) -> (Int64, Int32) raise {
   let o = pvc_object(value)
   (
     @string.parse_int64(pvc_integer_text(pvc_field(o, "mantissa"))),
@@ -305,9 +305,9 @@ fn pvc_quantity_bound(value : Json) -> (Int64, Int) raise {
 ///|
 fn pvc_quantity_le(
   a_m : Int64,
-  a_s : Int,
+  a_s : Int32,
   b_m : Int64,
-  b_s : Int,
+  b_s : Int32,
 ) -> Bool raise {
   let common = if a_s > b_s { a_s } else { b_s }
   let a_shift = common.to_int64() - a_s.to_int64()
@@ -320,12 +320,10 @@ fn pvc_quantity_le(
     ten.pow(@bigint.BigInt::from_int(a_shift.to_int()))
   let b = @bigint.BigInt::from_int64(b_m) *
     ten.pow(@bigint.BigInt::from_int(b_shift.to_int()))
-  let min_i128 = @bigint.BigInt::from_string(
+  let min_i128 = @string.parse_bigint(
     "-170141183460469231731687303715884105728",
   )
-  let max_i128 = @bigint.BigInt::from_string(
-    "170141183460469231731687303715884105727",
-  )
+  let max_i128 = @string.parse_bigint("170141183460469231731687303715884105727")
   if a < min_i128 || a > max_i128 || b < min_i128 || b > max_i128 {
     pvc_fail("quantity comparison overflow")
   }
@@ -336,7 +334,7 @@ fn pvc_quantity_le(
 fn pvc_quantity_restrictions(
   schema : Map[String, Json],
   mantissa : Int64,
-  scale : Int,
+  scale : Int32,
   unit : String,
 ) -> Unit raise {
   let spec = pvc_object(pvc_field(schema, "spec"))
@@ -488,7 +486,7 @@ fn pvc_url_restrictions(schema : Map[String, Json], url : String) -> Unit raise 
 }
 
 ///|
-fn pvc_leap_year(year : Int) -> Bool {
+fn pvc_leap_year(year : Int32) -> Bool {
   year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
@@ -620,7 +618,7 @@ fn pvc_int(value : Json, lo : Int64, hi : Int64) -> Int64 raise {
 }
 
 ///|
-fn pvc_u32(value : Json) -> UInt raise {
+fn pvc_u32(value : Json) -> UInt32 raise {
   let literal = number_literal(value)
   if !pvc_canonical_unsigned(literal) {
     pvc_fail("integer is not canonical")
@@ -849,10 +847,10 @@ fn PublicValueCodec::encode_at(
   self : PublicValueCodec,
   raw_schema : Json,
   value : SchemaValue,
-  depth : Int,
-  charge : Ref[Int],
+  depth : Int32,
+  charge : Ref[Int32],
   application : Bool,
-  materialize? : Bool = true,
+  materialize~ : Bool = true,
 ) -> Json raise {
   if depth >= 64 {
     pvc_fail("nesting exceeds 64 levels")
@@ -1326,8 +1324,8 @@ fn PublicValueCodec::encode_record(
   self : PublicValueCodec,
   schema : Map[String, Json],
   values : Array[SchemaValue],
-  depth : Int,
-  charge : Ref[Int],
+  depth : Int32,
+  charge : Ref[Int32],
   application : Bool,
   materialize : Bool,
 ) -> Json raise {
@@ -1364,10 +1362,10 @@ fn PublicValueCodec::encode_record(
 fn PublicValueCodec::encode_variant(
   self : PublicValueCodec,
   schema : Map[String, Json],
-  index : Int,
+  index : Int32,
   payload : SchemaValue?,
-  depth : Int,
-  charge : Ref[Int],
+  depth : Int32,
+  charge : Ref[Int32],
   application : Bool,
   materialize : Bool,
 ) -> Json raise {
@@ -1407,8 +1405,8 @@ fn PublicValueCodec::encode_sequence(
   self : PublicValueCodec,
   types : Array[Json],
   values : Array[SchemaValue],
-  depth : Int,
-  charge : Ref[Int],
+  depth : Int32,
+  charge : Ref[Int32],
   application : Bool,
   materialize : Bool,
 ) -> Json raise {
@@ -1442,8 +1440,8 @@ fn PublicValueCodec::encode_homogeneous(
   self : PublicValueCodec,
   ty : Json,
   values : Array[SchemaValue],
-  depth : Int,
-  charge : Ref[Int],
+  depth : Int32,
+  charge : Ref[Int32],
   application : Bool,
   materialize : Bool,
 ) -> Json raise {
@@ -1474,8 +1472,8 @@ fn PublicValueCodec::encode_result(
   self : PublicValueCodec,
   schema : Map[String, Json],
   result : SchemaResult,
-  depth : Int,
-  charge : Ref[Int],
+  depth : Int32,
+  charge : Ref[Int32],
   application : Bool,
   materialize : Bool,
 ) -> Json raise {

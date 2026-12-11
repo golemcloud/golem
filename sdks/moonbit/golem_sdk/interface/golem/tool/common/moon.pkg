@@ -5,4 +5,4 @@ import {
 
 supported_targets = "+wasm"
 
-warnings = "-44"
+warnings = "-44-deprecated_syntax"

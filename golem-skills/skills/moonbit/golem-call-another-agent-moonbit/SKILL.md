@@ -96,18 +96,14 @@ components:
 ```
 
 `golem build` generates `golem-temp/bridge-sdk/moonbit/internal/weather-agent-guest-client`. The
-generated module intentionally still contains `moon.mod.json`; do not rename or edit it.
+generated module contains `moon.mod` and a `moon.work` for local SDK overrides. Keep generated
+files unchanged.
 
-An application using current `moon.mod` would normally put that generated module and the
-application in `moon.work`, import `weather-agent-guest-client@0.0.1` from `moon.mod`, and import its
-client package from `moon.pkg`. This is **not currently a drop-in Golem build setup**: multiple
-workspace members add the module name to Moon's output path, while Golem's stock MoonBit build
-template embeds the single-module path. Use this bridge only after providing workspace-aware debug
-and release build/embed overrides in `golem.yaml`; otherwise the build will not find the component
-WASM. Do not revert the application to legacy `moon.mod.json` merely to add a path dependency.
+Add the generated module and the application as members of the application's `moon.work`. Import
+`weather-agent-guest-client@0.0.1` from the application's `moon.mod`. The stock MoonBit build
+template uses the CLI-resolved `moonbitBuildPackagePath` for workspace-aware artifact paths.
 
-With that custom build integration in place, import the generated client package from the caller's
-`moon.pkg`:
+Import the generated client package from the caller's `moon.pkg`:
 
 ```moonbit
 import {
@@ -128,7 +124,7 @@ pub async fn ExampleAgent::weather_in_london(self : Self) -> String {
 }
 ```
 
-This client is generated from the built provider's discovered schema before the caller is compiled. It uses the guest RPC host API directly, not the external REST bridge transport. Do not import the provider component's executable MoonBit package into the caller.
+This client is generated from the built provider's discovered schema before the caller is compiled. It uses the guest RPC host API directly, not the external REST bridge transport. Do not import the provider component's MoonBit package into the caller.
 
 ## Avoiding Deadlocks
 

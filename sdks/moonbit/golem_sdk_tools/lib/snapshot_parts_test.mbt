@@ -1,8 +1,8 @@
 ///|
 fn multipart_agent_source(
   loader : String,
-  saver? : Bool = true,
-  byte_hooks? : Bool = false,
+  saver~ : Bool = true,
+  byte_hooks~ : Bool = false,
 ) -> String {
   let declaration =
     #|#derive.agent(snapshotting="every_n(3)")
@@ -79,4 +79,28 @@ test "multipart generator rejects incomplete conflicting and invalid loader sign
       is Err(_),
     )
   }
+}
+
+///|
+test "attribute-form JSON derives enable automatic JSON snapshots" {
+  let source =
+    #|#derive(ToJson, @json.FromJson)
+    #|#derive.agent(snapshotting="every_n(3)")
+    #|pub(all) struct Index { revision : Int32 }
+    #|pub fn Index::new() -> Index { { revision: 0 } }
+    #|#derive(ToJson)
+    #|#derive.agent
+    #|pub(all) struct Partial { revision : Int32 }
+    #|pub fn Partial::new() -> Partial { { revision: 0 } }
+  let agents = parse_agents([("index.mbt", source)]) catch {
+    AgentParseError(message) => fail(message)
+  }
+  assert_true(
+    agents.search_by(a => a.name == "Index") is Some(i) &&
+    agents[i].has_json_derives,
+  )
+  assert_true(
+    agents.search_by(a => a.name == "Partial") is Some(i) &&
+    !agents[i].has_json_derives,
+  )
 }

@@ -1,5 +1,6 @@
 ///|
 /// Represents a parsed parameter/return type from agent source code.
+#derive(Debug, Eq)
 pub(all) enum ParamType {
   Simple(String)
   Optional(ParamType)
@@ -8,7 +9,7 @@ pub(all) enum ParamType {
   Tuple(Array[ParamType])
   MultimodalType(ParamType)
   Parameterized(String, Array[ParamType])
-} derive(Debug, Eq)
+}
 
 ///|
 /// Encodes a qualified (cross-package) type name into the `Simple` string format.
@@ -39,13 +40,15 @@ pub fn decode_qualified(name : String) -> (String, String)? {
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum HttpMethodMatcher {
   Concrete(String)
   Any
-} derive(Debug, Eq)
+}
 
 ///|
 /// HTTP endpoint information parsed from `#derive.endpoint` annotations on methods.
+#derive(Debug, Eq)
 pub(all) struct HttpEndpointInfo {
   http_method : HttpMethodMatcher
   path : String
@@ -53,33 +56,37 @@ pub(all) struct HttpEndpointInfo {
   auth : Bool?
   cors : Array[String]
   durable_streams : DurableStreamRouteInfo?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum DurableStreamSlotSourceInfo {
   Input(String)
   Output(String)
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct DurableStreamSlotInfo {
   source : DurableStreamSlotSourceInfo
   name : String?
   content_type : String?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct DurableStreamRouteInfo {
   slots : Array[DurableStreamSlotInfo]
   allow_external_writes : Bool?
   allow_stream_delete : Bool?
   allow_invocation_delete : Bool?
-  max_concurrent_readers_per_stream : UInt?
-  max_append_requests_per_second_per_stream : UInt?
-} derive(Debug, Eq)
+  max_concurrent_readers_per_stream : UInt32?
+  max_append_requests_per_second_per_stream : UInt32?
+}
 
 ///|
 /// HTTP mount information parsed from `#derive.mount` annotations on agent structs.
+#derive(Debug, Eq)
 pub(all) struct HttpMountInfo {
   path : String
   auth : Bool?
@@ -92,31 +99,35 @@ pub(all) struct HttpMountInfo {
   filesystem_bindings : Array[HttpFileMapping]
   file_response_headers : Array[(String, String)]
   openapi_provider_method : String?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum PhantomIdBindingInfo {
   Path(String, Bool)
   Query(String, Bool)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Cache policy parsed from a `#derive.read_only` annotation.
+#derive(Debug, Eq)
 pub(all) enum ReadOnlyCachePolicy {
   NoCache
   UntilWrite
   Ttl(UInt64)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Read-only configuration parsed from a `#derive.read_only` annotation.
 /// `uses_principal` is derived from the method signature, not from user input.
+#derive(Debug, Eq)
 pub(all) struct ReadOnlyInfo {
   cache_policy : ReadOnlyCachePolicy
-} derive(Debug, Eq)
+}
 
 ///|
 /// Parsed information about a public agent method.
+#derive(Debug)
 pub(all) struct MethodInfo {
   name : String
   description : String
@@ -125,26 +136,29 @@ pub(all) struct MethodInfo {
   return_type : ParamType?
   http_endpoint : HttpEndpointInfo?
   read_only : ReadOnlyInfo?
-} derive(Debug)
+}
 
 ///|
 /// Agent execution mode: durable (default) or ephemeral.
+#derive(Debug, Eq)
 pub(all) enum AgentMode {
   Durable
   Ephemeral
-} derive(Debug, Eq)
+}
 
 ///|
 /// Snapshotting configuration parsed from `#derive.agent` attributes.
+#derive(Debug, Eq)
 pub(all) enum AgentSnapshotting {
   Disabled
   Default
   Periodic(UInt64)
-  EveryNInvocation(UInt)
-} derive(Debug, Eq)
+  EveryNInvocation(UInt32)
+}
 
 ///|
 /// Complete parsed information about an agent, including its constructor, methods, and mode.
+#derive(Debug)
 pub(all) struct AgentInfo {
   name : String
   description : String
@@ -161,13 +175,14 @@ pub(all) struct AgentInfo {
   fields : Array[(String, Bool)]
   http_mount : HttpMountInfo?
   config_type : String?
-} derive(Debug)
+}
 
 ///|
 /// Error raised when agent source parsing fails.
+#derive(Debug)
 pub suberror AgentParseError {
   AgentParseError(String)
-} derive(Debug)
+}
 
 ///|
 /// Converts a MoonBit syntax AST type to the SDK's `ParamType` representation.
@@ -484,11 +499,11 @@ fn parse_uint64(s : String) -> UInt64? {
 
 ///|
 /// Parses a decimal string as a UInt. Returns None if the string is empty or contains non-digits.
-fn parse_uint(s : String) -> UInt? {
+fn parse_uint(s : String) -> UInt32? {
   if s.length() == 0 {
     return None
   }
-  let mut result : UInt = 0
+  let mut result : UInt32 = 0
   for ch in s {
     if ch >= '0' && ch <= '9' {
       result = result * 10 + (ch.to_int() - '0'.to_int()).reinterpret_as_uint()
@@ -692,7 +707,7 @@ pub fn unwrap_secret_type(pt : ParamType) -> ParamType? {
 /// Returns the parameter name, the inner config type name, and its index.
 pub fn find_config_param(
   params : Array[(String, ParamType)],
-) -> (String, String, Int)? {
+) -> (String, String, Int32)? {
   for i, p in params {
     match unwrap_config_type(p.1) {
       Some(Simple(name)) => return Some((p.0, name, i))
@@ -705,7 +720,7 @@ pub fn find_config_param(
 
 ///|
 /// Returns the index of the first `Principal` parameter, if any.
-pub fn find_principal_index(params : Array[(String, ParamType)]) -> Int? {
+pub fn find_principal_index(params : Array[(String, ParamType)]) -> Int32? {
   for i, p in params {
     if is_principal_type(p.1) {
       return Some(i)
@@ -1048,7 +1063,7 @@ fn uint_value(
   value : String,
   annotation : String,
   key : String,
-) -> UInt raise AgentParseError {
+) -> UInt32 raise AgentParseError {
   if value.is_empty() {
     raise AgentParseError(
       "#derive.\{annotation} property '\{key}' must be an unsigned integer",
@@ -1081,8 +1096,8 @@ fn extract_durable_streams(
   let mut allow_external_writes : Bool? = None
   let mut allow_stream_delete : Bool? = None
   let mut allow_invocation_delete : Bool? = None
-  let mut max_readers : UInt? = None
-  let mut max_appends : UInt? = None
+  let mut max_readers : UInt32? = None
+  let mut max_appends : UInt32? = None
   attrs.each(attr => {
     if attr.raw.has_prefix("#derive.durable_stream_slot") {
       let props = parse_derive_properties(attr.raw, "durable_stream_slot")
@@ -1374,7 +1389,7 @@ fn extract_return_type(
 fn validate_snapshot_loader(
   fun_decl : @syntax.FunDecl,
   agent_name : String,
-  multipart? : Bool = false,
+  multipart~ : Bool = false,
 ) -> Unit raise AgentParseError {
   let loader = if multipart {
     "async \{agent_name}::load_snapshot_parts(@agents.MultipartSnapshot"
@@ -1513,6 +1528,21 @@ pub fn parse_agents(
                 } else if id == "ToJson" {
                   has_to_json = true
                 }
+            }
+          })
+          // Derive attributes remain in attrs rather than deriving in the AST.
+          type_decl.attrs.each(fn(attr) {
+            if attr.parsed
+              is Some(Apply({ qual: None, name: "derive", }, props)) {
+              props.each(fn(prop) {
+                if prop is Expr(Ident({ name, .. })) {
+                  if name == "ToJson" {
+                    has_to_json = true
+                  } else if name == "FromJson" {
+                    has_from_json = true
+                  }
+                }
+              })
             }
           })
           agent_json_derives[name] = has_to_json && has_from_json

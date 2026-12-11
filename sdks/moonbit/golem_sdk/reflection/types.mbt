@@ -1,6 +1,7 @@
 ///|
 /// Failure reported while discovering, packing, or invoking an agent through
 /// the reflection APIs.
+#derive(Debug, Eq)
 pub(all) suberror ReflectError {
   Discovery(String)
   Identity(String)
@@ -11,11 +12,12 @@ pub(all) suberror ReflectError {
   /// map entry adds `0` for its key or `1` for its value.
   Json(String, path~ : Array[String])
   Remote(AgentRpcError)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Structured RPC and remote-agent failures retained by every reflected,
 /// caller-defined static, and fully dynamic agent client.
+#derive(Debug, Eq)
 pub(all) enum AgentRpcError {
   Protocol(String)
   Denied(String)
@@ -26,39 +28,44 @@ pub(all) enum AgentRpcError {
   InvalidType(String)
   InvalidAgentId(String)
   Custom(@model.TypedSchemaValue)
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum AgentMode {
   Durable
   Ephemeral
-} derive(Debug, Eq)
+}
 
 ///|
 /// A reusable agent identity. Ephemeral invocation addresses do not have one
 /// before invocation; their final identity is returned in invocation metadata.
+#derive(Debug, Eq)
 pub(all) struct ParsedAgentId {
   value : String
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ParsedAgentIdParts {
   type_name : String
   constructor_value : @model.SchemaValue
   phantom_id : @schema.Uuid?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct InvocationMetadata {
   agent_id : ParsedAgentId
   idempotency_key : String
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct Invocation[T] {
   metadata : InvocationMetadata
   value : T
-} derive(Debug, Eq)
+}
 
 ///|
 pub(all) struct ScheduledInvocation {

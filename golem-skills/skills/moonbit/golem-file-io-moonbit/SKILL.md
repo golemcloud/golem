@@ -76,7 +76,7 @@ struct FileReader {
 }
 
 fn FileReader::new(name : String) -> FileReader {
-  { name }
+  { name, }
 }
 
 pub async fn FileReader::read_text(self : Self, path : String) -> Result[String, String] {
@@ -105,8 +105,6 @@ pub async fn FileReader::list_dir(self : Self, path : String) -> Result[Array[St
     Err(_) => Err("Directory listing failed")
   }
 }
-
-fn main {}
 ```
 
 The agent maps the raw WASI error enum to a schema-supported application error

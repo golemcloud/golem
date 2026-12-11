@@ -33,10 +33,11 @@ fn[T : IntoSchema + FromSchema] rt(v : T) -> T raise {
 // ============================================================
 
 ///|
+#derive(Eq, Debug)
 struct Point {
-  x : Int
-  y : Int
-} derive(Eq, Debug)
+  x : Int32
+  y : Int32
+}
 
 ///|
 pub impl IntoSchema for Point with fn type_id() {
@@ -50,8 +51,14 @@ pub impl IntoSchema for Point with fn register_in(b) {
     () => {
       @model.schema_type(
         Record([
-          @model.field("x", register_in_with(b, (TypeTag::{ } : TypeTag[Int]))),
-          @model.field("y", register_in_with(b, (TypeTag::{ } : TypeTag[Int]))),
+          @model.field(
+            "x",
+            register_in_with(b, (TypeTag::{ } : TypeTag[Int32])),
+          ),
+          @model.field(
+            "y",
+            register_in_with(b, (TypeTag::{ } : TypeTag[Int32])),
+          ),
         ]),
       )
     },
@@ -67,8 +74,8 @@ pub impl IntoSchema for Point with fn to_value(self) {
 ///|
 pub impl FromSchema for Point with fn from_value(v) {
   let fields = expect_record(v, "Point")
-  let x : Int = from_value_as(record_field(fields, 0, "Point"))
-  let y : Int = from_value_as(record_field(fields, 1, "Point"))
+  let x : Int32 = from_value_as(record_field(fields, 0, "Point"))
+  let y : Int32 = from_value_as(record_field(fields, 1, "Point"))
   { x, y, }
 }
 
@@ -88,11 +95,12 @@ test "record round-trip + named def" {
 // ============================================================
 
 ///|
+#derive(Eq, Debug)
 enum Color {
   Red
   Green
   Blue
-} derive(Eq, Debug)
+}
 
 ///|
 pub impl IntoSchema for Color with fn type_id() {
@@ -155,11 +163,12 @@ test "enum out-of-range decode raises OutOfRange" {
 // ============================================================
 
 ///|
+#derive(Eq, Debug)
 enum Shape {
   Empty
   Circle(Double)
-  Rect(Int, String)
-} derive(Eq, Debug)
+  Rect(Int32, String)
+}
 
 ///|
 pub impl IntoSchema for Shape with fn type_id() {
@@ -180,7 +189,10 @@ pub impl IntoSchema for Shape with fn register_in(b) {
           ),
           @model.variant_case(
             "Rect",
-            payload=register_in_with(b, (TypeTag::{ } : TypeTag[(Int, String)])),
+            payload=register_in_with(
+              b,
+              (TypeTag::{ } : TypeTag[(Int32, String)]),
+            ),
           ),
         ]),
       )
@@ -209,7 +221,7 @@ pub impl FromSchema for Shape with fn from_value(v) {
     }
     1 => Circle(from_value_as(expect_variant_payload(payload, "Shape.Circle")))
     2 => {
-      let (w, h) : (Int, String) = from_value_as(
+      let (w, h) : (Int32, String) = from_value_as(
         expect_variant_payload(payload, "Shape.Rect"),
       )
       Rect(w, h)
@@ -240,9 +252,10 @@ test "unit variant case rejects an unexpected payload" {
 // ============================================================
 
 ///|
+#derive(Eq, Debug)
 struct Boxed[T] {
   inner : T
-} derive(Eq, Debug)
+}
 
 ///|
 pub impl[T : IntoSchema] IntoSchema for Boxed[T] with fn type_id() {
@@ -281,12 +294,12 @@ pub impl[T : FromSchema] FromSchema for Boxed[T] with fn from_value(v) {
 
 ///|
 test "generic nominal record round-trip + per-instantiation def id" {
-  let bi : Boxed[Int] = { inner: 42, }
+  let bi : Boxed[Int32] = { inner: 42, }
   assert_eq(rt(bi), bi)
   let bs : Boxed[String] = { inner: "hi", }
   assert_eq(rt(bs), bs)
   // Each instantiation gets its own definition keyed by the resolved args.
-  let ti : TypeTag[Boxed[Int]] = type_tag()
+  let ti : TypeTag[Boxed[Int32]] = type_tag()
   let gi = into_schema_graph(ti)
   assert_eq(gi.defs.length(), 1)
   assert_eq(gi.defs[0].id, "test.Boxed<i32>")
@@ -300,10 +313,11 @@ test "generic nominal record round-trip + per-instantiation def id" {
 // ============================================================
 
 ///|
+#derive(Eq, Debug)
 struct Tree {
-  value : Int
+  value : Int32
   children : Array[Tree]
-} derive(Eq, Debug)
+}
 
 ///|
 pub impl IntoSchema for Tree with fn type_id() {
@@ -319,7 +333,7 @@ pub impl IntoSchema for Tree with fn register_in(b) {
         Record([
           @model.field(
             "value",
-            register_in_with(b, (TypeTag::{ } : TypeTag[Int])),
+            register_in_with(b, (TypeTag::{ } : TypeTag[Int32])),
           ),
           @model.field(
             "children",
@@ -340,7 +354,7 @@ pub impl IntoSchema for Tree with fn to_value(self) {
 ///|
 pub impl FromSchema for Tree with fn from_value(v) {
   let fields = expect_record(v, "Tree")
-  let value : Int = from_value_as(record_field(fields, 0, "Tree"))
+  let value : Int32 = from_value_as(record_field(fields, 0, "Tree"))
   let children : Array[Tree] = from_value_as(record_field(fields, 1, "Tree"))
   { value, children, }
 }
@@ -369,8 +383,9 @@ test "recursive record round-trip + single def via reserve/commit" {
 ///|
 /// A type whose `register_in` deliberately produces a malformed graph (an empty
 /// enum) so we can assert `into_schema_graph` validates and raises.
+#derive(Eq, Debug)
 #warnings("-struct_never_constructed")
-struct BadEnum {} derive(Eq, Debug)
+struct BadEnum {}
 
 ///|
 pub impl IntoSchema for BadEnum with fn type_id() {

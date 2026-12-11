@@ -12,6 +12,7 @@ let uint64_max : UInt64 = 18446744073709551615UL
 let int64_max_as_uint64 : UInt64 = 9223372036854775807UL
 
 ///|
+#derive(Debug, Eq)
 enum DurationRepr {
   Nanos(UInt64)
   Micros(UInt64)
@@ -19,15 +20,16 @@ enum DurationRepr {
   Seconds(UInt64)
   Minutes(UInt64)
   Hours(UInt64)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Ergonomic duration helper for retry-policy builders.
 /// The raw WIT API expects `u64` nanoseconds; this wrapper keeps user code in
 /// named units and converts only at the raw boundary.
+#derive(Debug, Eq)
 pub struct Duration {
   repr : DurationRepr
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn Duration::nanos(value : UInt64) -> Duration {
@@ -76,9 +78,10 @@ pub fn Duration::to_nanos(self : Duration) -> UInt64 raise RetryBuilderError {
 }
 
 ///|
+#derive(Debug, Eq)
 pub struct Props {
   key : String
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn Props::custom(name : String) -> Props {
@@ -156,21 +159,23 @@ pub fn Props::key(self : Props) -> String {
 }
 
 ///|
+#derive(Debug, Eq)
 enum ValueRepr {
   Text(String)
   Integer(Int64)
   Boolean(Bool)
-  Int(Int)
-  UInt(UInt)
+  Int(Int32)
+  UInt(UInt32)
   UInt64(UInt64)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Explicit predicate-value helper for building retry predicates without using
 /// raw WIT enums directly.
+#derive(Debug, Eq)
 pub struct Value {
   repr : ValueRepr
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn Value::text(value : String) -> Value {
@@ -188,12 +193,12 @@ pub fn Value::boolean(value : Bool) -> Value {
 }
 
 ///|
-pub fn Value::int(value : Int) -> Value {
+pub fn Value::int(value : Int32) -> Value {
   { repr: ValueRepr::Int(value), }
 }
 
 ///|
-pub fn Value::uint(value : UInt) -> Value {
+pub fn Value::uint(value : UInt32) -> Value {
   { repr: ValueRepr::UInt(value), }
 }
 
@@ -209,7 +214,7 @@ pub fn Value::to_raw(self : Value) -> PredicateValue raise RetryBuilderError {
     ValueRepr::Text(value) => PredicateValue::Text(value)
     ValueRepr::Integer(value) => PredicateValue::Integer(value)
     ValueRepr::Boolean(value) => PredicateValue::Boolean(value)
-    ValueRepr::Int(value) => PredicateValue::Integer(Int64::from_int(value))
+    ValueRepr::Int(value) => PredicateValue::Integer(value.to_int64())
     ValueRepr::UInt(value) => PredicateValue::Integer(value.to_int64())
     ValueRepr::UInt64(value) => {
       if value > int64_max_as_uint64 {
@@ -223,6 +228,7 @@ pub fn Value::to_raw(self : Value) -> PredicateValue raise RetryBuilderError {
 }
 
 ///|
+#derive(Debug, Eq)
 enum PredicateRepr {
   Always
   Never
@@ -240,13 +246,14 @@ enum PredicateRepr {
   And(left~ : Predicate, right~ : Predicate)
   Or(left~ : Predicate, right~ : Predicate)
   Not(Predicate)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Tree-shaped retry predicate builder.
+#derive(Debug, Eq)
 pub struct Predicate {
   repr : PredicateRepr
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn Predicate::always() -> Predicate {
@@ -339,13 +346,14 @@ pub fn Predicate::to_raw(
 }
 
 ///|
+#derive(Debug, Eq)
 enum PolicyRepr {
   Immediate
   Never
   Periodic(Duration)
   Exponential(base_delay~ : Duration, factor~ : Double)
   Fibonacci(first~ : Duration, second~ : Duration)
-  CountBox(max_retries~ : UInt, inner~ : Policy)
+  CountBox(max_retries~ : UInt32, inner~ : Policy)
   TimeBox(limit~ : Duration, inner~ : Policy)
   Clamp(min_delay~ : Duration, max_delay~ : Duration, inner~ : Policy)
   AddDelay(delay~ : Duration, inner~ : Policy)
@@ -354,13 +362,14 @@ enum PolicyRepr {
   AndThen(left~ : Policy, right~ : Policy)
   Union(left~ : Policy, right~ : Policy)
   Intersect(left~ : Policy, right~ : Policy)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Tree-shaped retry policy builder.
+#derive(Debug, Eq)
 pub struct Policy {
   repr : PolicyRepr
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn Policy::immediate() -> Policy {
@@ -388,7 +397,7 @@ pub fn Policy::fibonacci(first : Duration, second : Duration) -> Policy {
 }
 
 ///|
-pub fn Policy::max_retries(self : Policy, max_retries : UInt) -> Policy {
+pub fn Policy::max_retries(self : Policy, max_retries : UInt32) -> Policy {
   { repr: PolicyRepr::CountBox(max_retries~, inner=self), }
 }
 
@@ -449,12 +458,13 @@ pub fn Policy::to_raw(
 ///|
 /// A named retry rule with default priority 0 and a default predicate of
 /// `Predicate::always()`.
+#derive(Debug, Eq)
 pub struct NamedPolicy {
   name : String
-  priority : UInt
+  priority : UInt32
   predicate : Predicate
   policy : Policy
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn NamedPolicy::named(name : String, policy : Policy) -> NamedPolicy {
@@ -464,7 +474,7 @@ pub fn NamedPolicy::named(name : String, policy : Policy) -> NamedPolicy {
 ///|
 pub fn NamedPolicy::priority(
   self : NamedPolicy,
-  priority : UInt,
+  priority : UInt32,
 ) -> NamedPolicy {
   { ..self, priority, }
 }
@@ -529,7 +539,7 @@ fn make_property_pattern(
 fn push_predicate_node(
   predicate : Predicate,
   nodes : Array[@retry.PredicateNode],
-) -> Int raise RetryBuilderError {
+) -> Int32 raise RetryBuilderError {
   let index = nodes.length()
   nodes.push(@retry.PredicateNode::PredFalse)
 
@@ -593,7 +603,7 @@ fn push_predicate_node(
 fn push_policy_node(
   policy : Policy,
   nodes : Array[@retry.PolicyNode],
-) -> Int raise RetryBuilderError {
+) -> Int32 raise RetryBuilderError {
   let index = nodes.length()
   nodes.push(@retry.PolicyNode::Never)
 

@@ -2309,7 +2309,7 @@ impl ComponentLayerApplyContext {
         // module name equals the application name, which equals the part of
         // `componentName` before `:`. Pre-computing this here lets the moonbit
         // template avoid embedding that branching.
-        let moonbit_build_package_path = match (
+        let mut moonbit_build_package_path = match (
             component_dir_rel.as_deref(),
             component_name.as_ref().map(|n| n.0.as_str()),
         ) {
@@ -2324,6 +2324,38 @@ impl ComponentLayerApplyContext {
             }
             _ => None,
         };
+
+        // Moon namespaces artifacts by module when a workspace has multiple
+        // members. Builds use an explicit target directory at the app root.
+        if let Some(app_root) = app_root_dir.as_deref() {
+            let workspace = std::path::Path::new(app_root)
+                .ancestors()
+                .map(|dir| dir.join("moon.work"))
+                .find_map(|path| std::fs::read_to_string(path).ok());
+            let workspace = workspace
+                .as_deref()
+                .and_then(|workspace| toml::from_str::<toml::Value>(workspace).ok());
+            let member_count = workspace
+                .as_ref()
+                .and_then(|workspace| workspace.get("members"))
+                .and_then(toml::Value::as_array)
+                .map_or(0, Vec::len);
+            if member_count > 1 {
+                let manifest =
+                    std::fs::read_to_string(std::path::Path::new(app_root).join("moon.mod")).ok();
+                let module = manifest.as_deref().and_then(|manifest| {
+                    manifest.lines().find_map(|line| {
+                        let (key, value) = line.split_once('=')?;
+                        (key.trim() == "name")
+                            .then(|| serde_json::from_str::<String>(value.trim()).ok())
+                            .flatten()
+                    })
+                });
+                if let (Some(module), Some(path)) = (module, moonbit_build_package_path.as_mut()) {
+                    *path = format!("{module}/{path}");
+                }
+            }
+        }
 
         Self {
             env: Self::new_template_env(),
@@ -11129,6 +11161,46 @@ bridge:
             includes_from_yaml_file(&golem_yaml_path),
             vec!["./shared/*.yaml".to_string()]
         );
+    }
+
+    #[test]
+    fn test_moonbit_build_package_path_in_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("moon.mod"), "name = \"actual-module\"\n").unwrap();
+        for (members, expected) in [
+            ("[\".\"]", "nested/component/component.wasm"),
+            (
+                "[\".\", \"../sdk\",]",
+                "actual-module/nested/component/component.wasm",
+            ),
+        ] {
+            std::fs::write(
+                root.path().join("moon.work"),
+                format!("members = {members}\n"),
+            )
+            .unwrap();
+            let context = ComponentLayerApplyContext::new(
+                Some(ComponentName::try_from("app:component").unwrap()),
+                Some(root.path().to_str().unwrap().to_string()),
+                None,
+                Some(
+                    root.path()
+                        .join("nested/component")
+                        .to_str()
+                        .unwrap()
+                        .to_string(),
+                ),
+                None,
+            );
+            assert_eq!(
+                context
+                    .template_context()
+                    .get_attr("moonbitBuildPackagePath")
+                    .unwrap()
+                    .as_str(),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

@@ -49,17 +49,18 @@ impl FromSchema with fn from_result_payload(payload) {
 ///|
 /// Errors produced by `FromSchema::from_value`. Mirrors the Rust
 /// `FromSchemaError`.
+#derive(Debug, Eq)
 #warnings("-unused_constructor")
 pub suberror FromSchemaError {
   /// The expected value shape does not match what was provided.
   ShapeMismatch(expected~ : String, actual~ : String, context~ : String)
   /// A variant or enum case index is out of range.
-  OutOfRange(index~ : UInt, len~ : UInt, context~ : String)
+  OutOfRange(index~ : UInt32, len~ : UInt32, context~ : String)
   /// A union tag was not matched by any branch.
   UnknownUnionTag(String)
   /// Free-form error message produced by generated decoders.
   Custom(String)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Construct a `ShapeMismatch` error.
@@ -74,8 +75,8 @@ pub fn FromSchemaError::shape_mismatch(
 ///|
 /// Construct an `OutOfRange` error.
 pub fn FromSchemaError::out_of_range(
-  index : UInt,
-  len : UInt,
+  index : UInt32,
+  len : UInt32,
   context : String,
 ) -> FromSchemaError {
   OutOfRange(index~, len~, context~)

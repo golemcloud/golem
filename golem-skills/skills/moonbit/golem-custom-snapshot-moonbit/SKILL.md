@@ -22,10 +22,11 @@ When the agent struct derives `ToJson` and `@json.FromJson`, the SDK's code gene
 
 ```moonbit
 #derive.agent(snapshotting="every_n(1)")
+#derive(ToJson, @json.FromJson)
 struct Counter {
   name : String
   mut value : UInt64
-} derive(ToJson, @json.FromJson)
+}
 
 fn Counter::new(name : String) -> Counter {
   { name, value: 0 }
@@ -90,7 +91,7 @@ pub fn Counter::get_value(self : Self) -> UInt64 {
 }
 
 ///|
-pub impl @agents.Snapshottable for Counter with save_snapshot(self) {
+pub impl @agents.Snapshottable for Counter with fn save_snapshot(self) {
   // Serialize value as 8 big-endian bytes
   let arr : Array[Byte] = []
   for i = 7; i >= 0; i = i - 1 {
@@ -112,7 +113,7 @@ pub fn Counter::load_snapshot(
     v = v | (bytes[i].to_uint64() << ((7 - i) * 8))
   }
   let name : String = context.identity(0) catch {
-    error => return Err(error.to_string())
+    error => return Err(Show::to_string((error : Error)))
   }
   Ok({ name, value: v })
 }

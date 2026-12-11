@@ -1,6 +1,7 @@
 ///|
+#derive(Debug, Eq)
 #warnings("-struct_never_constructed")
-struct TestBytesUnit {} derive(Debug, Eq)
+struct TestBytesUnit {}
 
 ///|
 impl QuantityUnit for TestBytesUnit with fn type_id() {
@@ -18,8 +19,9 @@ impl QuantityUnit for TestBytesUnit with fn allowed_suffixes() {
 }
 
 ///|
+#derive(Debug, Eq)
 #warnings("-struct_never_constructed")
-struct DigestText {} derive(Debug, Eq)
+struct DigestText {}
 
 ///|
 impl TextSpec for DigestText with fn type_id() {
@@ -174,7 +176,7 @@ test "uuid ordering and hashing follow the bits" {
   let a = Uuid::from_bits(1UL, 0xFFFFFFFFFFFFFFFFUL)
   let b = Uuid::from_bits(2UL, 0UL)
   assert_true(a < b)
-  assert_eq(a.compare(a), 0)
+  assert_eq(Compare::compare(a, a), 0)
   let set : @hashset.HashSet[Uuid] = @hashset.HashSet([
     a,
     Uuid::from_bits(1UL, 0xFFFFFFFFFFFFFFFFUL),
@@ -198,7 +200,7 @@ test "uuid random sets the version and variant bits" {
 ///|
 test "rich schema shapes" {
   debug_inspect(
-    Path::register_in(@model.SchemaBuilder::new()).body,
+    register_in_with(@model.SchemaBuilder::new(), (type_tag() : TypeTag[Path])).body,
     content=(
       #|Path(
       #|  {
@@ -211,7 +213,7 @@ test "rich schema shapes" {
     ),
   )
   debug_inspect(
-    Url::register_in(@model.SchemaBuilder::new()).body,
+    register_in_with(@model.SchemaBuilder::new(), (type_tag() : TypeTag[Url])).body,
     content=(
       #|Url({ allowed_schemes: None, allowed_hosts: None })
     ),
@@ -238,7 +240,10 @@ test "rich schema shapes" {
     ),
   )
   debug_inspect(
-    Duration::register_in(@model.SchemaBuilder::new()).body,
+    register_in_with(
+      @model.SchemaBuilder::new(),
+      (type_tag() : TypeTag[Duration]),
+    ).body,
     content=(
       #|Duration
     ),

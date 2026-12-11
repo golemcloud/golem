@@ -5,6 +5,7 @@
 
 ///|
 /// Raised by the schema model, its builder, and its WIT codecs.
+#derive(Debug, Eq)
 pub suberror SchemaModelError {
   /// Encoding an in-memory schema/value into its flat WIT carrier failed.
   EncodeError(String)
@@ -15,14 +16,15 @@ pub suberror SchemaModelError {
   MergeConflict(String)
   /// A `SchemaBuilder` reservation was never committed before `finish`.
   BuilderError(String)
-} derive(Debug, Eq)
+}
 
 ///|
 /// Failures while acquiring or reading a retained schema-value stream.
+#derive(Debug, Eq)
 #doc(hidden)
 pub suberror SchemaValueStreamReadError {
   /// The affine readable endpoint is no longer owned by this handle.
   Ownership(String)
   /// The component-model endpoint could not be unwrapped or read.
   Transport(String)
-} derive(Debug, Eq)
+}

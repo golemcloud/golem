@@ -1,7 +1,8 @@
 ///|
+#derive(Debug, Eq)
 pub suberror ToolMiddlewareEmitError {
   ToolMiddlewareEmitError(String)
-} derive(Debug, Eq)
+}
 
 ///|
 fn tool_middleware_emit_fail(

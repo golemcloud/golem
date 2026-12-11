@@ -24,7 +24,7 @@ async fn send(
   endpoint : String,
   body : String,
   idempotency_key : String?,
-) -> Json raise {
+) -> Json {
   let server = configuration.server
   let url = server.url() + "/v1/agents/" + endpoint
   let headers : @http.Headers = Map([])
@@ -53,7 +53,7 @@ pub async fn create_agent(
   parameters : SchemaValue,
   phantom_id : Uuid?,
   config : Array[AgentConfigEntry],
-) -> CreateAgentResponse raise {
+) -> CreateAgentResponse {
   let body = render_create_agent_request(
     configuration.app_name,
     configuration.env_name,
@@ -74,7 +74,7 @@ pub async fn invoke_agent(
   method_parameters : SchemaValue,
   mode : String,
   schedule_at : String?,
-) -> AgentInvocationResult raise {
+) -> AgentInvocationResult {
   let configuration = resolved.configuration
   let body = render_agent_invocation_request(
     configuration.app_name,

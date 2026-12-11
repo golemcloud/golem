@@ -49,7 +49,7 @@ fn provider_output_from_callbacks(
   ],
   drop_callback : () -> Unit,
 ) -> ProviderOutput {
-  let state = @ref.new({
+  let state = Ref({
     write_callback,
     finish_callback,
     fail_callback,
@@ -146,7 +146,7 @@ pub fn provider_output(
 pub async fn ProviderOutput::write(
   self : ProviderOutput,
   data : ArrayView[Byte],
-) -> Int {
+) -> Int32 {
   if !self.is_open() {
     return 0
   }
@@ -159,7 +159,7 @@ pub async fn ProviderOutput::write(
 pub async fn ProviderOutput::write_bytes(
   self : ProviderOutput,
   data : BytesView,
-) -> Int {
+) -> Int32 {
   if !self.is_open() {
     return 0
   }
@@ -268,6 +268,7 @@ async fn ProviderOutput::complete(
 
 ///|
 #doc(hidden)
+#warnings("-fragile_catch_all")
 pub async fn invoke_with_output(
   output : ProviderOutput,
   invoke : async () -> Result[@toolCommon.InvocationResult, @types.ToolError],

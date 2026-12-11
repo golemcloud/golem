@@ -1,17 +1,18 @@
 ///|
 /// Parsed information about a config struct annotated with `#derive.config`.
+#derive(Debug, Eq)
 pub(all) struct ConfigTypeInfo {
   name : String
   package_path : String
   fields : Array[(String, ParamType)]
-} derive(Debug, Eq)
+}
 
 ///|
 /// Parses `#derive.config` annotated struct types from source files.
 /// The `package` parameter is the relative path of the package within the project.
 pub fn parse_config_types(
   files : Array[(String, String)],
-  package_path? : String = "",
+  package_path~ : String = "",
 ) -> Array[ConfigTypeInfo] raise AgentParseError {
   let results : Array[ConfigTypeInfo] = []
   for pair in files {
@@ -66,7 +67,7 @@ pub fn parse_config_types(
 pub fn validate_config_types(
   agents : Array[AgentInfo],
   config_types : Array[ConfigTypeInfo],
-  agent_package? : String = "",
+  agent_package~ : String = "",
 ) -> Unit raise AgentParseError {
   // Build a lookup keyed by bare name, but store all config types with that name
   // to detect ambiguity. Also build a qualified lookup for cross-package refs.

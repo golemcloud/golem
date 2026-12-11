@@ -119,6 +119,9 @@ find "${GENERATED_ROOTS[@]}" -name '*.mbt' -type f -print0 |
   perl -i -0pe 's/\n+\z/\n/' "$f"
 done
 
+# Close the local producer pipe synchronously so cancellation cannot skip cleanup.
+perl -i -0pe 's/defer \{\s+sink\.close\(\) catch \{\s+_ => \(\)\s+\}\s+\}/defer stream_pipe_close_writer(pipe)/ == 1 or die "expected one stream producer cleanup\n"' async-core/async_trait.mbt
+
 echo "==> Removing generated package descriptors shadowed by hand-maintained moon.pkg files"
 find "${GENERATED_ROOTS[@]}" -name 'moon.pkg.json' -type f -print0 |
   while IFS= read -r -d '' package; do

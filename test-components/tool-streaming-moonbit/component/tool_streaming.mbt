@@ -82,8 +82,8 @@ pub async fn MoonBitStreaming::stream(
 ///|
 #derive.golem_schema
 pub(all) struct MatrixDimensions {
-  width : UInt
-  height : UInt
+  width : UInt32
+  height : UInt32
 }
 
 ///|
@@ -353,7 +353,7 @@ pub async fn MoonBitToolStreamingCaller::matrix_core_reflection_observation(
             @model.SchemaValue::String(field),
             @model.SchemaValue::String(reason),
             @model.SchemaValue::Bool(retryable),
-          ]
+          ],
         ) => (field, reason, retryable)
         value => {
           @model.drop_owned_capabilities(value)
@@ -487,10 +487,10 @@ pub async fn MoonBitToolStreamingCaller::explicit_stdout_failure(
       "resource-exhausted"
     Err(@tool.ToolError::Rpc(error)) => "rpc:" + repr(error)
     Err(
-      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(message))
+      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(message)),
     ) => "invalid-input:" + message
     Err(
-      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidResult(message))
+      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidResult(message)),
     ) => "malformed-output:" + message
     Err(@tool.ToolError::RemoteTool(error)) => "remote-tool:" + repr(error)
     Err(@tool.ToolError::Tool(_)) => "tool-error"
@@ -537,9 +537,4 @@ pub async fn MoonBitToolStreamingCaller::declared_error_completion(
     Ok(_) => "ok"
   }
   stdout_terminal + ":" + result_terminal
-}
-
-///|
-fn main {
-
 }
