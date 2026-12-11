@@ -4395,6 +4395,23 @@ mod rejection_mapping_tests {
         /// the semaphore, and returns a `Log` entry at the requested index.
         oplog_entry_release: Option<Arc<tokio::sync::Semaphore>>,
         listing_failure: Option<tonic::Code>,
+        /// The RPC and the expected fingerprint of each oplog read, in call order. The first
+        /// read of each RPC loses its response, so the client sends a replayable read again.
+        oplog_reads: Arc<std::sync::Mutex<Vec<(&'static str, Option<uuid::Uuid>)>>>,
+    }
+
+    impl RejectingExecutor {
+        /// Records an oplog read of `rpc` that names `fingerprint`, and gives its failure.
+        fn record_oplog_read(&self, rpc: &'static str, fingerprint: Option<uuid::Uuid>) -> Status {
+            let mut reads = self.oplog_reads.lock().unwrap();
+            let first = !reads.iter().any(|(read, _)| *read == rpc);
+            reads.push((rpc, fingerprint));
+            if first {
+                Status::unavailable("oplog read response lost")
+            } else {
+                Status::unimplemented(rpc)
+            }
+        }
     }
 
     macro_rules! unimplemented_unary {
@@ -4575,13 +4592,45 @@ mod rejection_mapping_tests {
             }))
         }
         unimplemented_unary!(update_worker, UpdateWorkerRequest, UpdateWorkerResponse);
-        unimplemented_unary!(get_oplog, GetOplogRequest, GetOplogResponse);
-        unimplemented_unary!(search_oplog, SearchOplogRequest, SearchOplogResponse);
-        unimplemented_unary!(
-            get_agent_log,
-            golem_api_grpc::proto::golem::workerexecutor::v1::GetAgentLogRequest,
-            golem_api_grpc::proto::golem::workerexecutor::v1::GetAgentLogResponse
-        );
+        async fn get_oplog(
+            &self,
+            request: Request<GetOplogRequest>,
+        ) -> Result<Response<GetOplogResponse>, Status> {
+            Err(self.record_oplog_read(
+                "get_oplog",
+                request
+                    .into_inner()
+                    .expected_fingerprint
+                    .map(uuid::Uuid::from),
+            ))
+        }
+        async fn search_oplog(
+            &self,
+            request: Request<SearchOplogRequest>,
+        ) -> Result<Response<SearchOplogResponse>, Status> {
+            Err(self.record_oplog_read(
+                "search_oplog",
+                request
+                    .into_inner()
+                    .expected_fingerprint
+                    .map(uuid::Uuid::from),
+            ))
+        }
+        async fn get_agent_log(
+            &self,
+            request: Request<golem_api_grpc::proto::golem::workerexecutor::v1::GetAgentLogRequest>,
+        ) -> Result<
+            Response<golem_api_grpc::proto::golem::workerexecutor::v1::GetAgentLogResponse>,
+            Status,
+        > {
+            Err(self.record_oplog_read(
+                "get_agent_log",
+                request
+                    .into_inner()
+                    .expected_fingerprint
+                    .map(uuid::Uuid::from),
+            ))
+        }
         unimplemented_unary!(fork_worker, ForkWorkerRequest, ForkWorkerResponse);
         unimplemented_unary!(
             fork_stream_slot,
@@ -4682,14 +4731,18 @@ mod rejection_mapping_tests {
         ) -> Result<Response<Self::GetOplogEntryStream>, Status> {
             use golem_api_grpc::proto::golem::workerexecutor::v1::get_oplog_entry_response::Result as Frame;
 
+            let request = request.into_inner();
             let Some(release) = self.oplog_entry_release.clone() else {
-                return Err(Status::unimplemented("get_oplog_entry"));
+                return Err(self.record_oplog_read(
+                    "get_oplog_entry",
+                    request.expected_fingerprint.map(uuid::Uuid::from),
+                ));
             };
             self.calls.fetch_add(1, Ordering::SeqCst);
             release.acquire().await.unwrap().forget();
             let entry: golem_api_grpc::proto::golem::worker::OplogEntryWithIndex =
                 PublicOplogEntryWithIndex {
-                    oplog_index: OplogIndex::from_u64(request.into_inner().oplog_index),
+                    oplog_index: OplogIndex::from_u64(request.oplog_index),
                     attribution: golem_common::model::oplog::PublicOplogEntryAttribution::agent(),
                     entry: golem_common::model::oplog::PublicOplogEntry::Log(
                         golem_common::model::oplog::public_oplog_entry::LogParams {
@@ -5488,6 +5541,98 @@ mod rejection_mapping_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn oplog_reads_send_the_authorized_fingerprint() {
+        let executor = RejectingExecutor::default();
+        let reads = executor.oplog_reads.clone();
+        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+        let environment_id = EnvironmentId::new();
+        let fingerprint = golem_common::model::AgentFingerprint(uuid::Uuid::new_v4());
+        let page = |range| {
+            client.get_oplog(
+                &agent_id,
+                Some(OplogIndex::INITIAL),
+                None,
+                10,
+                range,
+                ClaimVisibility::Hidden,
+                environment_id,
+                fingerprint,
+                AuthCtx::system(),
+            )
+        };
+        assert!(page(None).await.is_err());
+        assert!(
+            page(Some(crate::service::worker::OplogRangeRead {
+                to: OplogIndex::from_u64(10),
+                allowance: None,
+            }))
+            .await
+            .is_err()
+        );
+        assert!(
+            client
+                .search_oplog(
+                    &agent_id,
+                    None,
+                    10,
+                    "query".to_string(),
+                    ClaimVisibility::Hidden,
+                    environment_id,
+                    fingerprint,
+                    AuthCtx::system(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .get_agent_log(
+                    &agent_id,
+                    None,
+                    10,
+                    environment_id,
+                    fingerprint,
+                    AuthCtx::system()
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .get_oplog_entry(
+                    &agent_id,
+                    OplogIndex::INITIAL,
+                    None,
+                    ClaimVisibility::Hidden,
+                    environment_id,
+                    fingerprint,
+                    AuthCtx::system(),
+                )
+                .await
+                .is_err()
+        );
+
+        // Each read names the fingerprint, also when the client sends it again after the lost
+        // response of its first attempt. The range read cannot be replayed and is sent once.
+        let expected = Some(fingerprint.0);
+        assert_eq!(
+            *reads.lock().unwrap(),
+            vec![
+                ("get_oplog", expected),
+                ("get_oplog", expected),
+                ("get_oplog", expected),
+                ("search_oplog", expected),
+                ("search_oplog", expected),
+                ("get_agent_log", expected),
+                ("get_agent_log", expected),
+                ("get_oplog_entry", expected),
+                ("get_oplog_entry", expected),
+            ]
+        );
     }
 
     #[test]
