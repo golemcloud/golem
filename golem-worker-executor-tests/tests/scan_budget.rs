@@ -1249,12 +1249,27 @@ impl OplogRead {
     }
 }
 
-/// An oplog read that resolved the agent before the agent was deleted and created again, and
-/// that reads the oplog after it, fails as not found: the storage of the oplog does not name the
-/// incarnation, so the read checks the incarnation again after it read the entries.
+/// How the agent changes while a read that resolved it reads its oplog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Overtaking {
+    /// The agent is deleted and created again under the same ID, with a longer oplog, so the read
+    /// of the entries of the new incarnation does not fail on its own.
+    Recreation,
+    /// The agent is deleted and not created again, so the read reads a deleted oplog.
+    Deletion,
+}
+
+impl Overtaking {
+    const ALL: [Self; 2] = [Self::Recreation, Self::Deletion];
+}
+
+/// An oplog read that resolved the agent before the agent was deleted, and that reads the oplog
+/// after it, fails as not found, also when the agent was not created again and the read of the
+/// deleted oplog fails: the storage of the oplog does not name the incarnation, so the read checks
+/// the incarnation again after it read the entries.
 #[test]
 #[timeout("4m")]
-async fn an_oplog_read_that_a_recreation_overtakes_is_not_found(
+async fn an_oplog_read_that_a_deletion_overtakes_is_not_found(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -1275,35 +1290,44 @@ async fn an_oplog_read_that_a_recreation_overtakes_is_not_found(
     let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
 
     let mut not_found = Vec::new();
-    for read in OplogRead::ALL {
-        let authorized = executor.get_worker_metadata(&worker_id).await?.fingerprint;
-        let end = executor.get_oplog_last_index(&worker_id).await?;
-        let (read_entered, release_read) =
-            executor.gate_next_oplog_service_read(&worker_id.agent_id, OplogIndex::INITIAL);
-        let reading = tokio::spawn({
-            let executor = executor.clone();
-            let worker_id = worker_id.clone();
-            async move { read.is_not_found(&executor, &worker_id, authorized).await }
-        });
-        within(GATE_TIMEOUT, format!("the {read:?} read"), read_entered).await??;
+    for overtaking in Overtaking::ALL {
+        for read in OplogRead::ALL {
+            let authorized = executor.get_worker_metadata(&worker_id).await?.fingerprint;
+            let end = executor.get_oplog_last_index(&worker_id).await?;
+            let (read_entered, release_read) =
+                executor.gate_next_oplog_service_read(&worker_id.agent_id, OplogIndex::INITIAL);
+            let reading = tokio::spawn({
+                let executor = executor.clone();
+                let worker_id = worker_id.clone();
+                async move { read.is_not_found(&executor, &worker_id, authorized).await }
+            });
+            within(GATE_TIMEOUT, format!("the {read:?} read"), read_entered).await??;
 
-        executor.delete_worker(&worker_id).await?;
-        executor.start_agent(&component.id, agent.clone()).await?;
-        // The new incarnation is longer than the one that the read resolved, so the read of its
-        // entries does not fail on its own.
-        while executor.get_oplog_last_index(&worker_id).await? <= end {
-            executor
-                .invoke_and_await_agent(&component, &agent, KEY_METHOD, data_value!())
-                .await?;
+            executor.delete_worker(&worker_id).await?;
+            if overtaking == Overtaking::Recreation {
+                executor.start_agent(&component.id, agent.clone()).await?;
+                while executor.get_oplog_last_index(&worker_id).await? <= end {
+                    executor
+                        .invoke_and_await_agent(&component, &agent, KEY_METHOD, data_value!())
+                        .await?;
+                }
+            }
+            release_read.send(()).unwrap();
+            not_found.push((overtaking, read, reading.await??));
+            if overtaking == Overtaking::Deletion {
+                executor.start_agent(&component.id, agent.clone()).await?;
+            }
         }
-        release_read.send(()).unwrap();
-        not_found.push((read, reading.await??));
     }
 
+    let expected = Overtaking::ALL
+        .into_iter()
+        .flat_map(|overtaking| OplogRead::ALL.map(|read| (overtaking, read, true)))
+        .collect::<Vec<_>>();
     assert_eq!(
         format!("{not_found:?}"),
-        format!("{:?}", OplogRead::ALL.map(|read| (read, true))),
-        "no read may give the entries of the incarnation that overtook it"
+        format!("{expected:?}"),
+        "every read that a deletion overtook must fail as not found"
     );
     Ok(())
 }
@@ -1533,58 +1557,178 @@ async fn a_guest_search_of_another_incarnation_is_not_found(
     Ok(())
 }
 
-/// A guest batch that resolved the agent before the agent was deleted and created again, and that
-/// reads the oplog after it, fails with `agent-not-found`: the storage of the oplog does not name
-/// the incarnation, so the batch checks the incarnation again after it read the entries.
-#[test]
-#[timeout("4m")]
-async fn a_guest_batch_that_a_recreation_overtakes_is_not_found(
-    last_unique_id: &LastUniqueId,
+/// The guest reads whose batch a test overtakes.
+#[derive(Debug, Clone, Copy)]
+enum GuestBatch {
+    Read,
+    Search,
+}
+
+/// The result of one guest batch that resolved the target before `overtaking` changed it, and
+/// that reads the oplog after the change.
+async fn overtaken_guest_batch(
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
+    last_unique_id: &LastUniqueId,
+    host_api_tests: &PrecompiledComponent,
+    batch: GuestBatch,
+    overtaking: Overtaking,
+) -> anyhow::Result<Result<(), String>> {
+    // A search with a budget of one entry scans only the `Create` entry in its first batch, and
+    // its next batch starts at index 2. A read opened past the end of the oplog reads no entry in
+    // its first batch, and its next batch starts there.
+    let overrides = match batch {
+        GuestBatch::Read => Default::default(),
+        GuestBatch::Search => scan_budget_overrides(entry_budget(1)),
+    };
     let test =
-        GuestReadOfAnotherAgent::start(deps, last_unique_id, host_api_tests, Default::default())
-            .await?;
-    // The first batch reads past the end of the oplog, and the next batch starts there.
-    let next = test.executor.get_oplog_last_index(&test.target_id).await? + 1;
-    test.reader_call::<()>(
-        "open_kept_oplog_read",
-        data_value!(test.target_id.agent_id, next),
-    )
-    .await?
-    .map_err(anyhow::Error::msg)?;
+        GuestReadOfAnotherAgent::start(deps, last_unique_id, host_api_tests, overrides).await?;
+    let next = match batch {
+        GuestBatch::Read => {
+            let next = test.executor.get_oplog_last_index(&test.target_id).await? + 1;
+            test.reader_call::<()>(
+                "open_kept_oplog_read",
+                data_value!(test.target_id.agent_id, next),
+            )
+            .await?
+            .map_err(anyhow::Error::msg)?;
+            next
+        }
+        GuestBatch::Search => {
+            test.reader_call::<()>(
+                "open_kept_oplog_search_of",
+                data_value!(test.target_id.agent_id, RARE_QUERY),
+            )
+            .await?
+            .map_err(anyhow::Error::msg)?;
+            2
+        }
+    };
     let old_end = test.grow_target_past(next).await?;
 
     let (read_entered, release_read) = test
         .executor
         .gate_next_oplog_service_read(&test.target_id.agent_id, OplogIndex::from_u64(next));
-    // The read gets one batch, so the next batch, which would find the new incarnation before it
-    // reads, does not decide the result.
+    // The reader gets one batch, so a next batch, which would find the change before it reads,
+    // does not decide the result.
     let continued = tokio::spawn({
         let executor = test.executor.clone();
         let component = test.component.clone();
         let reader = test.reader.clone();
         async move {
-            executor
-                .invoke_and_await_typed::<Result<u64, String>>(
-                    &component,
-                    &reader,
-                    "continue_kept_oplog_read",
-                    data_value!(1u64),
-                )
-                .await
+            match batch {
+                GuestBatch::Read => executor
+                    .invoke_and_await_typed::<Result<u64, String>>(
+                        &component,
+                        &reader,
+                        "continue_kept_oplog_read",
+                        data_value!(1u64),
+                    )
+                    .await
+                    .map(|result| result.map(|_| ())),
+                GuestBatch::Search => executor
+                    .invoke_and_await_typed::<Result<Vec<u64>, String>>(
+                        &component,
+                        &reader,
+                        "continue_kept_oplog_search",
+                        data_value!(1u64),
+                    )
+                    .await
+                    .map(|result| result.map(|_| ())),
+            }
         }
     });
-    within(GATE_TIMEOUT, "the read of the next batch", read_entered).await??;
-    test.recreate_target_past(old_end).await?;
+    within(GATE_TIMEOUT, format!("the {batch:?} batch"), read_entered).await??;
+    match overtaking {
+        Overtaking::Recreation => test.recreate_target_past(old_end).await?,
+        Overtaking::Deletion => test.executor.delete_worker(&test.target_id).await?,
+    }
     release_read.send(()).unwrap();
+    continued.await?
+}
 
-    assert_eq!(
-        continued.await??,
-        Err(GUEST_AGENT_NOT_FOUND.to_string()),
-        "a batch must not give the entries of the incarnation that overtook its read"
-    );
+/// A guest batch that resolved the agent before the agent was deleted and created again, and that
+/// reads the oplog after it, fails with `agent-not-found`: the storage of the oplog does not name
+/// the incarnation, so the batch checks the incarnation again after it read the entries.
+#[test]
+#[timeout("4m")]
+async fn a_guest_read_batch_that_a_recreation_overtakes_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let result = overtaken_guest_batch(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        GuestBatch::Read,
+        Overtaking::Recreation,
+    )
+    .await?;
+    assert_eq!(result, Err(GUEST_AGENT_NOT_FOUND.to_string()));
+    Ok(())
+}
+
+/// A guest batch that a deletion of its agent overtakes fails with `agent-not-found`, also when
+/// its read of the deleted oplog fails.
+#[test]
+#[timeout("4m")]
+async fn a_guest_read_batch_that_a_deletion_overtakes_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let result = overtaken_guest_batch(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        GuestBatch::Read,
+        Overtaking::Deletion,
+    )
+    .await?;
+    assert_eq!(result, Err(GUEST_AGENT_NOT_FOUND.to_string()));
+    Ok(())
+}
+
+/// A guest search batch that a recreation of its agent overtakes fails with `agent-not-found`.
+#[test]
+#[timeout("4m")]
+async fn a_guest_search_batch_that_a_recreation_overtakes_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let result = overtaken_guest_batch(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        GuestBatch::Search,
+        Overtaking::Recreation,
+    )
+    .await?;
+    assert_eq!(result, Err(GUEST_AGENT_NOT_FOUND.to_string()));
+    Ok(())
+}
+
+/// A guest search batch that a deletion of its agent overtakes fails with `agent-not-found`.
+#[test]
+#[timeout("4m")]
+async fn a_guest_search_batch_that_a_deletion_overtakes_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let result = overtaken_guest_batch(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        GuestBatch::Search,
+        Overtaking::Deletion,
+    )
+    .await?;
+    assert_eq!(result, Err(GUEST_AGENT_NOT_FOUND.to_string()));
     Ok(())
 }

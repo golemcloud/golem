@@ -76,19 +76,21 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         Ok(identity)
     }
 
-    /// Fails a read as not found when the agent is no longer the incarnation that the read
-    /// resolved before it read the oplog. The storage of an oplog does not name the incarnation,
-    /// so a read that the deletion of the agent and its creation again under the same ID overtook
-    /// can read entries of the new incarnation. A fingerprint names one incarnation only, so when
-    /// the agent is still that incarnation after the read, every entry that the read read is of it.
-    async fn confirm_read_identity(
+    /// The result of a read of the oplog of the incarnation `fingerprint`, or not found when the
+    /// agent is no longer that incarnation after the read. The storage of an oplog does not name
+    /// the incarnation, so a read that the deletion of the agent, and its creation again under the
+    /// same ID, overtook can read entries of the new incarnation, or fail on the deleted oplog. A
+    /// fingerprint names one incarnation only, so when the agent is still that incarnation after
+    /// the read, every entry that the read read is of it, and an error of the read is its own.
+    async fn confirmed<T>(
         &self,
         owned_agent_id: &OwnedAgentId,
         fingerprint: AgentFingerprint,
-    ) -> Result<(), WorkerExecutorError> {
+        read: Result<T, WorkerExecutorError>,
+    ) -> Result<T, WorkerExecutorError> {
         self.read_identity(owned_agent_id, Some(fingerprint.0.into()))
-            .await
-            .map(|_| ())
+            .await?;
+        read
     }
 
     pub(super) async fn get_oplog_internal(
@@ -120,25 +122,29 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 request.scan_allowance.map(Into::into),
                 self.services.config().limits.scan_budget,
             );
-            let page = get_public_oplog_range_page(
-                component_service,
-                self.oplog_service(),
-                &owned_agent_id,
-                agent_mode,
-                retention,
-                identity.create_parameters().component_id,
-                identity.create_parameters().owner_kind,
-                agent_type_name.as_ref(),
-                identity.fingerprint,
-                cursor,
-                request.from_oplog_index.map(OplogIndex::from_u64),
-                OplogIndex::from_u64(to),
-                limits,
-                allowance,
-                claims,
-            )
-            .await?;
-            self.confirm_read_identity(&owned_agent_id, identity.fingerprint)
+            let page = self
+                .confirmed(
+                    &owned_agent_id,
+                    identity.fingerprint,
+                    get_public_oplog_range_page(
+                        component_service,
+                        self.oplog_service(),
+                        &owned_agent_id,
+                        agent_mode,
+                        retention,
+                        identity.create_parameters().component_id,
+                        identity.create_parameters().owner_kind,
+                        agent_type_name.as_ref(),
+                        identity.fingerprint,
+                        cursor,
+                        request.from_oplog_index.map(OplogIndex::from_u64),
+                        OplogIndex::from_u64(to),
+                        limits,
+                        allowance,
+                        claims,
+                    )
+                    .await,
+                )
                 .await?;
             return Ok(GetOplogResponse {
                 result: Some(
@@ -154,31 +160,41 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 ),
             });
         }
-        let (start, start_component_revision) = oplog_page_start(
-            self.oplog_service(),
-            &owned_agent_id,
-            agent_mode,
-            retention,
-            cursor,
-            request.from_oplog_index.map(OplogIndex::from_u64),
-        )
-        .await?;
-        let chunk = get_public_oplog_page(
-            component_service,
-            self.oplog_service(),
-            &owned_agent_id,
-            agent_mode,
-            retention,
-            identity.create_parameters().component_id,
-            identity.create_parameters().owner_kind,
-            agent_type_name.as_ref(),
-            start_component_revision,
-            start,
-            limits,
-            claims,
-        )
-        .await?;
-        self.confirm_read_identity(&owned_agent_id, identity.fingerprint)
+        let (start, start_component_revision) = self
+            .confirmed(
+                &owned_agent_id,
+                identity.fingerprint,
+                oplog_page_start(
+                    self.oplog_service(),
+                    &owned_agent_id,
+                    agent_mode,
+                    retention,
+                    cursor,
+                    request.from_oplog_index.map(OplogIndex::from_u64),
+                )
+                .await,
+            )
+            .await?;
+        let chunk = self
+            .confirmed(
+                &owned_agent_id,
+                identity.fingerprint,
+                get_public_oplog_page(
+                    component_service,
+                    self.oplog_service(),
+                    &owned_agent_id,
+                    agent_mode,
+                    retention,
+                    identity.create_parameters().component_id,
+                    identity.create_parameters().owner_kind,
+                    agent_type_name.as_ref(),
+                    start_component_revision,
+                    start,
+                    limits,
+                    claims,
+                )
+                .await,
+            )
             .await?;
 
         let next = oplog_page_cursor(
@@ -232,21 +248,25 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .acquire_owned()
             .await
             .expect("the oplog entry read semaphore is never closed");
-        let entry = get_public_oplog_entry(
-            self.component_service(),
-            self.oplog_service(),
-            &owned_agent_id,
-            identity.agent_mode,
-            identity.create_parameters().component_id,
-            identity.create_parameters().owner_kind,
-            agent_type_name.as_ref(),
-            OplogIndex::from_u64(request.oplog_index),
-            component_revision,
-            ClaimVisibility::from_protobuf(request.claims)
-                .map_err(WorkerExecutorError::invalid_request)?,
-        )
-        .await?;
-        self.confirm_read_identity(&owned_agent_id, identity.fingerprint)
+        let entry = self
+            .confirmed(
+                &owned_agent_id,
+                identity.fingerprint,
+                get_public_oplog_entry(
+                    self.component_service(),
+                    self.oplog_service(),
+                    &owned_agent_id,
+                    identity.agent_mode,
+                    identity.create_parameters().component_id,
+                    identity.create_parameters().owner_kind,
+                    agent_type_name.as_ref(),
+                    OplogIndex::from_u64(request.oplog_index),
+                    component_revision,
+                    ClaimVisibility::from_protobuf(request.claims)
+                        .map_err(WorkerExecutorError::invalid_request)?,
+                )
+                .await,
+            )
             .await?;
         let entry: golem::worker::OplogEntryWithIndex =
             entry.try_into().map_err(WorkerExecutorError::unknown)?;
@@ -281,34 +301,44 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .oplog_service()
             .retention(&owned_agent_id, agent_mode)
             .await?;
-        let (start, start_component_revision) = oplog_page_start(
-            self.oplog_service(),
-            &owned_agent_id,
-            agent_mode,
-            retention,
-            cursor,
-            None,
-        )
-        .await?;
-        let chunk = search_public_oplog_page(
-            component_service,
-            self.oplog_service(),
-            &owned_agent_id,
-            agent_mode,
-            retention,
-            identity.create_parameters().component_id,
-            identity.create_parameters().owner_kind,
-            agent_type_name.as_ref(),
-            start_component_revision,
-            start,
-            limits,
-            &request.query,
-            self.services.config().limits.scan_budget,
-            ClaimVisibility::from_protobuf(request.claims)
-                .map_err(WorkerExecutorError::invalid_request)?,
-        )
-        .await?;
-        self.confirm_read_identity(&owned_agent_id, identity.fingerprint)
+        let (start, start_component_revision) = self
+            .confirmed(
+                &owned_agent_id,
+                identity.fingerprint,
+                oplog_page_start(
+                    self.oplog_service(),
+                    &owned_agent_id,
+                    agent_mode,
+                    retention,
+                    cursor,
+                    None,
+                )
+                .await,
+            )
+            .await?;
+        let chunk = self
+            .confirmed(
+                &owned_agent_id,
+                identity.fingerprint,
+                search_public_oplog_page(
+                    component_service,
+                    self.oplog_service(),
+                    &owned_agent_id,
+                    agent_mode,
+                    retention,
+                    identity.create_parameters().component_id,
+                    identity.create_parameters().owner_kind,
+                    agent_type_name.as_ref(),
+                    start_component_revision,
+                    start,
+                    limits,
+                    &request.query,
+                    self.services.config().limits.scan_budget,
+                    ClaimVisibility::from_protobuf(request.claims)
+                        .map_err(WorkerExecutorError::invalid_request)?,
+                )
+                .await,
+            )
             .await?;
 
         let next = oplog_page_cursor(
@@ -362,31 +392,41 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .oplog_service()
             .retention(&owned_agent_id, agent_mode)
             .await?;
-        let (start, start_component_revision) = oplog_page_start(
-            self.oplog_service(),
-            &owned_agent_id,
-            agent_mode,
-            retention,
-            cursor,
-            None,
-        )
-        .await?;
-        let page = get_public_log_page(
-            self.component_service(),
-            self.oplog_service(),
-            &owned_agent_id,
-            agent_mode,
-            retention,
-            identity.create_parameters().component_id,
-            identity.create_parameters().owner_kind,
-            identity.create_parameters().agent_type_name.as_ref(),
-            start_component_revision,
-            start,
-            limits,
-            self.services.config().limits.scan_budget,
-        )
-        .await?;
-        self.confirm_read_identity(&owned_agent_id, identity.fingerprint)
+        let (start, start_component_revision) = self
+            .confirmed(
+                &owned_agent_id,
+                identity.fingerprint,
+                oplog_page_start(
+                    self.oplog_service(),
+                    &owned_agent_id,
+                    agent_mode,
+                    retention,
+                    cursor,
+                    None,
+                )
+                .await,
+            )
+            .await?;
+        let page = self
+            .confirmed(
+                &owned_agent_id,
+                identity.fingerprint,
+                get_public_log_page(
+                    self.component_service(),
+                    self.oplog_service(),
+                    &owned_agent_id,
+                    agent_mode,
+                    retention,
+                    identity.create_parameters().component_id,
+                    identity.create_parameters().owner_kind,
+                    identity.create_parameters().agent_type_name.as_ref(),
+                    start_component_revision,
+                    start,
+                    limits,
+                    self.services.config().limits.scan_budget,
+                )
+                .await,
+            )
             .await?;
 
         let next = oplog_page_cursor(
