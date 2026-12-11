@@ -1714,8 +1714,12 @@ mod moon_dependency_tests {
             #!/bin/sh
             set -eu
             case "${1:-}" in
+              update)
+                : > registry-index
+                ;;
               tree)
                 test "$*" = "tree --package --target wasm"
+                test -f registry-index
                 mkdir -p .mooncakes
                 : > .mooncakes/prepared
                 ;;
@@ -1799,8 +1803,12 @@ mod moon_dependency_tests {
             #!/bin/sh
             set -eu
             case "${1:-}" in
+              update)
+                : > registry-index
+                ;;
               tree)
                 test "$*" = "tree --package --target wasm"
+                test -f registry-index
                 mkdir -p .mooncakes
                 : > .mooncakes/prepared
                 ;;

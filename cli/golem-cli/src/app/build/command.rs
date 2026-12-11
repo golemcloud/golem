@@ -702,6 +702,12 @@ async fn ensure_moon_dependencies(
 }
 
 async fn run_moon_sync(app_root_dir: &Path) -> anyhow::Result<()> {
+    // Dependency resolution needs the registry index on a fresh installation.
+    Command::new(which("moon")?)
+        .args(["update"])
+        .current_dir(app_root_dir)
+        .stream_and_run("moon")
+        .await?;
     // Package discovery synchronizes dependency sources without compiling them.
     // Code generation needs the SDK sources before the first build.
     Command::new(which("moon")?)
