@@ -4652,7 +4652,7 @@
           "$ref": "#/definitions/UploadSizes"
         },
         "deploymentVersion": {
-          "description": "The version that the manifest's version source resolves to, or null when the manifest has no version source.",
+          "description": "The version that the manifest's version source resolves to, or null when the manifest has no version source or the source resolves to an empty version, such as an empty Git staticFallback.",
           "type": ["string", "null"]
         },
         "environmentSetup": {
