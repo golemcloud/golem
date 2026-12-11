@@ -667,6 +667,10 @@ async fn run_moon_sync(app_root_dir: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    log_warn_action(
+        "Warning:",
+        "MoonBit dependency resolution failed; refreshing the registry before retrying",
+    );
     // A missing or stale registry index can prevent dependency resolution.
     Command::new(&moon)
         .args(["update"])
