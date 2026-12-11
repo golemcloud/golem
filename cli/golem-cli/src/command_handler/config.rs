@@ -92,7 +92,6 @@ impl ConfigCommandHandler {
         agent_type_name: Option<AgentTypeName>,
     ) -> anyhow::Result<Vec<StaticConfigFieldView>> {
         let _operation = self.ctx.start_application_operation().await?;
-        self.ctx.reload_application().await?;
         self.ctx
             .app_handler()
             .must_select_components(

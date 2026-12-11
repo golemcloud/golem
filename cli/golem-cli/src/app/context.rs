@@ -412,11 +412,12 @@ impl ApplicationContext {
         fs::lock_file(&Application::operation_lock_path(app_root), cancellation).await
     }
 
-    pub fn plan_and_apply_manifest_upgrades_before_load(
+    pub async fn plan_and_apply_manifest_upgrades_before_load(
         source_mode: ApplicationSourceMode,
         yes: bool,
         calling_working_dir: &Path,
         expected_root: Option<&Path>,
+        cancellation: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
         let collected_sources = {
             let _output = LogOutput::new(Output::None);
@@ -443,6 +444,9 @@ impl ApplicationContext {
             return Ok(());
         }
         Self::confirm_manifest_upgrades(&steps, yes)?;
+        let _operation =
+            Self::start_application_operation(&collected_sources.app_root_dir, cancellation)
+                .await?;
         Self::apply_confirmed_manifest_upgrades(&steps)?;
         Ok(())
     }
@@ -496,12 +500,13 @@ impl ApplicationContext {
 
     /// Finds and reads the application's manifests by `source_mode`, searching from
     /// `calling_working_dir`, and makes the application's root the current directory.
-    pub fn preload_application(
+    pub async fn preload_application(
         source_mode: ApplicationSourceMode,
         calling_working_dir: &Path,
         dev_mode: bool,
         help_mode: bool,
         expected_root: Option<&Path>,
+        cancellation: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<ApplicationPreloadResult> {
         let _output = LogOutput::new(Output::None);
 
@@ -510,7 +515,7 @@ impl ApplicationContext {
         } else {
             source_mode
         };
-        match preload_app(source_mode, calling_working_dir, dev_mode, expected_root) {
+        let mut preloaded = match preload_app(source_mode, calling_working_dir, expected_root) {
             Some(environments) => validated_to_anyhow(
                 "Failed to load application manifest environments, see problems above",
                 environments,
@@ -525,7 +530,23 @@ impl ApplicationContext {
                 application_preload: None,
                 resolved_local_server: None,
             }),
+        }?;
+        if let ApplicationSourceMode::Preloaded(loaded) = &mut preloaded.source_mode
+            && let Some(application) = &preloaded.application_preload
+        {
+            let referenced_template_names =
+                Application::referenced_template_names_from_raw_apps(&loaded.raw_apps);
+            let commons = ensure_on_demand_commons(
+                &application.application_name.value,
+                &loaded.app_root_dir,
+                &referenced_template_names,
+                dev_mode,
+                cancellation,
+            )
+            .await?;
+            loaded.raw_apps.extend(commons);
         }
+        Ok(preloaded)
     }
 
     pub async fn new(
@@ -1169,7 +1190,6 @@ fn validate_application_root(root: &Path, expected_root: Option<&Path>) -> anyho
 fn preload_app(
     source_mode: ApplicationSourceMode,
     calling_working_dir: &Path,
-    dev_mode: bool,
     expected_root: Option<&Path>,
 ) -> Option<ValidatedResult<ApplicationPreloadResult>> {
     load_raw_apps(source_mode, calling_working_dir).map(|loaded_raw_apps| {
@@ -1182,21 +1202,8 @@ fn preload_app(
                 Ok(())
             })())
             .and_then(|_| {
-                let referenced_template_names =
-                    Application::referenced_template_names_from_raw_apps(&loaded_raw_apps.raw_apps);
-
-                Application::preload_from_raw_apps(loaded_raw_apps.raw_apps.as_slice())
-                    .and_then(|application_preload| {
-                        ValidatedResult::from_result(ensure_on_demand_commons(
-                            &application_preload.application_name.value,
-                            &referenced_template_names,
-                            dev_mode,
-                        ))
-                        .map(|on_demand_common_raw_apps| {
-                            (on_demand_common_raw_apps, application_preload)
-                        })
-                    })
-                    .map(|(on_demand_common_raw_apps, application_preload)| {
+                Application::preload_from_raw_apps(loaded_raw_apps.raw_apps.as_slice()).map(
+                    |application_preload| {
                         let resolved_local_server =
                             application_preload
                                 .local_server
@@ -1207,24 +1214,19 @@ fn preload_app(
                                         &loaded_raw_apps.app_root_dir,
                                     )
                                 });
-                        let raw_apps = {
-                            let mut raw_apps = loaded_raw_apps.raw_apps;
-                            raw_apps.extend(on_demand_common_raw_apps);
-                            raw_apps
-                        };
-
                         ApplicationPreloadResult {
                             source_mode: ApplicationSourceMode::Preloaded(LoadedRawApps {
                                 app_root_dir: loaded_raw_apps.app_root_dir,
                                 root_manifest: loaded_raw_apps.root_manifest,
                                 calling_working_dir: loaded_raw_apps.calling_working_dir,
-                                raw_apps,
+                                raw_apps: loaded_raw_apps.raw_apps,
                             }),
                             loaded_with_warnings: false,
                             application_preload: Some(application_preload),
                             resolved_local_server,
                         }
-                    })
+                    },
+                )
             })
         })
     })
@@ -1514,10 +1516,12 @@ fn development_manifests(
     Ok(manifests)
 }
 
-fn ensure_on_demand_commons(
+async fn ensure_on_demand_commons(
     application_name: &ApplicationName,
+    app_root: &Path,
     referenced_template_names: &BTreeSet<String>,
     dev_mode: bool,
+    cancellation: &tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<Vec<app_raw::ApplicationWithSource>> {
     let app_template_repo = AppTemplateRepo::get(dev_mode)?;
 
@@ -1525,10 +1529,20 @@ fn ensure_on_demand_commons(
 
     for language in app_template_repo.builtin_template_languages(referenced_template_names) {
         if let Some(template) = app_template_repo.common_on_demand_template(language)? {
-            let app_dir = std::env::current_dir()?;
-            let target_dir = Application::on_demand_common_dir_for_language(template.0.language);
+            let target_dir = app_root.join(Application::on_demand_common_dir_for_language(
+                template.0.language,
+            ));
             let golem_yaml_path = target_dir.join("golem.yaml");
-            template.generate(application_name, &app_dir, &target_dir)?;
+            let marker = crate::app::template::on_demand_common_marker(
+                &template.0,
+                application_name,
+                &target_dir,
+            )?;
+            if !marker.as_ref().is_some_and(|marker| marker.is_up_to_date()) {
+                let _operation =
+                    ApplicationContext::start_application_operation(app_root, cancellation).await?;
+                template.generate(application_name, app_root, &target_dir)?;
+            }
             if golem_yaml_path.exists() {
                 on_demand_raw_apps.push(app_raw::ApplicationWithSource::from_yaml_file(
                     &golem_yaml_path,
@@ -2122,7 +2136,7 @@ tools:
     }
 
     #[test]
-    fn automatic_manifest_upgrade_applies_before_load_without_changing_cwd() {
+    async fn automatic_manifest_upgrade_applies_before_load_without_changing_cwd() {
         let original_dir = std::env::current_dir().unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let app_dir = temp_dir.path().join("app");
@@ -2145,7 +2159,9 @@ app: demo
             true,
             &nested_dir,
             Some(&app_dir),
-        );
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
 
         let current_dir = std::env::current_dir().unwrap();
         result.unwrap();

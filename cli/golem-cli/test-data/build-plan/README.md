@@ -33,10 +33,10 @@ or enters grant preparation. This inspection follows any confirmed startup
 migration; a failed requirement does not roll back that migration. This is not a
 transaction and it does not roll back later build failures.
 
-After confirmation, a build applies project repairs and reloads persisted files
-before constructing its executable plan. No unapplied conversion or dependency
-patch is an input to execution. An authorized repair remains persisted if a
-later recipe fails.
+After confirmation, a build applies project repairs and constructs its executable
+plan using the loaded application. Dependency preparation reads the repaired
+project files directly. No unapplied conversion or dependency patch is an input
+to execution. An authorized repair remains persisted if a later recipe fails.
 
 The inventory contains the selected recipes in their original order, conditional
 shared dependency preparations, metadata extraction, bridge collections and known
@@ -89,8 +89,9 @@ The app handler prepares packages automatically before constructing the actual
 build plan. Package cache, root and unpack operations are separate from
 `BuildPlan` and `BuildExecution`. The preparation inventory describes package
 assets before they exist. Its concrete namespace derives from the verified
-package identity, not a random temporary path. Preparation revalidates manifest
-bytes and locked package identities under the application operation lock.
+package identity, not a random temporary path. Preparation revalidates package
+declarations, package-tool selectors and locked package identities under the
+application operation lock. Comments and schema references do not change these inputs.
 The command releases the lock but retains the prepared outputs for subsequent invocations.
 Task markers bind the inputs and CLI version; every reuse also verifies output
 paths, regular file types, sizes and modification times. This check compares
@@ -126,21 +127,21 @@ outputs using task markers. Clean does not inspect or unpack package archives.
 It validates explicit targets before deleting anything and preserves the stable
 operation lock so waiters cannot acquire a replaced file.
 
-Startup acquires the application lock before migration and common preparation.
-Build planning is read-only after these preparations. Execution acquires the lock,
-reloads and checks requirements again before applying repairs. A confirmed
-startup migration keeps protection while writing and loading the converted
-manifests. Declining migration writes nothing. REPL preparation and reload hold
-local sections, not a session-long lock. Each operation owns a local guard; Context
-does not retain one. Reload inside an owned operation uses that operation's guard;
-it does not acquire a nested lock.
+Manifest loading reads without the application operation lock. Confirmed migration
+writes and common-file generation acquire their own guarded sections. Warm common
+files need no lock or rewrite. Build planning is read-only after these preparations.
+Execution acquires the lock for repairs, unpacking and build writes, and uses the
+loaded application without refreshing it on acquisition. Declining migration writes
+nothing. REPL preparation and reload hold local sections, not a session-long lock.
+Each operation owns a local guard; Context does not retain one. Intentional reload
+finishes its preparation sections before the caller acquires its write guard.
 Reload uses the same confirmed migration-before-load flow and validates the
-locked application root before migration or common-file writes.
+application root before migration or common-file writes.
 Reload preserves the original invocation directory and component selection.
 MCP reload uses the server's startup confirmation for manifest migration, as it
 does for other manifest questions. A call's command confirmation does not
 authorize a manifest migration.
-Deploy takes ownership and refreshes requirements before planning or applying grants.
+Deploy checks requirements and takes ownership before planning or applying grants.
 It holds that section through build or package preparation and staging's final
 local artifact reads, then releases it before activation and post-deploy actions.
 Manifest trace protects metadata extraction; REPL setup protects directory and

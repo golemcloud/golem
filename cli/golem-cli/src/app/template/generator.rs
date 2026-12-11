@@ -182,7 +182,7 @@ pub fn generate_on_demand_commons_by_template<T: TemplateGeneratorTargetFs>(
     }
 }
 
-pub(super) fn on_demand_common_marker(
+pub(in crate::app) fn on_demand_common_marker(
     template: &AppTemplate,
     application_name: &ApplicationName,
     target_path: &Path,

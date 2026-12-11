@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::app::context::{ApplicationContext, ApplicationPreloadResult};
+use crate::app::context::ApplicationContext;
 use crate::app::template::AppTemplateRepo;
 use crate::client::{GolemClients, new_raw_reqwest_client, wait_for_server_startup};
 use crate::command::GolemCliGlobalFlags;
@@ -211,30 +211,25 @@ impl Context {
         let application_root_manifest =
             application_root_manifest(&app_source_mode, &crate::fs::current_dir_lexical()?);
         let manifest_discovery = app_source_mode.clone();
-        let preloaded_app = {
-            let _operation = match application_root_manifest.as_deref().and_then(Path::parent) {
-                Some(root) => Some(
-                    ApplicationContext::start_application_operation(root, cancellation.token())
-                        .await?,
-                ),
-                None => None,
-            };
-            if log_output_for_help.is_none() {
-                ApplicationContext::plan_and_apply_manifest_upgrades_before_load(
-                    app_source_mode.clone(),
-                    global_flags.yes,
-                    &crate::fs::current_dir_lexical()?,
-                    application_root_manifest.as_deref().and_then(Path::parent),
-                )?;
-            }
-            ApplicationContext::preload_application(
-                app_source_mode,
+        if log_output_for_help.is_none() {
+            ApplicationContext::plan_and_apply_manifest_upgrades_before_load(
+                app_source_mode.clone(),
+                global_flags.yes,
                 &crate::fs::current_dir_lexical()?,
-                global_flags.dev_mode,
-                log_output_for_help.is_some(),
                 application_root_manifest.as_deref().and_then(Path::parent),
-            )?
-        };
+                cancellation.token(),
+            )
+            .await?;
+        }
+        let preloaded_app = ApplicationContext::preload_application(
+            app_source_mode,
+            &crate::fs::current_dir_lexical()?,
+            global_flags.dev_mode,
+            log_output_for_help.is_some(),
+            application_root_manifest.as_deref().and_then(Path::parent),
+            cancellation.token(),
+        )
+        .await?;
 
         if preloaded_app.loaded_with_warnings
             && log_output_for_help.is_none()
@@ -496,10 +491,14 @@ impl Context {
         profile.profile.auth = stored.profile.auth;
         let app_source_mode = match &self.manifest_search_dir {
             Some(search_dir) => {
-                Self::preload_application(
+                ApplicationContext::preload_application(
                     self.manifest_discovery.clone(),
                     search_dir,
                     self.dev_mode,
+                    false,
+                    self.application_root_manifest
+                        .as_deref()
+                        .and_then(Path::parent),
                     cancellation.token(),
                 )
                 .await?
@@ -574,28 +573,6 @@ impl Context {
         ))
     }
 
-    async fn preload_application(
-        source_mode: ApplicationSourceMode,
-        search_dir: &Path,
-        dev_mode: bool,
-        cancellation: &tokio_util::sync::CancellationToken,
-    ) -> anyhow::Result<ApplicationPreloadResult> {
-        let manifest = application_root_manifest(&source_mode, search_dir);
-        let _operation = match manifest.as_deref().and_then(Path::parent) {
-            Some(root) => {
-                Some(ApplicationContext::start_application_operation(root, cancellation).await?)
-            }
-            None => None,
-        };
-        ApplicationContext::preload_application(
-            source_mode,
-            search_dir,
-            dev_mode,
-            false,
-            manifest.as_deref().and_then(Path::parent),
-        )
-    }
-
     pub async fn reload_application(&self) -> anyhow::Result<()> {
         let Some(config) = &self.app_context_config else {
             return Ok(());
@@ -618,26 +595,25 @@ impl Context {
             state.yes,
             search_dir,
             expected_root,
-        )?;
+            self.cancellation.token(),
+        )
+        .await?;
         let preloaded = ApplicationContext::preload_application(
             self.manifest_discovery.clone(),
             search_dir,
             config.dev_mode,
             false,
             expected_root,
-        )?;
-        let preload = preloaded.application_preload.ok_or_else(|| {
-            anyhow!("Application manifest disappeared during project preparation")
-        })?;
-        let reloaded_config = ApplicationContextConfig {
-            application_name: preload.application_name,
-            environments: preload.environments,
-            local_server: preload.local_server,
-            ..config.clone()
-        };
+            self.cancellation.token(),
+        )
+        .await?;
+        anyhow::ensure!(
+            preloaded.application_preload.is_some(),
+            "Application manifest disappeared during project preparation"
+        );
         state.app_source_mode = Some(preloaded.source_mode);
         state.app_context = None;
-        state.init(&Some(reloaded_config), &self.config_dir).await?;
+        state.init(&Some(config.clone()), &self.config_dir).await?;
         if !selected.is_empty() {
             state.some_or_err_mut()?.select_components(
                 &crate::model::app::ApplicationComponentSelectMode::Explicit(
@@ -1464,7 +1440,6 @@ mod test {
                 .unwrap();
             let outdated = source.replace("2.0.0", "1.5.0");
             std::fs::write(&manifest, &outdated).unwrap();
-            let _operation = call.start_application_operation().await.unwrap();
             let result = call.reload_application().await;
             assert_eq!(result.is_ok(), manifest_confirmed, "{result:?}");
             let current = std::fs::read_to_string(&manifest).unwrap();

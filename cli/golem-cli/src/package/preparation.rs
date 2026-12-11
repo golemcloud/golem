@@ -4,8 +4,7 @@
 use super::{LocalEffects, PackageInspection};
 use crate::app::build::task_result_marker::TaskResultMarker;
 use anyhow::ensure;
-use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,7 +20,7 @@ pub(crate) struct PackagePreparation {
     root: PathBuf,
     cleanup: BTreeSet<PathBuf>,
     manifest: PathBuf,
-    manifest_digest: String,
+    manifest_inputs: serde_json::Value,
     app_root: PathBuf,
     cache_root: PathBuf,
 }
@@ -50,10 +49,7 @@ impl PackagePreparation {
         let mut effects = LocalEffects::new(app_root, cache_root.clone());
         let inspection = golem_package::inspect(pins, lock, selected_tools, &mut effects).await?;
         let identity = inspection.identity()?;
-        let manifest_digest = format!(
-            "sha256:{:x}",
-            Sha256::digest(super::read_regular(manifest, super::MAX_PACKAGE_BYTES)?)
-        );
+        let manifest_inputs = Self::read_manifest_inputs(manifest)?;
         let parent = crate::model::app::Application::package_preparation_dir(app_root);
         let root = parent.join(format!(
             "root-{}",
@@ -108,7 +104,7 @@ impl PackagePreparation {
             root,
             cleanup,
             manifest: manifest.into(),
-            manifest_digest,
+            manifest_inputs,
             app_root: app_root.into(),
             cache_root,
         })
@@ -161,18 +157,22 @@ impl PackagePreparation {
 
     pub fn validate_inputs(&self) -> anyhow::Result<()> {
         ensure!(
-            format!(
-                "sha256:{:x}",
-                Sha256::digest(super::read_regular(
-                    &self.manifest,
-                    super::MAX_PACKAGE_BYTES
-                )?)
-            ) == self.manifest_digest,
+            Self::read_manifest_inputs(&self.manifest)? == self.manifest_inputs,
             "Package manifest input changed; reload the project before execution"
         );
         let lock = super::load_lock(&self.app_root)?;
         golem_package::check_lock(self.inspection.pins(), &lock)?;
         Ok(())
+    }
+
+    fn read_manifest_inputs(manifest: &Path) -> anyhow::Result<serde_json::Value> {
+        let mut application: crate::model::app_raw::Application =
+            serde_yaml::from_slice(&super::read_regular(manifest, super::MAX_PACKAGE_BYTES)?)?;
+        let tools = application
+            .tools
+            .extract_package_tools()
+            .collect::<BTreeMap<_, _>>();
+        Ok(serde_json::json!({"packages": application.packages, "tools": tools}))
     }
 
     pub async fn execute(
@@ -268,7 +268,7 @@ impl crate::app::build::task_result_marker::TaskResultMarkerHashSource for &Pack
             crate::app::build::task_result_marker::TaskResultMarkerHashSourceKind::HashFromString(
                 serde_json::to_string(&(
                     &self.identity,
-                    &self.manifest_digest,
+                    &self.manifest_inputs,
                     &self.root,
                     &self.cache_root,
                 ))?,

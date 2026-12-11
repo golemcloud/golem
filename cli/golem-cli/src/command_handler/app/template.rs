@@ -129,7 +129,6 @@ impl TemplateHandler {
         let _operation = if existing_app_mode {
             let operation = self.ctx.start_application_operation().await?;
             self.resolve_new_command_target(Some(application_dir.clone()))?;
-            self.ctx.reload_application().await?;
             operation
         } else {
             None

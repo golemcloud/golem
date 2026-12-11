@@ -725,7 +725,14 @@ async fn install_file_package_builds_without_instantiating_and_keeps_lock_read_o
 #[test]
 #[timeout("45s")]
 async fn package_stages_reuse_prepared_assets_and_reject_changed_inputs_or_outputs() {
-    for change in ["archives", "manifest", "lock", "outputs"] {
+    for change in [
+        "archives",
+        "formatting",
+        "manifest",
+        "tools",
+        "lock",
+        "outputs",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let wasm = wat::parse_str("(component)").unwrap();
@@ -754,7 +761,9 @@ switch (process.argv[2]) {
         fs.unlinkSync('sample.tar');
         fs.rmSync('isolated-config/package-cache', {recursive: true});
         break;
-    case 'manifest': fs.appendFileSync('golem.yaml', '\n# changed\n'); break;
+    case 'formatting': fs.appendFileSync('golem.yaml', '\n# changed\n'); break;
+    case 'manifest': fs.writeFileSync('golem.yaml', fs.readFileSync('golem.yaml', 'utf8').replace('sample.tar', 'different.tar')); break;
+    case 'tools': fs.appendFileSync('golem.yaml', '\ntools:\n  selected: {package: sample}\n'); break;
     case 'lock': fs.unlinkSync('golem.lock'); break;
     case 'outputs': {
         const parent = 'golem-temp/package-unpack';
@@ -768,31 +777,49 @@ fs.copyFileSync('seed.wasm', 'a.wasm');
         )
         .unwrap();
         cli(root, &["install", "sample.tar"]).await;
-        let output = run_cli(root, &["build", "--step", "build"]).await;
+        let output = if change == "formatting" {
+            let manifest = root.join("golem.yaml");
+            fs::write(
+                &manifest,
+                format!(
+                    "# $schema: https://schema.golem.cloud/app/golem/1.5.0/golem.schema.json\n{}",
+                    fs::read_to_string(&manifest).unwrap()
+                ),
+            )
+            .unwrap();
+            let output = run_cli(root, &["--yes", "build"]).await;
+            assert!(
+                !fs::read_to_string(manifest)
+                    .unwrap()
+                    .contains("/1.5.0/golem.schema.json")
+            );
+            output
+        } else {
+            run_cli(root, &["build", "--step", "build"]).await
+        };
+        let successful = matches!(change, "archives" | "formatting");
         let text = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.success(),
-            change == "archives",
-            "{change}: {text}"
-        );
+        assert_eq!(output.status.success(), successful, "{change}: {text}");
         assert_eq!(
             fs::read(root.join("a.wasm")).unwrap(),
             fs::read(root.join("seed.wasm")).unwrap()
         );
         assert_eq!(
             root.join("reached").exists(),
-            change == "archives",
+            successful,
             "{change}: {text}"
         );
-        if change == "archives" {
+        if successful {
             assert_eq!(
                 fs::read(root.join("z.wasm")).unwrap(),
                 fs::read(root.join("seed.wasm")).unwrap()
             );
-            assert_cli_error(root, &["build", "--step", "check"], "Cannot fetch").await;
+            if change == "archives" {
+                assert_cli_error(root, &["build", "--step", "check"], "Cannot fetch").await;
+            }
         } else {
             let expected = match change {
-                "manifest" => "Package manifest input changed",
+                "manifest" | "tools" => "Package manifest input changed",
                 "lock" => "has no golem.lock entry",
                 "outputs" => "Package outputs are incomplete or changed",
                 _ => unreachable!(),
@@ -856,7 +883,17 @@ const deadline = setTimeout(() => { throw new Error('Timed out waiting for relea
         .open(root.join("golem-temp/operation.lock"))
         .unwrap();
     lock.lock().unwrap();
-    assert_cli_error(root, &["--help"], "operation lock").await;
+    let help = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        run_cli(root, &["--help"]),
+    )
+    .await
+    .expect("Reading manifests for help must not acquire the operation lock");
+    assert!(
+        help.status.success(),
+        "{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
     drop(lock);
     let mut children = Vec::new();
     for slot in ["first", "second"] {

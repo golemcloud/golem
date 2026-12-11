@@ -822,7 +822,7 @@ async fn application_sections_release_after_migration_build_failure_and_success(
     assert_released();
 
     std::fs::write(
-        root.join("repaired.cjs"),
+        root.join("build.cjs"),
         "require('node:fs').copyFileSync('seed.wasm', 'component.wasm');",
     )
     .unwrap();
@@ -830,8 +830,9 @@ async fn application_sections_release_after_migration_build_failure_and_success(
         &manifest,
         std::fs::read_to_string(&manifest)
             .unwrap()
-            .replace("build.cjs", "repaired.cjs")
-            .replace("manifestVersion: 2.0.0", "manifestVersion: 1.5.0"),
+            .replace("build.cjs", "not-in-the-loaded-snapshot.cjs")
+            .replace("app: scoped-lock", "app: edited-after-loading")
+            .replace("server: local", "server: cloud"),
     )
     .unwrap();
     let result = handler
@@ -840,6 +841,17 @@ async fn application_sections_release_after_migration_build_failure_and_success(
         .unwrap();
     assert!(result.components.is_empty());
     assert!(!history.exists());
+    {
+        let app = ctx.app_context_lock().await;
+        assert_eq!(
+            app.some_or_err()
+                .unwrap()
+                .application()
+                .application_name()
+                .0,
+            "scoped-lock"
+        );
+    }
     assert_released();
     for include_gzip in [false, true] {
         let result = handler
@@ -876,7 +888,7 @@ async fn application_sections_release_after_migration_build_failure_and_success(
 
 #[test]
 #[test_r::timeout("15s")]
-async fn adding_templates_waits_for_ownership_and_refreshes_the_application() {
+async fn adding_templates_waits_for_ownership() {
     use clap::Parser;
     use golem_cli::command::GolemCliCommand;
     use golem_cli::command_handler::Handlers;
@@ -891,13 +903,7 @@ async fn adding_templates_waits_for_ownership_and_refreshes_the_application() {
     let manifest = root.join("golem.yaml");
     let original =
         "manifestVersion: 2.0.0\napp: before-wait\nenvironments:\n  local:\n    server: local\n";
-    std::fs::write(
-        &manifest,
-        format!(
-            "{original}components:\n  invalid-component-name:\n    componentWasm: missing.wasm\n"
-        ),
-    )
-    .unwrap();
+    std::fs::write(&manifest, original).unwrap();
     let flags = GolemCliCommand::try_parse_from([
         "golem-cli",
         "--config-dir",
@@ -911,7 +917,6 @@ async fn adding_templates_waits_for_ownership_and_refreshes_the_application() {
     .unwrap()
     .global_flags;
     let ctx = Arc::new(Context::new(flags, None).await.unwrap());
-    assert!(ctx.app_context_lock().await.opt().is_err());
     std::fs::create_dir_all(root.join("golem-temp")).unwrap();
     let lock_path = root.join("golem-temp/operation.lock");
     let held = std::fs::File::create(&lock_path).unwrap();
@@ -930,16 +935,15 @@ async fn adding_templates_waits_for_ownership_and_refreshes_the_application() {
         _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
     }
     assert_eq!(snapshot(root), before);
-    std::fs::write(&manifest, original.replace("before-wait", "after-wait")).unwrap();
     drop(held);
     adding.await.unwrap();
 
     let updated: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-    assert_eq!(updated["app"].as_str(), Some("after-wait"));
+    assert_eq!(updated["app"].as_str(), Some("before-wait"));
     assert_eq!(
         updated["httpApi"]["deployments"]["local"][0]["subdomain"].as_str(),
-        Some("after-wait")
+        Some("before-wait")
     );
     assert!(updated["components"]["probe:added"].is_mapping());
     assert!(root.join("src/lib.rs").is_file());
@@ -1161,6 +1165,64 @@ async fn explicitly_selected_nested_template_targets_are_rejected_without_writes
 
 #[test]
 #[test_r::timeout("15s")]
+async fn manifest_loading_locks_only_pending_writes() {
+    use clap::Parser;
+    use golem_cli::command::GolemCliCommand;
+    use golem_cli::context::Context;
+    use golem_cli::model::app::Application;
+
+    let project = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let _working_directory = WorkingDirectoryGuard::acquire().await;
+    let root = project.path();
+    let manifest = root.join("golem.yaml");
+    std::fs::write(&manifest,
+        "manifestVersion: 2.0.0\napp: preparation-lock\nenvironments:\n  local: {server: local}\ncomponents:\n  app:main:\n    templates: rust\n"
+    ).unwrap();
+    let flags = GolemCliCommand::try_parse_from([
+        "golem-cli",
+        "--config-dir",
+        config.path().to_str().unwrap(),
+        "--app-manifest-path",
+        manifest.to_str().unwrap(),
+        "--yes",
+        "build",
+    ])
+    .unwrap()
+    .global_flags;
+    Context::new(flags.clone(), None).await.unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("golem-temp/operation.lock"))
+        .unwrap();
+    held.try_lock().unwrap();
+    let before = snapshot(root);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        Context::new(flags.clone(), None),
+    )
+    .await
+    .expect("Warm manifest loading must not acquire the operation lock")
+    .unwrap();
+    assert_eq!(snapshot(root), before);
+
+    std::fs::remove_dir_all(root.join(Application::on_demand_common_dir())).unwrap();
+    let before = snapshot(root);
+    let loading = Context::new(flags, None);
+    tokio::pin!(loading);
+    tokio::select! {
+        result = &mut loading => panic!("Common generation did not wait for ownership; success={}", result.is_ok()),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
+    }
+    assert_eq!(snapshot(root), before);
+    drop(held);
+    loading.await.unwrap();
+    assert!(root.join(Application::on_demand_common_dir()).is_dir());
+}
+
+#[test]
+#[test_r::timeout("15s")]
 async fn reload_rejects_a_changed_root_before_preparing_commons() {
     use clap::Parser;
     use golem_cli::command::GolemCliCommand;
@@ -1194,7 +1256,10 @@ async fn reload_rejects_a_changed_root_before_preparing_commons() {
         .unwrap()
         .global_flags;
         let ctx = Context::new(flags, None).await.unwrap();
+        std::fs::create_dir_all(project.path().join("golem-temp")).unwrap();
         let held = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(project.path().join("golem-temp/operation.lock"))

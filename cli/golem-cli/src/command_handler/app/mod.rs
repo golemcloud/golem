@@ -480,7 +480,6 @@ impl AppCommandHandler {
     pub async fn cmd_pack(&self, output: PathBuf) -> anyhow::Result<()> {
         let report = {
             let _operation = self.ctx.start_application_operation().await?;
-            self.ctx.reload_application().await?;
             self.prepare_packages().await?;
             let (report, bytes) = self.ctx.component_handler().pack_application().await?;
             crate::package::write_package(&output, &bytes)?;
@@ -492,7 +491,6 @@ impl AppCommandHandler {
     pub async fn cmd_publish(&self) -> anyhow::Result<()> {
         let (report, _) = {
             let _operation = self.ctx.start_application_operation().await?;
-            self.ctx.reload_application().await?;
             self.prepare_packages().await?;
             self.ctx.component_handler().pack_application().await?
         };
@@ -1171,18 +1169,6 @@ impl AppCommandHandler {
             .start_application_operation()
             .await
             .map_err(DeployError::BuildError)?;
-        self.ctx
-            .reload_application()
-            .await
-            .map_err(DeployError::BuildError)?;
-        if !config.skip_build {
-            self.must_select_components(vec![], &ApplicationComponentSelectMode::All)
-                .await
-                .map_err(DeployError::BuildError)?;
-            self.inspect_build_requirements(&build_config)
-                .await
-                .map_err(DeployError::BuildError)?;
-        }
 
         let environment = self
             .ctx
@@ -3980,9 +3966,7 @@ impl AppCommandHandler {
             || build_config.should_run_step(AppBuildStep::GenBridge);
         let _operation = if execute {
             self.inspect_build_requirements(build_config).await?;
-            let operation = self.ctx.start_application_operation().await?;
-            self.ctx.reload_application().await?;
-            operation
+            self.ctx.start_application_operation().await?
         } else {
             None
         };
@@ -4100,7 +4084,6 @@ impl AppCommandHandler {
                 true,
             )?;
         }
-        self.ctx.reload_application().await?;
         self.prepare_packages().await?;
         let app_ctx = self.ctx.app_context_lock().await;
         crate::app::build::preflight_build(&BuildContext::new(
@@ -4483,7 +4466,6 @@ impl AppCommandHandler {
         let _operation = self.ctx.start_application_operation().await?;
         self.ctx.initialize_for_clean().await;
         let result = async {
-            self.ctx.reload_application().await?;
             let any_component_requested = !component_names.is_empty();
 
             self.must_select_components(component_names, default_component_select_mode)
