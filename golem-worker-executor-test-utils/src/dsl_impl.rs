@@ -89,6 +89,18 @@ fn result_agent_id(
     Ok(OwnedAgentId::new(environment_id, &agent_id))
 }
 
+/// The failure of an oplog read, with its typed worker error for `downcast_ref`.
+fn oplog_read_failure(
+    context: &str,
+    error: golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError,
+) -> anyhow::Error {
+    let message = format!("{context}: {error:?}");
+    match WorkerExecutorError::try_from(error) {
+        Ok(error) => anyhow::Error::new(error).context(message),
+        Err(_) => anyhow!(message),
+    }
+}
+
 impl TestWorkerExecutor {
     /// Reads the page of `range` that starts at `cursor`: with `query`, a search page, else an
     /// oplog page. A response without a result gives `None`.
@@ -129,7 +141,7 @@ impl TestWorkerExecutor {
                         Ok(Some((page.entries, page.next)))
                     }
                     Some(get_oplog_response::Result::Failure(error)) => {
-                        Err(anyhow!("Failed to get oplog: {error:?}"))
+                        Err(oplog_read_failure("Failed to get oplog", error))
                     }
                     None => Ok(None),
                 }
@@ -156,7 +168,7 @@ impl TestWorkerExecutor {
                         Ok(Some((page.entries, page.next)))
                     }
                     Some(search_oplog_response::Result::Failure(error)) => {
-                        Err(anyhow!("Failed to search oplog: {error:?}"))
+                        Err(oplog_read_failure("Failed to search oplog", error))
                     }
                     None => Ok(None),
                 }
@@ -377,8 +389,9 @@ impl TestWorkerExecutor {
             match response.result {
                 Some(get_oplog_entry_response::Result::Chunk(chunk)) => encoded.extend(chunk),
                 Some(get_oplog_entry_response::Result::Failure(error)) => {
-                    return Err(anyhow!(
-                        "Failed to get oplog entry {oplog_index}: {error:?}"
+                    return Err(oplog_read_failure(
+                        &format!("Failed to get oplog entry {oplog_index}"),
+                        error,
                     ));
                 }
                 None => return Err(anyhow!("Empty oplog entry response")),
