@@ -744,6 +744,86 @@ describe('snapshot — typed state', () => {
     });
   });
 
+  it.each([999, 1000])(
+    'saves a PrincipalRef behind a lazy field next to %i lazy siblings with their own thunks',
+    async (count) => {
+      const owner = new PrincipalRef('https://example.test/', 'alice');
+      const shared = () => z.object({ v: z.string() });
+      const names = Array.from({ length: count }, (_, i) => `field${i}`);
+      const name = `LazySiblings${count}`;
+      defineAgent({
+        name,
+        id: { name: z.string() },
+        methods: {},
+        snapshotting: {
+          state: z.object({
+            holder: z.lazy(() => z.object({ owner: s.principalRef() })),
+            ...Object.fromEntries(names.map((field) => [field, z.lazy(() => shared())])),
+          }),
+        },
+      } as never).implement({
+        init: () => ({
+          holder: { owner },
+          ...Object.fromEntries(names.map((field) => [field, { v: field }])),
+        }),
+        methods: {},
+      } as never);
+      const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+      expect(jsonOf(snapshot.data).holder.owner).toEqual({
+        issuer: owner.issuer,
+        subject: owner.subject,
+      });
+    },
+  );
+
+  it.each([
+    [64, true],
+    [65, false],
+  ] as const)('finds a PrincipalRef behind %i nested lazy schemas: %s', async (levels, found) => {
+    const owner = new PrincipalRef('https://example.test/', 'alice');
+    let schema: z.ZodType = z.object({ owner: s.principalRef() });
+    let value: Record<string, unknown> = { owner };
+    for (let level = 0; level < levels; level++) {
+      const inner = schema;
+      schema = z.lazy(() => z.object({ next: inner }));
+      value = { next: value };
+    }
+    const state = value;
+    const name = `LazyDepth${levels}`;
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      methods: {},
+      snapshotting: { state: z.object({ root: schema }) },
+    } as never).implement({ init: () => ({ root: state }), methods: {} } as never);
+    expect(AgentTypeRegistry.getRegistrationError(name)).toBeUndefined();
+    const save = (await initiate(name)).saveSnapshot();
+    if (found) await expect(save).resolves.toBeDefined();
+    else await expect(save).rejects.toBeDefined();
+  });
+
+  it('finds a PrincipalRef behind a shared getter that the scan first meets deep', async () => {
+    const owner = new PrincipalRef('https://example.test/', 'alice');
+    const shared = () => z.object({ inner: z.lazy(() => z.object({ owner: s.principalRef() })) });
+    let deep: z.ZodType = z.lazy(shared);
+    for (let level = 0; level < 63; level++) {
+      const inner = deep;
+      deep = z.lazy(() => z.object({ next: inner }));
+    }
+    const name = 'LazySharedDeepFirst';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      methods: {},
+      snapshotting: { state: z.object({ near: z.lazy(shared), far: z.optional(deep) }) },
+    } as never).implement({ init: () => ({ near: { inner: { owner } } }), methods: {} } as never);
+    const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+    expect(jsonOf(snapshot.data).near.inner.owner).toEqual({
+      issuer: owner.issuer,
+      subject: owner.subject,
+    });
+  });
+
   it('refuses at registration a marker state that holds a capability', () => {
     for (const [label, field, kind] of [
       ['Secret', s.secret(z.string()), 'secret at state.held'],
