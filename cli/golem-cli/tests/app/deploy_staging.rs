@@ -16,9 +16,18 @@ use crate::Tracing;
 use crate::app::{Output, TestContext, cmd, flag};
 use golem_cli::{fs, versions};
 use indoc::formatdoc;
+use serde::Deserialize;
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(Tracing);
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeployPlanView {
+    #[serde(rename = "$type")]
+    kind: String,
+    deployment_version: Option<String>,
+}
 
 #[cfg(not(windows))]
 mod platform {
@@ -1272,8 +1281,6 @@ async fn deploy_rejects_an_existing_version_before_it_changes_the_staging_area()
 #[test]
 #[timeout("10 minutes")]
 async fn plan_reports_the_version_resolved_from_a_git_tag() {
-    use serde_json::Value;
-
     let mut ctx = TestContext::new();
     ctx.start_server().await;
     deploy_app_with_api_deployments(&mut ctx, false).await;
@@ -1298,12 +1305,12 @@ async fn plan_reports_the_version_resolved_from_a_git_tag() {
 
     let plan = ctx.cli([cmd::DEPLOY, "--plan", flag::FORMAT, "json"]).await;
     assert!(plan.success_or_dump());
-    let documents = plan.stdout_json::<Value>();
-    let plan = documents
-        .iter()
-        .find(|document| document["$type"] == "deploy.plan")
+    let plan = plan
+        .stdout_json::<DeployPlanView>()
+        .into_iter()
+        .find(|document| document.kind == "deploy.plan")
         .unwrap();
-    assert_eq!(plan["deploymentVersion"], "v2.0.0");
+    assert_eq!(plan.deployment_version.as_deref(), Some("v2.0.0"));
 }
 
 #[test]

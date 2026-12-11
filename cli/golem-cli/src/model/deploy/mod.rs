@@ -2171,7 +2171,6 @@ pub struct DeployPlanView<'a> {
     pub tool_publications: &'a ToolPublicationPlan,
     pub environment_setup: Option<&'a EnvironmentSetupPlan>,
     pub upload_sizes: &'a UploadSizes,
-    /// The version that the manifest's version source resolves to, if the manifest has one.
     pub deployment_version: Option<&'a str>,
 }
 
