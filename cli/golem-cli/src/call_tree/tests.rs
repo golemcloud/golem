@@ -1444,3 +1444,69 @@ async fn an_awaited_call_whose_result_was_denied_shows_the_callee() {
         )]
     );
 }
+
+/// The `End` of a trigger records the callee's invocation ID, which the callee derived from the
+/// call's request key and its fingerprint at the call. Billing was deleted and created again
+/// after the call, so its current fingerprint derives another ID, and the walk cannot tell
+/// whether the recorded invocation started. Receipt is the same incarnation, and its invocation
+/// is still pending.
+#[test]
+async fn a_trigger_callee_created_again_after_the_call_is_partial() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let receipt = agent(3);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started(invocation, "run");
+    let recreated = oplog.agent_call(
+        GolemRpcWasmRpcTrigger::FQFN,
+        Owner::Anchor(started),
+        billing,
+        "charge",
+        0x20,
+    );
+    let earlier_incarnation =
+        request_key(0x20).finalize(billing, AgentFingerprint(Uuid::from_u128(0x9999)), "charge");
+    oplog.trigger_end(recreated, Ok(earlier_incarnation.clone()));
+    let pending = oplog.agent_call(
+        GolemRpcWasmRpcTrigger::FQFN,
+        Owner::Anchor(started),
+        receipt,
+        "send",
+        0x21,
+    );
+    oplog.trigger_end(pending, Ok(awaited_id(receipt, "send", 0x21)));
+    oplog.settled(invocation);
+    let server = FakeServer::new([
+        (root_agent, oplog),
+        (billing, Oplog::new(billing)),
+        (receipt, Oplog::new(receipt)),
+    ]);
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    assert_eq!(
+        tree.root
+            .children
+            .iter()
+            .map(|child| (child.agent_id, child.invocation_id.clone(), child.state))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                billing,
+                Some(earlier_incarnation.to_string()),
+                CallTreeNodeState::Partial
+            ),
+            (
+                receipt,
+                Some(awaited_id(receipt, "send", 0x21).to_string()),
+                CallTreeNodeState::NotStarted
+            ),
+        ]
+    );
+}

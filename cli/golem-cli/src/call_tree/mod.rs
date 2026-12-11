@@ -92,8 +92,10 @@ pub enum CallTreeNodeState {
     /// The scan budget of the server ran out before the walk found the invocation or read all
     /// of its calls, or before it read whether the callee accepted a trigger or a schedule; the
     /// walk needed an entry larger than its entry limit; the walk did not find the start of the
-    /// invocation, and entries of the agent's history expired; or the oplog of an awaited callee
-    /// has no start of the invocation that the walk derives for the call.
+    /// invocation, and entries of the agent's history expired; the oplog of an awaited callee
+    /// has no start of the invocation that the walk derives for the call; or the oplog of the
+    /// callee of a trigger or a schedule has no start of the recorded invocation, and the callee
+    /// was created again after the call.
     Partial,
     /// The reader may not read the oplog of the node's agent, or the agent does not exist.
     Opaque,
@@ -124,6 +126,8 @@ pub struct CallTreeWalk<'a, C: WorkerClient> {
 enum Target {
     Invocation(OwnedInvocationId),
     Awaited(AgentCall),
+    /// A trigger or a schedule whose `End` records the callee's invocation ID.
+    Accepted(OwnedInvocationId, AgentCall),
     /// A trigger or a schedule whose `End` records that the callee did not accept the call, or a
     /// call whose `Start` records that the host denied it before it ran.
     Unaccepted,
@@ -228,12 +232,20 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             agent_id,
             fingerprint: fingerprint.0,
         };
-        // The walk derives the ID of an awaited callee from the callee's current fingerprint. A
-        // callee that was deleted and created again after the call has another fingerprint, so
-        // the node shows the derived ID only when the callee's oplog has its start.
-        let (invocation_id, derived) = match &slots[index].target {
-            Target::Invocation(invocation_id) => (invocation_id.clone(), false),
-            Target::Awaited(call) => (call.awaited_invocation_id(fingerprint), true),
+        // The callee of an agent call derives its invocation ID from the call's request key and
+        // its fingerprint at the call. A callee that was deleted and created again after the call
+        // has another fingerprint. So the node of an awaited call shows the ID derived from the
+        // current fingerprint only when the callee's oplog has its start, and the node of a
+        // trigger or a schedule is `not-started` only when its recorded ID derives from the
+        // current fingerprint.
+        let (invocation_id, derived, earlier_incarnation) = match &slots[index].target {
+            Target::Invocation(invocation_id) => (invocation_id.clone(), false, false),
+            Target::Awaited(call) => (call.awaited_invocation_id(fingerprint), true, false),
+            Target::Accepted(invocation_id, call) => (
+                invocation_id.clone(),
+                false,
+                call.awaited_invocation_id(fingerprint) != *invocation_id,
+            ),
             Target::Unaccepted | Target::Unresolved | Target::Tool => {
                 unreachable!("not read in a step")
             }
@@ -293,7 +305,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             }
         }
         let Some((start_index, operation)) = started else {
-            if derived || unread || search.next.is_some() {
+            if derived || earlier_incarnation || unread || search.next.is_some() {
                 return Ok(Ok(CallTreeNodeState::Partial));
             }
             return Ok(
@@ -466,7 +478,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                             })? {
                                 Some(accepted) => {
                                     slots[child].node.invocation_id = Some(accepted.to_string());
-                                    slots[child].target = Target::Invocation(accepted);
+                                    slots[child].target = Target::Accepted(accepted, call);
                                 }
                                 None => slots[child].target = Target::Unaccepted,
                             }
