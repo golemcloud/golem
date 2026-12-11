@@ -1421,11 +1421,15 @@ const scenarios = {
       )
     }),
 
+  // Golem: starts a workflow whose two fibers await one deferred. The harness waits until the
+  // control agent took both `awaitDeferred` calls, then runs `concurrent-await-finish`.
+  "concurrent-await-start": (id: string) =>
+    ConcurrentAwaitWorkflow.execute({ id }, { discard: true }),
+
   // Golem: concurrent awaits of one deferred all wake when it completes after both wait.
-  "concurrent-await": (id: string) =>
+  "concurrent-await-finish": (id: string) =>
     Effect.gen(function* () {
-      const executionId = yield* ConcurrentAwaitWorkflow.execute({ id }, { discard: true })
-      yield* Effect.sleep("3 seconds")
+      const executionId = yield* ConcurrentAwaitWorkflow.executionId({ id })
       yield* succeedGate(SharedGate, ConcurrentAwaitWorkflow, executionId, "go")
       yield* expectComplete(
         yield* pollUntil(ConcurrentAwaitWorkflow, executionId, "Complete", 30),
@@ -1565,7 +1569,9 @@ defineAgent({
   init: () => Effect.void,
   methods: () => ({
     scenarios: () =>
-      Effect.succeed(Object.keys(scenarios).filter((name) => !name.startsWith("fan-out-"))),
+      Effect.succeed(
+        Object.keys(scenarios).filter((name) => !/^(fan-out|concurrent-await)-/.test(name)),
+      ),
     run: ({ scenario, id }) => {
       const body = (scenarios as Record<string, (typeof scenarios)[keyof typeof scenarios]>)[
         scenario

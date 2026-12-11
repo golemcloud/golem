@@ -44,6 +44,54 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
     concurrency: 6,
   })
 
+  const oplogEntries = (agent: string) =>
+    Effect.map(liftCliError(cli.run(["--local", "-F", "json", "agent", "oplog", agent])), (oplog) =>
+      oplog.stdout
+        .split("\n")
+        .filter((line) => line.trim().startsWith("{"))
+        .map(
+          (line) =>
+            (
+              JSON.parse(line) as {
+                readonly entry?: { readonly type?: string; readonly methodName?: string | null }
+              }
+            ).entry,
+        ),
+    )
+
+  // Two concurrent awaits of one deferred. The deferred completes only after the control agent
+  // finished both `awaitDeferred` calls, so both waiters are registered.
+  const awaitId = `concurrent-await-${session.stamp}`
+  const awaitStart = yield* runScenario("concurrent-await-start", awaitId)
+  const awaitExecution = /^ok:([0-9a-f]{32})$/.exec(awaitStart.answer)?.[1]
+  if (awaitExecution === undefined)
+    results.push({
+      scenario: "concurrent-await",
+      answer: `fail: concurrent-await-start: ${awaitStart.answer}`,
+    })
+  else {
+    const control = `ConfConcurrentAwaitWorkflowControl(${JSON.stringify(awaitExecution)})`
+    let registered = 0
+    for (let i = 0; i < 60 && registered < 2; i++) {
+      if (i > 0) yield* Effect.sleep("1 second")
+      registered = (yield* oplogEntries(control)).filter(
+        (entry) =>
+          entry?.type === "AgentInvocationFinished" && entry.methodName === "awaitDeferred",
+      ).length
+    }
+    results.push(
+      registered === 2
+        ? {
+            ...(yield* runScenario("concurrent-await-finish", awaitId)),
+            scenario: "concurrent-await",
+          }
+        : {
+            scenario: "concurrent-await",
+            answer: `fail: expected 2 awaitDeferred calls before the completion, got ${registered}`,
+          },
+    )
+  }
+
   // Concurrent activities across a crash of the runner.
   const fanOutId = `fan-out-${session.stamp}`
   const fanOut = yield* runScenario("fan-out-start", fanOutId)
@@ -55,11 +103,7 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
     yield* liftCliError(cli.run(["--local", "agent", "simulate-crash", runner]))
     // Golem restarts a crashed agent only when an invocation runs; it ignores a crash of an idle
     // agent. The activities wait for `release`, so the `run` invocation must still run here.
-    const oplog = yield* liftCliError(cli.run(["--local", "-F", "json", "agent", "oplog", runner]))
-    const entries = oplog.stdout
-      .split("\n")
-      .filter((line) => line.trim().startsWith("{"))
-      .map((line) => (JSON.parse(line) as { readonly entry?: { readonly type?: string } }).entry)
+    const entries = yield* oplogEntries(runner)
     const count = (type: string) => entries.filter((entry) => entry?.type === type).length
     const running = count("AgentInvocationStarted") - count("AgentInvocationFinished")
     const release = yield* runScenario("fan-out-release", fanOutId)
