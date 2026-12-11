@@ -6649,9 +6649,15 @@ async fn a_guest_oplog_batch_needs_the_grant_for_a_divergence_index_outside_it(
 /// The attribution of an entry in a guest oplog batch reads the `Start` entries that own the
 /// entry. When an owner lies outside the batch, the batch also needs the grant for it: without the
 /// grant the batch is refused and the owner is not read, and with it the batch reads the owner and
-/// attributes the entry. The target holds log entries at 100, which the first search batch (1 to
-/// 100) holds, and at 250, which a `get-oplog` batch from 201 holds; both are owned by the custom
-/// `Start` at 150, which the agent itself executed.
+/// attributes the entry. The target holds a log entry at 250, which a `get-oplog` batch from 201
+/// holds, owned by the custom `Start` at 150, which the agent itself executed.
+///
+/// A guest search has no case here. It starts at index 1 and reads its batches one after the
+/// other, and each batch needs the grant for its whole window. With a grant that does not change,
+/// an owner before a later batch lies in an earlier batch, which the grant already covered, so the
+/// check of the search can refuse an owner only when the grant gets narrower between two batches.
+/// The unit test `entity_attribution_is_nested_page_independent_and_order_preserving` covers the
+/// check of the search.
 #[test]
 #[timeout("2m")]
 #[tracing::instrument]
@@ -6696,11 +6702,11 @@ async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
             },
             _ => OplogEntry::Log {
                 timestamp: golem_common::model::Timestamp::now_utc(),
-                parent_start_index: matches!(index, 100 | 250).then_some(owner_index),
+                parent_start_index: (index == 250).then_some(owner_index),
                 level: LogLevel::Stderr,
                 context: String::new(),
                 message: match index {
-                    100 | 250 => "owned-entry",
+                    250 => "owned-entry",
                     _ => "filler",
                 }
                 .to_string(),
@@ -6752,18 +6758,6 @@ async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
             .await?;
 
         let reads = executor.oplog_service_reads(&target.agent_id()).len();
-        let search = executor
-            .invoke_and_await_typed::<Result<Option<Vec<(u64, Vec<u64>)>>, String>>(
-                &reader,
-                &reader_agent,
-                "search_oplog_attributions",
-                data_value!(target.agent_id(), "owned-entry"),
-            )
-            .await?;
-        let search_read_the_owner =
-            executor.oplog_service_reads(&target.agent_id())[reads..].contains(&(owner_index, 1));
-
-        let reads = executor.oplog_service_reads(&target.agent_id()).len();
         let batch = executor
             .invoke_and_await_typed::<Result<Option<u64>, String>>(
                 &reader,
@@ -6774,13 +6768,7 @@ async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
             .await?;
         let batch_read_the_owner =
             executor.oplog_service_reads(&target.agent_id())[reads..].contains(&(owner_index, 1));
-        results.push((
-            name,
-            search,
-            search_read_the_owner,
-            batch,
-            batch_read_the_owner,
-        ));
+        results.push((name, batch, batch_read_the_owner));
     }
 
     let denied = "OplogReadError::PermissionDenied".to_string();
@@ -6788,20 +6776,8 @@ async fn a_guest_oplog_batch_needs_the_grant_for_an_owner_start_outside_it(
     assert_eq!(
         results,
         vec![
-            (
-                "owner-ungranted",
-                Err(denied.clone()),
-                false,
-                Err(denied),
-                false
-            ),
-            (
-                "owner-granted",
-                Ok(Some(vec![(100, vec![])])),
-                true,
-                Ok(Some((last - 200).min(100))),
-                true
-            ),
+            ("owner-ungranted", Err(denied), false),
+            ("owner-granted", Ok(Some((last - 200).min(100))), true),
         ]
     );
     Ok(())
