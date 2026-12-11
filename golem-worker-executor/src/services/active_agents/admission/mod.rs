@@ -50,6 +50,9 @@
 //!
 //! When headroom is short the controller evicts already-resident idle-then-warm
 //! work; if it still cannot make room it rejects rather than over-committing.
+//! The measured RSS shows memory freed by an eviction only after a delay, so
+//! after an eviction that reclaimed memory the controller re-checks headroom for
+//! a short bounded window before it rejects.
 //!
 //! The controller is decoupled from `Worker`/wasmtime via the [`EvictionSource`]
 //! trait so its decision logic can be exercised in isolation with synthetic
@@ -59,6 +62,14 @@ use super::memory_probe::{MemoryProbe, MemorySnapshot};
 use async_trait::async_trait;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// How long admission keeps re-checking headroom after an eviction that
+/// reclaimed memory, while the measured RSS catches up with the eviction.
+const POST_EVICTION_OBSERVATION_WINDOW: Duration = Duration::from_millis(150);
+
+/// How often admission re-checks headroom within the post-eviction window.
+const POST_EVICTION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Why an eviction candidate is worth evicting, in priority order. Lower
 /// variants are evicted first.
@@ -236,8 +247,12 @@ impl AdmissionController {
     /// Eviction is attempted idle-first, then warm, and only up to the shortfall
     /// (never evicts when headroom already suffices). After eviction the
     /// headroom is re-measured against ground truth; the request is admitted only
-    /// if the real headroom now covers it, otherwise it is rejected. On admit the
-    /// request is added to the in-flight reservation.
+    /// if the real headroom now covers it. When eviction reclaimed memory but the
+    /// re-measured headroom is still short, the reservation is re-checked every
+    /// [`POST_EVICTION_POLL_INTERVAL`] until [`POST_EVICTION_OBSERVATION_WINDOW`]
+    /// after the eviction, because the measured RSS shows the freed memory only
+    /// after a delay; the request is rejected if the window ends without room.
+    /// On admit the request is added to the in-flight reservation.
     async fn try_admit(
         &self,
         request_bytes: u64,
@@ -254,12 +269,14 @@ impl AdmissionController {
         // Reclaim resident, idle-then-warm work up to the shortfall.
         let shortfall = request_bytes.saturating_sub(headroom);
         let mut remaining = shortfall;
+        let mut reclaimed = false;
 
         for priority in [EvictionPriority::Idle, EvictionPriority::Warm] {
             if remaining == 0 {
                 break;
             }
             let freed = source.evict_at_most(priority, remaining).await;
+            reclaimed |= freed > 0;
             remaining = remaining.saturating_sub(freed);
         }
 
@@ -268,9 +285,31 @@ impl AdmissionController {
         // in either direction while we were evicting. The check-and-reserve is
         // atomic so a concurrent admission cannot slip in between.
         if self.try_reserve(request_bytes).is_ok() {
-            AdmissionDecision::Admit
-        } else {
-            AdmissionDecision::Reject
+            return AdmissionDecision::Admit;
+        }
+        if !reclaimed {
+            return AdmissionDecision::Reject;
+        }
+
+        // Memory freed by eviction reaches the measured RSS only after a delay:
+        // the probe serves a cached reading, and the process RSS itself drops
+        // some time after the evicted worker stops. Instead of rejecting on a
+        // reading taken before the eviction is visible, keep re-checking the
+        // atomic reservation for a bounded window. The deadline is fixed once,
+        // here, and the window never evicts again; persistent pressure still
+        // rejects at the deadline. A successful check returns without another
+        // await, so a cancelled waiter never holds a reservation.
+        let mut next_poll = tokio::time::Instant::now();
+        let deadline = next_poll + POST_EVICTION_OBSERVATION_WINDOW;
+        loop {
+            next_poll = (next_poll + POST_EVICTION_POLL_INTERVAL).min(deadline);
+            tokio::time::sleep_until(next_poll).await;
+            if self.try_reserve(request_bytes).is_ok() {
+                return AdmissionDecision::Admit;
+            }
+            if next_poll >= deadline {
+                return AdmissionDecision::Reject;
+            }
         }
     }
 

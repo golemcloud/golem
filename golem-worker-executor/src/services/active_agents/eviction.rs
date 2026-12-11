@@ -162,13 +162,15 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         (grant, charge)
     }
 
-    /// Non-blocking memory admission for a growing worker. A single gate attempt:
-    /// returns the additional [`MemoryGrant`] when the grow is admitted, or `None`
-    /// when real headroom is insufficient even after eviction (the caller turns
-    /// `None` into a retriable out-of-memory trap). The returned grant should be
-    /// merged into the worker's existing grant so its whole reservation is
-    /// released together on unload. With measured admission disabled the grow is
-    /// always admitted with an inert grant.
+    /// Memory admission for a growing worker. A single gate attempt without the
+    /// backoff loop of [`Self::acquire_memory`]: returns the additional
+    /// [`MemoryGrant`] when the grow is admitted, or `None` when real headroom is
+    /// insufficient even after eviction (the caller turns `None` into a retriable
+    /// out-of-memory trap). When the attempt evicts memory, it can await the
+    /// gate's short post-eviction observation window before it returns. The
+    /// returned grant should be merged into the worker's existing grant so its
+    /// whole reservation is released together on unload. With measured admission
+    /// disabled the grow is always admitted with an inert grant.
     pub(crate) async fn try_acquire(&self, memory: u64) -> Option<MemoryGrant> {
         let Some(admission) = &self.admission else {
             return Some(MemoryGrant::inert(memory));

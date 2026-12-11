@@ -36,6 +36,7 @@ use super::*;
 use crate::services::active_agents::memory_probe::{MemoryProbe, MemorySnapshot};
 use proptest::prelude::*;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use test_r::test;
 
 test_r::enable!();
@@ -216,6 +217,17 @@ fn eviction_source(
     controller: Arc<AdmissionController>,
 ) -> FakeEvictionSource {
     FakeEvictionSource { state, controller }
+}
+
+/// A runtime for driving admission in tests. Admission can wait for the
+/// post-eviction observation window, so the runtime needs a timer; the paused
+/// clock lets the window elapse instantly and deterministically.
+fn paused_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
 }
 
 /// Apply one admission attempt against the model, mutating `usage` on admit.
@@ -477,6 +489,260 @@ async fn rejects_when_nothing_can_be_freed() {
     assert_eq!(state.lock().unwrap().usage(), 950);
 }
 
+// ── Post-eviction observation window ─────────────────────────────────────────
+//
+// In production an evicted worker's grant is released as soon as it stops, but
+// the measured RSS drops only some time later: the probe serves a cached reading
+// and the process RSS itself lags the stop. These tests model that lag on the
+// paused Tokio clock and drive admission through `admit`.
+
+/// Measured memory whose releases leave the reported RSS only at a given time.
+#[derive(Debug)]
+struct LaggingMemory {
+    limit: u64,
+    rss: u64,
+    /// Bytes that leave the reported RSS once the clock reaches the instant.
+    releases: Vec<(tokio::time::Instant, u64)>,
+}
+
+#[derive(Debug, Clone)]
+struct LaggingProbe {
+    memory: Arc<Mutex<LaggingMemory>>,
+}
+
+impl MemoryProbe for LaggingProbe {
+    fn snapshot(&self) -> MemorySnapshot {
+        let memory = self.memory.lock().unwrap();
+        let now = tokio::time::Instant::now();
+        let released: u64 = memory
+            .releases
+            .iter()
+            .filter(|(visible_at, _)| *visible_at <= now)
+            .map(|(_, bytes)| bytes)
+            .sum();
+        MemorySnapshot {
+            limit_bytes: memory.limit,
+            current_bytes: memory.rss - released,
+        }
+    }
+}
+
+/// Evicts at most one idle victim per call. Its grant is released at once, and
+/// its bytes leave the reported RSS `lag` later.
+struct LaggingEvictionSource {
+    memory: Arc<Mutex<LaggingMemory>>,
+    controller: Arc<AdmissionController>,
+    victims: Mutex<Vec<(u64, Duration)>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl EvictionSource for LaggingEvictionSource {
+    async fn evict_at_most(&self, priority: EvictionPriority, _needed_bytes: u64) -> u64 {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if priority != EvictionPriority::Idle {
+            return 0;
+        }
+        let Some((bytes, lag)) = self.victims.lock().unwrap().pop() else {
+            return 0;
+        };
+        self.controller.release(bytes);
+        release_rss_after(&self.memory, bytes, lag);
+        bytes
+    }
+}
+
+impl LaggingEvictionSource {
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+fn release_rss_after(memory: &Arc<Mutex<LaggingMemory>>, bytes: u64, lag: Duration) {
+    memory
+        .lock()
+        .unwrap()
+        .releases
+        .push((tokio::time::Instant::now() + lag, bytes));
+}
+
+/// A gate at `limit` whose memory is fully resident and fully granted, and an
+/// eviction source holding `victims` (size, RSS lag) out of that memory.
+fn lagging_gate(
+    limit: u64,
+    victims: Vec<(u64, Duration)>,
+) -> (
+    Arc<Mutex<LaggingMemory>>,
+    Arc<AdmissionController>,
+    LaggingEvictionSource,
+) {
+    let memory = Arc::new(Mutex::new(LaggingMemory {
+        limit,
+        rss: limit,
+        releases: Vec::new(),
+    }));
+    let controller = Arc::new(AdmissionController::new(
+        Box::new(LaggingProbe {
+            memory: memory.clone(),
+        }),
+        AdmissionPolicy { usable_ratio: 1.0 },
+    ));
+    controller.reserve(limit);
+    let source = LaggingEvictionSource {
+        memory: memory.clone(),
+        controller: controller.clone(),
+        victims: Mutex::new(victims),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    (memory, controller, source)
+}
+
+/// Admits `request` against a full gate whose one victim covers the request and
+/// leaves the reported RSS after `lag`. Returns whether it was admitted, when
+/// admission returned, and the eviction calls it made.
+fn admit_after_rss_lag(request: u64, lag: Duration) -> (bool, Duration, usize) {
+    paused_runtime().block_on(async {
+        let (_memory, controller, source) = lagging_gate(1000, vec![(request, lag)]);
+        let started = tokio::time::Instant::now();
+        let grant = controller.admit(request, &source).await;
+        let elapsed = started.elapsed();
+        let admitted = grant.is_some();
+        if admitted {
+            assert_eq!(controller.headroom_bytes(), 0);
+            drop(grant);
+            assert_eq!(
+                controller.headroom_bytes(),
+                request,
+                "dropping the grant must return its reservation"
+            );
+        } else {
+            assert_eq!(controller.headroom_bytes(), 0);
+        }
+        (admitted, elapsed, source.calls())
+    })
+}
+
+#[test]
+fn admits_when_evicted_memory_leaves_rss_within_the_window() {
+    assert_eq!(
+        admit_after_rss_lag(300, Duration::from_millis(35)),
+        (true, Duration::from_millis(40), 1),
+        "admitted at the first poll after the RSS drop"
+    );
+    assert_eq!(
+        admit_after_rss_lag(300, Duration::from_millis(100)),
+        (true, Duration::from_millis(100), 1)
+    );
+}
+
+#[test]
+fn admits_when_evicted_memory_leaves_rss_at_the_deadline() {
+    assert_eq!(
+        admit_after_rss_lag(300, Duration::from_millis(150)),
+        (true, Duration::from_millis(150), 1),
+        "the window ends with a final check at its deadline"
+    );
+}
+
+#[test]
+fn rejects_when_evicted_memory_leaves_rss_after_the_deadline() {
+    assert_eq!(
+        admit_after_rss_lag(300, Duration::from_millis(151)),
+        (false, Duration::from_millis(150), 1)
+    );
+}
+
+#[test]
+fn rejects_at_the_deadline_without_evicting_again_under_persistent_pressure() {
+    assert_eq!(
+        admit_after_rss_lag(300, Duration::from_secs(3600)),
+        (false, Duration::from_millis(150), 1),
+        "the window must not evict again or outlast its deadline"
+    );
+}
+
+/// Eviction reclaims less than the shortfall, and another worker unloads at the
+/// same time. Partial reclamation still opens the window, so the request is
+/// admitted once both releases reach the reported RSS. With nothing reclaimed,
+/// the same room must not delay the rejection.
+#[test]
+fn partial_reclamation_waits_but_no_reclamation_rejects_at_once() {
+    let run = |victims: Vec<(u64, Duration)>| {
+        paused_runtime().block_on(async {
+            let (memory, controller, source) = lagging_gate(1000, victims);
+            controller.release(100);
+            release_rss_after(&memory, 100, Duration::from_millis(60));
+            let started = tokio::time::Instant::now();
+            let grant = controller.admit(200, &source).await;
+            (grant.is_some(), started.elapsed(), source.calls())
+        })
+    };
+
+    assert_eq!(
+        run(vec![(100, Duration::from_millis(30))]),
+        (true, Duration::from_millis(60), 2),
+        "partial reclamation must wait for the reported RSS"
+    );
+    assert_eq!(
+        run(Vec::new()),
+        (false, Duration::ZERO, 2),
+        "no reclamation must reject without waiting"
+    );
+}
+
+/// Two starts each reclaim half of what they need, and together the releases
+/// make room for exactly one of them. One is admitted when the RSS drops; the
+/// other keeps polling against the granted total and rejects at its deadline.
+#[test]
+fn concurrent_waiters_share_room_for_one_grant() {
+    paused_runtime().block_on(async {
+        let lag = Duration::from_millis(35);
+        let (_memory, controller, source) = lagging_gate(1000, vec![(150, lag), (150, lag)]);
+        let (controller, source) = (&controller, &source);
+        let started = tokio::time::Instant::now();
+        let waiter = || async move {
+            let grant = controller.admit(300, source).await;
+            (grant, started.elapsed())
+        };
+
+        let ((first, first_at), (second, second_at)) = tokio::join!(waiter(), waiter());
+
+        let mut outcomes = [(first.is_some(), first_at), (second.is_some(), second_at)];
+        outcomes.sort();
+        assert_eq!(
+            outcomes,
+            [
+                (false, Duration::from_millis(150)),
+                (true, Duration::from_millis(40)),
+            ]
+        );
+        assert_eq!(controller.headroom_bytes(), 0);
+        drop((first, second));
+        assert_eq!(controller.headroom_bytes(), 300);
+    });
+}
+
+/// A start cancelled while it waits in the window holds no reservation: the room
+/// that appears later stays fully admissible.
+#[test]
+fn cancelled_waiter_does_not_leak_a_reservation() {
+    paused_runtime().block_on(async {
+        let (_memory, controller, source) =
+            lagging_gate(1000, vec![(300, Duration::from_millis(40))]);
+
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(25), controller.admit(300, &source)).await;
+        assert!(cancelled.is_err(), "the waiter must still be in the window");
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(controller.headroom_bytes(), 300);
+        let grant = controller.admit(300, &source).await;
+        assert!(grant.is_some());
+        assert_eq!(source.calls(), 1, "the retry must fit without evicting");
+    });
+}
+
 // ── Property tests ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -546,7 +812,7 @@ proptest! {
         (limit, residents) in arb_fitting_state(500..5000, 20),
         ops in arb_ops(),
     ) {
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rt = paused_runtime();
         rt.block_on(async move {
             let state = Arc::new(Mutex::new(EnvState {
                 limit,
@@ -616,7 +882,7 @@ proptest! {
         (limit, residents) in arb_fitting_state(500..3000, 25),
         ops in prop::collection::vec((1u64..1500).prop_map(Op::Admit), 1..20),
     ) {
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rt = paused_runtime();
         rt.block_on(async move {
             let state = Arc::new(Mutex::new(EnvState {
                 limit,
@@ -683,7 +949,7 @@ proptest! {
         (limit, residents) in arb_fitting_state(500..5000, 20),
         schedule in arb_staggered_schedule(),
     ) {
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rt = paused_runtime();
         rt.block_on(async move {
             let state = Arc::new(Mutex::new(EnvState {
                 limit,
