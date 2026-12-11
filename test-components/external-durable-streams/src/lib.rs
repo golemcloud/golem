@@ -1,9 +1,12 @@
 use golem_rust::agentic::{AgentStream, Config, Secret};
 use golem_rust::durable_streams::{
-    Checkpoint, DurableStreamWriter, ExternalDurableStream, ReadOptions, RetryOptions, Transport,
-    WriteOptions,
+    Checkpoint, DurableStreamWriter, ErrorKind, ExternalDurableStream, ReadOptions, RetryOptions,
+    Transport, WriteOptions,
 };
-use golem_rust::{ConfigSchema, agent_definition, agent_implementation};
+use golem_rust::{
+    ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, WireSchema, agent_definition,
+    agent_implementation,
+};
 use serde_json::value::RawValue;
 use std::sync::Arc;
 
@@ -25,7 +28,11 @@ pub trait ExternalDurableStreams {
         limit: u32,
         delay_ms: u64,
     ) -> Result<Vec<String>, String>;
-    async fn consume_json_once(&self, url: String, timeout_ms: u64) -> Result<Vec<String>, String>;
+    async fn consume_json_once(
+        &self,
+        url: String,
+        timeout_ms: u64,
+    ) -> Result<Vec<String>, ReadFailure>;
     async fn consume_bytes(
         &self,
         url: String,
@@ -77,6 +84,13 @@ pub trait ExternalDurableStreams {
         producer_id: String,
         cancel_after_ms: u64,
     ) -> Result<Vec<Option<String>>, String>;
+}
+
+/// The outcome class of a failed read, kept typed so a caller can match the timeout.
+#[derive(Debug, Clone, IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub enum ReadFailure {
+    Timeout,
+    Other { details: String },
 }
 
 struct ExternalDurableStreamsImpl;
@@ -229,16 +243,36 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
         consume_json(url, options(offset, transport)?, limit, delay_ms).await
     }
 
-    async fn consume_json_once(&self, url: String, timeout_ms: u64) -> Result<Vec<String>, String> {
+    async fn consume_json_once(
+        &self,
+        url: String,
+        timeout_ms: u64,
+    ) -> Result<Vec<String>, ReadFailure> {
         let options = ReadOptions {
             timeout_ms,
             retry: RetryOptions {
                 max_retries: 0,
                 ..RetryOptions::default()
             },
-            ..options("-1".into(), "catch-up".into())?
+            ..options("-1".into(), "catch-up".into())
+                .map_err(|details| ReadFailure::Other { details })?
         };
-        consume_json(url, options, u32::MAX, 0).await
+        let mut stream = ExternalDurableStream::<Box<RawValue>>::json(url, options);
+        let mut values = Vec::new();
+        loop {
+            match stream.next().await {
+                Ok(Some(value)) => values.push(value.get().to_string()),
+                Ok(None) => return Ok(values),
+                Err(error) if matches!(error.kind, ErrorKind::Timeout) => {
+                    return Err(ReadFailure::Timeout);
+                }
+                Err(error) => {
+                    return Err(ReadFailure::Other {
+                        details: error.to_string(),
+                    });
+                }
+            }
+        }
     }
 
     async fn consume_bytes(

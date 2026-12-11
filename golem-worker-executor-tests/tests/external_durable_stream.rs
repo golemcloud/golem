@@ -28,7 +28,7 @@ use golem_common::model::oplog::payload::{
 };
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::model::{AgentStatus, IdempotencyKey, OwnedAgentId};
-use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
+use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue};
 use golem_common::{agent_id, data_value};
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::TestDsl;
@@ -917,6 +917,17 @@ async fn concurrent_appends_keep_identity_in_both_completion_orders(
     Ok(())
 }
 
+/// Bounds the wait for an idle victim to settle and for admission to evict it. It bounds a
+/// failure; it does not order the steps.
+const EVICTION_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The failure class `consume_json_once` returns.
+#[derive(Debug, PartialEq, FromSchema)]
+enum ReadFailure {
+    Timeout,
+    Other { details: String },
+}
+
 /// Memory usage that admission reads, controlled by the test. Under pressure the probe reports
 /// the whole limit. After `release_after`, it reports no usage once the delay passes, as a
 /// process RSS shows freed memory only some time after an evicted worker stops.
@@ -977,7 +988,7 @@ async fn idle_victim(
         )
         .await?;
     executor
-        .wait_for_status(&id, AgentStatus::Idle, Duration::from_secs(10))
+        .wait_for_status(&id, AgentStatus::Idle, EVICTION_SETTLE_TIMEOUT)
         .await?;
     let owned = OwnedAgentId::new(component.environment_id, &id);
     assert!(executor.worker_is_loaded(&owned).await);
@@ -994,17 +1005,16 @@ async fn read_under_pressure(
     victim: &OwnedAgentId,
     url: &str,
     timeout_ms: u64,
-) -> anyhow::Result<Result<Vec<String>, String>> {
+) -> anyhow::Result<Result<Vec<String>, ReadFailure>> {
     usage.press();
     let observe_eviction = async {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while executor.worker_is_loaded(victim).await {
-            assert!(
-                Instant::now() < deadline,
-                "admission did not evict the idle victim"
-            );
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        tokio::time::timeout(EVICTION_SETTLE_TIMEOUT, async {
+            while executor.worker_is_loaded(victim).await {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("admission did not evict the idle victim");
         usage.release_after(Duration::from_millis(100));
     };
     let read = async {
@@ -1016,7 +1026,7 @@ async fn read_under_pressure(
                 data_value!(url.to_string(), timeout_ms),
             )
             .await?
-            .into_typed::<Result<Vec<String>, String>>()
+            .into_typed::<Result<Vec<String>, ReadFailure>>()
     };
     let ((), result) = tokio::join!(observe_eviction, read);
     usage.relieve();
@@ -1088,10 +1098,10 @@ async fn admission_wait_counts_against_the_attempt_deadline(
         30,
     )
     .await?;
-    let error = result.expect_err("the attempt must expire during admission");
-    assert!(
-        error.starts_with("DurableStreamErrorKind::Timeout"),
-        "unexpected error: {error}"
+    assert_eq!(
+        result,
+        Err(ReadFailure::Timeout),
+        "the attempt must expire during admission"
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
