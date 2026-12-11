@@ -1746,6 +1746,7 @@ async fn generated_session_location_and_manifest(
     assert!(!session.contains('/'));
     let stream = format!("{location}/streams/$result");
     wait_for_closed(agent, &stream).await?;
+    wait_for_outcome(agent, &location).await?;
 
     // The session manifest describes the closed result slot.
     let metadata = agent.get(&location).send().await?;
@@ -1761,6 +1762,14 @@ async fn generated_session_location_and_manifest(
     assert_eq!(slots[0]["contentType"], "application/json");
     assert_eq!(slots[0]["closed"], true);
     assert_eq!(slots[0]["cancelled"], false);
+    assert_eq!(
+        slots[0]["terminal"],
+        serde_json::json!({"kind": "finished"})
+    );
+    assert_eq!(
+        metadata["outcome"],
+        serde_json::json!({"kind": "completed"})
+    );
 
     let head = agent.head(&location).send().await?;
     assert_eq!(head.status(), StatusCode::OK);
@@ -2674,7 +2683,11 @@ async fn trapped_output_closes_without_the_cancelled_header(
     let stream = StreamSession::new("trapped-output");
     let path = stream.stream("$result");
     let input = stream.stream("input");
-    assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
+    let created = create(agent, &path).await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let invocation_id = created.headers()["Golem-Invocation-Id"]
+        .to_str()?
+        .to_owned();
     let prefix = read_json(agent, &format!("{path}?live=long-poll")).await?;
     assert_eq!(prefix.value, serde_json::json!(["before-trap"]));
 
@@ -2745,7 +2758,124 @@ async fn trapped_output_closes_without_the_cancelled_header(
         before,
         "reading the failed output after crash must not replace or repeat its terminal"
     );
+
+    // Every slot of the failed invocation reads closed, and the manifest shows the failure with
+    // the invocation API's error text. The output's own terminal stays its trap.
+    let failure = invocation_failure(agent, &invocation_id).await?;
+    let input_head = agent.head(&input).send().await?;
+    assert_eq!(input_head.status(), StatusCode::OK);
+    assert_eq!(header(input_head.headers(), "stream-closed"), "true");
+    let manifest = agent
+        .get(&stream.manifest())
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(manifest["closed"], true);
+    assert_eq!(
+        manifest["outcome"],
+        serde_json::json!({"kind": "failed", "error": failure})
+    );
+    for slot in manifest["streams"].as_array().unwrap() {
+        assert_eq!(slot["closed"], true, "{slot}");
+    }
+    let output = manifest["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|slot| slot["name"] == "$result")
+        .unwrap();
+    assert_eq!(output["terminal"]["kind"], "failed");
+    assert_eq!(output["terminal"]["error"]["kind"], "trapped");
     Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+async fn a_completed_invocation_keeps_the_terminal_of_each_slot(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let stream = StreamSession::new("forwarded-trap");
+    let output = stream.stream("$result");
+    let input = stream.stream("input");
+    assert_eq!(create(agent, &output).await?.status(), StatusCode::CREATED);
+
+    // The output forwards the stream of a callee that traps.
+    wait_for_closed(agent, &output).await?;
+    assert_eq!(
+        agent.delete(&input).send().await?.status(),
+        StatusCode::NO_CONTENT
+    );
+    wait_for_outcome(agent, &stream.manifest()).await?;
+
+    let manifest = agent
+        .get(&stream.manifest())
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(
+        manifest["outcome"],
+        serde_json::json!({"kind": "completed"}),
+        "{manifest}"
+    );
+    let slot = |name: &str| {
+        manifest["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|slot| slot["name"] == name)
+            .cloned()
+            .unwrap()
+    };
+    let result = slot("$result");
+    assert_eq!(result["closed"], true);
+    assert_eq!(result["terminal"]["kind"], "failed", "{result}");
+    assert_eq!(result["terminal"]["error"]["kind"], "trapped", "{result}");
+    let input = slot("input");
+    assert_eq!(input["deleted"], true);
+    assert_eq!(input["terminal"]["kind"], "failed", "{input}");
+    assert_eq!(input["terminal"]["error"]["kind"], "interrupted", "{input}");
+    Ok(())
+}
+
+/// Waits until the session manifest reports the invocation's outcome.
+async fn wait_for_outcome(agent: &HttpTestContext, manifest: &str) -> anyhow::Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let body = agent.get(manifest).send().await?.json::<Value>().await?;
+            if body.get("outcome").is_some() {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await?
+}
+
+/// The recorded failure of an invocation, as the invocation API reports it once the invocation
+/// ended.
+async fn invocation_failure(agent: &HttpTestContext, id: &str) -> anyhow::Result<String> {
+    use golem_client::api::InvocationClient;
+    use golem_client::model::InvocationOutcome;
+    use golem_test_framework::config::TestDependencies;
+    let client = agent
+        .user
+        .deps
+        .worker_service()
+        .invocation_http_client(&agent.user.token)
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let invocation = client.get_invocation(&agent.env_id.0, id, None).await?;
+            match invocation.result {
+                Some(InvocationOutcome::Failure(failure)) => return Ok(failure.error),
+                None => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+                Some(other) => anyhow::bail!("invocation did not fail: {other:?}"),
+            }
+        }
+    })
+    .await?
 }
 
 #[test]

@@ -79,7 +79,13 @@ Do not apply REST option/result status or text/binary response lowering to slots
   and upToDate (boolean), plus streamClosed: true when closed and up-to-date,
   otherwise streamCursor (string). Base64 encoding applies only to data events.
 - Manifest stream entries contain name, contentType, nextOffset, closed,
-  cancelled and deleted. The manifest does not include stream data.
+  cancelled and deleted. A closed or deleted stream slot also has terminal:
+  finished, failed with its stream-error, or consumer-cancelled. A value slot,
+  and a slot that closed only because its invocation failed, have no terminal.
+  The manifest has outcome only once the invocation ended: completed, or failed
+  with the same error text as a read of the invocation's result. A slot
+  terminal and the outcome are independent. The manifest does not include
+  stream data.
 - Responses emit Stream-Closed: true when closed, and otherwise omit the header.
   Reads emit it only at EOF; HEAD reports the current closure state. Session
   GET/HEAD emit it only when all slots are closed or deleted. Manifest closed

@@ -23,6 +23,36 @@
         ],
         "type": "object"
       },
+      "GolemDSInvocationOutcome": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "completed"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "error": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "failed"
+              }
+            },
+            "required": [
+              "kind",
+              "error"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "GolemDSManifest": {
         "properties": {
           "closed": {
@@ -55,6 +85,9 @@
               }
             ]
           },
+          "outcome": {
+            "$ref": "#/components/schemas/GolemDSInvocationOutcome"
+          },
           "session": {
             "$ref": "#/components/schemas/GolemDSSessionId"
           },
@@ -78,6 +111,9 @@
                 },
                 "nextOffset": {
                   "$ref": "#/components/schemas/GolemDSOffset"
+                },
+                "terminal": {
+                  "$ref": "#/components/schemas/GolemDSStreamTerminal"
                 }
               },
               "required": [
@@ -135,6 +171,149 @@
       },
       "GolemDSSlot_2f73747265616d_696e707574": {
         "type": "string"
+      },
+      "GolemDSStreamError": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "failed"
+              },
+              "value": {
+                "properties": {
+                  "graph": {
+                    "type": "object"
+                  },
+                  "value": {}
+                },
+                "required": [
+                  "graph",
+                  "value"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "trapped"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "cancelled"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "abandoned"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "interrupted"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "resource-exhausted"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "message"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "GolemDSStreamTerminal": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "finished"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "error": {
+                "$ref": "#/components/schemas/GolemDSStreamError"
+              },
+              "kind": {
+                "const": "failed"
+              }
+            },
+            "required": [
+              "kind",
+              "error"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "details": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "consumer-cancelled"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       }
     }
   },

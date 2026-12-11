@@ -827,6 +827,189 @@ mod tests {
     }
 
     #[test]
+    async fn the_manifest_shows_each_slot_terminal_and_the_outcome_once_ended() {
+        use crate::custom_api::route_resolver::tests::{test_resolver, test_route};
+        use crate::service::worker::WorkerServiceError;
+        use golem_api_grpc::proto::golem::worker::StreamTerminal as ProtoTerminal;
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            ReadStreamSlotSuccess, StreamSlotInvocationOutcome, stream_slot_invocation_outcome,
+        };
+        use golem_common::SafeDisplay;
+        use golem_common::model::durable_stream::{StreamError, StreamTerminal};
+        use golem_service_base::custom_api::RouteBehaviour;
+        use golem_service_base::error::worker_executor::WorkerExecutorError;
+
+        let harness = crate::mcp::InvocationHarness::with_run_method(AgentMode::Durable);
+        let handler = DurableStreamsHandler::new(
+            harness.worker_service.clone(),
+            Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
+            &DurableStreamsConfig::default(),
+        );
+        let mut compiled = test_route(1, "/run/invocations/{session}", Some("GET"), "typed");
+        let RouteBehaviour::CallAgent(call) = &mut compiled.behavior else {
+            unreachable!()
+        };
+        let slot = |canonical: &str, public: &str, direction| DurableStreamSlot {
+            canonical_name: canonical.into(),
+            public_name: public.into(),
+            direction,
+            content_type: "application/json".into(),
+            representation: DurableStreamRepresentation::Json,
+        };
+        call.durable_streams = Some(DurableStreamRoutePolicy {
+            family_id: 1,
+            slots: vec![
+                slot("$result", "responses", DurableStreamSlotDirection::Output),
+                slot("events", "events", DurableStreamSlotDirection::Input),
+                slot("summary", "summary", DurableStreamSlotDirection::Output),
+            ],
+            allow_external_writes: true,
+            allow_stream_delete: true,
+            allow_invocation_delete: true,
+            load: None,
+        });
+        let resolver = test_resolver(vec![compiled]);
+        let request = || {
+            RichRequest::new(
+                poem::Request::builder()
+                    .method(Method::GET)
+                    .uri("/run/invocations/session".parse().unwrap())
+                    .header("host", "example.com")
+                    .finish(),
+            )
+        };
+        let route = resolver
+            .resolve_matching_route(&request().underlying)
+            .await
+            .unwrap();
+        let super::super::RichRouteBehaviour::CallAgent(call) = &route.route.behavior else {
+            unreachable!()
+        };
+        let agent_id = AgentId::random(harness.type_id);
+        let terminal = |terminal: StreamTerminal| Some(ProtoTerminal::try_from(terminal).unwrap());
+        let failed = |error: WorkerExecutorError| {
+            Some(StreamSlotInvocationOutcome {
+                outcome: Some(stream_slot_invocation_outcome::Outcome::Failed(
+                    error.into(),
+                )),
+            })
+        };
+        let completed = Some(StreamSlotInvocationOutcome {
+            outcome: Some(stream_slot_invocation_outcome::Outcome::Completed(
+                Default::default(),
+            )),
+        });
+        let manifest =
+            |outcome: Option<StreamSlotInvocationOutcome>,
+             slots: Vec<(&str, bool, bool, Option<ProtoTerminal>)>| {
+                let names = slots.iter().map(|(name, ..)| name.to_string()).collect();
+                let mut reads = harness.durable_stream_reads.lock().unwrap();
+                reads.push_back(Some(ReadStreamSlotSuccess {
+                    slots: names,
+                    outcome: outcome.clone(),
+                    ..Default::default()
+                }));
+                for (_, closed, tombstoned, terminal) in slots {
+                    reads.push_back(Some(ReadStreamSlotSuccess {
+                        closed,
+                        tombstoned,
+                        terminal,
+                        outcome: outcome.clone(),
+                        ..Default::default()
+                    }));
+                }
+            };
+        let describe = || async {
+            let response = handler
+                .describe(&request(), &route, call, &agent_id, "session")
+                .await
+                .unwrap();
+            assert_eq!(response.status, StatusCode::OK);
+            let ResponseBody::PoemBody { body, .. } = response.body else {
+                panic!("manifest has no body")
+            };
+            serde_json::from_slice::<serde_json::Value>(&body.into_bytes().await.unwrap()).unwrap()
+        };
+
+        manifest(
+            completed,
+            vec![
+                (
+                    "$result",
+                    true,
+                    false,
+                    terminal(StreamTerminal::Failed(StreamError::Trapped("boom".into()))),
+                ),
+                (
+                    "events",
+                    false,
+                    true,
+                    terminal(StreamTerminal::Failed(StreamError::Interrupted(
+                        "deleted".into(),
+                    ))),
+                ),
+                ("summary", true, false, None),
+            ],
+        );
+        let body = describe().await;
+        assert_eq!(body["closed"], true);
+        assert_eq!(body["outcome"], serde_json::json!({"kind": "completed"}));
+        assert_eq!(body["streams"][0]["name"], "responses");
+        assert_eq!(
+            body["streams"][0]["terminal"],
+            serde_json::json!({"kind": "failed", "error": {"kind": "trapped", "message": "boom"}})
+        );
+        assert_eq!(
+            body["streams"][1]["terminal"],
+            serde_json::json!({"kind": "failed", "error": {"kind": "interrupted", "message": "deleted"}})
+        );
+        assert!(body["streams"][2].get("terminal").is_none());
+
+        manifest(
+            None,
+            vec![
+                (
+                    "$result",
+                    false,
+                    false,
+                    terminal(StreamTerminal::Failed(StreamError::Trapped("late".into()))),
+                ),
+                (
+                    "events",
+                    true,
+                    false,
+                    terminal(StreamTerminal::ConsumerCancelled { details: None }),
+                ),
+            ],
+        );
+        let body = describe().await;
+        assert_eq!(body["closed"], false);
+        assert!(body.get("outcome").is_none());
+        assert!(body["streams"][0].get("terminal").is_none());
+        assert_eq!(
+            body["streams"][1]["terminal"],
+            serde_json::json!({"kind": "consumer-cancelled", "details": null})
+        );
+
+        for error in [
+            WorkerExecutorError::InvalidRequest {
+                details: "bad input".into(),
+            },
+            WorkerExecutorError::InvocationCancelled,
+        ] {
+            let expected = WorkerServiceError::GolemError(error.clone()).to_safe_string();
+            manifest(failed(error), vec![("$result", true, false, None)]);
+            let body = describe().await;
+            assert_eq!(
+                body["outcome"],
+                serde_json::json!({"kind": "failed", "error": expected})
+            );
+            assert!(body["streams"][0].get("terminal").is_none());
+        }
+        assert!(harness.durable_stream_reads.lock().unwrap().is_empty());
+    }
+
+    #[test]
     async fn query_keys_are_checked_before_session_and_resource_side_effects() {
         use crate::custom_api::route_resolver::tests::{test_resolver, test_route};
         use golem_service_base::custom_api::{

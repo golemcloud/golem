@@ -6038,6 +6038,7 @@ fn oplog_page_window(start: u64, count: u64, to: Option<u64>) -> OplogResourcePa
 mod invocations;
 
 pub use invocations::InvocationListQuery;
+pub(crate) use invocations::recorded_failure;
 
 #[cfg(test)]
 mod tests {

@@ -102,6 +102,20 @@ Offsets are opaque `StreamOffsetV1` values. Their hexadecimal representation is 
 
 `HEAD` returns the same committed stream metadata without a body. Closed pages can use `ETag` and conditional `GET`; other responses are normally `Cache-Control: no-store`.
 
+### The session manifest
+
+`GET` on a session returns a JSON manifest. It has the `session` ID, one entry in `streams` for each slot, `closed` (true when every slot is closed or deleted), and `fork` for a fork target. Each stream entry has the slot's URL `name`, `contentType`, `nextOffset`, `closed`, `cancelled` and `deleted`. A closed or deleted stream slot also has `terminal`, the way its stream ended:
+
+```json
+{ "kind": "finished" }
+{ "kind": "failed", "error": { "kind": "trapped", "message": "..." } }
+{ "kind": "consumer-cancelled", "details": null }
+```
+
+The `error` of a failed stream is one of `failed` (with the declared error `value`), `trapped`, `cancelled`, `abandoned`, `interrupted` or `resource-exhausted`. A value slot, and a slot that closed only because its invocation failed, have no `terminal`.
+
+Once the invocation has ended, the manifest also has `outcome`: `{"kind":"completed"}`, or `{"kind":"failed","error":"..."}` with the same error text as a read of the invocation's result. A stream's terminal and the invocation's outcome are independent: an invocation can complete while one of its streams failed. When an invocation fails, its open slots read as closed.
+
 ## Appending and idempotent producers
 
 Only input slots accept `POST`; output slots and `$result` return `405` with `Allow`. A JSON body may be one value or an array batch; arrays flatten exactly one level, so an array-valued item needs an outer array. An empty array is invalid. Golem validates every item against the invocation's pinned element schema before appending any item in the batch. Invalid input returns `400` with an `application/problem+json` body containing `path` and `detail`. A byte append is one opaque byte batch using the slot's configured media type.

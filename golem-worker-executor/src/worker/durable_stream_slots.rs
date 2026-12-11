@@ -249,7 +249,9 @@ enum SlotSource {
         finished: bool,
         cancelled: bool,
     },
-    Tombstoned,
+    /// A deleted slot. A stream slot keeps its handle, so a read reports the terminal its stream
+    /// recorded.
+    Tombstoned(Option<DurableStreamHandle>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -816,10 +818,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         else {
             return Ok(None);
         };
-        let tombstoned = matches!(slot.source, SlotSource::Tombstoned);
+        let tombstoned = matches!(slot.source, SlotSource::Tombstoned(_));
         let handle = match slot.source {
             SlotSource::Stream(handle) => handle,
-            SlotSource::Tombstoned | SlotSource::Value { .. } | SlotSource::Pending { .. } => {
+            SlotSource::Tombstoned(_) | SlotSource::Value { .. } | SlotSource::Pending { .. } => {
                 return Ok(Some(ExportForkSlot {
                     handle: None,
                     expiry_policy: admitted.expiry_policy,
@@ -1004,11 +1006,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let Some(schema) = SlotSchema::lookup(&agent.schema, method, name)? else {
             return Ok(None);
         };
-        let source = if status.tombstoned_slots.contains(name)
-            || content_status.tombstoned_slots.contains(name)
-        {
-            SlotSource::Tombstoned
-        } else if schema.writable {
+        let tombstoned = status.tombstoned_slots.contains(name)
+            || content_status.tombstoned_slots.contains(name);
+        let source = if schema.writable {
             let mappings = self
                 .durable_stream_producer()
                 .await?
@@ -1077,6 +1077,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     cancelled: finished,
                 }
             }
+        };
+        let source = if tombstoned {
+            SlotSource::Tombstoned(match source {
+                SlotSource::Stream(handle) => Some(handle),
+                _ => None,
+            })
+        } else {
+            source
         };
         if let SlotSource::Stream(handle) = &source {
             let fingerprint = schema_fingerprint_v1(&agent.schema, Some(&schema.element))
@@ -1365,7 +1373,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         let stream_id = match &slot.source {
             SlotSource::Stream(handle) => Some(handle.stream_id),
-            SlotSource::Value { .. } | SlotSource::Pending { .. } | SlotSource::Tombstoned => None,
+            SlotSource::Value { .. } | SlotSource::Pending { .. } | SlotSource::Tombstoned(_) => {
+                None
+            }
         };
         let identity = golem_common::serialization::serialize(&(
             slot.session.clone(),
@@ -1400,7 +1410,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             head_offset: None,
             stream_identity: blake3::hash(&identity).to_hex().to_string(),
             slots: slot.slots,
-            tombstoned: matches!(slot.source, SlotSource::Tombstoned),
+            tombstoned: matches!(slot.source, SlotSource::Tombstoned(_)),
             writable: slot.writable,
             fork: self
                 .export_fork_receipt
@@ -1508,7 +1518,29 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 response.closed = finished || invocation_failed;
                 response.cancelled = cancelled;
             }
-            SlotSource::Tombstoned => {}
+            SlotSource::Tombstoned(None) => {}
+            SlotSource::Tombstoned(Some(handle)) => {
+                let read = StreamHandleReadRequest {
+                    handle,
+                    after,
+                    max_items: 0,
+                    max_bytes: 0,
+                    wait_millis: 0,
+                };
+                let bytes = self
+                    .rpc()
+                    .read_durable_stream_segment(
+                        DurableStreamReadRequest::AuthorizedExport(Box::new(read)),
+                        &AuthCtx::System,
+                    )
+                    .await
+                    .map_err(|error| {
+                        error.map_other(|error| WorkerExecutorError::runtime(error.to_string()))
+                    })?;
+                let read: StreamHandleReadResult = golem_common::serialization::deserialize(&bytes)
+                    .map_err(WorkerExecutorError::runtime)?;
+                response.terminal = read.terminal;
+            }
         }
         producer.ensure_healthy().map_err(|error| {
             DurableStreamRemoteError::from_producer(error, WorkerExecutorError::runtime)
@@ -1671,7 +1703,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         return Ok::<_, SessionError>(ExportStreamControlResult::NotFound);
                     };
                     let stream = match slot.source {
-                        SlotSource::Tombstoned => return Ok(ExportStreamControlResult::Gone),
+                        SlotSource::Tombstoned(_) => return Ok(ExportStreamControlResult::Gone),
                         SlotSource::Stream(handle) => Some((
                             handle,
                             if slot.writable {
@@ -1833,7 +1865,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     else {
                         return Ok((AppendStreamSlotOutcome::NotFound, None, None, None));
                     };
-                    if matches!(slot.source, SlotSource::Tombstoned) {
+                    if matches!(slot.source, SlotSource::Tombstoned(_)) {
                         return Ok((
                             AppendStreamSlotOutcome::Gone,
                             current.expiry_deadline_millis,

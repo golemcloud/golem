@@ -20,7 +20,9 @@ use super::super::call_agent::caller_from_request;
 use super::super::error::RequestHandlerError;
 use super::super::route_resolver::ResolvedRouteEntry;
 use super::super::{ResponseBody, RichRequest, RouteExecutionResult};
-use super::encoding::{metadata_response, offset_text};
+use super::encoding::{
+    invocation_outcome_json, metadata_response, offset_text, stream_terminal_json,
+};
 use super::expiry::{add_expiry_headers, policies_match};
 use super::{DurableStreamsHandler, body_response, response, route_method};
 use crate::service::worker::{AcceptedInvocation, RoutedTarget};
@@ -416,14 +418,20 @@ impl DurableStreamsHandler {
                 return Ok(response(StatusCode::NOT_FOUND));
             };
             closed &= metadata.closed || metadata.tombstoned;
-            streams.push(serde_json::json!({
+            let mut stream = serde_json::json!({
                 "name": declared_slot.public_name,
                 "contentType": declared_slot.content_type,
                 "nextOffset": offset_text(&metadata.head_offset)?,
                 "closed": metadata.closed,
                 "cancelled": metadata.cancelled,
                 "deleted": metadata.tombstoned,
-            }));
+            });
+            if (metadata.closed || metadata.tombstoned)
+                && let Some(terminal) = metadata.terminal
+            {
+                stream["terminal"] = stream_terminal_json(terminal)?;
+            }
+            streams.push(stream);
         }
         let fork = read
             .fork
@@ -436,10 +444,11 @@ impl DurableStreamsHandler {
                 }))
             })
             .transpose()?;
-        let body = serde_json::to_vec(
-            &serde_json::json!({"session": session, "streams": streams, "closed": closed, "fork": fork}),
-        )
-        .map_err(anyhow::Error::from)?;
+        let mut manifest = serde_json::json!({"session": session, "streams": streams, "closed": closed, "fork": fork});
+        if let Some(outcome) = read.outcome.clone() {
+            manifest["outcome"] = invocation_outcome_json(outcome)?;
+        }
+        let body = serde_json::to_vec(&manifest).map_err(anyhow::Error::from)?;
         let mut result = body_response(StatusCode::OK, body, "application/json");
         result.headers.insert(
             http::header::CACHE_CONTROL,

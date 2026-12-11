@@ -13,6 +13,9 @@ const OFFSET: &str = "GolemDSOffset";
 const READ_OFFSET: &str = "GolemDSReadOffset";
 const SESSION: &str = "GolemDSSessionId";
 const FORK: &str = "GolemDSForkName";
+const STREAM_ERROR: &str = "GolemDSStreamError";
+const TERMINAL: &str = "GolemDSStreamTerminal";
+const OUTCOME: &str = "GolemDSInvocationOutcome";
 const MANIFEST: &str = "GolemDSManifest";
 const PROBLEM: &str = "GolemDSProblem";
 const CONFLICT: &str = "GolemDSIdempotencyKeyConflict";
@@ -686,14 +689,44 @@ fn add_components(components: &mut Map<String, Value>) -> Result<(), String> {
             }}),
         ),
         (
+            STREAM_ERROR,
+            json!({"oneOf":[
+                {"type":"object","required":["kind","value"],"properties":{
+                    "kind":{"const":"failed"},
+                    "value":{"type":"object","required":["graph","value"],"properties":{"graph":{"type":"object"},"value":{}}}
+                }},
+                {"type":"object","required":["kind","message"],"properties":{"kind":{"const":"trapped"},"message":{"type":"string"}}},
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"cancelled"}}},
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"abandoned"}}},
+                {"type":"object","required":["kind","message"],"properties":{"kind":{"const":"interrupted"},"message":{"type":"string"}}},
+                {"type":"object","required":["kind","message"],"properties":{"kind":{"const":"resource-exhausted"},"message":{"type":"string"}}}
+            ]}),
+        ),
+        (
+            TERMINAL,
+            json!({"oneOf":[
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"finished"}}},
+                {"type":"object","required":["kind","error"],"properties":{"kind":{"const":"failed"},"error":reference(STREAM_ERROR)}},
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"consumer-cancelled"},"details":{"type":["string","null"]}}}
+            ]}),
+        ),
+        (
+            OUTCOME,
+            json!({"oneOf":[
+                {"type":"object","required":["kind"],"properties":{"kind":{"const":"completed"}}},
+                {"type":"object","required":["kind","error"],"properties":{"kind":{"const":"failed"},"error":{"type":"string"}}}
+            ]}),
+        ),
+        (
             MANIFEST,
             json!({"type":"object","required":["session","streams","closed","fork"],"properties":{
                 "session":reference(SESSION),"closed":{"type":"boolean"},"streams":{"type":"array","items":{
                     "type":"object","required":["name","contentType","nextOffset","closed","cancelled","deleted"],"properties":{
                         "name":{"type":"string"},"contentType":{"type":"string"},"nextOffset":reference(OFFSET),
-                        "closed":{"type":"boolean"},"cancelled":{"type":"boolean"},"deleted":{"type":"boolean"}
+                        "closed":{"type":"boolean"},"cancelled":{"type":"boolean"},"deleted":{"type":"boolean"},
+                        "terminal":reference(TERMINAL)
                     }
-                }},"fork":{"anyOf":[{"type":"object","required":["sourcePath","forkOffset","subOffset"],"properties":{
+                }},"outcome":reference(OUTCOME),"fork":{"anyOf":[{"type":"object","required":["sourcePath","forkOffset","subOffset"],"properties":{
                     "sourcePath":{"type":"string"},"forkOffset":reference(OFFSET),"subOffset":{"type":"integer","minimum":0}
                 }},{"type":"null"}]}
             }}),
