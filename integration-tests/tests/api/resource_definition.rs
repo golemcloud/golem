@@ -12,11 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_client::api::{
-    RegistryServiceClient, RegistryServiceCreateResourceError, RegistryServiceDeleteResourceError,
-    RegistryServiceDeployEnvironmentError, RegistryServiceGetResourceError,
-    RegistryServiceUpdateResourceError,
-};
+use golem_client::api::{RegistryServiceClient, RegistryServiceDeployEnvironmentError};
+use golem_common::model::api::error_code;
 use golem_common::model::quota::{
     EnforcementAction, ResourceCapacityLimit, ResourceConcurrencyLimit, ResourceDefinitionCreation,
     ResourceDefinitionRevision, ResourceDefinitionUpdate, ResourceLimit, ResourceName,
@@ -24,19 +21,43 @@ use golem_common::model::quota::{
 };
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDslExtended;
-use pretty_assertions::{assert_eq, assert_matches, assert_ne};
+use integration_tests::api_error::assert_api_error;
+use integration_tests::registry::{ManualDeployEnv, RegistryEnv};
+use pretty_assertions::{assert_eq, assert_ne};
 use test_r::inherit_test_dep;
 use test_r::test;
 
 inherit_test_dep!(EnvBasedTestDependencies);
 
+/// A throttled capacity resource `name` of `value` units `u`/`us`.
+fn capacity_resource(name: &str, value: u64) -> ResourceDefinitionCreation {
+    ResourceDefinitionCreation {
+        name: ResourceName(name.to_string()),
+        limit: ResourceLimit::Capacity(ResourceCapacityLimit { value }),
+        enforcement_action: EnforcementAction::Throttle,
+        unit: "u".to_string(),
+        units: "us".to_string(),
+    }
+}
+
+/// An update at `current_revision` that sets only the capacity limit to `value`.
+fn capacity_update(
+    current_revision: ResourceDefinitionRevision,
+    value: u64,
+) -> ResourceDefinitionUpdate {
+    ResourceDefinitionUpdate {
+        current_revision,
+        limit: Some(ResourceLimit::Capacity(ResourceCapacityLimit { value })),
+        enforcement_action: None,
+        unit: None,
+        units: None,
+    }
+}
+
 #[test]
 #[tracing::instrument]
 async fn create_resource_definition(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { client, env, .. } = RegistryEnv::new(deps).await?;
 
     let creation = ResourceDefinitionCreation {
         name: ResourceName("resource_name".to_string()),
@@ -74,57 +95,28 @@ async fn create_resource_definition(deps: &EnvBasedTestDependencies) -> anyhow::
 async fn cannot_create_duplicate_resource_name(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { client, env, .. } = RegistryEnv::new(deps).await?;
 
-    let creation = ResourceDefinitionCreation {
-        name: ResourceName("dup_resource".to_string()),
-        limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 100 }),
-        enforcement_action: EnforcementAction::Throttle,
-        unit: "u".to_string(),
-        units: "us".to_string(),
-    };
+    let creation = capacity_resource("dup_resource", 100);
 
     client.create_resource(&env.id.0, &creation).await?;
 
     let result = client.create_resource(&env.id.0, &creation).await;
 
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreateResourceError::Error409(_)
-        ))
-    );
+    assert_api_error(&result, 409, error_code::RESOURCE_DEFINITION_ALREADY_EXISTS);
 
     Ok(())
 }
 #[test]
 #[tracing::instrument]
 async fn update_resource_definition(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { client, env, .. } = RegistryEnv::new(deps).await?;
 
-    let creation = ResourceDefinitionCreation {
-        name: ResourceName("update_resource".to_string()),
-        limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 100 }),
-        enforcement_action: EnforcementAction::Throttle,
-        unit: "u".to_string(),
-        units: "us".to_string(),
-    };
+    let creation = capacity_resource("update_resource", 100);
 
     let resource = client.create_resource(&env.id.0, &creation).await?;
 
-    let update = ResourceDefinitionUpdate {
-        current_revision: resource.revision,
-        limit: Some(ResourceLimit::Capacity(ResourceCapacityLimit {
-            value: 200,
-        })),
-        enforcement_action: None,
-        unit: None,
-        units: None,
-    };
+    let update = capacity_update(resource.revision, 200);
 
     let updated = client.update_resource(&resource.id.0, &update).await?;
 
@@ -141,9 +133,7 @@ async fn update_resource_definition(deps: &EnvBasedTestDependencies) -> anyhow::
 #[test]
 #[tracing::instrument]
 async fn update_replaces_whole_rate_limit(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { client, env, .. } = RegistryEnv::new(deps).await?;
 
     let creation = ResourceDefinitionCreation {
         name: ResourceName("update_rate_resource".to_string()),
@@ -187,40 +177,19 @@ async fn update_replaces_whole_rate_limit(deps: &EnvBasedTestDependencies) -> an
 async fn update_with_wrong_revision_is_rejected(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { client, env, .. } = RegistryEnv::new(deps).await?;
 
-    let creation = ResourceDefinitionCreation {
-        name: ResourceName("rev_resource".to_string()),
-        limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 100 }),
-        enforcement_action: EnforcementAction::Throttle,
-        unit: "u".to_string(),
-        units: "us".to_string(),
-    };
+    let creation = capacity_resource("rev_resource", 100);
 
     let resource = client.create_resource(&env.id.0, &creation).await?;
 
     let wrong_revision = resource.revision.next()?;
 
-    let update = ResourceDefinitionUpdate {
-        current_revision: wrong_revision,
-        limit: Some(ResourceLimit::Capacity(ResourceCapacityLimit {
-            value: 200,
-        })),
-        enforcement_action: None,
-        unit: None,
-        units: None,
-    };
+    let update = capacity_update(wrong_revision, 200);
 
     let result = client.update_resource(&resource.id.0, &update).await;
 
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceUpdateResourceError::Error409(_)
-        ))
-    );
+    assert_api_error(&result, 409, error_code::CONCURRENT_UPDATE);
 
     Ok(())
 }
@@ -228,17 +197,9 @@ async fn update_with_wrong_revision_is_rejected(
 #[test]
 #[tracing::instrument]
 async fn delete_resource_definition(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { client, env, .. } = RegistryEnv::new(deps).await?;
 
-    let creation = ResourceDefinitionCreation {
-        name: ResourceName("delete_resource".to_string()),
-        limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 100 }),
-        enforcement_action: EnforcementAction::Throttle,
-        unit: "u".to_string(),
-        units: "us".to_string(),
-    };
+    let creation = capacity_resource("delete_resource", 100);
 
     let resource = client.create_resource(&env.id.0, &creation).await?;
 
@@ -248,11 +209,10 @@ async fn delete_resource_definition(deps: &EnvBasedTestDependencies) -> anyhow::
 
     {
         let fetched_resource = client.get_resource(&resource.id.0).await;
-        assert_matches!(
-            fetched_resource,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetResourceError::Error404(_)
-            ))
+        assert_api_error(
+            &fetched_resource,
+            404,
+            error_code::RESOURCE_DEFINITION_NOT_FOUND,
         );
     }
 
@@ -269,17 +229,9 @@ async fn delete_resource_definition(deps: &EnvBasedTestDependencies) -> anyhow::
 async fn delete_with_wrong_revision_is_rejected(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { client, env, .. } = RegistryEnv::new(deps).await?;
 
-    let creation = ResourceDefinitionCreation {
-        name: ResourceName("delete_rev_resource".to_string()),
-        limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 100 }),
-        enforcement_action: EnforcementAction::Throttle,
-        unit: "u".to_string(),
-        units: "us".to_string(),
-    };
+    let creation = capacity_resource("delete_rev_resource", 100);
 
     let resource = client.create_resource(&env.id.0, &creation).await?;
 
@@ -289,12 +241,7 @@ async fn delete_with_wrong_revision_is_rejected(
         .delete_resource(&resource.id.0, wrong_revision.into())
         .await;
 
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceDeleteResourceError::Error409(_)
-        ))
-    );
+    assert_api_error(&result, 409, error_code::CONCURRENT_UPDATE);
 
     Ok(())
 }
@@ -302,17 +249,9 @@ async fn delete_with_wrong_revision_is_rejected(
 #[test]
 #[tracing::instrument]
 async fn deleting_twice_returns_404(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { client, env, .. } = RegistryEnv::new(deps).await?;
 
-    let creation = ResourceDefinitionCreation {
-        name: ResourceName("delete_twice".to_string()),
-        limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 100 }),
-        enforcement_action: EnforcementAction::Throttle,
-        unit: "u".to_string(),
-        units: "us".to_string(),
-    };
+    let creation = capacity_resource("delete_twice", 100);
 
     let resource = client.create_resource(&env.id.0, &creation).await?;
 
@@ -324,12 +263,7 @@ async fn deleting_twice_returns_404(deps: &EnvBasedTestDependencies) -> anyhow::
         .delete_resource(&resource.id.0, resource.revision.into())
         .await;
 
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceDeleteResourceError::Error404(_)
-        ))
-    );
+    assert_api_error(&result, 404, error_code::RESOURCE_DEFINITION_NOT_FOUND);
 
     Ok(())
 }
@@ -337,17 +271,9 @@ async fn deleting_twice_returns_404(deps: &EnvBasedTestDependencies) -> anyhow::
 #[test]
 #[tracing::instrument]
 async fn resource_recreation_with_same_type(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { client, env, .. } = RegistryEnv::new(deps).await?;
 
-    let creation = ResourceDefinitionCreation {
-        name: ResourceName("resurrect_me".to_string()),
-        limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 100 }),
-        enforcement_action: EnforcementAction::Throttle,
-        unit: "u".to_string(),
-        units: "us".to_string(),
-    };
+    let creation = capacity_resource("resurrect_me", 100);
 
     let r1 = client.create_resource(&env.id.0, &creation).await?;
 
@@ -366,17 +292,9 @@ async fn resource_recreation_with_same_type(deps: &EnvBasedTestDependencies) -> 
 async fn resource_recreation_with_different_types(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let client = deps.registry_service().client(&user.token).await;
+    let RegistryEnv { client, env, .. } = RegistryEnv::new(deps).await?;
 
-    let mut creation = ResourceDefinitionCreation {
-        name: ResourceName("resurrect_me".to_string()),
-        limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 100 }),
-        enforcement_action: EnforcementAction::Throttle,
-        unit: "u".to_string(),
-        units: "us".to_string(),
-    };
+    let mut creation = capacity_resource("resurrect_me", 100);
 
     let r1 = client.create_resource(&env.id.0, &creation).await?;
 
@@ -397,31 +315,22 @@ async fn resource_recreation_with_different_types(
 async fn cannot_access_resource_from_another_user(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user_a = deps.user().await?;
-    let (_, env_a) = user_a.app_and_env().await?;
-    let client_a = deps.registry_service().client(&user_a.token).await;
+    let RegistryEnv {
+        client: client_a,
+        env: env_a,
+        ..
+    } = RegistryEnv::new(deps).await?;
 
-    let creation = ResourceDefinitionCreation {
-        name: ResourceName("private_resource".to_string()),
-        limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 100 }),
-        enforcement_action: EnforcementAction::Throttle,
-        unit: "u".to_string(),
-        units: "us".to_string(),
-    };
+    let creation = capacity_resource("private_resource", 100);
 
     let resource = client_a.create_resource(&env_a.id.0, &creation).await?;
 
     let user_b = deps.user().await?;
-    let client_b = deps.registry_service().client(&user_b.token).await;
+    let client_b = user_b.registry_service_client().await;
 
     let result = client_b.get_resource(&resource.id.0).await;
 
-    assert_matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceGetResourceError::Error404(_)
-        ))
-    );
+    assert_api_error(&result, 404, error_code::RESOURCE_DEFINITION_NOT_FOUND);
 
     Ok(())
 }
@@ -431,18 +340,11 @@ async fn cannot_access_resource_from_another_user(
 async fn deployment_creates_resource_defaults(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
+    let ManualDeployEnv {
+        user, client, env, ..
+    } = ManualDeployEnv::new(deps).await?;
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    let creation = ResourceDefinitionCreation {
-        name: ResourceName("from_deployment".into()),
-        limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 123 }),
-        enforcement_action: EnforcementAction::Throttle,
-        unit: "u".into(),
-        units: "us".into(),
-    };
+    let creation = capacity_resource("from_deployment", 123);
 
     user.deploy_environment_with(env.id, |d| {
         d.quota_resource_defaults = vec![creation.clone()];
@@ -460,34 +362,22 @@ async fn deployment_creates_resource_defaults(
 async fn deployment_with_duplicate_resources_should_fail(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
+    let ManualDeployEnv { user, env, .. } = ManualDeployEnv::new(deps).await?;
 
-    let creation = ResourceDefinitionCreation {
-        name: ResourceName("dup".into()),
-        limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 100 }),
-        enforcement_action: EnforcementAction::Throttle,
-        unit: "u".into(),
-        units: "us".into(),
-    };
+    let creation = capacity_resource("dup", 100);
 
     let result = user
         .deploy_environment_with(env.id, |d| {
             d.quota_resource_defaults = vec![creation.clone(), creation.clone()];
         })
-        .await;
+        .await
+        .map_err(|error| {
+            error
+                .downcast::<golem_client::Error<RegistryServiceDeployEnvironmentError>>()
+                .unwrap()
+        });
 
-    let Err(error) = result else {
-        panic!("expected failed request")
-    };
-
-    let downcasted: golem_client::Error<RegistryServiceDeployEnvironmentError> =
-        error.downcast().unwrap();
-
-    assert_matches!(
-        downcasted,
-        golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(_))
-    );
+    assert_api_error(&result, 400, error_code::deployment_validation::FAILED);
 
     Ok(())
 }
@@ -496,18 +386,11 @@ async fn deployment_with_duplicate_resources_should_fail(
 async fn deployment_does_not_modify_existing_resource(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
+    let ManualDeployEnv {
+        user, client, env, ..
+    } = ManualDeployEnv::new(deps).await?;
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    let original = ResourceDefinitionCreation {
-        name: ResourceName("no_overwrite".into()),
-        limit: ResourceLimit::Capacity(ResourceCapacityLimit { value: 100 }),
-        enforcement_action: EnforcementAction::Throttle,
-        unit: "u".into(),
-        units: "us".into(),
-    };
+    let original = capacity_resource("no_overwrite", 100);
 
     let created = client.create_resource(&env.id.0, &original).await?;
 

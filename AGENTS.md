@@ -30,6 +30,10 @@ explicitly revised, **do not perform backward-compatibility work**.
   built-in tools for `wasm32-wasip2` with it
 - **Node.js and pnpm**: An official Node.js 24 build (fnm, nvm, or nodejs.org), not Homebrew's,
   whose system zlib makes the built-in tools' `npm pack` provenance checks fail
+- **Go**: The version in `sdks/go/golem/go.mod`, with `go` and `gofmt` on `PATH`. `cargo make
+  generate-sdk-go-bindings` needs it to generate the Go SDK's WIT bindings, which Git does not
+  track. Go test components, the CLI integration tests (except the `bridge-rust` shard) and
+  `validate-sdk-go` generate them first; `validate-sdk-go` also needs golangci-lint v2.13.2
 - **redis-server**: Required by worker-executor, service-integration, and CLI integration tests that
   use spawned test dependencies; not required by every unit test
 - **docker**: Required by tests that use containerized dependencies

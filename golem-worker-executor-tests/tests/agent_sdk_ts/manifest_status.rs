@@ -19,6 +19,7 @@ use axum::routing::{get, post};
 use golem_common::model::RetryConfig;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start_with_overrides,
@@ -42,6 +43,28 @@ inherit_test_dep!(
     #[tagged_as("agent_sdk_ts")]
     PrecompiledComponent
 );
+
+/// The executor overrides of the POST and V2 reproducers: the `manifest-5xx-retry` policy with a
+/// 50 ms periodic delay, and a trap retry of 3 attempts with 1–10 ms delays, so that a failure
+/// path ends quickly instead of by the test timeout.
+fn manifest_retry_with_tight_trap_retry() -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        retry_policies: Some(vec![manifest_http_5xx_retry_policy(
+            "manifest-5xx-retry",
+            Duration::from_millis(50),
+        )]),
+        configure: Some(Arc::new(|config| {
+            config.retry = RetryConfig {
+                max_attempts: 3,
+                min_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(10),
+                multiplier: 1.0,
+                max_jitter_factor: None,
+            };
+        })),
+        ..Default::default()
+    }
+}
 
 /// Reproducer for the manifest-only HTTP 5xx retry path (the "V2" pattern):
 /// the guest does plain `fetch + throw on !ok`, with NO `withRetryPolicy`
@@ -70,7 +93,7 @@ async fn run_manifest_status_retry_test(
     };
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
-    let (port, counter) = start_attempt_counter_server(fail_count).await;
+    let server = start_attempt_counter_server(fail_count).await;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_ts)
@@ -87,13 +110,13 @@ async fn run_manifest_status_retry_test(
             &component,
             &agent_id,
             "manifestStatusRetryTest",
-            data_value!("localhost", port as f64),
+            data_value!("localhost", server.port as f64),
         )
         .await?
         .into_typed::<bool>()?;
 
     assert!(result, "agent must complete successfully");
-    let observed = counter.load(Ordering::SeqCst);
+    let observed = server.counter.load(Ordering::SeqCst);
     assert!(
         observed > fail_count,
         "server must observe at least {} attempts, observed {observed}",
@@ -174,9 +197,17 @@ async fn ts_manifest_status_retry_periodic_short(
 /// HTTP/1.1 parser (this server, like Node.js) then sees a malformed request
 /// and replies HTTP 400 with no body. The guest sees a non-5xx response,
 /// throws, traps, and the default trap policy gives up.
-async fn start_chaos_post_server(
-    fail_count: usize,
-) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+struct ChaosPostServer {
+    port: u16,
+    /// Requests whose headers the server parsed.
+    requests: Arc<AtomicUsize>,
+    /// Accepted TCP connections.
+    connections: Arc<AtomicUsize>,
+    /// Malformed requests, answered with 400.
+    bad_requests: Arc<AtomicUsize>,
+}
+
+async fn start_chaos_post_server(fail_count: usize) -> ChaosPostServer {
     let counter = Arc::new(AtomicUsize::new(0));
     let conn_counter = Arc::new(AtomicUsize::new(0));
     let bad_request_counter = Arc::new(AtomicUsize::new(0));
@@ -203,6 +234,9 @@ async fn start_chaos_post_server(
                     let mut buf = [0u8; 8192];
                     let mut accumulated: Vec<u8> = Vec::new();
                     let mut requests_on_this_conn = 0usize;
+                    // Framing of the last request answered with 500, whose body the
+                    // server left unread at the front of `accumulated`.
+                    let mut undrained_body: Option<BodyFraming> = None;
 
                     loop {
                         // Read more bytes from the socket (or whatever's leftover from
@@ -214,10 +248,20 @@ async fn start_chaos_post_server(
                         };
                         accumulated.extend_from_slice(&buf[..n]);
 
-                        // Find the end-of-headers marker.
-                        let header_end = match find_double_crlf(&accumulated) {
-                            Some(idx) => idx,
-                            None => continue, // need more bytes for full headers
+                        // The unread body of the previous request can arrive after its
+                        // 500 response; on its own it is not a request. Only bytes after
+                        // its end are a new request on this connection, which a server
+                        // that did not drain the body parses as garbage.
+                        if let Some(framing) = &undrained_body {
+                            match body_len(framing, &accumulated) {
+                                Some(len) if accumulated.len() > len => {}
+                                _ => continue,
+                            }
+                        }
+
+                        let head = match parse_request_head(&accumulated) {
+                            Ok(httparse::Status::Partial) => continue, // need more bytes for the full head
+                            head => head,
                         };
 
                         let attempt = counter_inner.fetch_add(1, Ordering::SeqCst) + 1;
@@ -229,13 +273,10 @@ async fn start_chaos_post_server(
                             "chaos-post server: parsed request on this conn"
                         );
 
-                        // Validate the request-line begins with "POST " — if it
-                        // doesn't, this connection is poisoned (leftover body bytes
-                        // fed back into the parser), reply 400 like Node.js does.
-                        let valid_request =
-                            accumulated.starts_with(b"POST ") || accumulated.starts_with(b"GET ");
-
-                        if !valid_request {
+                        // A head that does not parse as an HTTP request means this
+                        // connection is poisoned (leftover body bytes fed back into the
+                        // parser); reply 400 like Node.js does.
+                        let Ok(httparse::Status::Complete((head_len, framing))) = head else {
                             let bad = bad_request_counter_inner.fetch_add(1, Ordering::SeqCst) + 1;
                             tracing::warn!(
                                 attempt,
@@ -250,7 +291,7 @@ async fn start_chaos_post_server(
                                 )
                                 .await;
                             return;
-                        }
+                        };
 
                         if attempt <= fail_count {
                             tracing::info!(
@@ -274,16 +315,14 @@ async fn start_chaos_post_server(
                             // Discard the consumed headers; *leave* the body bytes
                             // sitting in `accumulated` (that's the bug-trigger
                             // condition — the body was never drained).
-                            accumulated.drain(..header_end + 4);
+                            undrained_body = Some(framing);
+                            accumulated.drain(..head_len);
                             // Loop and wait for more bytes (the resend) on the same
                             // keep-alive connection.
                         } else {
                             tracing::info!(attempt, "chaos-post server: success path 200");
                             // Drain the request body before responding.
-                            let content_length =
-                                content_length(&accumulated[..header_end]).unwrap_or(0);
-                            let body_start = header_end + 4;
-                            while accumulated.len() < body_start + content_length {
+                            while body_len(&framing, &accumulated[head_len..]).is_none() {
                                 let n = match socket.read(&mut buf).await {
                                     Ok(0) => break,
                                     Ok(n) => n,
@@ -309,29 +348,78 @@ async fn start_chaos_post_server(
         .in_current_span(),
     );
 
-    (
+    ChaosPostServer {
         port,
-        counter,
-        conn_counter_for_return,
-        bad_request_counter_for_return,
-    )
+        requests: counter,
+        connections: conn_counter_for_return,
+        bad_requests: bad_request_counter_for_return,
+    }
 }
 
 fn find_double_crlf(data: &[u8]) -> Option<usize> {
     data.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn content_length(headers_raw: &[u8]) -> Option<usize> {
-    let s = std::str::from_utf8(headers_raw).ok()?;
-    for line in s.split("\r\n") {
-        let lower = line.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("content-length:")
-            && let Ok(n) = rest.trim().parse::<usize>()
-        {
-            return Some(n);
+/// How the body of a request is delimited.
+enum BodyFraming {
+    Length(usize),
+    Chunked,
+}
+
+/// Parses the request head at the start of `data` into its length and the framing of the body
+/// after it. Bytes that are not an HTTP request head are an error.
+fn parse_request_head(data: &[u8]) -> httparse::Result<(usize, BodyFraming)> {
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut request = httparse::Request::new(&mut headers);
+    let httparse::Status::Complete(head_len) = request.parse(data)? else {
+        return Ok(httparse::Status::Partial);
+    };
+    let header = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|header| header.name.eq_ignore_ascii_case(name))
+            .map(|header| header.value)
+    };
+    let framing = if header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case(b"chunked"))
+    {
+        BodyFraming::Chunked
+    } else {
+        BodyFraming::Length(
+            header("content-length")
+                .and_then(|v| std::str::from_utf8(v).ok()?.trim().parse().ok())
+                .unwrap_or(0),
+        )
+    };
+    Ok(httparse::Status::Complete((head_len, framing)))
+}
+
+/// The length of the body at the start of `data`, or `None` while the body is incomplete.
+fn body_len(framing: &BodyFraming, data: &[u8]) -> Option<usize> {
+    if let BodyFraming::Length(len) = *framing {
+        return (data.len() >= len).then_some(len);
+    }
+    let mut pos = 0;
+    loop {
+        let httparse::Status::Complete((size_line_len, size)) =
+            httparse::parse_chunk_size(&data[pos..]).ok()?
+        else {
+            return None;
+        };
+        pos += size_line_len;
+        if size == 0 {
+            // The last chunk is followed by optional trailers and an empty line.
+            let mut trailers = [httparse::EMPTY_HEADER; 8];
+            return match httparse::parse_headers(&data[pos..], &mut trailers).ok()? {
+                httparse::Status::Complete((trailers_len, _)) => Some(pos + trailers_len),
+                httparse::Status::Partial => None,
+            };
+        }
+        pos += usize::try_from(size).ok()? + 2;
+        if data.len() < pos {
+            return None;
         }
     }
-    None
 }
 
 /// Reproducer for the "V2" manifest-only HTTP 5xx retry path when the
@@ -379,25 +467,8 @@ async fn ts_manifest_status_retry_post_with_json_body(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        retry_policies: Some(vec![manifest_http_5xx_retry_policy(
-            "manifest-5xx-retry",
-            Duration::from_millis(50),
-        )]),
-        configure: Some(Arc::new(|config| {
-            // Tighten trap retry to 3 attempts with tiny delays so this test
-            // fails fast (not via timeout) when the bug is present.
-            config.retry = RetryConfig {
-                max_attempts: 3,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(10),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-        })),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor =
+        start_with_overrides(deps, &context, manifest_retry_with_tight_trap_retry()).await?;
 
     // Server returns chaos-style 500 (does NOT consume request body, leaves
     // keep-alive connection open) for the first `fail_count` requests, then
@@ -416,7 +487,7 @@ async fn ts_manifest_status_retry_post_with_json_body(
     // replay; a single 400 surfaced to the guest means the host's resend
     // path poisoned a keep-alive connection.
     let fail_count: usize = 5;
-    let (port, counter, conn_counter, bad_requests) = start_chaos_post_server(fail_count).await;
+    let server = start_chaos_post_server(fail_count).await;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_ts)
@@ -433,14 +504,14 @@ async fn ts_manifest_status_retry_post_with_json_body(
             &component,
             &agent_id,
             "manifestStatusRetryPostTest",
-            data_value!("localhost", port as f64),
+            data_value!("localhost", server.port as f64),
         )
         .await?
         .into_typed::<bool>()?;
 
-    let observed = counter.load(Ordering::SeqCst);
-    let observed_conns = conn_counter.load(Ordering::SeqCst);
-    let observed_bad = bad_requests.load(Ordering::SeqCst);
+    let observed = server.requests.load(Ordering::SeqCst);
+    let observed_conns = server.connections.load(Ordering::SeqCst);
+    let observed_bad = server.bad_requests.load(Ordering::SeqCst);
     eprintln!(
         "chaos-post server observed: {observed} requests over {observed_conns} TCP connections, {observed_bad} of which were poisoned (400)"
     );
@@ -521,10 +592,14 @@ async fn step_b_handler(State(state): State<StepCounterState>) -> axum::response
         .unwrap()
 }
 
-async fn start_two_step_get_server(
-    fail_count_a: usize,
-    fail_count_b: usize,
-) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+struct TwoStepServer {
+    port: u16,
+    step_a: Arc<AtomicUsize>,
+    step_b: Arc<AtomicUsize>,
+    _server: LocalHttpServer,
+}
+
+async fn start_two_step_get_server(fail_count_a: usize, fail_count_b: usize) -> TwoStepServer {
     let counter_a = Arc::new(AtomicUsize::new(0));
     let counter_b = Arc::new(AtomicUsize::new(0));
     let state = StepCounterState {
@@ -537,15 +612,13 @@ async fn start_two_step_get_server(
         .route("/step-a", get(step_a_handler))
         .route("/step-b", get(step_b_handler))
         .with_state(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(
-        async move {
-            axum::serve(listener, app).await.unwrap();
-        }
-        .in_current_span(),
-    );
-    (port, counter_a, counter_b)
+    let server = LocalHttpServer::serve(app).await.unwrap();
+    TwoStepServer {
+        port: server.port(),
+        step_a: counter_a,
+        step_b: counter_b,
+        _server: server,
+    }
 }
 
 /// V2 reproducer #1: the host's inline status-code retry must re-arm for
@@ -568,26 +641,11 @@ async fn ts_manifest_status_retry_two_sequential_calls_are_both_re_armed(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        retry_policies: Some(vec![manifest_http_5xx_retry_policy(
-            "manifest-5xx-retry",
-            Duration::from_millis(50),
-        )]),
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 3,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(10),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-        })),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor =
+        start_with_overrides(deps, &context, manifest_retry_with_tight_trap_retry()).await?;
 
     let fail_count: usize = 3;
-    let (port, counter_a, counter_b) = start_two_step_get_server(fail_count, fail_count).await;
+    let server = start_two_step_get_server(fail_count, fail_count).await;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_ts)
@@ -604,13 +662,13 @@ async fn ts_manifest_status_retry_two_sequential_calls_are_both_re_armed(
             &component,
             &agent_id,
             "manifestStatusRetryTwoStepGet",
-            data_value!("127.0.0.1", port as f64),
+            data_value!("127.0.0.1", server.port as f64),
         )
         .await?
         .into_typed::<bool>()?;
 
-    let observed_a = counter_a.load(Ordering::SeqCst);
-    let observed_b = counter_b.load(Ordering::SeqCst);
+    let observed_a = server.step_a.load(Ordering::SeqCst);
+    let observed_b = server.step_b.load(Ordering::SeqCst);
     eprintln!(
         "two-step server observed: /step-a {observed_a} requests, /step-b {observed_b} requests"
     );
@@ -640,7 +698,13 @@ async fn ts_manifest_status_retry_two_sequential_calls_are_both_re_armed(
 /// - `GET /ok` → reads the request, replies `HTTP/1.1 200 OK`.
 /// - `GET /crash` → reads the request headers, increments the crash counter,
 ///   then drops the socket without sending any response bytes.
-async fn start_ok_then_crash_server() -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+struct OkThenCrashServer {
+    port: u16,
+    ok: Arc<AtomicUsize>,
+    crash: Arc<AtomicUsize>,
+}
+
+async fn start_ok_then_crash_server() -> OkThenCrashServer {
     let ok_counter = Arc::new(AtomicUsize::new(0));
     let crash_counter = Arc::new(AtomicUsize::new(0));
     let ok_for_task = ok_counter.clone();
@@ -706,7 +770,11 @@ async fn start_ok_then_crash_server() -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize
         .in_current_span(),
     );
 
-    (port, ok_counter, crash_counter)
+    OkThenCrashServer {
+        port,
+        ok: ok_counter,
+        crash: crash_counter,
+    }
 }
 
 /// V2 reproducer #3 (S3 — "process-crash mid-call"): a GET to `/ok`
@@ -728,25 +796,10 @@ async fn ts_manifest_status_retry_ok_then_crash_is_bounded(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        retry_policies: Some(vec![manifest_http_5xx_retry_policy(
-            "manifest-5xx-retry",
-            Duration::from_millis(50),
-        )]),
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 3,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(10),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-        })),
-        ..Default::default()
-    };
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor =
+        start_with_overrides(deps, &context, manifest_retry_with_tight_trap_retry()).await?;
 
-    let (port, ok_counter, crash_counter) = start_ok_then_crash_server().await;
+    let server = start_ok_then_crash_server().await;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_ts)
@@ -763,12 +816,12 @@ async fn ts_manifest_status_retry_ok_then_crash_is_bounded(
             &component,
             &agent_id,
             "manifestStatusRetryOkThenCrash",
-            data_value!("127.0.0.1", port as f64),
+            data_value!("127.0.0.1", server.port as f64),
         )
         .await;
 
-    let observed_ok = ok_counter.load(Ordering::SeqCst);
-    let observed_crash = crash_counter.load(Ordering::SeqCst);
+    let observed_ok = server.ok.load(Ordering::SeqCst);
+    let observed_crash = server.crash.load(Ordering::SeqCst);
     eprintln!(
         "ok-then-crash server observed: /ok {observed_ok} requests, /crash {observed_crash} requests; agent result is_err={}",
         result.is_err()
@@ -791,7 +844,14 @@ async fn ts_manifest_status_retry_ok_then_crash_is_bounded(
 ///
 /// - `POST /ok-post` → returns 200.
 /// - `POST /perma-500` → always returns 500.
-async fn start_v2_post_server() -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+struct V2PostServer {
+    port: u16,
+    ok: Arc<AtomicUsize>,
+    bad: Arc<AtomicUsize>,
+    _server: LocalHttpServer,
+}
+
+async fn start_v2_post_server() -> V2PostServer {
     let ok_counter = Arc::new(AtomicUsize::new(0));
     let bad_counter = Arc::new(AtomicUsize::new(0));
 
@@ -829,17 +889,13 @@ async fn start_v2_post_server() -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         )
         .with_state(state);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    tokio::spawn(
-        async move {
-            let _ = axum::serve(listener, router).await;
-        }
-        .in_current_span(),
-    );
-
-    (port, ok_counter, bad_counter)
+    let server = LocalHttpServer::serve(router).await.unwrap();
+    V2PostServer {
+        port: server.port(),
+        ok: ok_counter,
+        bad: bad_counter,
+        _server: server,
+    }
 }
 
 /// V2 reproducer (CheckoutAgentV2 / "ok then forever-500"): the agent does a
@@ -891,7 +947,7 @@ async fn ts_manifest_status_retry_v2_ok_then_forever_500_is_bounded(
     };
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
-    let (port, ok_counter, bad_counter) = start_v2_post_server().await;
+    let server = start_v2_post_server().await;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_ts)
@@ -911,12 +967,12 @@ async fn ts_manifest_status_retry_v2_ok_then_forever_500_is_bounded(
             &component,
             &agent_id,
             "manifestStatusRetryV2OkThenForever500",
-            data_value!("127.0.0.1", port as f64, request_timeout_ms),
+            data_value!("127.0.0.1", server.port as f64, request_timeout_ms),
         )
         .await;
 
-    let observed_ok = ok_counter.load(Ordering::SeqCst);
-    let observed_bad = bad_counter.load(Ordering::SeqCst);
+    let observed_ok = server.ok.load(Ordering::SeqCst);
+    let observed_bad = server.bad.load(Ordering::SeqCst);
     eprintln!(
         "v2-perma-500 server observed: /ok-post {observed_ok} requests, /perma-500 {observed_bad} requests; agent result is_err={}",
         result.is_err()

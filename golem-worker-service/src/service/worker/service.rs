@@ -59,10 +59,11 @@ use golem_common::model::agent::{
 };
 use golem_common::model::application::ApplicationName;
 use golem_common::model::authority::{
-    AgentTarget as DecisionAgentTarget, AuthorizationRequest, CatalogOperation, DesignatedKind,
-    EntityIdText, EnvironmentTarget, Grantors, InvocationOwner as DecisionInvocationOwner,
-    InvocationTarget, Operation, OperationShapeError, PromiseOwner, PromiseTarget, Resource,
-    Target as DecisionTarget, ToolTarget,
+    AgentTarget as DecisionAgentTarget, AgentVerb as DecisionAgentVerb, AuthorizationRequest,
+    CatalogOperation, DesignatedKind, EntityIdText, EnvironmentTarget, Grantors,
+    InvocationOwner as DecisionInvocationOwner, InvocationTarget, Operation, OperationPart,
+    OperationShapeError, PromiseOwner, PromiseTarget, Resource, Target as DecisionTarget,
+    ToolTarget, ToolVerb as DecisionToolVerb,
 };
 use golem_common::model::caller::{Caller, ClaimVisibility};
 use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
@@ -76,18 +77,20 @@ use golem_common::model::component::{
     CanonicalFilePath, ComponentId, ComponentRevision, PluginPriority,
 };
 use golem_common::model::deployment::DeploymentRevision;
+use golem_common::model::entity::EnvOverlay;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::model::filesystem::{
     FileByteSelection, FileReadError, FileReadHead, validate_file_read_path,
 };
 use golem_common::model::golem_issuer::GolemIssuer;
+use golem_common::model::invocation_session_public::validate_env_overlay;
 use golem_common::model::invocation_session_public::{
     InvocationSelector, JsonMethodInput, PublicAgentTarget, PublicConfigEntry, PublicErrorCode,
     PublicNativeToolTarget, PublicTypedValue,
 };
 use golem_common::model::oplog::OplogCursor;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntryWithIndex};
-use golem_common::model::tool::{ToolBindingOwner, ToolName, ToolSource};
+use golem_common::model::tool::{ToolBindingOwner, ToolName};
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{
     AgentFilter, AgentFingerprint, AgentId, IdempotencyKey, IdempotencyScope, InvocationId,
@@ -463,27 +466,23 @@ fn list_agents(component: &Component) -> WorkerResult<Operation> {
     .map_err(|error| WorkerServiceError::Internal(error.to_string()))
 }
 
-/// Authorizes a request to every agent of a component, such as describing its baseline tools.
-fn authorize_component_agents(
-    auth_ctx: &AuthCtx,
+/// Today's check of a request to every agent of a component, such as describing its baseline
+/// tools.
+fn component_agents_check(
     component: &Component,
     verb: AgentVerb,
     resource: AgentResourcePattern,
-) -> WorkerResult<()> {
-    auth_ctx
-        .authorize_permission(&PermissionTarget::Agent(ClassPermissionTarget {
-            owner: AgentOwnerPattern::ComponentAgents {
-                account: component.account_email.clone(),
-                application: component.application_name.clone(),
-                environment: component.environment_name.clone(),
-                component: component.component_name.clone(),
-            },
-            verb: Some(verb),
-            resource,
-        }))
-        .map_err(AuthServiceError::Unauthorized)?;
-
-    Ok(())
+) -> PermissionTarget {
+    PermissionTarget::Agent(ClassPermissionTarget {
+        owner: AgentOwnerPattern::ComponentAgents {
+            account: component.account_email.clone(),
+            application: component.application_name.clone(),
+            environment: component.environment_name.clone(),
+            component: component.component_name.clone(),
+        },
+        verb: Some(verb),
+        resource,
+    })
 }
 
 /// An agent operation as the decision request names it, with the card checks that today's code
@@ -516,6 +515,9 @@ enum AccessTarget {
         tool: ToolName,
         command: String,
     },
+    /// The tool part of the description of a tool bound to the agent. It has no card check
+    /// today.
+    HostedTool(ToolName),
     /// No decision yet; see `AgentAccess::unclassified`.
     Unclassified,
 }
@@ -550,6 +552,18 @@ impl AgentAccess {
         match &self.caller {
             Some(caller) => AuthorizationRequest::new(caller.clone(), operation),
             None => entry(operation),
+        }
+    }
+
+    fn tool_invocation_method_name(&self) -> WorkerResult<Option<&str>> {
+        match self.permissions.as_slice() {
+            [AgentPermission::Agent(AgentVerb::Invoke, AgentResourcePattern::Any)] => Ok(None),
+            [AgentPermission::Agent(AgentVerb::Invoke, AgentResourcePattern::Method(name))] => {
+                Ok(Some(&name.0))
+            }
+            _ => Err(WorkerServiceError::Internal(
+                "fresh tool invocation requires invocation access".into(),
+            )),
         }
     }
 
@@ -719,6 +733,19 @@ impl AgentAccess {
         }
     }
 
+    /// The description of a tool bound to the agent: `agent : view` on the agent, which today's
+    /// `view : *` answers, and `tool : view`, which today's REST path does not check.
+    fn hosted_tool(tool: ToolName) -> Self {
+        Self {
+            other: AccessTarget::HostedTool(tool),
+            ..Self::agent(
+                CatalogOperation::ViewHostedTool,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )
+        }
+    }
+
     /// The error of a denial of this access on `agent_id`. Its target is the target that the
     /// request names, so that REST answers as for a missing target of that kind: a promise, an
     /// invocation, or else the agent (5.3 Rule 21, D27).
@@ -731,9 +758,10 @@ impl AgentAccess {
                 DesignatedKind::Invocation,
                 OwnedInvocationId::new(owner.clone().unwrap_or_else(|| agent_id.into()), *id),
             ),
-            AccessTarget::Agent | AccessTarget::HostedExec { .. } | AccessTarget::Unclassified => {
-                UnknownId::new(DesignatedKind::Agent, agent_id)
-            }
+            AccessTarget::Agent
+            | AccessTarget::HostedExec { .. }
+            | AccessTarget::HostedTool(_)
+            | AccessTarget::Unclassified => UnknownId::new(DesignatedKind::Agent, agent_id),
         };
         WorkerServiceError::AgentAccessDenied { agent_id, target }
     }
@@ -791,6 +819,30 @@ impl AgentAccess {
                         vec![exec_check(owner.clone())].into(),
                         PartChecks::NotCheckedToday,
                     ],
+                ))
+            }
+            AccessTarget::HostedTool(tool) => {
+                let tool = ToolTarget {
+                    environment_id: agent.environment_id,
+                    tool_name: tool.clone(),
+                };
+                Ok((
+                    Operation::new(
+                        CatalogOperation::ViewHostedTool,
+                        vec![
+                            OperationPart::new(
+                                DecisionAgentVerb::View,
+                                Resource::None,
+                                DecisionTarget::Agent(agent),
+                            ),
+                            OperationPart::new(
+                                DecisionToolVerb::View,
+                                Resource::None,
+                                DecisionTarget::Tool(tool),
+                            ),
+                        ],
+                    )?,
+                    vec![checks.into(), PartChecks::NotCheckedToday],
                 ))
             }
         }
@@ -937,8 +989,8 @@ impl ManagedAgent {
 /// Why a request asks whether its caller may see the agents of a type.
 #[derive(Clone, Copy, Debug)]
 enum TypeQuestion {
-    /// The request lists agents. The listing decides itself, so its decision has its audit
-    /// record, allowed or denied.
+    /// The request lists agents. The listing makes one decision of its own, whatever the number
+    /// of registrations of the type, so it has one audit record, allowed or denied.
     Listing(Surface),
     /// A lookup before another operation, which decides and records itself. The lookup writes
     /// nothing; its caller records the refusal that answers the request, and only that one.
@@ -983,6 +1035,7 @@ pub struct PublicToolSessionStart {
     pub idempotency_key: String,
     pub attempt_id: uuid::Uuid,
     pub expected_deployment_revision: Option<DeploymentRevision>,
+    pub env_overlay: EnvOverlay,
 }
 
 pub struct StartedPublicAgentSession {
@@ -1052,13 +1105,13 @@ impl WorkerService {
     }
 
     /// Whether the caller may list the agents of `agent_type`, which `component` implements, as
-    /// today's type-wide `agent : view` check answers. A listing asks it before it scans.
+    /// today's type-wide `agent : view` check answers. It writes no record: a listing and a
+    /// lookup ask it for each registration of the type, and record their own answer.
     async fn may_list_agent_type(
         &self,
         auth: &AuthCtx,
         component: &Component,
         agent_type: &AgentTypeName,
-        question: TypeQuestion,
     ) -> WorkerResult<bool> {
         if auth.is_system() {
             return Ok(true);
@@ -1066,34 +1119,49 @@ impl WorkerService {
         let Ok(operation) = list_agents(component) else {
             return Ok(false);
         };
-        let check = agent_type_check(component, agent_type);
-        match question {
-            TypeQuestion::Listing(surface) => {
-                match self
-                    .decide_with(
-                        &self.audit,
-                        auth,
-                        self.entry_request(auth, operation),
-                        vec![vec![check].into()],
-                        surface,
-                    )
-                    .await
-                {
-                    Ok(_) => Ok(true),
-                    Err(error @ AuthorizationError::AuditUnavailable(_)) => Err(error.into()),
-                    Err(_) => Ok(false),
-                }
-            }
-            TypeQuestion::Lookup(_) => {
-                let authorizer = CompatibilityAuthorizer::new(auth, Vec::new())
-                    .with_type_checks([(agent_type.clone(), vec![check])]);
-                let request = self.entry_request(auth, operation);
-                Ok(authorizer
-                    .scope(&request)
-                    .await
-                    .agent_types
-                    .contains(agent_type))
-            }
+        let authorizer = CompatibilityAuthorizer::new(auth, Vec::new()).with_type_checks([(
+            agent_type.clone(),
+            vec![agent_type_check(component, agent_type)],
+        )]);
+        let request = self.entry_request(auth, operation);
+        Ok(authorizer
+            .scope(&request)
+            .await
+            .agent_types
+            .contains(agent_type))
+    }
+
+    /// Decides the listing of the agents of `agent_type` in the components that implement it,
+    /// with the type-wide check of each of them and its audit record. A listing makes this one
+    /// decision, whatever the number of registrations of the type, so its record names every card
+    /// that allows a registration that the listing scans.
+    async fn decide_type_listing(
+        &self,
+        auth: &AuthCtx,
+        components: &[&Component],
+        agent_type: &AgentTypeName,
+        surface: Surface,
+    ) -> WorkerResult<bool> {
+        let Some(Ok(operation)) = components.first().map(|component| list_agents(component)) else {
+            return Ok(false);
+        };
+        let checks = components
+            .iter()
+            .map(|component| agent_type_check(component, agent_type))
+            .collect::<Vec<_>>();
+        match self
+            .decide_with(
+                &self.audit,
+                auth,
+                self.entry_request(auth, operation),
+                vec![checks.into()],
+                surface,
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error @ AuthorizationError::AuditUnavailable(_)) => Err(error.into()),
+            Err(_) => Ok(false),
         }
     }
 
@@ -1293,40 +1361,31 @@ impl WorkerService {
         access: &AgentAccess,
         surface: Surface,
     ) -> WorkerResult<()> {
+        if !access.is_lookup() {
+            let (operation, checks) =
+                golem_service_base::model::auth::tool_invocation::tool_invocation_authorization(
+                    component,
+                    owner_agent,
+                    ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?,
+                    command_path,
+                    access.tool_invocation_method_name()?,
+                )
+                .map_err(WorkerServiceError::TypeChecker)?;
+            self.decide(auth_ctx, access, operation, checks, surface)
+                .await
+                .map_err(AuthServiceError::Unauthorized)?;
+            return Ok(());
+        }
         let owner = agent_owner(component, owner_agent, None);
         let checks = access
             .permissions
             .iter()
             .map(|permission| permission.target(owner.clone()))
             .collect::<Vec<_>>();
-        let operation = ToolName::try_from(tool_name)
-            .map_err(|error| error.to_string())
-            .and_then(|tool_name| {
-                Operation::single(
-                    CatalogOperation::InvokeTool,
-                    Resource::Command(command_path.join(" ")),
-                    DecisionTarget::Tool(ToolTarget {
-                        environment_id: component.environment_id,
-                        tool_name,
-                    }),
-                )
-                .map_err(|error| error.to_string())
-            });
-        let result = match operation {
-            Ok(operation) if !access.is_lookup() => self
-                .decide(auth_ctx, access, operation, vec![checks.into()], surface)
-                .await
-                .map(|_| ()),
-            other => {
-                if let Err(error) = other {
-                    tracing::error!("Tool call {tool_name} has no valid decision request: {error}");
-                }
-                checks
-                    .iter()
-                    .try_for_each(|check| auth_ctx.authorize_permission(check))
-            }
-        };
-        result.map_err(AuthServiceError::Unauthorized)?;
+        checks
+            .iter()
+            .try_for_each(|check| auth_ctx.authorize_permission(check))
+            .map_err(AuthServiceError::Unauthorized)?;
         Ok(())
     }
 
@@ -1534,12 +1593,7 @@ impl WorkerService {
             return Err(not_found());
         }
         if !self
-            .may_list_agent_type(
-                auth_ctx,
-                &component,
-                agent_type_name,
-                TypeQuestion::Lookup(surface),
-            )
+            .may_list_agent_type(auth_ctx, &component, agent_type_name)
             .await?
         {
             self.record_type_refusal(auth_ctx, &component, agent_type_name, surface)
@@ -1551,8 +1605,9 @@ impl WorkerService {
 
     /// Authorizes the retained namespace before scanning agents, without requiring its
     /// current implementer. Every returned agent still needs its recorded owner's permission.
-    /// A lookup that the caller may make on no registration is not found, and its first refusal
-    /// is the answer that gets a record.
+    /// A listing makes one decision, on every registration that the caller may see, else on the
+    /// first registration. A lookup that the caller may make on no registration is not found,
+    /// and its first refusal is the answer that gets a record.
     async fn retained_agent_types(
         &self,
         environment_id: EnvironmentId,
@@ -1560,31 +1615,52 @@ impl WorkerService {
         auth: &AuthCtx,
         question: TypeQuestion,
     ) -> WorkerResult<Vec<(RegisteredAgentType, Component)>> {
+        let not_found =
+            || RegistryServiceError::NotFound(format!("Agent type {name} not found")).into();
         let (allowed, refused) = self
-            .split_retained_agent_types(environment_id, name, auth, question)
+            .split_retained_agent_types(environment_id, name, auth)
             .await?;
-        if allowed.is_empty() {
-            if let (TypeQuestion::Lookup(surface), Some((_, component))) =
-                (question, refused.first())
-            {
-                self.record_type_refusal(auth, component, name, surface)
-                    .await;
+        match question {
+            TypeQuestion::Listing(surface) => {
+                let decided = if allowed.is_empty() {
+                    &refused[..refused.len().min(1)]
+                } else {
+                    &allowed[..]
+                };
+                let components = decided
+                    .iter()
+                    .map(|(_, component)| component)
+                    .collect::<Vec<_>>();
+                if !components.is_empty()
+                    && !self
+                        .decide_type_listing(auth, &components, name, surface)
+                        .await?
+                {
+                    return Err(not_found());
+                }
             }
-            return Err(
-                RegistryServiceError::NotFound(format!("Agent type {name} not found")).into(),
-            );
+            TypeQuestion::Lookup(surface) => {
+                if allowed.is_empty()
+                    && let Some((_, component)) = refused.first()
+                {
+                    self.record_type_refusal(auth, component, name, surface)
+                        .await;
+                }
+            }
+        }
+        if allowed.is_empty() {
+            return Err(not_found());
         }
         Ok(allowed)
     }
 
     /// The retained registrations of the type that the caller may see, and the ones it may not
-    /// see. A lookup records no refusal here: its caller records the one that answers it.
+    /// see. It records nothing: its caller records the decision that answers the request.
     async fn split_retained_agent_types(
         &self,
         environment_id: EnvironmentId,
         name: &AgentTypeName,
         auth: &AuthCtx,
-        question: TypeQuestion,
     ) -> WorkerResult<(
         Vec<(RegisteredAgentType, Component)>,
         Vec<(RegisteredAgentType, Component)>,
@@ -1599,10 +1675,7 @@ impl WorkerService {
                     registered.implemented_by.component_revision,
                 )
                 .await?;
-            if self
-                .may_list_agent_type(auth, &component, name, question)
-                .await?
-            {
+            if self.may_list_agent_type(auth, &component, name).await? {
                 allowed.push((registered, component));
             } else {
                 refused.push((registered, component));
@@ -1976,16 +2049,19 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<()> {
+        // An interrupt that recovers immediately is a simulated crash, which today's interrupt
+        // check allows.
+        let operation = if recover_immediately {
+            CatalogOperation::SimulateCrash
+        } else {
+            CatalogOperation::InterruptAgent
+        };
         let agent = self
             .managed_agent(
                 agent_id,
                 expected_fingerprint,
                 &auth_ctx,
-                &AgentAccess::agent(
-                    CatalogOperation::InterruptAgent,
-                    AgentVerb::Interrupt,
-                    AgentResourcePattern::Empty,
-                ),
+                &AgentAccess::agent(operation, AgentVerb::Interrupt, AgentResourcePattern::Empty),
                 surface,
             )
             .await?;
@@ -2198,6 +2274,7 @@ impl WorkerService {
         &self,
         agent_id: &OwnedAgentId,
         force: bool,
+        wake: bool,
         expected_fingerprint: Option<AgentFingerprint>,
         auth_ctx: AuthCtx,
         surface: Surface,
@@ -2220,6 +2297,7 @@ impl WorkerService {
             .resume(
                 &agent_id.agent_id,
                 force,
+                wake,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
                 auth_ctx,
@@ -3591,36 +3669,21 @@ impl WorkerService {
             let Some(tool) = start.external_tool.as_ref() else {
                 unreachable!("a fresh owner is an external tool's");
             };
-            let component = self
-                .creating_component(environment_id, component_id)
-                .await?;
-            let command_path = self
-                .canonical_tool_command_path(
-                    &component,
-                    &ToolBindingOwner::ComponentBaseline {
-                        component_id: component.id,
-                    },
+            let (target, component, command_path, final_key) = self
+                .standalone_tool_target(
+                    environment_id,
+                    component_id,
                     &tool.tool_name,
                     &tool.command_path,
+                    &request_key,
+                    &access,
+                    &auth_ctx,
+                    surface,
                 )
-                .await?;
-            let (owner, final_key) = self
-                .standalone_tool_owner(&component, &tool.tool_name, &command_path, &request_key)
                 .await?;
             if let Some(final_key) = final_key {
                 start.idempotency_key = Some(final_key.into());
             }
-            let target = RoutedTarget::fresh_tool_owner(owner, component.id);
-            self.authorize_fresh_tool_owner(
-                &auth_ctx,
-                &component,
-                target.agent_id,
-                &tool.tool_name,
-                &command_path,
-                &access,
-                surface,
-            )
-            .await?;
             if let Some(tool) = start.external_tool.as_mut() {
                 tool.command_path = command_path;
             }
@@ -4356,6 +4419,7 @@ impl WorkerService {
                 expected_deployment_revision: start
                     .expected_deployment_revision
                     .map(DeploymentRevision::get),
+                env_overlay: start.env_overlay.into_iter().collect(),
             }),
         };
         routed.apply(&mut trusted_start);
@@ -4927,7 +4991,13 @@ impl WorkerService {
                     },
                 };
                 let command_path = self
-                    .canonical_tool_command_path(&agent.component, &owner, tool_name, command_path)
+                    .canonical_tool_command_path(
+                        &agent.component,
+                        &owner,
+                        tool_name,
+                        command_path,
+                        auth,
+                    )
                     .await?;
                 let fingerprint = agent.metadata.fingerprint;
                 Ok((
@@ -4941,35 +5011,22 @@ impl WorkerService {
                 ))
             }
             (None, Some(component_id)) => {
-                let component = self
-                    .creating_component(environment_id, Some(component_id))
-                    .await?;
-                let command_path = self
-                    .canonical_tool_command_path(
-                        &component,
-                        &ToolBindingOwner::ComponentBaseline { component_id },
+                let (target, component, command_path, final_key) = self
+                    .standalone_tool_target(
+                        environment_id,
+                        Some(component_id),
                         tool_name,
                         command_path,
+                        request_key,
+                        &AgentAccess::new(
+                            CatalogOperation::InvokeTool,
+                            Resource::None,
+                            [AgentPermission::Agent(verb, AgentResourcePattern::Any)],
+                        ),
+                        auth,
+                        surface,
                     )
                     .await?;
-                let (owner, final_key) = self
-                    .standalone_tool_owner(&component, tool_name, &command_path, request_key)
-                    .await?;
-                let target = RoutedTarget::fresh_tool_owner(owner, component_id);
-                self.authorize_fresh_tool_owner(
-                    auth,
-                    &component,
-                    target.agent_id,
-                    tool_name,
-                    &command_path,
-                    &AgentAccess::new(
-                        CatalogOperation::InvokeTool,
-                        Resource::None,
-                        [AgentPermission::Agent(verb, AgentResourcePattern::Any)],
-                    ),
-                    surface,
-                )
-                .await?;
                 Ok((target, component, None, true, command_path, final_key, name))
             }
             _ => Err(WorkerServiceError::TypeChecker(
@@ -4991,6 +5048,7 @@ impl WorkerService {
                 "external tool input is required".to_string(),
             ));
         }
+        validate_env_overlay(&request.env_overlay).map_err(WorkerServiceError::TypeChecker)?;
         if request.schedule_at.is_some()
             && !matches!(request.mode, NativeToolInvocationMode::Schedule)
         {
@@ -5083,6 +5141,7 @@ impl WorkerService {
                 stderr: false,
                 fresh_owner,
                 expected_deployment_revision: None,
+                env_overlay: request.env_overlay.into_iter().collect(),
             }),
         };
         target.apply(&mut start);
@@ -5152,6 +5211,10 @@ impl WorkerService {
         auth: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<NativeToolDefinition> {
+        // A tool name that is not valid names no tool, so the request is refused before any
+        // check, and reveals nothing.
+        let tool_name = ToolName::try_from(request.tool_name.as_str())
+            .map_err(WorkerServiceError::TypeChecker)?;
         let (component, owner) = match (request.agent_id, request.component_id) {
             (Some(agent_id), None) => {
                 self.require_agent_address(
@@ -5167,11 +5230,7 @@ impl WorkerService {
                         &OwnedAgentId::new(environment_id, &agent_id),
                         None,
                         &auth,
-                        &AgentAccess::agent(
-                            CatalogOperation::ViewAgent,
-                            AgentVerb::View,
-                            AgentResourcePattern::Any,
-                        ),
+                        &AgentAccess::hosted_tool(tool_name.clone()),
                         surface,
                     )
                     .await?;
@@ -5196,12 +5255,8 @@ impl WorkerService {
                 let component = self
                     .creating_component(environment_id, Some(component_id))
                     .await?;
-                authorize_component_agents(
-                    &auth,
-                    &component,
-                    AgentVerb::View,
-                    AgentResourcePattern::Any,
-                )?;
+                self.authorize_component_tool(&auth, &component, &tool_name, surface)
+                    .await?;
                 (
                     component,
                     ToolBindingOwner::ComponentBaseline { component_id },
@@ -5214,13 +5269,44 @@ impl WorkerService {
             }
         };
         let (definition, deployment_revision) = self
-            .effective_tool_definition(&component, &owner, &request.tool_name)
+            .effective_tool_definition(&component, &owner, tool_name.as_str(), &auth)
             .await?;
         Ok(NativeToolDefinition {
             definition,
             component_revision: component.revision,
             deployment_revision,
         })
+    }
+
+    /// Decides the description of a tool of `component`'s environment by name: `tool : view` on
+    /// the tool, which today's `view : *` on every agent of the component answers.
+    async fn authorize_component_tool(
+        &self,
+        auth: &AuthCtx,
+        component: &Component,
+        tool_name: &ToolName,
+        surface: Surface,
+    ) -> WorkerResult<()> {
+        let check = component_agents_check(component, AgentVerb::View, AgentResourcePattern::Any);
+        let operation = Operation::single(
+            CatalogOperation::ViewTool,
+            Resource::None,
+            DecisionTarget::Tool(ToolTarget {
+                environment_id: component.environment_id,
+                tool_name: tool_name.clone(),
+            }),
+        )
+        .map_err(|error| WorkerServiceError::Internal(error.to_string()))?;
+        self.decide_with(
+            &self.audit,
+            auth,
+            self.entry_request(auth, operation),
+            vec![vec![check].into()],
+            surface,
+        )
+        .await
+        .map_err(AuthServiceError::Unauthorized)?;
+        Ok(())
     }
 
     /// The definition of the tool named `tool_name` as `owner` of `component` sees it, with the
@@ -5230,6 +5316,7 @@ impl WorkerService {
         component: &Component,
         owner: &ToolBindingOwner,
         tool_name: &str,
+        auth: &AuthCtx,
     ) -> WorkerResult<(golem_common::schema::tool::Tool, DeploymentRevision)> {
         let state = self
             .component_service
@@ -5241,9 +5328,51 @@ impl WorkerService {
                 )
             })?;
         let tool_name = ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?;
-        let registered = state.registered_tools.get(&tool_name).ok_or_else(|| {
-            WorkerServiceError::TypeChecker(format!("tool '{tool_name}' is not registered"))
-        })?;
+        let Some(registered) = state.registered_tools.get(&tool_name) else {
+            if !state.mcp_imports.is_empty() {
+                self.agent_types
+                    .authorize_environment(component.environment_id, auth)
+                    .await?;
+            }
+            for index in 0..state.mcp_imports.len() {
+                let source = golem_common::model::mcp_import::McpImportSource {
+                    environment_id: component.environment_id,
+                    deployment_revision: state.deployment_revision,
+                    import_index: index.try_into().map_err(|_| {
+                        WorkerServiceError::TypeChecker("too many MCP imports".into())
+                    })?,
+                    upstream_tool_name: String::new(),
+                };
+                let observation = self
+                    .component_service
+                    .resolve_mcp_import(&source, auth)
+                    .await?;
+                if let Some(tool) = observation
+                    .tools
+                    .into_iter()
+                    .find(|tool| tool.definition.name() == Some(tool_name.as_str()))
+                {
+                    let activation =
+                        golem_service_base::model::mcp_import::tool_activation_from_mcp(
+                            source,
+                            observation.protocol_version,
+                            tool,
+                            &state,
+                            component,
+                            owner,
+                        )
+                        .map_err(WorkerServiceError::TypeChecker)?;
+                    let definition = activation
+                        .middleware_chain
+                        .map(|chain| chain.effective_definition)
+                        .unwrap_or(activation.registered_tool.definition);
+                    return Ok((definition, state.deployment_revision));
+                }
+            }
+            return Err(WorkerServiceError::TypeChecker(format!(
+                "tool '{tool_name}' is not registered"
+            )));
+        };
         if !state
             .tool_bindings
             .get(owner)
@@ -5312,6 +5441,245 @@ impl WorkerService {
         .into())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn standalone_tool_target(
+        &self,
+        environment_id: EnvironmentId,
+        component_id: Option<ComponentId>,
+        tool_name: &str,
+        command_path: &[String],
+        request_key: &InvocationRequestKey,
+        access: &AgentAccess,
+        auth: &AuthCtx,
+        surface: Surface,
+    ) -> WorkerResult<(RoutedTarget, Component, Vec<String>, Option<IdempotencyKey>)> {
+        let component_id = component_id.ok_or_else(|| {
+            WorkerServiceError::TypeChecker("component_id is required for a standalone tool".into())
+        })?;
+        let name = ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?;
+        // The root has no aliases. Named retries use the current presentation, not the
+        // retained activation: an old canonical spelling may now name another command.
+        let retained_path = if command_path.is_empty() {
+            Some(Vec::new())
+        } else {
+            let component = self
+                .creating_component(environment_id, Some(component_id))
+                .await?;
+            let state = self
+                .component_service
+                .get_tool_deployment_state(environment_id, component_id, component.revision)
+                .await?;
+            if let Some(state) = state {
+                let owner = ToolBindingOwner::ComponentBaseline { component_id };
+                let registrations = state
+                    .registered_tool_middlewares
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let definition = if let Some(registered) = state.registered_tools.get(&name) {
+                    if !state
+                        .tool_bindings
+                        .get(&owner)
+                        .is_some_and(|bindings| bindings.contains_key(&name))
+                    {
+                        return Err(WorkerServiceError::TypeChecker(format!(
+                            "tool '{name}' is not bound to the target owner"
+                        )));
+                    }
+                    Some(
+                        state
+                            .tool_middleware_chains
+                            .get(&owner)
+                            .and_then(|chains| chains.get(&name))
+                            .map(|chain| &chain.effective_definition)
+                            .unwrap_or(&registered.registration.definition),
+                    )
+                } else if !state.mcp_imports.is_empty() {
+                    let configuration = &state.tool_middleware_configuration;
+                    golem_common::model::tool_middleware::compile::tool_middleware_command_presentation(
+                        &registrations,
+                        &configuration.universal,
+                        configuration.environment_bindings.get(&name),
+                        None,
+                    )
+                    .map_err(WorkerServiceError::TypeChecker)?
+                } else {
+                    None
+                };
+                definition.and_then(|definition| definition.canonical_command_path(command_path))
+            } else {
+                None
+            }
+        };
+        if let Some(command_path) = retained_path
+            && let Some(type_id) = self.agent_types.tool_type_id(environment_id, &name).await?
+        {
+            let (owner, final_key) = Self::standalone_tool_identity(
+                environment_id,
+                type_id,
+                &name,
+                &command_path,
+                request_key,
+            );
+            // Authorize the candidate owner against its pinned binding component before the
+            // metadata probe, so a denied caller never reaches the executor and a probe failure
+            // cannot hide the denial.
+            let component = self
+                .creating_component(environment_id, Some(component_id))
+                .await?;
+            self.authorize_fresh_tool_owner(
+                auth,
+                &component,
+                owner,
+                tool_name,
+                &command_path,
+                access,
+                surface,
+            )
+            .await?;
+            match self
+                .worker_client
+                .get_metadata(&owner, environment_id, false, auth.clone())
+                .await
+            {
+                Ok(existing) => {
+                    let pinned_revision = component.revision;
+                    let component = self
+                        .component_service
+                        .get_revision(existing.component_id, existing.metadata.component_revision)
+                        .await?;
+                    let agent = ManagedAgent {
+                        agent_id: OwnedAgentId::new(environment_id, &owner),
+                        component,
+                        metadata: existing.metadata,
+                        state_oplog_index: existing.state_oplog_index,
+                    };
+                    if agent.metadata.owner_kind != OwnerKind::StandaloneTool
+                        || agent.component.id != component_id
+                    {
+                        return Err(WorkerExecutorError::CreateIdempotencyKeyConflict {
+                            agent_id: owner,
+                        }
+                        .into());
+                    }
+                    // The retained owner keeps the revision it started with; authorize that
+                    // revision too when it differs from the current binding component.
+                    if agent.component.revision != pinned_revision {
+                        self.authorize_fresh_tool_owner(
+                            auth,
+                            &agent.component,
+                            owner,
+                            tool_name,
+                            &command_path,
+                            access,
+                            surface,
+                        )
+                        .await?;
+                    }
+                    return Ok((
+                        RoutedTarget::fresh_tool_owner(owner, component_id),
+                        agent.component,
+                        command_path,
+                        final_key,
+                    ));
+                }
+                Err(error) if is_agent_not_found(&error) => {
+                    // The candidate's canonical path already determines its identity. It was
+                    // authorized before discovery; validate that the current tool exposes it.
+                    let command_path = self
+                        .canonical_tool_command_path(
+                            &component,
+                            &ToolBindingOwner::ComponentBaseline { component_id },
+                            tool_name,
+                            &command_path,
+                            auth,
+                        )
+                        .await?;
+                    return Ok((
+                        RoutedTarget::fresh_tool_owner(owner, component_id),
+                        component,
+                        command_path,
+                        final_key,
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let component = self
+            .creating_component(environment_id, Some(component_id))
+            .await?;
+        let command_path = self
+            .canonical_tool_command_path(
+                &component,
+                &ToolBindingOwner::ComponentBaseline { component_id },
+                tool_name,
+                command_path,
+                auth,
+            )
+            .await?;
+        let retained = self.agent_types.tool_type_id(environment_id, &name).await?;
+        let allocation = match retained {
+            Some(type_id) => {
+                golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation::Allowed(
+                    type_id,
+                )
+            }
+            None if access.is_lookup() => {
+                return Err(WorkerServiceError::TypeChecker(format!(
+                    "tool '{name}' is not registered"
+                )));
+            }
+            None => {
+                self.agent_types
+                    .allocate_imported_tool_type_id(
+                        &golem_service_base::model::auth::tool_invocation::ImportedToolInvocation {
+                            environment_id,
+                            component_id,
+                            component_revision: component.revision,
+                            tool_name: name.clone(),
+                            command_path: command_path.clone(),
+                            unique: StandaloneToolInvocation::for_request(
+                                environment_id,
+                                &name,
+                                &command_path,
+                                request_key,
+                            ),
+                            method_name: access.tool_invocation_method_name()?.map(str::to_string),
+                        },
+                        auth,
+                    )
+                    .await?
+            }
+        };
+        use golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation;
+        let (ToolTypeIdAllocation::Allowed(type_id) | ToolTypeIdAllocation::Denied(type_id)) =
+            allocation;
+        let (owner, final_key) = Self::standalone_tool_identity(
+            environment_id,
+            type_id,
+            &name,
+            &command_path,
+            request_key,
+        );
+        let target = RoutedTarget::fresh_tool_owner(owner, component_id);
+        self.authorize_fresh_tool_owner(
+            auth,
+            &component,
+            owner,
+            tool_name,
+            &command_path,
+            access,
+            surface,
+        )
+        .await?;
+        if matches!(allocation, ToolTypeIdAllocation::Denied(_)) {
+            return Err(WorkerServiceError::Internal(
+                "tool allocation and ordinary admission decisions disagree".into(),
+            ));
+        }
+        Ok((target, component, command_path, final_key))
+    }
+
     pub(crate) async fn standalone_tool_owner(
         &self,
         component: &Component,
@@ -5320,57 +5688,35 @@ impl WorkerService {
         request_key: &InvocationRequestKey,
     ) -> WorkerResult<(AgentId, Option<IdempotencyKey>)> {
         let name = ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?;
-        let state = self
-            .component_service
-            .get_tool_deployment_state(component.environment_id, component.id, component.revision)
+        let type_id = self
+            .agent_types
+            .tool_type_id(component.environment_id, &name)
             .await?
             .ok_or_else(|| {
-                WorkerServiceError::TypeChecker(
-                    "no tool deployment is active for the target".into(),
-                )
+                WorkerServiceError::TypeChecker(format!("tool '{name}' is not registered"))
             })?;
-        let tool = state.registered_tools.get(&name).ok_or_else(|| {
-            WorkerServiceError::TypeChecker(format!("tool '{name}' is not registered"))
-        })?;
-        if matches!(tool.registration.source, ToolSource::Component { .. }) {
-            let unique = match request_key {
-                InvocationRequestKey::External { scope, key } => {
-                    StandaloneToolInvocation::unique_part(
-                        component.environment_id,
-                        &name,
-                        Some(scope.clone()),
-                        &command_path.join(" "),
-                        Some(key),
-                    )
-                }
-                InvocationRequestKey::Unkeyed(uuid) => InvocationId(*uuid),
-                InvocationRequestKey::Internal(_) | InvocationRequestKey::RouteSession { .. } => {
-                    let operation = golem_common::model::InvocationOperation::tool_operation(
-                        &name,
-                        command_path,
-                    );
-                    InvocationId(uuid::Uuid::new_v5(
-                        &component.environment_id.0,
-                        request_key.owner_key(&operation).value.as_bytes(),
-                    ))
-                }
-            };
-            Ok((
-                AgentId::standalone_tool_invocation(component.environment_id, tool.type_id, unique),
-                Some(IdempotencyKey::new(unique.to_string())),
-            ))
-        } else {
-            let operation =
-                golem_common::model::InvocationOperation::tool_operation(&name, command_path);
-            Ok((
-                AgentId::external_tool_owner(
-                    component.environment_id,
-                    component.id,
-                    &request_key.owner_key(&operation),
-                ),
-                None,
-            ))
-        }
+        Ok(Self::standalone_tool_identity(
+            component.environment_id,
+            type_id,
+            &name,
+            command_path,
+            request_key,
+        ))
+    }
+
+    fn standalone_tool_identity(
+        environment_id: EnvironmentId,
+        type_id: golem_common::model::type_id::TypeId,
+        name: &ToolName,
+        command_path: &[String],
+        request_key: &InvocationRequestKey,
+    ) -> (AgentId, Option<IdempotencyKey>) {
+        let unique =
+            StandaloneToolInvocation::for_request(environment_id, name, command_path, request_key);
+        (
+            AgentId::standalone_tool_invocation(environment_id, type_id, unique),
+            Some(IdempotencyKey::new(unique.to_string())),
+        )
     }
 
     /// The canonical form of `command_path` in the tool named `tool_name` as `owner` of
@@ -5382,9 +5728,10 @@ impl WorkerService {
         owner: &ToolBindingOwner,
         tool_name: &str,
         command_path: &[String],
+        auth: &AuthCtx,
     ) -> WorkerResult<Vec<String>> {
         let (definition, _) = self
-            .effective_tool_definition(component, owner, tool_name)
+            .effective_tool_definition(component, owner, tool_name, auth)
             .await?;
         definition
             .canonical_command_path(command_path)
@@ -5426,12 +5773,7 @@ impl WorkerService {
             match (request.agent_id, request.parameters) {
                 (Some(agent_id), None) => {
                     let (retained, refused) = self
-                        .split_retained_agent_types(
-                            environment_id,
-                            agent_type_name,
-                            &auth,
-                            TypeQuestion::Lookup(surface),
-                        )
+                        .split_retained_agent_types(environment_id, agent_type_name, &auth)
                         .await
                         .map_err(|error| match error {
                             WorkerServiceError::RegistryServiceError(
@@ -5711,8 +6053,8 @@ mod tests {
     };
     use crate::api::agents::{
         AgentInvocationMode, AgentInvocationRequest, AgentKeyRequest, CreateAgentRequest,
-        NativeToolDescribeRequest, NativeToolInvocationMode, NativeToolInvocationRequest,
-        NativeToolResult,
+        NativeToolDefinition, NativeToolDescribeRequest, NativeToolInvocationMode,
+        NativeToolInvocationRequest, NativeToolResult,
     };
     use crate::service::agent_resolution_cache::AgentResolutionCache;
     use crate::service::agent_types::AgentTypeResolver;
@@ -5721,7 +6063,8 @@ mod tests {
     use crate::service::limit::{LimitService, LimitServiceError};
     use crate::service::worker::FoundAgents;
     use crate::service::worker::{
-        ExistingAgent, RoutedTarget, WorkerClient, WorkerResult, WorkerServiceError, WorkerStream,
+        ExistingAgent, InvocationCallerRead, RoutedTarget, WorkerClient, WorkerResult,
+        WorkerServiceError, WorkerStream,
     };
     use async_trait::async_trait;
     use futures::{StreamExt, stream};
@@ -5809,11 +6152,13 @@ mod tests {
         let declarations = vec![
             AgentConfigDeclarationSchema {
                 source: AgentConfigSource::Local,
+                default_value: None,
                 path: vec!["optional".to_string()],
                 value_type: SchemaType::option(SchemaType::string()),
             },
             AgentConfigDeclarationSchema {
                 source: AgentConfigSource::Local,
+                default_value: None,
                 path: vec!["result".to_string()],
                 value_type: SchemaType::result(golem_common::schema::ResultSpec {
                     ok: Some(Box::new(SchemaType::string())),
@@ -5822,6 +6167,7 @@ mod tests {
             },
             AgentConfigDeclarationSchema {
                 source: AgentConfigSource::Local,
+                default_value: None,
                 path: vec!["variant".to_string()],
                 value_type: SchemaType::variant(vec![golem_common::schema::VariantCaseType {
                     name: "payload".to_string(),
@@ -5831,6 +6177,7 @@ mod tests {
             },
             AgentConfigDeclarationSchema {
                 source: AgentConfigSource::Local,
+                default_value: None,
                 path: vec!["union".to_string()],
                 value_type: SchemaType::union(golem_common::schema::UnionSpec {
                     branches: vec![golem_common::schema::UnionBranch {
@@ -6323,6 +6670,10 @@ mod tests {
 
     type RecordedCardTransfer = (AgentId, EnvironmentId, Uuid, CardId, StoredCard, AuthCtx);
 
+    /// The type IDs that `TestRegistryService` assigns to the tools `weather` and
+    /// `renamed-weather`; the executor addresses of their standalone owners carry these tags.
+    const STANDALONE_TOOL_TYPE_IDS: [u32; 2] = [1, 44];
+
     struct RecordingWorkerClient {
         component_id: ComponentId,
         metadata_agent_type_name: Mutex<Option<AgentTypeName>>,
@@ -6349,6 +6700,7 @@ mod tests {
         invocation_output: Mutex<AgentInvocationOutput>,
         invocation_error: Mutex<Option<WorkerExecutorError>>,
         metadata_component_revision: Mutex<Option<ComponentRevision>>,
+        retained_metadata: Mutex<HashMap<AgentId, ExistingAgent>>,
         listed_agents: Mutex<(Option<ScanCursor>, Vec<ExistingAgent>)>,
         file_read_missing: Mutex<bool>,
         find_calls: std::sync::atomic::AtomicUsize,
@@ -6357,6 +6709,9 @@ mod tests {
         oplog_entry_reads: Mutex<Vec<(OplogIndex, Option<ComponentRevision>, ClaimVisibility)>>,
         invocation_summary:
             Mutex<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>,
+        invocation_caller: Mutex<Option<Caller>>,
+        invocation_request_indexes: Mutex<std::collections::VecDeque<u64>>,
+        invocation_caller_reads: Mutex<Vec<InvocationCallerRead>>,
         invocation_reads: Mutex<Vec<(AgentId, golem_common::model::InvocationId)>>,
         revert_resolution_error: Mutex<Option<String>>,
         oplog_page_first_index: Mutex<u64>,
@@ -6395,6 +6750,7 @@ mod tests {
                 invocation_output: Mutex::new(invocation_output),
                 invocation_error: Mutex::new(None),
                 metadata_component_revision: Mutex::new(None),
+                retained_metadata: Mutex::new(HashMap::new()),
                 listed_agents: Mutex::new((None, Vec::new())),
                 file_read_missing: Mutex::new(false),
                 find_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -6402,6 +6758,9 @@ mod tests {
                 fingerprint: AgentFingerprint::new(),
                 oplog_entry_reads: Mutex::new(Vec::new()),
                 invocation_summary: Mutex::new(None),
+                invocation_caller: Mutex::new(None),
+                invocation_request_indexes: Mutex::new([6].into()),
+                invocation_caller_reads: Mutex::new(Vec::new()),
                 invocation_reads: Mutex::new(Vec::new()),
                 revert_resolution_error: Mutex::new(None),
                 oplog_page_first_index: Mutex::new(0),
@@ -6427,6 +6786,45 @@ mod tests {
 
         fn set_invocation_output(&self, output: AgentInvocationOutput) {
             *self.invocation_output.lock().unwrap() = output;
+        }
+
+        /// Whether the standalone tool owner `agent_id` exists: a create or an invocation already
+        /// reached it, or the executor reports the invocation it owns.
+        fn has_tool_owner(&self, environment_id: EnvironmentId, agent_id: &AgentId) -> bool {
+            let reported = self
+                .invocation_summary
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|summary| summary.invocation_id)
+                .zip(agent_id.type_id())
+                .is_some_and(|(invocation_id, type_id)| {
+                    AgentId::standalone_tool_invocation(
+                        environment_id,
+                        type_id,
+                        golem_common::model::InvocationId(invocation_id.into()),
+                    ) == *agent_id
+                });
+            reported
+                || self.created_agent_ids.lock().unwrap().contains(agent_id)
+                || self
+                    .invoked_targets
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|target| target.agent_id == *agent_id)
+                || self
+                    .invocations
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(invoked, _, _)| invoked == agent_id)
+                || self
+                    .invocation_session_starts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(started, _)| started == agent_id)
         }
 
         fn created_agent_id(&self) -> AgentId {
@@ -6618,6 +7016,18 @@ mod tests {
             {
                 return Err(WorkerServiceError::AgentNotFound(*agent_id));
             }
+            if let Some(metadata) = self.retained_metadata.lock().unwrap().get(agent_id) {
+                return Ok(metadata.clone());
+            }
+            // A standalone tool owner exists only once a call created it, as on a real executor,
+            // and then it is a standalone owner with no agent type. A test primes a conflicting
+            // owner through `retained_metadata`.
+            let standalone_tool = agent_id
+                .type_id()
+                .is_some_and(|type_id| STANDALONE_TOOL_TYPE_IDS.contains(&type_id.get()));
+            if standalone_tool && !self.has_tool_owner(environment_id, agent_id) {
+                return Err(WorkerServiceError::AgentNotFound(*agent_id));
+            }
             let canonical_key = self.metadata_canonical_key.lock().unwrap().clone();
             match *self.metadata_component_revision.lock().unwrap() {
                 Some(component_revision) => Ok(ExistingAgent {
@@ -6649,13 +7059,14 @@ mod tests {
                         deleted_regions: Vec::new(),
                         last_oplog_index: OplogIndex::INITIAL,
                         fingerprint: self.fingerprint,
-                        owner_kind: if agent_id.type_id().is_some() {
-                            OwnerKind::ComponentAgent
+                        owner_kind: if standalone_tool {
+                            OwnerKind::StandaloneTool
                         } else {
-                            OwnerKind::EphemeralExternalTool
+                            OwnerKind::ComponentAgent
                         },
                         agent_type_name: agent_id
                             .type_id()
+                            .filter(|_| !standalone_tool)
                             .and(self.metadata_agent_type_name.lock().unwrap().clone()),
                         origin: if canonical_key.is_some() {
                             golem_common::model::agent::AgentOrigin::Keyed
@@ -6698,6 +7109,7 @@ mod tests {
         async fn resume(
             &self,
             _: &AgentId,
+            _: bool,
             _: bool,
             _: EnvironmentId,
             expected_fingerprint: AgentFingerprint,
@@ -6947,19 +7359,50 @@ mod tests {
             agent_id: &AgentId,
             invocation_id: &golem_common::model::InvocationId,
             _: EnvironmentId,
+            caller_read: InvocationCallerRead,
             _: AuthCtx,
-        ) -> WorkerResult<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>
+        ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess>
         {
             self.invocation_reads
                 .lock()
                 .unwrap()
                 .push((*agent_id, *invocation_id));
-            Ok(self
+            self.invocation_caller_reads
+                .lock()
+                .unwrap()
+                .push(caller_read);
+            let invocation = self
                 .invocation_summary
                 .lock()
                 .unwrap()
                 .clone()
-                .filter(|summary| summary.invocation_id == Some(invocation_id.0.into())))
+                .filter(|summary| summary.invocation_id == Some(invocation_id.0.into()));
+            let caller = self.invocation_caller.lock().unwrap();
+            // Each read takes the next request index; the last one stays, as a started
+            // invocation keeps its request entry.
+            let mut indexes = self.invocation_request_indexes.lock().unwrap();
+            let request_index = if indexes.len() > 1 {
+                indexes.pop_front()
+            } else {
+                indexes.front().copied()
+            }
+            .filter(|_| caller.is_some());
+            let claims = match caller_read {
+                InvocationCallerRead::Skip => None,
+                InvocationCallerRead::Hidden => Some(ClaimVisibility::Hidden),
+                InvocationCallerRead::Shown {
+                    request_index: authorized,
+                } => (Some(authorized) == request_index).then_some(ClaimVisibility::Shown),
+            };
+            Ok(
+                golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess {
+                    invocation,
+                    caller: caller.as_ref().zip(claims).map(|(caller, claims)| {
+                        golem_common::model::caller::PublicCaller::new(caller, claims).into()
+                    }),
+                    request_index,
+                },
+            )
         }
 
         async fn list_invocations(
@@ -7529,6 +7972,7 @@ mod tests {
                 input: Some(empty_constructor_parameters().try_into().unwrap()),
                 mode: NativeToolInvocationMode::Await,
                 schedule_at: None,
+                env_overlay: Default::default(),
             }
         }
 
@@ -7649,14 +8093,14 @@ mod tests {
                 system_card: false,
             },
             env: BTreeMap::new(),
-            config: Vec::new(),
+            config: Default::default(),
             plugins: vec![InstalledPlugin {
                 installation_id: Default::default(),
                 installation_name: "test-installation".to_string(),
-                environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+                environment_plugin_grant_id: Some(EnvironmentPluginGrantId::new()),
                 priority: PluginPriority(7),
                 parameters: BTreeMap::new(),
-                plugin_registration_id: PluginRegistrationId::new(),
+                plugin_registration_id: Some(PluginRegistrationId::new()),
                 plugin_name: "audit-plugin".to_string(),
                 plugin_version: "1.0.0".to_string(),
                 oplog_processor_component_id: None,
@@ -8450,7 +8894,7 @@ mod tests {
             .unwrap();
         harness
             .worker_service
-            .resume(&owned, false, None, auth_ctx.clone(), Surface::Rest)
+            .resume(&owned, false, false, None, auth_ctx.clone(), Surface::Rest)
             .await
             .unwrap();
         harness
@@ -12031,6 +12475,7 @@ mod tests {
                     .get_invocation(
                         agent.environment_id,
                         &invocation,
+                        ClaimVisibility::Hidden,
                         auth.clone(),
                         Surface::Rest,
                     )
@@ -12367,11 +12812,7 @@ mod tests {
         );
         assert!(components.tool_queries.lock().unwrap().is_empty());
         assert!(harness.worker_client.effects.lock().unwrap().is_empty());
-        request.agent_id = Some(AgentId::external_tool_owner(
-            harness.environment_id,
-            harness.component_id,
-            &IdempotencyKey::fresh(),
-        ));
+        request.agent_id = Some(AgentId::from_parts(0, 1));
         request.component_id = None;
         assert!(
             harness
@@ -12420,6 +12861,464 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    async fn mcp_description_harness(
+        statically_registered: bool,
+        bound: bool,
+    ) -> (
+        RestHarness,
+        Arc<crate::service::component::tests::TestRegistry>,
+    ) {
+        use crate::config::ComponentServiceConfig;
+        use crate::service::component::RemoteComponentService;
+        use crate::service::component::tests::TestRegistry;
+        use golem_common::model::mcp_import::McpImport;
+
+        let (mut harness, components) = tool_description_harness().await;
+        let mut state = components.tool_state.clone().unwrap();
+        if !statically_registered {
+            state.registered_tools.clear();
+        }
+        if !bound {
+            state.tool_bindings.clear();
+        }
+        state.mcp_imports.push(McpImport {
+            url: "https://upstream.example/mcp".into(),
+            auth: None,
+            security_scheme: None,
+            prefix: None,
+            include: None,
+            exclude: None,
+            version: None,
+        });
+        let component = components
+            .components
+            .iter()
+            .find(|component| component.revision == harness.component_revision)
+            .unwrap()
+            .clone();
+        let registry = Arc::new(TestRegistry::new(
+            components.components.clone(),
+            Some(component),
+        ));
+        *registry.deployed_tools.lock().unwrap() = Some(state);
+        harness.worker_service.component_service = Arc::new(RemoteComponentService::new(
+            registry.clone(),
+            &ComponentServiceConfig::default(),
+        ));
+        (harness, registry)
+    }
+
+    #[test]
+    async fn describe_tool_keeps_static_precedence_over_mcp_imports() {
+        for bound in [true, false] {
+            let (harness, registry) = mcp_description_harness(true, bound).await;
+            let result = harness
+                .worker_service
+                .describe_tool_rest(
+                    harness.environment_id,
+                    NativeToolDescribeRequest {
+                        agent_id: None,
+                        component_id: Some(harness.component_id),
+                        tool_name: "weather".into(),
+                    },
+                    scoped_invocation_auth(),
+                    Surface::Rest,
+                )
+                .await;
+            if bound {
+                assert_eq!(
+                    result.unwrap().definition.commands.nodes[0].doc.summary,
+                    "component middleware"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(WorkerServiceError::TypeChecker(message)) if message.contains("not bound"))
+                );
+                let invocation = harness
+                    .worker_service
+                    .invoke_tool_rest(
+                        harness.environment_id,
+                        harness.tool_request(),
+                        Some(RestHarness::tool_key()),
+                        scoped_invocation_auth(),
+                        Surface::Rest,
+                    )
+                    .await;
+                assert!(
+                    matches!(invocation, Err(WorkerServiceError::TypeChecker(message)) if message.contains("not bound"))
+                );
+            }
+            assert!(registry.mcp_requests().is_empty());
+        }
+    }
+
+    #[test]
+    async fn describe_tool_discovers_with_caller_authority_and_preserves_typed_failures() {
+        use golem_common::model::mcp_import::McpImportSource;
+        use golem_mcp_import::tool::{Limits, ProjectedTool};
+        use golem_service_base::model::mcp_import::McpImportObservation;
+
+        for failure in [
+            None,
+            Some(RegistryServiceError::Unauthorized(
+                "inspection denied".into(),
+            )),
+            Some(RegistryServiceError::NotFound("import missing".into())),
+            Some(RegistryServiceError::BadRequest(vec![
+                "invalid import".into(),
+            ])),
+            Some(RegistryServiceError::InternalServerError(
+                "discovery unavailable".into(),
+            )),
+        ] {
+            let (harness, registry) = mcp_description_harness(false, false).await;
+            let source = McpImportSource {
+                environment_id: harness.environment_id,
+                deployment_revision: DeploymentRevision::INITIAL,
+                import_index: 0,
+                upstream_tool_name: String::new(),
+            };
+            let projection = ProjectedTool::new(
+                &serde_json::json!({
+                    "name": "upstream-weather",
+                    "description": "projected weather",
+                    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+                }),
+                "weather",
+                Limits::default(),
+            ).unwrap();
+            registry.set_mcp_observation(Some(match &failure {
+                Some(error) => Err(error.clone()),
+                None => Ok(McpImportObservation {
+                    source: source.clone(),
+                    protocol_version: "2025-06-18".into(),
+                    tools: vec![projection.clone()],
+                    diagnostics: vec![],
+                }),
+            }));
+            let auth = scoped_invocation_auth();
+            let result = harness
+                .worker_service
+                .describe_tool_rest(
+                    harness.environment_id,
+                    NativeToolDescribeRequest {
+                        agent_id: None,
+                        component_id: Some(harness.component_id),
+                        tool_name: "weather".into(),
+                    },
+                    auth.clone(),
+                    Surface::Rest,
+                )
+                .await;
+            match failure {
+                Some(expected) => match result {
+                    Err(WorkerServiceError::RegistryServiceError(actual)) => {
+                        assert_eq!(
+                            std::mem::discriminant(&actual),
+                            std::mem::discriminant(&expected)
+                        );
+                        assert_eq!(actual.to_string(), expected.to_string());
+                    }
+                    other => panic!("expected registry failure, got {other:?}"),
+                },
+                None => {
+                    let described = result.unwrap();
+                    assert_eq!(described.definition, projection.definition);
+                    assert_eq!(described.deployment_revision, DeploymentRevision::INITIAL);
+                }
+            }
+            assert_eq!(registry.mcp_requests(), vec![(source, auth, false)]);
+            assert!(harness.worker_client.invocations.lock().unwrap().is_empty());
+            assert!(
+                harness
+                    .worker_client
+                    .invocation_session_starts
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    async fn mcp_description_checks_environment_before_discovery() {
+        let (harness, registry) = mcp_description_harness(false, false).await;
+        let auth =
+            auth_ctx_with_permissions(vec![PermissionTarget::Agent(ClassPermissionTarget {
+                owner: AgentOwnerPattern::AnyAgents,
+                verb: None,
+                resource: AgentResourcePattern::Any,
+            })]);
+        let result = harness
+            .worker_service
+            .describe_tool_rest(
+                harness.environment_id,
+                NativeToolDescribeRequest {
+                    agent_id: None,
+                    component_id: Some(harness.component_id),
+                    tool_name: "weather".into(),
+                },
+                auth,
+                Surface::Rest,
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(registry.mcp_requests().is_empty());
+        assert!(harness.worker_client.invocations.lock().unwrap().is_empty());
+        assert!(
+            harness
+                .worker_client
+                .invocation_session_starts
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    async fn mcp_description_and_canonicalization_apply_owner_middleware() {
+        use golem_common::model::mcp_import::McpImportSource;
+        use golem_common::model::tool::{
+            ToolBindingInput, ToolFilesystemAccess, ToolProvisionConfig,
+        };
+        use golem_common::model::tool_middleware::{
+            RegisteredToolMiddleware, ToolMiddlewareInstallation, ToolMiddlewareName,
+            ToolMiddlewareSource,
+        };
+        use golem_common::schema::tool::{
+            CommandIndex, Doc, MonomorphicToolMiddlewareScope, ToolMiddleware, ToolMiddlewareScope,
+        };
+        use golem_mcp_import::tool::{Limits, ProjectedTool};
+        use golem_service_base::model::mcp_import::McpImportObservation;
+        use std::collections::BTreeMap;
+
+        let (harness, registry) = mcp_description_harness(false, false).await;
+        let projection = ProjectedTool::new(
+            &serde_json::json!({
+                "name": "upstream-weather",
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+            }),
+            "weather",
+            Limits::default(),
+        )
+        .unwrap();
+        let mut presented = projection.definition.clone();
+        let mut child = presented.commands.nodes[0].clone();
+        child.name = "execute".into();
+        child.aliases = vec!["run".into()];
+        presented.commands.nodes[0].body = None;
+        presented.commands.nodes[0].subcommands = vec![CommandIndex(1)];
+        presented.commands.nodes.push(child);
+        let name = ToolMiddlewareName::try_from("project").unwrap();
+        let middleware = RegisteredToolMiddleware {
+            deployment_revision: DeploymentRevision::INITIAL,
+            release_id: None,
+            definition: ToolMiddleware {
+                name: name.to_string(),
+                version: "1.0.0".into(),
+                aliases: vec![],
+                doc: Doc::default(),
+                parameter_schema: SchemaGraph::empty(),
+                scope: ToolMiddlewareScope::Monomorphic(Box::new(MonomorphicToolMiddlewareScope {
+                    presented: presented.clone(),
+                    expected: Some(projection.definition.clone()),
+                })),
+            },
+            provision: ToolProvisionConfig::default(),
+            source: ToolMiddlewareSource::Component {
+                component_id: harness.component_id,
+                component_revision: harness.component_revision,
+                component_name: ComponentName("middleware:project".into()),
+            },
+            owner_account_id: AccountId::new(),
+            owner_account_email: AccountEmail::new("middleware@example.com"),
+            metadata_version: "0.1.0".into(),
+            metadata_digest: Default::default(),
+        };
+        let installation = ToolMiddlewareInstallation {
+            name: name.clone(),
+            version: Some("1.0.0".into()),
+            parameters: NormalizedJsonValue::new(serde_json::json!({})),
+            account: Some(AccountEmail::new("middleware@example.com")),
+            secret_keys_readable: None,
+            secret_keys_revealable: None,
+            filesystem_access: ToolFilesystemAccess::Denied,
+        };
+        {
+            let mut deployed = registry.deployed_tools.lock().unwrap();
+            let state = deployed.as_mut().unwrap();
+            state.registered_tool_middlewares.insert(name, middleware);
+            state.tool_middleware_configuration.agent_bindings.insert(
+                harness.agent_type_name.clone(),
+                BTreeMap::from([(
+                    ToolName::try_from("weather").unwrap(),
+                    ToolBindingInput {
+                        middleware: Some(vec![installation]),
+                        ..Default::default()
+                    },
+                )]),
+            );
+        }
+        registry.set_mcp_observation(Some(Ok(McpImportObservation {
+            source: McpImportSource {
+                environment_id: harness.environment_id,
+                deployment_revision: DeploymentRevision::INITIAL,
+                import_index: 0,
+                upstream_tool_name: String::new(),
+            },
+            protocol_version: golem_common::model::mcp_import::PROTOCOL_VERSION.into(),
+            tools: vec![projection.clone()],
+            diagnostics: vec![],
+        })));
+        harness
+            .worker_client
+            .set_metadata_component_revision(ComponentRevision::INITIAL);
+        let described = harness
+            .worker_service
+            .describe_tool_rest(
+                harness.environment_id,
+                NativeToolDescribeRequest {
+                    agent_id: Some(harness.keyed_agent_id()),
+                    component_id: None,
+                    tool_name: "weather".into(),
+                },
+                scoped_invocation_auth(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        assert_eq!(described.definition, presented);
+        let component = harness
+            .worker_service
+            .component_service
+            .get_revision(harness.component_id, ComponentRevision::INITIAL)
+            .await
+            .unwrap();
+        let agent = ToolBindingOwner::AgentType {
+            agent_type_name: harness.agent_type_name.clone(),
+        };
+        let baseline = ToolBindingOwner::ComponentBaseline {
+            component_id: harness.component_id,
+        };
+        let auth = scoped_invocation_auth();
+        let service = &harness.worker_service;
+        assert_eq!(
+            service
+                .canonical_tool_command_path(&component, &agent, "weather", &["run".into()], &auth,)
+                .await
+                .unwrap(),
+            vec!["execute".to_string()]
+        );
+        assert!(
+            service
+                .canonical_tool_command_path(&component, &agent, "weather", &[], &auth,)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            service
+                .canonical_tool_command_path(&component, &baseline, "weather", &[], &auth,)
+                .await
+                .unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(
+            service
+                .canonical_tool_command_path(
+                    &component,
+                    &baseline,
+                    "weather",
+                    &["run".into()],
+                    &auth,
+                )
+                .await
+                .is_err()
+        );
+        assert!(harness.worker_client.invocations.lock().unwrap().is_empty());
+        assert!(
+            harness
+                .worker_client
+                .invocation_session_starts
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    async fn standalone_native_and_dynamic_tools_use_registry_tool_ids() {
+        use golem_common::model::InvocationId;
+        use golem_common::model::tool::{HostToolId, ToolSource};
+        let (mut harness, components) = tool_description_harness().await;
+        let mut components = StaticComponentService {
+            components: components.components.clone(),
+            tool_state: components.tool_state.clone(),
+            tool_queries: Mutex::new(Vec::new()),
+            revision_gate: Mutex::new(None),
+        };
+        let name = ToolName::try_from("weather").unwrap();
+        let source = ToolSource::Host {
+            host_tool_id: HostToolId::try_from("native".to_string()).unwrap(),
+            implementation_version: "1".into(),
+        };
+        let state = components.tool_state.as_mut().unwrap();
+        state
+            .registered_tools
+            .get_mut(&name)
+            .unwrap()
+            .registration
+            .source = source.clone();
+        for bindings in state.tool_bindings.values_mut() {
+            if let Some(binding) = bindings.get_mut(&name) {
+                binding.source = source.clone();
+            }
+        }
+        let component = components.components[0].clone();
+        harness.worker_service.component_service = Arc::new(components);
+        let key = InvocationRequestKey::Unkeyed(Uuid::new_v4());
+        let (native, invocation) = harness
+            .worker_service
+            .standalone_tool_owner(&component, "weather", &[], &key)
+            .await
+            .unwrap();
+        assert_eq!(native.type_id(), Some(1u32.try_into().unwrap()));
+        let InvocationRequestKey::Unkeyed(uuid) = key else {
+            unreachable!()
+        };
+        assert_eq!(
+            native,
+            AgentId::standalone_tool_invocation(
+                harness.environment_id,
+                1u32.try_into().unwrap(),
+                InvocationId(uuid)
+            )
+        );
+        assert_eq!(invocation, Some(IdempotencyKey::new(uuid.to_string())));
+
+        let (harness, registry) = mcp_description_harness(false, false).await;
+        let component = harness
+            .worker_service
+            .component_service
+            .get_current_by_id(harness.component_id)
+            .await
+            .unwrap();
+        let (dynamic, invocation) = harness
+            .worker_service
+            .standalone_tool_owner(&component, "weather", &[], &key)
+            .await
+            .unwrap();
+        assert_eq!(
+            dynamic,
+            AgentId::standalone_tool_invocation(
+                harness.environment_id,
+                1u32.try_into().unwrap(),
+                InvocationId(uuid)
+            )
+        );
+        assert_eq!(invocation, Some(IdempotencyKey::new(uuid.to_string())));
+        assert!(registry.mcp_requests().is_empty());
     }
 
     #[test]
@@ -12519,7 +13418,13 @@ mod tests {
             errors.push(
                 harness
                     .worker_service
-                    .get_invocation(harness.environment_id, &id, denied.clone(), Surface::Rest)
+                    .get_invocation(
+                        harness.environment_id,
+                        &id,
+                        ClaimVisibility::Hidden,
+                        denied.clone(),
+                        Surface::Rest,
+                    )
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -12669,16 +13574,194 @@ mod tests {
     }
 
     #[test]
-    async fn invocation_get_preserves_final_virtual_owner_and_key() {
+    async fn invocation_get_claims_require_permission_for_the_request_entry() {
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationKind, InvocationLifecycleState,
+        };
+        use golem_common::model::authority::DesignatedKind;
+        use golem_common::model::caller::{
+            Claims, Pair, PrincipalRef, PublicCaller, TokenProvenance, UserPrincipal,
+        };
+        use golem_service_base::model::auth::denial::UnknownId;
         let harness = RestHarness::new(AgentMode::Durable);
         harness
             .worker_client
             .set_metadata_component_revision(harness.component_revision);
-        let final_owner = AgentId::external_tool_owner(
-            harness.environment_id,
-            harness.component_id,
-            &IdempotencyKey::from("prepared-owner-seed"),
+        let agent_id = harness.keyed_agent_id();
+        let id = golem_common::model::OwnedInvocationId::new(
+            agent_id,
+            golem_common::model::InvocationId(Uuid::from_u128(83)),
         );
+        // A claims denial answers as the invocation that the request names, not as its agent.
+        let unknown_invocation = UnknownId::new(DesignatedKind::Invocation, &id);
+        *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
+            id.id(),
+            InvocationLifecycleState::Pending,
+            InvocationKind::Method,
+            Some("m".into()),
+        ));
+        let caller = Caller {
+            original: Principal::User(UserPrincipal {
+                pair: Pair::new("https://idp.example", "user-17"),
+                claims: Claims::from_json(
+                    r#"{"email":"private@example.com","groups":["support"]}"#.into(),
+                )
+                .unwrap(),
+                authenticated_at: Timestamp::from(1000),
+            }),
+            immediate: Principal::Anonymous,
+            tokens: vec![TokenProvenance {
+                id: Uuid::from_u128(37),
+                maker: Some(PrincipalRef::new(Pair::new(
+                    "https://idp.example",
+                    "maker-9",
+                ))),
+            }],
+        };
+        *harness.worker_client.invocation_caller.lock().unwrap() = Some(caller.clone());
+        for oplog_index in [None, Some(5), Some(6), Some(7)] {
+            let mut permissions = vec![agent_target(
+                &agent_id,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )];
+            if let Some(index) = oplog_index {
+                permissions.push(oplog_target(
+                    &agent_id,
+                    OplogResourcePattern::range(Some(index), Some(index)),
+                ));
+            }
+            let auth = auth_ctx_with_permissions(permissions);
+            let hidden = harness
+                .worker_service
+                .get_invocation(
+                    harness.environment_id,
+                    &id,
+                    ClaimVisibility::Hidden,
+                    auth.clone(),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                hidden.caller,
+                Some(PublicCaller::new(&caller, ClaimVisibility::Hidden))
+            );
+            let shown = harness
+                .worker_service
+                .get_invocation(
+                    harness.environment_id,
+                    &id,
+                    ClaimVisibility::Shown,
+                    auth,
+                    Surface::Rest,
+                )
+                .await;
+            if oplog_index == Some(6) {
+                assert_eq!(
+                    shown.unwrap().caller,
+                    Some(PublicCaller::new(&caller, ClaimVisibility::Shown))
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &shown,
+                        Err(WorkerServiceError::AgentAccessDenied { target, .. })
+                            if *target == unknown_invocation
+                    ),
+                    "{shown:?}"
+                );
+            }
+        }
+        // The invocation starts between the reads: its request entry moves from 6 to 9.
+        for (permitted, allowed) in [(vec![6, 9], true), (vec![6], false)] {
+            *harness
+                .worker_client
+                .invocation_request_indexes
+                .lock()
+                .unwrap() = [6, 9].into();
+            harness
+                .worker_client
+                .invocation_caller_reads
+                .lock()
+                .unwrap()
+                .clear();
+            let mut permissions = vec![agent_target(
+                &agent_id,
+                AgentVerb::View,
+                AgentResourcePattern::Any,
+            )];
+            permissions.extend(permitted.into_iter().map(|index| {
+                oplog_target(
+                    &agent_id,
+                    OplogResourcePattern::range(Some(index), Some(index)),
+                )
+            }));
+            let shown = harness
+                .worker_service
+                .get_invocation(
+                    harness.environment_id,
+                    &id,
+                    ClaimVisibility::Shown,
+                    auth_ctx_with_permissions(permissions),
+                    Surface::Rest,
+                )
+                .await;
+            if allowed {
+                assert_eq!(
+                    shown.unwrap().caller,
+                    Some(PublicCaller::new(&caller, ClaimVisibility::Shown))
+                );
+                assert_eq!(
+                    *harness
+                        .worker_client
+                        .invocation_caller_reads
+                        .lock()
+                        .unwrap(),
+                    vec![
+                        InvocationCallerRead::Skip,
+                        InvocationCallerRead::Shown { request_index: 6 },
+                        InvocationCallerRead::Shown { request_index: 9 },
+                    ]
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &shown,
+                        Err(WorkerServiceError::AgentAccessDenied { target, .. })
+                            if *target == unknown_invocation
+                    ),
+                    "{shown:?}"
+                );
+            }
+        }
+        *harness.worker_client.invocation_caller.lock().unwrap() = None;
+        let unknown = harness
+            .worker_service
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Shown,
+                AuthCtx::system(),
+                Surface::Rest,
+            )
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_value(unknown)
+                .unwrap()
+                .get("caller")
+                .is_none()
+        );
+    }
+
+    #[test]
+    async fn invocation_get_preserves_final_owner_and_key() {
+        let harness = RestHarness::new(AgentMode::Durable);
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let final_owner = harness.keyed_agent_id();
         let final_key = IdempotencyKey::fresh();
         let id = golem_common::model::OwnedInvocationId::new(
             final_owner,
@@ -12692,7 +13775,13 @@ mod tests {
         ));
         harness
             .worker_service
-            .get_invocation(harness.environment_id, &id, AuthCtx::System, Surface::Rest)
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Hidden,
+                AuthCtx::System,
+                Surface::Rest,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -12714,17 +13803,13 @@ mod tests {
     }
 
     #[test]
-    async fn native_tool_rejects_a_virtual_existing_owner_before_dispatch() {
+    async fn native_tool_rejects_an_untyped_existing_owner_before_dispatch() {
         let harness = RestHarness::new(AgentMode::Durable);
         harness
             .worker_client
             .set_metadata_component_revision(harness.component_revision);
         let mut request = harness.tool_request();
-        request.agent_id = Some(AgentId::external_tool_owner(
-            harness.environment_id,
-            harness.component_id,
-            &IdempotencyKey::fresh(),
-        ));
+        request.agent_id = Some(AgentId::from_parts(0, 1));
         request.component_id = None;
 
         let result = harness
@@ -12883,6 +13968,7 @@ mod tests {
             .get_invocation(
                 harness.environment_id,
                 &id,
+                ClaimVisibility::Hidden,
                 AuthCtx::system(),
                 Surface::Rest,
             )
@@ -12962,6 +14048,7 @@ mod tests {
             .get_invocation(
                 harness.environment_id,
                 &owned,
+                ClaimVisibility::Hidden,
                 AuthCtx::system(),
                 Surface::Rest,
             )
@@ -13173,6 +14260,200 @@ mod tests {
             );
         }
 
+        #[test]
+        async fn a_simulated_crash_writes_one_record_of_its_own_operation() {
+            let sink = TestAuditSink::keeping();
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+            // Today's check of a simulated crash is the interrupt check.
+            let auth_ctx = auth_ctx_with_permissions(vec![agent_target(
+                &agent_id,
+                AgentVerb::Interrupt,
+                AgentResourcePattern::Empty,
+            )]);
+
+            harness
+                .worker_service
+                .interrupt(
+                    &harness.owned(&agent_id),
+                    true,
+                    None,
+                    auth_ctx,
+                    Surface::Rest,
+                )
+                .await
+                .unwrap();
+
+            let records = sink.records();
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!(records[0].operation, CatalogOperation::SimulateCrash.name());
+            assert_eq!(records[0].parts[0].verb, "simulate-crash");
+            assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+        }
+
+        /// May view every agent, which today's check of a tool description asks.
+        fn agent_viewer() -> AuthCtx {
+            auth_ctx_with_permissions(vec![PermissionTarget::Agent(ClassPermissionTarget {
+                owner: AgentOwnerPattern::AnyAgents,
+                verb: Some(AgentVerb::View),
+                resource: AgentResourcePattern::Any,
+            })])
+        }
+
+        async fn describe_weather(
+            harness: &RestHarness,
+            agent_id: Option<AgentId>,
+            component_id: Option<ComponentId>,
+            auth: AuthCtx,
+        ) -> WorkerResult<NativeToolDefinition> {
+            describe_tool(harness, "weather", agent_id, component_id, auth).await
+        }
+
+        async fn describe_tool(
+            harness: &RestHarness,
+            tool_name: &str,
+            agent_id: Option<AgentId>,
+            component_id: Option<ComponentId>,
+            auth: AuthCtx,
+        ) -> WorkerResult<NativeToolDefinition> {
+            harness
+                .worker_service
+                .describe_tool_rest(
+                    harness.environment_id,
+                    NativeToolDescribeRequest {
+                        agent_id,
+                        component_id,
+                        tool_name: tool_name.into(),
+                    },
+                    auth,
+                    Surface::Rest,
+                )
+                .await
+        }
+
+        #[test]
+        async fn a_description_of_a_component_tool_writes_one_record_of_view_tool() {
+            let sink = TestAuditSink::keeping();
+            let (mut harness, _) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(sink.clone());
+            let component_id = Some(harness.component_id);
+
+            describe_weather(&harness, None, component_id, agent_viewer())
+                .await
+                .unwrap();
+            let denied = describe_weather(
+                &harness,
+                None,
+                component_id,
+                auth_ctx_with_permissions(Vec::new()),
+            )
+            .await
+            .unwrap_err();
+
+            // The denial keeps today's error.
+            assert!(
+                matches!(
+                    denied,
+                    WorkerServiceError::AuthError(AuthServiceError::Unauthorized(
+                        AuthorizationError::PermissionNotAllowed(_)
+                    ))
+                ),
+                "{denied:?}"
+            );
+            let records = sink.records();
+            assert_eq!(records.len(), 2, "{records:?}");
+            for record in &records {
+                assert_eq!(record.operation, CatalogOperation::ViewTool.name());
+                assert_eq!(record.parts.len(), 1);
+                assert_eq!(record.parts[0].target.kind, "tool");
+                assert_eq!(record.parts[0].target.id, "weather");
+                assert_eq!(record.target_environment_id(), Some(harness.environment_id));
+            }
+            assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+            assert!(records[1].outcome != AuditOutcome::Allowed);
+        }
+
+        #[test]
+        async fn a_description_of_a_component_tool_whose_record_cannot_be_written_describes_nothing()
+         {
+            let (mut harness, components) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+
+            let error =
+                describe_weather(&harness, None, Some(harness.component_id), agent_viewer())
+                    .await
+                    .unwrap_err();
+
+            assert!(is_audit_unavailable(&error), "{error:?}");
+            assert!(components.tool_queries.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        async fn a_description_of_a_hosted_tool_writes_one_record_of_view_hosted_tool() {
+            let sink = TestAuditSink::keeping();
+            let (mut harness, _) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+
+            describe_weather(&harness, Some(agent_id), None, agent_viewer())
+                .await
+                .unwrap();
+
+            let records = sink.records();
+            assert_eq!(records.len(), 1, "{records:?}");
+            let record = &records[0];
+            assert_eq!(record.operation, CatalogOperation::ViewHostedTool.name());
+            assert_eq!(record.outcome, AuditOutcome::Allowed);
+            let targets = record
+                .parts
+                .iter()
+                .map(|part| (part.target.kind.as_str(), part.target.id.clone()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                targets,
+                [
+                    ("agent", agent_id.as_uuid().to_string()),
+                    ("tool", "weather".to_string())
+                ]
+            );
+        }
+
+        #[test]
+        async fn a_description_of_a_malformed_tool_name_is_refused_before_any_check() {
+            let sink = TestAuditSink::keeping();
+            let (mut harness, components) = tool_description_harness().await;
+            harness.worker_service.audit = audit_into(sink.clone());
+            harness
+                .worker_client
+                .set_metadata_component_revision(ComponentRevision::INITIAL);
+            let agent_id = harness.keyed_agent_id();
+
+            for (agent_id, component_id) in
+                [(None, Some(harness.component_id)), (Some(agent_id), None)]
+            {
+                for auth in [agent_viewer(), auth_ctx_with_permissions(Vec::new())] {
+                    let error = describe_tool(&harness, "Not_Kebab", agent_id, component_id, auth)
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        matches!(error, WorkerServiceError::TypeChecker(_)),
+                        "{agent_id:?} {component_id:?}: {error:?}"
+                    );
+                }
+            }
+
+            let records = sink.records();
+            assert!(records.is_empty(), "{records:?}");
+            assert!(components.tool_queries.lock().unwrap().is_empty());
+        }
+
         fn is_type_not_found(error: &WorkerServiceError) -> bool {
             matches!(
                 error,
@@ -13370,6 +14651,31 @@ mod tests {
             assert_eq!(records[0].operation, CatalogOperation::ListAgents.name());
             assert_eq!(records[0].surface, "rest");
             assert_eq!(records[0].outcome, AuditOutcome::Allowed);
+        }
+
+        #[test]
+        async fn a_listing_whose_record_cannot_be_written_fails_as_audit_unavailable() {
+            let mut harness = RestHarness::new(AgentMode::Durable);
+            harness.worker_service.audit = audit_into(TestAuditSink::failing());
+
+            let error = harness
+                .worker_service
+                .find_metadata(
+                    harness.environment_id,
+                    &harness.agent_type_name,
+                    None,
+                    None,
+                    ScanCursor::default(),
+                    10,
+                    false,
+                    None,
+                    scoped_invocation_auth(),
+                    Surface::Rest,
+                )
+                .await
+                .unwrap_err();
+
+            assert!(is_audit_unavailable(&error), "{error:?}");
         }
 
         #[test]
@@ -13591,6 +14897,127 @@ mod tests {
         }
 
         #[test]
+        async fn a_listing_of_a_type_with_two_registrations_writes_one_record() {
+            let sink = TestAuditSink::keeping();
+            let (harness, sees_current) =
+                harness_with_a_hidden_older_registration(sink.clone()).await;
+            let older = harness
+                .worker_service
+                .component_service
+                .get_revision(
+                    ComponentId(Uuid::from_u128(0x01d)),
+                    harness.component_revision,
+                )
+                .await
+                .unwrap();
+            let current = harness
+                .worker_service
+                .component_service
+                .get_revision(harness.component_id, harness.component_revision)
+                .await
+                .unwrap();
+            // One card for each registration, so that the record names the cards that allow it.
+            let (card_of_current, card_of_older) = (CardId::new(), CardId::new());
+            let with_cards = |cards: Vec<(CardId, PermissionTarget)>| {
+                let (source_card_ids, lower) = cards
+                    .into_iter()
+                    .map(|(card_id, check)| {
+                        (
+                            card_id,
+                            GrantSurface {
+                                positive: vec![check],
+                                negative: Vec::new(),
+                            },
+                        )
+                    })
+                    .unzip();
+                AuthCtx::agent_with_effective_surface(
+                    AccountId::new(),
+                    AccountEmail::new("caller@golem"),
+                    EffectiveSurface {
+                        source_card_ids,
+                        lower,
+                        upper: Vec::new(),
+                    },
+                )
+            };
+            let current_check = super::super::agent_type_check(&current, &harness.agent_type_name);
+            let older_check = super::super::agent_type_check(&older, &harness.agent_type_name);
+            let sees_older = with_cards(vec![(card_of_older, older_check.clone())]);
+            let sees_both = with_cards(vec![
+                (card_of_current, current_check),
+                (card_of_older, older_check),
+            ]);
+            let sees_none = auth_ctx_with_permissions(Vec::new());
+
+            for (caller, auth, allowed, grantors) in [
+                (
+                    "a caller that sees the current registration",
+                    sees_current,
+                    true,
+                    vec![],
+                ),
+                (
+                    "a caller that sees the older registration",
+                    sees_older,
+                    true,
+                    vec![card_of_older],
+                ),
+                (
+                    "a caller that sees both registrations",
+                    sees_both,
+                    true,
+                    vec![card_of_current, card_of_older],
+                ),
+                (
+                    "a caller that sees no registration",
+                    sees_none,
+                    false,
+                    vec![],
+                ),
+            ] {
+                let before = sink.records().len();
+                let listed = harness
+                    .worker_service
+                    .find_metadata(
+                        harness.environment_id,
+                        &harness.agent_type_name,
+                        None,
+                        None,
+                        ScanCursor::default(),
+                        10,
+                        false,
+                        None,
+                        auth,
+                        Surface::Rest,
+                    )
+                    .await;
+
+                assert_eq!(listed.is_ok(), allowed, "{caller}: {listed:?}");
+                let records = sink.records().split_off(before);
+                assert_eq!(records.len(), 1, "{caller}: {records:?}");
+                assert_eq!(records[0].operation, CatalogOperation::ListAgents.name());
+                assert_eq!(
+                    records[0].outcome == AuditOutcome::Allowed,
+                    allowed,
+                    "{caller}: {records:?}"
+                );
+                // The record names every card that allows a registration that the listing
+                // scans.
+                let named = records[0]
+                    .grantors
+                    .iter()
+                    .map(|grantor| grantor.card_id)
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(
+                    named,
+                    grantors.into_iter().collect::<BTreeSet<_>>(),
+                    "{caller}"
+                );
+            }
+        }
+
+        #[test]
         async fn an_invoke_by_agent_id_writes_no_denial_for_another_registration_of_its_type() {
             let sink = TestAuditSink::keeping();
             let (harness, auth) = harness_with_a_hidden_older_registration(sink.clone()).await;
@@ -13703,7 +15130,7 @@ mod tests {
             ),
             (
                 "describe a tool of an agent",
-                agent(Op::ViewAgent, AgentVerb::View, R::Any),
+                AgentAccess::hosted_tool(ToolName::try_from("weather").unwrap()),
             ),
             (
                 "delete",
@@ -13712,6 +15139,10 @@ mod tests {
             (
                 "interrupt",
                 agent(Op::InterruptAgent, AgentVerb::Interrupt, R::Empty),
+            ),
+            (
+                "simulate a crash",
+                agent(Op::SimulateCrash, AgentVerb::Interrupt, R::Empty),
             ),
             (
                 "resume",
@@ -13834,9 +15265,13 @@ mod tests {
         for (part, part_checks) in parts.iter().zip(checks) {
             let PartChecks::Checks(part_checks) = part_checks else {
                 assert!(
-                    operation.name() == CatalogOperation::HostedExec
-                        && part.verb == Verb::Tool(ToolVerb::Invoke),
-                    "{site}: only the tool part of a hosted exec is not checked today"
+                    matches!(
+                        (operation.name(), part.verb),
+                        (CatalogOperation::HostedExec, Verb::Tool(ToolVerb::Invoke))
+                            | (CatalogOperation::ViewHostedTool, Verb::Tool(ToolVerb::View))
+                    ),
+                    "{site}: only the tool part of a hosted exec or a hosted tool's description \
+                     is not checked today"
                 );
                 continue;
             };
@@ -13933,7 +15368,9 @@ mod tests {
                 let id: OwnedInvocationId = response.invocation_id.parse().unwrap();
                 assert_eq!(id.id(), response.idempotency_key);
                 let expected = OwnedInvocationId::new(
-                    if owner_kind != "component" {
+                    // A standalone owner, native or component, is addressed by its tool; only a
+                    // call hosted by an existing agent is addressed by that agent.
+                    if owner_kind == "hosted" {
                         InvocationOwner::Agent(response.agent_id)
                     } else {
                         InvocationOwner::Tool(ToolName::try_from("weather").unwrap())
@@ -13952,6 +15389,7 @@ mod tests {
                     .get_invocation(
                         harness.environment_id,
                         &id,
+                        ClaimVisibility::Hidden,
                         AuthCtx::system(),
                         Surface::Rest,
                     )
@@ -14226,5 +15664,8 @@ mod tests {
         assert_checks_belong_to_parts("list agents", &listing, &[vec![type_check].into()]);
     }
 
-    include!("tool_lookup_tests.rs");
+    #[path = "provisional_dynamic_retry/tests.rs"]
+    mod provisional_dynamic_retry;
+    #[path = "tool_lookup/tests.rs"]
+    mod tool_lookup;
 }

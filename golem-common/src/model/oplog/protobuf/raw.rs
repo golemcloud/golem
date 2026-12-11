@@ -689,6 +689,25 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                 invocation_id: Some(invocation_id.into()),
                 consumed_fuel,
             }),
+            OplogEntry::RpcWaiterRegistered {
+                invocation_id,
+                waiter_agent_id,
+                waiter_environment_id,
+                waiter_fingerprint,
+                ..
+            } => Entry::RpcWaiterRegistered(
+                golem_api_grpc::proto::golem::worker::RawRpcWaiterRegisteredParameters {
+                    invocation_id: Some(invocation_id.into()),
+                    waiter_agent_id: Some(waiter_agent_id.into()),
+                    waiter_environment_id: Some(waiter_environment_id.into()),
+                    waiter_fingerprint: Some(waiter_fingerprint.0.into()),
+                },
+            ),
+            OplogEntry::RpcWaitersWoken { invocation_id, .. } => Entry::RpcWaitersWoken(
+                golem_api_grpc::proto::golem::worker::RawRpcWaitersWokenParameters {
+                    invocation_id: Some(invocation_id.into()),
+                },
+            ),
             OplogEntry::Suspend { .. } => Entry::Suspend(RawTimestampOnly {}),
             OplogEntry::Error {
                 kind,
@@ -850,11 +869,16 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
             } => Entry::DeactivatePlugin(RawDeactivatePluginParameters {
                 installation_id: Some(installation_id.into()),
             }),
-            OplogEntry::Revert { dropped_region, .. } => Entry::Revert(RawRevertParameters {
+            OplogEntry::Revert {
+                dropped_region,
+                restored_revision,
+                ..
+            } => Entry::Revert(RawRevertParameters {
                 dropped_region: Some(RawOplogRegion {
                     start: dropped_region.start.into(),
                     end: dropped_region.end.into(),
                 }),
+                restored_revision: restored_revision.into(),
             }),
             OplogEntry::CancelPendingInvocation { invocation_id, .. } => {
                 Entry::CancelPendingInvocation(RawCancelPendingInvocationParameters {
@@ -1403,6 +1427,27 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
                 consumed_fuel: p.consumed_fuel,
             }),
+            Entry::RpcWaiterRegistered(p) => Ok(OplogEntry::RpcWaiterRegistered {
+                timestamp,
+                invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
+                waiter_agent_id: p
+                    .waiter_agent_id
+                    .ok_or("Missing waiter_agent_id")?
+                    .try_into()?,
+                waiter_environment_id: p
+                    .waiter_environment_id
+                    .ok_or("Missing waiter_environment_id")?
+                    .try_into()?,
+                waiter_fingerprint: crate::base_model::AgentFingerprint(
+                    p.waiter_fingerprint
+                        .ok_or("Missing waiter_fingerprint")?
+                        .into(),
+                ),
+            }),
+            Entry::RpcWaitersWoken(p) => Ok(OplogEntry::RpcWaitersWoken {
+                timestamp,
+                invocation_id: p.invocation_id.ok_or("Missing invocation_id")?.into(),
+            }),
             Entry::Suspend(_) => Ok(OplogEntry::Suspend { timestamp }),
             Entry::Error(p) => {
                 let error: crate::model::oplog::AgentError =
@@ -1610,6 +1655,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                         start: OplogIndex::from_u64(region.start),
                         end: OplogIndex::from_u64(region.end),
                     },
+                    restored_revision: p.restored_revision.try_into()?,
                 })
             }
             Entry::CancelPendingInvocation(p) => {

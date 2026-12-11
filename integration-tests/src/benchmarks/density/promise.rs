@@ -104,34 +104,39 @@ pub async fn run_cell(
         "Promise-density [{}]: preparing {PROMISE_POOL_SIZE} workers",
         config.cell_name()
     );
-    let (ready_sender, mut ready_work, workers) =
-        create_work_pool(&user, &component, config, deps).await?;
-
-    for &rate in rates {
-        println!(
-            "Promise-density [{}]: completing at {rate}/s",
-            config.cell_name()
-        );
-        let period = complete_at_rate(
-            &user,
-            &component,
-            &ready_sender,
-            &mut ready_work,
-            payload.clone(),
-            rate,
-        )
-        .await?;
-        let terminal = period.waiter_timeouts > 0;
-        outcome.record(rate, period);
-        if terminal {
-            break;
-        }
-    }
-
-    drop(ready_sender);
-    drop(ready_work);
+    let workers = std::sync::Mutex::new(Vec::new());
     let recorder = BenchmarkRecorder::new();
-    cleanup_pool(&user, workers, &recorder).await?;
+    let result = async {
+        let (ready_sender, mut ready_work) =
+            create_work_pool(&user, &component, config, deps, &workers, &recorder).await?;
+        for &rate in rates {
+            println!(
+                "Promise-density [{}]: completing at {rate}/s",
+                config.cell_name()
+            );
+            let period = complete_at_rate(
+                &recorder,
+                &user,
+                &component,
+                &ready_sender,
+                &mut ready_work,
+                payload.clone(),
+                rate,
+            )
+            .await?;
+            let terminal = period.waiter_timeouts > 0;
+            outcome.record(rate, period);
+            if terminal {
+                break;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    super::finish_cell(&recorder, "density-promise", result, async {
+        let workers = workers.lock().unwrap().clone();
+        cleanup_pool(&user, workers, &recorder).await
+    })
+    .await;
     Ok(outcome.into_benchmark_result(config, recorder, measurement_environment))
 }
 
@@ -156,10 +161,11 @@ async fn create_work_pool(
     component: &ComponentDto,
     config: &CellConfig,
     deps: &BenchmarkTestDependencies,
+    workers: &std::sync::Mutex<Vec<OwnedAgentId>>,
+    recorder: &BenchmarkRecorder,
 ) -> anyhow::Result<(
     mpsc::Sender<anyhow::Result<PromiseWork>>,
     mpsc::Receiver<anyhow::Result<PromiseWork>>,
-    Vec<OwnedAgentId>,
 )> {
     let (ready_sender, ready_receiver) = mpsc::channel(READY_WORK_CAPACITY);
     let routing_table = match config.topology {
@@ -187,6 +193,7 @@ async fn create_work_pool(
                 let agent = user
                     .start_agent(&component.id, parsed_agent.clone())
                     .await?;
+                workers.lock().unwrap().push(agent.clone());
                 let (completer, completer_worker) = routing_table
                     .as_ref()
                     .map(|routing_table| {
@@ -194,7 +201,9 @@ async fn create_work_pool(
                     })
                     .transpose()?
                     .unzip();
+                workers.lock().unwrap().extend(completer_worker);
                 let (work, _) = stage_work(
+                    recorder,
                     &user,
                     &component,
                     agent.clone(),
@@ -208,23 +217,13 @@ async fn create_work_pool(
                     .send(Ok(work))
                     .await
                     .map_err(|_| anyhow::anyhow!("promise work receiver closed"))?;
-                Ok::<_, anyhow::Error>(
-                    std::iter::once(agent)
-                        .chain(completer_worker)
-                        .collect::<Vec<_>>(),
-                )
+                Ok::<_, anyhow::Error>(())
             }
         })
         .buffer_unordered(SETUP_CONCURRENCY)
-        .try_collect::<Vec<Vec<OwnedAgentId>>>()
-        .await
-        .map(|workers| {
-            (
-                ready_sender,
-                ready_receiver,
-                workers.into_iter().flatten().collect(),
-            )
-        })
+        .try_collect::<Vec<()>>()
+        .await?;
+    Ok((ready_sender, ready_receiver))
 }
 
 async fn cleanup_pool(
@@ -253,6 +252,7 @@ async fn cleanup_pool(
 }
 
 async fn stage_work(
+    recorder: &BenchmarkRecorder,
     user: &TestUserContext<BenchmarkTestDependencies>,
     component: &ComponentDto,
     agent: OwnedAgentId,
@@ -262,14 +262,21 @@ async fn stage_work(
     runtime: PromiseRuntime,
 ) -> anyhow::Result<(PromiseWork, StageTimings)> {
     let get_promise_started = Instant::now();
-    let result = user
-        .invoke_and_await_agent(
+    let result = super::record_invocation(
+        recorder,
+        &format!(
+            "{}/{}",
+            parsed_agent.agent_type,
+            get_promise_method(runtime)
+        ),
+        user.invoke_and_await_agent(
             component,
             &parsed_agent,
             get_promise_method(runtime),
             data_value!(),
-        )
-        .await?;
+        ),
+    )
+    .await?;
     let get_promise = get_promise_started.elapsed();
     let promise_value = result
         .into_return_value()
@@ -278,11 +285,19 @@ async fn stage_work(
         .map_err(|error| anyhow::anyhow!("invalid promise id: {error}"))?;
     let (await_promise, suspended_wait) = if wait {
         let await_promise_started = Instant::now();
-        user.invoke_agent(
-            component,
-            &parsed_agent,
-            await_promise_method(runtime),
-            data_value!(promise_value.clone()),
+        super::record_invocation(
+            recorder,
+            &format!(
+                "{}/{}",
+                parsed_agent.agent_type,
+                await_promise_method(runtime)
+            ),
+            user.invoke_agent(
+                component,
+                &parsed_agent,
+                await_promise_method(runtime),
+                data_value!(promise_value.clone()),
+            ),
         )
         .await?;
         let await_promise = await_promise_started.elapsed();
@@ -312,6 +327,7 @@ async fn stage_work(
 }
 
 async fn complete_at_rate(
+    recorder: &BenchmarkRecorder,
     user: &TestUserContext<BenchmarkTestDependencies>,
     component: &ComponentDto,
     ready_sender: &mpsc::Sender<anyhow::Result<PromiseWork>>,
@@ -331,11 +347,15 @@ async fn complete_at_rate(
     let mut minimum_ready_depth = PROMISE_POOL_SIZE;
     let mut starvation_count = 0;
     let mut scheduled_completions = 0;
+    let result = async {
     for index in 0..count {
         tokio::time::sleep_until(
             (started + Duration::from_secs_f64(index as f64 / rate as f64)).into(),
         )
         .await;
+        if let Some(reason) = recorder.invalid_reasons().into_iter().next() {
+            return Err(reason.into());
+        }
         minimum_ready_depth = minimum_ready_depth.min(ready_work.len());
         let work = match ready_work.try_recv() {
             Ok(work) => work?,
@@ -355,12 +375,13 @@ async fn complete_at_rate(
         let restage_sender = restage_sender.clone();
         let completion_limit = completion_limit.clone();
         let staging_limit = staging_limit.clone();
+        let recorder = recorder.clone();
         scheduled_completions += 1;
         restages.spawn(async move {
             let completion = async {
                 let _permit = completion_limit.acquire_owned().await?;
                 let completion_started = Instant::now();
-                complete_promise(&user, &component, &work, payload).await?;
+                complete_promise(&recorder, &user, &component, &work, payload).await?;
                 Ok::<_, anyhow::Error>((Instant::now(), completion_started.elapsed()))
             };
             match completion.await {
@@ -382,6 +403,7 @@ async fn complete_at_rate(
             let idle_wait = idle_wait_started.elapsed();
             let _permit = staging_limit.acquire_owned().await?;
             let (restaged, stage) = stage_work(
+                &recorder,
                 &user,
                 &component,
                 work.agent,
@@ -448,6 +470,10 @@ async fn complete_at_rate(
         restage_timings,
         waiter_timeouts,
     })
+    }.await;
+    restages.abort_all();
+    while restages.join_next().await.is_some() {}
+    result
 }
 
 fn is_waiter_timeout(error: &anyhow::Error) -> bool {
@@ -457,6 +483,7 @@ fn is_waiter_timeout(error: &anyhow::Error) -> bool {
 }
 
 async fn complete_promise(
+    recorder: &BenchmarkRecorder,
     user: &TestUserContext<BenchmarkTestDependencies>,
     component: &ComponentDto,
     work: &PromiseWork,
@@ -465,16 +492,24 @@ async fn complete_promise(
     if let Some(completer) = &work.completer {
         let payload_size = u32::try_from(payload.len())
             .map_err(|_| anyhow::anyhow!("promise payload exceeds u32::MAX bytes"))?;
-        user.invoke_and_await_agent(
-            component,
-            completer,
-            "complete_promise",
-            data_value!(work.promise_value.clone(), payload_size),
+        super::record_invocation(
+            recorder,
+            &format!("{}/complete_promise", completer.agent_type),
+            user.invoke_and_await_agent(
+                component,
+                completer,
+                "complete_promise",
+                data_value!(work.promise_value.clone(), payload_size),
+            ),
         )
         .await?;
     } else {
-        user.complete_promise(&work.agent.environment_id, &work.promise, payload)
-            .await?;
+        super::record_invocation(
+            recorder,
+            "complete-promise",
+            user.complete_promise(&work.agent.environment_id, &work.promise, payload),
+        )
+        .await?;
     }
     Ok(())
 }

@@ -503,26 +503,58 @@ fi
 '''
 
 [tasks.generate-sdk-go-bindings]
-description = "Regenerates the Go SDK's WIT bindings (sdks/go/golem/internal/wit)"
+description = "Generates the Go SDK's WIT bindings (sdks/go/golem/internal/wit, or GO_SDK_BINDINGS_OUTPUT)"
 dependencies = ["wit"]
 cwd = "./sdks/go/golem"
 script_runner = "@duckscript"
 script = '''
-# Imports + the wasmexport glue are generated into internal/wit (wiped each run).
+output = get_env GO_SDK_BINDINGS_OUTPUT
+if is_empty ${output}
+    output = set internal/wit
+end
+generator = set ../../../dev-tools/go-bindgen/Cargo.toml
+
+# The record of the SDK's own bindings lists every input, so current bindings need no new
+# generation (and no Go toolchain). Other outputs, such as the determinism check of
+# validate-sdk-go, are always generated.
+if eq ${output} internal/wit
+    current = exec --get-exit-code cargo run --quiet --locked --manifest-path ${generator} -- check . ${output}
+    if eq ${current} 0
+        echo "The Go SDK bindings in ${output} are current"
+        exit 0
+    end
+end
+
+# Generation goes to a staging directory, which the Go tool ignores because its name starts
+# with a dot. Failures before the swap keep the previous bindings and their record.
+# A build failure after the swap leaves the new bindings without a record; the CLI refuses them.
+parent = dirname ${output}
+name = basename ${output}
+staging = set ${parent}/.${name}-staging
+
+# Imports + the wasmexport glue are generated into the staging directory (wiped each run).
 # Export implementations stay in hand-written internal/exports; the driver points
 # the generated glue there instead of generating implementation stubs.
-exec --fail-on-error cargo run --quiet --locked --manifest-path ../../../dev-tools/go-bindgen/Cargo.toml -- wit internal/wit
-exec --fail-on-error gofmt -w internal/wit
+exec --fail-on-error cargo run --quiet --locked --manifest-path ${generator} -- wit ${staging}
+exec --fail-on-error gofmt -w ${staging}
 
 # Works around a wit-bindgen crates/go codegen bug; see dev-tools/go-bindgen-fixup.
-exec --fail-on-error cargo run --quiet --manifest-path ../../../dev-tools/Cargo.toml --bin go-bindgen-fixup -- internal/wit
-exec --fail-on-error gofmt -w internal/wit
+exec --fail-on-error cargo run --quiet --manifest-path ../../../dev-tools/Cargo.toml --bin go-bindgen-fixup -- ${staging}
+exec --fail-on-error gofmt -w ${staging}
+
+rm -r ${output}
+mv ${staging} ${output}
 
 # The generated code is wasm-only (//go:wasmimport declarations have no bodies),
 # so it can only be type-checked for the wasip1 target, not the host.
-set_env GOOS wasip1
-set_env GOARCH wasm
-exec --fail-on-error go build ./internal/wit/...
+if eq ${output} internal/wit
+    set_env GOOS wasip1
+    set_env GOARCH wasm
+    exec --fail-on-error go build ./internal/wit/...
+end
+
+# golem-cli refuses bindings without a current record, so it is written last.
+exec --fail-on-error cargo run --quiet --locked --manifest-path ${generator} -- stamp . ${output}
 '''
 
 [tasks.clean-sdk-scala]
@@ -1058,7 +1090,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package integr
 '''
 
 [tasks.cli-integration-tests]
-dependencies = ["build-cli-test-bins-non-ci", "build-service-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "ensure-builtin-artifacts", "prepare-git-differential-tests"]
+dependencies = ["build-cli-test-bins-non-ci", "build-service-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "generate-sdk-go-bindings", "ensure-builtin-artifacts", "prepare-git-differential-tests"]
 description = "Runs all CLI integration tests"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1075,7 +1107,7 @@ run_task = "cli-integration-tests"
 # and `#[tag]` declarations under cli/golem-cli/tests). Shards that are a subset of a module-level
 # tag use `--skip` on the more specific tag so every test is in exactly one shard.
 [tasks.cli-integration-tests-agents]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'agents' shard (agents and short streaming cases, without guest bridges or long streaming drivers)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1084,7 +1116,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-agents-guest-bridge]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'agents_guest_bridge' shard (Rust, TypeScript and Go guest bridges)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1093,7 +1125,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-agents-guest-bridge-sources]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'agents_guest_bridge_sources' shard (MCP, Effect, Scala, and MoonBit)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1102,7 +1134,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-agents-streaming]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'agents_streaming' shard (the two long generated streaming drivers)"
 env = { "RUST_LOG" = "info,golem_worker_executor::durable_host=debug,golem_worker_executor::grpc=debug,golem_worker_service::api::invocation_session=debug", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1111,7 +1143,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-bridge]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'bridge_gen' shard (bridge_gen without bridge_gen::rust)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1129,7 +1161,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-deploy]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'deploy' shard (component and conformance tests)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1138,7 +1170,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-deploy-runtime]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'deploy_runtime' shard (SSH, account, secrets, bash, and templates)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1147,7 +1179,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-core]
-dependencies = ["build-cli-test-bins-non-ci", "build-service-bins-non-ci", "build-sdk-ts", "ensure-builtin-artifacts", "prepare-git-differential-tests"]
+dependencies = ["build-cli-test-bins-non-ci", "build-service-bins-non-ci", "build-sdk-ts", "generate-sdk-go-bindings", "ensure-builtin-artifacts", "prepare-git-differential-tests"]
 description = "Runs the it-cli 'core' shard (untagged application and Git differential tests)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
@@ -1156,7 +1188,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-update-golden-files]
-dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "build-sdk-ts", "build-sdk-effect", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "UPDATE_GOLDENFILES" = "1" }
 script_runner = "@duckscript"
 script = '''
@@ -1253,7 +1285,7 @@ dependencies = ["merge-openapi", "diff-openapi", "check-docs-openapi"]
 
 [tasks.unit-tests-and-checks]
 description = "Runs unit tests and source drift checks in one cargo-make invocation"
-dependencies = ["check-openapi", "check-docs-skills", "check-docs-metrics", "check-reflection-conformance", "check-ai-contract", "check-builtin-artifacts", "check-wit", "test-javascript-tool-process-backend", "unit-tests"]
+dependencies = ["check-openapi", "check-docs-skills", "check-docs-metrics", "check-schema-conformance", "check-ai-contract", "check-builtin-artifacts", "check-wit", "test-javascript-tool-process-backend", "unit-tests"]
 
 [tasks.diff-openapi]
 description = "Checks if the generated openapi spec is the same as the one in the openapi directory"
@@ -1429,11 +1461,11 @@ unset_env UPDATE_GOLDENFILES
 exec --fail-on-error cargo test -p golem-common --lib -- metrics::catalog::tests::docs_page_matches_the_catalog
 '''
 
-[tasks.sync-reflection-conformance]
+[tasks.sync-schema-conformance]
 private = true
 script_runner = "@duckscript"
 script = '''
-source = readfile test-data/reflection-conformance/v1.json
+source = readfile test-data/schema-conformance/model-v1.json
 source = replace "${source}" "\r\n" "\n"
 corpus = json_parse --collection ${source}
 
@@ -1507,79 +1539,121 @@ for case_id in ${case_ids}
 end
 
 scala_path = set sdks/scala/core/js/src/test/scala/golem/reflection/ReflectionConformanceCorpus.scala
-scala = set "/*\n * Copyright 2024-2026 Golem Cloud\n *\n * Licensed under the Golem Source License v1.1 (the \"License\");\n * you may not use this file except in compliance with the License.\n * You may obtain a copy of the License at\n *\n *     http://license.golem.cloud/LICENSE\n */\n\npackage golem.reflection\n\n// Generated by 'cargo make generate-reflection-conformance'. Do not edit.\nprivate[reflection] object ReflectionConformanceCorpus {\n  val json: String = \"\"\"${source}\"\"\"\n}\n"
+scala = set "/*\n * Copyright 2024-2026 Golem Cloud\n *\n * Licensed under the Golem Source License v1.1 (the \"License\");\n * you may not use this file except in compliance with the License.\n * You may obtain a copy of the License at\n *\n *     http://license.golem.cloud/LICENSE\n */\n\npackage golem.reflection\n\n// Generated by 'cargo make generate-schema-conformance'. Do not edit.\nprivate[reflection] object ReflectionConformanceCorpus {\n  val json: String = \"\"\"${source}\"\"\"\n}\n"
 
 moonbit_path = set sdks/moonbit/golem_sdk/reflection/reflection_conformance_corpus_wbtest.mbt
 encoded_source = json_encode --collection "${source}"
-moonbit = set "// Copyright 2024-2026 Golem Cloud\n//\n// Licensed under the Golem Source License v1.1 (the \"License\");\n// you may not use this file except in compliance with the License.\n// You may obtain a copy of the License at\n//\n//     http://license.golem.cloud/LICENSE\n\n// Generated by 'cargo make generate-reflection-conformance'. Do not edit.\n\n///|\nlet reflection_conformance_corpus_json : String = ${encoded_source}\n"
+moonbit = set "// Copyright 2024-2026 Golem Cloud\n//\n// Licensed under the Golem Source License v1.1 (the \"License\");\n// you may not use this file except in compliance with the License.\n// You may obtain a copy of the License at\n//\n//     http://license.golem.cloud/LICENSE\n\n// Generated by 'cargo make generate-schema-conformance'. Do not edit.\n\n///|\nlet reflection_conformance_corpus_json : String = ${encoded_source}\n"
 
-check = get_env REFLECTION_CONFORMANCE_CHECK
-if equals ${check} true
-    check_dir = set "${CARGO_MAKE_CRATE_TARGET_DIRECTORY}/reflection-conformance-check"
-    mkdir ${check_dir}
-    expected_scala_path = set "${check_dir}/ReflectionConformanceCorpus.scala"
-    expected_moonbit_path = set "${check_dir}/reflection_conformance_corpus_wbtest.mbt"
-    actual_scala_path = set "${check_dir}/actual-ReflectionConformanceCorpus.scala"
-    actual_moonbit_path = set "${check_dir}/actual-reflection_conformance_corpus_wbtest.mbt"
-    scala_written = writefile ${expected_scala_path} "${scala}"
-    if not ${scala_written}
-        trigger_error "failed to stage reflection conformance embed: ${expected_scala_path}"
+type_source = readfile test-data/schema-conformance/types-v1.json
+type_source = replace "${type_source}" "\r\n" "\n"
+type_corpus = json_parse --collection ${type_source}
+type_version = map_get ${type_corpus} version
+if not equals ${type_version} 1
+    trigger_error "unexpected schema type corpus version '${type_version}'"
+end
+types = map_get ${type_corpus} types
+seen_types = map
+type_case_ids = map
+collections = array values errors
+for collection in ${collections}
+    type_cases = map_get ${type_corpus} ${collection}
+    for test_case in ${type_cases}
+        required_fields = array id type yaml
+        if equals ${collection} values
+            array_push ${required_fields} wire
+        end
+        for field in ${required_fields}
+            if not map_contains_key ${test_case} ${field}
+                trigger_error "a schema type case is missing '${field}'"
+            end
+        end
+        release ${required_fields}
+        case_id = map_get ${test_case} id
+        if map_contains_key ${type_case_ids} ${case_id}
+            trigger_error "schema type case ID '${case_id}' is duplicated"
+        end
+        map_put ${type_case_ids} ${case_id} true
+        type_name = map_get ${test_case} type
+        if not map_contains_key ${types} ${type_name}
+            trigger_error "schema type case '${case_id}' names an unknown type '${type_name}'"
+        end
+        if equals ${collection} values
+            map_put ${seen_types} ${type_name} true
+        end
     end
-    moonbit_written = writefile ${expected_moonbit_path} "${moonbit}"
-    if not ${moonbit_written}
-        trigger_error "failed to stage reflection conformance embed: ${expected_moonbit_path}"
-    end
-
-    actual_scala = readfile ${scala_path}
-    actual_moonbit = readfile ${moonbit_path}
-    actual_scala = replace "${actual_scala}" "\r\n" "\n"
-    actual_moonbit = replace "${actual_moonbit}" "\r\n" "\n"
-    actual_scala_written = writefile ${actual_scala_path} "${actual_scala}"
-    if not ${actual_scala_written}
-        trigger_error "failed to stage reflection conformance embed: ${actual_scala_path}"
-    end
-    actual_moonbit_written = writefile ${actual_moonbit_path} "${actual_moonbit}"
-    if not ${actual_moonbit_written}
-        trigger_error "failed to stage reflection conformance embed: ${actual_moonbit_path}"
-    end
-
-    actual_scala_hash = sha256sum ${actual_scala_path}
-    expected_scala_hash = sha256sum ${expected_scala_path}
-    if not equals ${actual_scala_hash} ${expected_scala_hash}
-        trigger_error "reflection conformance embed is stale: ${scala_path}; run 'cargo make generate-reflection-conformance'"
-    end
-    actual_moonbit_hash = sha256sum ${actual_moonbit_path}
-    expected_moonbit_hash = sha256sum ${expected_moonbit_path}
-    if not equals ${actual_moonbit_hash} ${expected_moonbit_hash}
-        trigger_error "reflection conformance embed is stale: ${moonbit_path}; run 'cargo make generate-reflection-conformance'"
-    end
-else
-    scala_written = writefile ${scala_path} "${scala}"
-    if not ${scala_written}
-        trigger_error "failed to write reflection conformance embed: ${scala_path}"
-    end
-    moonbit_written = writefile ${moonbit_path} "${moonbit}"
-    if not ${moonbit_written}
-        trigger_error "failed to write reflection conformance embed: ${moonbit_path}"
+end
+type_names = map_keys ${types}
+for type_name in ${type_names}
+    if not map_contains_key ${seen_types} ${type_name}
+        trigger_error "schema type '${type_name}' has no value case"
     end
 end
 
+embeds = map
+map_put ${embeds} ${scala_path} "${scala}"
+map_put ${embeds} ${moonbit_path} "${moonbit}"
+if is_file sdks/moonbit/golem_sdk/schema-type-matrix-test/moon.pkg
+    type_encoded_source = json_encode --collection "${type_source}"
+    type_moonbit = set "// Generated by 'cargo make generate-schema-conformance'. Do not edit.\n\n///|\nlet schema_type_corpus_json : String = ${type_encoded_source}\n"
+    map_put ${embeds} sdks/moonbit/golem_sdk/schema-type-matrix-test/corpus_wbtest.mbt "${type_moonbit}"
+end
+
+check = get_env SCHEMA_CONFORMANCE_CHECK
+check_dir = set "${CARGO_MAKE_CRATE_TARGET_DIRECTORY}/schema-conformance-check"
+if equals ${check} true
+    mkdir ${check_dir}
+end
+paths = map_keys ${embeds}
+for path in ${paths}
+    expected = map_get ${embeds} ${path}
+    if equals ${check} true
+        actual = readfile ${path}
+        actual = replace "${actual}" "\r\n" "\n"
+        actual_written = writefile "${check_dir}/actual" "${actual}"
+        expected_written = writefile "${check_dir}/expected" "${expected}"
+        if not ${actual_written}
+            trigger_error "failed to stage schema conformance embed: ${path}"
+        end
+        if not ${expected_written}
+            trigger_error "failed to stage expected schema conformance embed: ${path}"
+        end
+        actual_hash = sha256sum "${check_dir}/actual"
+        expected_hash = sha256sum "${check_dir}/expected"
+        if not equals ${actual_hash} ${expected_hash}
+            trigger_error "schema conformance embed is stale: ${path}; run 'cargo make generate-schema-conformance'"
+        end
+    else
+        written = writefile ${path} "${expected}"
+        if not ${written}
+            trigger_error "failed to write schema conformance embed: ${path}"
+        end
+    end
+end
+
+release ${paths}
+release ${embeds}
+release ${type_names}
+release ${collections}
+release ${type_case_ids}
+release ${seen_types}
+release --recursive ${type_corpus}
 release ${seen_declared_ids}
 release ${seen_case_ids}
 release --recursive ${corpus}
 '''
 
-[tasks.generate-reflection-conformance]
-description = "Embeds the reflection conformance corpus in Scala and MoonBit test sources"
-extend = "sync-reflection-conformance"
+[tasks.generate-schema-conformance]
+description = "Checks the schema corpora and embeds them in Scala and MoonBit test sources"
+extend = "sync-schema-conformance"
 private = false
-env = { "REFLECTION_CONFORMANCE_CHECK" = "false" }
+env = { "SCHEMA_CONFORMANCE_CHECK" = "false" }
 
-[tasks.check-reflection-conformance]
-description = "Fails if Scala or MoonBit reflection conformance embeds are stale"
-extend = "sync-reflection-conformance"
+[tasks.check-schema-conformance]
+description = "Checks both schema corpora and fails if Scala or MoonBit embeds are stale"
+extend = "sync-schema-conformance"
 private = false
-env = { "REFLECTION_CONFORMANCE_CHECK" = "true" }
+env = { "SCHEMA_CONFORMANCE_CHECK" = "true" }
 
 [tasks.check-ai-contract]
 description = "Checks the shared AI corpus integrity without generating SDK copies"
@@ -3227,7 +3301,7 @@ rm -rf build-out
 
 [tasks.build-benchmark-components]
 description = "Rebuilds and verifies the test WASM components required by the CI benchmark suite"
-dependencies = ["wit", "build-sdk-ts", "build-sdk-effect"]
+dependencies = ["wit", "build-sdk-ts", "build-sdk-effect", "build-sdk-scala", "prepare-sdk-moonbit"]
 script_runner = "@duckscript"
 script = '''
 golem_cli = get_env GOLEM_CLI

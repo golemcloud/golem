@@ -1,10 +1,31 @@
+use super::support::{assign_shard_zero, revoke_shard_zero};
 use super::*;
-use golem_common::model::ShardEpoch;
-use golem_common::model::oplog::OplogEntry;
+use golem_common::model::oplog::{AgentError, OplogEntry};
+use golem_common::model::{InvocationRequestKey, ShardEpoch};
+use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, spin_until, within};
 use golem_worker_executor::services::HasOplog;
+use golem_worker_executor_test_utils::assert_worker_error;
 use golem_worker_executor_test_utils::start_with_concurrent_agent_limit;
 use pretty_assertions::assert_eq;
 use test_r::test;
+
+/// How long the test waits for the fenced caller's answer and for the fenced generation to
+/// release its permit and cache entry.
+const FENCE_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The stored `AgentInvocationStarted` entries of the invocation `key`.
+fn count_started<'a>(
+    entries: impl IntoIterator<Item = &'a OplogEntry>,
+    key: &InvocationId,
+) -> usize {
+    entries
+        .into_iter()
+        .filter(|entry| {
+            matches!(entry, OplogEntry::AgentInvocationStarted { invocation_id, .. }
+                if invocation_id == key)
+        })
+        .count()
+}
 
 #[test]
 #[timeout("2m")]
@@ -56,13 +77,10 @@ async fn selected_writer_fence(
         .gate_next_invocation_outcome_append(&id.agent_id)
         .await;
     let key = IdempotencyKey::fresh();
-    let stored_key = golem_common::model::InvocationRequestKey::external(
-        executor.idempotency_scope(),
-        Some(&key),
-    )
-    .finalize(id.agent_id, fingerprint, "add")
-    .id();
-    let caller = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+    let stored_key = InvocationRequestKey::external(executor.idempotency_scope(), Some(&key))
+        .finalize(id.agent_id, fingerprint, "add")
+        .id();
+    let caller = AbortOnDropHandle::new(tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
         let name = name.clone();
@@ -79,7 +97,12 @@ async fn selected_writer_fence(
                 .await
         }
     }));
-    tokio::time::timeout(Duration::from_secs(10), selected).await??;
+    within(
+        GATE_TIMEOUT,
+        "the selected invocation's outcome append gate",
+        selected,
+    )
+    .await??;
     let mut contender = Box::pin(executor.acquire_account_concurrent_agent_permit(id.agent_id));
     assert!(futures::poll!(contender.as_mut()).is_pending());
     // Persist the selected invocation's prefix before the new owner takes over.
@@ -89,7 +112,7 @@ async fn selected_writer_fence(
         .oplog()
         .read_exact(OplogIndex::INITIAL, entries)
         .await?;
-    assert_eq!(prefix.values().filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1);
+    assert_eq!(count_started(prefix.values(), &stored_key), 1);
     let finished = prefix
         .values()
         .filter(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { .. }))
@@ -102,7 +125,12 @@ async fn selected_writer_fence(
     take_agent_oplog_over_at_epoch(deps, &context, &owned, 1).await?;
     release.send(false).unwrap();
 
-    let answer = tokio::time::timeout(Duration::from_secs(10), caller).await??;
+    let answer = within(
+        FENCE_RELEASE_TIMEOUT,
+        "the answer to the selected invocation's caller",
+        caller,
+    )
+    .await??;
     let rendered = format!(
         "{:#}",
         answer.expect_err("a refused outcome must not be published")
@@ -112,16 +140,27 @@ async fn selected_writer_fence(
         "caller must reroute, got {rendered}"
     );
     // Keep the old Arc alive: release and removal must belong to this exact generation.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        drop(contender.await);
-        while executor.worker_is_cached(&owned).await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(|_| {
-        anyhow!("the selected writer's fenced generation retained its permit or cache entry")
-    })?;
+    within(
+        FENCE_RELEASE_TIMEOUT,
+        "the selected writer's fenced generation to release its permit and cache entry",
+        async {
+            drop(contender.await);
+            let (executor, owned) = (&executor, &owned);
+            spin_until(
+                FENCE_RELEASE_TIMEOUT,
+                "the fenced generation to leave the cache",
+                move || async move {
+                    Ok(if executor.worker_is_cached(owned).await {
+                        Err("still cached".to_string())
+                    } else {
+                        Ok(())
+                    })
+                },
+            )
+            .await
+        },
+    )
+    .await??;
     worker.join_accepted_stops_for_test().await?;
     worker.retained_cleanup_for_test().await?;
     assert!(!worker.is_loaded().await);
@@ -140,34 +179,12 @@ async fn selected_writer_fence(
 
     revoke_shard_zero(&executor).await?;
     take_agent_oplog_over_at_epoch(deps, &context, &owned, 2).await?;
-    use golem_api_grpc::proto::golem::shardmanager::{ShardEpochEntry, ShardId};
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        AssignShardsRequest, assign_shards_response,
-    };
-    let assigned = executor
-        .client
-        .clone()
-        .assign_shards(AssignShardsRequest {
-            executor_count: 1,
-            shard_epochs: vec![ShardEpochEntry {
-                shard_id: Some(ShardId { value: 0 }),
-                epoch: 2,
-            }],
-            number_of_shards: 1,
-            revision: 2,
-            incarnation_id: TEST_SHARD_MANAGER.to_string(),
-        })
-        .await?
-        .into_inner();
-    assert!(matches!(
-        assigned.result,
-        Some(assign_shards_response::Result::Success(_))
-    ));
+    assign_shard_zero(&executor, 2).await?;
     if failure {
         // The assignment's recovery runs the uncommitted invocation, which traps and fails the
         // agent. Wait for that, so the retry always meets the recorded failure.
         executor
-            .wait_for_status(&id, AgentStatus::Failed, Duration::from_secs(30))
+            .wait_for_status(&id, AgentStatus::Failed, SETTLE_TIMEOUT)
             .await?;
     }
     let retried = executor
@@ -180,15 +197,11 @@ async fn selected_writer_fence(
         )
         .await;
     if failure {
-        let rendered = format!(
-            "{:#}",
-            retried.expect_err("the new owner must record the guest failure")
-        );
-        assert!(
-            rendered.contains("Previous invocation failed")
-                && rendered.contains("value is too large"),
-            "the fresh owner must publish the actual guest trap, got {rendered}"
-        );
+        let error = retried.expect_err("the new owner must record the guest failure");
+        assert_worker_error!(error, WorkerExecutorError::PreviousInvocationFailed {
+            error: AgentError::DeterministicTrap(_), stderr,
+        } if stderr.contains("value is too large"),
+            "the fresh owner must publish the actual guest trap");
     } else {
         retried?;
         assert_eq!(
@@ -218,7 +231,11 @@ async fn selected_writer_fence(
             replacement.oplog().current_oplog_index().await.as_u64(),
         )
         .await?;
-    assert_eq!(history.values().filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1, "retry must continue the original durable invocation");
+    assert_eq!(
+        count_started(history.values(), &stored_key),
+        1,
+        "retry must continue the original durable invocation"
+    );
     assert_eq!(
         history
             .values()
@@ -233,5 +250,14 @@ async fn selected_writer_fence(
             .count(),
         usize::from(failure)
     );
+    if failure {
+        assert!(history.values().any(|entry| matches!(entry,
+            OplogEntry::Error {
+                kind: OplogErrorKind::Invocation,
+                invocation_id: Some(invocation_id),
+                error: AgentError::DeterministicTrap(_),
+                ..
+            } if invocation_id == &stored_key)));
+    }
     Ok(())
 }

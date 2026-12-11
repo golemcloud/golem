@@ -650,7 +650,20 @@ impl Walker<'_, '_> {
             start_index,
             call_mode,
             operation,
+            env_overlay,
         } = invocation;
+        let env_overlay = env_overlay.as_ref().map(|env_overlay| {
+            record(
+                None,
+                env_overlay
+                    .iter()
+                    .map(|(key, value)| ReportField {
+                        name: Some(key.clone()),
+                        value: self.str_leaf(value, Region::Customer),
+                    })
+                    .collect(),
+            )
+        });
         let operation = operation.as_ref().map(|operation| match operation {
             PublicEntityInvocationOperation::Tool(PublicToolInvocationOperation {
                 command_path,
@@ -687,6 +700,7 @@ impl Walker<'_, '_> {
             .add("startIndex", idx(start_index))
             .add("callMode", name(call_mode))
             .opt("operation", operation)
+            .opt("envOverlay", env_overlay)
             .build()
     }
 
@@ -1365,8 +1379,10 @@ impl Walker<'_, '_> {
             PublicOplogEntry::Revert(RevertParams {
                 timestamp: _,
                 dropped_region,
+                restored_revision,
             }) => Fields::new()
                 .add("droppedRegion", oplog_region(dropped_region))
+                .add("restoredRevision", number(restored_revision.get()))
                 .build(),
             PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
                 timestamp: _,
@@ -1775,6 +1791,24 @@ impl Walker<'_, '_> {
                 timestamp: _,
                 secret,
             }) => Fields::new().add("secret", self.tok(secret)).build(),
+            PublicOplogEntry::RpcWaiterRegistered(RpcWaiterRegisteredParams {
+                timestamp: _,
+                invocation_id,
+                waiter_agent_id,
+                waiter_environment_id,
+                waiter_fingerprint,
+            }) => Fields::new()
+                .add("invocationId", self.tok(invocation_id))
+                .add("waiterAgentId", self.agent(waiter_agent_id))
+                .add("waiterEnvironmentId", self.tok(waiter_environment_id))
+                .add("waiterFingerprint", self.tok(waiter_fingerprint))
+                .build(),
+            PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+                timestamp: _,
+                invocation_id,
+            }) => Fields::new()
+                .add("invocationId", self.tok(invocation_id))
+                .build(),
         };
         (body, provenance_unknown)
     }

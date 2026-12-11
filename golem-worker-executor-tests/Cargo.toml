@@ -49,6 +49,7 @@ hickory-resolver = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
+httparse = { workspace = true }
 jiff = { workspace = true }
 log = { workspace = true }
 mac_address = { workspace = true, features = ["serde"] }

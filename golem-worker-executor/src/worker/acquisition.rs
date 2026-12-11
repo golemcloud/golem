@@ -126,6 +126,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         status: &AgentStatusRecord,
     ) -> Result<(), WorkerExecutorError> {
         match &status.status {
+            // A never-live fork copies the status of its source. It refuses work because of its
+            // mark, not because of the failure or exit of the source.
+            AgentStatus::Failed | AgentStatus::Exited if status.never_live => {
+                Err(WorkerExecutorError::AgentNeverLive {
+                    agent_id: owned_agent_id.agent_id,
+                })
+            }
             AgentStatus::Failed => {
                 // An unreadable history gives its read error, not a prior failure.
                 let error_and_retry_count =
@@ -242,6 +249,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 freshness_disposition,
                 create_intent,
             )
+            .await?
+            .unretired_generation()
             .await
     }
     /// Resolves an already-created owner. Unlike ordinary invocation ingress, this path cannot
@@ -943,7 +952,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             )
                             .into()),
                         };
-                        if published.is_ok() {
+                        // A never-live agent runs no stream maintenance: it would send
+                        // cancellations and append repairs.
+                        if published.is_ok() && !worker.never_live() {
                             Self::start_durable_stream_attachment_reconciler(&worker);
                         }
                         drop(instance);
@@ -1077,9 +1088,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .then(|| {
                 never_started_ephemeral_admission(
                     &current_status.load(),
-                    (initial_worker_metadata.owner_kind != OwnerKind::EphemeralExternalTool)
-                        .then(|| InvocationId::constructor(initial_worker_metadata.fingerprint))
-                        .as_ref(),
+                    Some(&InvocationId::constructor(
+                        initial_worker_metadata.fingerprint,
+                    )),
                 )
             })
             .flatten();
@@ -1317,6 +1328,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if let Some(agent_id) = worker.owner_context.agent()
             && last_oplog_idx <= OplogIndex::from_u64(2)
             && !reconstructed_ephemeral
+            && !worker.initial_worker_metadata.last_known_status.never_live
         {
             let create_request = &worker.initial_worker_metadata.create_request;
             let invocation_context = create_request.invocation_context();
@@ -1457,13 +1469,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             )
             .map_err(WorkerExecutorError::invalid_request)?,
         };
-        if initial_worker_metadata.owner_kind == OwnerKind::EphemeralExternalTool
-            && initial_worker_metadata.agent_mode == AgentMode::Durable
-        {
-            return Err(WorkerExecutorError::invalid_request(
-                "An external tool owner cannot use durable mode",
-            ));
-        }
         if initial_worker_metadata.owner_kind == OwnerKind::StandaloneTool {
             let invocation = initial_worker_metadata
                 .standalone_tool
@@ -1678,12 +1683,27 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         .map(|plugin| plugin.installation_id)
                         .collect()
                 };
+                // A host primary instantiates no Wasm module, so it has no module or linear memory.
+                let host_primary = new_owner.standalone_tool.as_ref().is_some_and(|tool| {
+                    matches!(
+                        tool.activation.binding.source,
+                        golem_common::model::tool::ToolSource::Host { .. }
+                    )
+                });
                 // Note: Keep this in sync with the logic in crate::services::worker::WorkerService::get
                 let initial_status = AgentStatusRecord {
                     component_revision: component.revision,
                     component_revision_for_replay: component.revision,
-                    component_size: component.component_size,
-                    total_linear_memory_size: component.metadata.initial_linear_memory_bytes(),
+                    component_size: if host_primary {
+                        0
+                    } else {
+                        component.component_size
+                    },
+                    total_linear_memory_size: if host_primary {
+                        0
+                    } else {
+                        component.metadata.initial_linear_memory_bytes()
+                    },
                     active_plugins,
                     invocation_results: this.config().invocation_results.membership(),
                     export_fork_admissions: golem_common::model::ExportForkAdmissions {

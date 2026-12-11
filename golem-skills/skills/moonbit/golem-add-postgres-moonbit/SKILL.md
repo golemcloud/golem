@@ -21,8 +21,12 @@ import {
 
 ```moonbit
 let conn = @pg.DbConnection::open("postgres://user:password@localhost:5432/app")
-  .or_error!("failed to connect to PostgreSQL")
+  .unwrap_or_error()
 ```
+
+The RDBMS functions are `pub async fn`, so call them from an `async` function, such as a
+`pub async fn` agent method. Each call returns a `Result`; `unwrap_or_error()` raises its error,
+which an `async` function may do.
 
 ## Query Data
 
@@ -32,7 +36,7 @@ PostgreSQL placeholders use `$1`, `$2`, ...
 let result = conn.query(
   "SELECT $1::text",
   [@pg.DbValue::Text("hello")],
-).or_error!("query failed")
+).unwrap_or_error()
 
 let row = result.rows[0]
 let value = row.values[0]
@@ -48,19 +52,25 @@ let message = match value {
 ## Execute Statements
 
 ```moonbit
-conn.execute(
+let _ = conn.execute(
   "INSERT INTO notes (id, body) VALUES ($1, $2)",
   [@pg.DbValue::Int4(1), @pg.DbValue::Text("hello")],
-).or_error!("insert failed")
+).unwrap_or_error()
 ```
 
 ## Transactions
 
 ```moonbit
-let tx = conn.begin_transaction().or_error!("failed to start transaction")
-tx.execute(
+let tx = conn.begin_transaction().unwrap_or_error()
+let _ = tx.execute(
   "UPDATE notes SET body = $1 WHERE id = $2",
   [@pg.DbValue::Text("updated"), @pg.DbValue::Int4(1)],
-).or_error!("update failed")
-tx.commit().or_error!("commit failed")
+).unwrap_or_error()
+tx.commit().unwrap_or_error()
 ```
+
+## Concurrency
+
+Pool calls on one connection handle may overlap. Overlapping operations have no issue-order guarantee; wait for each operation to complete before starting the next when order matters. The database adapter serializes transaction connection and cursor access. A stream from `tx.query_stream(...)` holds the physical connection of
+the transaction until `get_next()` returns `None` or the stream is dropped, so read it to the end
+or drop it before you call the next statement of that transaction from the same task.

@@ -28,7 +28,7 @@ use super::{
     ToolInvocationInput, ToolInvocationOutput, TransportStreamId, WorkerExecutorError,
     decode_recursive_stream_value, decode_recursive_stream_value_with_schema,
     durable_stream_mapping_from_proto, durable_stream_mapping_to_proto,
-    encode_recursive_stream_value_with_schema, invocation_request, invocation_response, mpsc,
+    encode_recursive_stream_value_with_schema, invocation_request, invocation_response,
     schema_fingerprint_v1,
 };
 use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
@@ -939,6 +939,7 @@ fn replace_streams_for_persistence(invocation: AgentInvocation) -> AgentInvocati
             invocation_context,
             caller,
             scope_card,
+            env_overlay,
         } => {
             let (graph, value) = input.into_parts();
             AgentInvocation::ExternalTool {
@@ -956,6 +957,7 @@ fn replace_streams_for_persistence(invocation: AgentInvocation) -> AgentInvocati
                 invocation_context,
                 caller,
                 scope_card,
+                env_overlay,
             }
         }
         other => other,
@@ -1054,7 +1056,7 @@ pub(super) fn start_agent_id(
 
 pub(super) async fn route_durable_request(
     streams: &StreamSession,
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     state: &Arc<tokio::sync::Mutex<InvocationSessionState>>,
     request: InvocationRequest,
 ) -> Result<(), SessionError> {

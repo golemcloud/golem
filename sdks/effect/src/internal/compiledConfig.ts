@@ -10,6 +10,7 @@ import { SECRET_INTERNAL } from "./schema-model/secretInternal.js"
 export interface WireConfigLeaf {
   readonly source: Common.AgentConfigSource
   readonly path: ReadonlyArray<string>
+  readonly propertyPath: ReadonlyArray<string>
   readonly codec: {
     readonly schemaGraph: Core.SchemaGraph
     readonly encode: (
@@ -30,8 +31,6 @@ export function compiledConfigRuntime(
     return cursor
   }
   return {
-    leavesByPath: new Map(leaves.map((leaf) => [leaf.path.join("/"), leaf])),
-    branches,
     buildShape: () =>
       Effect.gen(function* () {
         const config = yield* ConfigClient
@@ -87,7 +86,7 @@ export function compiledConfigRuntime(
                   }),
                 }
               : yield* Effect.cached(read)
-          ensure(root, leaf.path.slice(0, -1))[leaf.path.at(-1)!] = value
+          ensure(root, leaf.propertyPath.slice(0, -1))[leaf.propertyPath.at(-1)!] = value
         }
         return root
       }),

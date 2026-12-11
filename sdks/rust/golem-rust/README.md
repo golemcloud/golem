@@ -4,6 +4,91 @@ A library that help writing [Golem](https://golem.cloud) programs by providing h
 wrappers for Golem's runtime APIs, including functions for defining and performing operations
 transactionally.
 
+## Static agent config
+
+Enable `export_golem_agentic`, derive `ConfigSchema`, and inject `Config<T>` with
+`#[agent_config]` on the agent constructor parameter:
+
+```rust
+use golem_rust::{ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, WireSchema};
+use golem_rust::agentic::{Config, ConfigValueError};
+
+#[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+struct Settings {
+    label: String,
+    count: u32,
+}
+
+#[derive(ConfigSchema)]
+#[config_schema(rename_all = "camelCase")]
+struct AppConfig {
+    #[config_schema(default = r#"{"label":"code-default","count":31}"#)]
+    settings: Settings,
+    #[config_schema(rename = "maxChars", default = "19")]
+    max_chars: u32,
+    #[config_schema(default = "null")]
+    optional_label: Option<String>,
+}
+
+fn read(config: &Config<AppConfig>) -> Result<u32, ConfigValueError> {
+    Ok(config.get()?.max_chars)
+}
+```
+
+Each `Config::get()` calls the whole config loader and reads the host's captured
+values. It returns a `Result` and adds no SDK value cache. It does not evaluate a factory
+or supply an SDK-local default. Config-backed `Secret::get()` still fetches and
+reveals a fresh secret. A `default` attribute is a string containing
+canonical schema JSON data. Metadata discovery validates it against the field's
+schema and exports it in both native and wire declarations. An invalid default
+fails discovery explicitly. Serde enum tagging is not the canonical schema codec;
+for a prefix-discriminated union, use a JSON string such as `"selected:value"`.
+Defaults cannot contain capabilities, streams or futures, or supply managed
+bindings. Do not put a default on a `secret` or `nested` field.
+
+Code defaults complete absent static values below deployment and creation fills.
+They do not repair an invalid supplied value or a broken catalog selector. An
+omitted optional default differs from `default = "null"`. A supplied null clears
+an optional default; false, zero, empty strings and empty lists are supplied
+values, not absence. Optional tuple elements retain their positions.
+
+Field names default to lowerCamelCase at metadata production; `rename` or
+`rename_all` can supply an explicit mapping. For example, `request_timeout`
+becomes `requestTimeout` in manifest keys, CLI paths and Secret paths; the Rust
+field remains `request_timeout`.
+`rename_all` accepts `preserve`, `camelCase`, `PascalCase`, `snake_case`,
+`kebab-case` and `SCREAMING_SNAKE_CASE`; a field's `rename` wins. Names must be
+nonempty, cannot contain dots, double quotes or backslashes or start with `$`,
+and cannot collide after lowerCamelCase normalization, even when explicit
+spellings differ. A slash is not a path separator. The same declared paths appear in metadata, host reads and creation
+parameters. Catalog lookup uses its exact path; these attributes do not recase
+catalog selectors.
+
+Config data schemas project record fields and Enum/Variant case names to
+lowerCamelCase after ordinary `#[schema(...)]` naming. They reject projected
+name collisions throughout the graph, including in recursive definitions and
+collection elements. Schema examples follow those names at roots and nested
+nodes. Arbitrary string map keys and string data stay unchanged. Ordinary
+method schemas and their examples keep their native names; Serde names are
+independent of both schema representations. See the shared
+[type mapping](https://learn.golem.cloud/next/type-mapping) for canonical sum
+values, including explicitly declared unions.
+
+The generated `AppConfigRpc` carries creation fills. Its fields retain Rust
+identifiers and use `Option<T>`: `None` omits a fill, while `Some(None)` supplies
+null for an optional field. `#[config_schema(nested)]` flattens another config
+schema under the field's declared path. A group derives `ConfigSchema`; a whole
+data record such as `Settings` uses the schema and wire derives shown above
+(`Schema` is shorthand for these five derives), not only `ConfigSchema`.
+Without `nested`, `settings` is one whole value, not separate declarations for
+`settings.label` and `settings.count`. Give it a whole-record default or creation
+fill, for example `--config 'settings={"label":"creation","count":0}'`.
+Recursive types and discriminated unions use the same schema and wire derives.
+
+The runnable [`agent-sdk-rust` config agents](../../../test-components/agent-sdk-rust/src/config.rs)
+and the SDK's `config_conformance` tests use the independent
+[`config-conformance` corpus](../../../test-data/config-conformance/README.md).
+
 ## Caller identity
 
 A constructor or method reads who is calling from an `InvocationContext` parameter. The SDK supplies it;

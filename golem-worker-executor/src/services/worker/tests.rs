@@ -486,25 +486,88 @@ fn rejections_to_store_are_in_index_order_keep_only_candidates_and_nothing_when_
 }
 
 #[test]
-async fn get_recovers_non_agent_external_tool_owner() {
+async fn get_recovers_non_agent_standalone_tool_owner() {
+    use golem_common::model::entity::FilesystemCapability;
+    use golem_common::model::oplog::StandaloneToolInvocation;
+    use golem_common::model::tool::{
+        CompiledToolBinding, ToolActivationSnapshot, ToolBindingOwner, ToolFilesystemAccess,
+        ToolName, ToolRegistration, ToolSource,
+    };
     let component_id = ComponentId::new();
     let environment_id = EnvironmentId::new();
-    let agent_id = AgentId::external_tool_owner(
+    let invocation_id = InvocationId::new();
+    let agent_id = AgentId::standalone_tool_invocation(
         environment_id,
-        component_id,
-        &golem_common::model::IdempotencyKey::new("external-tool-storage-recovery".to_string()),
+        7u32.try_into().unwrap(),
+        invocation_id,
     );
+    let tool_name = ToolName::try_from("stored-tool").unwrap();
+    let source = ToolSource::Component {
+        component_id,
+        component_revision: ComponentRevision::INITIAL,
+        component_name: "test:tool".parse().unwrap(),
+    };
+    let account_id = AccountId::new();
+    let activation = ToolActivationSnapshot {
+        registered_tool: ToolRegistration {
+            deployment_revision: golem_common::model::deployment::DeploymentRevision::INITIAL,
+            release_id: None,
+            definition: golem_common::schema::tool::Tool {
+                version: "1.0.0".into(),
+                requires_filesystem: false,
+                http_mount: None,
+                commands: golem_common::schema::tool::CommandTree { nodes: vec![] },
+                schema: golem_common::schema::SchemaGraph::empty(),
+            },
+            provision: Default::default(),
+            source: source.clone(),
+            owner_account_id: account_id,
+            owner_account_email: "test@golem".into(),
+            metadata_version: String::new(),
+            metadata_digest: Default::default(),
+            component_bindings: Default::default(),
+        },
+        binding: CompiledToolBinding {
+            deployment_revision: golem_common::model::deployment::DeploymentRevision::INITIAL,
+            release_id: None,
+            owner: ToolBindingOwner::ComponentBaseline { component_id },
+            tool_name: tool_name.clone(),
+            version: "1.0.0".into(),
+            metadata_version: String::new(),
+            metadata_digest: Default::default(),
+            account_id,
+            account_email: "test@golem".into(),
+            parameters: golem_common::model::json::NormalizedJsonValue::new(
+                serde_json::Value::Null,
+            ),
+            config_keys_readable: Default::default(),
+            secret_keys_readable: Default::default(),
+            secret_keys_revealable: Default::default(),
+            filesystem_access: ToolFilesystemAccess::Denied,
+            shell: false,
+            source,
+        },
+        filesystem: FilesystemCapability::Incapable,
+        middleware_chain: None,
+        mcp_import: None,
+    };
     let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
     let create = OplogEntry::Create {
         timestamp: Timestamp::now_utc(),
         parameters: Box::new(golem_common::model::oplog::CreateParameters {
-            standalone_tool: None,
+            standalone_tool: Some(Box::new(StandaloneToolInvocation {
+                tool_name,
+                command_path: vec![],
+                invocation_id,
+                caller: golem_common::model::caller::Caller::anonymous(),
+                activation,
+            })),
             agent_id,
             component_id,
             agent_type_name: None,
             canonical_key: None,
-            owner_kind: golem_common::model::agent::OwnerKind::EphemeralExternalTool,
-            agent_mode: AgentMode::Ephemeral,
+            owner_kind: golem_common::model::agent::OwnerKind::StandaloneTool,
+            agent_mode: AgentMode::Durable,
             component_revision: ComponentRevision::INITIAL,
             env: Vec::new(),
             environment_id,
@@ -895,6 +958,7 @@ async fn cold_status_publication_removes_orphan_transfers_without_a_core() {
     let (service, storage, owned_agent_id, _, _) = assignment_tracking_test_service();
     let fingerprint = invocation_index_fingerprint();
     let mut source = sample_status();
+    source.invocations_since_snapshot = 7;
     let (transfer_id, transfer) = source.received_card_transfers.iter().next().unwrap();
     let orphan_field = status_received_card_transfer_field(transfer_id);
     let orphan_value = serialize(transfer).unwrap();
@@ -1133,6 +1197,10 @@ fn sample_status() -> AgentStatusRecord {
         pending_update: None,
         snapshot_assisted_details: None,
     });
+    status.component_revision_switches = vec![
+        (OplogIndex::INITIAL, ComponentRevision::new(1).unwrap()),
+        (OplogIndex::from_u64(6), ComponentRevision::new(3).unwrap()),
+    ];
     let assisted_name = golem_common::model::oplog::FilesystemSnapshotName::periodic();
     status
         .pending_updates
@@ -1186,6 +1254,7 @@ fn apply_and_reassemble(
 #[test]
 fn split_status_round_trips_through_fields() {
     let mut full = sample_status();
+    full.invocations_since_snapshot = 7;
     full.status = AgentStatus::Failed;
     full.terminal_failure_at = Some(Timestamp::from(1_700_000_000_000u64));
     full.terminal_failure_index = Some(OplogIndex::from_u64(41));
@@ -1215,13 +1284,12 @@ fn borrowed_status_core_matches_split_status_encoding() {
 }
 
 #[test]
-fn missing_core_field_is_a_cache_miss() {
+fn missing_required_field_is_a_cache_miss() {
     let full = sample_status();
     let mut core = full.clone();
     let parts = split_status(&mut core);
     let (sets, _) = compute_status_field_writes(None, &[], &core, &parts).unwrap();
 
-    // Drop the core field; what remains must not reassemble.
     let without_core = sets
         .into_iter()
         .filter(|(name, _)| name != STATUS_CORE_FIELD)
@@ -1279,6 +1347,41 @@ fn hot_delta_only_writes_changed_fields() {
     assert!(!written.contains(status_source_card_transfer_field(&transfer_id(1)).as_str()));
     assert_eq!(written.len(), 2);
     assert!(dels.is_empty());
+
+    let reassembled = apply_and_reassemble(&mut store, sets, dels).unwrap();
+    assert_eq!(reassembled, new);
+}
+
+/// The revision switches grow with every update and revert, also in deleted history, so the
+/// small `core` that each status publication writes leaves them out. A new switch rewrites only the
+/// updates field.
+#[test]
+fn a_new_revision_switch_writes_the_updates_field_and_not_the_core() {
+    let previous = sample_status();
+    let mut store = HashMap::new();
+    {
+        let mut core = previous.clone();
+        let parts = split_status(&mut core);
+        let (sets, _) = compute_status_field_writes(None, &[], &core, &parts).unwrap();
+        for (field, bytes) in sets {
+            store.insert(field, bytes);
+        }
+    }
+
+    let mut new = previous.clone();
+    new.component_revision_switches
+        .push((OplogIndex::from_u64(12), ComponentRevision::new(1).unwrap()));
+
+    let mut core = new.clone();
+    let parts = split_status(&mut core);
+    assert!(core.component_revision_switches.is_empty());
+    assert!(status_core(&new).component_revision_switches.is_empty());
+    let (sets, dels) = compute_status_field_writes(Some(&previous), &[], &core, &parts).unwrap();
+    let written: HashSet<&str> = sets.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!(
+        written,
+        HashSet::from([STATUS_CORE_FIELD, STATUS_UPDATES_FIELD])
+    );
 
     let reassembled = apply_and_reassemble(&mut store, sets, dels).unwrap();
     assert_eq!(reassembled, new);
@@ -1773,9 +1876,10 @@ async fn independent_catch_up_cannot_publish_over_newer_generation() {
     let mut entries = invocation_entries(std::slice::from_ref(&reverted));
     entries.insert(
         OplogIndex::from_u64(4),
-        OplogEntry::revert(OplogRegion::from_index_range(
-            OplogIndex::from_u64(2)..=OplogIndex::from_u64(3),
-        )),
+        OplogEntry::revert(
+            OplogRegion::from_index_range(OplogIndex::from_u64(2)..=OplogIndex::from_u64(3)),
+            ComponentRevision::INITIAL,
+        ),
     );
     invocation_pair(&mut entries, 5, &current);
     let oplog = Arc::new(IndexTestOplogService::new(entries));
@@ -1965,9 +2069,10 @@ async fn concurrent_generation_catch_up_clears_reverted_results() {
     let mut entries = invocation_entries(std::slice::from_ref(&reverted));
     entries.insert(
         OplogIndex::from_u64(4),
-        OplogEntry::revert(OplogRegion::from_index_range(
-            OplogIndex::from_u64(2)..=OplogIndex::from_u64(3),
-        )),
+        OplogEntry::revert(
+            OplogRegion::from_index_range(OplogIndex::from_u64(2)..=OplogIndex::from_u64(3)),
+            ComponentRevision::INITIAL,
+        ),
     );
     invocation_pair(&mut entries, 5, &current);
     let (service, oplog, owned_agent_id) = index_test_service(entries);

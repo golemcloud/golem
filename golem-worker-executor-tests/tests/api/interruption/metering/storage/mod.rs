@@ -1,7 +1,10 @@
 use super::*;
-
+use golem_test_framework::dsl::GATE_TIMEOUT;
 use pretty_assertions::assert_eq;
 use test_r::test;
+
+/// The usage batch interval of the month rollover test: the batches run on their own.
+const BATCH_INTERVAL: Duration = Duration::from_millis(10);
 
 #[test]
 #[tracing::instrument]
@@ -13,43 +16,17 @@ async fn durable_storage_month_rollover_reconstructs_and_runs_pending_invocation
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let metering = ResourceUsageMeteringConfig {
-        compute: false,
-        memory: false,
-        filesystem: true,
-    };
-    let current_policy = MonthlyResourcePolicy {
-        period: AccountUsagePeriod::current(),
-        mode: MonthlyUsageMode::HardLimit,
-        available_fuel: u64::MAX,
-        available_memory_gb_seconds: u64::MAX,
-        available_memory_byte_nanoseconds_remainder: 0,
-        available_durable_storage_byte_seconds: u64::MAX,
-        available_durable_storage_byte_nanoseconds_remainder: 0,
-        available_ephemeral_storage_byte_seconds: u64::MAX,
-        available_ephemeral_storage_byte_nanoseconds_remainder: 0,
-    };
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(current_policy.clone()));
-    let shutdown = CancellationToken::new();
-    let resource_limits: Arc<dyn ResourceLimits> = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_millis(10),
-        Duration::ZERO,
-        metering,
-        shutdown.clone(),
-    );
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        resource_limits,
-        Arc::new(move |config| config.resource_usage_metering = metering),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
+    let metering = Resource::Storage.metering();
+    let current_policy = available_quota_policy();
+    let quota = QuotaSetup::metering_only(Resource::Storage)
+        .policy(current_policy.clone())
+        .batch_interval(BATCH_INTERVAL)
+        .start(deps, last_unique_id)
         .await?;
+    let context = quota.context.clone();
+    let registry = quota.registry.clone();
+    let executor = &quota.executor;
+    let component = quota.store(agent_counters).await?;
     let agent_id = agent_key!("Counter", "durable-storage-month-rollover");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -62,7 +39,7 @@ async fn durable_storage_month_rollover_reconstructs_and_runs_pending_invocation
     let mut exhausted_policy = current_policy.clone();
     exhausted_policy.available_durable_storage_byte_seconds = 0;
     registry.set_policy(exhausted_policy);
-    wait_for_policy_rejection(&executor, &component, IntegrationExhaustion::DurableStorage).await?;
+    wait_for_policy_rejection(executor, &component, IntegrationExhaustion::DurableStorage).await?;
     assert_eq!(registry.monthly_usage_mode_revision(), 0);
     let before_pending_invocation = executor.oplog_max_index(&worker_id).await?;
     let pending_key = IdempotencyKey::fresh();
@@ -76,7 +53,7 @@ async fn durable_storage_month_rollover_reconstructs_and_runs_pending_invocation
         )
         .await?;
     executor
-        .wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10))
+        .wait_for_status(&worker_id, AgentStatus::Suspended, GATE_TIMEOUT)
         .await?;
     let blocked_oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert_eq!(
@@ -85,8 +62,7 @@ async fn durable_storage_month_rollover_reconstructs_and_runs_pending_invocation
         "the queued increment must not execute before shutdown"
     );
 
-    drop(executor);
-    shutdown.cancel();
+    drop(quota);
 
     let mut next_policy = current_policy;
     next_policy.period = if next_policy.period.month == 12 {
@@ -106,7 +82,7 @@ async fn durable_storage_month_rollover_reconstructs_and_runs_pending_invocation
     let shutdown = CancellationToken::new();
     let resource_limits: Arc<dyn ResourceLimits> = ResourceLimitsGrpc::new(
         registry.clone(),
-        Duration::from_millis(10),
+        BATCH_INTERVAL,
         Duration::ZERO,
         metering,
         shutdown.clone(),

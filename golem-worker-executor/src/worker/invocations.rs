@@ -16,7 +16,7 @@
 //! oplog. Nothing here is stored besides the per-invocation entries that the status fold keeps.
 
 use crate::worker::*;
-use golem_common::model::caller::Principal;
+use golem_common::model::caller::{ClaimVisibility, Principal, PublicCaller};
 use golem_common::model::oplog::OplogErrorKind;
 use golem_common::model::{
     AgentStatus, AgentStatusRecord, InvocationEnd, InvocationId, InvocationOperation,
@@ -56,6 +56,8 @@ pub enum ObservedInvocationResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvocationListEntry {
     pub key: InvocationId,
+    /// The accepted request entry, when the status fold saw it.
+    pub request_index: Option<OplogIndex>,
     /// `None` when its request entry is not known: the fold that found its result did not see
     /// the request.
     pub operation: Option<InvocationOperation>,
@@ -78,6 +80,7 @@ impl InvocationListEntry {
     fn of_result(key: InvocationId, position: InvocationResultPosition) -> Self {
         Self {
             key,
+            request_index: position.request,
             state: match position.end {
                 InvocationEnd::Completed => InvocationState::Completed,
                 InvocationEnd::Failed | InvocationEnd::Retrying => InvocationState::Failed,
@@ -94,6 +97,7 @@ impl InvocationListEntry {
     fn of_pending(key: InvocationId, pending: &PendingInvocationRef, now: Timestamp) -> Self {
         Self {
             key,
+            request_index: Some(pending.oplog_index),
             operation: pending.operation.clone(),
             // A scheduled invocation becomes pending at its deadline without an entry, so this
             // changes neither its order nor its `changed_at`.
@@ -131,6 +135,7 @@ impl InvocationListEntry {
         };
         Some(Self {
             key: *running.key(),
+            request_index: Some(running.request().index),
             operation: running.request().operation.clone(),
             state,
             accepted_at: Some(running.request().accepted_at.rounded()),
@@ -245,6 +250,21 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     reroute = Some(owner.retirement_error());
                 }
             }
+        }
+    }
+
+    /// This generation, or the one that replaces it when an interrupt is retiring it. An
+    /// interrupt is acknowledged while its generation still drains admitted projections, so a
+    /// resume or a new invocation sent right after the acknowledgement finds the retiring
+    /// generation cached, and continues on its successor once the retirement removed it.
+    pub async fn unretired_generation(self: Arc<Self>) -> Result<Arc<Self>, WorkerExecutorError> {
+        if self.owner_retirement_requested.is_cancelled()
+            && !self.retired_for_lost_shard()
+            && !self.deletion_owns_retirement().await
+        {
+            self.successor_generation().await
+        } else {
+            Ok(self)
         }
     }
 
@@ -452,6 +472,55 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         .into_iter()
         .find(|entry| entry.key == *key)
         .filter(InvocationListEntry::is_listed))
+    }
+
+    /// The caller recorded at the accepted request, without starting the agent.
+    pub async fn invocation_caller(
+        &self,
+        entry: &InvocationListEntry,
+        claims: ClaimVisibility,
+    ) -> Result<Option<PublicCaller>, WorkerExecutorError> {
+        let Some(index) = entry.request_index else {
+            return Ok(None);
+        };
+        let entries = self.oplog.read_exact(index, 1).await?;
+        let payload = match entries.get(&index) {
+            Some(
+                OplogEntry::PendingAgentInvocation {
+                    invocation_id,
+                    operation,
+                    payload,
+                    ..
+                }
+                | OplogEntry::AgentInvocationStarted {
+                    invocation_id,
+                    operation,
+                    payload,
+                    ..
+                },
+            ) if invocation_id == &entry.key => self
+                .oplog
+                .download_request(operation.as_ref().clone(), payload.clone())
+                .await
+                .map_err(WorkerExecutorError::runtime)?,
+            _ => {
+                return Err(WorkerExecutorError::runtime(
+                    "indexed request entry does not hold the accepted invocation",
+                ));
+            }
+        };
+        let caller = match &payload {
+            golem_common::model::AgentInvocationPayload::AgentInitialization { caller, .. }
+            | golem_common::model::AgentInvocationPayload::AgentMethod { caller, .. }
+            | golem_common::model::AgentInvocationPayload::ExternalTool { caller, .. }
+            | golem_common::model::AgentInvocationPayload::LoadSnapshot { caller, .. }
+            | golem_common::model::AgentInvocationPayload::SaveSnapshot { caller, .. }
+            | golem_common::model::AgentInvocationPayload::ProcessOplogEntries { caller, .. } => {
+                Some(caller)
+            }
+            golem_common::model::AgentInvocationPayload::ManualUpdate { .. } => None,
+        };
+        Ok(caller.map(|caller| PublicCaller::new(caller, claims)))
     }
 
     /// The invocations of the agent that `request_key` started, at most one per operation.

@@ -39,8 +39,8 @@
 //!   (`authorize_environment`) and then the 1.6 check on the standalone owner's address;
 //! - the session-resume and Durable Streams attachment paths behind `AgentAccess::unclassified`,
 //!   which keep today's check until their operations are named;
-//! - the description of a component's baseline tool (`authorize_component_agents`), which names no
-//!   agent, and tool calls whose tool name is not a valid tool name.
+//! - the description of a component's tool, and tool calls, whose tool name is not a valid tool
+//!   name.
 
 #[cfg(test)]
 mod tests;
@@ -302,7 +302,7 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
         | RetryAgentInvocation | RetryToolInvocation | ReadInvocation | CancelInvocation
         | SendInvocationInput | SendToolInput | SendHostedExecInput | ListInvocations
         | ReadTask | CancelTask | SendTaskInput | ReadStream | AppendStream | SendToPromise
-        | SendToWebhook | ReadArtifact | ReadToolFiles => false,
+        | SendToWebhook | ReadArtifact | ReadToolFiles | ReadAgentOutput => false,
         // Host calls.
         FilesystemRead
         | FilesystemWrite
@@ -361,7 +361,9 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
         | ReadFile
         | ReadLiveFile
         | UnpublishArtifact
-        | ListArtifacts => true,
+        | ListArtifacts
+        | ViewTool
+        | ViewHostedTool => true,
         ViewSecret | CreateSecret | UpdateSecret | DeleteSecret | UpdatePrincipalSecret => true,
         CreateAccount
         | UpdateAccount

@@ -626,6 +626,22 @@ impl PublicOplogEntry {
                         query,
                     )
             }
+            PublicOplogEntry::RpcWaiterRegistered(params) => {
+                Self::string_match("rpcwaiterregistered", &[], query_path, query)
+                    || Self::string_match("rpc-waiter-registered", &[], query_path, query)
+                    || Self::string_match(&params.invocation_id.to_string(), &[], query_path, query)
+                    || Self::string_match(
+                        &params.waiter_agent_id.to_string(),
+                        &[],
+                        query_path,
+                        query,
+                    )
+            }
+            PublicOplogEntry::RpcWaitersWoken(params) => {
+                Self::string_match("rpcwaiterswoken", &[], query_path, query)
+                    || Self::string_match("rpc-waiters-woken", &[], query_path, query)
+                    || Self::string_match(&params.invocation_id.to_string(), &[], query_path, query)
+            }
             PublicOplogEntry::OplogProcessorCheckpoint(_params) => {
                 Self::string_match("oplogprocessorcheckpoint", &[], query_path, query)
                     || Self::string_match("oplog-processor-checkpoint", &[], query_path, query)

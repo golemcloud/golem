@@ -283,7 +283,8 @@ fn shared_memory_target_is_refused_without_a_snapshot_fault() {
                 Some(&head),
                 RawStartError::TargetUnsupported(reason),
                 &agent_id(),
-                true
+                true,
+                false
             ),
             StartAction::ShardLost
         ));
@@ -343,6 +344,14 @@ fn ordinary_instantiation_errors_are_not_target_refusals() {
 
 fn storage() -> FilesystemStorageError {
     FilesystemStorageError::from(OperationContext::verification("seed initial file", None))
+}
+
+fn sandbox_io(kind: std::io::ErrorKind) -> FilesystemStorageError {
+    FilesystemStorageError::io(
+        "seed initial file",
+        None,
+        std::io::Error::new(kind, "seed failed"),
+    )
 }
 
 fn restore(class: RestoreClass) -> FilesystemError {
@@ -448,7 +457,7 @@ fn the_outcome_table() {
         Column::AssistedPromoted,
     ];
     let refused = FetchProblem::Refused(ComponentServiceRefusal::Unauthorized);
-    let table: [(Problem, [&str; 7]); 38] = [
+    let table: [(Problem, [&str; 7]); 40] = [
         (Problem::StaleSource, ["P", "P", "P", "P", "P", "F", "P"]),
         (Problem::TargetExecutor, ["P", "P", "P", "P", "P", "P", "P"]),
         (
@@ -493,6 +502,11 @@ fn the_outcome_table() {
             Problem::RestoreConflict,
             ["P", "F", "P", "P", "P", "F", "P"],
         ),
+        (
+            Problem::PermanentStorage,
+            ["P", "F", "P", "P", "P", "F", "P"],
+        ),
+        (Problem::UpdateStorage, ["P", "F", "P", "P", "F", "F", "P"]),
         (Problem::Quota, ["P", "P", "P", "P", "P", "P", "P"]),
         (Problem::Reconstruction, ["P", "P", "P", "P", "P", "P", "P"]),
         (
@@ -582,6 +596,7 @@ fn the_outcome_table() {
         Problem::Restore(RestoreClass::DiskFull),
         Problem::Restore(RestoreClass::Transient),
         Problem::RestoreConflict,
+        Problem::PermanentStorage,
         Problem::Quota,
         Problem::Reconstruction,
         Problem::InitialFileRefused(BlobRefusal::AccessDenied),
@@ -698,6 +713,16 @@ fn each_raw_error_has_its_problem() {
             Problem::Reconstruction,
         ),
         (FilesystemError::Sandbox(storage()), Problem::Reconstruction),
+        (
+            FilesystemError::Sandbox(sandbox_io(std::io::ErrorKind::PermissionDenied)),
+            Problem::PermanentStorage,
+        ),
+        (
+            FilesystemError::Sandbox(
+                sandbox_io(std::io::ErrorKind::PermissionDenied).during_cleanup(),
+            ),
+            Problem::Reconstruction,
+        ),
         (
             FilesystemError::InitialFileUnavailable(storage()),
             Problem::Reconstruction,
@@ -939,7 +964,7 @@ fn decide_now(
     head: Option<&PendingUpdateRef>,
     error: RawStartError<'_>,
 ) -> StartAction {
-    decide(role, head, error, &agent_id(), false)
+    decide(role, head, error, &agent_id(), false, false)
 }
 
 fn failed_entry(action: StartAction) -> (OplogEntry, Option<OplogIndex>) {
@@ -1167,7 +1192,8 @@ fn a_retried_failure_and_a_lost_shard_write_no_failed_update() {
             Some(&head),
             RawStartError::Filesystem(&lost),
             &agent_id(),
-            true
+            true,
+            false
         ),
         StartAction::ShardLost
     ));
@@ -1388,6 +1414,7 @@ fn a_pending_manual_update_whose_restore_fails_for_good_fails_and_other_baseline
                     RawStartError::Filesystem(&errors(error)),
                     &agent_id(),
                     lost_shard,
+                    false,
                 ))
             };
             assert_eq!(
@@ -1407,8 +1434,12 @@ fn a_restore_into_a_full_disk_fails_a_pending_update_and_says_that_the_disk_is_f
     use crate::services::agent_filesystem_snapshots::restore_class;
     let manual = manual_head();
     let assisted = assisted_head();
-    let failures = [libc::ENOSPC, libc::EDQUOT].map(|code| {
-        let failure = RestoreFailure::Destination(std::io::Error::from_raw_os_error(code));
+    let failures = [
+        std::io::ErrorKind::StorageFull,
+        std::io::ErrorKind::QuotaExceeded,
+    ]
+    .map(|kind| {
+        let failure = RestoreFailure::Destination(kind.into());
         FilesystemError::Baseline(Box::new(RestoreError {
             class: restore_class(&failure),
             source: anyhow::Error::new(failure),
@@ -1449,10 +1480,9 @@ fn a_restore_into_a_full_disk_fails_a_pending_update_and_says_that_the_disk_is_f
 }
 
 /// The initial-file rule at the update point fails the update for a conflict and for an
-/// initial-file source that is invalid or that the blob storage refuses. A full quota suspends the start, an
-/// initial-file source that the blob storage cannot give now retries as a recovery, and every
-/// other filesystem error retries the start;
-/// none of them writes a failed update.
+/// initial-file source that is invalid or that the blob storage refuses, and for a permanent
+/// sandbox refusal. A full quota suspends the start; transient errors and failed cleanup retry
+/// the start without writing a failed update.
 #[test]
 fn the_initial_file_rule_at_the_update_point_fails_the_update_for_a_conflict_or_a_refused_source() {
     let assisted = assisted_head();
@@ -1479,7 +1509,7 @@ fn the_initial_file_rule_at_the_update_point_fails_the_update_for_a_conflict_or_
         _ => "other",
     };
     type MakeError = fn() -> FilesystemError;
-    let errors: [(MakeError, &str); 9] = [
+    let errors: [(MakeError, &str); 13] = [
         (
             || FilesystemError::InitialFileConflict(Box::new(conflict())),
             "fail",
@@ -1488,6 +1518,26 @@ fn the_initial_file_rule_at_the_update_point_fails_the_update_for_a_conflict_or_
         (|| FilesystemError::InitialFileFailed(storage()), "fail"),
         (|| FilesystemError::AgentQuota(storage()), "suspend"),
         (|| FilesystemError::Sandbox(storage()), "recovery"),
+        (
+            || FilesystemError::Sandbox(sandbox_io(std::io::ErrorKind::PermissionDenied)),
+            "fail",
+        ),
+        (
+            || FilesystemError::Sandbox(sandbox_io(std::io::ErrorKind::ReadOnlyFilesystem)),
+            "fail",
+        ),
+        (
+            || FilesystemError::Sandbox(sandbox_io(std::io::ErrorKind::InvalidData)),
+            "fail",
+        ),
+        (
+            || {
+                FilesystemError::Sandbox(
+                    sandbox_io(std::io::ErrorKind::PermissionDenied).during_cleanup(),
+                )
+            },
+            "recovery",
+        ),
         (
             || FilesystemError::InitialFileUnavailable(storage()),
             "recovery",
@@ -1675,12 +1725,14 @@ fn a_baseline_on_an_executor_without_snapshots_fails_a_pending_update_or_the_sta
         RawStartError::Disabled,
         &agent_id,
         false,
+        false,
     );
     let periodic = decide(
         &BaselineRole::Periodic(OplogIndex::from_u64(10)),
         None,
         RawStartError::Disabled,
         &agent_id,
+        false,
         false,
     );
     assert_eq!(
@@ -1717,6 +1769,7 @@ fn a_baseline_on_an_executor_without_snapshots_fails_a_pending_update_or_the_sta
             Some(head),
             RawStartError::Disabled,
             &agent_id,
+            false,
             false,
         ));
         let (_, details, _, attempt, fault) = entry_fields(&entry);
@@ -1951,13 +2004,17 @@ fn a_pending_baseline_fails_its_own_update_and_a_failed_load_names_its_record() 
     );
 }
 
-/// Transient filesystem errors retry reconstruction, permanent file sources and baselines
+/// Transient filesystem errors and failed cleanup retry reconstruction; permanent storage,
+/// file sources and baselines
 /// fail the agent, and an agent quota suspends the start.
 #[test]
 fn reconstruction_startup_error_for_every_filesystem_error() {
     let transient = [
         FilesystemError::Access(AccessError::Revoked),
         FilesystemError::Sandbox(storage()),
+        FilesystemError::Sandbox(sandbox_io(std::io::ErrorKind::TimedOut)),
+        FilesystemError::Sandbox(sandbox_io(std::io::ErrorKind::StorageFull)),
+        FilesystemError::Sandbox(sandbox_io(std::io::ErrorKind::PermissionDenied).during_cleanup()),
         FilesystemError::InitialFileUnavailable(storage()),
         FilesystemError::PhysicalCapacity(storage()),
         restore(RestoreClass::Transient),
@@ -1969,6 +2026,16 @@ fn reconstruction_startup_error_for_every_filesystem_error() {
         FilesystemError::InitialFileConflict(Box::new(conflict())),
         restore(RestoreClass::Fixed),
         restore(RestoreClass::Lost),
+        FilesystemError::Sandbox(sandbox_io(std::io::ErrorKind::PermissionDenied)),
+        FilesystemError::Sandbox(sandbox_io(std::io::ErrorKind::ReadOnlyFilesystem)),
+        FilesystemError::Sandbox(sandbox_io(std::io::ErrorKind::InvalidData)),
+        FilesystemError::Sandbox(FilesystemStorageError::from(
+            OperationContext::task_failure(
+                "seed initial file",
+                None,
+                crate::filesystem::blocking::BlockingTaskError::Panicked,
+            ),
+        )),
     ];
 
     assert!(matches!(
@@ -1992,6 +2059,117 @@ fn reconstruction_startup_error_for_every_filesystem_error() {
             }
         );
     });
+    for (original, cleanup) in [
+        (
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::PermissionDenied,
+        ),
+        (
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::TimedOut,
+        ),
+    ] {
+        let error = FilesystemError::Sandbox(
+            sandbox_io(original).with_cleanup_failure(sandbox_io(cleanup)),
+        );
+        assert_eq!(
+            reconstruction_startup_error(&error),
+            WorkerExecutorError::recovery_required(error.to_string())
+        );
+        assert_eq!(
+            StartProblem::of(&RawStartError::Filesystem(&error)),
+            StartProblem::Reconstruction
+        );
+    }
+}
+
+#[test]
+fn permanent_storage_failures_of_pending_updates_are_operational() {
+    let assisted = assisted_head();
+    let manual = manual_head();
+    let automatic = automatic_head();
+    for (role, head) in [
+        (
+            BaselineRole::AssistedPending(Arc::new(assisted.clone())),
+            assisted,
+        ),
+        (
+            BaselineRole::ManualPending(Arc::new(manual.clone())),
+            manual,
+        ),
+        (BaselineRole::InitialFiles, automatic),
+    ] {
+        let error = FilesystemError::Sandbox(sandbox_io(std::io::ErrorKind::PermissionDenied));
+        let update = UpdateStateError::InitialFiles(error);
+        assert_eq!(
+            StartProblem::of(&RawStartError::UpdateState(&update)),
+            StartProblem::UpdateStorage
+        );
+        assert_eq!(
+            class_and_divergence(decide_now(
+                &role,
+                Some(&head),
+                RawStartError::UpdateState(&update)
+            )),
+            (UpdateFailureClass::Operational, None)
+        );
+        if !matches!(role, BaselineRole::InitialFiles) {
+            let error =
+                FilesystemError::Sandbox(sandbox_io(std::io::ErrorKind::ReadOnlyFilesystem));
+            assert_eq!(
+                class_and_divergence(decide_now(
+                    &role,
+                    Some(&head),
+                    RawStartError::Filesystem(&error)
+                )),
+                (UpdateFailureClass::Operational, None)
+            );
+        }
+    }
+}
+
+#[test]
+async fn cancelled_filesystem_work_keeps_the_update_pending() {
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    let cancelled = task.await.unwrap_err();
+    assert!(cancelled.is_cancelled());
+    let error = FilesystemError::Sandbox(FilesystemStorageError::from(
+        OperationContext::task_failure(
+            "seed initial file",
+            None,
+            BlockingTaskError::Join(cancelled),
+        ),
+    ));
+    assert_eq!(
+        reconstruction_startup_error(&error),
+        WorkerExecutorError::recovery_required(error.to_string())
+    );
+    assert_eq!(
+        StartProblem::of(&RawStartError::Filesystem(&error)),
+        StartProblem::Reconstruction
+    );
+    let update = UpdateStateError::InitialFiles(error);
+    assert_eq!(
+        StartProblem::of(&RawStartError::UpdateState(&update)),
+        StartProblem::Reconstruction
+    );
+    for (role, head) in [
+        (BaselineRole::InitialFiles, automatic_head()),
+        (
+            BaselineRole::ManualPending(Arc::new(manual_head())),
+            manual_head(),
+        ),
+        (
+            BaselineRole::AssistedPending(Arc::new(assisted_head())),
+            assisted_head(),
+        ),
+    ] {
+        assert!(matches!(
+            decide_now(&role, Some(&head), RawStartError::UpdateState(&update)),
+            StartAction::Error(WorkerExecutorError::RecoveryRequired { .. })
+        ));
+    }
 }
 
 #[test]
@@ -2066,6 +2244,7 @@ fn an_interrupted_manual_load_keeps_the_update_pending_and_an_exit_fails_it() {
                 RawStartError::ManualLoad(&ManualLoadResult::Interrupted(kind)),
                 &agent_id(),
                 lost_shard,
+                false,
             );
             assert!(
                 matches!(
@@ -2111,6 +2290,7 @@ fn an_interrupted_manual_load_keeps_the_update_pending_and_an_exit_fails_it() {
             RawStartError::ManualLoad(&ManualLoadResult::Exited),
             &agent_id(),
             true,
+            false,
         ),
         StartAction::ShardLost
     ));
@@ -2335,7 +2515,8 @@ fn the_class_of_a_failed_replay_follows_its_provenance() {
 
 /// A trap of the core initializer of the target fails a pending automatic and a pending assisted
 /// update as a target trap; a host failure of the initializer still passes for a plain automatic
-/// update, and the stage of an earlier failure decides its class.
+/// update of an ordinary agent and fails it for a never-live agent, and the stage of an earlier
+/// failure decides its class.
 #[test]
 fn the_class_of_a_failed_instance_creation_follows_its_stage_and_provenance() {
     use FailureProvenance as Provenance;
@@ -2366,6 +2547,29 @@ fn the_class_of_a_failed_instance_creation_follows_its_stage_and_provenance() {
             &BaselineRole::InitialFiles,
             Some(&automatic_head()),
             RawStartError::Instantiation(&host),
+        ),
+        StartAction::Error(_)
+    ));
+    // A never-live agent fails its update instead, so the update gets its one outcome.
+    let never_live = decide(
+        &BaselineRole::InitialFiles,
+        Some(&automatic_head()),
+        RawStartError::Instantiation(&host),
+        &agent_id(),
+        false,
+        true,
+    );
+    assert_eq!(class_and_divergence(never_live).0, Class::Operational);
+    assert!(matches!(
+        decide(
+            &BaselineRole::InitialFiles,
+            Some(&automatic_head()),
+            RawStartError::Instantiation(&creation(&WorkerExecutorError::Interrupted {
+                kind: InterruptKind::Interrupt(Timestamp::from(5)),
+            })),
+            &agent_id(),
+            false,
+            true,
         ),
         StartAction::Error(_)
     ));
@@ -2441,11 +2645,10 @@ fn the_class_of_a_target_or_restore_problem_follows_its_row() {
     assert_eq!(class, Class::Other);
 }
 
-/// In a tainted generation a divergence and a failure of the target code, also of the
-/// initializer and of the load hook, are operational failures; host failures and interruptions
-/// keep their class.
+/// A divergence and a failure of the target code, also of the initializer and of the load hook,
+/// keep their class, and so do host failures and interruptions.
 #[test]
-fn a_tainted_generation_turns_target_failures_and_divergences_into_operational_failures() {
+fn target_failures_divergences_host_failures_and_interruptions_keep_their_class() {
     use FailureProvenance as Provenance;
     use UpdateFailureClass as Class;
     let unexpected = WorkerExecutorError::unexpected_oplog_entry(
@@ -2466,51 +2669,30 @@ fn a_tainted_generation_turns_target_failures_and_divergences_into_operational_f
         provenance,
     };
     let cases = [
-        (
-            replay(&unexpected, true, None),
-            Class::Divergence,
-            Class::Operational,
-        ),
-        (
-            replay(&runtime, true, None),
-            Class::Divergence,
-            Class::Operational,
-        ),
+        (replay(&unexpected, true, None), Class::Divergence),
+        (replay(&runtime, true, None), Class::Divergence),
         (
             replay(&runtime, false, Some(Provenance::TargetReturned)),
             Class::TargetTrap,
-            Class::Operational,
         ),
         (
             replay(&runtime, false, Some(Provenance::TargetInstruction)),
             Class::TargetTrap,
-            Class::Operational,
         ),
-        (
-            RawStartError::Instantiation(&trap),
-            Class::TargetTrap,
-            Class::Operational,
-        ),
-        (
-            RawStartError::Load(&load_trap),
-            Class::TargetTrap,
-            Class::Operational,
-        ),
+        (RawStartError::Instantiation(&trap), Class::TargetTrap),
+        (RawStartError::Load(&load_trap), Class::TargetTrap),
         (
             replay(&runtime, true, Some(Provenance::Host)),
-            Class::Operational,
             Class::Operational,
         ),
         (
             replay(&runtime, false, Some(Provenance::Lifecycle)),
             Class::Interrupted,
-            Class::Interrupted,
         ),
     ];
-    for (error, untainted, tainted) in cases {
+    for (error, class) in cases {
         let problem = StartProblem::of(&error);
-        assert_eq!(failure_class(problem, &error, false), untainted);
-        assert_eq!(failure_class(problem, &error, true), tainted);
+        assert_eq!(failure_class(problem, &error), class);
     }
 }
 
@@ -2588,6 +2770,7 @@ async fn an_unreadable_replayed_invocation_payload_keeps_an_automatic_update_pen
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             horizon,
             None,
+            false,
             crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
         .await

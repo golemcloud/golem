@@ -14,6 +14,18 @@
 
 #![recursion_limit = "256"]
 
+/// The `Ok` value of `$result`, or a return of `$outcome` with the error bound to `$error`,
+/// written as `or_return!(result, |error| outcome)`.
+/// Functions whose result is a loop or replay outcome use it where `?` cannot convert.
+macro_rules! or_return {
+    ($result:expr, |$error:ident| $outcome:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err($error) => return $outcome,
+        }
+    };
+}
+
 pub mod bootstrap;
 pub mod config;
 pub mod durable_host;
@@ -1418,6 +1430,15 @@ pub async fn bootstrap_and_run_worker_executor<
         golem_config.runtime_metrics_sampling_interval,
         join_set,
     );
+
+    // Expose a zero observation count even when every component loads from cache.
+    lazy_static::initialize(&crate::metrics::component::COMPILATION_TIME_SECONDS);
+    if matches!(
+        golem_config.filesystem_snapshots,
+        services::golem_config::FilesystemSnapshotsConfig::Enabled(_)
+    ) {
+        crate::metrics::filesystem_snapshots::initialize_restore_counts();
+    }
 
     let started: Result<(), anyhow::Error> = async {
         run_details.grpc_port = run_grpc_server(

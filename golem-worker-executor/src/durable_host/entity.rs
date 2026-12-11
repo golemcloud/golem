@@ -19,11 +19,11 @@
 //! body handle back to [`EntityInvocationDurability::drive_owned`].
 
 use crate::durable_host::DurableWorkerCtx;
-use crate::durable_host::attribution;
 pub(crate) use crate::durable_host::concurrent::EntitySettlementContext;
 use crate::durable_host::concurrent::{
-    AccessClaimOptions, DurableCallSession, HistoricalReconstruction, InvocationIdSource,
-    LeaveIncompleteOnDrop, ReconstructionReplayOutcome, ReplayAccessStartOutcome,
+    AccessClaimOptions, DurableAccess, DurableCallSession, HistoricalReconstruction,
+    InvocationIdSource, LeaveIncompleteOnDrop, ReconstructionReplayOutcome,
+    ReplayAccessStartOutcome,
 };
 use crate::durable_host::durable_session::strip_typed_streams;
 use crate::durable_host::replay_state::ReplayState;
@@ -39,7 +39,7 @@ use golem_common::model::caller::Caller;
 use golem_common::model::entity::{
     AgentEntity, EntityCallMode, EntityInvocationDescriptor, EntityInvocationId,
     EntityInvocationPlan, EntityInvocationPlanReference, EntityInvocationRequest,
-    EntityInvocationScope, InvocationExecutionMode, OwnedAgentEntityId,
+    EntityInvocationScope, EnvOverlay, InvocationExecutionMode, OwnedAgentEntityId,
 };
 use golem_common::model::invocation_context::{AttributeValue, SpanId};
 use golem_common::model::oplog::host_functions::{GolemEntityInvoke, GolemToolInvocationRejected};
@@ -315,8 +315,9 @@ impl EntityInvocationDurability {
     }
 
     pub(crate) async fn start_live_access<T, D, Ctx>(
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        guest: Option<&Accessor<T, D>>,
         parent: OwnerInvocationId,
         key_context: &EntityInvocationKeyContext,
         entity: AgentEntity,
@@ -325,6 +326,7 @@ impl EntityInvocationDurability {
         operation: EntityInvocationDescriptor,
         plan: EntityInvocationPlanReference,
         input: TypedSchemaValue,
+        env_overlay: EnvOverlay,
         invocation_id: InvocationIdSource,
     ) -> anyhow::Result<Self>
     where
@@ -347,6 +349,7 @@ impl EntityInvocationDurability {
             plan,
             authority_wallet: store
                 .with(|mut access| get_ctx(access.data_mut()).agent_wallet_cards_snapshot()),
+            env_overlay,
         };
         let encoded_metadata = desert_rust::serialize_to_byte_vec(&metadata).map_err(|error| {
             WorkerExecutorError::runtime(format!(
@@ -382,20 +385,20 @@ impl EntityInvocationDurability {
             &entity,
             &metadata.operation,
         );
-        let handle = DurableCallSession::<GolemEntityInvoke, LeaveIncompleteOnDrop>::start_access_with_options_and_span(
-                store,
-                get_ctx,
-                DurableFunctionType::WriteLocal,
-                AccessClaimOptions {
-                    parent_start_index: Some(parent_start_index),
-                    incomplete_repair_authorized_by_scope: true,
-                    invocation_id,
-                    ..AccessClaimOptions::default()
-                },
-                request,
-                span_started.clone(),
-            )
-            .await?;
+        let handle = start_entity_call::<GolemEntityInvoke, _, _, _>(
+            store,
+            get_ctx,
+            guest,
+            AccessClaimOptions {
+                parent_start_index: Some(parent_start_index),
+                incomplete_repair_authorized_by_scope: true,
+                invocation_id,
+                ..AccessClaimOptions::default()
+            },
+            request,
+            span_started.clone(),
+        )
+        .await?;
         Ok(Self::from_started_request(
             store,
             get_ctx,
@@ -411,8 +414,9 @@ impl EntityInvocationDurability {
     }
 
     pub(crate) async fn replay_tool_access<T, D, Ctx>(
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        guest: Option<&Accessor<T, D>>,
         parent: OwnerInvocationId,
         key_context: &EntityInvocationKeyContext,
         invocation_id: InvocationIdSource,
@@ -423,22 +427,18 @@ impl EntityInvocationDurability {
         Ctx: WorkerCtx,
     {
         let parent_start_index = parent.start_index();
-        let mut handle = match DurableCallSession::<GolemEntityInvoke, LeaveIncompleteOnDrop>::claim_replay_access_with_options(
-                store,
-                get_ctx,
-                DurableFunctionType::WriteLocal,
-                AccessClaimOptions {
-                    tool_rejection_function_name: Some(
-                        GolemToolInvocationRejected::HOST_FUNCTION_NAME,
-                    ),
-                    parent_start_index: Some(parent_start_index),
-                    incomplete_repair_authorized_by_scope: true,
-                    invocation_id,
-                    ..AccessClaimOptions::default()
-                },
-            )
-            .await?
-        {
+        let options = AccessClaimOptions {
+            tool_rejection_function_name: Some(GolemToolInvocationRejected::HOST_FUNCTION_NAME),
+            parent_start_index: Some(parent_start_index),
+            incomplete_repair_authorized_by_scope: true,
+            invocation_id,
+            ..AccessClaimOptions::default()
+        };
+        let claimed = match guest {
+            Some(guest) => DurableCallSession::<GolemEntityInvoke, LeaveIncompleteOnDrop>::claim_replay_access_with_options(guest, get_ctx, DurableFunctionType::WriteLocal, options).await?,
+            None => DurableCallSession::<GolemEntityInvoke, LeaveIncompleteOnDrop>::claim_replay_context_with_options(store, get_ctx, DurableFunctionType::WriteLocal, options).await?,
+        };
+        let mut handle = match claimed {
             ReplayAccessStartOutcome::Claimed(handle) => handle,
             ReplayAccessStartOutcome::ReplayEnded => {
                 return Ok(ToolInvocationReplayOutcome::ReplayEnded);
@@ -502,7 +502,10 @@ impl EntityInvocationDurability {
                     .expect("replayed tool rejection claim must own a reconstruction claim");
                 historical_reconstruction.body_settled();
                 let expected = skipped_tool_terminal(request.error).await?;
-                let response = match handle.replay_reconstruction_access(store, get_ctx).await? {
+                let response = match handle
+                    .replay_reconstruction_context(store, get_ctx, guest)
+                    .await?
+                {
                     ReconstructionReplayOutcome::Replayed(recorded) => {
                         validate_recorded_rejection_terminal(start_index, recorded, &expected)?
                     }
@@ -515,7 +518,7 @@ impl EntityInvocationDurability {
                     }
                     ReconstructionReplayOutcome::Incomplete(live) => {
                         let finished = entity_span_finished(&span_started.span_id, &expected)?;
-                        live.complete_access_with_span(store, get_ctx, expected, finished)
+                        complete_entity_call(store, get_ctx, guest, live, expected, finished)
                             .await
                             .map_err(|error| error.source)?
                     }
@@ -537,7 +540,7 @@ impl EntityInvocationDurability {
     }
 
     async fn from_started_request<T, D, Ctx>(
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         parent: OwnerInvocationId,
         key_context: &EntityInvocationKeyContext,
@@ -556,7 +559,7 @@ impl EntityInvocationDurability {
         // The entity inherits the scope card of the call that started it, also when the
         // invocation's export returned since.
         let (owner, invocation_scope_card, enclosing_invocation_id, interest, calling_principal) =
-            attribution::with_import_access(store, |mut access| {
+            store.with(|mut access| {
                 let ctx = get_ctx(access.data_mut());
                 (
                     ctx.state.owned_agent_id.clone(),
@@ -643,6 +646,7 @@ impl EntityInvocationDurability {
         )
         .map_err(WorkerExecutorError::runtime)?
         .with_authority_wallet(metadata.authority_wallet)
+        .with_env_overlay(metadata.env_overlay)
         .with_invocation_scope_card(invocation_scope_card)
         .with_enclosing_invocation_id(enclosing_invocation_id)
         .with_span_started(span_started);
@@ -763,6 +767,7 @@ impl EntityInvocationDurability {
         )
         .map_err(WorkerExecutorError::runtime)?
         .with_authority_wallet(scope.authority_wallet().to_vec())
+        .with_env_overlay(scope.env_overlay().clone())
         .with_invocation_scope_card(scope.invocation_scope_card().cloned())
         .with_enclosing_invocation_id(scope.enclosing_invocation_id().cloned())
         .with_span_started(
@@ -1237,8 +1242,9 @@ fn take_entity_resources(
 }
 
 pub(crate) async fn record_tool_rejection_access<T, D, Ctx>(
-    store: &Accessor<T, D>,
+    store: &impl DurableAccess<T, D>,
     get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    guest: Option<&Accessor<T, D>>,
     parent: OwnerInvocationId,
     mut request: HostRequestGolemToolInvocationRejected,
     invocation_id: InvocationIdSource,
@@ -1294,10 +1300,10 @@ where
         kind: SpanKind::Internal,
     };
     let span_finished = entity_span_finished(&span_started.span_id, &response)?;
-    let handle = DurableCallSession::<GolemToolInvocationRejected, LeaveIncompleteOnDrop>::start_access_with_options_and_span(
+    let handle = start_entity_call::<GolemToolInvocationRejected, _, _, _>(
         store,
         get_ctx,
-        DurableFunctionType::WriteLocal,
+        guest,
         AccessClaimOptions {
             parent_start_index: Some(parent.start_index()),
             incomplete_repair_authorized_by_scope: true,
@@ -1308,10 +1314,78 @@ where
         span_started,
     )
     .await?;
-    handle
-        .complete_access_with_span(store, get_ctx, response, span_finished)
+    complete_entity_call(store, get_ctx, guest, handle, response, span_finished)
         .await
         .map_err(|error| error.into_marked_anyhow())
+}
+
+async fn start_entity_call<
+    Pair: HostPayloadPair,
+    T: 'static,
+    D: HasData + ?Sized,
+    Ctx: WorkerCtx,
+>(
+    store: &impl DurableAccess<T, D>,
+    get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    guest: Option<&Accessor<T, D>>,
+    options: AccessClaimOptions,
+    request: Pair::Req,
+    span: SpanStarted,
+) -> anyhow::Result<DurableCallSession<Pair, LeaveIncompleteOnDrop>> {
+    match guest {
+        Some(guest) => DurableCallSession::start_access_with_options_and_span(
+            guest,
+            get_ctx,
+            DurableFunctionType::WriteLocal,
+            options,
+            request,
+            span,
+        )
+        .await
+        .map_err(Into::into),
+        None => {
+            DurableCallSession::start_context_with_options_and_span(
+                store,
+                get_ctx,
+                DurableFunctionType::WriteLocal,
+                options,
+                request,
+                span,
+            )
+            .await
+        }
+    }
+}
+
+async fn complete_entity_call<
+    Pair: HostPayloadPair,
+    T: 'static,
+    D: HasData + ?Sized,
+    Ctx: WorkerCtx,
+>(
+    store: &impl DurableAccess<T, D>,
+    get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    guest: Option<&Accessor<T, D>>,
+    handle: DurableCallSession<Pair, LeaveIncompleteOnDrop>,
+    response: Pair::Resp,
+    span: SpanFinished,
+) -> Result<Pair::Resp, crate::durable_host::durability::TerminalCallError> {
+    match guest {
+        Some(guest) => {
+            handle
+                .complete_access_with_span(guest, get_ctx, response, span)
+                .await
+        }
+        None => {
+            handle
+                .complete_drained(
+                    &mut crate::durable_host::concurrent::AccessorContext::new(store, get_ctx),
+                    response,
+                    Some(span),
+                )
+                .await
+        }
+    }
 }
 
 pub(crate) async fn encode_tool_terminal(
@@ -1388,7 +1462,7 @@ fn validate_recorded_cancellation_terminal(
 }
 
 async fn resolve_recorded_plan<T, D, Ctx>(
-    store: &Accessor<T, D>,
+    store: &impl DurableAccess<T, D>,
     get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
     current_start_index: OplogIndex,
     entity: &AgentEntity,
@@ -1487,7 +1561,7 @@ fn resolve_recorded_plan_from_root_payload(
 }
 
 async fn load_recorded_request<T, D, Ctx>(
-    store: &Accessor<T, D>,
+    store: &impl DurableAccess<T, D>,
     get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
     start_index: OplogIndex,
 ) -> Result<HostRequest, WorkerExecutorError>
@@ -2059,6 +2133,7 @@ pub(crate) mod tests {
             ))),
             plan,
             authority_wallet: Vec::new(),
+            env_overlay: Default::default(),
         })
         .unwrap()
     }

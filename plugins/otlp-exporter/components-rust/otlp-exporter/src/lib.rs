@@ -116,7 +116,8 @@ impl OplogProcessorGuest for OtlpExporterComponent {
         let resource_attrs = build_resource_attributes(
             &exporter_config,
             &agent_id,
-            &metadata,
+            metadata.agent_type_name.as_deref(),
+            metadata.component_revision,
             working_state.resource_identity.as_ref(),
         );
 

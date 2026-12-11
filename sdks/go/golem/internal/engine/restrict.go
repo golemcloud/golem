@@ -450,6 +450,9 @@ func (g *GraphBuilder) restrictAt(idx int32, r *Restriction) (int32, error) {
 			return idx, err
 		}
 		g.Nodes = append(g.Nodes, types.SchemaTypeNode{Body: types.MakeSchemaTypeBodyOptionType(inner), Metadata: node.Metadata})
+		if origin, ok := g.origins[idx]; ok {
+			g.origins[int32(len(g.Nodes)-1)] = origin
+		}
 		return int32(len(g.Nodes) - 1), nil
 	case types.SchemaTypeBodyListType:
 		element, err := g.restrictAt(node.Body.ListType(), r)
@@ -457,6 +460,9 @@ func (g *GraphBuilder) restrictAt(idx int32, r *Restriction) (int32, error) {
 			return idx, err
 		}
 		g.Nodes = append(g.Nodes, types.SchemaTypeNode{Body: types.MakeSchemaTypeBodyListType(element), Metadata: node.Metadata})
+		if origin, ok := g.origins[idx]; ok {
+			g.origins[int32(len(g.Nodes)-1)] = origin
+		}
 		return int32(len(g.Nodes) - 1), nil
 	case types.SchemaTypeBodyRefType:
 		return idx, fmt.Errorf("restrictions cannot apply to a recursive type")
@@ -466,6 +472,9 @@ func (g *GraphBuilder) restrictAt(idx int32, r *Restriction) (int32, error) {
 		return idx, err
 	}
 	g.Nodes = append(g.Nodes, types.SchemaTypeNode{Body: body, Metadata: node.Metadata})
+	if origin, ok := g.origins[idx]; ok {
+		g.origins[int32(len(g.Nodes)-1)] = origin
+	}
 	return int32(len(g.Nodes) - 1), nil
 }
 

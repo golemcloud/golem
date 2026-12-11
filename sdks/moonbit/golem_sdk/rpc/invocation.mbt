@@ -87,6 +87,7 @@ pub fn[T] Invocation::drop(self : Invocation[T]) -> Unit {
 
 ///|
 /// The lifecycle state of an accepted invocation.
+#derive(Debug, Eq)
 pub(all) enum InvocationStatus {
   /// Accepted and waiting for its turn
   Pending
@@ -109,7 +110,7 @@ pub(all) enum InvocationStatus {
   /// Recorded its result, then its agent failed during the invocation's
   /// background work
   BackgroundFailed
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend InvocationStatus with Debug::{to_repr}

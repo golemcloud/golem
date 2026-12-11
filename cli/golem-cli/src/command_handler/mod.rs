@@ -21,6 +21,7 @@ pub(crate) use self::ssh::{
     SshEditorServices, SshPaint, SshSession,
 };
 use self::tool::ToolCommandHandler;
+use self::volume::VolumeCommandHandler;
 use crate::command::agent_type::AgentTypeSubcommand;
 use crate::command::mcp::McpSubcommand;
 #[cfg(feature = "server-commands")]
@@ -44,6 +45,7 @@ use crate::command_handler::app::AppCommandHandler;
 use crate::command_handler::bridge::BridgeCommandHandler;
 use crate::command_handler::card::CardCommandHandler;
 use crate::command_handler::component::ComponentCommandHandler;
+use crate::command_handler::config::ConfigCommandHandler;
 use crate::command_handler::environment::EnvironmentCommandHandler;
 use crate::command_handler::interactive::{InteractiveHandler, refuse_prompts};
 use crate::command_handler::log::LogHandler;
@@ -83,6 +85,7 @@ mod app;
 mod bridge;
 mod card;
 mod component;
+mod config;
 mod environment;
 pub(crate) mod interactive;
 mod invocation;
@@ -99,6 +102,7 @@ mod ssh;
 pub(crate) mod template;
 mod tool;
 mod tui;
+mod volume;
 
 // NOTE: We are explicitly not using #[async_trait] here to be able to NOT have a Send bound
 // on the `handler_server_commands` method. Having a Send bound there causes "Send is not generic enough"
@@ -607,6 +611,20 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                         .handle_command(subcommand)
                         .await
                 }
+                GolemCliSubcommand::Config { subcommand } => {
+                    ctx.get_or_init()
+                        .await?
+                        .config_handler()
+                        .handle_command(subcommand)
+                        .await
+                }
+                GolemCliSubcommand::Volume { subcommand } => {
+                    ctx.get_or_init()
+                        .await?
+                        .volume_handler()
+                        .handle_command(subcommand)
+                        .await
+                }
                 GolemCliSubcommand::Resource { subcommand } => {
                     ctx.get_or_init()
                         .await?
@@ -758,7 +776,9 @@ pub trait Handlers {
     fn account_permission_share_handler(&self) -> AccountPermissionShareCommandHandler;
     fn account_usage_handler(&self) -> AccountUsageCommandHandler;
     fn secret_handler(&self) -> SecretCommandHandler;
+    fn config_handler(&self) -> ConfigCommandHandler;
     fn retry_policy_handler(&self) -> RetryPolicyCommandHandler;
+    fn volume_handler(&self) -> VolumeCommandHandler;
     fn invocation_handler(&self) -> InvocationCommandHandler;
     fn resource_definition_handler(&self) -> ResourceDefinitionCommandHandler;
     fn api_domain_handler(&self) -> ApiDomainCommandHandler;
@@ -804,8 +824,16 @@ impl Handlers for Arc<Context> {
         SecretCommandHandler::new(self.clone())
     }
 
+    fn config_handler(&self) -> ConfigCommandHandler {
+        ConfigCommandHandler::new(self.clone())
+    }
+
     fn retry_policy_handler(&self) -> RetryPolicyCommandHandler {
         RetryPolicyCommandHandler::new(self.clone())
+    }
+
+    fn volume_handler(&self) -> VolumeCommandHandler {
+        VolumeCommandHandler::new(self.clone())
     }
 
     fn invocation_handler(&self) -> InvocationCommandHandler {

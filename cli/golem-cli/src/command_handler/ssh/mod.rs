@@ -1192,9 +1192,11 @@ impl SshCommandHandler {
         let clients = self.ctx.golem_clients().await.ok()?;
         let id = golem_common::model::OwnedInvocationId::new(session.owner.agent_id?, accepted)
             .to_string();
-        let lookup = clients
-            .invocation
-            .get_invocation(&session.owner.environment.environment_id.0, &id);
+        let lookup = clients.invocation.get_invocation(
+            &session.owner.environment.environment_id.0,
+            &id,
+            None,
+        );
         let response = tokio::time::timeout(CANCEL_WAIT, lookup).await.ok()?.ok()?;
         let Some(golem_client::model::InvocationOutcome::Tool(result)) = response.result else {
             return None;

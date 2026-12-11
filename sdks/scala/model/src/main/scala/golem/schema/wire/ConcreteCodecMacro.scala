@@ -41,6 +41,13 @@ private[wire] object ConcreteCodecMacro {
       if (active(key)) return '{ $registry.ref[T](${ Expr(key) }) }
       val next = active + key
 
+      def sumModifiers(symbol: Symbol): Expr[List[zio.blocks.schema.Modifier]] =
+        Expr.ofList(
+          symbol.annotations
+            .filter(_.tpe <:< TypeRepr.of[zio.blocks.schema.Modifier])
+            .map(_.asExprOf[zio.blocks.schema.Modifier])
+        )
+
       def child(tpe: TypeRepr): Expr[ConcreteCodec[Any]] = tpe.asType match {
         case '[t] => '{ ${ build[t](registry, next) }.asInstanceOf[ConcreteCodec[Any]] }
       }
@@ -50,7 +57,14 @@ private[wire] object ConcreteCodecMacro {
         if (tpe.typeSymbol != TypeRepr.of[C].typeSymbol)
           report.errorAndAbort(s"Unsupported wire type ${tpe.show}: use $what instead")
 
+      val mapping                      = golem.schema.WrapperMappingMacro.representation(tpe)
       val body: Expr[ConcreteCodec[?]] = Type.of[T] match {
+        case _ if mapping.nonEmpty =>
+          mapping.get.asType match {
+            case '[r] =>
+              val conversion = Expr.summon[golem.schema.WrapperMapping[T, r]].get
+              '{ ${ build[r](registry, next) }.xmap[T]($conversion.wrap, $conversion.unwrap) }
+          }
         case _ if handWritten(tpe) =>
           Expr.summon[ConcreteCodec[T]].getOrElse {
             report.errorAndAbort(s"Missing the concrete wire codec of ${tpe.show}")
@@ -159,9 +173,13 @@ private[wire] object ConcreteCodecMacro {
                 }
               val mirror = sumMirror.get
               val cases  = tpe.typeSymbol.children.map { c =>
-                val caseTpe            = if (c.isTerm) c.termRef else c.typeRef
-                val fields             = c.caseFields
-                val caseName           = c.name.stripSuffix("$")
+                val caseTpe   = if (c.isTerm) c.termRef else c.typeRef
+                val fields    = c.caseFields
+                val caseName  = c.name.stripSuffix("$")
+                val unwrapped =
+                  c.annotations.exists(_.tpe.typeSymbol.fullName == "golem.runtime.annotations.unwrappedPayload")
+                if (unwrapped && fields.size != 1)
+                  report.errorAndAbort("@unwrappedPayload requires exactly one constructor field")
                 def singleton: Expr[T] =
                   (if (c.isTerm) Ref(c) else Ref(c.companionModule)).asExprOf[T]
                 if (c.isTerm || c.flags.is(Flags.Module))
@@ -184,7 +202,7 @@ private[wire] object ConcreteCodecMacro {
                             _ => $product.fromProduct(EmptyTuple).asInstanceOf[T]
                           )
                         }
-                      else if (fields.size == 1 && fields.head.name == "value") {
+                      else if (unwrapped) {
                         val codec = child(caseTpe.memberType(fields.head))
                         '{
                           ConcreteCodec.Case[T](
@@ -200,9 +218,17 @@ private[wire] object ConcreteCodecMacro {
                       }
                   }
               }
-              val all = Expr.ofList(cases)
+              val all           = Expr.ofList(cases)
+              val modifiers     = sumModifiers(tpe.typeSymbol)
+              val caseModifiers = Expr.ofList(tpe.typeSymbol.children.map(sumModifiers))
               '{
-                ConcreteCodec.variant[T](${ Expr(key) }, ${ Expr(tpe.typeSymbol.name) }, $all.toVector, $mirror.ordinal)
+                val entries = $all.toVector
+                val mods    = $modifiers
+                val kind    = golem.schema.SumAnnotations.kind(mods, entries.forall(_.payload.isEmpty))
+                val rules   =
+                  if (kind == "union") $caseModifiers.map(golem.schema.SumAnnotations.rule).toVector else Vector.empty
+                ConcreteCodec
+                  .variant[T](${ Expr(key) }, ${ Expr(tpe.typeSymbol.name) }, entries, $mirror.ordinal, mods, rules)
               }
           }
       }

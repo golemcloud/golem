@@ -158,6 +158,8 @@ export interface ReflectedConfigDeclaration {
   readonly path: ReadonlyArray<string>
   readonly source: "local" | "secret"
   readonly schema: SchemaRef
+  /** Native static data; `undefined` differs from an option-none value. */
+  readonly defaultValue?: CoreTypes.SchemaValueTree
 }
 
 /**
@@ -309,6 +311,11 @@ const wrap = (registration: AgentHost.RegisteredAgentType): AgentType => {
         path: Object.freeze([...declaration.path]),
         source: declaration.source,
         schema: SchemaRef.fromImmutableGraph(sharedGraph, rootAt(declaration.valueType)),
+        get defaultValue() {
+          return declaration.defaultValue === undefined
+            ? undefined
+            : structuredClone(declaration.defaultValue)
+        },
       }),
     ),
   )

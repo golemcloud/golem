@@ -1,34 +1,40 @@
 ///|
 /// A method discovered from the runtime-owned agent schema.
+#derive(Debug, Eq)
 pub struct AgentMethod {
   name : String
   description : String
   prompt_hint : String?
   input : SchemaRef
   output : SchemaRef?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub struct ReflectedConfigDeclaration {
   path : Array[String]
   source : @common.AgentConfigSource
   schema : SchemaRef
-} derive(Debug, Eq)
+  default_value : @model.SchemaValue?
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ReflectedConfigJsonValue {
   path : Array[String]
   value : Json
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ReflectedConfigValue {
   path : Array[String]
   value : @model.SchemaValue
-} derive(Debug, Eq)
+}
 
 ///|
 /// An agent type discovered from the runtime registry.
+#derive(Debug, Eq)
 pub struct AgentType {
   name : String
   description : String
@@ -38,7 +44,7 @@ pub struct AgentType {
   constructor_input : SchemaRef
   methods : Array[AgentMethod]
   config : Array[ReflectedConfigDeclaration]
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn AgentMethod::name(self : AgentMethod) -> String {
@@ -84,6 +90,14 @@ pub fn ReflectedConfigDeclaration::schema(
   self : ReflectedConfigDeclaration,
 ) -> SchemaRef {
   self.schema
+}
+
+///|
+/// The native default, or `None` when no default is declared.
+pub fn ReflectedConfigDeclaration::default_value(
+  self : ReflectedConfigDeclaration,
+) -> @model.SchemaValue? {
+  self.default_value.map(copy_schema_value)
 }
 
 ///|
@@ -214,6 +228,11 @@ fn decode_agent_type(
       schema: SchemaRef::new({
         defs: decoded.graph.defs,
         root: decode_root_type(decoded, declaration.value_type),
+      }),
+      default_value: declaration.default_value.map(value => {
+        @model_host.schema_value_from_wit(value) catch {
+          error => raise Schema("invalid config default: " + repr(error))
+        }
       }),
     })
   }

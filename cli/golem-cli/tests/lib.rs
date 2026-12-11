@@ -25,6 +25,7 @@ test_r::enable!();
 mod app;
 mod benchmark_analysis;
 mod bridge_gen;
+mod config_conformance;
 #[cfg(unix)]
 mod git_remote;
 mod package;

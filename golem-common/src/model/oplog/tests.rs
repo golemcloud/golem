@@ -26,6 +26,7 @@ use crate::model::card::{
 };
 use crate::model::component::ComponentRevision;
 use crate::model::component::PluginPriority;
+use crate::model::environment::EnvironmentId;
 use crate::model::invocation_context::{SpanId, TraceId};
 use crate::model::lucene::Query;
 use crate::model::oplog::host_functions::HostFunctionName;
@@ -42,8 +43,9 @@ use crate::model::oplog::public_oplog_entry::{
     InterruptedParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
     PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams,
     RestartParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
-    SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams,
-    SuccessfulUpdateParams, SuspendParams,
+    RpcWaiterRegisteredParams, RpcWaitersWokenParams, SetRetryPolicyParams,
+    SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, SuccessfulUpdateParams,
+    SuspendParams,
 };
 use crate::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
@@ -64,8 +66,8 @@ use crate::model::oplog::{
 };
 use crate::model::regions::OplogRegion;
 use crate::model::{
-    AccountId, AgentId, AgentInvocationPayload, ComponentId, IdempotencyKey, OplogIndex,
-    StoredAgentInvocationPayload, Timestamp, TransactionId,
+    AccountId, AgentFingerprint, AgentId, AgentInvocationPayload, ComponentId, IdempotencyKey,
+    InvocationId, OplogIndex, StoredAgentInvocationPayload, Timestamp, TransactionId,
 };
 use crate::schema::IntoTypedSchemaValue;
 use crate::schema::graph::{SchemaGraph, TypedSchemaValue};
@@ -771,6 +773,8 @@ fn entity_attribution_public_protobuf_and_json_roundtrip() {
         start_index: OplogIndex::from_u64(7),
         call_mode: PublicEntityCallMode::Synchronous,
         operation: None,
+
+        env_overlay: None,
     };
     let invocation = PublicEntityInvocation {
         entity: PublicAgentEntity {
@@ -789,6 +793,11 @@ fn entity_attribution_public_protobuf_and_json_roundtrip() {
                 declares_stderr: true,
             },
         )),
+        env_overlay: Some(
+            [("LINES".to_string(), "40".to_string())]
+                .into_iter()
+                .collect(),
+        ),
     };
     let entry = PublicOplogEntryWithIndex {
         oplog_index: OplogIndex::from_u64(13),
@@ -818,6 +827,11 @@ fn entity_attribution_public_protobuf_and_json_roundtrip() {
         json["attribution"]["invocation"]["operation"]["type"],
         "Tool"
     );
+    assert_eq!(
+        json["attribution"]["invocation"]["envOverlay"]["LINES"],
+        "40"
+    );
+    assert!(json["attribution"]["ancestors"][0]["envOverlay"].is_null());
 }
 
 #[test]
@@ -830,6 +844,8 @@ fn entity_attribution_public_protobuf_rejects_invalid_start_index() {
         start_index: OplogIndex::from_u64(11),
         call_mode: PublicEntityCallMode::Synchronous,
         operation: None,
+
+        env_overlay: None,
     };
     let mut proto: golem_api_grpc::proto::golem::worker::PublicEntityInvocation = invocation.into();
 
@@ -937,7 +953,6 @@ fn vc(name: &str, payload: Option<SchemaType>) -> VariantCaseType {
 #[test]
 fn create_serialization_poem_serde_equivalence() {
     use crate::model::component::ComponentRevision;
-    use crate::model::environment::EnvironmentId;
 
     let entry = PublicOplogEntry::Create(CreateParams {
         standalone_tool: None,
@@ -975,7 +990,6 @@ fn create_serialization_poem_serde_equivalence() {
     assert_eq!(entry, deserialized);
     for owner_kind in [
         crate::model::agent::OwnerKind::ComponentAgent,
-        crate::model::agent::OwnerKind::EphemeralExternalTool,
         crate::model::agent::OwnerKind::OplogProcessor,
         crate::model::agent::OwnerKind::StandaloneTool,
     ] {
@@ -1036,7 +1050,6 @@ fn create_serialization_poem_serde_equivalence() {
 fn authoritative_create_roundtrips_independent_identity_and_optional_keys() {
     use super::{CreateParameters, CreateRequest, CreateRequestKind, OplogEnrichmentEntry};
     use crate::model::agent::{AgentMode, AgentTypeName, OwnerKind};
-    use crate::model::environment::EnvironmentId;
     use crate::model::invocation_context::{
         AttributeValue, InvocationContextSpan, InvocationContextStack,
     };
@@ -1136,7 +1149,6 @@ fn authoritative_create_roundtrips_independent_identity_and_optional_keys() {
             assert_eq!(parameters.never_live, agent_type_name.is_some());
             for owner_kind in [
                 OwnerKind::ComponentAgent,
-                OwnerKind::EphemeralExternalTool,
                 OwnerKind::OplogProcessor,
                 OwnerKind::StandaloneTool,
             ] {
@@ -2708,6 +2720,7 @@ fn revert_serialization_poem_serde_equivalence() {
             start: OplogIndex::from_u64(5),
             end: OplogIndex::from_u64(10),
         },
+        restored_revision: ComponentRevision::new(3).unwrap(),
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -3155,6 +3168,76 @@ fn span_closed_is_a_hint_and_roundtrips() {
             }
             other => panic!("expected span closed entry, got {other:?}"),
         }
+    }
+}
+
+#[test]
+fn rpc_waiter_entries_are_hints_and_roundtrip() {
+    let timestamp = Timestamp::now_utc().rounded();
+    let invocation_id = InvocationId::new();
+    let waiter_agent_id = AgentId::from_parts(7, 5);
+    let waiter_environment_id = EnvironmentId::new();
+    let waiter_fingerprint = AgentFingerprint(Uuid::new_v4());
+    let cases = [
+        (
+            OplogEntry::RpcWaiterRegistered {
+                timestamp,
+                invocation_id,
+                waiter_agent_id,
+                waiter_environment_id,
+                waiter_fingerprint,
+            },
+            PublicOplogEntry::RpcWaiterRegistered(RpcWaiterRegisteredParams {
+                timestamp,
+                invocation_id,
+                waiter_agent_id,
+                waiter_environment_id,
+                waiter_fingerprint,
+            }),
+            "rpc-waiter-registered",
+        ),
+        (
+            OplogEntry::RpcWaitersWoken {
+                timestamp,
+                invocation_id,
+            },
+            PublicOplogEntry::RpcWaitersWoken(RpcWaitersWokenParams {
+                timestamp,
+                invocation_id,
+            }),
+            "rpc-waiters-woken",
+        ),
+    ];
+    for (raw, public, term) in cases {
+        assert!(raw.is_hint());
+        assert_eq!(raw.entity_parent_start_index(), None);
+
+        let bytes = crate::serialization::serialize(&raw).unwrap();
+        assert_eq!(
+            crate::serialization::deserialize::<OplogEntry>(&bytes).unwrap(),
+            raw
+        );
+        let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+            raw.clone().try_into().unwrap();
+        assert_eq!(OplogEntry::try_from(proto).unwrap(), raw);
+
+        let json: PublicOplogEntry = serde_json::from_str(&public.to_json_string()).unwrap();
+        assert_eq!(json, public);
+        let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
+            public.clone().try_into().unwrap();
+        assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
+        assert!(public.matches(&Query::Term {
+            value: term.to_string(),
+        }));
+        assert!(public.matches(&Query::Term {
+            value: invocation_id.to_string(),
+        }));
+        let super::OplogEnrichmentEntry::Other(projected) =
+            super::OplogEnrichmentEntry::try_from(public).unwrap()
+        else {
+            panic!("expected non-Create projection");
+        };
+        assert_eq!(projected, raw);
     }
 }
 
@@ -3771,6 +3854,7 @@ fn remove_retry_policy_serialization_poem_serde_equivalence() {
 
 mod scope_projection {
     use crate::model::card::CardId;
+    use crate::model::component::ComponentRevision;
     use crate::model::invocation_context::SpanId;
     use crate::model::oplog::host_functions::HostFunctionName;
     use crate::model::oplog::raw_types::PayloadId;
@@ -4021,10 +4105,13 @@ mod scope_projection {
             ),
             (
                 12,
-                OplogEntry::revert(OplogRegion {
-                    start: idx(11),
-                    end: idx(11),
-                }),
+                OplogEntry::revert(
+                    OplogRegion {
+                        start: idx(11),
+                        end: idx(11),
+                    },
+                    ComponentRevision::INITIAL,
+                ),
             ),
             (
                 13,

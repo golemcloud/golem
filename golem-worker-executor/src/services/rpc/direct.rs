@@ -409,6 +409,21 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         }
     }
 
+    async fn wake_waiter(
+        &self,
+        waiter: &crate::services::rpc_waiters::RpcWaiter,
+    ) -> Result<(), WorkerExecutorError> {
+        if self
+            .shard_service()
+            .check_worker(&waiter.owned_agent_id.agent_id)
+            .is_err()
+        {
+            self.remote_rpc.wake_waiter(waiter).await
+        } else {
+            crate::services::rpc_waiters::wake_locally(self, waiter).await
+        }
+    }
+
     async fn schedule_invocation(
         &self,
         owned_agent_id: &OwnedAgentId,

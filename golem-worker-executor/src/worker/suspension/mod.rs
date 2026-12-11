@@ -45,9 +45,97 @@ enum ActivityClass {
     },
     RpcWait {
         eligible_at: Instant,
-        resume_after: Duration,
+        resume: RpcResume,
         classification: u64,
     },
+}
+
+/// When the owner of an eligible RPC wait resumes.
+#[derive(Clone, Debug)]
+enum RpcResume {
+    /// After this delay, or after the wake fallback once the wait's target registered it.
+    After(Duration),
+    /// With the RPC task of this activity: the wait is eligible while that activity exists, and
+    /// that activity's wait sets the deadline.
+    With(ActivityId),
+}
+
+/// How the owner of an RPC wait on a guest import resumes.
+pub(crate) enum RpcWaitResume {
+    /// After `resume_after`, or after the target's wake fallback once the target registered the
+    /// wait.
+    After {
+        resume_after: Duration,
+        target: Option<RpcWaitTarget>,
+    },
+    /// With the RPC task that the import awaits, which carries the deadline and the target.
+    With(RpcActivityRevoker),
+}
+
+/// The answer of the owner of an awaited invocation to a waiter's registration.
+pub(crate) enum WaiterRegistration {
+    /// The owner wakes the waiter when the invocation's result is committed.
+    Registered,
+    /// The invocation has a result, so the live RPC returns it.
+    Finished,
+    /// The owner does not wake this waiter, so the wait polls.
+    Failed,
+}
+
+/// How long a suspension attempt waits for the answer to a waiter's registration. A wait whose
+/// registration does not answer in time polls.
+const RPC_WAITER_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Registers the waiting agent with the owner of the awaited invocation. Registering again is
+/// harmless: the owner keeps one entry per waiter.
+pub(crate) type RegisterWaiter =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, WaiterRegistration> + Send + Sync>;
+
+/// The owner of the invocation that an RPC wait awaits: before each attempt to suspend the
+/// waiting agent, the coordinator runs `register`, and while the last registration holds, the
+/// wait resumes after `wake_fallback_after` instead of polling. Registering at every attempt
+/// recovers from an owner that dropped the registration, as a wake of a caller that was still
+/// running does.
+pub(crate) struct RpcWaitTarget {
+    pub register: RegisterWaiter,
+    pub wake_fallback_after: Duration,
+}
+
+/// The target of the RPC wait on an activity.
+struct RpcTarget {
+    /// The wait that the target belongs to, when later waits can reuse the activity.
+    classification: Option<u64>,
+    register: RegisterWaiter,
+    wake_fallback_after: Duration,
+    /// Whether the last registration was accepted.
+    registered: bool,
+}
+
+impl RpcTarget {
+    fn new(target: RpcWaitTarget, classification: Option<u64>) -> Self {
+        Self {
+            classification,
+            register: target.register,
+            wake_fallback_after: target.wake_fallback_after,
+            registered: false,
+        }
+    }
+
+    fn belongs_to(&self, classification: u64) -> bool {
+        self.classification.is_none_or(|own| own == classification)
+    }
+}
+
+/// What the registrations of the eligible RPC waits found.
+#[derive(Debug, PartialEq, Eq)]
+enum Registrations {
+    /// No eligible wait has a target.
+    None,
+    /// Registrations ran; the owner prepares again with their outcome.
+    Ran,
+    /// An awaited invocation has a result: its RPC returns soon, so the owner does not suspend
+    /// now.
+    Finished,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +274,7 @@ struct State {
     activities: HashMap<ActivityId, ActivityClass>,
     external_activities: HashSet<ActivityId>,
     entity_activities: HashMap<EntityInvocationId, ActivityId>,
+    rpc_targets: HashMap<ActivityId, RpcTarget>,
 }
 
 pub(crate) struct OwnerSuspension {
@@ -265,6 +354,13 @@ impl OwnerSuspension {
         if state.stopped.is_some() {
             return false;
         }
+        if state
+            .rpc_targets
+            .get(activity)
+            .is_some_and(|target| target.classification == Some(classification))
+        {
+            state.rpc_targets.remove(activity);
+        }
         if matches!(
             state.activities.get(activity),
             Some(ActivityClass::Wait { classification: current, .. }
@@ -320,14 +416,13 @@ impl OwnerSuspension {
                     }) => {
                         eligible_waits += 1;
                     }
-                    Some(ActivityClass::RpcWait {
-                        eligible_at,
-                        resume_after,
-                        ..
-                    }) if now >= *eligible_at => {
-                        let deadline = now + *resume_after;
-                        earliest =
-                            Some(earliest.map_or(deadline, |old: Instant| old.min(deadline)));
+                    Some(class @ ActivityClass::RpcWait { .. }) => {
+                        let deadline =
+                            Self::rpc_wait_deadline(state, &activity.activity, class, now)?;
+                        if let Some(deadline) = deadline {
+                            earliest =
+                                Some(earliest.map_or(deadline, |old: Instant| old.min(deadline)));
+                        }
                         eligible_waits += 1;
                     }
                     Some(ActivityClass::Neutral { dependencies, .. })
@@ -354,13 +449,12 @@ impl OwnerSuspension {
                             && store.driver.blocked_generation == Some(store.driver.generation)
                             && store.activities.values().any(|activity| activity.root)
                     }) => {}
-                Some(ActivityClass::RpcWait {
-                    eligible_at,
-                    resume_after,
-                    ..
-                }) if now >= *eligible_at => {
-                    let deadline = now + *resume_after;
-                    earliest = Some(earliest.map_or(deadline, |old: Instant| old.min(deadline)));
+                Some(class @ ActivityClass::RpcWait { .. }) => {
+                    let deadline = Self::rpc_wait_deadline(state, activity, class, now)?;
+                    if let Some(deadline) = deadline {
+                        earliest =
+                            Some(earliest.map_or(deadline, |old: Instant| old.min(deadline)));
+                    }
                     eligible_waits += 1;
                 }
                 _ => return None,
@@ -370,6 +464,103 @@ impl OwnerSuspension {
             None
         } else {
             Some(earliest.map_or(Wakeup::OnActivation, Wakeup::At))
+        }
+    }
+
+    /// The deadline that the RPC wait `class` on `activity` adds: `None` when the wait is not
+    /// eligible, `Some(None)` when it is eligible and its RPC task's wait sets the deadline.
+    fn rpc_wait_deadline(
+        state: &State,
+        activity: &ActivityId,
+        class: &ActivityClass,
+        now: Instant,
+    ) -> Option<Option<Instant>> {
+        let ActivityClass::RpcWait {
+            eligible_at,
+            resume,
+            classification,
+        } = class
+        else {
+            return None;
+        };
+        if now < *eligible_at {
+            return None;
+        }
+        match resume {
+            RpcResume::After(resume_after) => {
+                let resume_after = match state.rpc_targets.get(activity) {
+                    Some(target) if target.registered && target.belongs_to(*classification) => {
+                        target.wake_fallback_after
+                    }
+                    _ => *resume_after,
+                };
+                Some(Some(now + resume_after))
+            }
+            RpcResume::With(task) => state.activities.contains_key(task).then_some(None),
+        }
+    }
+
+    /// The registrations of the eligible RPC waits that have a target. Drops the targets of
+    /// finished activities.
+    fn eligible_registrations(
+        &self,
+        now: Instant,
+    ) -> Vec<((ActivityId, Option<u64>), RegisterWaiter)> {
+        let mut state = self.state.lock().unwrap();
+        let State {
+            activities,
+            rpc_targets,
+            ..
+        } = &mut *state;
+        rpc_targets.retain(|activity, _| activities.contains_key(activity));
+        rpc_targets
+            .iter()
+            .filter_map(|(activity, target)| match activities.get(activity) {
+                Some(ActivityClass::RpcWait {
+                    eligible_at,
+                    resume: RpcResume::After(_),
+                    classification,
+                }) if now >= *eligible_at && target.belongs_to(*classification) => Some((
+                    (activity.clone(), target.classification),
+                    target.register.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Registers every eligible RPC wait that has a target with that target, and records the
+    /// outcome: a wait whose registration was refused, failed, or did not answer within
+    /// `timeout` polls again. The bound keeps a slow or unreachable target from holding off the
+    /// suspension.
+    async fn register_waits(&self, now: Instant, timeout: Duration) -> Registrations {
+        let registrations = self.eligible_registrations(now);
+        if registrations.is_empty() {
+            return Registrations::None;
+        }
+        let (waits, registrations): (Vec<_>, Vec<_>) = registrations.into_iter().unzip();
+        let outcomes = futures::future::join_all(registrations.iter().map(|register| async {
+            tokio::time::timeout(timeout, register())
+                .await
+                .unwrap_or(WaiterRegistration::Failed)
+        }))
+        .await;
+        let mut finished = false;
+        let mut state = self.state.lock().unwrap();
+        for ((activity, classification), outcome) in waits.iter().zip(outcomes) {
+            finished |= matches!(outcome, WaiterRegistration::Finished);
+            // The wait may have ended, and a later wait taken its activity, meanwhile.
+            if let Some(target) = state.rpc_targets.get_mut(activity)
+                && target.classification == *classification
+            {
+                target.registered = matches!(outcome, WaiterRegistration::Registered);
+            }
+        }
+        Self::invalidate(&mut state);
+        if finished {
+            Registrations::Finished
+        } else {
+            Registrations::Ran
         }
     }
 
@@ -401,6 +592,7 @@ impl OwnerSuspension {
         self: &Arc<Self>,
         eligible_after: Duration,
         resume_after: Duration,
+        target: Option<RpcWaitTarget>,
     ) -> RpcActivity {
         let activity = {
             let mut state = self.state.lock().unwrap();
@@ -410,6 +602,11 @@ impl OwnerSuspension {
                 .activities
                 .insert(activity.clone(), ActivityClass::Unknown);
             state.external_activities.insert(activity.clone());
+            if let Some(target) = target {
+                state
+                    .rpc_targets
+                    .insert(activity.clone(), RpcTarget::new(target, None));
+            }
             Self::invalidate(&mut state);
             activity
         };
@@ -800,7 +997,7 @@ impl RpcActivityShared {
                 self.activity.clone(),
                 ActivityClass::RpcWait {
                     eligible_at: passive_since + self.eligible_after,
-                    resume_after: self.resume_after,
+                    resume: RpcResume::After(self.resume_after),
                     classification,
                 },
             );
@@ -887,6 +1084,7 @@ impl Drop for RpcActivity {
             let mut state = self.shared.owner.state.lock().unwrap();
             state.external_activities.remove(&self.shared.activity);
             state.activities.remove(&self.shared.activity);
+            state.rpc_targets.remove(&self.shared.activity);
             OwnerSuspension::invalidate(&mut state);
             OwnerSuspension::take_outside_rechecks(&mut state)
         };
@@ -1172,8 +1370,10 @@ impl RuntimeStore {
         &self,
         eligible_after: Duration,
         resume_after: Duration,
+        target: Option<RpcWaitTarget>,
     ) -> RpcActivity {
-        self.owner.register_rpc(eligible_after, resume_after)
+        self.owner
+            .register_rpc(eligible_after, resume_after, target)
     }
 
     #[cfg(test)]
@@ -1295,7 +1495,7 @@ impl RuntimeStore {
         &self,
         runtime: RuntimeActivityId,
         eligible_after: Duration,
-        resume_after: Duration,
+        resume: RpcWaitResume,
     ) -> Option<SuspensionWait> {
         let activity = self
             .owner
@@ -1314,11 +1514,30 @@ impl RuntimeStore {
         }
         state.next_classification = state.next_classification.wrapping_add(1);
         let classification = state.next_classification;
+        let resume = match resume {
+            RpcWaitResume::After {
+                resume_after,
+                target,
+            } => {
+                match target {
+                    Some(target) => state.rpc_targets.insert(
+                        activity.clone(),
+                        RpcTarget::new(target, Some(classification)),
+                    ),
+                    None => state.rpc_targets.remove(&activity),
+                };
+                RpcResume::After(resume_after)
+            }
+            RpcWaitResume::With(task) => {
+                state.rpc_targets.remove(&activity);
+                RpcResume::With(task.shared.activity.clone())
+            }
+        };
         state.activities.insert(
             activity.clone(),
             ActivityClass::RpcWait {
                 eligible_at: Instant::now() + eligible_after,
-                resume_after,
+                resume,
                 classification,
             },
         );
@@ -1566,6 +1785,25 @@ impl RuntimeStore {
                 delay = config.wait_suspend_check_interval;
                 let Some(attempt) = self.owner.prepare(Instant::now(), config.suspend_after) else {
                     continue;
+                };
+                // Each eligible RPC wait registers with its target before the owner suspends, so
+                // that the target's wake, not a poll, resumes the owner; the attempt is then
+                // prepared again with the registrations' outcome.
+                let attempt = match self
+                    .owner
+                    .register_waits(Instant::now(), RPC_WAITER_REGISTRATION_TIMEOUT)
+                    .await
+                {
+                    Registrations::None => attempt,
+                    Registrations::Finished => continue,
+                    Registrations::Ran => {
+                        let Some(attempt) =
+                            self.owner.prepare(Instant::now(), config.suspend_after)
+                        else {
+                            continue;
+                        };
+                        attempt
+                    }
                 };
                 if let Wakeup::At(deadline) = attempt.wakeup {
                     let when = jiff::Timestamp::now()

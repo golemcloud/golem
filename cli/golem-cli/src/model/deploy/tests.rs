@@ -18,14 +18,14 @@ use uuid::Uuid;
 
 #[test]
 fn deploy_preview_shows_processor_replacement_under_the_same_name() {
-    let provision = |version: &str, grant_id| diff::AgentTypeProvisionConfig {
+    let provision = |version: &str, grant_id: Uuid| diff::AgentTypeProvisionConfig {
         plugins_by_installation_name: BTreeMap::from([(
             "audit".into(),
             diff::PluginInstallation {
                 installation_name: "audit".into(),
                 name: "processor".into(),
                 version: version.into(),
-                grant_id,
+                grant_id: Some(grant_id),
                 priority: 0,
                 parameters: BTreeMap::new(),
             },
@@ -278,7 +278,7 @@ fn secret_dto(
     AgentSecretDto {
         id: AgentSecretId(Uuid::nil()),
         environment_id: EnvironmentId(Uuid::nil()),
-        path: CanonicalAgentSecretPath::from_path_in_unknown_casing(
+        path: CanonicalAgentSecretPath::from_segments(
             &path.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         ),
         revision: serde_json::from_value(serde_json::json!(0)).unwrap(),
@@ -362,7 +362,10 @@ fn tool_publication_plan_distinguishes_work_and_conflicts() {
 #[test]
 fn environment_setup_secret_type_rendering_matches_between_manifest_and_environment() {
     let mut secret_types = BTreeMap::new();
-    secret_types.insert("superSecret".to_string(), schema_str());
+    secret_types.insert(
+        CanonicalAgentSecretPath(vec!["superSecret".into()]),
+        schema_str(),
+    );
 
     let plan = build_environment_setup_plan(
         MaskingConfig::hide_secrets(),
@@ -396,8 +399,14 @@ fn environment_setup_secret_type_rendering_matches_between_manifest_and_environm
 #[test]
 fn environment_setup_classifies_secret_create_and_skip_existing() {
     let mut secret_types = BTreeMap::new();
-    secret_types.insert("createSecret".to_string(), schema_str());
-    secret_types.insert("existingSecret".to_string(), schema_str());
+    secret_types.insert(
+        CanonicalAgentSecretPath(vec!["createSecret".into()]),
+        schema_str(),
+    );
+    secret_types.insert(
+        CanonicalAgentSecretPath(vec!["existingSecret".into()]),
+        schema_str(),
+    );
 
     let plan = build_environment_setup_plan(
         MaskingConfig::hide_secrets(),
@@ -449,7 +458,12 @@ fn environment_setup_sends_secret_defaults_only_when_needed() {
     let string_schema = SchemaGraph::anonymous(SchemaType::string());
     let secret_value_schemas = ["missing", "withoutValue", "compatible", "incompatible"]
         .into_iter()
-        .map(|name| (name.to_string(), string_schema.clone()))
+        .map(|name| {
+            (
+                CanonicalAgentSecretPath(vec![name.into()]),
+                string_schema.clone(),
+            )
+        })
         .collect::<BTreeMap<_, _>>();
 
     let plan = build_environment_setup_plan(

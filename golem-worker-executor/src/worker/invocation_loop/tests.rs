@@ -27,6 +27,7 @@ use crate::services::agent_filesystem::{
 use crate::services::resource_limits::{
     AtomicResourceEntry, MonthlyResourceCapacityError, MonthlyResourceExhaustion,
 };
+use crate::span_test_support::{Tracing, get_tracing_dependency as test_r_get_dep_tracing};
 use golem_common::model::InvocationId;
 use uuid::Uuid;
 
@@ -61,7 +62,7 @@ use crate::worker::{
 use crate::workerctx::default::Context;
 use golem_common::model::AgentInvocationKind;
 use golem_common::model::InterruptKind;
-use golem_common::model::agent::{AgentMode, OwnerKind};
+use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::AgentError;
 use golem_common::model::{OplogIndex, Timestamp};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -79,30 +80,21 @@ fn ephemeral_outer_loop_restarts_become_terminal_interruptions() {
         RetryDecision::ReacquirePermits,
     ] {
         assert!(should_terminally_interrupt_ephemeral(
-            OwnerKind::ComponentAgent,
             AgentMode::Ephemeral,
             Some(&decision),
         ));
         assert!(!should_terminally_interrupt_ephemeral(
-            OwnerKind::ComponentAgent,
             AgentMode::Durable,
             Some(&decision),
         ));
     }
     let stop = RetryDecision::TryStop(Timestamp::from(1234));
     assert!(!should_terminally_interrupt_ephemeral(
-        OwnerKind::ComponentAgent,
-        AgentMode::Ephemeral,
-        Some(&stop),
-    ));
-    assert!(should_terminally_interrupt_ephemeral(
-        OwnerKind::EphemeralExternalTool,
         AgentMode::Ephemeral,
         Some(&stop),
     ));
     for decision in [None, Some(&RetryDecision::None)] {
         assert!(!should_terminally_interrupt_ephemeral(
-            OwnerKind::ComponentAgent,
             AgentMode::Ephemeral,
             decision,
         ));
@@ -2436,6 +2428,32 @@ fn periodic_snapshot_invocation_error_triggers_immediate_recovery() {
 }
 
 #[test]
+fn periodic_snapshot_decline_continues_without_snapshot_data() {
+    assert_eq!(
+        super::snapshots::periodic_snapshot_data(
+            Err("transaction open".into()),
+            &golem_common::model::AgentId::from_parts(7, 19)
+        ),
+        Err(CommandOutcome::Continue)
+    );
+}
+
+#[test]
+fn periodic_snapshot_success_preserves_snapshot_data() {
+    let snapshot = golem_common::model::oplog::RawSnapshotData {
+        data: vec![3, 7, 11],
+        mime_type: "application/octet-stream".into(),
+    };
+    assert_eq!(
+        super::snapshots::periodic_snapshot_data(
+            Ok(snapshot.clone()),
+            &golem_common::model::AgentId::from_parts(7, 19)
+        ),
+        Ok(snapshot)
+    );
+}
+
+#[test]
 fn ephemeral_non_initialization_invocation_requests_archive_drain() {
     assert_eq!(
         successful_agent_invocation_outcome(
@@ -2555,4 +2573,46 @@ fn ephemeral_live_streaming_invocation_archives_its_ephemeral_oplog() {
         ),
         CommandOutcome::BreakInnerLoopAndArchiveEphemeralOplog(RetryDecision::None, None)
     );
+}
+
+/// The executor's tracing span of an invocation leads to `golem invocation`: it carries the
+/// invocation's public ID and the reference of its target, the agent or the tool of a standalone
+/// tool invocation.
+#[test]
+fn invocation_tracing_span_carries_the_invocation_and_its_target(tracing: &Tracing) {
+    use golem_common::model::tool::ToolName;
+    use golem_common::model::{AgentId, InvocationOwner, OwnedInvocationId};
+
+    let owner = AgentId(Uuid::from_u128(1));
+    let invocation = InvocationId(Uuid::from_u128(2));
+    let tool = ToolName::try_from("weather").unwrap();
+    for (invocation_id, target, absent) in [
+        (
+            OwnedInvocationId::new(owner, invocation),
+            ("golem.agent.id", owner.to_string()),
+            "golem.tool.name",
+        ),
+        (
+            OwnedInvocationId::new(InvocationOwner::Tool(tool.clone()), invocation),
+            ("golem.tool.name", tool.to_string()),
+            "golem.agent.id",
+        ),
+    ] {
+        let recorder = crate::span_test_support::record_spans(tracing);
+        drop(super::invocation::invocation_span(
+            &invocation_id,
+            &owner,
+            "-".to_string(),
+            "run",
+        ));
+        let fields = recorder.fields("invocation");
+
+        assert_eq!(
+            fields.get("golem.invocation.id"),
+            Some(&invocation_id.to_string()),
+            "{fields:?}"
+        );
+        assert_eq!(fields.get(target.0), Some(&target.1), "{fields:?}");
+        assert_eq!(fields.get(absent), None, "{fields:?}");
+    }
 }

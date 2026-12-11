@@ -456,25 +456,19 @@ pub const AGENT_FILE_CONTENTS: &str = "Examples:
   # Machine-readable metadata about the saved file
   golem-cli --format json agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt";
 
-pub const AGENT_ACTIVATE_PLUGIN: &str = "Examples:
-  # First list installed plugins for the agent's component (and their priorities):
+pub const AGENT_ACTIVATE_PROCESSOR: &str = "Examples:
+  # First list the processor installations of the agent's component:
   golem-cli component get my-component
 
-  # Activate by plugin name
-  golem-cli agent activate-plugin --plugin-name my-plugin 'CounterAgent(\"c1\")'
+  # Activate by installation name
+  golem-cli agent activate-processor --processor-name audit 'CounterAgent(\"c1\")'";
 
-  # If multiple installations of the same plugin exist, disambiguate by priority
-  golem-cli agent activate-plugin --plugin-name my-plugin --plugin-priority 10 'CounterAgent(\"c1\")'";
-
-pub const AGENT_DEACTIVATE_PLUGIN: &str = "Examples:
-  # First list installed plugins for the agent's component (and their priorities):
+pub const AGENT_DEACTIVATE_PROCESSOR: &str = "Examples:
+  # First list the processor installations of the agent's component:
   golem-cli component get my-component
 
-  # Deactivate by plugin name
-  golem-cli agent deactivate-plugin --plugin-name my-plugin 'CounterAgent(\"c1\")'
-
-  # If multiple installations of the same plugin exist, disambiguate by priority
-  golem-cli agent deactivate-plugin --plugin-name my-plugin --plugin-priority 10 'CounterAgent(\"c1\")'";
+  # Deactivate by installation name
+  golem-cli agent deactivate-processor --processor-name audit 'CounterAgent(\"c1\")'";
 
 // Agent type commands ------------------------------------------------------------------------------
 
@@ -529,13 +523,15 @@ pub const COMPONENT_REDEPLOY_AGENTS: &str = "Examples:
   golem-cli component redeploy-agents my-component";
 
 pub const COMPONENT_MANIFEST_TRACE: &str = "Examples:
-  # Show component manifest properties together with which manifest file/line
-  # each value originates from (useful for debugging multi-file manifests)
+  # Trace manifest properties and ordered config inputs without built components
   golem-cli component manifest-trace
   golem-cli component manifest-trace my-component
 
-  # Build the component first, so that the trace includes its agent types
-  golem-cli component manifest-trace my-component --build";
+  # Incrementally build and show agent types, validated config and code defaults
+  golem-cli component manifest-trace my-component --build
+
+  # Config payloads are masked by default. Only reveal them in a trusted terminal.
+  golem-cli component manifest-trace --build --show-secrets";
 
 // Environment commands -----------------------------------------------------------------------------
 

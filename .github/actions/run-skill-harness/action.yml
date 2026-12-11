@@ -160,8 +160,8 @@ runs:
       if: inputs.language == 'moonbit'
       uses: hustcer/setup-moonbit@v1
       with:
-        version: 0.10.18+6c83a7f62
-        core-version: 0.10.18+6c83a7f62
+        version: 1.0.0-rc1+3c0520448
+        core-version: 1.0.0-rc1+3c0520448
 
     - name: Update MoonBit workspace dependencies
       if: inputs.language == 'moonbit'

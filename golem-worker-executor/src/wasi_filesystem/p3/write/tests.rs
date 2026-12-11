@@ -61,3 +61,22 @@ async fn p3_result_completion_remains_authoritative() {
         Err(types::ErrorCode::NotPermitted)
     ));
 }
+
+#[test]
+async fn finishing_a_native_writer_observes_a_cancelled_writes_acknowledgement() {
+    let (chunks_tx, mut chunks_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut consumer = FilesystemWriteConsumer::new(chunks_tx);
+    {
+        let write = consumer.write_native(Bytes::from_static(b"pending"));
+        tokio::pin!(write);
+        assert!(futures::poll!(&mut write).is_pending());
+    }
+    let chunk = chunks_rx.try_recv().unwrap();
+    assert_eq!(chunk.bytes, "pending");
+    let finish = consumer.finish_native();
+    tokio::pin!(finish);
+    assert!(futures::poll!(&mut finish).is_pending());
+    assert!(chunks_rx.recv().await.is_none());
+    assert!(chunk.result_tx.send((7, Ok(()))).is_ok());
+    finish.await.unwrap();
+}

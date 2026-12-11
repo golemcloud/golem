@@ -66,10 +66,19 @@ use uuid::Uuid;
 struct HarnessRegistryService {
     environment_id: EnvironmentId,
     registered: RegisteredAgentType,
+    native_tool_type_id: TypeId,
 }
 
 #[async_trait]
 impl RegistryService for HarnessRegistryService {
+    async fn resolve_tool_type_id(
+        &self,
+        environment_id: EnvironmentId,
+        tool_name: &golem_common::model::tool::ToolName,
+    ) -> Result<Option<TypeId>, RegistryServiceError> {
+        assert_eq!(environment_id, self.environment_id);
+        Ok((tool_name.as_str() == "native").then_some(self.native_tool_type_id))
+    }
     async fn resolve_mcp_import(
         &self,
         _: &golem_common::model::mcp_import::McpImportSource,
@@ -670,6 +679,7 @@ impl WorkerClient for RecordingWorkerClient {
         &self,
         _: &AgentId,
         _: bool,
+        _: bool,
         _: EnvironmentId,
         _: AgentFingerprint,
         _: AuthCtx,
@@ -858,9 +868,9 @@ impl WorkerClient for RecordingWorkerClient {
         _: &AgentId,
         _: &golem_common::model::InvocationId,
         _: EnvironmentId,
+        _: crate::service::worker::InvocationCallerRead,
         _: AuthCtx,
-    ) -> WorkerResult<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>
-    {
+    ) -> WorkerResult<golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationSuccess> {
         unimplemented!()
     }
 
@@ -1335,6 +1345,7 @@ impl InvocationHarness {
         let type_id = TypeId::try_from(42u32).unwrap();
         let registry = Arc::new(HarnessRegistryService {
             environment_id,
+            native_tool_type_id: TypeId::try_from(43u32).unwrap(),
             registered: RegisteredAgentType {
                 type_id,
                 agent_type: agent_type.clone(),

@@ -657,6 +657,7 @@ sealed trait JsDeactivatePluginParameters extends js.Object {
 sealed trait JsRevertParameters extends js.Object {
   def timestamp: JsDatetime        = js.native
   def droppedRegion: JsOplogRegion = js.native
+  def restoredRevision: js.BigInt  = js.native
 }
 
 // --- CancelPendingInvocationParameters ---
@@ -732,6 +733,25 @@ sealed trait JsFilesystemOrderingPointParameters extends js.Object {
   def timestamp: JsDatetime = js.native
   def anchor: js.BigInt     = js.native
   def point: js.BigInt      = js.native
+}
+
+// --- RpcWaiterRegisteredParameters ---
+
+@js.native
+sealed trait JsRpcWaiterRegisteredParameters extends js.Object {
+  def timestamp: JsDatetime                = js.native
+  def invocationId: JsUuid                 = js.native
+  def waiterAgentId: JsAgentId             = js.native
+  def waiterEnvironmentId: JsEnvironmentId = js.native
+  def waiterFingerprint: JsUuid            = js.native
+}
+
+// --- RpcWaitersWokenParameters ---
+
+@js.native
+sealed trait JsRpcWaitersWokenParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def invocationId: JsUuid  = js.native
 }
 
 // --- OplogProcessorCheckpointParameters ---

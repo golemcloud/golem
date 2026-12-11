@@ -32,7 +32,7 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
   override def exploreOplog(): Future[String]      = Future.successful(exploreOplogSync())
   override def exploreKeyValue(): Future[String]   = Future.successful(exploreKeyValueSync())
   override def exploreBlobstore(): Future[String]  = exploreBlobstoreAsync()
-  override def exploreRdbms(): Future[String]      = Future.successful(exploreRdbmsSync())
+  override def exploreRdbms(): Future[String]      = exploreRdbmsAsync()
 
   override def exploreAll(): Future[String] = {
     def run(label: String, body: => Future[String]): Future[String] =
@@ -49,7 +49,7 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
       oplog      <- run("OPLOG", Future.successful(exploreOplogSync()))
       keyValue   <- run("KEYVALUE", Future.successful(exploreKeyValueSync()))
       blobstore  <- run("BLOBSTORE", exploreBlobstoreAsync())
-      rdbms      <- run("RDBMS", Future.successful(exploreRdbmsSync()))
+      rdbms      <- run("RDBMS", exploreRdbmsAsync())
     } yield config + durability + context + oplog + keyValue + blobstore + rdbms
   }
 
@@ -161,20 +161,17 @@ final class HostApiExplorerImpl(@unused private val name: String) extends HostAp
     }
   }
 
-  private def exploreRdbmsSync(): String = {
-    val sb = new StringBuilder
-
-    val pgResult = golem.host.Rdbms.Postgres
-      .open("postgresql://invalid:5432/test")
-      .flatMap(_.query("SELECT 1"))
-    sb.append(s"Rdbms.Postgres.query() = ${pgResult.left.map(_.getClass.getSimpleName)}\n")
-
-    val myResult = golem.host.Rdbms.Mysql
-      .open("mysql://invalid:3306/test")
-      .flatMap(_.query("SELECT 1"))
-    sb.append(s"Rdbms.Mysql.query() = ${myResult.left.map(_.getClass.getSimpleName)}\n")
-
-    sb.toString()
-  }
+  private def exploreRdbmsAsync(): Future[String] =
+    for {
+      pgResult <- golem.host.Rdbms.Postgres.open("postgresql://invalid:5432/test").flatMap {
+                    case Left(err)   => Future.successful(Left(err))
+                    case Right(conn) => conn.query("SELECT 1")
+                  }
+      myResult <- golem.host.Rdbms.Mysql.open("mysql://invalid:3306/test").flatMap {
+                    case Left(err)   => Future.successful(Left(err))
+                    case Right(conn) => conn.query("SELECT 1")
+                  }
+    } yield s"Rdbms.Postgres.query() = ${pgResult.left.map(_.getClass.getSimpleName)}\n" +
+      s"Rdbms.Mysql.query() = ${myResult.left.map(_.getClass.getSimpleName)}\n"
 
 }

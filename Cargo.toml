@@ -175,6 +175,7 @@ http = "1.3.1"
 http-auth = { version = "0.1.10", default-features = false }
 http-body = "1.0.1"
 http-body-util = "0.1.3"
+httparse = "1.10.1"
 humanize-rs = "0.1.5"
 humansize = "2.1.3"
 humantime = "2.3.0"
@@ -395,8 +396,8 @@ wasmtime = { git = "https://github.com/golemcloud/wasmtime.git", branch = "golem
 wasmtime-wasi = { git = "https://github.com/golemcloud/wasmtime.git", branch = "golem-wasmtime-v50.0.1-p3" }
 wasmtime-wasi-http = { git = "https://github.com/golemcloud/wasmtime.git", branch = "golem-wasmtime-v50.0.1-p3" }
 wasmtime-wizer = { git = "https://github.com/golemcloud/wasmtime.git", branch = "golem-wasmtime-v50.0.1-p3" }
-# The head of the branch `golem-rustic_core-v0.13.0` of the fork.
-rustic_core = { git = "https://github.com/golemcloud/rustic_core", rev = "2269cbb0b2b89dc55cd4dca0172ead894b7b43fd" }
+# Windows read-only metadata support on the fork's `fix-windows-permissions` branch.
+rustic_core = { git = "https://github.com/golemcloud/rustic_core", rev = "1b451593a0aa152438703d381fd718f47d4d2542" }
 
 [profile.dev]
 panic = "abort"

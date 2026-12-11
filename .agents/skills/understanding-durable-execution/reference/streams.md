@@ -24,6 +24,11 @@ from the invocation descriptor. A same-origin retry with a reissued caller-owned
 first acceptance; it does not replace the accepted input binding, even when the attempt ID survived
 the cut. Foreign handles unrelated to the caller still require exact identity.
 
+For an external tool start, admission compares the environment overlay against the retained
+invocation request while holding the worker lifecycle lock. A start prepared before another start
+committed the session still gets an idempotency conflict if its overlay differs. Map order does not
+affect equality.
+
 Method Pending and Started payloads retain the original `AgentMethodInput`, not a replacement
 execution value. Request equality uses that input. HTTP routes decode with their deployed compiled
 schema and dispatch Native values; public JSON is decoded with the loaded Store's schema. Native
@@ -475,6 +480,18 @@ does not distinguish close from drop. Session finalization closes unread inputs 
 before appending its `Finished` record. A stream failing locally does not fail sibling streams or the invocation
 (`tests/rpc.rs::stream_local_output_failure_does_not_fail_sibling_or_invocation`).
 
+Competing invocation finalizers can encounter a retired or poisoned producer after another
+finalizer committed the session's `Finished` record. The worker reads the locator from the persisted
+control projection, independently of status publication, and checks the matching session record
+without reopening the producer. A validated finish satisfies the
+existing finalization obligation; it does not clear producer poisoning or authorize execution
+again. Missing or invalid proof preserves the original failure. An observed shard fence always
+propagates, even when the finish is committed.
+
+An invocation failure drains its output pumps and input cancellations before sending
+`Finished(Failure)`. A failed drain aborts the attachment with the original typed worker error;
+it neither records a new session failure nor invents a stream terminal.
+
 The session's `Finished` stores `Result<(), SessionFailure>`, separate from each stream's terminal. `Invocation` carries no text and is valid only when `lookup_invocation_result` returns `Complete(Err(..))`; resume and joined observers read that authoritative failure. `Interrupted(kind)` retains the interrupt kind, including entity cancellation for a cancelled tool body. `Protocol(text)` retains the message because no invocation record holds it. Start-side failure observers check the invocation lookup before choosing `Invocation`, since admission or startup can fail without an invocation failure record. The first session terminal wins across reconstruction.
 
 `on_invocation_failure` commits the session terminal after the invocation's durable failure record and before publishing its completion. The loop and recovery pass session details only for invocations that use streams; the callback alone decides whether to finish, after ephemeral and monthly-limit trap conversions. A durable Suspend or Restart leaves the session open, including when it interrupts completion recovery. An ephemeral Suspend or Restart becomes an invocation failure; a user Interrupt retains its interrupt kind. A final Jump or ShardLost writes no session terminal. Retry teardown passes no session details. Completion events retain their existing errors, including the runtime error for an interrupt.
@@ -615,6 +632,8 @@ the original intent remains available for authorization and replay. Remote retry
 writing share one lifecycle admission, with the remote call outside the local writer and without
 holding the session lock. A peer result observed after local retirement is discarded; recovery
 retries from the committed intent.
+
+When changing stream shutdown, keep the write body and its commit callbacks under the oplog generation's `WorkerTasks` until the status folds finish. A transport may disconnect after `Finished`, and a cold resume has no invocation loop to drain the detach. Seal stream-write admission and drain it before closing metadata or stopping the actors. Do not wait for network delivery under this admission.
 
 ### Consuming and appending to external Durable Streams
 

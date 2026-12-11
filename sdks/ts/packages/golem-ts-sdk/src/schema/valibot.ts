@@ -28,13 +28,12 @@ import {
   SchemaValue,
   t,
   v,
-  variantCase,
-  VariantCaseType,
 } from '../internal/schema-model';
-import { SchemaCodec, SchemaWalker } from './codec';
+import { readDeclaredField, SchemaCodec, SchemaWalker } from './codec';
 import { StandardSchemaV1 } from './standardSchema';
-import { buildUnionVariantCodec, matchesStandard } from './union';
-import { registerSchemaWalker } from './adapter';
+import { buildDiscriminatedVariantCodec } from './union';
+import { registerSchemaWalker } from './registry';
+import { nativeConfigDefault } from './configDefault';
 
 interface NormalizedDef {
   kind: string;
@@ -59,23 +58,18 @@ interface NormalizedDef {
 }
 
 /**
- * Valibot pipes wrap a base schema in a `.pipe` array whose first element is the
- * base schema (e.g. `v.pipe(v.string(), v.minLength(2))`). Unwrap to the base so
- * structural classification uses the underlying schema, not the validation
- * actions appended after it.
+ * Valibot pipes contain schemas and actions. The last schema supplies the
+ * structural output, including pipes that declare a transformation's result.
  */
 function unwrapPipe(schema: any): any {
   let cur = schema;
-  // A piped schema reports its base `.type` already, but its child structure
-  // (entries/item/…) lives on the first pipe entry. For schemas whose own
-  // top-level fields already carry the structure this is a no-op.
+  // The last schema declares the parsed output shape; later validation actions
+  // do not change it. A transformation can supply its output schema in the pipe.
   while (cur && Array.isArray(cur.pipe) && cur.pipe.length > 0 && cur.pipe[0] !== cur) {
-    const base = cur.pipe[0];
-    if (base && typeof base === 'object' && base.type === cur.type) {
-      cur = base;
-    } else {
-      break;
-    }
+    let output;
+    for (const entry of cur.pipe) if (entry.kind === 'schema') output = entry;
+    if (!output) break;
+    cur = output;
   }
   return cur;
 }
@@ -120,7 +114,49 @@ function leaf(
   return { graph: { defs: new Map(), root }, toValue, fromValue };
 }
 
-const valibotWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
+function validateConfigContainer(schema: any, value: unknown): void {
+  const pipelines: any[][] = [];
+  let current = schema;
+  while (Array.isArray(current.pipe) && current.pipe.length > 0 && current.pipe[0] !== current) {
+    pipelines.unshift(current.pipe.slice(1));
+    current = current.pipe[0];
+  }
+  let dataset: any = { typed: true, value };
+  for (const actions of pipelines) {
+    for (const action of actions) {
+      if (action.kind === 'metadata' || action.type === 'brand' || action.type === 'readonly')
+        continue;
+      if (action.async || action.kind !== 'validation')
+        throw new TypeError('Static config defaults require synchronous Valibot validation');
+      dataset = action['~run'](dataset, {});
+      if (dataset.issues) throw new TypeError('Invalid static config default');
+    }
+  }
+}
+
+const valibotWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
+  const validateContainer = context?.config
+    ? (value: unknown) => validateConfigContainer(schema, value)
+    : undefined;
+  if (context?.config) {
+    let current: any = schema;
+    while (current) {
+      if ('fallback' in current) throw new TypeError('Static config cannot use a Valibot fallback');
+      if (
+        current.pipe?.some(
+          (action: any) =>
+            action.kind === 'transformation' &&
+            action.type !== 'brand' &&
+            action.type !== 'readonly',
+        )
+      ) {
+        throw new TypeError('Static config cannot use a Valibot transformation');
+      }
+      const base = current.pipe?.[0];
+      if (!base || base === current) break;
+      current = base;
+    }
+  }
   const {
     kind,
     inner,
@@ -142,15 +178,38 @@ const valibotWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
     // object and closes to a `ref`. The getter ignores its input for recursive
     // definitions, so we pass `undefined`.
     if (typeof getter !== 'function') throw new Error('Valibot lazy schema has no getter thunk');
-    return recurse(getter(undefined));
+    const codec = recurse(getter(undefined));
+    if (!validateContainer || (!codec.validateConfigContainer && !codec.resolveRef)) return codec;
+    return {
+      ...codec,
+      validateConfigContainer: (value) => {
+        codec.validateConfigContainer?.(value);
+        validateContainer(value);
+      },
+    };
   }
 
   if (OPTIONAL.has(kind)) {
-    const innerCodec = recurse(inner);
+    const initialMode = kind === 'undefinedable' ? 'optional' : kind;
+    let mode = initialMode as 'optional' | 'nullable' | 'nullish';
+    let valueSchema = inner;
+    let nested = normalize(valueSchema);
+    const nestedOption = context?.config && OPTIONAL.has(nested.kind) ? recurse(inner) : undefined;
+    if (nestedOption?.configDefault !== undefined)
+      throw new TypeError(
+        'Nested config defaults cannot be exported here; use s.default on the whole static field',
+      );
+    while (OPTIONAL.has(nested.kind)) {
+      const nestedMode = nested.kind === 'undefinedable' ? 'optional' : nested.kind;
+      if (nestedMode !== initialMode) mode = 'nullish';
+      valueSchema = nested.inner;
+      nested = normalize(valueSchema);
+    }
+    const innerCodec = recurse(valueSchema);
     const root: SchemaType = t.option(innerCodec.graph.root);
-    const noneValue = kind === 'nullable' ? null : undefined;
+    const noneValue = mode === 'nullable' ? null : undefined;
     const isNone =
-      kind === 'nullish'
+      mode === 'nullish'
         ? (value: unknown) => value === undefined || value === null
         : (value: unknown) =>
             value === noneValue ||
@@ -158,7 +217,17 @@ const valibotWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
               innerCodec.graph.root.body.tag !== 'option');
     const optionCodec: SchemaCodec = {
       graph: { defs: innerCodec.graph.defs, root },
-      optionKind: kind as 'optional' | 'nullable' | 'nullish',
+      validateConfigContainer: context?.config
+        ? (value) => {
+            if (
+              (initialMode === 'nullable' ? value !== null : value !== undefined) &&
+              (initialMode !== 'nullish' || value !== null)
+            )
+              nestedOption?.validateConfigContainer?.(value);
+            validateContainer?.(value);
+          }
+        : undefined,
+      optionKind: mode,
       optionInner: innerCodec,
       toValue: (value) =>
         isNone(value) ? v.option(undefined) : v.option(innerCodec.toValue(value)),
@@ -167,13 +236,19 @@ const valibotWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
         return opt === undefined ? noneValue : innerCodec.fromValue(opt);
       },
     };
+    const codec = {
+      ...optionCodec,
+      configDefault: context?.config
+        ? nativeConfigDefault(unwrapPipe(schema), 'default', optionCodec)
+        : undefined,
+    };
     // An OPTIONAL object group: expose the inner object's per-field codecs (so the
     // config surface can descend it) and flag it optional (so descended leaves are
     // declared as `option<leaf>` with required-child presence). See zod.ts.
-    if (kind !== 'nullable' && innerCodec.fields !== undefined) {
-      return { ...optionCodec, fields: innerCodec.fields, optionalGroup: true };
+    if (mode !== 'nullable' && innerCodec.fields !== undefined) {
+      return { ...codec, fields: innerCodec.fields, optionalGroup: true };
     }
-    return optionCodec;
+    return codec;
   }
 
   switch (kind) {
@@ -214,6 +289,7 @@ const valibotWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
       const elemCodec = recurse(element);
       return {
         graph: { defs: elemCodec.graph.defs, root: t.list(elemCodec.graph.root) },
+        validateConfigContainer: validateContainer,
         listItem: elemCodec,
         toValue: (value) => v.list((value as unknown[]).map((e) => elemCodec.toValue(e))),
         fromValue: (sv) =>
@@ -230,17 +306,14 @@ const valibotWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
       const defs = mergeGraphDefs(fieldCodecs.map((f) => f.codec.graph));
       return {
         graph: { defs, root: t.record(fields) },
+        validateConfigContainer: validateContainer,
         toValue: (value) =>
-          v.record(
-            fieldCodecs.map((f) => f.codec.toValue((value as Record<string, unknown>)[f.name])),
-          ),
+          v.record(fieldCodecs.map((f) => f.codec.toValue(readDeclaredField(value, f.name)))),
         fromValue: (sv) => {
           const recFields = (sv as Extract<SchemaValue, { tag: 'record' }>).fields;
-          const out: Record<string, unknown> = {};
-          fieldCodecs.forEach((f, i) => {
-            out[f.name] = f.codec.fromValue(recFields[i]);
-          });
-          return out;
+          return Object.fromEntries(
+            fieldCodecs.map((f, i) => [f.name, f.codec.fromValue(recFields[i])]),
+          );
         },
         // Expose per-field codecs so the config surface can flatten nested config.
         fields: fieldCodecs,
@@ -253,6 +326,8 @@ const valibotWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
       const defs = mergeGraphDefs(itemCodecs.map((c) => c.graph));
       return {
         graph: { defs, root: t.tuple(itemCodecs.map((c) => c.graph.root)) },
+        validateConfigContainer: validateContainer,
+        tupleItems: itemCodecs,
         toValue: (value) => v.tuple((value as unknown[]).map((e, i) => itemCodecs[i].toValue(e))),
         fromValue: (sv) =>
           (sv as Extract<SchemaValue, { tag: 'tuple' }>).elements.map((e, i) =>
@@ -323,6 +398,7 @@ const valibotWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
         graph: { defs, root: t.map(keyCodec.graph.root, valCodec.graph.root) },
         mapKey: keyCodec,
         mapValue: valCodec,
+        validateConfigContainer: validateContainer,
         toValue: (value) =>
           v.map(
             Object.entries(value as Record<string, unknown>).map(([k, val]) => ({
@@ -348,6 +424,7 @@ const valibotWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
         graph: { defs, root: t.map(keyCodec.graph.root, valCodec.graph.root) },
         mapKey: keyCodec,
         mapValue: valCodec,
+        validateConfigContainer: validateContainer,
         toValue: (value) =>
           v.map(
             Array.from((value as Map<unknown, unknown>).entries()).map(([k, val]) => ({
@@ -364,48 +441,39 @@ const valibotWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
           ),
       };
     }
-    case 'variant': {
-      // `v.variant(key, [...])`: a discriminated union keyed on a literal field.
-      const opts = (options ?? []) as unknown[];
-      const disc = discriminator!;
-      const optCodecs = opts.map((o) => recurse(o));
-      const defs = mergeGraphDefs(optCodecs.map((c) => c.graph));
-      const cases: VariantCaseType[] = optCodecs.map((c, i) =>
-        variantCase(`case${i}`, c.graph.root),
-      );
-      // Map each branch's discriminator literal value → case index, for encode.
-      const discToIndex = new Map<unknown, number>();
-      opts.forEach((o, i) => {
-        const litSchema = normalize(o).shape?.[disc];
-        const lit = litSchema ? normalize(litSchema).literalValues?.[0] : undefined;
-        if (lit !== undefined) discToIndex.set(lit, i);
-      });
-      return {
-        graph: { defs, root: t.variant(cases) },
-        toValue: (value) => {
-          const i = discToIndex.get((value as Record<string, unknown>)[disc]);
-          if (i === undefined) {
-            throw new Error(`No variant branch for ${disc}=${String((value as never)[disc])}`);
-          }
-          return v.variant(i, optCodecs[i].toValue(value));
-        },
-        fromValue: (sv) => {
-          const vv = sv as Extract<SchemaValue, { tag: 'variant' }>;
-          return optCodecs[vv.caseIndex].fromValue(vv.payload!);
-        },
-      };
-    }
+    case 'variant':
     case 'union': {
-      // Plain (non-discriminated) union → WIT `variant` with auto-named cases
-      // `case0..caseN-1`. Decode by `caseIndex`; encode disambiguates by running
-      // each member's own `~standard.validate` in declaration order.
       const opts = (options ?? []) as StandardSchemaV1[];
       if (opts.length === 0) throw new Error('v.union(...) has no members');
+      const literals = opts.map((o) => normalize(o).literalValues);
+      if (
+        literals.every(
+          (values) => values && values.length > 0 && values.every((v) => typeof v === 'string'),
+        )
+      ) {
+        const cases = [...new Set(literals.flat() as string[])];
+        return leaf(
+          t.enum(cases),
+          (value) => v.enum(cases.indexOf(value as string)),
+          (sv) => cases[(sv as Extract<SchemaValue, { tag: 'enum' }>).caseIndex],
+        );
+      }
       const memberCodecs = opts.map((o) => recurse(o));
-      return buildUnionVariantCodec(
+      return buildDiscriminatedVariantCodec(
         memberCodecs,
-        (value) => opts.findIndex((o) => matchesStandard(o, value)),
-        'v.union',
+        opts.map((o) =>
+          Object.fromEntries(
+            Object.entries(normalize(o).shape ?? {}).map(([name, schema]) => {
+              const values =
+                (schema as StandardSchemaV1)?.['~standard']?.vendor === 'valibot'
+                  ? normalize(schema).literalValues
+                  : undefined;
+              return [name, values?.length === 1 ? values[0] : undefined];
+            }),
+          ),
+        ),
+        discriminator,
+        validateContainer,
       );
     }
     default:

@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use super::*;
+use crate::durable_host::concurrent::{CompletionDelivery, DurableAccess};
 use crate::worker::suspension::GuestBlockWaiter;
 
 pub(super) fn filesystem_interrupt<Ctx: WorkerCtx, U: Send + 'static>(
-    accessor: &Accessor<U, DurableP3<Ctx>>,
+    accessor: &impl DurableAccess<U, DurableP3<Ctx>>,
 ) -> FilesystemInterruptSignal {
     accessor.with(|mut access| {
         durable_worker_ctx::<Ctx, U>(access.data_mut()).create_interrupt_signal()
@@ -26,7 +27,7 @@ pub(super) fn filesystem_interrupt<Ctx: WorkerCtx, U: Send + 'static>(
 /// The Store's filesystem generation handle now. A stream takes it at each of its operations:
 /// replay can hand a stream over to live work, which replaces the handle.
 pub fn filesystem_generation<Ctx: WorkerCtx, U: Send + 'static>(
-    accessor: &Accessor<U, DurableP3<Ctx>>,
+    accessor: &impl DurableAccess<U, DurableP3<Ctx>>,
 ) -> FilesystemGenerationHandle {
     accessor.with(|mut access| {
         durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
@@ -117,6 +118,36 @@ where
         )
         .await
         .map_err(FilesystemError::trap)?;
+    let denied = decision
+        .and_then(Result::err)
+        .map(|denial| FilesystemPermissionCheck::denied(&request, &denial));
+    let release =
+        EffectRelease::AtGuestBlock(GuestBlockWaiter::of_activity(accessor.runtime_activity()));
+    let (outcome, delivery) =
+        finish_ordered_stream(accessor, call, denied, release, prepare).await?;
+    delivery
+        .deliver_at_accessor_terminal(accessor)
+        .await
+        .map_err(|error| FilesystemError::trap(wasmtime::Error::from(error)))?;
+    outcome
+}
+
+/// Completes permission admission and rebuilds the effect before releasing its result. Guest
+/// imports and native operations differ only in how they deliver the returned completion token.
+pub async fn finish_ordered_stream<Ctx, U, T, F, P>(
+    accessor: &impl DurableAccess<U, DurableP3<Ctx>>,
+    call: DurableCallSession<FilesystemPermissionCheck, P>,
+    denied: Option<HostResponsePermissionCheck>,
+    release: EffectRelease,
+    prepare: impl FnOnce() -> FilesystemResult<F>,
+) -> FilesystemResult<(FilesystemResult<(T, StreamOrder)>, CompletionDelivery)>
+where
+    Ctx: WorkerCtx,
+    U: Send + 'static,
+    T: Send + 'static,
+    F: Future<Output = FilesystemResult<T>> + Send + 'static,
+    P: DropPolicy,
+{
     let anchor = call.start_index();
     let allowed = HostResponsePermissionCheck { result: Ok(()) };
     let terminal_error = |error: TerminalCallError| {
@@ -124,10 +155,7 @@ where
     };
     let persisted = call.is_persisted();
     let (history, (response, delivery)) = if call.is_live() {
-        let response = match decision {
-            Some(Err(denial)) => FilesystemPermissionCheck::denied(&request, &denial),
-            Some(Ok(_)) | None => allowed,
-        };
+        let response = denied.unwrap_or(allowed);
         let completed = call
             .complete_access_deferred(accessor, durable_worker_ctx::<Ctx, U>, response)
             .await
@@ -156,9 +184,6 @@ where
         Err(_) => Err(types::ErrorCode::NotPermitted.into()),
         Ok(()) => match prepare() {
             Ok(effect) => {
-                let release = EffectRelease::AtGuestBlock(GuestBlockWaiter::of_activity(
-                    accessor.runtime_activity(),
-                ));
                 let order = accessor.with(|mut access| {
                     durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_order(release)
                 });
@@ -171,11 +196,7 @@ where
             Err(error) => Err(error),
         },
     };
-    delivery
-        .deliver_at_accessor_terminal(accessor)
-        .await
-        .map_err(|error| FilesystemError::trap(wasmtime::Error::from(error)))?;
-    outcome
+    Ok((outcome, delivery))
 }
 
 /// The ordering points of a file stream after the call that opened it. Each effect of the
@@ -193,7 +214,7 @@ pub struct StreamOrder {
 
 impl StreamOrder {
     pub fn new<Ctx: WorkerCtx, U: Send + 'static>(
-        accessor: &Accessor<U, DurableP3<Ctx>>,
+        accessor: &impl DurableAccess<U, DurableP3<Ctx>>,
         anchor: OplogIndex,
         history: EffectHistory,
         next_point: u64,
@@ -288,7 +309,7 @@ struct DeniableAccess<Resp> {
 /// decision: an incomplete `Start` without a denial was allowed, so its repair runs `live` without
 /// a new decision. A new call decides after its claim resolves and before it writes its `Start`.
 async fn run_deniable_filesystem_access<Ctx, U, Pair, P>(
-    accessor: &Accessor<U, DurableP3<Ctx>>,
+    accessor: &impl DurableAccess<U, DurableP3<Ctx>>,
     request: Pair::Req,
     targets: Result<Vec<PermissionTarget>, String>,
     live: impl AsyncFnOnce() -> wasmtime::Result<Pair::Resp>,
@@ -320,30 +341,39 @@ where
         (true, false) => EffectHistory::Unpersisted,
         (false, _) => EffectHistory::Recorded,
     };
-    let response = if call.is_live() {
-        match denied {
-            Some(denied) => call
-                .complete_access(accessor, durable_worker_ctx::<Ctx, U>, denied)
-                .await
-                .map_err(|error| wasmtime::Error::from_anyhow(error.into_marked_anyhow()))?,
-            None => {
-                call.run_live_action_access(accessor, durable_worker_ctx::<Ctx, U>, live)
-                    .await?
-            }
-        }
+    let terminal_error =
+        |error: TerminalCallError| wasmtime::Error::from_anyhow(error.into_marked_anyhow());
+    let mut call = if call.is_live() {
+        call
     } else {
         permit = None;
         match call
-            .replay_access(accessor, durable_worker_ctx::<Ctx, U>)
+            .replay_access_deferred(accessor, durable_worker_ctx::<Ctx, U>)
             .await?
         {
-            CallReplayOutcome::Replayed(response) => response,
-            CallReplayOutcome::Incomplete(call) => {
-                call.run_live_action_access(accessor, durable_worker_ctx::<Ctx, U>, live)
-                    .await?
+            DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                accessor.deliver_completion(delivery).await?;
+                return Ok(DeniableAccess {
+                    response,
+                    permit,
+                    anchor,
+                    history,
+                });
             }
+            DeferredCallReplayOutcome::Incomplete(call) => call,
         }
     };
+    let response = match denied {
+        Some(denied) => denied,
+        None => live()
+            .await
+            .map_err(|error| wasmtime::Error::from_anyhow(call.trap(error)))?,
+    };
+    let (response, delivery) = call
+        .complete_access_deferred(accessor, durable_worker_ctx::<Ctx, U>, response)
+        .await
+        .map_err(terminal_error)?;
+    accessor.deliver_completion(delivery).await?;
     Ok(DeniableAccess {
         response,
         permit,
@@ -389,6 +419,41 @@ where
     .await?;
     let order = StreamOrder::new(accessor, access.anchor, access.history, 0);
     Ok(deserialize_write_admission(access.response.result)?.map(|()| (access.permit, order)))
+}
+
+pub async fn admit_native_stream_write<Pair, Ctx>(
+    context: &crate::durable_host::concurrent::SharedDurableContext<Ctx>,
+    descriptor: &AgentDescriptor,
+    path: CanonicalGuestPath,
+) -> anyhow::Result<(Option<LiveAuthorizationPermit>, StreamOrder)>
+where
+    Pair: DeniablePair<Req = HostRequestNoInput, Resp = HostResponseP3FileSystemWriteAdmission>,
+    Ctx: WorkerCtx,
+{
+    let accessor = context.p3();
+    let targets = context
+        .with_ctx(|ctx| filesystem_permission_targets(ctx, &[(FilesystemVerb::Write, path)]));
+    let access = run_deniable_filesystem_access::<Ctx, Ctx, Pair, NotCancellable>(
+        &accessor,
+        HostRequestNoInput {},
+        Ok(targets),
+        async || Ok(HostResponseP3FileSystemWriteAdmission { result: Ok(()) }),
+    )
+    .await?;
+    deserialize_write_admission(access.response.result)?.map_err(anyhow::Error::new)?;
+    if !agent_descriptor_flags(descriptor)
+        .map_err(|error| match error.downcast() {
+            Ok(code) => anyhow::Error::new(code),
+            Err(error) => error.into(),
+        })?
+        .contains(types::DescriptorFlags::WRITE)
+    {
+        return Err(anyhow::Error::new(types::ErrorCode::NotPermitted));
+    }
+    Ok((
+        access.permit,
+        StreamOrder::new(&accessor, access.anchor, access.history, 0),
+    ))
 }
 
 /// Constructs the targets of a stream write; a descriptor without a guest path denies the write.

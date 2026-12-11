@@ -13,25 +13,15 @@
 // limitations under the License.
 
 use super::*;
-use golem_api_grpc::proto::golem::worker::v1::worker_execution_error;
-use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    InvocationHandleOperation as Operation, invocation_handle_response as response,
-    invocation_handle_success as success,
-};
-use golem_common::model::OwnedAgentId;
-use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_worker_executor::worker::{WorkerDeletionHook, WorkerDeletionStage};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-use std::time::Duration;
+use pretty_assertions::assert_eq;
 use test_r::test;
+use tokio::sync::Semaphore;
 
 struct GateBeforeStage {
     target: OwnedAgentId,
-    entered: tokio::sync::Semaphore,
-    release: tokio::sync::Semaphore,
+    entered: Semaphore,
+    release: Semaphore,
     gated: AtomicBool,
 }
 
@@ -53,6 +43,16 @@ impl WorkerDeletionHook for GateBeforeStage {
     }
 }
 
+/// What the test observes while the deletion is held at `CacheRemoved`: whether the owner is
+/// cached before and after the operations, and the operations of the unrelated caller without
+/// and with management permission.
+struct GatedObservations {
+    cached_before: bool,
+    cached_after: bool,
+    denied: Vec<(Operation, response::Result)>,
+    allowed: Vec<(Operation, response::Result)>,
+}
+
 #[test]
 #[timeout("4m")]
 async fn deleting_cached_handle_requires_authority_before_disclosing_not_found(
@@ -62,85 +62,50 @@ async fn deleting_cached_handle_requires_authority_before_disclosing_not_found(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let management = Arc::new(AtomicBool::new(false));
-    let executor = start_with_overrides(
-        deps,
+    let executor = start_with_overrides(deps, &context, handle_management(&management)).await?;
+    let ScheduledAgents {
+        target,
+        starter,
+        other,
+        ..
+    } = scheduled_agents(
+        &executor,
         &context,
-        TestExecutorOverrides {
-            create_direct_invocation_auth: Some(Arc::new({
-                let management = management.clone();
-                move || Arc::new(HandleManagementAuth::new(management.clone()))
-            })),
-            ..Default::default()
-        },
+        fixture,
+        "deleting-handle-authority",
+        "deleting-handle-starter",
+        Some("deleting-handle-other"),
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    let server = agent_key!("ScheduledInvocationServer", "deleting-handle-authority");
-    let target = executor.start_agent(&component.id, server.clone()).await?;
-    let starter = executor
-        .start_agent(
-            &component.id,
-            agent_key!("ScheduledInvocationClient", "deleting-handle-starter"),
-        )
-        .await?;
-    let other = executor
-        .start_agent(
-            &component.id,
-            agent_key!("ScheduledInvocationClient", "deleting-handle-other"),
-        )
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
-        .await?;
-    let worker = executor.active_agent(&target).await.unwrap().primary();
-    let key = InvocationId(uuid::Uuid::new_v4());
-    worker
-        .schedule_invocation(
-            AgentInvocation::AgentMethod {
-                idempotency_key: key,
-                method_name: "inc_global_by".to_string(),
-                input: data_value!(23u64).into_parts().1.try_into().unwrap(),
-                allow_streams: false,
-                invocation_context: InvocationContextStack::fresh(),
-                caller: callers::agent_in(
-                    starter.agent_id,
-                    AgentTypeName("ScheduledInvocationClient".to_string()),
-                    executor
-                        .active_agent(&starter)
-                        .await
-                        .unwrap()
-                        .primary()
-                        .get_initial_worker_metadata()
-                        .fingerprint,
-                    starter.environment_id,
-                ),
-                scope_card: None,
-            },
-            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
-        )
-        .await?;
-    drop(worker);
-    assert!(matches!(
-        handle_operation(&executor, &target, &starter.agent_id, key, Operation::Status).await?,
-        response::Result::Success(value)
-            if value.result == Some(success::Result::Status(InvocationLifecycleState::Scheduled as i32))
-    ));
+    let other = other.expect("the other client is started");
+    let key = schedule_from(&executor, &target, &starter, 23).await?;
+    assert_eq!(
+        handle_success(
+            &handle_operation(
+                &executor,
+                &target,
+                &starter.agent_id,
+                key,
+                Operation::Status
+            )
+            .await?
+        ),
+        Some(&success::Result::Status(
+            InvocationLifecycleState::Scheduled as i32
+        ))
+    );
     for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
         let result = handle_operation(&executor, &target, &other.agent_id, key, operation).await?;
         assert!(
-            matches!(&result, response::Result::Failure(error)
-            if matches!(error.error, Some(worker_execution_error::Error::PermissionDenied(_)))),
+            is_denied(&result),
             "the unrelated caller must be denied before deletion: {operation:?}: {result:?}"
         );
     }
 
     let gate = Arc::new(GateBeforeStage {
         target: target.clone(),
-        entered: tokio::sync::Semaphore::new(0),
-        release: tokio::sync::Semaphore::new(0),
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
         gated: AtomicBool::new(false),
     });
     executor.set_worker_deletion_hook(gate.clone());
@@ -152,18 +117,23 @@ async fn deleting_cached_handle_requires_authority_before_disclosing_not_found(
 
     // Collect observations without assertions or early returns from the test: even a failed
     // request must release the gate and join deletion before it reports the failure.
-    let observations: anyhow::Result<_> = async {
-        tokio::time::timeout(Duration::from_secs(30), gate.entered.acquire())
-            .await??
-            .forget();
+    let observations: anyhow::Result<GatedObservations> = async {
+        within(
+            SETTLE_TIMEOUT,
+            "the deletion to enter the CacheRemoved gate",
+            gate.entered.acquire(),
+        )
+        .await??
+        .forget();
         let cached_before = executor.worker_is_cached(&target).await;
         let mut denied = Vec::new();
         let mut allowed = Vec::new();
         for authorized in [false, true] {
             management.store(authorized, Ordering::SeqCst);
             for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
-                let result = tokio::time::timeout(
-                    Duration::from_secs(10),
+                let result = within(
+                    GATE_TIMEOUT,
+                    format!("{operation:?} during the gated deletion"),
                     handle_operation(&executor, &target, &other.agent_id, key, operation),
                 )
                 .await??;
@@ -175,25 +145,34 @@ async fn deleting_cached_handle_requires_authority_before_disclosing_not_found(
             }
         }
         let cached_after = executor.worker_is_cached(&target).await;
-        Ok((cached_before, cached_after, denied, allowed))
+        Ok(GatedObservations {
+            cached_before,
+            cached_after,
+            denied,
+            allowed,
+        })
     }
     .await;
     gate.release.add_permits(1);
-    let deletion = tokio::time::timeout(Duration::from_secs(30), &mut deleting).await;
+    let deletion = within(SETTLE_TIMEOUT, "the gated deletion", &mut deleting).await;
     if deletion.is_err() {
         deleting.abort();
         let _ = deleting.await;
     }
     deletion???;
-    let (cached_before, cached_after, denied, allowed) = observations?;
+    let GatedObservations {
+        cached_before,
+        cached_after,
+        denied,
+        allowed,
+    } = observations?;
     assert!(
         cached_before && cached_after,
         "the retired owner must remain cached throughout the gated operations"
     );
     for (operation, result) in denied {
         assert!(
-            matches!(&result, response::Result::Failure(error)
-            if matches!(error.error, Some(worker_execution_error::Error::PermissionDenied(_)))),
+            is_denied(&result),
             "a stopped authority actor must not disclose deletion before authorization: {operation:?}: {result:?}"
         );
     }
@@ -201,8 +180,7 @@ async fn deleting_cached_handle_requires_authority_before_disclosing_not_found(
     // authorized reads as not found, not as a live invocation or a deletion-in-progress refusal.
     for (operation, result) in allowed {
         assert!(
-            matches!(&result, response::Result::Success(value)
-            if matches!(value.result, Some(success::Result::NotFound(_)))),
+            matches!(handle_success(&result), Some(success::Result::NotFound(_))),
             "an authorized operation on the removed generation must be typed not-found: {operation:?}: {result:?}"
         );
     }
