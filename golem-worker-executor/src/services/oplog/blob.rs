@@ -104,18 +104,20 @@ impl BlobOplogArchiveService {
         BlobOplogArchive::blob_namespace(owned_agent_id, agent_mode, self.level)
     }
 
-    /// The directory of the incarnation that the level holds for the agent, with its published
-    /// chunks, for a read that does not know the incarnation; see
-    /// [`discovery::current_incarnation`]. One listing of the agent gives both.
+    /// The directory of the incarnation that the level holds for the agent, with its listing
+    /// and the published chunks that overlap `range`, for a read that does not know the
+    /// incarnation; see [`discovery::current_incarnation`]. One listing of the agent gives both.
     async fn incarnation(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        range: Option<std::ops::RangeInclusive<OplogIndex>>,
     ) -> OplogArchiveResult<Option<(String, discovery::IncarnationListing)>> {
         let mut incarnations = discovery::incarnations(
             self.blob_storage.as_ref(),
             &self.namespace(owned_agent_id, agent_mode),
             &owned_agent_id.agent_id,
+            range,
         )
         .await?;
         Ok(
@@ -222,6 +224,7 @@ impl OplogArchiveService for BlobOplogArchiveService {
                     self.blob_storage.as_ref(),
                     &namespace,
                     &owned_agent_id.agent_id,
+                    None,
                 )
                 .await
                 .map_err(|error| maintenance("list the incarnations of", &error))?
@@ -327,9 +330,13 @@ impl OplogArchiveService for BlobOplogArchiveService {
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
+        if n == 0 {
+            return Ok(BTreeMap::new());
+        }
         let source = OplogReadSource::Archive(self.level);
+        let end = OplogIndex::from_u64(idx.as_u64().saturating_add(n - 1));
         let Some((directory, listing)) = self
-            .incarnation(owned_agent_id, agent_mode)
+            .incarnation(owned_agent_id, agent_mode, Some(idx..=end))
             .await
             .map_err(|error| OplogReadError::of_archive(source, error))?
         else {
@@ -381,10 +388,9 @@ impl OplogArchiveService for BlobOplogArchiveService {
         agent_mode: AgentMode,
     ) -> OplogArchiveResult<OplogIndex> {
         Ok(self
-            .incarnation(owned_agent_id, agent_mode)
+            .incarnation(owned_agent_id, agent_mode, None)
             .await?
-            .and_then(|(_, listing)| listing.chunks.into_iter().map(|(_, last, _)| last).max())
-            .unwrap_or(OplogIndex::NONE))
+            .map_or(OplogIndex::NONE, |(_, listing)| listing.last))
     }
 
     async fn released_retention(
@@ -392,7 +398,7 @@ impl OplogArchiveService for BlobOplogArchiveService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> OplogArchiveResult<Option<OplogRetention>> {
-        let Some((directory, _)) = self.incarnation(owned_agent_id, agent_mode).await? else {
+        let Some((directory, _)) = self.incarnation(owned_agent_id, agent_mode, None).await? else {
             return Ok(None);
         };
         let key = discovery::retention_key(&directory);

@@ -36,7 +36,7 @@ use golem_service_base::storage::blob::{
     agent_path_segment, join_blob_key, normalized_blob_path_text,
 };
 use std::collections::BTreeMap;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, RangeInclusive};
 use std::path::Path;
 use tracing::warn;
 use uuid::Uuid;
@@ -214,16 +214,21 @@ pub struct IncarnationListing {
     pub anchored: bool,
     /// The directory holds the record of a delete of its incarnation ([`deletion_key`]).
     pub deleted: bool,
-    /// The published chunks of the directory, in listing order, so a read of the incarnation
-    /// needs no second listing.
+    /// The last index that a published chunk of the directory holds, or `OplogIndex::NONE`.
+    pub last: OplogIndex,
+    /// The published chunks of the directory that overlap the range the listing was asked for,
+    /// in listing order, so a range read of the incarnation needs no second listing. Empty
+    /// without a range.
     pub chunks: Vec<(OplogIndex, OplogIndex, Box<Path>)>,
 }
 
-/// Every incarnation directory of the agent that holds an object, chunk or not.
+/// Every incarnation directory of the agent that holds an object, chunk or not. With `range`,
+/// each listing also keeps the published chunks that overlap it.
 pub async fn incarnations(
     storage: &dyn BlobStorage,
     namespace: &BlobStorageNamespace,
     agent_id: &AgentId,
+    range: Option<RangeInclusive<OplogIndex>>,
 ) -> OplogArchiveResult<BTreeMap<String, IncarnationListing>> {
     let agent = agent_path_segment(agent_id);
     let mut incarnations = BTreeMap::<String, IncarnationListing>::new();
@@ -255,7 +260,13 @@ pub async fn incarnations(
             if let Some((_, first, last)) = listed_chunk(&blob) {
                 listing.published = true;
                 listing.anchored |= first == OplogIndex::INITIAL && last == OplogIndex::INITIAL;
-                listing.chunks.push((first, last, blob.path.clone()));
+                listing.last = listing.last.max(last);
+                if range
+                    .as_ref()
+                    .is_some_and(|range| first <= *range.end() && last >= *range.start())
+                {
+                    listing.chunks.push((first, last, blob.path.clone()));
+                }
             }
             ControlFlow::Continue(())
         },
