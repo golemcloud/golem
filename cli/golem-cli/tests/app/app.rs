@@ -1176,7 +1176,11 @@ async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracin
             #!/bin/sh
             set -eu
             case "${1:-}" in
+              update)
+                : > registry-index
+                ;;
               tree)
+                test -f registry-index
                 mkdir -p .mooncakes
                 : > .mooncakes/prepared
                 ;;
@@ -1261,7 +1265,11 @@ async fn moon_dependency_preparation_uses_physical_ancestor_for_parent_dir(_trac
             #!/bin/sh
             set -eu
             case "${1:-}" in
+              update)
+                : > registry-index
+                ;;
               tree)
+                test -f registry-index
                 mkdir -p .mooncakes
                 : > .mooncakes/prepared
                 ;;
