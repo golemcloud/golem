@@ -231,7 +231,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(in crate::worker) async fn start_waiting_worker(
         this: Arc<Worker<Ctx>>,
         memory_grant: MemoryGrant,
-        component_charge: WorkerComponentCharge,
+        component_charge: Option<WorkerComponentCharge>,
         concurrent_agent_permit: crate::services::active_agents::ConcurrentAgentPermit,
         oom_retry_count: u32,
         start_attempt: Uuid,
@@ -281,7 +281,7 @@ impl RunningWorker {
         queue: Arc<RwLock<resident_queue::ResidentQueue>>,
         parent: Arc<Worker<Ctx>>,
         memory_grant: MemoryGrant,
-        component_charge: WorkerComponentCharge,
+        component_charge: Option<WorkerComponentCharge>,
         concurrent_agent_permit: crate::services::active_agents::ConcurrentAgentPermit,
         oom_retry_count: u32,
         waiting: &WaitingPhase<'_>,
@@ -578,15 +578,29 @@ impl WaitingWorker {
             // Not spanned, for the same reason as the charge resolution above:
             // `acquire_memory` retries on the same 500ms delay and logs once per
             // attempt. Its duration is recorded as a metric instead.
-            let (mut memory_grant, component_charge) = parent
-                .active_agents()
-                .acquire_with_component_charge(
-                    memory_requirement,
-                    requirement.component_id,
-                    requirement.component_revision,
-                    requirement.module_bytes,
+            // A host primary loads no module, so it takes no share of the component's module
+            // charge; a zero-byte share would let a later Wasm owner of the component inherit
+            // an empty charge.
+            let (mut memory_grant, component_charge) = if parent.is_host_primary() {
+                (
+                    parent
+                        .active_agents()
+                        .acquire_memory(memory_requirement)
+                        .await,
+                    None,
                 )
-                .await;
+            } else {
+                let (grant, charge) = parent
+                    .active_agents()
+                    .acquire_with_component_charge(
+                        memory_requirement,
+                        requirement.component_id,
+                        requirement.component_revision,
+                        requirement.module_bytes,
+                    )
+                    .await;
+                (grant, Some(charge))
+            };
             memory_grant.observe_release(&release_scope);
             crate::metrics::workers::record_worker_admission_wait(
                 AdmissionPhase::Memory,

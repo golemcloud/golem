@@ -62,7 +62,8 @@ object WebsocketError {
    * that reports connection loss. An earlier send may still have reached the
    * peer.
    */
-  case object SessionLost extends WebsocketError
+  case object SessionLost                   extends WebsocketError
+  final case class EgressAuth(kind: String) extends WebsocketError
 }
 
 /** An open outbound WebSocket connection. */
@@ -162,6 +163,7 @@ object WebsocketConnection {
         case "protocol-error"     => Some(WebsocketError.ProtocolError(text(error)))
         case "other"              => Some(WebsocketError.Other(text(error)))
         case "session-lost"       => Some(WebsocketError.SessionLost)
+        case "egress-auth"        => Some(WebsocketError.EgressAuth(text(error)))
         case "closed"             =>
           Some(
             WebsocketError.Closed(

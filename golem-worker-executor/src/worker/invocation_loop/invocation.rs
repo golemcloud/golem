@@ -235,7 +235,7 @@ enum Invoked {
 impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
     pub(super) async fn record_retry_interrupt_failure(
         &self,
-        store: &Mutex<PrimaryStore<Ctx>>,
+        store: &Mutex<PrimaryRuntime<Ctx>>,
         kind: InterruptKind,
     ) {
         // The invocation callback may have committed its outcome while this stop was being
@@ -244,37 +244,16 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         if !matches!(status.status, AgentStatus::Running | AgentStatus::Retrying) {
             return;
         }
-        store
-            .lock()
-            .await
-            .data_mut()
-            .on_invocation_failure("interrupted during retry", &TrapType::Interrupt(kind), None)
+        let mut runtime = store.lock().await;
+        let Ok(mut ctx) = runtime.exclusive() else {
+            return;
+        };
+        ctx.on_invocation_failure("interrupted during retry", &TrapType::Interrupt(kind), None)
             .await;
     }
 }
 
 impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
-    /// Process a queued worker invocation
-    pub(super) async fn process(&mut self, message: QueuedWorkerInvocation) -> CommandOutcome {
-        match message {
-            QueuedWorkerInvocation::GetWalletCards { sender } => {
-                let wallet = self
-                    .store
-                    .data_mut()
-                    .durable_ctx_mut()
-                    .active_agent_wallet_cards_snapshot()
-                    .await;
-                let _ = sender.send(wallet);
-                CommandOutcome::Continue
-            }
-            QueuedWorkerInvocation::AwaitReadyToProcessCommands { sender } => {
-                let _ = sender.send(Ok(()));
-                CommandOutcome::Continue
-            }
-            QueuedWorkerInvocation::SaveSnapshot => self.take_guest_snapshot().await,
-        }
-    }
-
     /// Process an external queued worker invocation - this is either an exported function invocation
     /// or a manual update request (which involves invoking the exported save-snapshot functions, so
     /// it is a special case of the exported function invocation).
@@ -384,7 +363,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         };
         // The busy period suspends the execution status when its last invocation ends.
         if start_in == StartIn::Serial {
-            self.store.data().set_suspended();
+            self.store.with_data(|ctx| ctx.set_suspended());
         }
         start
     }
@@ -406,7 +385,11 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         let invocation_idempotency_key = idempotency_key;
         self.uses_streams = invocation_uses_streams(
             &invocation.invocation,
-            &self.store.data().component_metadata().metadata,
+            &or_return!(self.store.exclusive_ref(), |error| AgentStart::Ended(
+                self.invocation_failure_recovery(&error)
+            ))
+            .component_metadata()
+            .metadata,
             self.parent.parsed_agent_id.as_ref(),
         );
         if matches!(invocation.invocation, AgentInvocation::AgentMethod { .. }) {
@@ -437,10 +420,11 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         let admission =
             monthly_resource_admission(&self.parent.resource_entry, self.parent.agent_mode());
         if admission != MonthlyResourceAdmission::Admit {
-            self.store
-                .data_mut()
-                .set_current_idempotency_key(idempotency_key)
-                .await;
+            or_return!(self.store.exclusive(), |error| AgentStart::Ended(
+                self.invocation_failure_recovery(&error)
+            ))
+            .set_current_idempotency_key(idempotency_key)
+            .await;
         }
         match admission {
             MonthlyResourceAdmission::Admit => {}
@@ -495,6 +479,22 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 start_in,
             )
             .await;
+        if !self.store.is_exclusive() {
+            if self.store.deferred_failure_mut().is_some() {
+                return AgentStart::Ended(CommandOutcome::BreakInnerLoop(RetryDecision::None));
+            }
+            let error = match result {
+                Err(
+                    InvocationFailure::Execution(error)
+                    | InvocationFailure::RejectedBeforeGuest(error),
+                ) => error,
+                Ok(_) => WorkerExecutorError::runtime(
+                    "native primary returned without reclaiming its invocation context",
+                ),
+            };
+            self.parent.record_recovery_failure(&error).await;
+            return AgentStart::Ended(self.invocation_failure_recovery(&error));
+        }
         let result = match result {
             Ok(Invoked::Declined) => return AgentStart::Ended(CommandOutcome::Continue),
             Ok(Invoked::Ended(result)) => Ok(result),
@@ -514,13 +514,17 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             }
             Err(InvocationFailure::RejectedBeforeGuest(error))
                 if self.parent.agent_mode() == AgentMode::Durable
-                    && self.store.data().check_interrupt().is_none()
-                    && self
-                        .store
-                        .data()
-                        .durable_ctx()
-                        .selected_tool_owner_failure()
-                        .is_none() =>
+                    && or_return!(self.store.exclusive_ref(), |error| AgentStart::Ended(
+                        self.invocation_failure_recovery(&error)
+                    ))
+                    .check_interrupt()
+                    .is_none()
+                    && or_return!(self.store.exclusive_ref(), |error| AgentStart::Ended(
+                        self.invocation_failure_recovery(&error)
+                    ))
+                    .durable_ctx()
+                    .selected_tool_owner_failure()
+                    .is_none() =>
             {
                 return AgentStart::Ended(
                     self.reject_pre_guest_invocation(
@@ -565,10 +569,15 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             span,
         } = busy;
         self.uses_streams = recorder.uses_streams;
-        let stepped = in_flight
-            .step(&mut self.store.as_context_mut(), waited, &mut recorder)
-            .instrument(span.clone())
-            .await;
+        let stepped = match self.store.wasm_mut() {
+            Ok((_, store)) => {
+                in_flight
+                    .step(&mut store.as_context_mut(), waited, &mut recorder)
+                    .instrument(span.clone())
+                    .await
+            }
+            Err(error) => Stepped::Ended(Err(error)),
+        };
         match stepped {
             Stepped::Waiting(in_flight) => BusyStep::Waiting(BusyInvocation {
                 in_flight,
@@ -631,7 +640,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
     /// transition.
     fn remove_spans(&mut self, span_ids: Vec<SpanId>) -> Result<(), WorkerExecutorError> {
         for span_id in span_ids {
-            self.store.data_mut().remove_span(&span_id)?;
+            self.store.exclusive()?.remove_span(&span_id)?;
         }
         Ok(())
     }
@@ -780,7 +789,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                         )
                         .await;
                 }
-                let recorded = DurableWorkerCtx::<Ctx>::on_agent_method_failure(
+                let recorded = DurableWorkerCtx::<Ctx>::on_primary_method_failure(
                     self.store,
                     &display_name,
                     error,
@@ -843,7 +852,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         let idempotency_key = invocation_id.id();
         let (lowered, local_span_ids, inherited_span_ids) = async {
             self.store
-                .data_mut()
+                .exclusive()?
                 .set_current_idempotency_key(idempotency_key)
                 .await;
 
@@ -857,13 +866,18 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
 
             let (local_span_ids, inherited_span_ids) = invocation_context.span_ids();
             self.store
-                .data_mut()
+                .exclusive()?
                 .set_current_invocation_context(invocation_context)
                 .await?;
 
-            if let Some(idempotency_key) = self.store.data().get_current_idempotency_key().await {
+            if let Some(idempotency_key) = self
+                .store
+                .exclusive_ref()?
+                .get_current_idempotency_key()
+                .await
+            {
                 self.store
-                    .data()
+                    .exclusive_ref()?
                     .get_public_state()
                     .worker()
                     .store_invocation_resuming(&idempotency_key)
@@ -876,7 +890,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 .await?;
             let lowered = lower_invocation(
                 invocation.invocation.clone(),
-                &self.store.data().component_metadata().metadata,
+                &self.store.exclusive_ref()?.component_metadata().metadata,
                 &self.parent.owner_context,
                 execution_input,
             );
@@ -893,10 +907,9 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .collect::<Vec<_>>();
         let stream_session = self.uses_streams.then_some(&idempotency_key);
         let result = match (lowered, start_in) {
-            (Ok(lowered), StartIn::Serial) => invoke_live_observed_and_traced(
+            (Ok(lowered), StartIn::Serial) => invoke_primary_live(
                 lowered,
                 self.store,
-                self.instance,
                 invocation,
                 stream_session,
                 Some(recorder),
@@ -905,16 +918,21 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .map(|result| result.map_or(Invoked::Declined, Invoked::Ended))
             .map_err(InvocationFailure::Execution),
             (Ok(lowered), StartIn::BusyPeriod { .. }) => {
-                match start_overlapping_invocation(
-                    lowered,
-                    self.store,
-                    self.instance,
-                    invocation,
-                    stream_session,
-                    recorder,
-                )
-                .await
-                {
+                let started = match self.store.wasm_mut() {
+                    Ok((instance, store)) => {
+                        start_overlapping_invocation(
+                            lowered,
+                            store,
+                            instance,
+                            invocation,
+                            stream_session,
+                            recorder,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+                match started {
                     Ok(OverlappingStart::InFlight(in_flight)) => {
                         return Ok(Invoked::InFlight {
                             in_flight,
@@ -933,6 +951,9 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             }
             (Err(error), _) => Err(InvocationFailure::Execution(error)),
         };
+        if !self.store.is_exclusive() {
+            return result;
+        }
         self.remove_spans(span_ids)
             .map_err(InvocationFailure::Execution)?;
         result
@@ -950,11 +971,10 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             OplogIndex::INITIAL,
             self.parent.agent_mode(),
         );
-        match self
-            .store
-            .data_mut()
-            .on_invocation_failure(function, &trap, self.uses_streams.then_some((id, details)))
-            .await
+        match or_return!(self.store.exclusive(), |error| self
+            .invocation_failure_recovery(&error))
+        .on_invocation_failure(function, &trap, self.uses_streams.then_some((id, details)))
+        .await
         {
             InvocationFailureDecision::Rejected => CommandOutcome::Continue,
             InvocationFailureDecision::Infrastructure(error) => {
@@ -977,7 +997,10 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         consumed_fuel: u64,
         kind: AgentInvocationKind,
     ) -> CommandOutcome {
-        let component_revision = self.store.data().component_metadata().revision;
+        let component_revision = or_return!(self.store.exclusive_ref(), |error| self
+            .invocation_failure_recovery(&error))
+        .component_metadata()
+        .revision;
         let mut output = AgentInvocationOutput {
             result: invocation_result,
             consumed_fuel: Some(consumed_fuel),
@@ -989,16 +1012,15 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             agent_fingerprint: None,
             background_failure: None,
         };
-        let recorded = self
-            .store
-            .data_mut()
-            .on_agent_invocation_success(
-                &full_function_name,
-                consumed_fuel,
-                &mut output,
-                ResultRecordedAt::Settlement,
-            )
-            .await;
+        let recorded = or_return!(self.store.exclusive(), |error| self
+            .invocation_failure_recovery(&error))
+        .on_agent_invocation_success(
+            &full_function_name,
+            consumed_fuel,
+            &mut output,
+            ResultRecordedAt::Settlement,
+        )
+        .await;
         self.agent_invocation_recorded(full_function_name, idempotency_key, kind, recorded)
             .await
     }
@@ -1017,13 +1039,20 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 if self.uses_streams {
                     let parent = self.parent.clone();
                     let idempotency_key = *idempotency_key;
-                    let attribution = self.store.data().durable_ctx().attribution.clone();
-                    let invocation_key = self.store.data().durable_ctx().invocation_key();
+                    let attribution = or_return!(self.store.exclusive_ref(), |error| self
+                        .invocation_failure_recovery(&error))
+                    .durable_ctx()
+                    .attribution
+                    .clone();
+                    let invocation_key = or_return!(self.store.exclusive_ref(), |error| self
+                        .invocation_failure_recovery(&error))
+                    .durable_ctx()
+                    .invocation_key();
                     // Host stream operations can retain session locks across a pending poll.
                     // Keep driving the Store while protocol-only completion acquires them.
                     let result = self
                         .store
-                        .run_concurrent(async move |_accessor| {
+                        .run_protocol(async move {
                             attribution
                                 .scoped(
                                     Some(invocation_key),
@@ -1040,14 +1069,14 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                         // An in-place retry would reopen the oplog at an epoch this executor no
                         // longer holds, so a lost shard gives the agent up instead.
                         if self.parent.retire_if_shard_lost(&error) {
-                            self.store
-                                .data_mut()
-                                .on_invocation_failure(
-                                    &full_function_name,
-                                    &TrapType::Interrupt(InterruptKind::ShardLost),
-                                    None,
-                                )
-                                .await;
+                            or_return!(self.store.exclusive(), |error| self
+                                .invocation_failure_recovery(&error))
+                            .on_invocation_failure(
+                                &full_function_name,
+                                &TrapType::Interrupt(InterruptKind::ShardLost),
+                                None,
+                            )
+                            .await;
                             return CommandOutcome::BreakInnerLoop(RetryDecision::None);
                         }
                         self.parent
@@ -1064,21 +1093,24 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 self.parent.reset_infrastructure_recovery_backoff();
                 successful_agent_invocation_outcome(
                     self.parent.agent_mode(),
-                    self.store.data().component_metadata().metadata.is_agent(),
+                    or_return!(self.store.exclusive_ref(), |error| self
+                        .invocation_failure_recovery(&error))
+                    .component_metadata()
+                    .metadata
+                    .is_agent(),
                     kind,
                 )
             }
             Err(WorkerExecutorError::Interrupted { kind }) => {
-                let decision = match self
-                    .store
-                    .data_mut()
-                    .on_invocation_failure(
-                        &full_function_name,
-                        &TrapType::Interrupt(kind),
-                        self.uses_streams
-                            .then_some((idempotency_key, kind.to_string())),
-                    )
-                    .await
+                let decision = match or_return!(self.store.exclusive(), |error| self
+                    .invocation_failure_recovery(&error))
+                .on_invocation_failure(
+                    &full_function_name,
+                    &TrapType::Interrupt(kind),
+                    self.uses_streams
+                        .then_some((idempotency_key, kind.to_string())),
+                )
+                .await
                 {
                     InvocationFailureDecision::Retry(decision) => decision,
                     InvocationFailureDecision::Rejected => RetryDecision::None,
@@ -1097,14 +1129,14 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             // `AgentError::InternalError` and append an `Error` entry to the very oplog that
             // just refused the write.
             Err(WorkerExecutorError::OplogFenced { .. }) => {
-                self.store
-                    .data_mut()
-                    .on_invocation_failure(
-                        &full_function_name,
-                        &TrapType::Interrupt(InterruptKind::ShardLost),
-                        None,
-                    )
-                    .await;
+                or_return!(self.store.exclusive(), |error| self
+                    .invocation_failure_recovery(&error))
+                .on_invocation_failure(
+                    &full_function_name,
+                    &TrapType::Interrupt(InterruptKind::ShardLost),
+                    None,
+                )
+                .await;
                 CommandOutcome::BreakInnerLoop(RetryDecision::None)
             }
             // The oplog refused the end of the invocation: the agent recovers, or stops with the
@@ -1134,9 +1166,9 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     semantic_trap_retry_override: None,
                     provenance: crate::model::FailureProvenance::Host,
                 };
-                if let InvocationFailureDecision::Infrastructure(error) = self
-                    .store
-                    .data_mut()
+                if let InvocationFailureDecision::Infrastructure(error) =
+                    or_return!(self.store.exclusive(), |error| self
+                        .invocation_failure_recovery(&error))
                     .on_invocation_failure(
                         &full_function_name,
                         &trap_type,
@@ -1175,7 +1207,11 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         result: Result<InvokeResult, WorkerExecutorError>,
     ) -> CommandOutcome {
         let mut result = result;
-        if let Ok(Some(error)) = self.store.data().durable_ctx().schema_output_failure() {
+        if let Ok(Some(error)) = or_return!(self.store.exclusive_ref(), |error| self
+            .invocation_failure_recovery(&error))
+        .durable_ctx()
+        .schema_output_failure()
+        {
             result = Err(error);
         }
         if let Ok(InvokeResult::Failed {
@@ -1184,31 +1220,35 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             semantic_trap_retry_override: None,
             ..
         }) = &result
-            && self
-                .store
-                .data()
-                .durable_ctx()
-                .selected_tool_owner_failure()
-                .is_none()
-            && self.store.data().check_interrupt().is_none()
+            && or_return!(self.store.exclusive_ref(), |error| self
+                .invocation_failure_recovery(&error))
+            .durable_ctx()
+            .selected_tool_owner_failure()
+            .is_none()
+            && or_return!(self.store.exclusive_ref(), |error| self
+                .invocation_failure_recovery(&error))
+            .check_interrupt()
+            .is_none()
         {
-            self.store
-                .data_mut()
-                .durable_ctx_mut()
-                .settle_schema_producers(Err(error.to_string("")));
+            or_return!(self.store.exclusive(), |error| self
+                .invocation_failure_recovery(&error))
+            .durable_ctx_mut()
+            .settle_schema_producers(Err(error.to_string("")));
             self.store.dispose();
-            self.store
-                .data_mut()
-                .durable_ctx_mut()
-                .dispose_trapped_guest_resources();
-            match self
-                .store
-                .data_mut()
-                .durable_ctx_mut()
-                .schema_output_drain_monitor()
+            or_return!(self.store.exclusive(), |error| self
+                .invocation_failure_recovery(&error))
+            .durable_ctx_mut()
+            .dispose_trapped_guest_resources();
+            match or_return!(self.store.exclusive(), |error| self
+                .invocation_failure_recovery(&error))
+            .durable_ctx_mut()
+            .schema_output_drain_monitor()
             {
                 Ok(outputs) => {
-                    let interrupt = self.store.data().durable_ctx().create_interrupt_signal();
+                    let interrupt = or_return!(self.store.exclusive_ref(), |error| self
+                        .invocation_failure_recovery(&error))
+                    .durable_ctx()
+                    .create_interrupt_signal();
                     if let Err(error) = outputs.drain_interruptibly(interrupt).await {
                         result = Err(error);
                     }
@@ -1216,17 +1256,16 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 Err(error) => result = Err(error),
             }
         }
-        self.store
-            .data()
-            .durable_ctx()
-            .begin_stream_runtime_teardown();
+        or_return!(self.store.exclusive_ref(), |error| self
+            .invocation_failure_recovery(&error))
+        .durable_ctx()
+        .begin_stream_runtime_teardown();
         let details = format!("{result:?}");
         let oplog_failure = result.as_ref().err().cloned();
-        let owner_failure = self
-            .store
-            .data()
-            .durable_ctx()
-            .selected_tool_owner_failure();
+        let owner_failure = or_return!(self.store.exclusive_ref(), |error| self
+            .invocation_failure_recovery(&error))
+        .durable_ctx()
+        .selected_tool_owner_failure();
         debug!(
             owner_id = %self.parent.owned_agent_id(),
             owner_failure = ?owner_failure,
@@ -1268,15 +1307,14 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             Some(TrapType::Interrupt(InterruptKind::ShardLost))
         );
         let (decision, rejection_persisted) = match trap_type {
-            Some(trap_type) => match self
-                .store
-                .data_mut()
-                .on_invocation_failure(
-                    full_function_name,
-                    &trap_type,
-                    self.uses_streams.then_some((idempotency_key, details)),
-                )
-                .await
+            Some(trap_type) => match or_return!(self.store.exclusive(), |error| self
+                .invocation_failure_recovery(&error))
+            .on_invocation_failure(
+                full_function_name,
+                &trap_type,
+                self.uses_streams.then_some((idempotency_key, details)),
+            )
+            .await
             {
                 InvocationFailureDecision::Retry(decision) => (decision, false),
                 InvocationFailureDecision::Rejected => (RetryDecision::None, true),
@@ -1391,7 +1429,6 @@ pub(super) fn invocation_span(
 }
 
 pub(super) fn should_terminally_interrupt_ephemeral(
-    owner_kind: OwnerKind,
     agent_mode: AgentMode,
     decision: Option<&RetryDecision>,
 ) -> bool {
@@ -1399,8 +1436,7 @@ pub(super) fn should_terminally_interrupt_ephemeral(
         Some(
             RetryDecision::Immediate | RetryDecision::Delayed(_) | RetryDecision::ReacquirePermits,
         ) => agent_mode == AgentMode::Ephemeral,
-        Some(RetryDecision::TryStop(_)) => owner_kind == OwnerKind::EphemeralExternalTool,
-        None | Some(RetryDecision::None) => false,
+        None | Some(RetryDecision::None | RetryDecision::TryStop(_)) => false,
     }
 }
 

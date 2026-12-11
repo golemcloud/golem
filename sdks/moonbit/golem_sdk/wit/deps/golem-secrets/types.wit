@@ -56,8 +56,22 @@ interface types {
   /// path and resolution timestamp, but no selected revision or plaintext.
   metadata: func(s: borrow<secret>) -> secret-metadata;
 
+  /// The canonical kinds of authenticated egress refusal. WASI HTTP carries
+  /// these in `internal-error(some("golem-egress-auth: <kind>: <message>"))`.
+  /// The kind uses the exact spelling below. The message is nonempty and
+  /// contains only fixed text and bounded, value-free context.
+  enum egress-auth-kind {
+    destination,
+    hold,
+    network,
+    deleted-revision,
+    consent-pending,
+    body-too-large,
+    token-endpoint,
+  }
+
   /// Bounded, value-free causes of a refused secret egress operation.
-  enum egress-auth-error {
+  variant egress-auth-error {
     unsupported-invocation,
     unsupported-owner,
     invalid-handle,
@@ -66,6 +80,7 @@ interface types {
     unavailable,
     destination-rejected,
     stand-in-unavailable,
+    canonical(egress-auth-kind),
   }
 
   /// Errors common to operations on secrets.

@@ -86,6 +86,7 @@ pub(super) fn serialize_request<Ctx: WorkerCtx, U: Send>(
             path_with_query,
             headers,
             options,
+            substitutions: Vec::new(),
         })
     })
 }

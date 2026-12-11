@@ -248,7 +248,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     .worker()
                     .get_initial_worker_metadata()
                     .owner_kind
-                    == golem_common::model::agent::OwnerKind::EphemeralExternalTool;
+                    == golem_common::model::agent::OwnerKind::StandaloneTool;
                 CallingCode::Shell {
                     host: (!standalone).then(|| self.self_principal()),
                 }

@@ -319,14 +319,19 @@ impl From<EvictionPriority> for crate::worker::EvictionClass {
 /// `remaining[component]` and crediting the module when it reaches zero. Shared
 /// by both [`plan_memory_eviction_stops`] (advisory planning) and
 /// [`evict_at_most_memory`] (the actual stop loop) so the planned and the
-/// returned freed totals use identical accounting.
+/// returned freed totals use identical accounting. A candidate without a module
+/// charge (`component` is `None`) frees only its memory and leaves the counts of
+/// the workers that do hold one alone.
 pub(super) fn credit_eviction_stop<K: Eq + std::hash::Hash + Clone>(
     remaining: &mut std::collections::HashMap<K, usize>,
-    component: &K,
+    component: Option<&K>,
     memory: u64,
     module_bytes: u64,
 ) -> u64 {
     let mut freed = memory;
+    let Some(component) = component else {
+        return freed;
+    };
     let count = remaining.entry(component.clone()).or_insert(0);
     *count = count.saturating_sub(1);
     if *count == 0 {
@@ -366,7 +371,7 @@ pub(crate) fn plan_memory_eviction_stops<K: Eq + std::hash::Hash + Clone>(
         }
         freed += credit_eviction_stop(
             &mut remaining,
-            &candidate.component,
+            candidate.component.as_ref(),
             candidate.memory,
             candidate.module_bytes,
         );
@@ -407,10 +412,12 @@ async fn evict_at_most_memory<Ctx: WorkerCtx>(
             // not been applied yet, so the held charge key and size must match the
             // loaded revision for the refcount lookup and freed accounting to be
             // correct.
-            let (component_id, component_revision, module_bytes) =
-                worker.resident_component_charge_requirement().await;
-            let charge_bytes = component_charge_bytes(component_size_coefficient, module_bytes);
-            let component: ComponentChargeKey = (component_id, component_revision);
+            let charge = worker.resident_component_charge_requirement().await;
+            let charge_bytes = charge.map_or(0, |(_, _, module_bytes)| {
+                component_charge_bytes(component_size_coefficient, module_bytes)
+            });
+            let component: Option<ComponentChargeKey> = charge
+                .map(|(component_id, component_revision, _)| (component_id, component_revision));
             let last_changed = worker.last_execution_state_change();
             candidates.push((
                 owned_agent_id,
@@ -465,7 +472,7 @@ async fn evict_at_most_memory<Ctx: WorkerCtx>(
             });
             // Credit the worker's linear memory plus, when this stop removes the
             // last resident worker of its component, the shared module bytes.
-            freed += credit_eviction_stop(&mut remaining, &component, mem, charge_bytes);
+            freed += credit_eviction_stop(&mut remaining, component.as_ref(), mem, charge_bytes);
         }
     }
     freed

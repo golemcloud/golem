@@ -15,9 +15,11 @@
 use super::*;
 use crate::durable_host::replay_state::InvocationOverlap;
 use crate::worker::RecoveredInvocation;
+use crate::worker::instance::PrimaryRuntime;
 use crate::worker::invocation::{
     BusyStop, GuestCallSettlementError, InFlightInvocation, LoweredInvocation, ReturnRecorded,
-    Stepped, Waited, record_invocation_outcome, record_result_at_return, run_busy_period,
+    Stepped, Waited, invoke_primary_observed, record_invocation_outcome, record_result_at_return,
+    run_busy_period,
 };
 use golem_common::model::agent::AgentInvocationKind;
 use std::future::Future;
@@ -113,6 +115,84 @@ enum ReplayedOutcome {
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    async fn try_load_primary_snapshot(store: &mut PrimaryRuntime<Ctx>) -> SnapshotRecoveryResult {
+        match store {
+            PrimaryRuntime::Wasm { instance, store } => {
+                Self::try_load_snapshot(store, instance).await
+            }
+            PrimaryRuntime::Host(_) => SnapshotRecoveryResult::NotAttempted,
+        }
+    }
+
+    async fn finalize_primary_snapshot_update(
+        store: &mut PrimaryRuntime<Ctx>,
+    ) -> Result<Option<RetryDecision>, WorkerExecutorError> {
+        match store {
+            PrimaryRuntime::Wasm { instance, store } => {
+                Self::finalize_pending_snapshot_update(instance, store).await
+            }
+            PrimaryRuntime::Host(_) => Err(WorkerExecutorError::runtime(
+                "native primary cannot load snapshots",
+            )),
+        }
+    }
+
+    async fn perform_primary_start_action(
+        store: &mut PrimaryRuntime<Ctx>,
+        action: start_outcome::StartAction,
+    ) -> Result<Option<RetryDecision>, WorkerExecutorError> {
+        match store {
+            PrimaryRuntime::Wasm { store, .. } => Self::perform_start_action(store, action).await,
+            PrimaryRuntime::Host(_) => Err(WorkerExecutorError::runtime(
+                "native primary cannot apply component updates",
+            )),
+        }
+    }
+
+    fn primary_rejects_diverged_record(
+        store: &mut PrimaryRuntime<Ctx>,
+        error: &WorkerExecutorError,
+    ) -> bool {
+        match store {
+            PrimaryRuntime::Wasm { store, .. } => Self::rejects_diverged_record(store, error),
+            PrimaryRuntime::Host(_) => false,
+        }
+    }
+
+    fn abandon_primary_snapshot(
+        store: &mut PrimaryRuntime<Ctx>,
+        error: &impl std::fmt::Display,
+        emit: bool,
+    ) -> RetryDecision {
+        match store {
+            PrimaryRuntime::Wasm { store, .. } => {
+                Self::abandon_diverged_automatic_snapshot(store, error, emit)
+            }
+            PrimaryRuntime::Host(_) => RetryDecision::None,
+        }
+    }
+
+    pub async fn on_primary_method_failure(
+        store: &mut PrimaryRuntime<Ctx>,
+        name: &str,
+        error: golem_common::model::oplog::AgentError,
+        streams: bool,
+        recorded: ResultRecordedAt,
+    ) -> Result<(), crate::worker::MethodFailureSettlementError> {
+        match store {
+            PrimaryRuntime::Wasm { store, .. } => {
+                Self::on_agent_method_failure(store, name, error, streams, recorded).await
+            }
+            PrimaryRuntime::Host(_) => {
+                Err(crate::worker::MethodFailureSettlementError::Invocation(
+                    WorkerExecutorError::runtime(
+                        "native primary cannot return an agent method failure",
+                    ),
+                ))
+            }
+        }
+    }
+
     /// Replays the recorded invocations of the start. A failure says
     /// whether the replay after an application snapshot diverged from the oplog with a typed
     /// divergence while the start still replayed it.
@@ -124,8 +204,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// phase, or the next recorded `AgentInvocationStarted` is at the cursor's head
     /// ([`run_busy_period`]). The entries between belong to the work that consumes them.
     pub(in crate::durable_host) async fn replay(
-        store: &mut Store<Ctx>,
-        instance: &Instance,
+        store: &mut PrimaryRuntime<Ctx>,
         refresh_replay_target: bool,
     ) -> Result<PreparedInstance, ReplayFailure> {
         let mut diverged = false;
@@ -136,10 +215,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             // A published cursor has already consumed its historical prefix. Snapshot loading
             // can append a memory baseline after publication; that live hint must not reopen
             // replay.
-            if refresh_replay_target && !store.as_context().data().durable_ctx().is_live() {
+            if refresh_replay_target
+                && !store
+                    .as_context_mut()
+                    .exclusive_ref()?
+                    .durable_ctx()
+                    .is_live()
+            {
                 let worker = store
-                    .as_context()
-                    .data()
+                    .as_context_mut()
+                    .exclusive_ref()?
                     .durable_ctx()
                     .public_state
                     .worker();
@@ -151,8 +236,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 let status = worker.get_repaired_status().await?;
                 let new_target = status.oplog_idx;
                 store
-                    .as_context()
-                    .data()
+                    .as_context_mut()
+                    .exclusive_ref()?
                     .durable_ctx()
                     .state
                     .replay_state
@@ -160,8 +245,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     .await?;
 
                 store
-                    .as_context()
-                    .data()
+                    .as_context_mut()
+                    .exclusive_ref()?
                     .durable_ctx()
                     .state
                     .replay_state
@@ -169,10 +254,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     .await?;
             }
 
-            let agent_mode = store.as_context().data().agent_mode();
+            let agent_mode = store.as_context_mut().exclusive_ref()?.agent_mode();
             let replay_state = store
-                .as_context()
-                .data()
+                .as_context_mut()
+                .exclusive_ref()?
                 .durable_ctx()
                 .state
                 .replay_state
@@ -181,8 +266,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
             let resume_result = loop {
                 let cont = {
-                    let context = store.as_context();
-                    let durable_ctx = context.data().durable_ctx();
+                    let context = store.as_context_mut();
+                    let durable_ctx = context.exclusive_ref()?.durable_ctx();
                     durable_ctx.state.is_replay()
                         && should_replay_invocation(
                             agent_mode,
@@ -193,18 +278,22 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 // On a durable agent, replay hands the invocations still in flight at the replay
                 // tail over to the invocation loop, once no filesystem call holds a lease.
                 let filesystem = store
-                    .as_context()
-                    .data()
+                    .as_context_mut()
+                    .exclusive_ref()?
                     .durable_ctx()
                     .filesystem_generation_handle();
                 let hands_over = !cont
                     && !busy.is_empty()
                     && agent_mode == AgentMode::Durable
-                    && store.as_context().data().durable_ctx().is_live();
+                    && store
+                        .as_context_mut()
+                        .exclusive_ref()?
+                        .durable_ctx()
+                        .is_live();
                 if (!cont && busy.is_empty()) || (hands_over && !filesystem.has_calls()) {
                     store
                         .as_context_mut()
-                        .data_mut()
+                        .exclusive()?
                         .durable_ctx_mut()
                         .process_pending_replay_events()
                         .await?;
@@ -224,7 +313,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         Ok(None) => {
                             store
                                 .as_context_mut()
-                                .data_mut()
+                                .exclusive()?
                                 .durable_ctx_mut()
                                 .switch_to_live()
                                 .await?;
@@ -241,8 +330,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         // guest block after its `AgentInvocationStarted` reached the head, as
                         // the live start waited for one before recording it.
                         let gate = store
-                            .as_context()
-                            .data()
+                            .as_context_mut()
+                            .exclusive_ref()?
                             .durable_ctx()
                             .runtime_suspension
                             .clone()
@@ -269,8 +358,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         .iter_mut()
                         .map(|invocation| &mut invocation.in_flight)
                         .collect::<Vec<_>>();
-                    let stop =
-                        run_busy_period(&mut store.as_context_mut(), &mut in_flight, wake).await;
+                    let stop = match store {
+                        PrimaryRuntime::Wasm { store, .. } => {
+                            run_busy_period(&mut store.as_context_mut(), &mut in_flight, wake).await
+                        }
+                        PrimaryRuntime::Host(_) => {
+                            break Err(WorkerExecutorError::runtime(
+                                "native primary cannot replay a guest busy period",
+                            ));
+                        }
+                    };
                     match stop {
                         Ok(BusyStop::Woken(Ok(true))) => {
                             match replay_state
@@ -283,10 +380,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                             }
                         }
                         Ok(BusyStop::Woken(Ok(false))) => {
-                            if !store.as_context().data().durable_ctx().is_live() {
+                            if !store
+                                .as_context_mut()
+                                .exclusive_ref()?
+                                .durable_ctx()
+                                .is_live()
+                            {
                                 store
                                     .as_context_mut()
-                                    .data_mut()
+                                    .exclusive()?
                                     .durable_ctx_mut()
                                     .switch_to_live()
                                     .await?;
@@ -304,8 +406,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         // A failed run stops the invocation whose code trapped, as live.
                         Err(error) if !busy.is_empty() => {
                             let index = store
-                                .as_context()
-                                .data()
+                                .as_context_mut()
+                                .exclusive_ref()?
                                 .durable_ctx()
                                 .attribution
                                 .trapped_among(busy.iter().map(|invocation| {
@@ -329,11 +431,20 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                             live_at_start,
                         } = busy.remove(index);
                         let span = replay.span.clone();
-                        match in_flight
-                            .step(&mut store.as_context_mut(), waited, &mut replay.recorder)
-                            .instrument(span)
-                            .await
-                        {
+                        let stepped = match store {
+                            PrimaryRuntime::Wasm { store, .. } => {
+                                in_flight
+                                    .step(&mut store.as_context_mut(), waited, &mut replay.recorder)
+                                    .instrument(span)
+                                    .await
+                            }
+                            PrimaryRuntime::Host(_) => {
+                                break Err(WorkerExecutorError::runtime(
+                                    "native primary cannot step a guest invocation",
+                                ));
+                            }
+                        };
+                        match stepped {
                             Stepped::Waiting(in_flight) => {
                                 busy.insert(
                                     index,
@@ -364,22 +475,35 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                             Err(error) => break Err(error),
                         };
                         let span = replay.span.clone();
-                        let live_at_start = store.as_context().data().durable_ctx().is_live();
+                        let live_at_start = store
+                            .as_context_mut()
+                            .exclusive_ref()?
+                            .durable_ctx()
+                            .is_live();
                         let stream_session = replay.uses_streams.then_some(replay.idempotency_key);
                         // The read of the start can consume a `SuccessfulUpdate` that changes
                         // the mode, so the invocation runs in the mode after its start.
                         let overlapping = replay_state.invocation_overlap().await
                             == InvocationOverlap::Overlapping;
                         if overlapping && lowered.runs_in_busy_period(stream_session.as_ref()) {
-                            match InFlightInvocation::start_replayed(
-                                lowered,
-                                &mut store.as_context_mut(),
-                                instance,
-                                replay.uses_streams,
-                            )
-                            .instrument(span)
-                            .await
-                            {
+                            let stepped = match store {
+                                PrimaryRuntime::Wasm { instance, store } => {
+                                    InFlightInvocation::start_replayed(
+                                        lowered,
+                                        &mut store.as_context_mut(),
+                                        instance,
+                                        replay.uses_streams,
+                                    )
+                                    .instrument(span)
+                                    .await
+                                }
+                                PrimaryRuntime::Host(_) => {
+                                    break Err(WorkerExecutorError::runtime(
+                                        "native primary cannot start a guest invocation",
+                                    ));
+                                }
+                            };
+                            match stepped {
                                 Stepped::Waiting(in_flight) => {
                                     busy.push(ReplayInFlight {
                                         in_flight,
@@ -394,15 +518,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                                 }
                             }
                         } else {
-                            let result = invoke_observed_and_traced(
+                            let result = invoke_primary_observed(
                                 lowered,
                                 store,
-                                instance,
                                 stream_session.as_ref(),
                                 Some(&mut replay.recorder),
                             )
                             .instrument(span)
                             .await;
+                            if !store.is_exclusive() {
+                                let failure = store.deferred_failure_mut().ok_or_else(|| {
+                                    WorkerExecutorError::runtime(
+                                        "shared primary has no invocation settlement",
+                                    )
+                                })?;
+                                failure.mark_startup();
+                                return Ok(PreparedInstance::Retry(RetryDecision::None));
+                            }
                             (replay, result)
                         }
                     }
@@ -427,12 +559,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
             if matches!(resume_result, Ok(PreparedInstance::Ready(_))) {
                 tool::durability::finish_producer_disposals(
-                    store.as_context_mut().data_mut().durable_ctx_mut(),
+                    store.as_context_mut().exclusive()?.durable_ctx_mut(),
                 )
                 .await?;
                 store
                     .as_context_mut()
-                    .data_mut()
+                    .exclusive()?
                     .durable_ctx_mut()
                     .state
                     .snapshot_replay_purpose = SnapshotReplayPurpose::None;
@@ -441,18 +573,25 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             resume_result
         }
         .await;
+        if !store.is_exclusive() {
+            return result.map_err(|error| ReplayFailure {
+                error,
+                diverged,
+                provenance,
+            });
+        }
         // The Store keeps running the invocations that replay hands over.
         if !matches!(&result, Ok(PreparedInstance::Ready(recovered)) if !recovered.is_empty()) {
-            store.data().set_suspended();
+            store.with_data(|ctx| ctx.set_suspended());
         }
         // Result validation can consume the final recorded entry before detecting a mismatch.
         // Its typed replay error, rather than the resulting live cursor, identifies divergence.
         if let Err(error @ WorkerExecutorError::UnexpectedOplogEntry { .. }) = &result
-            && Self::rejects_diverged_record(store, error)
+            && Self::primary_rejects_diverged_record(store, error)
         {
-            return Ok(PreparedInstance::Retry(
-                Self::abandon_diverged_automatic_snapshot(store, error, true),
-            ));
+            return Ok(PreparedInstance::Retry(Self::abandon_primary_snapshot(
+                store, error, true,
+            )));
         }
         result.map_err(|error| ReplayFailure {
             error: Self::with_replay_start(store, error),
@@ -467,7 +606,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// context and start index. `others_in_flight` says whether other invocations of the busy
     /// period are in flight; their entries keep their own scope card and anchor.
     async fn begin_replayed_invocation(
-        store: &mut Store<Ctx>,
+        store: &mut PrimaryRuntime<Ctx>,
         entry: replay_state::AgentInvocationStartedEntry,
         agent_mode: AgentMode,
         others_in_flight: bool,
@@ -513,13 +652,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         if others_in_flight {
             store
                 .as_context_mut()
-                .data_mut()
+                .exclusive()?
                 .durable_ctx_mut()
                 .focus_agent_level();
         }
         store
             .as_context_mut()
-            .data_mut()
+            .exclusive()?
             .durable_ctx_mut()
             .install_invocation_scope_card(scope_card, Vec::new(), None)
             .await;
@@ -527,19 +666,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let preparation = async {
             store
                 .as_context_mut()
-                .data_mut()
+                .exclusive()?
                 .durable_ctx_mut()
                 .process_pending_replay_events()
                 .await?;
 
             let component_metadata = store
-                .as_context()
-                .data()
+                .as_context_mut()
+                .exclusive_ref()?
                 .component_metadata()
                 .metadata
                 .clone();
-            let worker = store.as_context().data().get_public_state().worker();
-            let agent_id = store.as_context().data().parsed_agent_id();
+            let worker = store
+                .as_context_mut()
+                .exclusive_ref()?
+                .get_public_state()
+                .worker();
+            let agent_id = store.as_context_mut().exclusive_ref()?.parsed_agent_id();
             let uses_streams =
                 invocation_uses_streams(&agent_invocation, &component_metadata, agent_id.as_ref())
                     || worker
@@ -552,7 +695,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             let lowered = lower_invocation(
                 agent_invocation,
                 &component_metadata,
-                store.as_context().data().durable_ctx().owner_context(),
+                store
+                    .as_context_mut()
+                    .exclusive_ref()?
+                    .durable_ctx()
+                    .owner_context(),
                 execution_input,
             )?;
             Ok::<_, WorkerExecutorError>((worker, uses_streams, lowered))
@@ -563,7 +710,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             Err(error) => {
                 store
                     .as_context_mut()
-                    .data_mut()
+                    .exclusive()?
                     .durable_ctx_mut()
                     .clear_invocation_scope_card()
                     .await;
@@ -575,14 +722,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         if records_at_return
             && let Err(error) = store
                 .as_context_mut()
-                .data_mut()
+                .exclusive()?
                 .durable_ctx_mut()
                 .open_invocation_anchor(oplog_index, idempotency_key)
                 .await
         {
             store
                 .as_context_mut()
-                .data_mut()
+                .exclusive()?
                 .durable_ctx_mut()
                 .clear_invocation_scope_card()
                 .await;
@@ -592,7 +739,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         debug!("Replaying function {}", &full_function_name);
         debug!(
             "Replay state: {:?}",
-            store.as_context().data().durable_ctx().state.replay_state
+            store
+                .as_context_mut()
+                .exclusive_ref()?
+                .durable_ctx()
+                .state
+                .replay_state
         );
         let span = span!(
             Level::INFO,
@@ -601,19 +753,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         );
         store
             .as_context_mut()
-            .data_mut()
+            .exclusive()?
             .set_current_idempotency_key(idempotency_key)
             .await;
 
         let (local_span_ids, inherited_span_ids) = invocation_context.span_ids();
         store
             .as_context_mut()
-            .data_mut()
+            .exclusive()?
             .set_current_invocation_context(invocation_context)
             .await?;
         store
             .as_context_mut()
-            .data_mut()
+            .exclusive()?
             .durable_ctx_mut()
             .state
             .set_loop_invocation_start_index(oplog_index);
@@ -621,30 +773,30 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         // before pure guest code or logging runs, without waiting for a durable host call to
         // observe the exhausted replay cursor.
         if store
-            .as_context()
-            .data()
+            .as_context_mut()
+            .exclusive_ref()?
             .durable_ctx()
             .state
             .replay_state
             .at_replay_tail()
             && let Err(error) = store
                 .as_context_mut()
-                .data_mut()
+                .exclusive()?
                 .durable_ctx_mut()
                 .switch_to_live()
                 .await
         {
             store
                 .as_context_mut()
-                .data_mut()
+                .exclusive()?
                 .durable_ctx_mut()
                 .clear_invocation_scope_card()
                 .await;
             return Err(error);
         }
         let recorded_local_failure = store
-            .as_context()
-            .data()
+            .as_context_mut()
+            .exclusive_ref()?
             .durable_ctx()
             .state
             .replay_state
@@ -676,7 +828,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// result that was not recorded at the export's return, and decides what a failure means
     /// for the replay.
     async fn replayed_invocation_outcome(
-        store: &mut Store<Ctx>,
+        store: &mut PrimaryRuntime<Ctx>,
         mut replay: BegunReplay<Ctx>,
         invoke_result: Result<InvokeResult, WorkerExecutorError>,
         diverged: &mut bool,
@@ -685,7 +837,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         // Invocation-owned spans are closed by AgentInvocationFinished in the oplog processor;
         // removing their resident context records no transition.
         for span_id in &replay.span_ids {
-            if let Err(error) = store.as_context_mut().data_mut().remove_span(span_id) {
+            if let Err(error) = or_return!(store.as_context_mut().exclusive(), |error| {
+                ReplayedOutcome::Stop(Err(error))
+            })
+            .remove_span(span_id)
+            {
                 return ReplayedOutcome::Stop(Err(error));
             }
         }
@@ -733,7 +889,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 result: invocation_result,
                 consumed_fuel,
             }) => {
-                let component_revision = store.as_context().data().component_metadata().revision;
+                let component_revision =
+                    or_return!(store.as_context_mut().exclusive_ref(), |error| {
+                        ReplayedOutcome::Stop(Err(error))
+                    })
+                    .component_metadata()
+                    .revision;
                 let mut output = AgentInvocationOutput {
                     result: *invocation_result,
                     consumed_fuel: Some(consumed_fuel),
@@ -746,16 +907,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     background_failure: None,
                 };
                 if recorded_success != Some(true)
-                    && let Err(err) = store
-                        .as_context_mut()
-                        .data_mut()
-                        .on_agent_invocation_success(
-                            full_function_name,
-                            consumed_fuel,
-                            &mut output,
-                            ResultRecordedAt::Settlement,
-                        )
-                        .await
+                    && let Err(err) = or_return!(store.as_context_mut().exclusive(), |error| {
+                        ReplayedOutcome::Stop(Err(error))
+                    })
+                    .on_agent_invocation_success(
+                        full_function_name,
+                        consumed_fuel,
+                        &mut output,
+                        ResultRecordedAt::Settlement,
+                    )
+                    .await
                 {
                     return ReplayedOutcome::Stop(Err(err));
                 }
@@ -763,12 +924,28 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 // mode, instead of in the invocation loop, so its durable Stream Session must be
                 // finished here as well; otherwise resumed session clients never observe
                 // completion.
-                if uses_streams && store.as_context().data().durable_ctx().is_live() {
+                if uses_streams
+                    && or_return!(store.as_context_mut().exclusive_ref(), |error| {
+                        ReplayedOutcome::Stop(Err(error))
+                    })
+                    .durable_ctx()
+                    .is_live()
+                {
                     let worker = worker.clone();
-                    let attribution = store.as_context().data().durable_ctx().attribution.clone();
-                    let invocation_key = store.as_context().data().durable_ctx().invocation_key();
+                    let attribution = or_return!(store.as_context_mut().exclusive_ref(), |error| {
+                        ReplayedOutcome::Stop(Err(error))
+                    })
+                    .durable_ctx()
+                    .attribution
+                    .clone();
+                    let invocation_key =
+                        or_return!(store.as_context_mut().exclusive_ref(), |error| {
+                            ReplayedOutcome::Stop(Err(error))
+                        })
+                        .durable_ctx()
+                        .invocation_key();
                     let result = store
-                        .run_concurrent(async move |_accessor| {
+                        .run_protocol(async move {
                             attribution
                                 .scoped(
                                     Some(invocation_key),
@@ -785,7 +962,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         return ReplayedOutcome::Stop(Err(error));
                     }
                 }
-                if store.as_context().data().durable_ctx().is_live() {
+                if or_return!(store.as_context_mut().exclusive_ref(), |error| {
+                    ReplayedOutcome::Stop(Err(error))
+                })
+                .durable_ctx()
+                .is_live()
+                {
                     worker.reset_infrastructure_recovery_backoff();
                 }
                 ReplayedOutcome::Next
@@ -794,7 +976,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 if let Err(
                     crate::worker::MethodFailureSettlementError::Invocation(error)
                     | crate::worker::MethodFailureSettlementError::Recovery(error),
-                ) = Self::on_agent_method_failure(
+                ) = Self::on_primary_method_failure(
                     store,
                     full_function_name,
                     error,
@@ -834,7 +1016,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Decides what the failure of the replayed invocation `replay` with `invoke_result` means
     /// for the replay: the retry decision of the start, or the error it fails with.
     async fn replayed_invocation_failure(
-        store: &mut Store<Ctx>,
+        store: &mut PrimaryRuntime<Ctx>,
         replay: &BegunReplay<Ctx>,
         invoke_result: Result<InvokeResult, WorkerExecutorError>,
         diverged: &mut bool,
@@ -853,13 +1035,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             return Err(error);
         }
         let owner_failure = store
-            .as_context()
-            .data()
+            .as_context_mut()
+            .exclusive_ref()?
             .durable_ctx()
             .selected_tool_owner_failure();
         if let Some(error) = selected_recovery_error(
             owner_failure.as_ref(),
-            store.as_context().data().agent_mode(),
+            store.as_context_mut().exclusive_ref()?.agent_mode(),
             &invoke_result,
         ) {
             return Err(error.clone());
@@ -882,7 +1064,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 // A rejected periodic snapshot is reported with its own index, so only a
                 // divergence that ends the replay names the snapshot that the replay started
                 // from.
-                let error = if snapshot_divergence && Self::rejects_diverged_record(store, &error) {
+                let error = if snapshot_divergence
+                    && Self::primary_rejects_diverged_record(store, &error)
+                {
                     error
                 } else {
                     Self::with_replay_start(store, error)
@@ -890,7 +1074,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 Some(TrapType::from_worker_executor_error::<Ctx>(
                     error,
                     OplogIndex::INITIAL,
-                    store.as_context().data().agent_mode(),
+                    store.as_context_mut().exclusive_ref()?.agent_mode(),
                 ))
             }
         };
@@ -903,12 +1087,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             // usable periodic record or from its authoritative baseline.
             Some(TrapType::Error { error, .. })
                 if snapshot_divergence
-                    && Self::rejects_diverged_record(
+                    && Self::primary_rejects_diverged_record(
                         store,
                         &WorkerExecutorError::runtime(error.message()),
                     ) =>
             {
-                Some(Self::abandon_diverged_automatic_snapshot(
+                Some(Self::abandon_primary_snapshot(
                     store,
                     &error.message(),
                     true,
@@ -916,16 +1100,20 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             }
             Some(trap_type)
                 if store
-                    .as_context()
-                    .data()
+                    .as_context_mut()
+                    .exclusive_ref()?
                     .durable_ctx()
                     .state
                     .snapshot_replay_purpose
                     != SnapshotReplayPurpose::None
-                    && !store.as_context().data().durable_ctx().is_live()
                     && !store
-                        .as_context()
-                        .data()
+                        .as_context_mut()
+                        .exclusive_ref()?
+                        .durable_ctx()
+                        .is_live()
+                    && !store
+                        .as_context_mut()
+                        .exclusive_ref()?
                         .durable_ctx()
                         .state
                         .authoritative_replay_failure
@@ -950,17 +1138,18 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         ..
                     } => {
                         *provenance = Some(failed);
-                        return Err(divergence_error.unwrap_or_else(|| {
-                            WorkerExecutorError::InvocationFailed {
+                        return Err(match divergence_error {
+                            Some(divergence) => divergence,
+                            None => WorkerExecutorError::InvocationFailed {
                                 error,
                                 stderr: store
-                                    .as_context()
-                                    .data()
+                                    .as_context_mut()
+                                    .exclusive_ref()?
                                     .get_public_state()
                                     .event_service()
                                     .get_last_invocation_errors(),
-                            }
-                        }));
+                            },
+                        });
                     }
                     TrapType::Interrupt(kind) => {
                         // `on_invocation_failure` is skipped on this path, so a lost shard is
@@ -981,7 +1170,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 let streaming_session = uses_streams.then_some((idempotency_key, details));
                 let decision = match store
                     .as_context_mut()
-                    .data_mut()
+                    .exclusive()?
                     .on_invocation_failure(full_function_name, &trap_type, streaming_session)
                     .await
                 {
@@ -1011,8 +1200,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                         } => {
                             *provenance = Some(failed);
                             let stderr = store
-                                .as_context()
-                                .data()
+                                .as_context_mut()
+                                .exclusive_ref()?
                                 .get_public_state()
                                 .event_service()
                                 .get_last_invocation_errors();
@@ -1038,8 +1227,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// replay of an update keeps no start, because the new code, not a snapshot load, decides its
     /// divergence. A divergence without an oplog index is not a position of the replay and keeps
     /// no start.
-    fn with_replay_start(store: &Store<Ctx>, error: WorkerExecutorError) -> WorkerExecutorError {
-        let state = &store.data().durable_ctx().state;
+    fn with_replay_start(
+        store: &mut PrimaryRuntime<Ctx>,
+        error: WorkerExecutorError,
+    ) -> WorkerExecutorError {
+        let Ok(ctx) = store.exclusive_ref() else {
+            return error;
+        };
+        let state = &ctx.durable_ctx().state;
         let mut divergence = match error {
             WorkerExecutorError::UnexpectedOplogEntry { divergence }
                 if divergence.oplog_index != OplogIndex::NONE
@@ -1054,8 +1249,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             error => return error,
         };
         if divergence.replay_start.is_none() {
-            let mut rejected: Vec<OplogIndex> = store
-                .data()
+            let mut rejected: Vec<OplogIndex> = ctx
                 .get_public_state()
                 .worker()
                 .read_exclusions(
@@ -1146,18 +1340,19 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
 
     async fn prepare_instance(
         agent_id: &AgentId,
-        instance: &Instance,
-        store: &mut Store<Ctx>,
+        store: &mut PrimaryRuntime<Ctx>,
     ) -> Result<PreparedInstance, WorkerExecutorError> {
         debug!("Starting prepare_instance");
         let start = Instant::now();
-        store.as_context_mut().data_mut().set_running();
+        store.as_context_mut().exclusive()?.set_running();
 
-        let prepare_result = if store.as_context().data().agent_mode() == AgentMode::Ephemeral {
+        let prepare_result = if store.as_context_mut().exclusive_ref()?.agent_mode()
+            == AgentMode::Ephemeral
+        {
             // Ephemeral workers cannot be recovered
 
             // Only typed agent owners have an initialize call to replay.
-            let replay_decision = Self::replay(store, instance, false)
+            let replay_decision = Self::replay(store, false)
                 .await
                 .map_err(|failure| failure.error);
             record_resume_worker(start.elapsed());
@@ -1166,7 +1361,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                 // Moving to the end of the oplog
                 store
                     .as_context_mut()
-                    .data_mut()
+                    .exclusive()?
                     .durable_ctx_mut()
                     .switch_to_live()
                     .await?;
@@ -1176,7 +1371,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
         } else {
             let pending_update = store
                 .as_context_mut()
-                .data_mut()
+                .exclusive()?
                 .durable_ctx_mut()
                 .state
                 .pending_update
@@ -1184,17 +1379,27 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                 .await
                 .clone();
 
+            if matches!(store, PrimaryRuntime::Host(_)) && pending_update.is_some() {
+                return Err(WorkerExecutorError::runtime(
+                    "native primary cannot prepare a component update",
+                ));
+            }
             match pending_update {
                 Some(hydrated) => match &hydrated.description {
                     UpdateDescription::SnapshotBased { .. } => {
                         // If a snapshot based update is pending, no replay should be necessary
-                        if !store.as_context().data().durable_ctx().is_live() {
+                        if !store
+                            .as_context_mut()
+                            .exclusive_ref()?
+                            .durable_ctx()
+                            .is_live()
+                        {
                             return Err(WorkerExecutorError::runtime(
                                 "snapshot-based pending update expected replay state to already be live",
                             ));
                         }
 
-                        Self::finalize_pending_snapshot_update(instance, store)
+                        Self::finalize_primary_snapshot_update(store)
                             .await
                             .map(PreparedInstance::from_decision)
                     }
@@ -1205,13 +1410,13 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                             UpdateDescription::SnapshotAssistedAutomatic { .. }
                         );
                         let attempt = async {
-                            match Self::try_load_snapshot(store, instance).await {
+                            match Self::try_load_primary_snapshot(store).await {
                                 SnapshotRecoveryResult::Success => {}
                                 SnapshotRecoveryResult::NotAttempted if !assisted => {}
                                 failure => return Err(AttemptFailure::Load(failure)),
                             }
                             // An automatic update succeeds at the end of the replay.
-                            let result = Self::replay(store, instance, assisted)
+                            let result = Self::replay(store, assisted)
                                 .await
                                 .map_err(AttemptFailure::Replay)?;
                             record_resume_worker(start.elapsed());
@@ -1228,7 +1433,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                                 // outcome of its own failure, and its error ends the start.
                                 let pending = store
                                     .as_context_mut()
-                                    .data_mut()
+                                    .exclusive()?
                                     .durable_ctx_mut()
                                     .state
                                     .pending_update
@@ -1261,12 +1466,12 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                                                 },
                                             };
                                             store
-                                                .as_context()
-                                                .data()
+                                                .as_context_mut()
+                                                .exclusive_ref()?
                                                 .durable_ctx()
                                                 .start_action(Some(&pending.reference), raw)
                                         };
-                                        Self::perform_start_action(store, action)
+                                        Self::perform_primary_start_action(store, action)
                                             .await
                                             .map(PreparedInstance::from_decision)
                                     }
@@ -1276,9 +1481,9 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                         }
                     }
                 },
-                None => match Self::try_load_snapshot(store, instance).await {
+                None => match Self::try_load_primary_snapshot(store).await {
                     SnapshotRecoveryResult::Success | SnapshotRecoveryResult::NotAttempted => {
-                        let result = Self::replay(store, instance, false)
+                        let result = Self::replay(store, false)
                             .await
                             .map_err(|failure| failure.error);
                         record_resume_worker(start.elapsed());
@@ -1286,28 +1491,39 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                     }
                     failure => {
                         let action = store
-                            .as_context()
-                            .data()
+                            .as_context_mut()
+                            .exclusive_ref()?
                             .durable_ctx()
                             .start_action(None, start_outcome::RawStartError::Load(&failure));
-                        Self::perform_start_action(store, action)
+                        Self::perform_primary_start_action(store, action)
                             .await
                             .map(PreparedInstance::from_decision)
                     }
                 },
             }
         };
+        if !store.is_exclusive()
+            && (store.deferred_failure_mut().is_none()
+                || !matches!(
+                    &prepare_result,
+                    Ok(PreparedInstance::Retry(RetryDecision::None))
+                ))
+        {
+            return Err(WorkerExecutorError::runtime(
+                "shared primary must abort preparation for invocation settlement",
+            ));
+        }
         match prepare_result {
             Ok(PreparedInstance::Ready(recovered)) => {
                 store
-                    .as_context()
-                    .data()
+                    .as_context_mut()
+                    .exclusive_ref()?
                     .get_public_state()
                     .worker()
                     .settle_exclusions_after_prepare()
                     .await?;
                 if recovered.is_empty() {
-                    store.as_context_mut().data_mut().set_suspended();
+                    store.as_context_mut().exclusive()?.set_suspended();
                 }
                 Ok(PreparedInstance::Ready(recovered))
             }

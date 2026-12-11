@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The typed error of an invocation that the executor or the worker service rejected or failed.
+//! The typed error of an invocation session that the executor or the worker service rejected,
+//! that finished with a failure, or whose attachment the executor aborted.
 
 use golem_api_grpc::proto::golem::worker::{
     InvocationFailure, InvocationRejected, InvocationRejectionReason,
@@ -21,8 +22,14 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::fmt::{Display, Formatter};
 
 /// The error of an invocation session that the executor or the worker service rejected before
-/// acceptance, or that finished with a failure. The DSL returns it inside an [`anyhow::Error`];
-/// read it with [`InvocationErrorExt`] or check it with [`crate::assert_worker_error!`].
+/// acceptance, that finished with a failure, or whose attachment the executor aborted. A failure
+/// is the outcome of the invocation. A rejection is the answer the session gave to the request
+/// that got it, before any acceptance: the caller holds no invocation from it. It does not prove
+/// that nothing was admitted, because the executor can already have started work, for example
+/// for an external streaming start. A rejected resume refuses only that attach. An abort ends
+/// this attachment and says nothing about whether the invocation completes. The DSL returns it
+/// inside an [`anyhow::Error`]; read it with [`InvocationErrorExt`] or check it with
+/// [`crate::assert_worker_error!`].
 #[derive(Debug)]
 pub enum InvocationError {
     Rejected {
@@ -33,6 +40,16 @@ pub enum InvocationError {
     Failed {
         failure: InvocationFailure,
         /// The worker error of the failure, when the session sent one that converts.
+        worker_error: Option<WorkerExecutorError>,
+    },
+    /// The executor ended the attachment with a status instead of a completion, as when it lost
+    /// the agent's shard. This is the loss of the attachment, not the invocation's outcome: the
+    /// invocation may still complete, and a resume reads its outcome. The status keeps the
+    /// worker error in its details.
+    Aborted {
+        code: tonic::Code,
+        message: String,
+        /// The worker error in the status details, when they hold one that converts.
         worker_error: Option<WorkerExecutorError>,
     },
 }
@@ -60,11 +77,19 @@ impl InvocationError {
         }
     }
 
+    pub fn aborted(status: &tonic::Status) -> Self {
+        Self::Aborted {
+            code: status.code(),
+            message: status.message().to_string(),
+            worker_error: WorkerExecutorError::from_status_details(status),
+        }
+    }
+
     pub fn worker_error(&self) -> Option<&WorkerExecutorError> {
         match self {
-            Self::Rejected { worker_error, .. } | Self::Failed { worker_error, .. } => {
-                worker_error.as_ref()
-            }
+            Self::Rejected { worker_error, .. }
+            | Self::Failed { worker_error, .. }
+            | Self::Aborted { worker_error, .. } => worker_error.as_ref(),
         }
     }
 
@@ -74,7 +99,7 @@ impl InvocationError {
             Self::Rejected { rejected, .. } => {
                 InvocationRejectionReason::try_from(rejected.reason).ok()
             }
-            Self::Failed { .. } => None,
+            Self::Failed { .. } | Self::Aborted { .. } => None,
         }
     }
 }
@@ -101,6 +126,14 @@ impl Display for InvocationError {
                 }
             }
             Self::Failed { failure, .. } => write!(f, "Agent invocation failed: {failure:?}"),
+            Self::Aborted {
+                code,
+                message,
+                worker_error,
+            } => write!(
+                f,
+                "Agent invocation session aborted ({code:?}): {message} ({worker_error:?})"
+            ),
         }
     }
 }

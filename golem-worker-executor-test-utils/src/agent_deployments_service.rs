@@ -25,6 +25,7 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::mcp_import::McpImportSource;
 use golem_common::model::retry_policy::NamedRetryPolicy;
 use golem_common::model::tool::{ToolBindingOwner, ToolDeploymentState, ToolName};
+use golem_common::model::type_id::TypeId;
 use golem_common::schema::tool::DiscoveredTool;
 use golem_service_base::clients::registry::RegistryServiceError;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -132,6 +133,7 @@ struct TestToolDeployment {
 
 #[derive(Default)]
 pub struct TestEnvironmentStateService {
+    retry_policies: RwLock<Vec<NamedRetryPolicy>>,
     environment_owners: RwLock<HashMap<EnvironmentId, EnvironmentOwnerPattern>>,
     environment_owner_calls: AtomicUsize,
     environment_owner_failures: AtomicUsize,
@@ -150,6 +152,7 @@ pub struct TestEnvironmentStateService {
     tool_deployment_revisions:
         RwLock<HashMap<(EnvironmentId, DeploymentRevision), Arc<ToolDeploymentState>>>,
     tool_deployment_revision_lookups: RwLock<Vec<(EnvironmentId, DeploymentRevision)>>,
+    tool_type_ids: RwLock<HashMap<(EnvironmentId, ToolName), TypeId>>,
     mcp_observations: RwLock<
         Vec<(
             McpImportSource,
@@ -170,6 +173,10 @@ pub struct TestEnvironmentStateService {
 }
 
 impl TestEnvironmentStateService {
+    pub fn set_retry_policies(&self, policies: Vec<NamedRetryPolicy>) {
+        *self.retry_policies.write().unwrap() = policies;
+    }
+
     pub fn set_environment_owner(&self, id: EnvironmentId, owner: EnvironmentOwnerPattern) {
         self.environment_owners.write().unwrap().insert(id, owner);
     }
@@ -326,6 +333,13 @@ impl TestEnvironmentStateService {
         } else {
             observations.push((source, observation));
         }
+    }
+
+    pub fn set_tool_type_id(&self, environment: EnvironmentId, name: ToolName, type_id: TypeId) {
+        self.tool_type_ids
+            .write()
+            .unwrap()
+            .insert((environment, name), type_id);
     }
 
     pub fn clear_mcp_observations(&self) {
@@ -489,7 +503,7 @@ impl EnvironmentStateService for TestEnvironmentStateService {
         &self,
         _environment_id: EnvironmentId,
     ) -> Result<Vec<NamedRetryPolicy>, WorkerExecutorError> {
-        Ok(Vec::new())
+        Ok(self.retry_policies.read().unwrap().clone())
     }
 
     async fn get_live_tool_deployment_state(
@@ -561,6 +575,19 @@ impl EnvironmentStateService for TestEnvironmentStateService {
                     "no test MCP observation configured for {source:?}"
                 )))
             })
+    }
+
+    async fn resolve_tool_type_id(
+        &self,
+        environment: EnvironmentId,
+        name: &ToolName,
+    ) -> Result<Option<TypeId>, ToolDiscoveryError> {
+        Ok(self
+            .tool_type_ids
+            .read()
+            .unwrap()
+            .get(&(environment, name.clone()))
+            .copied())
     }
 
     async fn get_tool_activation(

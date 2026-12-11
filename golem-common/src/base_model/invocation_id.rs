@@ -293,6 +293,32 @@ impl Display for InvocationOwner {
 pub struct StandaloneToolInvocation;
 
 impl StandaloneToolInvocation {
+    /// The unique invocation seed is independent of the retained tool type ID.
+    pub fn for_request(
+        environment_id: EnvironmentId,
+        tool_name: &ToolName,
+        command_path: &[String],
+        request_key: &InvocationRequestKey,
+    ) -> InvocationId {
+        match request_key {
+            InvocationRequestKey::External { scope, key } => Self::unique_part(
+                environment_id,
+                tool_name,
+                Some(scope.clone()),
+                &command_path.join(" "),
+                Some(key),
+            ),
+            InvocationRequestKey::Unkeyed(uuid) => InvocationId(*uuid),
+            InvocationRequestKey::Internal(_) | InvocationRequestKey::RouteSession { .. } => {
+                let operation = golem_schema::schema::tool::tool_operation(tool_name, command_path);
+                InvocationId(Uuid::new_v5(
+                    &environment_id.0,
+                    request_key.owner_key(&operation).value.as_bytes(),
+                ))
+            }
+        }
+    }
+
     /// Keyed requests are scoped to the environment, tool, authenticated caller and
     /// command path. Without both a key and a caller scope, allocate a fresh UUID.
     /// Fields have u64 big-endian byte lengths; the environment is a raw UUID, the

@@ -882,11 +882,7 @@ fn raw_create_conversions_flatten_parameters_without_swapping_fields() {
         ("second".to_string(), "2".to_string()),
         ("first".to_string(), "1".to_string()),
     ];
-    for owner_kind in [
-        OwnerKind::ComponentAgent,
-        OwnerKind::EphemeralExternalTool,
-        OwnerKind::OplogProcessor,
-    ] {
+    for owner_kind in [OwnerKind::ComponentAgent, OwnerKind::OplogProcessor] {
         let never_live = owner_kind == OwnerKind::ComponentAgent;
         let entry = OplogEntry::Create {
             timestamp: Timestamp::from(1_700_000_123_456),
@@ -936,10 +932,6 @@ fn raw_create_conversions_flatten_parameters_without_swapping_fields() {
         assert!(matches!(
             (owner_kind, encoded.owner_kind),
             (OwnerKind::ComponentAgent, oplog::OwnerKind::ComponentAgent)
-                | (
-                    OwnerKind::EphemeralExternalTool,
-                    oplog::OwnerKind::EphemeralExternalTool
-                )
                 | (OwnerKind::OplogProcessor, oplog::OwnerKind::OplogProcessor)
         ));
         assert!(matches!(encoded.agent_mode, oplog::AgentMode::Ephemeral));

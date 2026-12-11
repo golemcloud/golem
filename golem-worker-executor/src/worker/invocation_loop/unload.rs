@@ -303,17 +303,20 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
 
 impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
     /// Suspends the worker after the invocation loop exited
-    pub(super) async fn suspend_worker(&self, store: &Mutex<PrimaryStore<Ctx>>) {
+    pub async fn suspend_worker(&self, store: &Mutex<PrimaryRuntime<Ctx>>) {
         async {
             // Marking the worker as suspended
-            store.lock().await.data().set_suspended();
+            store.lock().await.with_data(|ctx| ctx.set_suspended());
             if self.parent.state_actor.lifecycle_is_closed() {
                 return;
             }
 
             // Making sure all pending commits are flushed
             // Make sure all pending commits are done
-            let worker = store.lock().await.data().get_public_state().worker();
+            let worker = store
+                .lock()
+                .await
+                .with_data(|ctx| ctx.get_public_state().worker());
             // A failed commit is a refused one, and gives the agent up.
             let _ = worker
                 .commit_oplog_and_update_state(CommitLevel::Always)

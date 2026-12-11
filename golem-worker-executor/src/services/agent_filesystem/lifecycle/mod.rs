@@ -78,6 +78,7 @@ use effects::classified_error;
 #[cfg(test)]
 use effects::classify_failure;
 use effects::classify_query_error;
+use effects::classify_startup_error;
 use effects::decide_effect;
 use effects::decide_generation_effect;
 use effects::decide_resize_effect;
@@ -552,6 +553,8 @@ pub(crate) enum AccessError {
     WrongGeneration,
     ReadOnly,
     NotPermitted,
+    /// A file operation on a descriptor of a directory.
+    NotAFile,
 }
 
 impl Display for AccessError {
@@ -564,6 +567,7 @@ impl Display for AccessError {
             }
             Self::ReadOnly => formatter.write_str("filesystem directory lacks mutation capability"),
             Self::NotPermitted => formatter.write_str("filesystem target is read-only"),
+            Self::NotAFile => formatter.write_str("filesystem descriptor is not a file"),
         }
     }
 }
@@ -730,6 +734,7 @@ static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 struct RegistryState {
     admission: Admission,
+    resident: bool,
     /// Outstanding leases, including replay calls and internal cleanup. Sealing or invalidating
     /// admission does not release them; they must drain before the generation is deleted.
     calls: usize,

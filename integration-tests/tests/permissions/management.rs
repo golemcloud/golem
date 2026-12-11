@@ -44,6 +44,7 @@
 
 use golem_cli::command_table::{COMMAND_TABLE, CommandClass, Marked, Mode, Selector, Target};
 use golem_common::model::authority::{CatalogOperation, ResourceKind};
+use golem_service_base::model::auth::audit::audited_when_allowed;
 use std::collections::BTreeSet;
 use test_r::test;
 
@@ -258,7 +259,7 @@ const CASES: &[Case] = &[
     case(
         &["agent", "create"],
         "create",
-        ManagementControl,
+        InvocationGrant,
         "create-agent @new-agent",
         &[(
             grant("agent", "create", On::TargetType, ""),
@@ -270,7 +271,7 @@ const CASES: &[Case] = &[
     case(
         &["agent", "upsert"],
         "upsert",
-        ManagementControl,
+        InvocationGrant,
         "upsert-agent @agent",
         &[(
             grant("agent", "invoke", On::Target, "add"),
@@ -652,6 +653,40 @@ fn grant_owner(target: Target, class: &str) -> On {
         Target::NewAgent | Target::Environment => On::TargetType,
         Target::Invocation(_) => On::TargetInvocations,
     }
+}
+
+/// The command table classes each mode as the audit records it: the
+/// operation of a management read or control is audited when it is allowed,
+/// and the operation of an invocation or a hosted exec is audited only when it
+/// is denied (`audited_when_allowed`).
+#[test]
+fn management_command_classes_match_the_audit_policy() {
+    let problems = COMMAND_TABLE
+        .iter()
+        .flat_map(|row| row.modes.iter().map(move |mode| (row, mode)))
+        .filter(|(_, mode)| {
+            let management = matches!(
+                mode.class,
+                CommandClass::ManagementRead | CommandClass::ManagementControl
+            );
+            management != audited_when_allowed(mode.operation)
+        })
+        .map(|(row, mode)| {
+            format!(
+                "`{}` mode `{}` is {:?}, but an allowed `{}` is {}",
+                row.path.join(" "),
+                mode.name,
+                mode.class,
+                mode.operation,
+                if audited_when_allowed(mode.operation) {
+                    "audited"
+                } else {
+                    "not audited"
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 /// Every mode of the command table has one case that classifies it as the

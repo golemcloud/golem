@@ -619,6 +619,47 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         }
     }
 
+    /// Runs a host-internal call through the shared context protocol without guest delivery.
+    pub async fn invoke_context_with_options<T, D, Ctx, A>(
+        store: &impl DurableAccess<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        request: Pair::Req,
+        function_type: DurableFunctionType,
+        options: AccessClaimOptions,
+        live_action: A,
+    ) -> anyhow::Result<Pair::Resp>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+        A: AsyncFnOnce() -> anyhow::Result<Pair::Resp>,
+    {
+        let call = Self::start_context_with_options(
+            store,
+            get_ctx,
+            function_type,
+            options,
+            async move |_| Ok(request),
+        )
+        .await?;
+        let mut context = AccessorContext::new(store, get_ctx);
+        let mut call = if call.is_live() {
+            call
+        } else {
+            match call.replay_context(&mut context).await? {
+                CallReplayOutcome::Replayed(response) => return Ok(response),
+                CallReplayOutcome::Incomplete(call) => call,
+            }
+        };
+        let response = match live_action().await {
+            Ok(response) => response,
+            Err(error) => return Err(call.trap(error)),
+        };
+        call.complete(&mut context, response)
+            .await
+            .map_err(|error| error.into_marked_anyhow())
+    }
+
     /// [`Self::invoke_access`] for a call that the host can deny before it runs. A new call
     /// authorizes `targets` after its claim resolves and before its immutable `Start`.
     /// A live denied call records the denial in its

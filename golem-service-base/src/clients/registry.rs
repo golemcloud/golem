@@ -18,6 +18,7 @@ use crate::mcp::CompiledMcp;
 use crate::model::agent_secret::AgentSecret;
 use crate::model::auth::AuthCtx;
 use crate::model::auth::audit::{AuditRecord, AuditSink, AuditSinkError};
+use crate::model::auth::tool_invocation::{ImportedToolInvocation, ToolTypeIdAllocation};
 use crate::model::component::Component;
 use crate::model::environment::EnvironmentState;
 use crate::model::mcp_import::McpImportObservation;
@@ -391,6 +392,17 @@ pub trait RegistryService: Send + Sync {
     ) -> Result<Option<TypeId>, RegistryServiceError> {
         Err(RegistryServiceError::internal_client_error(
             "resolve_tool_type_id is not supported by this registry service",
+        ))
+    }
+
+    /// Allocates only the selected fresh command after its exact-owner admission check.
+    async fn allocate_imported_tool_type_id(
+        &self,
+        _invocation: &ImportedToolInvocation,
+        _auth: &AuthCtx,
+    ) -> Result<ToolTypeIdAllocation, RegistryServiceError> {
+        Err(RegistryServiceError::internal_client_error(
+            "allocate_imported_tool_type_id is not supported by this registry service",
         ))
     }
 
@@ -1608,6 +1620,44 @@ impl RegistryService for GrpcRegistryService {
                 .map(|id| TypeId::try_from(id).map_err(RegistryServiceError::internal_client_error))
                 .transpose(),
             Some(resolve_tool_type_id_response::Result::Error(error)) => Err(error.into()),
+        }
+    }
+
+    async fn allocate_imported_tool_type_id(
+        &self,
+        invocation: &ImportedToolInvocation,
+        auth: &AuthCtx,
+    ) -> Result<ToolTypeIdAllocation, RegistryServiceError> {
+        use golem_api_grpc::proto::golem::registry::v1::{
+            AllocateImportedToolTypeIdRequest,
+            allocate_imported_tool_type_id_response::Result as Allocation,
+        };
+        let request = AllocateImportedToolTypeIdRequest {
+            environment_id: Some(invocation.environment_id.into()),
+            component_id: Some(invocation.component_id.into()),
+            component_revision: invocation.component_revision.into(),
+            tool_name: invocation.tool_name.to_string(),
+            command_path: invocation.command_path.clone(),
+            unique: Some(invocation.unique.0.into()),
+            method_name: invocation.method_name.clone(),
+            auth_ctx: Some(auth.clone().into()),
+        };
+        let response = self
+            .client
+            .call("allocate_imported_tool_type_id", move |client| {
+                Box::pin(client.allocate_imported_tool_type_id(request.clone()))
+            })
+            .await?
+            .into_inner();
+        match response.result {
+            Some(Allocation::AllowedTypeId(id)) => Ok(ToolTypeIdAllocation::Allowed(
+                TypeId::try_from(id).map_err(RegistryServiceError::internal_client_error)?,
+            )),
+            Some(Allocation::DeniedTypeId(id)) => Ok(ToolTypeIdAllocation::Denied(
+                TypeId::try_from(id).map_err(RegistryServiceError::internal_client_error)?,
+            )),
+            Some(Allocation::Error(error)) => Err(error.into()),
+            None => Err(RegistryServiceError::empty_response()),
         }
     }
 
