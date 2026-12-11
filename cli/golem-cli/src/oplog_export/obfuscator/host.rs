@@ -25,13 +25,17 @@ use super::value::{
 use crate::oplog_export::model::{HostPayloadDirection, ReportField, ReportNode, TupleNode};
 use golem_common::model::AgentFingerprint;
 use golem_common::model::oplog::host_functions::{self, HostFunctionName};
+use golem_common::model::oplog::payload::public_egress::{
+    PublicDurableStreamAppend, PublicDurableStreamRead, PublicP3HttpClientSend,
+    PublicWebsocketConnect,
+};
 use golem_common::model::oplog::payload::types::PublicRpcResponse;
 use golem_common::model::oplog::{
     HostPayloadPair, HostRequestGolemAgentGetConfigValue, HostRequestGolemApiForkAgent,
     HostRequestGolemRpcBindSelf, HostRequestGolemRpcInvoke, HostRequestGolemRpcScheduledInvocation,
     HostRequestRandomBytes, HostResponseGolemAgentAgentType, HostResponseGolemAgentAgentTypes,
     HostResponseGolemApiPromiseId, HostResponseGolemRpcCreate, HostResponseGolemRpcCreated,
-    HostResponseGolemRpcPrepareInvocation,
+    HostResponseGolemRpcPrepareInvocation, HostResponseGolemRpcResolvedAgentType,
 };
 use golem_common::schema::{
     FromSchema, IntoSchema, SchemaGraph, SchemaType, SchemaValue, TypeId, TypedSchemaValue,
@@ -80,6 +84,16 @@ where
         })
         .flatten();
     Some(PairGraphs { request, response })
+}
+
+fn projected_request<P: HostPayloadPair, R: IntoSchema>() -> Option<PairGraphs>
+where
+    P::Req: IntoSchema,
+    P::Resp: IntoSchema,
+{
+    let mut graphs = pair::<P>(Bare::Request)?;
+    graphs.request = try_into_schema_graph::<R>().ok();
+    Some(graphs)
 }
 
 /// One arm per host function, with no `_` arm, so a new host function compiles only with an
@@ -312,12 +326,14 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemAgentDurableStreamWriterNew => {
             pair::<host_functions::GolemAgentDurableStreamWriterNew>(Bare::Neither)
         }
-        HostFunctionName::GolemAgentDurableStreamReaderRead => {
-            pair::<host_functions::GolemAgentDurableStreamReaderRead>(Bare::Neither)
-        }
-        HostFunctionName::GolemAgentDurableStreamWriterAppend => {
-            pair::<host_functions::GolemAgentDurableStreamWriterAppend>(Bare::Neither)
-        }
+        HostFunctionName::GolemAgentDurableStreamReaderRead => projected_request::<
+            host_functions::GolemAgentDurableStreamReaderRead,
+            PublicDurableStreamRead,
+        >(),
+        HostFunctionName::GolemAgentDurableStreamWriterAppend => projected_request::<
+            host_functions::GolemAgentDurableStreamWriterAppend,
+            PublicDurableStreamAppend,
+        >(),
         HostFunctionName::GolemApiCreatePromise => {
             pair::<host_functions::GolemApiCreatePromise>(Bare::Neither)
         }
@@ -350,7 +366,7 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         }
         HostFunctionName::GolemApiFork => pair::<host_functions::GolemApiFork>(Bare::Neither),
         HostFunctionName::WebsocketClientConnect => {
-            pair::<host_functions::WebsocketClientConnect>(Bare::Neither)
+            projected_request::<host_functions::WebsocketClientConnect, PublicWebsocketConnect>()
         }
         HostFunctionName::WebsocketClientSend => {
             pair::<host_functions::WebsocketClientSend>(Bare::Neither)
@@ -387,6 +403,9 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         }
         HostFunctionName::GolemRpcWasmRpcUpsert => {
             pair::<host_functions::GolemRpcWasmRpcUpsert>(Bare::Neither)
+        }
+        HostFunctionName::GolemRpcResolveAgentType => {
+            pair::<host_functions::GolemRpcResolveAgentType>(Bare::Neither)
         }
         HostFunctionName::GolemRpcWasmRpcGetById => {
             pair::<host_functions::GolemRpcWasmRpcGetById>(Bare::Neither)
@@ -488,7 +507,7 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
             pair::<host_functions::P3SocketsTypesUdpSocketReceive>(Bare::Neither)
         }
         HostFunctionName::P3HttpClientSend => {
-            pair::<host_functions::P3HttpClientSend>(Bare::Neither)
+            projected_request::<host_functions::P3HttpClientSend, PublicP3HttpClientSend>()
         }
         HostFunctionName::P3HttpClientConsumeBody => {
             pair::<host_functions::P3HttpClientConsumeBody>(Bare::Neither)
@@ -759,6 +778,37 @@ fn trusted_graph(function: &str, direction: Direction) -> Option<SchemaGraph> {
     }
 }
 
+#[cfg(test)]
+#[test_r::test]
+fn egress_request_trust_requires_the_projected_graph() {
+    fn check<P: HostPayloadPair, R: IntoSchema>(function: HostFunctionName)
+    where
+        P::Req: IntoSchema,
+        P::Resp: IntoSchema,
+    {
+        let function = function.to_string();
+        let request_graph = trusted_graph(&function, Direction::Request).unwrap();
+        assert_eq!(request_graph, try_into_schema_graph::<R>().unwrap());
+        assert_ne!(request_graph, try_into_schema_graph::<P::Req>().unwrap());
+        assert_eq!(
+            trusted_graph(&function, Direction::Response).unwrap(),
+            try_into_schema_graph::<P::Resp>().unwrap()
+        );
+    }
+    check::<host_functions::P3HttpClientSend, PublicP3HttpClientSend>(
+        HostFunctionName::P3HttpClientSend,
+    );
+    check::<host_functions::WebsocketClientConnect, PublicWebsocketConnect>(
+        HostFunctionName::WebsocketClientConnect,
+    );
+    check::<host_functions::GolemAgentDurableStreamReaderRead, PublicDurableStreamRead>(
+        HostFunctionName::GolemAgentDurableStreamReaderRead,
+    );
+    check::<host_functions::GolemAgentDurableStreamWriterAppend, PublicDurableStreamAppend>(
+        HostFunctionName::GolemAgentDurableStreamWriterAppend,
+    );
+}
+
 /// Root type IDs of the payloads that have their own rule nodes.
 struct RuleIds {
     rpc_invoke: TypeId,
@@ -769,6 +819,7 @@ struct RuleIds {
     invoke_and_await: TypeId,
     agent_types: TypeId,
     agent_type: TypeId,
+    rpc_resolved_agent_type: TypeId,
     created_promise: TypeId,
     rpc_bind_self: TypeId,
     rpc_create: TypeId,
@@ -785,6 +836,7 @@ static RULE_IDS: LazyLock<RuleIds> = LazyLock::new(|| RuleIds {
     invoke_and_await: <PublicRpcResponse as IntoSchema>::type_id(),
     agent_types: <HostResponseGolemAgentAgentTypes as IntoSchema>::type_id(),
     agent_type: <HostResponseGolemAgentAgentType as IntoSchema>::type_id(),
+    rpc_resolved_agent_type: <HostResponseGolemRpcResolvedAgentType as IntoSchema>::type_id(),
     created_promise: <HostResponseGolemApiPromiseId as IntoSchema>::type_id(),
     rpc_bind_self: <HostRequestGolemRpcBindSelf as IntoSchema>::type_id(),
     rpc_create: <HostResponseGolemRpcCreate as IntoSchema>::type_id(),
@@ -870,7 +922,11 @@ impl Walker<'_, '_> {
                     self.kept_result(graph, body, value, |walker, _, _, ok| {
                         walker.rpc_value("response.result.ok", ok)
                     })
-                } else if (is(&ids.agent_types) || is(&ids.agent_type)) && name == "result" {
+                } else if (is(&ids.agent_types)
+                    || is(&ids.agent_type)
+                    || is(&ids.rpc_resolved_agent_type))
+                    && name == "result"
+                {
                     self.kept_result(graph, body, value, |walker, graph, ty, ok| {
                         walker.kept_container(graph, ty, ok)
                     })

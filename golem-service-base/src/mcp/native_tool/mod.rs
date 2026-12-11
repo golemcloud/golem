@@ -177,7 +177,8 @@ impl CompiledMcpToolExport {
             &self.input_schema,
             &projected_root,
             JsonSchemaConfig::WITHOUT_DRAFT_MARKER.include_draft_marker,
-        );
+        )
+        .map_err(|error| error.to_string())?;
         let object = value
             .as_object_mut()
             .ok_or_else(|| "input schema did not render as an object".to_string())?;
@@ -264,7 +265,8 @@ impl CompiledMcpToolExport {
             &self.definition.schema,
             if is_record { resolved } else { &result.type_ },
             false,
-        );
+        )
+        .map_err(|error| error.to_string())?;
         if is_record {
             return inner
                 .as_object()

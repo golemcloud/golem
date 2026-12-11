@@ -296,6 +296,7 @@ impl From<SecretEgressError> for EgressAuthError {
             SecretEgressError::Unavailable => Self::Unavailable,
             SecretEgressError::DestinationRejected => Self::DestinationRejected,
             SecretEgressError::StandInUnavailable => Self::StandInUnavailable,
+            SecretEgressError::Canonical(kind) => Self::Canonical(kind.into()),
         }
     }
 }

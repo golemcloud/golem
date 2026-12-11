@@ -273,7 +273,9 @@ The terms and fields are interpreted in the following way:
 | `SetRetryPolicy` / `RemoveRetryPolicy`                       | `set-retry-policy` / `remove-retry-policy`                                                                                                                    |
 | `Snapshot`                                                   | `snapshot`                                                                                                                                                    |
 | `SnapshotConfirmed`                                          | `snapshot-confirmed` |
+| `PeriodicSnapshotRejections`                                | `periodic-snapshot-rejections` |
 | `SpanClosed`                                                 | `span-closed` |
+| `RpcWaiterRegistered` / `RpcWaitersWoken`                   | `rpc-waiter-registered` / `rpc-waiters-woken`; match on the invocation ID, and on the waiter's agent ID for `rpc-waiter-registered` |
 | `OplogProcessorCheckpoint`                                   | `oplog-processor-checkpoint`                                                                                                                                  |
 | `BeginRemoteTransaction`, `CommittedRemoteTransaction`, etc. | `begin-remote-transaction`, `pre-commit-remote-transaction`, `pre-rollback-remote-transaction`, `committed-remote-transaction`, `rolled-back-remote-transaction` |
 | Card entries                                                 | `card-installed`, `card-install-failed`, `card-derived`, `card-revoked`, `card-revoked-cascade`, `card-expired`, `card-event-queued`, `card-transfer-started`, `card-transferred`, `card-transfer-confirmed`; match on card ID or transfer ID |
@@ -347,6 +349,18 @@ golem invocation cancel --agent 'CounterAgent("my-counter")' --idempotency-key m
 ```
 
 A running invocation cannot be cancelled. An invocation that already finished keeps its result, also while the background work it started still runs.
+
+### Tracing the calls of an invocation
+
+`golem invocation trace` shows the call tree below an invocation: the agent methods that it called, awaited or with `trigger` and `schedule`, the tools that its code called, and the calls that those made in turn:
+
+```shell copy
+golem invocation trace '<agent ID>.<UUID>'
+```
+
+The trace follows the calls that each oplog records, one agent at a time. Each agent of the tree needs `oplog : read`. An agent that you may not read shows as `opaque`: the trace shows how its caller called it, and nothing below it. A node is `partial` when the scan budget of the server ran out before the trace read all of its calls, or before it read whether the callee accepted a trigger or a schedule. A node is also `partial` when the trace needs an oplog entry larger than the entry limit of an oplog export (16 MiB), or when it does not find the start of the invocation and early entries of the agent's oplog expired. A node is `not-started` when the invocation is pending or scheduled, when the callee did not accept the call, or when the host denied the call before it ran. An awaited call shows the callee's invocation ID only when the callee's oplog has the start of that invocation; otherwise its node is `partial` and has no ID, for example when the callee was deleted and created again after the call. A trigger or a schedule shows the invocation ID that the call recorded. When the callee was deleted and created again after the call and its oplog has no start of that invocation, the node is `partial`, not `not-started`. `--max-nodes` (default 100) limits the number of nodes in the tree; a node whose calls did not fit is `partial`.
+
+A tool that agent code calls runs in the oplog of the agent that hosts it, and shows as a node of that agent with the index of its `Start` entry.
 
 ## Shell access
 

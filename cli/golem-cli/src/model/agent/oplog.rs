@@ -885,6 +885,21 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.filesystem_snapshot)
                 ));
             }
+            PublicOplogEntry::PeriodicSnapshotRejections(params) => {
+                logln(format_message_highlight("PERIODIC SNAPSHOT REJECTIONS"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}indexes:           {:?}",
+                    params
+                        .indexes
+                        .iter()
+                        .map(|index| index.as_u64())
+                        .collect::<Vec<_>>()
+                ));
+            }
             PublicOplogEntry::SpanClosed(params) => {
                 logln(format_message_highlight("SPAN CLOSED"));
                 logln(format!(
@@ -897,6 +912,40 @@ impl TextOutput for PublicOplogEntry {
                 logln(format!(
                     "{pad}span finished:     {:?}",
                     params.span_finished
+                ));
+            }
+            PublicOplogEntry::RpcWaiterRegistered(params) => {
+                logln(format_message_highlight("RPC WAITER REGISTERED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id)
+                ));
+                logln(format!(
+                    "{pad}waiter:            {}",
+                    format_id(&params.waiter_agent_id)
+                ));
+                logln(format!(
+                    "{pad}waiter env:        {}",
+                    format_id(&params.waiter_environment_id)
+                ));
+                logln(format!(
+                    "{pad}waiter fingerprint: {}",
+                    format_id(&params.waiter_fingerprint)
+                ));
+            }
+            PublicOplogEntry::RpcWaitersWoken(params) => {
+                logln(format_message_highlight("RPC WAITERS WOKEN"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id)
                 ));
             }
             PublicOplogEntry::OplogProcessorCheckpoint(params) => {

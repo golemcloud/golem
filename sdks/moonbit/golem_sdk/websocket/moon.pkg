@@ -1,4 +1,5 @@
 import {
+  "golemcloud/golem_sdk/interface/golem/secrets/types" @secrets,
   "golemcloud/golem_sdk/interface/golem/websocket/client",
 }
 

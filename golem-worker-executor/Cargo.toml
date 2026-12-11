@@ -125,7 +125,7 @@ wasmtime-wasi-http = { workspace = true }
 zstd = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

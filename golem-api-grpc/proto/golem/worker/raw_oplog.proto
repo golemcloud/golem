@@ -86,6 +86,9 @@ message RawOplogEntry {
     RawMemorySizeReconciledParameters memory_size_reconciled = 71;
     RawFilesystemOrderingPointParameters filesystem_ordering_point = 74;
     RawSecretStandInCreatedParameters secret_stand_in_created = 75;
+    RawRpcWaiterRegisteredParameters rpc_waiter_registered = 76;
+    RawRpcWaitersWokenParameters rpc_waiters_woken = 77;
+    RawPeriodicSnapshotRejectionsParameters periodic_snapshot_rejections = 78;
   }
 }
 
@@ -506,6 +509,22 @@ message RawSnapshotParameters {
 
 message RawSnapshotConfirmedParameters {
   string filesystem_snapshot = 1;
+}
+
+message RawRpcWaiterRegisteredParameters {
+  golem.common.UUID invocation_id = 1;
+  AgentId waiter_agent_id = 2;
+  golem.common.EnvironmentId waiter_environment_id = 3;
+  golem.common.UUID waiter_fingerprint = 4;
+}
+
+message RawRpcWaitersWokenParameters {
+  golem.common.UUID invocation_id = 1;
+}
+
+message RawPeriodicSnapshotRejectionsParameters {
+  golem.common.UUID fingerprint = 1;
+  repeated uint64 indexes = 2;
 }
 
 message RawSpanClosedParameters {

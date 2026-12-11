@@ -56,5 +56,7 @@ pub fn discover_agent_types() -> Result[
   Array[@common.AgentType],
   @common.AgentError,
 ] {
-  Ok(@agents.get_all_registered_agents())
+  Ok(@agents.get_all_registered_agents()) catch {
+    error => Err(error)
+  }
 }

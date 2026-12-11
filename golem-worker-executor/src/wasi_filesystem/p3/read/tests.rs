@@ -242,3 +242,25 @@ async fn the_read_producer_hands_out_its_first_chunk_before_it_demands_more() {
     ));
     assert!(!producer.has_pending());
 }
+
+#[test]
+async fn a_cancelled_native_read_retains_its_bytes_for_a_smaller_read() {
+    let (demands_tx, mut demands_rx) = tokio::sync::mpsc::channel(1);
+    let mut producer = FilesystemReadProducer::new(Bytes::new(), demands_tx);
+    {
+        let read = producer.read_native(9);
+        tokio::pin!(read);
+        assert!(futures::poll!(&mut read).is_pending());
+    }
+    let demand = demands_rx.try_recv().unwrap();
+    assert_eq!(demand.length, 9);
+    assert!(
+        demand
+            .reply
+            .send(ReadReply::Data(Bytes::from_static(b"abcdefghi")))
+            .is_ok()
+    );
+    assert_eq!(producer.read_native(2).await.unwrap(), "ab");
+    assert_eq!(producer.read_native(20).await.unwrap(), "cdefghi");
+    assert!(demands_rx.try_recv().is_err());
+}

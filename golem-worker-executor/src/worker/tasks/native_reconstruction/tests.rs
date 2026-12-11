@@ -27,6 +27,33 @@ impl Drop for SignalOnDrop {
 
 #[test]
 #[timeout("30s")]
+async fn cancelled_supervisor_join_retains_receipt_and_keeps_helpers_available() {
+    let worker = WorkerTasks::default();
+    let mut owner = NativeReconstructionTasks::new(&worker).unwrap();
+    let (release, released) = oneshot::channel();
+    let (dropped, observed_drop) = oneshot::channel();
+    let guard = SignalOnDrop(Some(dropped));
+    owner
+        .spawner()
+        .retain_supervisor_join(tokio::spawn(async move {
+            let _guard = guard;
+            released.await.unwrap();
+            Some(())
+        }));
+    assert!(owner.join_supervisors().now_or_never().is_none());
+    assert_eq!(owner.shared.lock().unwrap().supervisors.len(), 1);
+    owner.spawner().spawn(async { Ok(()) }).unwrap();
+    release.send(()).unwrap();
+    owner.join_supervisors().await.unwrap();
+    observed_drop.await.unwrap();
+    assert!(owner.shared.lock().unwrap().supervisors.is_empty());
+    owner.seal_and_drain().await.unwrap();
+    drop(owner);
+    worker.stop_and_wait().await.unwrap();
+}
+
+#[test]
+#[timeout("30s")]
 async fn aborted_admission_joins_without_waiting_for_replay_progress() {
     let worker = WorkerTasks::default();
     let mut owner = NativeReconstructionTasks::new(&worker).unwrap();

@@ -15,8 +15,8 @@
 use golem_common::model::InvocationId;
 use golem_common::model::caller::Caller;
 
+use super::Worker;
 use super::invocation_loop::{EphemeralStart, ephemeral_start_decision};
-use super::{RetirementReason, Worker};
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::{HasAll, HasOplogService, HasWorkerService};
 use crate::workerctx::WorkerCtx;
@@ -268,7 +268,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         if decision == InterruptDecision::Interrupt {
             worker
-                .interrupt_and_retire(interrupt_kind, RetirementReason::Requested)
+                .interrupt_and_drain_projections(interrupt_kind)
                 .await?;
         } else if let Some(mut await_interruption) = worker.set_interrupting(interrupt_kind).await?
         {
@@ -290,6 +290,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         worker
             .ensure_management_fingerprint(expected_fingerprint)
             .await?;
+        let worker = worker.unretired_generation().await?;
         worker.ensure_component_agent_ingress("resume")?;
         let metadata = worker.try_get_latest_worker_metadata().await?;
 
@@ -1715,7 +1716,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .get(&self.engine(), self.component_id(), active_revision)
             .await?;
 
-        let selection = self.select_start(status).await?;
+        let selection = self.select_start(status);
         let replay_revision = selection.replay_revision_without_unavailable;
         let replay_component = if active_component.revision == replay_revision {
             active_component.clone()

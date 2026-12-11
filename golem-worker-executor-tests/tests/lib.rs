@@ -30,6 +30,7 @@ pub mod agent_sdk_go;
 pub mod agent_sdk_moonbit;
 pub mod agent_sdk_ts;
 pub mod api;
+pub mod archive_footprint;
 pub mod background_work;
 mod blob_mutation_storage;
 pub mod blobstore;
@@ -58,6 +59,7 @@ pub mod indexed_storage;
 pub mod instance_layer;
 pub mod invocation_context;
 mod invocation_reads;
+mod invocation_timings;
 mod invocation_waits;
 pub mod key_value_storage;
 pub mod keyvalue;
@@ -77,6 +79,7 @@ pub mod owner_tool_isolation;
 mod panic_watch;
 pub mod permission_cards_scala;
 mod persistent_storage;
+pub mod rdbms_concurrent;
 pub mod rdbms_guest;
 pub mod rdbms_service;
 pub mod readonly;
@@ -172,6 +175,7 @@ tag_suite!(keyvalue, group1);
 tag_suite!(in_function_retry, in_function_retry);
 tag_suite!(http, group1);
 tag_suite!(external_durable_stream, group1);
+tag_suite!(rdbms_concurrent, group1);
 tag_suite!(rdbms_guest, group1);
 
 tag_suite!(hot_update, group2);
@@ -242,6 +246,7 @@ fn test_observer_filter(
 fn test_observer_layers()
 -> Vec<Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>> {
     vec![
+        invocation_timings::layer(),
         invocation_waits::layer(),
         scheduler_waits::layer(),
         entity_fence_waits::layer(),
@@ -251,10 +256,20 @@ fn test_observer_layers()
 impl Tracing {
     pub fn init() -> Self {
         TRACING_INIT.call_once(|| {
+            let mut directives = golem_common::tracing::directive::default_deps();
+            // The timing observer includes these boundaries in the selected probe's report.
+            // Do not print every oplog append of every other integration test.
+            directives.push(
+                "golem_worker_executor_test_utils::oplog_timing=off"
+                    .parse()
+                    .unwrap(),
+            );
             let _ = init_tracing_returning_provider(
                 &TracingConfig::test_pretty_without_time("worker-executor-tests")
                     .with_env_overrides(),
-                golem_common::tracing::filter::for_all_outputs::default_debug_env(),
+                golem_common::tracing::filter::for_all_outputs::debug_env_with_directives(
+                    directives,
+                ),
                 test_observer_layers(),
             );
         });
@@ -488,6 +503,18 @@ test_component!(
     "agent_sdk_rust",
     "golem_it_agent_sdk_rust_release",
     "golem-it:agent-sdk-rust"
+);
+test_component!(
+    static_config_scala,
+    "static_config_scala",
+    "golem_it_static_config_scala",
+    "scala:static-config"
+);
+test_component!(
+    agent_config_moonbit,
+    "agent_config_moonbit",
+    "golem_it_agent_config_moonbit",
+    "golem-it:agent-config-moonbit"
 );
 test_component!(
     http_tests,

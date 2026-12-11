@@ -192,9 +192,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .clone(),
         };
 
+        // A host primary carries its binding component for authority only: it instantiates no
+        // module, so the Wasm checks below do not apply to it.
         let executable_component_metadata = match &executable {
-            crate::workerctx::WorkerCtxExecutable::Component(component) => Some(component),
-            crate::workerctx::WorkerCtxExecutable::Native { .. } => None,
+            crate::workerctx::WorkerCtxExecutable::Component(component)
+                if !(runtime == OwnerRuntime::Agent && worker.is_host_primary()) =>
+            {
+                Some(component)
+            }
+            _ => None,
         };
         if executable_component_metadata
             .is_some_and(|component| component.metadata.has_shared_linear_memory())
@@ -229,23 +235,29 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             OwnerRuntime::Entity(_) => None,
         };
         let agent_config = if matches!(runtime, OwnerRuntime::Agent) {
-            let provisioned_config = match &owner_context {
-                ResolvedOwnerContext::Agent(_) => agent_type_provision_configs
-                    .as_ref()
-                    .map(|c| c.config.clone())
-                    .unwrap_or_default(),
-                ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
-                    component_metadata
+            let (provisioned_config, declarations) = match &owner_context {
+                ResolvedOwnerContext::Agent(agent_id) => {
+                    let agent_type = component_metadata
                         .metadata
-                        .component_provision_config()
-                        .config
-                        .clone()
+                        .find_agent_type_by_name_ref(&agent_id.agent_type)
+                        .expect("Active agent type was not declared in component metadata");
+                    (
+                        agent_type_provision_configs
+                            .as_ref()
+                            .map(|c| c.config.clone())
+                            .unwrap_or_default(),
+                        agent_type.config.as_slice(),
+                    )
+                }
+                ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
+                    (Vec::new(), &[][..])
                 }
             };
             effective_agent_config(
                 worker_config.initial_agent_config.clone(),
                 provisioned_config,
-            )?
+                declarations,
+            )
         } else {
             worker_config
                 .initial_agent_config

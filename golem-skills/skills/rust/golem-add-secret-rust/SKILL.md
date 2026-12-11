@@ -152,10 +152,10 @@ secretDefaults:
 
 - Secrets use the same `Config<T>` constructor injection mechanism as regular typed config
 - If the agent also needs non-secret typed config guidance, use `golem-add-config-rust` alongside this skill
-- Secret paths use **camelCase** — Rust `snake_case` fields are converted automatically (e.g., `api_key` → `apiKey`)
+- Use the exact declared secret path in the CLI and manifest. `ConfigSchema` declares lowerCamelCase names by default (`api_key` becomes `apiKey`); `#[config_schema(rename = "...")]` and `rename_all` change the declared name. The platform does not recase secret paths.
 - The `--type` argument accepts Rust type names: `String`, `i32`, `bool`, `Vec<String>`, `Option<i32>` (if parsing as Rust fails, the other supported languages' type syntax is tried)
 - Secrets are stored **per-environment**, not per-agent-instance
-- A declaration with a missing required secret can deploy, but agent creation or start fails — use `Option<Secret<T>>` for optional secrets
+- Deployment rejects a missing required secret unless a matching default initializes it. An existing secret without a value can still fail at agent startup. Use `Option<Secret<T>>` for optional secrets.
 - Secrets are revealed on `.get()`, and each reveal pins the resolved secret revision for deterministic retries and replay
 - Fresh `.get()` calls can observe runtime updates without restarting the agent
 - If you also need non-secret config fields, follow the same `#[agent_config]` constructor pattern

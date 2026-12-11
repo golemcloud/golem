@@ -51,7 +51,10 @@ of its backoff, and `retrying_start_index`, the `Start` of the call that waits. 
 keeps the latest deadline per waiting call (`AgentStatusRecord::current_retry_at`) and drops it
 at that call's `End` or `Cancelled` and at invocation boundaries. Calls that share a retry point,
 such as the calls of one entity body, therefore never wait for each other's deadline, and a
-cancelled call's deadline does not delay a later call. The direct path records no
+cancelled call's deadline does not delay a later call. While a call waits, the agent stays
+`Retrying`: the entries of calls that run beside it, such as the `End` of an HTTP request's
+trailers write, do not set it to `Running`; the waiting call's own `End` or `Cancelled` does
+(`a_call_that_waits_out_its_retry_backoff_keeps_the_agent_retrying_until_its_own_end`). The direct path records no
 `retrying_start_index`; it never waits durably. When a suspension, interrupt or crash ends the
 wait, the call's `Start` stays incomplete. Repair of that `Start` first waits `retry_at − now`
 (`wait_recorded_retry_backoff`), so a restart or a sibling's wakeup does not shorten the

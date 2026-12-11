@@ -694,6 +694,7 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
             &mut service.lock_lifecycle(&owner.agent_id).await,
             &owner,
             durable,
+            crate::services::oplog::tests::TEST_FINGERPRINT,
             Some(ShardEpoch(5)),
         )
         .await
@@ -756,6 +757,8 @@ async fn the_retention_service_forwards_every_other_call_to_the_inner_service() 
             format!("upload_raw_payload({other}, Ephemeral, [1, 2])"),
             format!("lock_lifecycle({})", owner.agent_id),
             format!("delete({owner}, Durable, {:?})", Some(ShardEpoch(5))),
+            // Without a record the retention is the inner service's.
+            format!("retention({owner}, Durable)"),
         ]
     );
 }

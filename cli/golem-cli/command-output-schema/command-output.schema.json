@@ -67,6 +67,9 @@
       "$ref": "#/definitions/invocation.list"
     },
     {
+      "$ref": "#/definitions/invocation.trace"
+    },
+    {
       "$ref": "#/definitions/agent.create"
     },
     {
@@ -197,6 +200,12 @@
     },
     {
       "$ref": "#/definitions/clean"
+    },
+    {
+      "$ref": "#/definitions/config.list"
+    },
+    {
+      "$ref": "#/definitions/config.get"
     },
     {
       "$ref": "#/definitions/deploy.plan"
@@ -1905,6 +1914,19 @@
         "$type": { "const": "invocation.list" },
         "invocations": { "type": "array", "items": { "$ref": "#/definitions/InvocationSummary" } },
         "nextCursor": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "invocation.trace": {
+      "type": "object",
+      "description": "The call tree below an invocation, which `golem invocation trace` builds from the oplogs of the agents. A node that the reader may not read is `opaque`. `complete` is false when the tree reached `--max-nodes`.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "invocation trace",
+      "required": ["$type", "root", "complete"],
+      "properties": {
+        "$type": { "const": "invocation.trace" },
+        "root": { "$ref": "#/definitions/CallTreeNode" },
+        "complete": { "type": "boolean" }
       },
       "additionalProperties": false
     },
@@ -4462,7 +4484,8 @@
       "x-golem-command": "build",
       "required": [
         "$type",
-        "built"
+        "built",
+        "components"
       ],
       "properties": {
         "$type": {
@@ -4470,6 +4493,41 @@
         },
         "built": {
           "type": "boolean"
+        },
+        "components": {
+          "type": "array",
+          "description": "Final artifacts in component-name order. Empty for commands without the build step.",
+          "items": {
+            "type": "object",
+            "required": ["componentName", "preset", "rawBytes", "gzipBytes", "deltaBytes"],
+            "properties": {
+              "componentName": { "type": "string" },
+              "preset": {
+                "type": "array",
+                "description": "Applied custom preset layers and ordered selections. Empty means no custom preset.",
+                "items": {
+                  "type": "object",
+                  "required": ["layer", "selections"],
+                  "properties": {
+                    "layer": { "type": "string" },
+                    "selections": { "type": "array", "items": { "type": "string" } }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "rawBytes": { "type": "integer", "minimum": 0 },
+              "gzipBytes": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "description": "Gzip analysis size when --gzip-size is requested; null otherwise."
+              },
+              "deltaBytes": {
+                "type": ["integer", "null"],
+                "description": "Raw-byte change since this component's previous successful explicit build with the same effective preset; null means new."
+              }
+            },
+            "additionalProperties": false
+          }
         }
       },
       "additionalProperties": false
@@ -4493,6 +4551,96 @@
       },
       "additionalProperties": false
     },
+    "ConfigOrigin": {
+      "type": "object",
+      "required": ["file", "path", "layer", "package"],
+      "properties": {
+        "file": { "type": "string" },
+        "path": { "type": "array", "items": { "type": "string" } },
+        "layer": { "type": "string" },
+        "package": { "oneOf": [{ "$ref": "#/definitions/ConfigPackageOrigin" }, { "type": "null" }] }
+      },
+      "additionalProperties": false
+    },
+    "ConfigPackageOrigin": {
+      "type": "object",
+      "required": ["source", "packageDigest"],
+      "properties": {
+        "source": { "type": "string" },
+        "packageDigest": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "StaticConfigSource": {
+      "type": "object",
+      "required": ["path", "origin"],
+      "properties": {
+        "path": { "type": "array", "items": { "type": "string" } },
+        "origin": { "$ref": "#/definitions/ConfigOrigin" }
+      },
+      "additionalProperties": false
+    },
+    "StaticConfigFieldView": {
+      "type": "object",
+      "required": ["component", "agentType", "path", "schema", "fill", "sources", "catalogOrigin"],
+      "properties": {
+        "component": { "type": "string" },
+        "agentType": { "type": "string" },
+        "path": { "type": "array", "items": { "type": "string" } },
+        "schema": { "$ref": "#/definitions/SchemaGraph" },
+        "fill": {},
+        "sources": { "type": "array", "items": { "$ref": "#/definitions/StaticConfigSource" } },
+        "catalogOrigin": { "oneOf": [{ "$ref": "#/definitions/ConfigOrigin" }, { "type": "null" }] }
+      },
+      "additionalProperties": false
+    },
+    "config.list": {
+      "type": "object",
+      "description": "Static declarations, effective fills and source layers from the local manifest and built component metadata. This is not deployed-state inspection.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "config list",
+      "required": ["$type", "fields"],
+      "properties": {
+        "$type": { "const": "config.list" },
+        "fields": { "type": "array", "items": { "$ref": "#/definitions/StaticConfigFieldView" } }
+      },
+      "additionalProperties": false
+    },
+    "config.get": {
+      "type": "object",
+      "description": "One exact static declaration with its effective local fill and source layers. Secret values are excluded.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "config get",
+      "required": ["$type", "field"],
+      "properties": {
+        "$type": { "const": "config.get" },
+        "field": { "$ref": "#/definitions/StaticConfigFieldView" }
+      },
+      "additionalProperties": false
+    },
+    "ComponentUploadSize": {
+      "type": "object",
+      "description": "Raw artifact bytes selected for staging a component. Counts any selected Wasm, including resends triggered by package metadata, and uncompressed contents of the selected provision files across all scopes. Files are deduplicated by source URL within the archive. Does not count JSON request metadata, ZIP framing or transport overhead.",
+      "required": ["wasmBytes", "fileBytes"],
+      "properties": {
+        "wasmBytes": { "type": "integer", "minimum": 0 },
+        "fileBytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "UploadSizes": {
+      "type": "object",
+      "description": "Staging-relative raw artifact sizes. Only components with a selected Wasm or files upload appear, including uploads of empty files. The total is zero when staging is skipped or there are no component artifacts to upload.",
+      "required": ["components", "totalBytes"],
+      "properties": {
+        "components": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/ComponentUploadSize" }
+        },
+        "totalBytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
     "deploy.plan": {
       "type": "object",
       "description": "May be emitted by `golem deploy` when planning includes deployment or environment setup changes. Other deploy output documents may also appear in the same command run.",
@@ -4501,8 +4649,10 @@
       "required": [
         "$type",
         "deploymentDiff",
+        "deploymentVersion",
         "environmentSetup",
-        "toolPublications"
+        "toolPublications",
+        "uploadSizes"
       ],
       "properties": {
         "$type": {
@@ -4513,6 +4663,13 @@
         },
         "toolPublications": {
           "$ref": "#/definitions/ToolPublicationPlan"
+        },
+        "uploadSizes": {
+          "$ref": "#/definitions/UploadSizes"
+        },
+        "deploymentVersion": {
+          "description": "The version that the manifest's version source resolves to, or null when the manifest has no version source or the source resolves to an empty version, such as an empty Git staticFallback.",
+          "type": ["string", "null"]
         },
         "environmentSetup": {
           "oneOf": [
@@ -4731,14 +4888,10 @@
     },
     "component.manifest-trace": {
       "type": "object",
-      "description": "Single structured output document emitted by `golem component manifest-trace`.",
-      "x-golem-output-mode": "single",
+      "description": "Manifest property traces. manifestOnly is true by default, and no existing Wasm is inspected. --build incrementally builds components and adds agent traces, schema-validated static values and provenance from local component metadata, not deployed state.",
+      "x-golem-output-mode": "stream",
       "x-golem-command": "component manifest-trace",
-      "required": [
-        "$type",
-        "componentName",
-        "properties"
-      ],
+      "required": ["$type", "componentName", "manifestOnly", "properties", "resolvedConfig"],
       "properties": {
         "$type": {
           "const": "component.manifest-trace"
@@ -4746,12 +4899,24 @@
         "componentName": {
           "type": "string"
         },
+        "manifestOnly": {
+          "type": "boolean"
+        },
         "properties": {
           "$ref": "#/definitions/ComponentLayerProperties"
         },
+        "resolvedConfig": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "array",
+              "items": { "$ref": "#/definitions/StaticConfigFieldView" }
+            }
+          ]
+        },
         "agents": {
           "type": "object",
-          "description": "The resolved layers of each agent type, keyed by agent type name. Absent when the component is not built.",
+          "description": "The resolved layers of each agent type, keyed by agent type name. Absent in manifest-only mode.",
           "additionalProperties": { "$ref": "#/definitions/AgentLayerProperties" }
         }
       },
@@ -4767,7 +4932,6 @@
         "build",
         "customCommands",
         "clean",
-        "configSchema",
         "nodeHttpRouters",
         "config",
         "env",
@@ -4785,7 +4949,6 @@
         "build": { "$ref": "#/definitions/ComponentLayerBuildCommandVecProperty" },
         "customCommands": { "$ref": "#/definitions/ComponentLayerCustomCommandsMapProperty" },
         "clean": { "$ref": "#/definitions/ComponentLayerStringVecProperty" },
-        "configSchema": { "$ref": "#/definitions/ComponentLayerConfigSchemaProperty" },
         "nodeHttpRouters": { "$ref": "#/definitions/ComponentLayerNodeHttpRoutersProperty" },
         "config": { "$ref": "#/definitions/ComponentLayerJsonProperty" },
         "envMergeMode": { "$ref": "#/definitions/MapMergeMode" },
@@ -4853,6 +5016,12 @@
         },
         {
           "type": "object",
+          "required": ["agentPackage"],
+          "properties": { "agentPackage": { "type": "string" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
           "required": [
             "agentTemplate"
           ],
@@ -4901,6 +5070,57 @@
             "agentCustomPresets": {
               "type": "string"
             }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "JsonMergeMode": { "type": "string", "enum": ["merge-object-replace-other"] },
+    "ComponentLayerJsonProperty": {
+      "type": "object",
+      "required": ["value", "trace"],
+      "properties": {
+        "value": { "$ref": "#/definitions/JsonValue" },
+        "trace": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/ComponentLayerJsonTraceElem" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComponentLayerJsonTraceElem": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "id"],
+          "properties": {
+            "type": { "const": "object-merge" },
+            "id": { "$ref": "#/definitions/ComponentLayerId" },
+            "selection": { "type": "string" },
+            "insertedEntries": { "type": "object", "additionalProperties": { "$ref": "#/definitions/JsonValue" } },
+            "updatedEntries": { "type": "object", "additionalProperties": { "$ref": "#/definitions/JsonValue" } }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "id", "mode", "newValue"],
+          "properties": {
+            "type": { "const": "replace" },
+            "id": { "$ref": "#/definitions/ComponentLayerId" },
+            "selection": { "type": "string" },
+            "mode": { "$ref": "#/definitions/JsonMergeMode" },
+            "newValue": { "$ref": "#/definitions/JsonValue" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "id"],
+          "properties": {
+            "type": { "const": "skip" },
+            "id": { "$ref": "#/definitions/ComponentLayerId" },
+            "selection": { "type": "string" }
           },
           "additionalProperties": false
         }
@@ -5553,48 +5773,6 @@
       },
       "additionalProperties": false
     },
-    "ComponentLayerConfigSchemaProperty": {
-      "type": "object",
-      "required": ["value", "trace"],
-      "properties": {
-        "value": {
-          "oneOf": [
-            { "type": "null" },
-            { "$ref": "#/definitions/ComponentConfigSchema" }
-          ]
-        },
-        "trace": {
-          "type": "array",
-          "items": { "$ref": "#/definitions/ComponentLayerConfigSchemaTraceElem" }
-        }
-      },
-      "additionalProperties": false
-    },
-    "ComponentLayerConfigSchemaTraceElem": {
-      "oneOf": [
-        {
-          "type": "object",
-          "required": ["type", "id", "value"],
-          "properties": {
-            "type": { "const": "override" },
-            "id": { "$ref": "#/definitions/ComponentLayerId" },
-            "selection": { "type": "string" },
-            "value": { "$ref": "#/definitions/ComponentConfigSchema" }
-          },
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "required": ["type", "id"],
-          "properties": {
-            "type": { "const": "skip" },
-            "id": { "$ref": "#/definitions/ComponentLayerId" },
-            "selection": { "type": "string" }
-          },
-          "additionalProperties": false
-        }
-      ]
-    },
     "ComponentLayerNodeHttpRoutersProperty": {
       "type": "object",
       "required": ["value", "trace"],
@@ -5657,25 +5835,14 @@
       },
       "additionalProperties": false
     },
-    "ComponentConfigSchema": {
-      "type": "object",
-      "required": ["schema"],
-      "properties": {
-        "schema": { "$ref": "#/definitions/SchemaGraph" },
-        "declarations": {
-          "type": "array",
-          "items": { "$ref": "#/definitions/AgentConfigDeclarationSchema" }
-        }
-      },
-      "additionalProperties": false
-    },
     "AgentConfigDeclarationSchema": {
       "type": "object",
       "required": ["source", "path", "value_type"],
       "properties": {
         "source": { "type": "string", "enum": ["Local", "Secret"] },
         "path": { "type": "array", "items": { "type": "string" } },
-        "value_type": { "$ref": "#/definitions/SchemaType" }
+        "value_type": { "$ref": "#/definitions/SchemaType" },
+        "default_value": { "$ref": "#/definitions/SchemaValue", "description": "Native schema value for a static declaration default." }
       },
       "additionalProperties": false
     },
@@ -6322,59 +6489,8 @@
         { "type": "array", "items": { "type": "string" } }
       ]
     },
-    "ComponentLayerJsonProperty": {
-      "type": "object",
-      "required": ["value", "trace"],
-      "properties": {
-        "value": { "$ref": "#/definitions/JsonValue" },
-        "trace": { "type": "array", "items": { "$ref": "#/definitions/ComponentLayerJsonTraceElem" } }
-      },
-      "additionalProperties": false
-    },
-    "ComponentLayerJsonTraceElem": {
-      "oneOf": [
-        { "$ref": "#/definitions/ComponentLayerJsonObjectMergeTraceElem" },
-        { "$ref": "#/definitions/ComponentLayerJsonReplaceTraceElem" },
-        { "$ref": "#/definitions/ComponentLayerJsonSkipTraceElem" }
-      ]
-    },
-    "ComponentLayerJsonObjectMergeTraceElem": {
-      "type": "object",
-      "required": ["type", "id"],
-      "properties": {
-        "type": { "const": "object-merge" },
-        "id": { "$ref": "#/definitions/ComponentLayerId" },
-        "selection": { "type": "string" },
-        "insertedEntries": { "type": "object", "additionalProperties": { "$ref": "#/definitions/JsonValue" } },
-        "updatedEntries": { "type": "object", "additionalProperties": { "$ref": "#/definitions/JsonValue" } }
-      },
-      "additionalProperties": false
-    },
-    "ComponentLayerJsonReplaceTraceElem": {
-      "type": "object",
-      "required": ["type", "id", "mode", "newValue"],
-      "properties": {
-        "type": { "const": "replace" },
-        "id": { "$ref": "#/definitions/ComponentLayerId" },
-        "selection": { "type": "string" },
-        "mode": { "$ref": "#/definitions/JsonMergeMode" },
-        "newValue": { "$ref": "#/definitions/JsonValue" }
-      },
-      "additionalProperties": false
-    },
-    "ComponentLayerJsonSkipTraceElem": {
-      "type": "object",
-      "required": ["type", "id"],
-      "properties": {
-        "type": { "const": "skip" },
-        "id": { "$ref": "#/definitions/ComponentLayerId" },
-        "selection": { "type": "string" }
-      },
-      "additionalProperties": false
-    },
     "VecMergeMode": { "type": "string", "enum": ["append", "prepend", "replace"] },
     "MapMergeMode": { "type": "string", "enum": ["upsert", "replace", "remove"] },
-    "JsonMergeMode": { "type": "string", "enum": ["merge-object-replace-other"] },
     "StringMap": {
       "type": "object",
       "additionalProperties": { "type": "string" }
@@ -7237,13 +7353,84 @@
       "type": "object",
       "required": ["env", "config", "plugins", "files", "initialPermissions"],
       "properties": {
-        "env": { "type": "object", "additionalProperties": { "type": "string" } },
-        "config": { "type": "array", "items": { "$ref": "#/definitions/TypedAgentConfigEntry" } },
-        "plugins": { "type": "array", "items": { "$ref": "#/definitions/InstalledPlugin" } },
-        "files": { "type": "array", "items": { "$ref": "#/definitions/InitialAgentFile" } },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "config": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/ConfigBinding" }
+        },
+        "plugins": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/InstalledPlugin" }
+        },
+        "files": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/InitialAgentFile" }
+        },
         "initialPermissions": { "$ref": "#/definitions/PolymorphicCard" }
       },
       "additionalProperties": false
+    },
+    "ConfigBinding": {
+      "type": "object",
+      "required": ["path", "valueSource"],
+      "properties": {
+        "path": { "type": "array", "items": { "type": "string" } },
+        "valueSource": { "$ref": "#/definitions/ConfigBindingSource" },
+        "origins": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/ConfigBindingOrigin" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ConfigBindingSource": {
+      "type": "object",
+      "required": ["kind", "value"],
+      "properties": {
+        "kind": { "const": "static" },
+        "value": { "$ref": "#/definitions/TypedSchemaValue" }
+      },
+      "additionalProperties": false
+    },
+    "ConfigBindingOrigin": {
+      "type": "object",
+      "required": ["valuePath", "location", "sourcePath", "layer"],
+      "properties": {
+        "valuePath": { "type": "array", "items": { "type": "string" } },
+        "location": { "$ref": "#/definitions/ConfigOriginLocation" },
+        "sourcePath": { "type": "array", "items": { "type": "string" } },
+        "layer": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "ConfigOriginLocation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "file"],
+          "properties": { "kind": { "const": "manifest" }, "file": { "type": "string" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "properties": { "kind": { "const": "componentMetadata" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "source", "packageDigest"],
+          "properties": {
+            "kind": { "const": "package" },
+            "source": { "type": "string" },
+            "packageDigest": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      ]
     },
     "TypedAgentConfigEntry": {
       "type": "object",
@@ -7786,7 +7973,10 @@
         { "$ref": "#/definitions/PublicOplogEntryRolledBackRemoteTransaction" },
         { "$ref": "#/definitions/PublicOplogEntrySnapshot" },
         { "$ref": "#/definitions/PublicOplogEntrySnapshotConfirmed" },
+        { "$ref": "#/definitions/PublicOplogEntryPeriodicSnapshotRejections" },
         { "$ref": "#/definitions/PublicOplogEntrySpanClosed" },
+        { "$ref": "#/definitions/PublicOplogEntryRpcWaiterRegistered" },
+        { "$ref": "#/definitions/PublicOplogEntryRpcWaitersWoken" },
         { "$ref": "#/definitions/PublicOplogEntryOplogProcessorCheckpoint" },
         { "$ref": "#/definitions/PublicOplogEntrySecretStandInCreated" },
         { "$ref": "#/definitions/PublicOplogEntrySetRetryPolicy" },
@@ -7837,7 +8027,7 @@
         "timestamp": { "type": "string" },
         "agentId": { "$ref": "#/definitions/AgentId" },
         "agentTypeName": { "type": ["string", "null"] },
-        "ownerKind": { "type": "string", "enum": ["component-agent", "ephemeral-external-tool", "oplog-processor", "standalone-tool"] },
+        "ownerKind": { "type": "string", "enum": ["component-agent", "oplog-processor", "standalone-tool"] },
         "agentMode": { "$ref": "#/definitions/AgentMode" },
         "componentRevision": { "type": "integer", "minimum": 0 },
         "env": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -8209,10 +8399,28 @@
       "properties": { "type": { "const": "SnapshotConfirmed" }, "timestamp": { "type": "string" }, "filesystemSnapshot": { "type": "string" } },
       "additionalProperties": false
     },
+    "PublicOplogEntryPeriodicSnapshotRejections": {
+      "type": "object",
+      "required": ["type", "timestamp", "indexes"],
+      "properties": { "type": { "const": "PeriodicSnapshotRejections" }, "timestamp": { "type": "string" }, "indexes": { "type": "array", "items": { "type": "integer", "minimum": 0 } } },
+      "additionalProperties": false
+    },
     "PublicOplogEntrySpanClosed": {
       "type": "object",
       "required": ["type", "timestamp", "resourceStartIndex", "spanFinished"],
       "properties": { "type": { "const": "SpanClosed" }, "timestamp": { "type": "string" }, "resourceStartIndex": { "type": ["integer", "null"], "minimum": 0 }, "spanFinished": { "$ref": "#/definitions/PublicSpanFinished" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryRpcWaiterRegistered": {
+      "type": "object",
+      "required": ["type", "timestamp", "invocationId", "waiterAgentId", "waiterEnvironmentId", "waiterFingerprint"],
+      "properties": { "type": { "const": "RpcWaiterRegistered" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" }, "waiterAgentId": { "$ref": "#/definitions/AgentId" }, "waiterEnvironmentId": { "type": "string" }, "waiterFingerprint": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryRpcWaitersWoken": {
+      "type": "object",
+      "required": ["type", "timestamp", "invocationId"],
+      "properties": { "type": { "const": "RpcWaitersWoken" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" } },
       "additionalProperties": false
     },
     "PublicOplogEntryOplogProcessorCheckpoint": {
@@ -9325,7 +9533,8 @@
       "properties": {
         "source": { "type": "string", "enum": ["Local", "Secret"] },
         "path": { "type": "array", "items": { "type": "string" } },
-        "value_type": { "$ref": "#/definitions/SchemaType" }
+        "value_type": { "$ref": "#/definitions/SchemaType" },
+        "default_value": { "$ref": "#/definitions/SchemaValue", "description": "Native schema value for a static declaration default." }
       },
       "additionalProperties": false
     },
@@ -9966,6 +10175,26 @@
         "changedAt": { "type": "string" }
       },
       "additionalProperties": false
+    },
+    "CallTreeNode": {
+      "type": "object",
+      "required": ["call", "agentId", "invocationId", "operation", "startIndex", "state", "children"],
+      "properties": {
+        "call": { "oneOf": [{ "$ref": "#/definitions/CallTreeCall" }, { "type": "null" }] },
+        "agentId": { "$ref": "#/definitions/AgentId" },
+        "invocationId": { "type": ["string", "null"] },
+        "operation": { "type": ["string", "null"] },
+        "startIndex": { "type": ["integer", "null"], "minimum": 0 },
+        "state": { "$ref": "#/definitions/CallTreeNodeState" },
+        "children": { "type": "array", "items": { "$ref": "#/definitions/CallTreeNode" } }
+      },
+      "additionalProperties": false
+    },
+    "CallTreeCall": {
+      "enum": ["await", "trigger", "schedule", "tool", "tool-middleware"]
+    },
+    "CallTreeNodeState": {
+      "enum": ["read", "partial", "opaque", "not-started"]
     },
     "InvocationState": {
       "enum": ["scheduled", "pending", "running", "waiting", "retrying", "interrupted", "completed", "background-failed", "failed", "cancelled"]
@@ -12197,6 +12426,10 @@
       "rustType": "InvocationListView"
     },
     {
+      "type": "invocation.trace",
+      "rustType": "InvocationTraceView"
+    },
+    {
       "type": "agent.create",
       "rustType": "AgentCreateView"
     },
@@ -12371,6 +12604,14 @@
     {
       "type": "clean",
       "rustType": "CleanResult"
+    },
+    {
+      "type": "config.list",
+      "rustType": "ConfigListView"
+    },
+    {
+      "type": "config.get",
+      "rustType": "ConfigGetView"
     },
     {
       "type": "deploy.plan",

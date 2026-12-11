@@ -152,7 +152,7 @@ declare module 'golem:api/oplog@1.5.0' {
     path: string[];
     value: TypedSchemaValue;
   };
-  export type OwnerKind = "component-agent" | "ephemeral-external-tool" | "oplog-processor" | "standalone-tool";
+  export type OwnerKind = "component-agent" | "oplog-processor" | "standalone-tool";
   /**
    * Identifies a durable call by its place in a call order.
    * `anchor` is the oplog index of the record that numbers the call: the agent invocation, the
@@ -191,6 +191,10 @@ declare module 'golem:api/oplog@1.5.0' {
    * and blobstore operations — surfaces as a generic `typed-schema-value`
    * tree, identified by `function-name`; there are no per-interface named WIT
    * variants for the payload shapes.
+   * For HTTP send, WebSocket connect and durable stream read and append, the
+   * public request's `substitutions` field is a `list<string>` in recorded
+   * order. Each item is a label of the form `‹secret <path> r<revision>›`.
+   * The raw request carries the structured metadata in its opaque payload.
    * `denial` is the reason the host denied the call before it ran. A denied
    * call never runs its operation, and its `end` holds the denied response.
    */
@@ -955,6 +959,21 @@ declare module 'golem:api/oplog@1.5.0' {
     filesystemSnapshot: string;
   };
   /**
+   * Replaces the rejected periodic snapshot indexes of this agent incarnation.
+   */
+  export type RawPeriodicSnapshotRejectionsParameters = {
+    timestamp: Datetime;
+    fingerprint: Uuid;
+    indexes: OplogIndex[];
+  };
+  /**
+   * The replacement list of rejected periodic snapshot indexes.
+   */
+  export type PeriodicSnapshotRejectionsParameters = {
+    timestamp: Datetime;
+    indexes: OplogIndex[];
+  };
+  /**
    * The agent released a host resource whose only durable content is its span, and the
    * span closed. `resource-start-index` is the `start` that opened the span.
    */
@@ -962,6 +981,26 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     resourceStartIndex?: OplogIndex;
     spanFinished: SpanFinished;
+  };
+  /**
+   * An agent waiting on the result of `invocation-id` asked to be woken when it is committed.
+   * `waiter-fingerprint` names the waiter's incarnation.
+   */
+  export type RpcWaiterRegisteredParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    waiterAgentId: AgentId;
+    waiterEnvironmentId: EnvironmentId;
+    waiterFingerprint: Uuid;
+  };
+  /**
+   * The waiters registered on `invocation-id` before this entry are no longer registered: they
+   * were woken after its result was committed, or the entry replaces a registration that a fork
+   * copied.
+   */
+  export type RpcWaitersWokenParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
   };
   export type OplogProcessorCheckpointParameters = {
     timestamp: Datetime;
@@ -1726,6 +1765,20 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'secret-stand-in-created'
     val: RawSecretStandInCreatedParameters
+  } |
+  /** An agent waiting on one of this agent's invocations asked to be woken when its result is committed */
+  {
+    tag: 'rpc-waiter-registered'
+    val: RpcWaiterRegisteredParameters
+  } |
+  /** The waiters of an invocation are no longer registered: they were woken, or a fork dropped them */
+  {
+    tag: 'rpc-waiters-woken'
+    val: RpcWaitersWokenParameters
+  } |
+  {
+    tag: 'periodic-snapshot-rejections'
+    val: RawPeriodicSnapshotRejectionsParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -2017,6 +2070,20 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'secret-stand-in-created'
     val: SecretStandInCreatedParameters
+  } |
+  /** An agent waiting on one of this agent's invocations asked to be woken when its result is committed */
+  {
+    tag: 'rpc-waiter-registered'
+    val: RpcWaiterRegisteredParameters
+  } |
+  /** The waiters of an invocation are no longer registered: they were woken, or a fork dropped them */
+  {
+    tag: 'rpc-waiters-woken'
+    val: RpcWaitersWokenParameters
+  } |
+  {
+    tag: 'periodic-snapshot-rejections'
+    val: PeriodicSnapshotRejectionsParameters
   };
   /**
    * The kind of an entity that runs inside an agent

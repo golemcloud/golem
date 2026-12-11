@@ -16,8 +16,8 @@ use crate::Tracing;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::PublicOplogEntryWithIndex;
 use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::model::{
     AgentStatus, IdempotencyKey, NamedRetryPolicy, OplogIndex, OwnedAgentId, Predicate,
     PredicateValue, PromiseId, RetryPolicy,
@@ -28,7 +28,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::components::rdb::docker_mysql::DockerMysqlRdb;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::dsl::{AgentResult, SETTLE_TIMEOUT, TestDsl, within};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::services::rdbms::RdbmsType;
 use golem_worker_executor::services::rdbms::mysql::MysqlType;
@@ -764,9 +764,13 @@ async fn check_rollback_is_rejected(
             if matches!(
                 reason.as_ref(),
                 WorkerExecutorError::Runtime { details }
+                    | WorkerExecutorError::InvocationFailed {
+                        error: golem_common::model::oplog::AgentError::Unknown(details),
+                        ..
+                    }
                     if details.contains("Transaction terminal does not match recorded Drop outcome")
             ),
-        "replay rejects the Rollback terminal where the oplog recorded Drop"
+        "replay must reject Drop where the oplog recorded Rollback"
     );
     assert_eq!(row_count(&run.pool, table).await?, 0);
     Ok(())
@@ -1160,6 +1164,7 @@ async fn idempotency_test<T: TestDatabase>(
 
 /// Injects `fail_on` into an insert transaction, then checks that the agent reads the table,
 /// before and after a restart, and deletes the rows.
+/// Runs both without and with concurrent statements on a sibling connection.
 async fn transaction_recovery_test<T: TestDatabase>(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -1167,6 +1172,30 @@ async fn transaction_recovery_test<T: TestDatabase>(
     db_address: &str,
     fail_on: TransactionFailOn,
     transaction_end: TransactionEnd,
+) -> anyhow::Result<()> {
+    for sibling in [false, true] {
+        transaction_recovery_run::<T>(
+            last_unique_id,
+            deps,
+            host_api_tests,
+            db_address,
+            fail_on.clone(),
+            transaction_end,
+            sibling,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn transaction_recovery_run<T: TestDatabase>(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    db_address: &str,
+    fail_on: TransactionFailOn,
+    transaction_end: TransactionEnd,
+    sibling: bool,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
@@ -1178,7 +1207,11 @@ async fn transaction_recovery_test<T: TestDatabase>(
         &executor,
         &component,
         db_address,
-        &format!("-{}", fail_on.name()),
+        &format!(
+            "-{}{}",
+            fail_on.name(),
+            if sibling { "-sibling" } else { "" }
+        ),
         1,
     )
     .await?;
@@ -1212,7 +1245,7 @@ async fn transaction_recovery_test<T: TestDatabase>(
         assert!(
             rdbms_result(result)
                 .expect_err("a lost transaction fails the guest method")
-                .contains("transaction was lost during reconstruction")
+                .contains("ResourceLost")
         );
     } else {
         check_test_result(&agent.worker_id, result, &insert_test);
@@ -1585,6 +1618,1079 @@ async fn rdbms_postgres_pre_commit_recovery_twice(
         TransactionEnd::Commit,
     )
     .await
+}
+
+/// The ids of the table's rows, in insertion order.
+async fn inserted_ids(pool: &sqlx::PgPool, table: &str) -> anyhow::Result<Vec<i32>> {
+    Ok(
+        sqlx::query_scalar(&format!("SELECT id FROM {table} ORDER BY seq"))
+            .fetch_all(pool)
+            .await?,
+    )
+}
+
+/// The oplog indexes of the `Start`s whose function name ends with `suffix`.
+fn starts_of(oplog: &[PublicOplogEntryWithIndex], suffix: &str) -> Vec<OplogIndex> {
+    oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start) if start.function_name.ends_with(suffix) => {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// One line per call-related oplog entry, for assertion messages.
+fn describe_calls(oplog: &[PublicOplogEntryWithIndex]) -> String {
+    oplog
+        .iter()
+        .filter_map(|entry| {
+            let kind = match &entry.entry {
+                PublicOplogEntry::Start(start) => format!("Start {}", start.function_name),
+                PublicOplogEntry::End(end) => format!("End of {}", end.start_index),
+                PublicOplogEntry::Cancelled(cancelled) => {
+                    format!("Cancelled {}", cancelled.start_index)
+                }
+                PublicOplogEntry::CompletionDiscarded(discarded) => {
+                    format!("CompletionDiscarded {}", discarded.start_index)
+                }
+                PublicOplogEntry::Error(_) => "Error".to_string(),
+                _ => return None,
+            };
+            Some(format!("{}: {kind}", entry.oplog_index))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn end_of(oplog: &[PublicOplogEntryWithIndex], start: OplogIndex) -> Option<OplogIndex> {
+    oplog.iter().find_map(|entry| match &entry.entry {
+        PublicOplogEntry::End(end) if end.start_index == start => Some(entry.oplog_index),
+        _ => None,
+    })
+}
+
+fn has_end(oplog: &[PublicOplogEntryWithIndex], start: OplogIndex) -> bool {
+    oplog
+        .iter()
+        .any(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start))
+}
+
+fn is_discarded(oplog: &[PublicOplogEntryWithIndex], start: OplogIndex) -> bool {
+    oplog.iter().any(|entry| {
+        matches!(&entry.entry, PublicOplogEntry::CompletionDiscarded(discarded) if discarded.start_index == start)
+    })
+}
+
+fn is_cancelled(oplog: &[PublicOplogEntryWithIndex], start: OplogIndex) -> bool {
+    oplog.iter().any(|entry| {
+        matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == start)
+    })
+}
+
+/// The number of terminals of each transaction scope.
+fn scope_terminals(oplog: &[PublicOplogEntryWithIndex]) -> Vec<usize> {
+    starts_of(oplog, "<scope:transaction>")
+        .into_iter()
+        .map(|scope| {
+            oplog
+                .iter()
+                .filter(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == scope))
+                .count()
+        })
+        .collect()
+}
+
+/// Starts an executor with a fresh `RelationalDatabases` agent and an empty table.
+async fn cancellation_fixture(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    postgres: &DockerPostgresRdb,
+    host_api_tests: &PrecompiledComponent,
+    scenario: &str,
+) -> anyhow::Result<(
+    TestContext,
+    TestWorkerExecutor,
+    ComponentDto,
+    OwnedAgentId,
+    ParsedAgentKey,
+    sqlx::PgPool,
+    String,
+)> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    // The slow statements and the `pg_stat_activity` probe are not analyzable SQL.
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .update_agent_provision_config("RelationalDatabases", |config| {
+            config.initial_permissions.lower_bound.positive.push(
+                golem_common::model::card::parse_polymorphic_permission(
+                    "rdbms(?env) @ * : unanalyzed : database(postgres)",
+                )
+                .unwrap(),
+            );
+        })
+        .store()
+        .await?;
+    let address = postgres.public_connection_string();
+    let pool = sqlx::PgPool::connect(&address).await?;
+    let table = format!("dropped_calls_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE TABLE {table} (seq SERIAL, id INT)"))
+        .execute(&pool)
+        .await?;
+    let mut agents =
+        start_rdbms_agents::<PostgresType>(&executor, &component, &address, scenario, 1).await?;
+    let agent = agents.remove(0);
+    Ok((
+        context,
+        executor,
+        component,
+        agent.worker_id,
+        agent.key,
+        pool,
+        table,
+    ))
+}
+
+async fn run_cancellation_scenario(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &ParsedAgentKey,
+    address: String,
+    scenario: &str,
+    table: &str,
+) -> anyhow::Result<String> {
+    let result = tokio::time::timeout(
+        Duration::from_secs(60),
+        executor.invoke_and_await_agent(
+            component,
+            agent,
+            "postgres_cancellation",
+            data_value!(scenario, address, table.to_string()),
+        ),
+    )
+    .await??
+    .into_typed::<Result<String, String>>()?;
+    let outcome = result.map_err(|error| anyhow::anyhow!("{scenario}: {error}"))?;
+    Ok(outcome
+        .strip_prefix(&format!("{scenario}:"))
+        .expect("the scenario echoes its name")
+        .to_string())
+}
+
+/// What the oplog records for the statements with the given function suffix.
+#[derive(Clone, Copy, Debug)]
+enum DroppedStatement {
+    /// The statement ran: its `End` is recorded and its completion discarded, never cancelled.
+    Dispatched(&'static str),
+    Unchecked,
+}
+
+/// Waits until the oplog and the database reach the expected final state: every transaction
+/// scope has exactly one terminal, the table holds `ids`, and the dropped statement is recorded
+/// as `dropped` says. Background drops and dispatched statements may finish after the
+/// invocation returns.
+async fn await_settled(
+    executor: &TestWorkerExecutor,
+    worker: &OwnedAgentId,
+    pool: &sqlx::PgPool,
+    table: &str,
+    scenario: &str,
+    ids: &[i32],
+    dropped: DroppedStatement,
+) -> anyhow::Result<()> {
+    use DroppedStatement::*;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let oplog = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
+        let terminals = scope_terminals(&oplog);
+        assert!(
+            terminals.iter().all(|n| *n <= 1),
+            "{scenario}: a transaction scope has more than one terminal: {terminals:?}"
+        );
+        let mut actual = inserted_ids(pool, table).await?;
+        actual.sort_unstable();
+        let statements = match dropped {
+            Dispatched(suffix) => {
+                let starts = starts_of(&oplog, suffix);
+                let target = *starts.last().expect("the dropped statement's Start");
+                assert!(
+                    !is_cancelled(&oplog, target),
+                    "{scenario}: a dispatched call is not cancelled"
+                );
+                has_end(&oplog, target) && is_discarded(&oplog, target)
+            }
+            Unchecked => true,
+        };
+        if terminals.iter().all(|n| *n == 1) && actual == ids && statements {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{scenario}: scope terminals {terminals:?}, ids {actual:?}, statement recorded {statements}\n{}",
+            describe_calls(&oplog)
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Ok(())
+}
+
+#[test]
+#[test_r::timeout("600s")]
+async fn rdbms_postgres_dropped_calls_survive_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    postgres: &DockerPostgresRdb,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use DroppedStatement::*;
+    // (scenario, the ids the database holds in insertion order, the dropped statement)
+    for (scenario, ids, dropped) in [
+        ("commit-then-rollback", vec![1], Unchecked),
+        ("rollback-then-commit", vec![], Unchecked),
+        ("commit-dropped", vec![1], Unchecked),
+        (
+            "execute-dropped",
+            vec![],
+            Dispatched("db-transaction::execute"),
+        ),
+        (
+            "connection-dropped",
+            vec![1],
+            Dispatched("db-connection::execute"),
+        ),
+        (
+            "waiting-dropped",
+            vec![1],
+            Dispatched("db-connection::execute"),
+        ),
+        (
+            "waiting-dropped-then-begin",
+            vec![1, 2],
+            Dispatched("db-connection::execute"),
+        ),
+        ("begin-dropped", vec![], Unchecked),
+        ("begin-dropped-late", vec![], Unchecked),
+        ("stream-outlives-transaction", vec![], Unchecked),
+    ] {
+        let (context, executor, component, worker, agent, pool, table) =
+            cancellation_fixture(last_unique_id, deps, postgres, host_api_tests, scenario).await?;
+        let outcome = run_cancellation_scenario(
+            &executor,
+            &component,
+            &agent,
+            postgres.public_connection_string(),
+            scenario,
+            &table,
+        )
+        .await?;
+        tracing::info!("{scenario}: {outcome}");
+
+        await_settled(&executor, &worker, &pool, &table, scenario, &ids, dropped).await?;
+        drop(executor);
+        let executor = start(deps, &context).await?;
+        executor
+            .invoke_and_await_agent(&component, &agent, "check", data_value!())
+            .await?;
+
+        await_settled(&executor, &worker, &pool, &table, scenario, &ids, dropped).await?;
+        sqlx::query(&format!("DROP TABLE {table}"))
+            .execute(&pool)
+            .await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn rdbms_postgres_stream_read_after_transaction_drop_returns_typed_loss(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    postgres: &DockerPostgresRdb,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (scenario, expected_ids) in [
+        ("stream-read-after-transaction-drop", vec![]),
+        ("stream-read-after-transaction-replaced", vec![1]),
+    ] {
+        let (_context, executor, component, worker, agent, pool, table) =
+            cancellation_fixture(last_unique_id, deps, postgres, host_api_tests, scenario).await?;
+        let outcome = run_cancellation_scenario(
+            &executor,
+            &component,
+            &agent,
+            postgres.public_connection_string(),
+            scenario,
+            &table,
+        )
+        .await?;
+        assert_eq!(outcome, "resource-lost;resource-lost");
+        assert_eq!(inserted_ids(&pool, &table).await?, expected_ids);
+
+        // A fresh call proves that the typed failures left the agent usable and lets the
+        // preceding invocation settle before the oplog checks and the reconstruction.
+        executor
+            .invoke_and_await_agent(&component, &agent, "check", data_value!())
+            .await?;
+        let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        OplogShape::of(&oplog).assert_settled();
+        for suffix in [
+            "db-result-stream::get-next",
+            "db-result-stream::get-columns",
+        ] {
+            let starts = starts_of(&oplog, suffix);
+            assert_eq!(starts.len(), 1, "{scenario}: {suffix} records its Start");
+            assert!(
+                has_end(&oplog, starts[0]),
+                "{scenario}: {suffix} records its End"
+            );
+        }
+
+        let executor = executor.restart(Teardown::Drop).await?;
+        executor
+            .invoke_and_await_agent(&component, &agent, "check", data_value!())
+            .await?;
+        assert_eq!(inserted_ids(&pool, &table).await?, expected_ids);
+        let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        OplogShape::of(&oplog).assert_settled();
+        sqlx::query(&format!("DROP TABLE {table}"))
+            .execute(&pool)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The guest drops a dispatched statement, and the executor restarts while the database still
+/// runs it. Its `Start` stays without a terminal: replay parks the dropped call, as live
+/// execution would have. A transaction statement's effect does not survive the transaction's
+/// drop; a connection statement's effect stays unknown, and nothing observes it.
+#[test]
+#[test_r::timeout("300s")]
+async fn rdbms_postgres_dropped_statement_interrupted_by_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    postgres: &DockerPostgresRdb,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (scenario, suffix, transactional) in [
+        ("execute-dropped-running", "db-transaction::execute", true),
+        (
+            "connection-dropped-running",
+            "db-connection::execute",
+            false,
+        ),
+    ] {
+        let (context, executor, component, worker, agent, pool, table) =
+            cancellation_fixture(last_unique_id, deps, postgres, host_api_tests, scenario).await?;
+        run_cancellation_scenario(
+            &executor,
+            &component,
+            &agent,
+            postgres.public_connection_string(),
+            scenario,
+            &table,
+        )
+        .await?;
+        let running: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM pg_stat_activity WHERE query LIKE 'INSERT INTO {table}%'"
+        ))
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            running, 1,
+            "{scenario}: the statement still runs at the restart"
+        );
+        drop(executor);
+
+        for _ in 0..2 {
+            let executor = start(deps, &context).await?;
+            executor
+                .invoke_and_await_agent(&component, &agent, "check", data_value!())
+                .await?;
+            let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            let calls = describe_calls(&oplog);
+            let starts = starts_of(&oplog, suffix);
+            assert_eq!(starts.len(), 1, "{scenario}\n{calls}");
+            assert!(!has_end(&oplog, starts[0]), "{scenario}\n{calls}");
+            assert!(!is_cancelled(&oplog, starts[0]), "{scenario}\n{calls}");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+                let terminals = scope_terminals(&oplog);
+                assert!(
+                    terminals.iter().all(|n| *n <= 1),
+                    "{scenario}\n{}",
+                    describe_calls(&oplog)
+                );
+                if terminals.len() == usize::from(transactional)
+                    && terminals.iter().all(|n| *n == 1)
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{scenario}: scope terminals {terminals:?}\n{}",
+                    describe_calls(&oplog)
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            drop(executor);
+        }
+        if transactional {
+            // Let the interrupted statement finish in the database before checking it.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(
+                inserted_ids(&pool, &table).await?,
+                Vec::<i32>::new(),
+                "{scenario}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A crash after the begin's admission `End` but before its transaction scope `Start`, while a
+/// connection statement waits behind the begin.
+#[test]
+#[test_r::timeout("120s")]
+async fn rdbms_postgres_crash_before_transaction_scope_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    postgres: &DockerPostgresRdb,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::host_functions::HostFunctionName;
+
+    let scenario = "begin-with-queued";
+    let (_context, executor, component, worker, agent, pool, table) =
+        cancellation_fixture(last_unique_id, deps, postgres, host_api_tests, scenario).await?;
+    executor.fail_next_oplog_start(
+        &worker.agent_id,
+        HostFunctionName::Custom("<scope:transaction>".to_string()),
+    );
+    run_cancellation_scenario(
+        &executor,
+        &component,
+        &agent,
+        postgres.public_connection_string(),
+        scenario,
+        &table,
+    )
+    .await?;
+
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let begins = starts_of(&oplog, "db-connection::begin-transaction");
+    let scopes = starts_of(&oplog, "<scope:transaction>");
+    assert_eq!(begins.len(), 1, "the recorded admission replays");
+    assert_eq!(scopes.len(), 1, "the failed scope Start is not durable");
+    assert!(has_end(&oplog, begins[0]));
+    assert!(begins[0] < scopes[0]);
+    assert_eq!(scope_terminals(&oplog), vec![1]);
+    // Pool statements do not wait for transaction scope creation. Both writes survive.
+    let queued = starts_of(&oplog, "db-connection::execute");
+    let in_transaction = starts_of(&oplog, "db-transaction::execute");
+    assert_eq!((queued.len(), in_transaction.len()), (1, 1));
+    let calls = describe_calls(&oplog);
+    assert!(has_end(&oplog, queued[0]), "{calls}");
+    assert!(has_end(&oplog, in_transaction[0]), "{calls}");
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2], "{calls}");
+    Ok(())
+}
+
+/// The second statement appends its `Start` before the first, then the first crashes at its
+/// `End`. The independent second statement finishes before the first is repaired.
+#[test]
+#[test_r::timeout("120s")]
+async fn rdbms_postgres_repairs_statement_with_an_independent_completed_successor(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    postgres: &DockerPostgresRdb,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::host_functions::HostFunctionName;
+    use golem_worker_executor_test_utils::ReplayAdmissionStage;
+
+    let scenario = "issue-order";
+    let (_context, executor, component, worker, agent, pool, table) =
+        cancellation_fixture(last_unique_id, deps, postgres, host_api_tests, scenario).await?;
+    let mut first_start = executor.gate_next_replay_access_admission(
+        &worker.agent_id,
+        "db-connection::query",
+        ReplayAdmissionStage::BeforeLiveStart,
+    );
+    let (entered, release) = executor.gate_next_oplog_function_end(
+        &worker.agent_id,
+        HostFunctionName::RdbmsPostgresDbConnectionQuery,
+        true,
+    );
+    let invocation = run_cancellation_scenario(
+        &executor,
+        &component,
+        &agent,
+        postgres.public_connection_string(),
+        scenario,
+        &table,
+    );
+    let coordinate = async {
+        tokio::time::timeout(Duration::from_secs(30), first_start.entered())
+            .await
+            .expect("the first statement reaches its Start");
+        loop {
+            executor.commit_oplog(&worker.agent_id).await?;
+            let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            if starts_of(&oplog, "db-connection::execute")
+                .first()
+                .is_some_and(|start| has_end(&oplog, *start))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        first_start.release();
+        tokio::time::timeout(Duration::from_secs(30), entered)
+            .await
+            .expect("the first statement reaches its End in time")
+            .expect("the first statement reaches its End");
+        release.send(()).expect("the End is still waiting");
+        Ok::<_, anyhow::Error>(())
+    };
+    let (outcome, coordinated) = tokio::join!(invocation, coordinate);
+    coordinated?;
+    let outcome = outcome?;
+    tracing::info!("{scenario}: {outcome}");
+
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let first = starts_of(&oplog, "db-connection::query");
+    let second = starts_of(&oplog, "db-connection::execute");
+    let calls = describe_calls(&oplog);
+    assert!(
+        second[0] < first[0],
+        "the second statement started first: {outcome}\n{calls}"
+    );
+    // The first Start is held until the second Start is durable. The second statement is
+    // independent and finishes while the first query sleeps in the database.
+    let trap = oplog
+        .iter()
+        .find_map(|entry| {
+            matches!(entry.entry, PublicOplogEntry::Error(_)).then_some(entry.oplog_index)
+        })
+        .expect("the injected End failure traps");
+    assert!(
+        end_of(&oplog, second[0]).is_some_and(|end| end < trap),
+        "the second statement completes before the trap\n{calls}"
+    );
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 1, 2], "{outcome}\n{calls}");
+    Ok(())
+}
+
+/// A dispatched statement is dropped, then its independent successor crashes at its `End`.
+#[test]
+#[test_r::timeout("120s")]
+async fn rdbms_postgres_dropped_statement_before_incomplete_successor(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    postgres: &DockerPostgresRdb,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::host_functions::HostFunctionName;
+
+    let scenario = "cancelled-then-incomplete";
+    let (_context, executor, component, worker, agent, pool, table) =
+        cancellation_fixture(last_unique_id, deps, postgres, host_api_tests, scenario).await?;
+    let (entered, release) = executor.gate_next_oplog_function_end(
+        &worker.agent_id,
+        HostFunctionName::RdbmsPostgresDbConnectionQuery,
+        true,
+    );
+    let invocation = run_cancellation_scenario(
+        &executor,
+        &component,
+        &agent,
+        postgres.public_connection_string(),
+        scenario,
+        &table,
+    );
+    let crash = async {
+        tokio::time::timeout(Duration::from_secs(30), entered)
+            .await
+            .expect("the successor reaches its End in time")
+            .expect("the successor reaches its End");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            executor.commit_oplog(&worker.agent_id).await?;
+            let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            let insert = starts_of(&oplog, "db-connection::execute")[0];
+            if has_end(&oplog, insert) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the insert records its End"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        release.send(()).expect("the End is still waiting");
+        Ok::<_, anyhow::Error>(())
+    };
+    let (outcome, crash) = tokio::join!(invocation, crash);
+    crash?;
+    let outcome = outcome?;
+    tracing::info!("{scenario}: {outcome}");
+
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let calls = describe_calls(&oplog);
+    let executes = starts_of(&oplog, "db-connection::execute");
+    assert!(
+        !is_cancelled(&oplog, executes[0]),
+        "the dispatched insert is not cancelled\n{calls}"
+    );
+    assert!(has_end(&oplog, executes[0]), "{calls}");
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2, 2], "{outcome}\n{calls}");
+    Ok(())
+}
+
+/// A transaction commits after its child's SQL completes but before the child's End append
+/// fails. Reconstruction repairs the child with typed loss under its original Start, after
+/// the parent's End. Neither recovery nor an additional restart repeats the SQL effect.
+#[test]
+#[test_r::timeout("120s")]
+async fn rdbms_postgres_transaction_end_precedes_incomplete_child_repair(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    postgres: &DockerPostgresRdb,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::PromiseId;
+    let scenario = "transaction-end-before-child-repair";
+    let (context, executor, component, worker, agent, pool, table) =
+        cancellation_fixture(last_unique_id, deps, postgres, host_api_tests, scenario).await?;
+    let mut lock = pool.begin().await?;
+    sqlx::query(&format!(
+        "SELECT pg_advisory_xact_lock(hashtext('{table}'))"
+    ))
+    .execute(&mut *lock)
+    .await?;
+    let gate: PromiseId = executor
+        .invoke_and_await_agent(&component, &agent, "create_gate", data_value!())
+        .await?
+        .into_typed()?;
+    let invocation = {
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        let input = data_value!(
+            postgres.public_connection_string(),
+            table.clone(),
+            gate.clone()
+        );
+        tokio::spawn(async move {
+            executor
+                .invoke_and_await_agent(
+                    &component,
+                    &agent,
+                    "postgres_transaction_commit_before_child_completion",
+                    input,
+                )
+                .await
+        })
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while starts_of(
+        &executor.get_oplog(&worker, OplogIndex::INITIAL).await?,
+        "db-transaction::execute",
+    )
+    .len()
+        < 2
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the waiting statement starts"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let child = starts_of(&oplog, "db-transaction::execute")[1];
+    let (child_ended, release_child) = executor.gate_oplog_function_end_at(
+        &worker.agent_id,
+        HostFunctionName::RdbmsPostgresDbTransactionExecute,
+        child,
+        true,
+    );
+    lock.commit().await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the dispatched statement reaches its refused End append",
+        child_ended,
+    )
+    .await??;
+    executor
+        .complete_promise(&context.default_environment_id, &gate, vec![])
+        .await?;
+    let transaction_end = within(
+        SETTLE_TIMEOUT,
+        "the transaction ends before its child",
+        async {
+            loop {
+                executor.commit_oplog(&worker.agent_id).await?;
+                let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+                let begin = starts_of(&oplog, TRANSACTION_SCOPE)[0];
+                if let Some(end) = end_of(&oplog, begin) {
+                    assert!(!has_end(&oplog, child), "the child End was not accepted");
+                    return Ok::<_, anyhow::Error>(end);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        },
+    )
+    .await??;
+    release_child
+        .send(())
+        .expect("the child End is still waiting");
+    let outcome = tokio::time::timeout(Duration::from_secs(60), invocation)
+        .await???
+        .into_typed::<Result<String, String>>()?;
+    assert_eq!(outcome, Ok("resource-lost".to_string()));
+
+    let check = |oplog: &[PublicOplogEntryWithIndex]| {
+        let calls = describe_calls(oplog);
+        let starts = starts_of(oplog, "db-transaction::execute");
+        assert_eq!(starts.len(), 3, "{calls}");
+        let cancelled = starts.iter().filter(|s| is_cancelled(oplog, **s)).count();
+        assert_eq!(
+            cancelled, 0,
+            "no dispatched statement is Cancelled\n{calls}"
+        );
+        assert!(has_end(oplog, starts[1]), "{calls}");
+        assert!(
+            end_of(oplog, starts[1]).unwrap() > transaction_end,
+            "{calls}"
+        );
+        assert_eq!(scope_terminals(oplog), vec![1], "{calls}");
+    };
+    check(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?);
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2]);
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "check", data_value!())
+        .await?;
+    check(&executor.get_oplog(&worker, OplogIndex::INITIAL).await?);
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2]);
+    sqlx::query(&format!("DROP TABLE {table}"))
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+/// Three pool statements share one connection resource. B and C finish while A is blocked;
+/// dropping B's future does not undo its already dispatched database effect. Its host
+/// completion may already have reached the guest before the Rust future is dropped.
+#[test]
+#[test_r::timeout("120s")]
+async fn rdbms_postgres_dropped_pool_statement_does_not_wait_for_its_sibling(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    postgres: &DockerPostgresRdb,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::PromiseId;
+    let scenario = "cancelled-connection-statement";
+    let (context, executor, component, worker, agent, pool, table) =
+        cancellation_fixture(last_unique_id, deps, postgres, host_api_tests, scenario).await?;
+    let mut lock = pool.begin().await?;
+    sqlx::query(&format!(
+        "SELECT pg_advisory_xact_lock(hashtext('{table}'))"
+    ))
+    .execute(&mut *lock)
+    .await?;
+    let gate: PromiseId = executor
+        .invoke_and_await_agent(&component, &agent, "create_gate", data_value!())
+        .await?
+        .into_typed()?;
+    let invocation = {
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        let input = data_value!(
+            postgres.public_connection_string(),
+            table.clone(),
+            gate.clone()
+        );
+        tokio::spawn(async move {
+            executor
+                .invoke_and_await_agent(
+                    &component,
+                    &agent,
+                    "postgres_cancelled_connection_statement",
+                    input,
+                )
+                .await
+        })
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let executes = loop {
+        executor.commit_oplog(&worker.agent_id).await?;
+        let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let executes = starts_of(&oplog, "db-connection::execute");
+        if executes.len() == 3 {
+            break executes;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the three statements start\n{}",
+            describe_calls(&oplog)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let dropped = executes[1];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut ids = inserted_ids(&pool, &table).await?;
+        ids.sort_unstable();
+        if ids == vec![2, 3] {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "B and C finish while A is blocked: {ids:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    executor
+        .complete_promise(&context.default_environment_id, &gate, vec![])
+        .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        executor.commit_oplog(&worker.agent_id).await?;
+        let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let logged = oplog.iter().any(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Log(log)
+                if log.message.contains("dropped the waiting statement"))
+        });
+        if logged {
+            assert!(
+                !is_cancelled(&oplog, dropped),
+                "a dispatched statement is not cancelled\n{}",
+                describe_calls(&oplog)
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the guest drops the waiting statement"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !invocation.is_finished(),
+        "A still waits on the database lock"
+    );
+    lock.commit().await?;
+    let outcome = tokio::time::timeout(Duration::from_secs(60), invocation)
+        .await???
+        .into_typed::<Result<String, String>>()?;
+    assert_eq!(outcome, Ok(String::new()));
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "check", data_value!())
+        .await?;
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![2, 3], "replay repeats neither effect");
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(has_end(&oplog, dropped), "{}", describe_calls(&oplog));
+    let consumption_markers = oplog
+        .iter()
+        .filter(|entry| match &entry.entry {
+            PublicOplogEntry::CompletionDelivered(delivered) => delivered.start_index == dropped,
+            PublicOplogEntry::CompletionDiscarded(discarded) => discarded.start_index == dropped,
+            _ => false,
+        })
+        .count();
+    assert_eq!(consumption_markers, 1, "{}", describe_calls(&oplog));
+    sqlx::query(&format!("DROP TABLE {table}"))
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+/// A statement issued behind a native cursor executes once the cursor is released. Dropping
+/// its pending completion at a gated End preserves its effect and later replay.
+#[test]
+#[test_r::timeout("120s")]
+async fn rdbms_postgres_dropped_statement_behind_stream_completes_and_replays(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    postgres: &DockerPostgresRdb,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::PromiseId;
+    let scenario = "cancelled-statement-behind-stream";
+    let (context, executor, component, worker, agent, pool, table) =
+        cancellation_fixture(last_unique_id, deps, postgres, host_api_tests, scenario).await?;
+    let mut lock = pool.begin().await?;
+    sqlx::query(&format!(
+        "SELECT pg_advisory_xact_lock(hashtext('{table}'))"
+    ))
+    .execute(&mut *lock)
+    .await?;
+    let gate: PromiseId = executor
+        .invoke_and_await_agent(&component, &agent, "create_gate", data_value!())
+        .await?
+        .into_typed()?;
+    let drop_statement: PromiseId = executor
+        .invoke_and_await_agent(&component, &agent, "create_gate", data_value!())
+        .await?
+        .into_typed()?;
+    let invocation = {
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        let input = data_value!(
+            postgres.public_connection_string(),
+            table.clone(),
+            gate.clone(),
+            drop_statement.clone()
+        );
+        tokio::spawn(async move {
+            executor
+                .invoke_and_await_agent(
+                    &component,
+                    &agent,
+                    "postgres_cancelled_statement_behind_stream",
+                    input,
+                )
+                .await
+        })
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let executes = loop {
+        executor.commit_oplog(&worker.agent_id).await?;
+        let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let executes = starts_of(&oplog, "db-transaction::execute");
+        if executes.len() == 2 {
+            break executes;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the cursor and waiting statement start\n{}",
+            describe_calls(&oplog)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let dropped = executes[1];
+    let (child_ended, release_child) = executor.gate_oplog_function_end_at(
+        &worker.agent_id,
+        HostFunctionName::RdbmsPostgresDbTransactionExecute,
+        dropped,
+        false,
+    );
+    executor
+        .complete_promise(&context.default_environment_id, &gate, vec![])
+        .await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the insert executes after cursor release",
+        child_ended,
+    )
+    .await??;
+    executor
+        .complete_promise(&context.default_environment_id, &drop_statement, vec![])
+        .await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+             AND query LIKE $1 AND pid <> pg_backend_pid()",
+        )
+        .bind(format!("%SELECT 3%{table}%"))
+        .fetch_one(&pool)
+        .await?;
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the next statement waits in the database"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let next = starts_of(&oplog, "db-transaction::execute")[2];
+    assert!(
+        !is_cancelled(&oplog, dropped) && !has_end(&oplog, next),
+        "the dispatched call is not cancelled while its sibling waits\n{}",
+        describe_calls(&oplog)
+    );
+    release_child.send(()).expect("the child End is waiting");
+    lock.commit().await?;
+    let outcome = tokio::time::timeout(Duration::from_secs(60), invocation)
+        .await???
+        .into_typed::<Result<String, String>>()?;
+    assert_eq!(outcome, Ok(String::new()));
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2, 3]);
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "check", data_value!())
+        .await?;
+    let mut ids = inserted_ids(&pool, &table).await?;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2, 3], "replay repeats no effect");
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let cancelled = oplog
+        .iter()
+        .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == dropped))
+        .count();
+    assert!(
+        cancelled == 0
+            && has_end(&oplog, dropped)
+            && is_discarded(&oplog, dropped)
+            && has_end(&oplog, next),
+        "{}",
+        describe_calls(&oplog)
+    );
+    assert_eq!(
+        scope_terminals(&oplog),
+        vec![1],
+        "{}",
+        describe_calls(&oplog)
+    );
+    sqlx::query(&format!("DROP TABLE {table}"))
+        .execute(&pool)
+        .await?;
+    Ok(())
 }
 
 #[test]

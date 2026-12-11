@@ -350,6 +350,89 @@ impl DurableHttpBodyProducer {
             finished: false,
         }
     }
+
+    /// Stops a native read of the body between reads, as a guest that drops the body stream
+    /// does: the durable task finalizes the consume-body parent without reading more upstream
+    /// bytes, and this waits for that acknowledgement.
+    pub async fn cancel_native(&mut self) -> wasmtime::Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        let (ack, acknowledged) = oneshot::channel();
+        match self.demand_tx.try_send(HttpBodyDemand::Cancel(ack)) {
+            Ok(()) => self.demand_signal.observe(),
+            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                return Err(wasmtime::Error::msg(
+                    "consume-body demand channel unexpectedly full",
+                ));
+            }
+        }
+        let _ = acknowledged.await;
+        Ok(())
+    }
+
+    pub async fn read_native(&mut self) -> wasmtime::Result<Option<Bytes>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let pending = match self.pending.take() {
+            Some(pending) => pending,
+            None => {
+                let (reply, received) = oneshot::channel();
+                let (cancel, cancellation) = oneshot::channel();
+                let (cancel_ack, acknowledged) = oneshot::channel();
+                self.demand_tx
+                    .try_send(HttpBodyDemand::Read {
+                        reply,
+                        cancel: cancellation,
+                        cancel_ack,
+                        guest: false,
+                    })
+                    .map_err(|error| {
+                        wasmtime::Error::msg(format!("consume-body demand failed: {error}"))
+                    })?;
+                self.demand_signal.observe();
+                PendingHttpBodyRead {
+                    reply: received,
+                    ready_reply: None,
+                    cancel: Some(cancel),
+                    cancel_ack: Some(acknowledged),
+                    cancelling: false,
+                }
+            }
+        };
+        // Keep the demand on the producer across cancellation of the read future.
+        let pending = self.pending.insert(pending);
+        let reply = (&mut pending.reply).await;
+        self.pending = None;
+        match reply.map_err(|_| wasmtime::Error::msg("consume-body durable task is gone"))? {
+            HttpBodyChunkReply::Data { bytes, delivery } => {
+                delivery.observed();
+                Ok(Some(bytes))
+            }
+            HttpBodyChunkReply::End { delivery } => {
+                delivery.observed();
+                self.finished = true;
+                Ok(None)
+            }
+            HttpBodyChunkReply::Cancelled { delivery } => {
+                delivery.observed();
+                self.finished = true;
+                Ok(None)
+            }
+            HttpBodyChunkReply::Failed {
+                message,
+                trap_context,
+            } => {
+                self.finished = true;
+                Err(wasmtime::Error::from_anyhow(
+                    mark_durable_call_trap_context(anyhow::anyhow!(message), trap_context),
+                ))
+            }
+        }
+    }
 }
 
 impl<D> StreamProducer<D> for DurableHttpBodyProducer {

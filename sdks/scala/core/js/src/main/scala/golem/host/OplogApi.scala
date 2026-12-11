@@ -50,15 +50,15 @@ object OplogApi {
   )
 
   enum OwnerKind {
-    case ComponentAgent, EphemeralExternalTool, OplogProcessor
+    case ComponentAgent, OplogProcessor, StandaloneTool
   }
 
   object OwnerKind {
     private[host] def fromJs(raw: String): OwnerKind = raw match {
-      case "component-agent"         => ComponentAgent
-      case "ephemeral-external-tool" => EphemeralExternalTool
-      case "oplog-processor"         => OplogProcessor
-      case other                     => throw new IllegalArgumentException(s"Unknown owner kind: $other")
+      case "component-agent" => ComponentAgent
+      case "oplog-processor" => OplogProcessor
+      case "standalone-tool" => StandaloneTool
+      case other             => throw new IllegalArgumentException(s"Unknown owner kind: $other")
     }
   }
 
@@ -576,6 +576,9 @@ object OplogApi {
     final case class SnapshotConfirmed(ts: ContextApi.DateTime, filesystemSnapshot: String) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
+    final case class PeriodicSnapshotRejections(ts: ContextApi.DateTime, indexes: List[OplogIndex]) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class SecretStandInCreated(ts: ContextApi.DateTime, secret: String) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
@@ -588,6 +591,18 @@ object OplogApi {
     }
     final case class FilesystemOrderingPoint(ts: ContextApi.DateTime, anchor: OplogIndex, point: BigInt)
         extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
+    final case class RpcWaiterRegistered(
+      ts: ContextApi.DateTime,
+      invocationId: UUID,
+      waiterAgentId: AgentId,
+      waiterEnvironmentId: UUID,
+      waiterFingerprint: UUID
+    ) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
+    final case class RpcWaitersWoken(ts: ContextApi.DateTime, invocationId: UUID) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
     final case class OplogProcessorCheckpoint(params: OplogProcessorCheckpointParameters) extends OplogEntry {
@@ -729,6 +744,12 @@ object OplogApi {
         case "snapshot-confirmed" =>
           val sc = v.asInstanceOf[JsSnapshotConfirmedParameters]
           SnapshotConfirmed(ts = parseDateTime(sc.timestamp), filesystemSnapshot = sc.filesystemSnapshot)
+        case "periodic-snapshot-rejections" =>
+          val rejections = v.asInstanceOf[JsPeriodicSnapshotRejectionsParameters]
+          PeriodicSnapshotRejections(
+            parseDateTime(rejections.timestamp),
+            rejections.indexes.toList.map(i => BigInt(i.toString))
+          )
         case "secret-stand-in-created" =>
           val sc = v.asInstanceOf[JsSecretStandInCreatedParameters]
           SecretStandInCreated(ts = parseDateTime(sc.timestamp), secret = sc.secret)
@@ -746,6 +767,18 @@ object OplogApi {
             anchor = BigInt(fp.anchor.toString),
             point = BigInt(fp.point.toString)
           )
+        case "rpc-waiter-registered" =>
+          val rw = v.asInstanceOf[JsRpcWaiterRegisteredParameters]
+          RpcWaiterRegistered(
+            ts = parseDateTime(rw.timestamp),
+            invocationId = JsUuid.toUuid(rw.invocationId),
+            waiterAgentId = parseAgentId(rw.waiterAgentId),
+            waiterEnvironmentId = JsUuid.toUuid(rw.waiterEnvironmentId.uuid),
+            waiterFingerprint = JsUuid.toUuid(rw.waiterFingerprint)
+          )
+        case "rpc-waiters-woken" =>
+          val ww = v.asInstanceOf[JsRpcWaitersWokenParameters]
+          RpcWaitersWoken(ts = parseDateTime(ww.timestamp), invocationId = JsUuid.toUuid(ww.invocationId))
         case "oplog-processor-checkpoint" =>
           val cp = v.asInstanceOf[JsOplogProcessorCheckpointParameters]
           OplogProcessorCheckpoint(

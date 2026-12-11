@@ -20,6 +20,7 @@ use crate::command::api::secret::SecretSubcommand;
 use crate::command::api_token::ApiTokenSubcommand;
 use crate::command::card::CardSubcommand;
 use crate::command::component::ComponentSubcommand;
+use crate::command::config::ConfigSubcommand;
 use crate::command::environment::EnvironmentSubcommand;
 use crate::command::exec::ExecSubcommand;
 use crate::command::invocation::InvocationSubcommand;
@@ -1013,6 +1014,11 @@ pub enum GolemCliSubcommand {
         #[clap(subcommand)]
         subcommand: SecretSubcommand,
     },
+    /// Inspect static config resolved from local manifests and built owner schemas
+    Config {
+        #[clap(subcommand)]
+        subcommand: ConfigSubcommand,
+    },
     /// Manage retry policies
     RetryPolicy {
         #[clap(subcommand)]
@@ -1135,6 +1141,9 @@ pub mod shared_args {
         /// faster start. Mutually exclusive with `--step`.
         #[clap(long, default_value = "false", conflicts_with = "step")]
         pub skip_check: bool,
+        /// Calculate and report gzip sizes of final components, reusing cached measurements when unchanged.
+        #[arg(long)]
+        pub gzip_size: bool,
         #[command(flatten)]
         pub force_build: ForceBuildArg,
         /// Internal flag for REPL reload
@@ -1656,8 +1665,8 @@ pub mod component {
         ManifestTrace {
             #[command(flatten)]
             component_name: OptionalComponentNames,
-            /// Build the selected components first, so that the trace includes the agent types of
-            /// every component. Up-to-date components are not rebuilt.
+            /// Build the selected components and resolve static config using their schemas and
+            /// code defaults. Up-to-date components are not rebuilt. Does not inspect deployed state.
             #[clap(long, default_value = "false")]
             build: bool,
         },
@@ -2302,10 +2311,8 @@ pub mod api {
             Create {
                 /// Path of the secret (dot-separated, e.g. "apiKey" or "db.password").
                 ///
-                /// Each segment is normalized to lowerCamelCase on creation, so
-                /// `db.password`, `Db.Password` and `db.PASSWORD` all resolve to the
-                /// same canonical path `db.password`. The canonical form is what is
-                /// used for lookups and shown in `secret get` / `secret list`.
+                /// Each segment is case-sensitive, so `db.password` and `Db.Password`
+                /// identify different secrets.
                 #[arg(value_parser = parse_secret_path)]
                 path: AgentSecretPath,
                 /// Type of the secret, in the source language of the current
@@ -2729,6 +2736,33 @@ pub mod resource_definition {
     }
 }
 
+pub mod config {
+    use clap::Subcommand;
+    use golem_common::model::agent::AgentTypeName;
+    use golem_common::model::component::ComponentName;
+
+    #[derive(Debug, Subcommand)]
+    pub enum ConfigSubcommand {
+        /// List static field types, resolved fills and source layers
+        List {
+            /// Limit inspection to one agent type, using its exact declared name
+            #[arg(long)]
+            agent_type: Option<AgentTypeName>,
+            /// Limit inspection to one component
+            #[arg(long)]
+            component: Option<ComponentName>,
+        },
+        /// Inspect an exact AgentType.field path
+        Get {
+            /// Exact AgentType.field path to inspect
+            field: String,
+            /// Limit inspection to one component
+            #[arg(long)]
+            component: Option<ComponentName>,
+        },
+    }
+}
+
 pub mod invocation {
     use crate::model::agent::RawAgentId;
     use clap::{Args, Subcommand, ValueEnum};
@@ -2789,6 +2823,21 @@ pub mod invocation {
         Cancel {
             #[command(flatten)]
             selector: InvocationSelector,
+        },
+        /// Show the call tree below an invocation
+        ///
+        /// Follows the calls that the invocation made, and the calls that those made, through
+        /// the oplogs of the agents. Each agent needs `oplog : read`; an agent without it shows
+        /// as opaque. A tool that agent code calls shows as a node of the agent that hosts it.
+        #[command(after_help = crate::command_examples::INVOCATION_TRACE)]
+        Trace {
+            /// Invocation ID, `<agent ID>.<UUID>`.
+            /// It is resolved in the current environment; select another one with
+            /// `--environment`.
+            invocation_id: String,
+            /// The largest number of nodes in the tree, at most 1000
+            #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
+            max_nodes: u32,
         },
     }
 

@@ -28,6 +28,7 @@ const WS_TAGS = new Set<WsClient.Error['tag']>([
   'receive-failure',
   'protocol-error',
   'session-lost',
+  'egress-auth',
   'closed',
   'other',
 ]);
@@ -57,7 +58,7 @@ const extractWsError = (e: unknown): TaggedWsError | undefined => {
 /**
  * Raised when any host call into `golem:websocket/client@1.5.0` traps. The
  * `tag` mirrors the WIT `error` variant (`connection-failure` / `send-failure`
- * / `receive-failure` / `protocol-error` / `session-lost` / `closed` / `other`) when it can be
+ * / `receive-failure` / `protocol-error` / `session-lost` / `egress-auth` / `closed` / `other`) when it can be
  * recovered from the thrown value, otherwise `undefined`. For a `closed`
  * error, {@link closeInfo} carries the host's close code / reason if present.
  */
@@ -66,6 +67,7 @@ export class WebsocketError extends Error {
   readonly tag: WsClient.Error['tag'] | undefined;
   readonly operation: string;
   readonly closeInfo: WsClient.CloseInfo | undefined;
+  readonly egressAuthKind: WsClient.EgressAuthKind | undefined;
   constructor(
     readonly cause: unknown,
     operation: string,
@@ -84,6 +86,8 @@ export class WebsocketError extends Error {
     this.tag = tag;
     this.operation = operation;
     this.closeInfo = tag === 'closed' ? (tagged?.val as WsClient.CloseInfo | undefined) : undefined;
+    this.egressAuthKind =
+      tag === 'egress-auth' ? (tagged?.val as WsClient.EgressAuthKind) : undefined;
   }
 }
 

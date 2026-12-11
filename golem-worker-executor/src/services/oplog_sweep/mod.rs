@@ -802,7 +802,12 @@ impl OplogSweeper {
             // `ScheduledAction::ArchiveOplog`.
             match self
                 .worker_access
-                .archive_oplog(&owned_agent_id, last_oplog_index, ArchiveWait::Finished)
+                .archive_oplog(
+                    &owned_agent_id,
+                    None,
+                    last_oplog_index,
+                    ArchiveWait::Finished,
+                )
                 .await
             {
                 Ok(Some(remaining)) => more = remaining,

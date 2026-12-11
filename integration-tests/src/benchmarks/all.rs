@@ -145,7 +145,7 @@ async fn main() -> anyhow::Result<()> {
             )
             .expect("Failed to save merged result");
         println!("{}", merged.view());
-        if merged.failure_count() > 0 {
+        if merged.failure_count() > 0 || merged.invalid_count() > 0 {
             std::process::exit(1);
         }
         return Ok(());
@@ -172,7 +172,7 @@ async fn main() -> anyhow::Result<()> {
 
     let tracer_provider = BenchmarkTestDependencies::init_logging(&params);
 
-    let failure_count = match &params.benchmark_config {
+    let failure_or_invalid_count = match &params.benchmark_config {
         BenchmarkConfig::Benchmark {
             name,
             version,
@@ -226,7 +226,7 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     println!("{}", result.view());
                 }
-                result.failure_count()
+                result.failure_count() + result.invalid_count() as u64
             } else {
                 print_non_existing_benchmark(&benchmarks_by_name, name);
             }
@@ -361,7 +361,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 println!("{}", suite_result.view());
             }
-            suite_result.failure_count()
+            suite_result.failure_count() + suite_result.invalid_count() as u64
         }
         BenchmarkConfig::Density {
             action,
@@ -450,12 +450,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // The results are already written and printed at this point, so failing
-    // the process loses nothing: it only makes a run with failed attempts
+    // the process loses nothing: it only makes a run with failures or invalidity
     // visible to whatever scheduled it (the daily CI workflow goes red).
-    if failure_count > 0 {
+    if failure_or_invalid_count > 0 {
         eprintln!(
-            "Benchmark recorded {failure_count} failed attempts; \
-             see the FAILURES sections above. Exiting with status 1."
+            "Benchmark recorded failures or invalid configurations; \
+             see the FAILURES and INVALID sections above. Exiting with status 1."
         );
         std::process::exit(1);
     }
@@ -571,7 +571,67 @@ fn benchmark_registry() -> BenchmarkRegistry {
     register_streaming_benchmarks::<3>(&mut benchmarks_by_name);
     register_streaming_benchmarks::<4>(&mut benchmarks_by_name);
     register_streaming_benchmarks::<5>(&mut benchmarks_by_name);
+    register_agent_recovery_benchmarks(&mut benchmarks_by_name);
     benchmarks_by_name
+}
+
+fn register_agent_recovery_benchmarks(registry: &mut BenchmarkRegistry) {
+    use benchmarks::lifecycle::{Lifecycle, LifecycleCase, LifecycleKind, RecoverySource};
+    use golem_test_framework::benchmark::languages::Sdk;
+
+    macro_rules! case {
+        ($name:expr, $sdk:ident, $kind:expr) => {{
+            struct Case;
+            impl LifecycleCase for Case {
+                const NAME: &'static str = $name;
+                const SDK: Sdk = Sdk::$sdk;
+                const KIND: LifecycleKind = $kind;
+            }
+            register::<Lifecycle<Case>>(registry);
+        }};
+    }
+    macro_rules! recovery {
+        ($source:ident, $label:literal, $sdk:ident, $suffix:literal) => {
+            recovery!($source, $label, $sdk, $suffix;
+                (100, 1024), (1000, 1024), (10000, 1024), (1000, 1048576), (1000, 16777216)
+            );
+        };
+        ($source:ident, $label:literal, $sdk:ident, $suffix:literal; $(($length:literal, $size:literal)),+) => {
+            $(case!(
+                concat!("recovery-restart-", $label, "-oplog", stringify!($length), "-state", stringify!($size), "-", $suffix),
+                $sdk,
+                LifecycleKind::Restart(RecoverySource::$source, $length, $size)
+            );)+
+            case!(
+                concat!("recovery-unload-", $label, "-oplog1000-state1024-", $suffix),
+                $sdk,
+                LifecycleKind::Unload(RecoverySource::$source)
+            );
+        };
+    }
+    macro_rules! sdk {
+        ($sdk:ident, $suffix:literal) => {
+            recovery!(Replay, "replay", $sdk, $suffix);
+            recovery!(App, "app", $sdk, $suffix);
+            recovery!(Filesystem, "filesystem", $sdk, $suffix);
+            case!(
+                concat!("warm-start-", $suffix),
+                $sdk,
+                LifecycleKind::WarmStart
+            );
+            case!(
+                concat!("deploy-api-cached-", $suffix),
+                $sdk,
+                LifecycleKind::CachedDeploy
+            );
+        };
+    }
+    sdk!(Rust, "rust");
+    sdk!(TypeScript, "ts");
+    sdk!(Effect, "effect");
+    sdk!(Scala, "scala");
+    sdk!(MoonBit, "moonbit");
+    sdk!(Go, "go");
 }
 
 fn register<B: Benchmark + 'static>(registry: &mut BenchmarkRegistry) {
@@ -855,6 +915,9 @@ async fn cloud_preflight_warmup(mode: &TestMode, verbosity: Level, otlp: bool) {
     let invoke_result = tokio::time::timeout(WARMUP_BUDGET, async {
         for i in 0..50usize {
             let result = invoke_and_await_agent(
+                &recorder,
+                "",
+                None,
                 &user,
                 &component,
                 &warmup_agent,
@@ -862,6 +925,13 @@ async fn cloud_preflight_warmup(mode: &TestMode, verbosity: Level, otlp: bool) {
                 data_value!("warmup"),
             )
             .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    warn!("Pre-flight warmup invocation failed: {error}");
+                    break;
+                }
+            };
             info!(
                 "Pre-flight warmup invocation {}/50: {}ms",
                 i + 1,
@@ -1130,7 +1200,7 @@ async fn run_density(
             } else {
                 println!("{}", suite_result.view());
             }
-            suite_result.failure_count()
+            suite_result.failure_count() + suite_result.invalid_count() as u64
         }
     };
 

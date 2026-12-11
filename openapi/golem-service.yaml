@@ -22308,7 +22308,7 @@ components:
       description: |-
         Select exactly one target: `agentId` for an existing real owner, or `componentId`
         for a fresh owner using that deployed component's baseline without constructing an agent.
-        Component tools use durable owners; host tools use ephemeral owners. Input is required.
+        Standalone component and host tools use durable owners. Input is required.
       type: object
       properties:
         agentId:
@@ -22673,12 +22673,11 @@ components:
       description: |-
         Authoritative kind of an execution owner.
 
-        This is persisted at creation time. External-tool and oplog-processor owners share the
-        reserved type tag, so only this value grants their authority.
+        This is persisted at creation time. Standalone tools have a registered tool type tag;
+        oplog processors use the reserved type tag.
       type: string
       enum:
       - component-agent
-      - ephemeral-external-tool
       - oplog-processor
       - standalone-tool
     PageScanGrant:
@@ -23584,6 +23583,9 @@ components:
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
           SecretStandInCreated: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
+          RpcWaiterRegistered: '#/components/schemas/PublicOplogEntry_r#RpcWaiterRegisteredParams'
+          RpcWaitersWoken: '#/components/schemas/PublicOplogEntry_r#RpcWaitersWokenParams'
+          PeriodicSnapshotRejections: '#/components/schemas/PublicOplogEntry_r#PeriodicSnapshotRejectionsParams'
       type: object
       oneOf:
       - $ref: '#/components/schemas/PublicOplogEntry_r#CreateParams'
@@ -23647,6 +23649,9 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#RpcWaiterRegisteredParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#RpcWaitersWokenParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#PeriodicSnapshotRejectionsParams'
     PublicOplogEntryAttribution:
       discriminator:
         propertyName: type
@@ -24164,6 +24169,18 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#PendingUpdateParams'
+    PublicOplogEntry_r#PeriodicSnapshotRejectionsParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: PeriodicSnapshotRejections
+            type: string
+            enum:
+            - PeriodicSnapshotRejections
+        required:
+        - type
+      - $ref: '#/components/schemas/r#PeriodicSnapshotRejectionsParams'
     PublicOplogEntry_r#PreCommitRemoteTransactionParams:
       allOf:
       - type: object
@@ -24260,6 +24277,30 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#RolledBackRemoteTransactionParams'
+    PublicOplogEntry_r#RpcWaiterRegisteredParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: RpcWaiterRegistered
+            type: string
+            enum:
+            - RpcWaiterRegistered
+        required:
+        - type
+      - $ref: '#/components/schemas/r#RpcWaiterRegisteredParams'
+    PublicOplogEntry_r#RpcWaitersWokenParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: RpcWaitersWoken
+            type: string
+            enum:
+            - RpcWaitersWoken
+        required:
+        - type
+      - $ref: '#/components/schemas/r#RpcWaitersWokenParams'
     PublicOplogEntry_r#SecretStandInCreatedParams:
       allOf:
       - type: object
@@ -28560,6 +28601,21 @@ components:
       - description
       - updateAttemptIndex
       - requester
+    r#PeriodicSnapshotRejectionsParams:
+      title: r#PeriodicSnapshotRejectionsParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        indexes:
+          type: array
+          items:
+            type: integer
+            format: uint64
+      required:
+      - timestamp
+      - indexes
     r#PreCommitRemoteTransactionParams:
       title: r#PreCommitRemoteTransactionParams
       type: object
@@ -28656,6 +28712,44 @@ components:
       required:
       - timestamp
       - beginIndex
+    r#RpcWaiterRegisteredParams:
+      title: r#RpcWaiterRegisteredParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+        waiterAgentId:
+          type: string
+          format: uuid
+        waiterEnvironmentId:
+          type: string
+          format: uuid
+        waiterFingerprint:
+          type: string
+          format: uuid
+      required:
+      - timestamp
+      - invocationId
+      - waiterAgentId
+      - waiterEnvironmentId
+      - waiterFingerprint
+    r#RpcWaitersWokenParams:
+      title: r#RpcWaitersWokenParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+      required:
+      - timestamp
+      - invocationId
     r#SecretStandInCreatedParams:
       title: r#SecretStandInCreatedParams
       type: object
@@ -29402,6 +29496,11 @@ components:
             type: string
         value_type:
           $ref: '#/components/schemas/SchemaType'
+        default_value:
+          nullable: true
+          allOf:
+          - $ref: '#/components/schemas/SchemaValue'
+          - nullable: true
       required:
       - source
       - path
@@ -29575,9 +29674,7 @@ components:
       type: object
       properties:
         path:
-          title: |-
-            Agent secret path in any casing. All agent secret paths
-            are converted to the same casing internally to allow easier cross-language use.
+          title: Agent secret path with exact, case-sensitive segments.
           type: array
           items:
             type: string
@@ -29604,7 +29701,7 @@ components:
           type: string
           format: uuid
         path:
-          title: Canonical representation of an agent secret path (segments are each camelCase)
+          title: Stored agent secret identity, preserving every path segment exactly.
           type: array
           items:
             type: string
@@ -29701,7 +29798,7 @@ components:
         config:
           type: array
           items:
-            $ref: '#/components/schemas/TypedAgentConfigEntry'
+            $ref: '#/components/schemas/ConfigBinding'
         plugins:
           type: array
           items:
@@ -29731,7 +29828,7 @@ components:
           default: []
           type: array
           items:
-            $ref: '#/components/schemas/AgentConfigEntryDto'
+            $ref: '#/components/schemas/ConfigBindingDto'
         pluginInstallations:
           default: []
           type: array
@@ -29760,7 +29857,7 @@ components:
         config:
           type: array
           items:
-            $ref: '#/components/schemas/AgentConfigEntryDto'
+            $ref: '#/components/schemas/ConfigBindingDto'
         pluginUpdates:
           default: []
           type: array
@@ -30022,15 +30119,6 @@ components:
           format: uint32
       required:
       - declaration
-    ComponentConfigSchema:
-      type: object
-      properties:
-        schema:
-          $ref: '#/components/schemas/SchemaGraph'
-        declarations:
-          type: array
-          items:
-            $ref: '#/components/schemas/AgentConfigDeclarationSchema'
     ComponentCreation:
       title: ComponentCreation
       type: object
@@ -30039,24 +30127,8 @@ components:
           type: string
         packageMetadata:
           $ref: '#/components/schemas/ComponentPackageMetadata'
-        configSchema:
-          default:
-            schema:
-              root:
-                kind: record
-                value:
-                  fields: []
-          allOf:
-          - $ref: '#/components/schemas/ComponentConfigSchema'
-          - default:
-              schema:
-                root:
-                  kind: record
-                  value:
-                    fields: []
         componentProvisionConfig:
           default:
-            config: []
             env: {}
             files: {}
             initialPermissions:
@@ -30070,7 +30142,6 @@ components:
           allOf:
           - $ref: '#/components/schemas/ComponentProvisionConfigCreation'
           - default:
-              config: []
               env: {}
               files: {}
               initialPermissions:
@@ -30177,21 +30248,6 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/LinearMemory'
-        configSchema:
-          default:
-            schema:
-              root:
-                kind: record
-                value:
-                  fields: []
-          allOf:
-          - $ref: '#/components/schemas/ComponentConfigSchema'
-          - default:
-              schema:
-                root:
-                  kind: record
-                  value:
-                    fields: []
         componentProvisionConfig:
           $ref: '#/components/schemas/ComponentProvisionConfig'
         agentTypes:
@@ -30256,10 +30312,6 @@ components:
           type: object
           additionalProperties:
             type: string
-        config:
-          type: array
-          items:
-            $ref: '#/components/schemas/TypedAgentConfigEntry'
         plugins:
           type: array
           items:
@@ -30271,7 +30323,6 @@ components:
       required:
       - initialPermissions
       - env
-      - config
       - plugins
       - files
     ComponentProvisionConfigCreation:
@@ -30285,11 +30336,6 @@ components:
           type: object
           additionalProperties:
             type: string
-        config:
-          default: []
-          type: array
-          items:
-            $ref: '#/components/schemas/AgentConfigEntryDto'
         pluginInstallations:
           default: []
           type: array
@@ -30329,8 +30375,6 @@ components:
           allOf:
           - $ref: '#/components/schemas/ComponentPackageMetadata'
           - description: Only valid with a Wasm upload. A new Wasm upload without this field clears the origin.
-        configSchema:
-          $ref: '#/components/schemas/ComponentConfigSchema'
         componentProvisionConfig:
           $ref: '#/components/schemas/ComponentProvisionConfigCreation'
         agentTypes:
@@ -30362,6 +30406,81 @@ components:
           type: boolean
       required:
       - currentRevision
+    ConfigBinding:
+      title: ConfigBinding
+      type: object
+      properties:
+        path:
+          type: array
+          items:
+            type: string
+        valueSource:
+          $ref: '#/components/schemas/ConfigBindingSource'
+        origins:
+          description: Audit information, not an input to value resolution, authorization or deployment hashing.
+          default: []
+          type: array
+          items:
+            $ref: '#/components/schemas/ConfigBindingOrigin'
+      required:
+      - path
+      - valueSource
+    ConfigBindingDto:
+      title: ConfigBindingDto
+      description: Provisioning input; the owner schema determines the stored value's type.
+      type: object
+      properties:
+        path:
+          type: array
+          items:
+            type: string
+        value:
+          $ref: '#/components/schemas/NormalizedJsonValue'
+        origins:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConfigBindingOrigin'
+      required:
+      - path
+      - value
+    ConfigBindingOrigin:
+      title: ConfigBindingOrigin
+      type: object
+      properties:
+        valuePath:
+          description: Relative to the binding's value; an empty path addresses the whole value.
+          type: array
+          items:
+            type: string
+        location:
+          $ref: '#/components/schemas/ConfigOriginLocation'
+        sourcePath:
+          description: Position in the supplying document or component metadata.
+          type: array
+          items:
+            type: string
+        layer:
+          description: Display label only; consumers must not parse it to recover layer semantics.
+          type: string
+      required:
+      - valuePath
+      - location
+      - sourcePath
+      - layer
+    ConfigBindingSource:
+      type: object
+      oneOf:
+      - type: object
+        properties:
+          kind:
+            type: string
+            enum:
+            - static
+          value:
+            $ref: '#/components/schemas/TypedSchemaValue'
+        required:
+        - kind
+        - value
     ConfigKeyScope:
       type: object
       oneOf:
@@ -30389,6 +30508,49 @@ components:
         required:
         - kind
         - keys
+    ConfigOriginLocation:
+      type: object
+      oneOf:
+      - type: object
+        properties:
+          kind:
+            type: string
+            enum:
+            - manifest
+          file:
+            type: string
+        required:
+        - kind
+        - file
+      - type: object
+        properties:
+          kind:
+            type: string
+            enum:
+            - componentMetadata
+        required:
+        - kind
+      - type: object
+        allOf:
+        - type: object
+          properties:
+            kind:
+              type: string
+              enum:
+              - package
+          required:
+          - kind
+        - $ref: '#/components/schemas/ConfigPackageOrigin'
+    ConfigPackageOrigin:
+      type: object
+      properties:
+        source:
+          type: string
+        packageDigest:
+          type: string
+      required:
+      - source
+      - packageDigest
     CorsOptions:
       title: CorsOptions
       type: object
@@ -30650,9 +30812,7 @@ components:
       type: object
       properties:
         path:
-          title: |-
-            Agent secret path in any casing. All agent secret paths
-            are converted to the same casing internally to allow easier cross-language use.
+          title: Agent secret path with exact, case-sensitive segments.
           type: array
           items:
             type: string
@@ -33996,7 +34156,7 @@ components:
           keys:
             type: array
             items:
-              title: Canonical representation of an agent secret path (segments are each camelCase)
+              title: Stored agent secret identity, preserving every path segment exactly.
               type: array
               items:
                 type: string

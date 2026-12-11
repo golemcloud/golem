@@ -13,7 +13,9 @@
 // limitations under the License.
 
 pub mod denied;
+pub mod egress_auth;
 pub mod external_durable_stream;
+pub mod public_egress;
 pub mod tool_attachment;
 pub mod types;
 
@@ -39,8 +41,8 @@ use crate::model::oplog::payload::external_durable_stream::{
 };
 use crate::model::oplog::payload::types::{
     FileSystemError, ObjectMetadata, PermissionCardDeriveError, PermissionCardRevokeError,
-    SecretEgressError, SecretRevealAudit, SecretRevealError, SerializableDateTime,
-    SerializableDnsError, SerializableDnsRecord, SerializableDnsRecordType,
+    SecretEgressError, SecretRevealAudit, SecretRevealError, SecretSubstitution,
+    SerializableDateTime, SerializableDnsError, SerializableDnsRecord, SerializableDnsRecordType,
     SerializableFileLockError, SerializableFileStat, SerializableP3FileSystemError,
     SerializableP3IpSocketAddress, SerializableP3SocketErrorCode, SerializableP3UdpDatagram,
     SerializableP3UdpEndpoint, SerializablePermissionCardLiveness, SerializablePermissionError,
@@ -80,6 +82,32 @@ use tool_attachment::{
 use uuid::Uuid;
 
 pub type AgentsPage = (Option<ScanCursor>, Vec<AgentMetadataForGuests>);
+
+/// The exact RPC lookup selection. The schema comes from the immutable component revision;
+/// ownership fields remain recorded because registry lookups can return mutable account data.
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+pub struct RpcAgentTypeReference {
+    pub agent_type_name: AgentTypeName,
+    pub type_id: crate::model::type_id::TypeId,
+    pub implemented_by: crate::model::agent::RegisteredAgentTypeImplementer,
+}
+
+impl From<&crate::model::agent::RegisteredAgentType> for RpcAgentTypeReference {
+    fn from(registered: &crate::model::agent::RegisteredAgentType) -> Self {
+        Self {
+            agent_type_name: registered.agent_type.type_name.clone(),
+            type_id: registered.type_id,
+            implemented_by: registered.implemented_by.clone(),
+        }
+    }
+}
 
 oplog_payload! {
     HostRequest => {
@@ -158,6 +186,7 @@ oplog_payload! {
             resource_id: String,
             options: DurableStreamReaderOptions,
             auth: Option<DurableStreamAuth>,
+            substitutions: Vec<SecretSubstitution>,
             checkpoint: DurableStreamCheckpoint,
             transport: DurableStreamTransport,
             content_type: Option<String>,
@@ -166,6 +195,7 @@ oplog_payload! {
             resource_id: String,
             options: DurableStreamWriterOptions,
             auth: Option<DurableStreamAuth>,
+            substitutions: Vec<SecretSubstitution>,
             payload: DurableStreamAppendPayload,
             sequence: u64,
             close: bool,
@@ -251,6 +281,7 @@ oplog_payload! {
             url: String,
             headers: Option<Vec<(String, String)>>,
             reconstruction_policy: SerializableWebsocketReconstructionPolicy,
+            substitutions: Vec<SecretSubstitution>,
         },
         WebsocketSend {
             message: SerializableWebsocketMessage,
@@ -735,8 +766,7 @@ oplog_payload! {
             result: Result<(AgentId, AgentFingerprint), SerializableRpcError>,
             /// The deployed agent type that the live call looked up, so replay binds the client
             /// to the same type without a registry lookup.
-            agent_type: Option<RegisteredAgentTypeSchema>,
-            type_id: Option<crate::model::type_id::TypeId>,
+            agent_type: Option<RpcAgentTypeReference>,
             target_environment_id: EnvironmentId
         },
         P3KeyvalueIncomingValueStream {
@@ -946,6 +976,9 @@ oplog_payload! {
         },
         GolemRpcPrepareInvocation {
             result: Result<AgentFingerprint, SerializableRpcError>,
+        },
+        GolemRpcResolvedAgentType {
+            result: Result<Option<RpcAgentTypeReference>, String>
         },
     }
 }
@@ -1210,7 +1243,8 @@ pub mod host_functions {
         (SocketsUdpCheckSend => "sockets::udp", "check_send", NoInput, SocketsUdpCheckSend),
         (SocketsUdpSend => "sockets::udp", "send", SocketsUdpSend, SocketsUdpSend),
         (GolemPermissionsSelfWallet => "golem::permissions::wallet", "self-wallet", NoInput, PermissionWallet),
-        (GolemPermissionsSelfVersion => "golem::permissions::wallet", "self-version", NoInput, PermissionWalletVersion)
+        (GolemPermissionsSelfVersion => "golem::permissions::wallet", "self-version", NoInput, PermissionWalletVersion),
+        (GolemRpcResolveAgentType => "golem::rpc::wasm-rpc", "resolve-agent-type", GolemAgentGetAgentType, GolemRpcResolvedAgentType)
     }
 }
 

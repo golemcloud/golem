@@ -50,6 +50,7 @@
 //! lock-free.
 
 use super::owner_wallet::{CardEventBoundary, OwnerWallet, WalletCommit, WalletPublicationFailure};
+use super::snapshot_selection::{kept_rejections, persisted_rejections};
 use super::status::{
     StatusError, StatusOplogReader, calculate_status_with_reader, fold_committed_status,
 };
@@ -83,7 +84,7 @@ use golem_common::model::{
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -98,11 +99,15 @@ pub(super) struct WorkerStateActor<Ctx: WorkerCtx> {
     owned_agent_id: OwnedAgentId,
 }
 
+/// Resolves with the result of both actor tasks once they have exited. It holds neither the
+/// actors nor their oplog.
+pub(crate) type WorkerStateActorCompletion = Shared<BoxFuture<'static, Result<(), String>>>;
+
 /// Cold shutdown control retained until both actors have actually exited. Oplog generations
 /// may register a Weak handle without owning the actors or their oplog through pending jobs.
 pub(crate) struct WorkerStateActorStop {
     request: Box<dyn Fn() + Send + Sync>,
-    completion: Shared<BoxFuture<'static, Result<(), String>>>,
+    completion: WorkerStateActorCompletion,
 }
 
 impl WorkerStateActorStop {
@@ -156,6 +161,11 @@ impl WorkerStateActorStop {
     /// Observes actual completion without initiating shutdown. Errors still mean both tasks exited.
     pub async fn wait(&self) -> Result<(), String> {
         self.completion.clone().await
+    }
+
+    /// The completion, which stays observable after this handle is dropped.
+    pub(crate) fn completion(&self) -> WorkerStateActorCompletion {
+        self.completion.clone()
     }
 
     /// The caller must not hold the WorkerInstance mutex while joining. A cold oplog lifecycle
@@ -285,6 +295,10 @@ enum StatusJob {
     /// again, so no decision is taken from a status that is not a fold of the oplog.
     RepairedStatus {
         done: oneshot::Sender<Result<Arc<AgentStatusRecord>, OplogRefusal>>,
+    },
+    RecordPeriodicSnapshotRejections {
+        rejected: HashSet<OplogIndex>,
+        done: oneshot::Sender<Result<(), WorkerExecutorError>>,
     },
     /// Writes the confirmation record of a filesystem snapshot when the last automatic snapshot
     /// record still has the name. The check and the append run in this one job, so no other
@@ -667,6 +681,13 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 }
                                 Ok(state.last_known_status.load_full())
                             },
+                            done,
+                        )
+                        .await;
+                    }
+                    StatusJob::RecordPeriodicSnapshotRejections { rejected, done } => {
+                        complete_status_job(
+                            state.record_periodic_snapshot_rejections(rejected),
                             done,
                         )
                         .await;
@@ -1135,6 +1156,15 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
             .unwrap_or(ConfirmOutcome::Deferred)
     }
 
+    pub(super) async fn record_periodic_snapshot_rejections(
+        &self,
+        rejected: HashSet<OplogIndex>,
+    ) -> Result<(), WorkerExecutorError> {
+        self.commit
+            .run_status_job(|done| StatusJob::RecordPeriodicSnapshotRejections { rejected, done })
+            .await
+    }
+
     pub fn queue_ordered_oplog_entry(
         &self,
         worker: Arc<Worker<Ctx>>,
@@ -1347,6 +1377,38 @@ async fn complete_status_job<R>(transaction: impl Future<Output = R>, done: ones
 }
 
 impl<Ctx: WorkerCtx> StatusState<Ctx> {
+    async fn record_periodic_snapshot_rejections(
+        &self,
+        rejected: HashSet<OplogIndex>,
+    ) -> Result<(), WorkerExecutorError> {
+        self.commit_and_update_state(CommitLevel::Always, None)
+            .await
+            .map_err(|refusal| refused_error(&refusal))?;
+        let status = self.last_known_status.load_full();
+        let current = persisted_rejections(&status, self.fingerprint);
+        let indexes: Vec<_> = kept_rejections(&status, current.iter().copied().chain(rejected))
+            .into_iter()
+            .collect();
+        if indexes == current {
+            return Ok(());
+        }
+        self.oplog
+            .add(OplogEntry::PeriodicSnapshotRejections {
+                timestamp: Timestamp::now_utc(),
+                fingerprint: self.fingerprint,
+                indexes,
+            })
+            .await
+            .map_err(|error| match error.into_refusal() {
+                Ok(refusal) => refused_error(&self.refused(refusal)),
+                Err(error) => WorkerExecutorError::from(error),
+            })?;
+        self.commit_and_update_state(CommitLevel::Always, None)
+            .await
+            .map_err(|refusal| refused_error(&refusal))?;
+        Ok(())
+    }
+
     /// The confirmation job of a filesystem snapshot. It commits, checks that the status is
     /// attached and that the last automatic snapshot record has `name`, checks that this executor
     /// still admits work of the agent, appends the confirmation record, commits, and decides from
@@ -1678,6 +1740,7 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
                         account_id: self.created_by,
                         owned_agent_id: self.owned_agent_id.clone(),
                         agent_mode: self.agent_mode,
+                        target_worker_fingerprint: self.fingerprint,
                         last_oplog_index,
                         next_after: archive_interval,
                     },
@@ -2232,6 +2295,60 @@ mod tests {
         status_task.await.unwrap();
 
         assert_eq!(reply, ConfirmOutcome::Superseded);
+    }
+
+    #[test]
+    #[timeout("10s")]
+    async fn a_stop_reports_a_failed_actor_once_after_its_handle_was_dropped() {
+        fn actor(fails: bool) -> Arc<WorkerStateActorStop> {
+            let (status_jobs, _status_rx) = mpsc::unbounded_channel();
+            WorkerStateActorStop::new(
+                || {},
+                tokio::spawn(async {}),
+                status_jobs,
+                tokio::spawn(async move { assert!(!fails, "injected status actor failure") }),
+                async {},
+            )
+        }
+        // Waits only on the handle: polling the completion would hide an unpolled one.
+        async fn drop_and_wait_for_exit(stop: Arc<WorkerStateActorStop>) {
+            let handle = Arc::downgrade(&stop);
+            drop(stop);
+            // The completion driver drops its handle just after it publishes the result.
+            while handle.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let tasks = crate::worker::tasks::WorkerTasks::default();
+        let failed = actor(true);
+        let clean = actor(false);
+        tasks.register_actor(&failed);
+        tasks.register_actor(&clean);
+        drop_and_wait_for_exit(failed).await;
+        drop_and_wait_for_exit(clean).await;
+
+        let next = actor(false);
+        tasks.register_actor(&next);
+        assert_eq!(
+            tasks.registered_actor_count(),
+            2,
+            "the next registration prunes the clean actor and keeps the failed one"
+        );
+        drop(next);
+
+        let failure = tasks
+            .stop_and_wait()
+            .await
+            .expect_err("the actor failed after its worker dropped the handle");
+        assert!(
+            failure.contains("injected status actor failure"),
+            "{failure}"
+        );
+        assert_eq!(
+            tasks.stop_and_wait().await,
+            Ok(()),
+            "a retried stop does not report the same failure again"
+        );
     }
 
     #[test]

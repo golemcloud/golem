@@ -87,6 +87,21 @@ impl OplogConstructor for CreateOplogConstructor {
                         Err(error) => return failed(close, error.into()),
                     },
                 };
+                if self.initial_entry.is_some()
+                    && !self.fresh
+                    && let Err(error) = self
+                        .service
+                        .remove_debris(
+                            lifecycle,
+                            &self.owned_agent_id,
+                            agent_mode,
+                            fingerprint,
+                            self.shard_epoch,
+                        )
+                        .await
+                {
+                    return failed(close, error.into());
+                }
                 let primary = if let Some(initial_entry) = self.initial_entry {
                     if self.fresh {
                         self.primary
@@ -139,12 +154,28 @@ impl OplogConstructor for CreateOplogConstructor {
                     primary,
                     self.service,
                     close,
+                    fingerprint,
                     self.shard_epoch,
                 )
                 .await
                 .map_err(WorkerExecutorError::from)
             }
             AgentMode::Ephemeral => {
+                if self.initial_entry.is_some()
+                    && !self.fresh
+                    && let Err(error) = self
+                        .service
+                        .remove_debris(
+                            lifecycle,
+                            &self.owned_agent_id,
+                            agent_mode,
+                            fingerprint,
+                            self.shard_epoch,
+                        )
+                        .await
+                {
+                    return failed(close, error.into());
+                }
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
                 let lower = EphemeralOplog::build_lower_layers(
@@ -155,6 +186,7 @@ impl OplogConstructor for CreateOplogConstructor {
                     &tx,
                     &self.service,
                     self.fresh,
+                    fingerprint,
                     self.shard_epoch,
                 )
                 .await;

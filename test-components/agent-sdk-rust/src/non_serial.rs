@@ -1,4 +1,5 @@
 use golem_rust::agentic::{AgentStream, Principal, spawn_local};
+use golem_rust::durability::{Durability, DurableFunctionType};
 use golem_rust::golem_agentic::golem::agent::invocation_context;
 use golem_rust::retry::{
     CountBoxConfig, NamedRetryPolicy, PolicyNode, PredicateNode, RetryPolicy, RetryPredicate,
@@ -66,11 +67,18 @@ pub trait SharedTally {
     /// Adds the yields counted so far and returns their count.
     fn add_spins(&self) -> u64;
 
-    /// Spawns background work and returns at once. The background work waits on a local
-    /// channel that only `wake_waiters` completes, so until then it waits on in-guest state
-    /// alone. Once woken, it waits `millis` milliseconds on a timer, adds `amount` and commits
-    /// the oplog, so its entries are visible without another invocation.
+    /// Waits on a short timer, then spawns background work and returns. The background work
+    /// waits on a local channel that only `wake_waiters` completes, so until then it waits on
+    /// in-guest state alone. Once woken, it waits `millis` milliseconds on a timer, adds
+    /// `amount` and commits the oplog, so its entries are visible without another invocation.
     async fn leave_waiter(&self, millis: u64, amount: u64) -> String;
+
+    /// Spawns background work and returns at once. The background work waits on a local
+    /// channel that only `wake_waiters` completes. Once woken, it does `action`: `set-policy`
+    /// sets the named retry policy `woken`, `custom` runs a root custom durable invocation, and
+    /// `http` sends a `POST` with a guest-written body to `url`. Then it adds 1 and commits the
+    /// oplog.
+    async fn leave_worker(&self, action: String, url: String) -> String;
 
     /// Completes the channels of the background work that `leave_waiter` left, and returns how
     /// many it completed.
@@ -298,6 +306,7 @@ impl SharedTally for SharedTallyImpl {
     }
 
     async fn leave_waiter(&self, millis: u64, amount: u64) -> String {
+        golem_rust::wasip3::clocks::monotonic_clock::wait_for(1_000).await;
         let (wake, woken) = futures::channel::oneshot::channel::<()>();
         self.waiters.borrow_mut().push(wake);
         let total = self.total.clone();
@@ -307,6 +316,54 @@ impl SharedTally for SharedTallyImpl {
             golem_rust::wasip3::clocks::monotonic_clock::wait_for(millis.saturating_mul(1_000_000))
                 .await;
             Self::add(&total, &additions, amount);
+            golem_rust::oplog_commit(1);
+        });
+        "returned".to_string()
+    }
+
+    async fn leave_worker(&self, action: String, url: String) -> String {
+        let (wake, woken) = futures::channel::oneshot::channel::<()>();
+        self.waiters.borrow_mut().push(wake);
+        let total = self.total.clone();
+        let additions = self.additions.clone();
+        spawn_local(async move {
+            let _ = woken.await;
+            match action.as_str() {
+                "set-policy" => set_retry_policy(&NamedRetryPolicy {
+                    name: "woken".to_string(),
+                    priority: 1,
+                    predicate: RetryPredicate {
+                        nodes: vec![PredicateNode::PredTrue],
+                    },
+                    policy: RetryPolicy {
+                        nodes: vec![PolicyNode::Periodic(1_000_000_000u64)],
+                    },
+                }),
+                "custom" => {
+                    let result = Durability::<String, String>::new(
+                        "golem-it",
+                        "woken",
+                        DurableFunctionType::WriteRemote,
+                        &(),
+                    )
+                    .run_infallible_async(|| async { "woken".to_string() })
+                    .await;
+                    assert_eq!(result, "woken");
+                }
+                "http" => {
+                    let request = golem_rust::http::Request::post(url)
+                        .body(b"woken".to_vec())
+                        .expect("the request is valid");
+                    let response = golem_rust::http::send(request)
+                        .await
+                        .expect("the request succeeds");
+                    golem_rust::http::response_bytes(response)
+                        .await
+                        .expect("the response body is read");
+                }
+                other => panic!("unknown action {other}"),
+            }
+            Self::add(&total, &additions, 1);
             golem_rust::oplog_commit(1);
         });
         "returned".to_string()

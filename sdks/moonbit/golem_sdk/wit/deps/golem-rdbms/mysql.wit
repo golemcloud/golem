@@ -111,31 +111,31 @@ interface mysql {
 
   /// A potentially very large and lazy stream of rows:
   resource db-result-stream {
-    get-columns: func() -> result<list<db-column>, error>;
-    get-next: func() -> result<option<list<db-row>>, error>;
+    get-columns: async func() -> result<list<db-column>, error>;
+    get-next: async func() -> result<option<list<db-row>>, error>;
   }
 
   resource db-connection {
-    open: static func(address: string) -> result<db-connection, error>;
+    open: static async func(address: string) -> result<db-connection, error>;
 
-    query: func(statement: string, params: list<db-value>) -> result<db-result, error>;
+    query: async func(statement: string, params: list<db-value>) -> result<db-result, error>;
 
-    query-stream: func(statement: string, params: list<db-value>) -> result<db-result-stream, error>;
+    query-stream: async func(statement: string, params: list<db-value>) -> result<db-result-stream, error>;
 
-    execute: func(statement: string, params: list<db-value>) -> result<u64, error>;
+    execute: async func(statement: string, params: list<db-value>) -> result<u64, error>;
 
-    begin-transaction: func() -> result<db-transaction, error>;
+    begin-transaction: async func() -> result<db-transaction, error>;
   }
 
   resource db-transaction {
-    query: func(statement: string, params: list<db-value>) -> result<db-result, error>;
+    query: async func(statement: string, params: list<db-value>) -> result<db-result, error>;
 
-    query-stream: func(statement: string, params: list<db-value>) -> result<db-result-stream, error>;
+    query-stream: async func(statement: string, params: list<db-value>) -> result<db-result-stream, error>;
 
-    execute: func(statement: string, params: list<db-value>) -> result<u64, error>;
+    execute: async func(statement: string, params: list<db-value>) -> result<u64, error>;
 
-    commit: func() -> result<_, error>;
+    commit: async func() -> result<_, error>;
 
-    rollback: func() -> result<_, error>;
+    rollback: async func() -> result<_, error>;
   }
 }

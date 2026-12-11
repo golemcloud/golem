@@ -56,6 +56,7 @@ pub(crate) use error_history::{last_error, recover_stderr_logs};
 use filesystem::component_file_node;
 pub(crate) use filesystem::get_file_system_node;
 pub use filesystem::{EffectHistory, EffectRelease, FilesystemDelivery, FilesystemOrder};
+pub use invocation::{DeferredPrimaryCause, DeferredPrimaryFailure};
 #[cfg(test)]
 use invocation::{
     FailureAttribution, drain_give_up_retry_state, ephemeral_terminal_decision,
@@ -319,7 +320,7 @@ use tracing::{Instrument, Level, debug, error, info, span, warn};
 use try_match::try_match;
 use uuid::Uuid;
 use wasmtime::component::{Instance, Resource, ResourceAny};
-use wasmtime::{AsContext, AsContextMut, MemoryKind, Store};
+use wasmtime::{AsContext, AsContextMut, MemoryKind};
 use wasmtime_wasi::{
     I32Exit, IoCtx, IoData, IoView, ResourceTable, WasiCtx, WasiCtxView, WasiView,
 };
@@ -369,7 +370,7 @@ pub(crate) struct LiveAuthorizationPermit {
 /// which live execution and replay agree on. The call site takes these inputs from the begun call
 /// before the `Start` is appended, because the request is built without access to the context.
 #[derive(Debug, Clone)]
-pub(crate) struct IdempotencyKeyPosition {
+pub struct IdempotencyKeyPosition {
     parent: golem_common::model::InvocationId,
     logical: Option<OplogIndex>,
 }
@@ -687,7 +688,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     pub(crate) fn filesystem_generation_handle(&self) -> FilesystemGenerationHandle {
-        self.filesystem_generation_handle.clone()
+        match self
+            .public_state
+            .worker()
+            .owner_runtime_resources()
+            .filesystem_generation_handle()
+        {
+            Ok(published) => self
+                .filesystem_generation_handle
+                .with_published_phase(&published),
+            Err(_) => self.filesystem_generation_handle.clone(),
+        }
     }
 
     pub(crate) fn activate_resident_generation_handle(
@@ -721,7 +732,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.idempotency_key_position(logical).derive(oplog_index)
     }
 
-    fn idempotency_key_position(&self, logical: Option<OplogIndex>) -> IdempotencyKeyPosition {
+    pub fn idempotency_key_position(&self, logical: Option<OplogIndex>) -> IdempotencyKeyPosition {
         IdempotencyKeyPosition {
             parent: self
                 .state
@@ -996,21 +1007,32 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         )
     }
 
+    /// `recorded_start` is the `Start` of a replayed connect: its recorded substitution metadata
+    /// is loaded only when the connection actually reconnects.
     pub(crate) fn register_open_websocket(
         &mut self,
         rep: u32,
-        url: String,
-        headers: Option<Vec<(String, String)>>,
-        reconstruction_policy: SerializableWebsocketReconstructionPolicy,
+        request: golem_common::model::oplog::HostRequestWebsocketConnect,
+        recorded_start: Option<OplogIndex>,
     ) {
         self.state.open_websocket_connections.insert(
             rep,
-            WebSocketConnectionState {
-                url,
-                headers,
-                reconstruction_policy,
+            OpenWebSocketConnection {
+                request,
+                recorded_start,
             },
         );
+    }
+
+    pub(crate) fn adopt_recorded_websocket_substitutions(
+        &mut self,
+        rep: u32,
+        substitutions: Vec<golem_common::model::oplog::payload::types::SecretSubstitution>,
+    ) {
+        if let Some(state) = self.state.open_websocket_connections.get_mut(&rep) {
+            state.request.substitutions = substitutions;
+            state.recorded_start = None;
+        }
     }
 
     pub(crate) fn unregister_open_websocket(&mut self, rep: u32) {
@@ -1022,9 +1044,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .open_websocket_connections
             .get(&rep)
             .map(|state| WebSocketConnectionInfo {
-                url: state.url.clone(),
-                headers: state.headers.clone(),
-                reconstruction_policy: state.reconstruction_policy,
+                url: state.request.url.clone(),
+                headers: state.request.headers.clone(),
+                reconstruction_policy: state.request.reconstruction_policy,
+                recorded_start: state.recorded_start,
             })
     }
 }
@@ -1117,17 +1140,16 @@ pub(crate) enum TcpSocketStreamDirection {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct WebSocketConnectionState {
-    pub url: String,
-    pub headers: Option<Vec<(String, String)>>,
-    pub reconstruction_policy: SerializableWebsocketReconstructionPolicy,
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct WebSocketConnectionInfo {
     pub url: String,
     pub headers: Option<Vec<(String, String)>>,
     pub reconstruction_policy: SerializableWebsocketReconstructionPolicy,
+    pub recorded_start: Option<OplogIndex>,
+}
+
+struct OpenWebSocketConnection {
+    request: golem_common::model::oplog::HostRequestWebsocketConnect,
+    recorded_start: Option<OplogIndex>,
 }
 
 struct PrivateDurableWorkerState {
@@ -1188,7 +1210,7 @@ struct PrivateDurableWorkerState {
     pub(crate) p3_http_transmissions: crate::durable_host::p3::http::HttpTransmissionRegistry,
 
     /// WebSocket connection state indexed by websocket resource rep.
-    open_websocket_connections: HashMap<u32, WebSocketConnectionState>,
+    open_websocket_connections: HashMap<u32, OpenWebSocketConnection>,
 
     /// The file streams of `write-via-stream` and `append-via-stream`, by the rep of their
     /// resource. The durable host runs their operations.
@@ -1419,15 +1441,6 @@ impl PrivateDurableWorkerState {
     /// and runtime overlay.
     pub async fn named_retry_policies(&mut self) -> Vec<NamedRetryPolicy> {
         let mutations = self.retry_policy_mutations();
-        self.named_retry_policies_with(&mutations).await
-    }
-
-    /// The named retry policies for the retry decision of a guest trap: the agent-wide policies
-    /// overlaid with the retry policy scopes that a task of the invocation had open after its
-    /// latest scope change.
-    pub async fn guest_trap_retry_policies(&mut self) -> Vec<NamedRetryPolicy> {
-        let mut mutations = self.runtime_retry_policy_mutations.clone();
-        overlay_retry_policy_scopes(&mut mutations, &self.invocation_state().trap_retry_scopes);
         self.named_retry_policies_with(&mutations).await
     }
 
@@ -1791,6 +1804,12 @@ impl PrivateDurableWorkerState {
         self.invocations.key(self.attribution.resolve())
     }
 
+    /// The invocation that owns what the running host code opens; see
+    /// [`execution_state::Invocations::owner_key`].
+    pub fn attributed_owner_key(&self) -> attribution::InvocationKey {
+        self.invocations.owner_key(self.attribution.resolve())
+    }
+
     /// Begins the invocation the invocation loop runs next.
     pub fn set_current_idempotency_key(
         &mut self,
@@ -1826,12 +1845,16 @@ impl PrivateDurableWorkerState {
     }
 
     /// Forgets the export return signals of the invocations whose entries closed: their late work
-    /// reads the entry of the invocation the loop runs.
-    fn retain_open_export_returns(&self) {
+    /// reads the entry of the invocation the loop runs. Forgets the numbering of the closed
+    /// invocations whose tasks all exited.
+    fn retain_open_export_returns(&mut self) {
         let invocations = &self.invocations;
         self.attribution.retain_export_returned(|key| {
             key == invocations.loop_key() || invocations.is_open(key)
         });
+        let running = self.attribution.task_group_keys();
+        self.invocations
+            .retain_closed_numbering(|key| running.contains(&key));
     }
 
     /// Sets the `AgentInvocationStarted` index of the invocation the loop runs.

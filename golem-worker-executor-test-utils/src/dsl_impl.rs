@@ -34,7 +34,9 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     interrupt_worker_response, resolve_revert_last_invocations_response, resume_worker_response,
     revert_worker_response, search_oplog_response, update_worker_response,
 };
-use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
+use golem_common::base_model::component_metadata::{
+    AgentTypeProvisionConfig, ConfigBinding, ConfigBindings,
+};
 use golem_common::base_model::worker::TypedAgentConfigEntry;
 use golem_common::model::PromiseId;
 use golem_common::model::account::AccountEmail;
@@ -47,7 +49,8 @@ use golem_common::model::agent::{AgentFileContentHash, AgentTypeName};
 use golem_common::model::caller::{Caller, ClaimVisibility};
 use golem_common::model::component::{
     AgentFilePath, AgentTypeProvisionConfigCreation, AgentTypeProvisionConfigUpdate,
-    ArchiveFilePath, ComponentDto, ComponentId, ComponentName, ComponentRevision, InitialAgentFile,
+    ArchiveFilePath, ComponentDto, ComponentId, ComponentName, ComponentRevision, ConfigBindingDto,
+    InitialAgentFile,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::filesystem::{FileByteSelection, FileReadExtent, FileReadHead};
@@ -84,6 +87,18 @@ fn result_agent_id(
         .try_into()
         .map_err(|err| anyhow!("Invalid agent ID in the response: {err}"))?;
     Ok(OwnedAgentId::new(environment_id, &agent_id))
+}
+
+/// The failure of an oplog read, with its typed worker error for `downcast_ref`.
+fn oplog_read_failure(
+    context: &str,
+    error: golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError,
+) -> anyhow::Error {
+    let message = format!("{context}: {error:?}");
+    match WorkerExecutorError::try_from(error) {
+        Ok(error) => anyhow::Error::new(error).context(message),
+        Err(_) => anyhow!(message),
+    }
 }
 
 impl TestWorkerExecutor {
@@ -300,8 +315,9 @@ impl TestWorkerExecutor {
             match response.result {
                 Some(get_oplog_entry_response::Result::Chunk(chunk)) => encoded.extend(chunk),
                 Some(get_oplog_entry_response::Result::Failure(error)) => {
-                    return Err(anyhow!(
-                        "Failed to get oplog entry {oplog_index}: {error:?}"
+                    return Err(oplog_read_failure(
+                        &format!("Failed to get oplog entry {oplog_index}"),
+                        error,
                     ));
                 }
                 None => return Err(anyhow!("Empty oplog entry response")),
@@ -357,6 +373,7 @@ impl TestWorkerExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(level = "debug", skip_all)]
     async fn invoke_and_await_target(
         &self,
         component: &ComponentDto,
@@ -971,7 +988,7 @@ impl TestDsl for TestWorkerExecutor {
                         }
                     }
                     search_oplog_response::Result::Failure(error) => {
-                        return Err(anyhow!("Failed to search oplog: {error:?}"));
+                        return Err(oplog_read_failure("Failed to search oplog", error));
                     }
                 }
             } else {
@@ -1023,6 +1040,7 @@ impl TestDsl for TestWorkerExecutor {
                 auth_ctx: Some(self.auth_ctx().into()),
                 caller: Some(Caller::anonymous().into()),
                 expected_fingerprint: None,
+                wake: false,
             })
             .await?
             .into_inner();
@@ -1675,8 +1693,8 @@ impl WorkerLogEventStream for GrpcWorkerLogEventStream {
 fn parse_provision_config_from_cached_analysis(
     cached_analysis: &CachedAnalysis,
     agent_type_name: &AgentTypeName,
-    config: Vec<AgentConfigEntryDto>,
-) -> anyhow::Result<Vec<TypedAgentConfigEntry>> {
+    config: Vec<ConfigBindingDto>,
+) -> anyhow::Result<ConfigBindings> {
     let agent_type = cached_analysis
         .agent_types
         .iter()
@@ -1689,8 +1707,8 @@ fn parse_provision_config_from_cached_analysis(
 fn parse_provision_config_from_component_metadata(
     component_metadata: &golem_common::model::component_metadata::ComponentMetadata,
     agent_type_name: &AgentTypeName,
-    config: Vec<AgentConfigEntryDto>,
-) -> anyhow::Result<Vec<TypedAgentConfigEntry>> {
+    config: Vec<ConfigBindingDto>,
+) -> anyhow::Result<ConfigBindings> {
     let agent_type = component_metadata
         .find_agent_type_by_name_ref(agent_type_name)
         .ok_or_else(|| anyhow!("Agent type {agent_type_name} not found in component metadata"))?;
@@ -1701,9 +1719,10 @@ fn parse_provision_config_from_component_metadata(
 fn parse_provision_config_from_agent_type_schema(
     agent_type: &AgentTypeSchema,
     agent_type_name: &AgentTypeName,
-    config: Vec<AgentConfigEntryDto>,
-) -> anyhow::Result<Vec<TypedAgentConfigEntry>> {
-    config
+    config: Vec<ConfigBindingDto>,
+) -> anyhow::Result<ConfigBindings> {
+    let mut origins = HashMap::new();
+    let mut entries = config
         .into_iter()
         .map(|entry| {
             let declaration = agent_type
@@ -1742,12 +1761,31 @@ fn parse_provision_config_from_agent_type_schema(
                 )
             })?;
 
+            origins.insert(entry.path.clone(), entry.origins.unwrap_or_default());
             Ok(TypedAgentConfigEntry {
                 path: entry.path,
                 value: TypedSchemaValue::new(graph, schema_value),
             })
         })
-        .collect()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let schema = golem_common::schema::config::ConfigSchema::from_declarations(
+        &agent_type.schema,
+        &agent_type.config,
+        &golem_common::schema::config::ConfigOrigin {
+            file: agent_type_name.0.clone().into(),
+            path: vec!["config".into()],
+            layer: "code".into(),
+            package: None,
+        },
+    )?;
+    schema.apply_missing_defaults(&mut entries);
+    Ok(entries
+        .into_iter()
+        .map(|entry| ConfigBinding {
+            origins: origins.remove(&entry.path).unwrap_or_default(),
+            ..ConfigBinding::from(entry)
+        })
+        .collect())
 }
 
 impl TestWorkerExecutor {
@@ -1797,7 +1835,7 @@ impl TestWorkerExecutor {
                         }
                     }
                     get_oplog_response::Result::Failure(error) => {
-                        return Err(anyhow!("Failed to get oplog: {error:?}"));
+                        return Err(oplog_read_failure("Failed to get oplog", error));
                     }
                 }
             } else {

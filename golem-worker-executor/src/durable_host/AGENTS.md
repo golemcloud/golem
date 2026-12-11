@@ -65,6 +65,10 @@ that reach the guest) derives from oplog indices or recorded data — `derive_id
 `AgentId::ephemeral_invocation` (from the owner key). Fresh randomness or clock reads are
 allowed only when appended and committed before the guest can observe them and read back on
 replay (as `caller_attempt_id` does); unrecorded guest-observable randomness is a bug.
+Scheduling is not recorded data either: a guest call of an invocation that already closed is
+numbered under that invocation's anchor and ordinals (`numbering_root`), never under the
+invocation the loop happens to run. Read an anchor that a guest call records or replays under
+through `numbering_root`/`numbering_anchor`, not `invocation_anchor`.
 
 ## Repair is owned by the call's protocol
 
@@ -131,14 +135,27 @@ admission. A trigger returns a handle that observes its invocation by ID, so it 
 `requires_own_record`, which skips the cache hit and keeps the read-only classification. Ephemeral targets are fail-stop; do not build resumption for them.
 
 Owned asynchronous RPC operations register with the owner's suspension coordinator when the
-operation starts, including before the guest consumes the result. Their passive remote waits
-can qualify after `rpc_suspend_after`, but every owner participant must also be eligible and
-runtime-blocked. Active work and borrowed synchronous RPC/preparation veto automatic suspension.
-The coordinator rechecks after `wait_suspend_check_interval`, durably schedules a wakeup
-`rpc_resume_after` later (or the earliest wakeup among mixed waits), then revalidates eligibility
-before suspending. Ordinary reconstruction uses the same logical RPC key. This is proactive
-scheduling only: never gate explicit interruption or arbitrary Store loss on eligibility, and do
-not add a feature-specific recovery path or immediate restart.
+operation starts, including before the guest consumes the result. Their passive remote waits can
+qualify after `rpc_suspend_after`, but every owner participant must also be eligible and
+runtime-blocked. Active work and borrowed synchronous RPC/preparation veto automatic suspension. The
+coordinator rechecks after `wait_suspend_check_interval`. Before it suspends the owner, each
+eligible RPC wait on an invocation (an awaited call's task, a handle `await`) registers the waiting
+agent with the invocation's owner (`RegisterWaiter`), again at every attempt. That owner records the
+waiter in its oplog (`RpcWaiterRegistered`, folded into the status), wakes it when the invocation
+has a result (`publish_completion`, and every start of the owner for results whose wake is not
+recorded), retries a wake that fails a few times, and records the wake (`RpcWaitersWoken`). The
+registry has no other storage. So a registered wait schedules its wakeup only
+`rpc_wake_fallback_after` later, a fallback for a lost wake; a wait that did not register, or whose
+registration did not answer within the registration timeout (5 s), polls every `rpc_poll_after`, so
+a slow target delays the suspension by at most that timeout. A registration that finds the result
+already committed holds off the suspension. The guest import's wait of an awaited call follows its
+task and adds no deadline of its own. The coordinator durably schedules the earliest wakeup among
+the waits, then revalidates eligibility before suspending. A resume that arrives after the
+invocation loop decided to suspend is repeated once the worker stopped. Ordinary reconstruction uses
+the same logical RPC key; a wake is only a hint and never replaces replay. This is proactive
+scheduling only: never gate explicit interruption or arbitrary Store loss on eligibility, and do not
+add a feature-specific recovery path or immediate restart beyond `stop_suspended`'s repeat of a
+resume that arrived during the stop.
 
 ## Filesystem effects
 
@@ -162,6 +179,16 @@ result without waiting. After the call, a grant makes the Store a holder in both
 recovered Store keeps the locks its history holds and a live waiter waits for them. `release`
 records nothing: it has no result, and the guest releases at the same points in every run. A
 Store that holds a file lock is not at a snapshot boundary (`SnapshotBoundaryBlocker::HeldFileLock`).
+
+## RDBMS concurrency
+
+The `golem:rdbms` async accessor imports use the shared durable async helpers (`rdbms/access.rs`, `rdbms/ops.rs`). Pool calls on one connection handle may overlap; overlapping operations have no issue-order guarantee. Resource identity checks still apply. Use the adapters' existing transaction connection and cursor locks, not a host FIFO, active-operation counter or child-`End` drain.
+
+Select the transaction closer before the first await. That sticky selection gives one commit, rollback or drop operation ownership of the protocol; refuse duplicate terminals with a typed error after a closer is selected. SQLx stops admitting application statements under its existing connection lock during precommit or pre-rollback preparation. Native finalization remains permitted, but application statements after closure do not. A transaction terminal may precede the `End` of a child statement whose database work already finished; replay resolves each call by its `Start`, not by cross-operation terminal order.
+
+Retain the selected closer's replay resolution, native finalization and accepted terminal recording in the context-owned resource entry. Trapped-Store cleanup resumes those continuations rather than repeating a native commit or an accepted `End`. Release retained result-stream entries before awaiting transaction cleanup, because a partial SQLx cursor can hold the connection mutex that finalization needs.
+
+Native SQLx transaction cursors retain the physical connection until exhaustion or drop; preserve their cursor mutex and `OnceCell`. On Ignite, another statement can run between stream reads. Dispatched database work remains Store-owned through its `End` even if the guest discards the future. Before dispatch, use the shared helpers' cancellation policy. Do not promise that cancellation withdraws driver-blocked SQL after dispatch, or that another operation persists its cancellation before an effect. Resource-loss handling and transaction protocol/status recovery remain unchanged.
 
 ## Durable streams
 

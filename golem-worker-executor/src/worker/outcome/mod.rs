@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use golem_common::model::agent::RpcWaiter;
 use golem_common::model::{BackgroundFailure, InvocationId};
 
 use crate::model::TrapType;
@@ -148,6 +149,17 @@ pub(crate) fn initialization_finished_below_start(
 }
 
 use crate::worker::*;
+
+/// The retries of a wake of an RPC waiter that failed. A wake that every attempt fails leaves the
+/// registrations of its invocation in place, so the waiter is woken by its fallback timer or by the
+/// next start of the target.
+const WAKE_RETRY: golem_common::model::RetryConfig = golem_common::model::RetryConfig {
+    max_attempts: 3,
+    min_delay: std::time::Duration::from_millis(100),
+    max_delay: std::time::Duration::from_secs(1),
+    multiplier: 3.0,
+    max_jitter_factor: Some(0.15),
+};
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Observes the reserved initialization without admitting another invocation.
@@ -332,7 +344,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // A recovery that failed because the shard moved is recorded by nobody: the agent retires
         // here and is recovered by the shard's new owner. The caller stops the worker right after
         // this, and that stop is where the agent is dropped.
-        if self.retire_if_shard_lost(error) {
+        if self.retired_for_lost_shard() || self.retire_if_shard_lost(error) {
             return;
         }
 
@@ -508,11 +520,168 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         key: &InvocationId,
         result: Result<AgentInvocationOutput, WorkerExecutorError>,
     ) {
+        self.wake_rpc_waiters(*key);
         self.events().publish(Event::InvocationCompleted {
             agent_id: self.owned_agent_id.agent_id(),
             idempotency_key: *key,
             result: Box::new(result),
         });
+    }
+    /// Whether this owner accepts RPC waiters and wakes them. Only a durable component agent
+    /// does; a waiter on another owner polls.
+    pub(crate) fn wakes_rpc_waiters(&self) -> bool {
+        self.agent_mode() == AgentMode::Durable
+            && self.get_initial_worker_metadata().owner_kind
+                == golem_common::model::agent::OwnerKind::ComponentAgent
+    }
+
+    /// Records that `waiter` waits on `key`, unless the status already holds it.
+    pub(crate) async fn register_rpc_waiter(
+        self: &Arc<Self>,
+        key: InvocationId,
+        waiter: RpcWaiter,
+    ) -> Result<(), WorkerExecutorError> {
+        let instance_guard = self.lock_non_stopping_worker_owned().await;
+        instance_guard.ensure_not_deleting()?;
+        if self.owner_retirement_requested.is_cancelled() || self.oplog.is_retired() {
+            return Err(self.retirement_error());
+        }
+        let status = self.try_repaired_status().await?;
+        if status
+            .rpc_waiters
+            .get(&key)
+            .is_some_and(|waiters| waiters.contains(&waiter))
+        {
+            return Ok(());
+        }
+        self.state_actor
+            .append_and_commit_attached(
+                OplogEntry::RpcWaiterRegistered {
+                    timestamp: Timestamp::now_utc(),
+                    invocation_id: key,
+                    waiter_agent_id: waiter.owned_agent_id.agent_id(),
+                    waiter_environment_id: waiter.owned_agent_id.environment_id,
+                    waiter_fingerprint: waiter.fingerprint,
+                },
+                self.clone(),
+                instance_guard,
+                None,
+            )
+            .await
+    }
+
+    /// Wakes, in the background, the waiters of every invocation that has a result. A start calls
+    /// it, because the agent may have stopped between a result and the record of its wake.
+    pub(crate) fn wake_rpc_waiters_of_results(&self) {
+        let status = self.last_known_status.load_full();
+        for key in status.rpc_waiters.keys() {
+            self.wake_rpc_waiters(*key);
+        }
+    }
+
+    /// Wakes, in the background, the agents that registered to wait on `key` once it has a
+    /// result, then records the wake. A publish that is not a result, such as an
+    /// interrupt or a lost shard, wakes nobody: the registrations stay for the result.
+    fn wake_rpc_waiters(&self, key: InvocationId) {
+        // A publish runs after the fold of its result, so the last known status already holds
+        // every registration that came before the result.
+        if !self.wakes_rpc_waiters()
+            || !self.last_known_status.load().rpc_waiters.contains_key(&key)
+        {
+            return;
+        }
+        let owned_agent_id = self.owned_agent_id.clone();
+        let fingerprint = self.get_initial_worker_metadata().fingerprint;
+        let active_agents = self.active_agents().clone();
+        let rpc = self.rpc();
+        tokio::spawn(async move {
+            let current_worker = || async {
+                active_agents
+                    .try_get(&owned_agent_id)
+                    .await
+                    .filter(|worker| {
+                        worker.get_initial_worker_metadata().fingerprint == fingerprint
+                    })
+            };
+            let Some(worker) = current_worker().await else {
+                return;
+            };
+            // The status read is ordered after the fold of the published result.
+            let waiters = match worker.try_repaired_status().await {
+                Ok(status) => status.rpc_waiters.get(&key).cloned(),
+                Err(error) => {
+                    warn!(agent_id = %owned_agent_id, invocation_id = %key, error = %error, "Failed to read the RPC waiters of an invocation");
+                    return;
+                }
+            };
+            let Some(waiters) = waiters else {
+                return;
+            };
+            match worker.try_lookup_invocation_result(&key).await {
+                Ok(LookupResult::Complete(_)) => {}
+                Ok(LookupResult::New | LookupResult::Pending | LookupResult::Interrupted) => {
+                    return;
+                }
+                Err(error) => {
+                    warn!(agent_id = %owned_agent_id, invocation_id = %key, error = %error, "Failed to read the result of an invocation with RPC waiters");
+                    return;
+                }
+            }
+            drop(worker);
+            let mut all_woken = true;
+            for waiter in &waiters {
+                let mut attempts = 0;
+                while let Err(error) = rpc.wake_waiter(waiter).await {
+                    attempts += 1;
+                    let Some(delay) = golem_common::retries::get_delay(&WAKE_RETRY, attempts)
+                    else {
+                        warn!(agent_id = %owned_agent_id, invocation_id = %key, waiter = %waiter.owned_agent_id, error = %error, "Failed to wake an RPC waiter");
+                        all_woken = false;
+                        break;
+                    };
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            if !all_woken {
+                return;
+            }
+            let Some(worker) = current_worker().await else {
+                return;
+            };
+            if let Err(error) = worker.record_rpc_waiters_woken(key).await {
+                debug!(agent_id = %owned_agent_id, invocation_id = %key, error = %error, "Failed to record the wake of the RPC waiters of an invocation");
+            }
+        });
+    }
+
+    async fn record_rpc_waiters_woken(
+        self: &Arc<Self>,
+        key: InvocationId,
+    ) -> Result<(), WorkerExecutorError> {
+        let instance_guard = self.lock_non_stopping_worker_owned().await;
+        instance_guard.ensure_not_deleting()?;
+        if self.owner_retirement_requested.is_cancelled() || self.oplog.is_retired() {
+            return Err(self.retirement_error());
+        }
+        if !self
+            .try_repaired_status()
+            .await?
+            .rpc_waiters
+            .contains_key(&key)
+        {
+            return Ok(());
+        }
+        self.state_actor
+            .append_and_commit_attached(
+                OplogEntry::RpcWaitersWoken {
+                    timestamp: Timestamp::now_utc(),
+                    invocation_id: key,
+                },
+                self.clone(),
+                instance_guard,
+                None,
+            )
+            .await
     }
     // Called by the invocation loop, or by the retiring owner after the loop has stopped.
     pub async fn store_invocation_failure(&self, key: &InvocationId, trap_type: &TrapType) {
@@ -840,13 +1009,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         &self,
         key: &InvocationId,
     ) -> Result<LookupResult, WorkerExecutorError> {
-        let status = match self.state_actor.observe_repaired_status().await {
-            Ok(Some(status)) => status,
-            Ok(None) if self.retired_for_lost_shard() => return Err(self.retirement_error()),
-            Ok(None) => return Err(WorkerExecutorError::runtime("Worker status actor stopped")),
-            Err(error) => return Err(error),
-        };
+        let status = self.try_repaired_status().await?;
         self.lookup_invocation_result_in(status, key).await
+    }
+
+    /// Reads the status repaired from the oplog. It fails when the state actor stopped, with the
+    /// routing miss when the shard was lost.
+    async fn try_repaired_status(&self) -> Result<Arc<AgentStatusRecord>, WorkerExecutorError> {
+        match self.state_actor.observe_repaired_status().await {
+            Ok(Some(status)) => Ok(status),
+            Ok(None) if self.retired_for_lost_shard() => Err(self.retirement_error()),
+            Ok(None) => Err(WorkerExecutorError::runtime("Worker status actor stopped")),
+            Err(error) => Err(error),
+        }
     }
 
     /// The lookup in a repaired status read from the state actor, which is ordered after a

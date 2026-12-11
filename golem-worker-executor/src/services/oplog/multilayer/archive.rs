@@ -45,6 +45,20 @@ impl OplogArchive for InstrumentedOplogArchive {
         Ok(bytes)
     }
 
+    async fn append_claimed(
+        &self,
+        chunk: &[(OplogIndex, OplogEntry)],
+        claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        if chunk.is_empty() {
+            return Ok(0);
+        }
+        let bytes = self.inner.append_claimed(chunk, claim).await?;
+        record_storage_bytes_written(STORAGE_TYPE_OPLOG_ARCHIVE, bytes);
+        record_storage_objects_written(STORAGE_TYPE_OPLOG_ARCHIVE, chunk.len() as u64);
+        Ok(bytes)
+    }
+
     async fn verify_persisted(
         &self,
         entries: &[(OplogIndex, OplogEntry)],
@@ -64,6 +78,21 @@ impl OplogArchive for InstrumentedOplogArchive {
         Ok(dropped)
     }
 
+    async fn drop_prefix_claimed(
+        &self,
+        last_dropped_id: OplogIndex,
+        claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        let dropped = self
+            .inner
+            .drop_prefix_claimed(last_dropped_id, claim)
+            .await?;
+        if dropped > 0 {
+            record_storage_objects_deleted(STORAGE_TYPE_OPLOG_ARCHIVE, dropped);
+        }
+        Ok(dropped)
+    }
+
     async fn length(&self) -> OplogArchiveResult<u64> {
         self.inner.length().await
     }
@@ -74,6 +103,17 @@ impl OplogArchive for InstrumentedOplogArchive {
 
     fn fence(&self) -> Option<OplogFence> {
         self.inner.fence()
+    }
+
+    async fn keep_released_retention(
+        &self,
+        retention: Option<OplogRetention>,
+    ) -> Result<bool, OplogError> {
+        self.inner.keep_released_retention(retention).await
+    }
+
+    async fn release_rows(&self) -> Result<(), OplogError> {
+        self.inner.release_rows().await
     }
 }
 
@@ -138,34 +178,25 @@ impl OplogArchive for WrappedOplogArchive {
 
     async fn append(&self, chunk: &[(OplogIndex, OplogEntry)]) -> Result<u64, OplogError> {
         if !chunk.is_empty() {
-            let last_idx = chunk.last().unwrap().0;
             let bytes = self.archive.append(chunk).await?;
-            let old_count = self.entry_count.fetch_add(1, Ordering::AcqRel); // Note: the whole chunk is stored as one entry, so incrementing only by one
-            let count = old_count + 1;
-            if count >= self.entry_count_limit
-                && self
-                    .multi_layer_oplog_service
-                    .archive_attempt_ready(&self.owned_agent_id, ArchiveSource::Lower(self.layer))
-            {
-                debug!(
-                    "Enqueuing transfer of oplog entries from the oplog layer {} to the next layer up to {last_idx}",
-                    self.layer
-                );
-                let _ = self.transfer.send(TransferFromLower {
-                    source: self.layer,
-                    last_transferred_idx: last_idx,
-                    keep_alive: None,
-                    done: None,
-                    drain: false,
-                    transfer_origin: TraceOrigin::capture_current(),
-                });
-                // Resetting the counter, otherwise it would trigger additional transfers until the background process finishes
-                self.entry_count.store(0, Ordering::Release);
-            }
+            self.count_appended(chunk.last().unwrap().0);
             Ok(bytes)
         } else {
             Ok(0)
         }
+    }
+
+    async fn append_claimed(
+        &self,
+        chunk: &[(OplogIndex, OplogEntry)],
+        claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        if chunk.is_empty() {
+            return Ok(0);
+        }
+        let bytes = self.archive.append_claimed(chunk, claim).await?;
+        self.count_appended(chunk.last().unwrap().0);
+        Ok(bytes)
     }
 
     async fn verify_persisted(
@@ -181,14 +212,20 @@ impl OplogArchive for WrappedOplogArchive {
 
     async fn drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError> {
         let dropped_entries = self.archive.drop_prefix(last_dropped_id).await?;
-        let new_length = self
+        self.count_remaining().await?;
+        Ok(dropped_entries)
+    }
+
+    async fn drop_prefix_claimed(
+        &self,
+        last_dropped_id: OplogIndex,
+        claim: &ArchiveClaim,
+    ) -> Result<u64, OplogError> {
+        let dropped_entries = self
             .archive
-            .length()
-            .await
-            .map_err(|error| OplogError::Maintenance(error.to_string()))?;
-        let old_entry_count = self.entry_count.load(Ordering::Acquire);
-        let new_entry_count = min(new_length, old_entry_count);
-        self.entry_count.store(new_entry_count, Ordering::Release);
+            .drop_prefix_claimed(last_dropped_id, claim)
+            .await?;
+        self.count_remaining().await?;
         Ok(dropped_entries)
     }
 
@@ -202,5 +239,58 @@ impl OplogArchive for WrappedOplogArchive {
 
     fn fence(&self) -> Option<OplogFence> {
         self.archive.fence()
+    }
+
+    async fn keep_released_retention(
+        &self,
+        retention: Option<OplogRetention>,
+    ) -> Result<bool, OplogError> {
+        self.archive.keep_released_retention(retention).await
+    }
+
+    async fn release_rows(&self) -> Result<(), OplogError> {
+        self.archive.release_rows().await
+    }
+}
+
+impl WrappedOplogArchive {
+    /// Counts an appended chunk ending at `last_idx`, and enqueues a transfer to the next layer
+    /// once this layer holds enough of them.
+    fn count_appended(&self, last_idx: OplogIndex) {
+        let old_count = self.entry_count.fetch_add(1, Ordering::AcqRel); // Note: the whole chunk is stored as one entry, so incrementing only by one
+        let count = old_count + 1;
+        if count >= self.entry_count_limit
+            && self
+                .multi_layer_oplog_service
+                .archive_attempt_ready(&self.owned_agent_id, ArchiveSource::Lower(self.layer))
+        {
+            debug!(
+                "Enqueuing transfer of oplog entries from the oplog layer {} to the next layer up to {last_idx}",
+                self.layer
+            );
+            let _ = self.transfer.send(TransferFromLower {
+                source: self.layer,
+                last_transferred_idx: last_idx,
+                keep_alive: None,
+                done: None,
+                drain: false,
+                transfer_origin: TraceOrigin::capture_current(),
+            });
+            // Resetting the counter, otherwise it would trigger additional transfers until the background process finishes
+            self.entry_count.store(0, Ordering::Release);
+        }
+    }
+
+    /// Lowers the chunk count to what this layer holds after a trim.
+    async fn count_remaining(&self) -> Result<(), OplogError> {
+        let new_length = self
+            .archive
+            .length()
+            .await
+            .map_err(|error| OplogError::Maintenance(error.to_string()))?;
+        let old_entry_count = self.entry_count.load(Ordering::Acquire);
+        let new_entry_count = min(new_length, old_entry_count);
+        self.entry_count.store(new_entry_count, Ordering::Release);
+        Ok(())
     }
 }
