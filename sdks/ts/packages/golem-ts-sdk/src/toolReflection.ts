@@ -2,14 +2,10 @@
 //
 // Licensed under the Golem Source License v1.1
 
-import {
-  createStdinFromStream,
-  getAllTools,
-  getTool,
-  ToolRpc,
-  type ByteStreamItem,
-  type RegisteredTool,
-} from 'golem:tool/host@0.1.0';
+import { getAllTools, getTool, type RegisteredTool } from 'golem:tool/host@0.1.0';
+import { Invocation as HostInvocation } from 'golem:agent/host@2.0.0';
+import { Invocation, mapInvocation } from './bridge/agent';
+import type { InvocationId } from './invocationId';
 import type {
   CommandBody,
   CommandNode,
@@ -41,6 +37,7 @@ import { fromCanonicalJson, type RecordFieldDefaults } from './schema/render';
 import { ComponentId } from './ids';
 import {
   awaitToolInvocationResult,
+  decodedToolError,
   mapStartedToolInvocation,
 } from './internal/tool/startedToolInvocation';
 import {
@@ -363,18 +360,21 @@ export class ToolCommand {
     return awaitToolInvocationResult(this.startJson(input, stdin));
   }
 
-  /** Admit a fire-and-forget invocation without output attachments. */
-  triggerValue(input: SchemaValue, stdin?: ToolInputStream): void {
-    if (this.stdout?.required || this.stderr?.required)
-      throw new TypeError('Command requires caller-readable output');
+  /** Accept work and retain its structured result without output attachments. */
+  async triggerValue(
+    input: SchemaValue,
+    stdin?: ToolInputStream,
+  ): Promise<Invocation<SchemaValue | undefined>> {
     if (this.stdin?.required && !stdin) throw new TypeError('Command requires stdin');
     const encoded = typedSchemaValueToWit(this.inputValue(input));
     try {
-      const rpc = ToolRpc.create(this.toolName);
-      rpc.invoke(
-        [...this.path],
-        encoded,
-        stdin ? createStdinFromStream(byteItems(stdin)) : undefined,
+      return this.wrapInvocation(
+        await createToolClientTransport(this.toolName, true).accept!(
+          this.path,
+          encoded,
+          stdin,
+          undefined,
+        ),
       );
     } catch (error) {
       throw this.mapFailure(error);
@@ -382,8 +382,53 @@ export class ToolCommand {
   }
 
   /** Admit a fire-and-forget invocation from canonical JSON. */
-  triggerJson(input: JsonValue, stdin?: ToolInputStream): void {
-    this.triggerValue(this.packJson(input), stdin);
+  async triggerJson(
+    input: JsonValue,
+    stdin?: ToolInputStream,
+  ): Promise<Invocation<JsonValue | undefined>> {
+    return mapInvocation(await this.triggerValue(this.packJson(input), stdin), (value) =>
+      value === undefined ? undefined : this.unpackResult(value),
+    );
+  }
+
+  /** Accept structured work for execution no earlier than the deadline. */
+  async scheduleValue(
+    at: import('golem:tool/host@0.1.0').Datetime,
+    input: SchemaValue,
+  ): Promise<Invocation<SchemaValue | undefined>> {
+    const encoded = typedSchemaValueToWit(this.inputValue(input));
+    return this.wrapInvocation(
+      await createToolClientTransport(this.toolName, true).accept!(
+        this.path,
+        encoded,
+        undefined,
+        at,
+      ),
+    );
+  }
+
+  /** Schedule a canonical JSON input. */
+  async scheduleJson(
+    at: import('golem:tool/host@0.1.0').Datetime,
+    input: JsonValue,
+  ): Promise<Invocation<JsonValue | undefined>> {
+    return mapInvocation(await this.scheduleValue(at, this.packJson(input)), (value) =>
+      value === undefined ? undefined : this.unpackResult(value),
+    );
+  }
+
+  /** Rebuild an observer using this command's success and declared-error schemas. */
+  getInvocation(id: InvocationId): Invocation<SchemaValue | undefined> {
+    return this.wrapInvocation(HostInvocation.get(id.toWit()));
+  }
+
+  private wrapInvocation(raw: HostInvocation): Invocation<SchemaValue | undefined> {
+    return Invocation.fromTool(raw, (terminal) => {
+      if (terminal.tag === 'err') throw this.mapFailure(terminal.val);
+      return this.decodeResult({
+        result: terminal.val === undefined ? undefined : typedSchemaValueFromWit(terminal.val),
+      });
+    });
   }
 
   private mapFailure(error: unknown): unknown {
@@ -394,17 +439,23 @@ export class ToolCommand {
     const custom = error.val.val;
     const declared = this.errors.find((candidate) => candidate.name === custom.name);
     if (!declared)
-      return new ToolCallError({
-        tag: 'unknown-error',
-        name: custom.name,
-        payload: custom.payload,
-      });
+      return decodedToolError(
+        new ToolCallError({
+          tag: 'unknown-error',
+          name: custom.name,
+          payload: custom.payload,
+        }),
+      );
     const payload = typedSchemaValueFromWit(custom.payload);
     if (!declared.payload) {
-      if (payload.value.tag !== 'tuple' || payload.value.elements.length !== 0) {
+      if (
+        !schemaShapesMatch({ defs: new Map(), root: t.tuple([]) }, payload.graph) ||
+        payload.value.tag !== 'tuple' ||
+        payload.value.elements.length !== 0
+      ) {
         throw new ToolRemoteOutputError('Custom error has an unexpected payload');
       }
-      return new ToolCallError({ tag: 'tool', error: { name: custom.name } });
+      return decodedToolError(new ToolCallError({ tag: 'tool', error: { name: custom.name } }));
     }
     if (
       !schemaShapesMatch(declared.payload.graph, payload.graph) ||
@@ -412,13 +463,15 @@ export class ToolCommand {
     ) {
       throw new ToolRemoteOutputError('Custom error payload does not match its declaration');
     }
-    return new ToolCallError({
-      tag: 'tool',
-      error: {
-        name: custom.name,
-        value: declared.payload.unpackJson(payload.value),
-      },
-    });
+    return decodedToolError(
+      new ToolCallError({
+        tag: 'tool',
+        error: {
+          name: custom.name,
+          value: declared.payload.unpackJson(payload.value),
+        },
+      }),
+    );
   }
 }
 
@@ -567,10 +620,48 @@ export class DynamicToolClient {
     return started.result;
   }
 
-  trigger(path: readonly string[], input: TypedSchemaValue, stdin?: ToolInputStream): void {
-    const encoded = typedSchemaValueToWit(input);
-    const rpc = ToolRpc.create(this.name);
-    rpc.invoke([...path], encoded, stdin ? createStdinFromStream(byteItems(stdin)) : undefined);
+  trigger(
+    path: readonly string[],
+    input: TypedSchemaValue,
+    stdin?: ToolInputStream,
+  ): Promise<Invocation<TypedSchemaValue | undefined>> {
+    return this.runtime.accept!(
+      path,
+      input,
+      stdin,
+      undefined,
+      (result) => result.result,
+      (error) => {
+        throw error;
+      },
+    );
+  }
+
+  schedule(
+    at: import('golem:tool/host@0.1.0').Datetime,
+    path: readonly string[],
+    input: TypedSchemaValue,
+  ): Promise<Invocation<TypedSchemaValue | undefined>> {
+    return this.runtime.accept!(
+      path,
+      input,
+      undefined,
+      at,
+      (result) => result.result,
+      (error) => {
+        throw error;
+      },
+    );
+  }
+
+  getInvocation(id: InvocationId): Invocation<TypedSchemaValue | undefined> {
+    return this.runtime.getInvocation!(
+      id,
+      (result) => result.result,
+      (error) => {
+        throw error;
+      },
+    );
   }
 }
 
@@ -681,13 +772,5 @@ function valueMatches(value: SchemaValue, expected: SchemaValue): boolean {
       return value.entries.some((entry) => valueMatches(entry.value, expected));
     default:
       return false;
-  }
-}
-
-async function* byteItems(source: ToolInputStream): AsyncIterable<ByteStreamItem> {
-  for await (const value of source) {
-    if (!(value instanceof Uint8Array)) throw new TypeError('Tool stdin yielded a non-byte chunk');
-    if (value.byteLength === 0) throw new TypeError('Tool stdin yielded an empty chunk');
-    yield { tag: 'ok', val: value };
   }
 }

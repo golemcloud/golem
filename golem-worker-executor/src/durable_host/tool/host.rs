@@ -17,25 +17,22 @@ use wasmtime::component::Access;
 use super::{
     Accessor, AttachmentMemory, ByteStreamCloseCause, ByteStreamFailure, CallReplayOutcome,
     DurabilityHost, DurableCallSession, DurableFunctionType, DurableWorkerCtx, EntityCallMode,
-    FutureInvokeResultEntry, FutureToolInvokeGet, FutureToolInvokeState, HasActiveAgents, HasSelf,
-    HasWorker, Host, HostFutureInvokeResult, HostFutureInvokeResultWithStore, HostRequestNoInput,
-    HostToolCommon, HostToolOutput, HostToolOutputWriter, HostToolOutputWriterWithStore,
-    HostToolRpc, HostToolRpcWithStore, HostToolStdin, HostToolStdinClosed,
-    HostToolStdinClosedWithStore, HostToolStdinWriter, HostToolStdinWriterWithStore,
-    HostToolStreams, HostUnderlying, HostUnderlyingInvokeResult,
+    FutureToolInvokeGet, FutureToolInvokeState, HasActiveAgents, HasSelf, HasWorker, Host,
+    HostRequestNoInput, HostToolCommon, HostToolOutput, HostToolOutputWriter,
+    HostToolOutputWriterWithStore, HostToolRpc, HostToolRpcWithStore, HostToolStdin,
+    HostToolStdinClosed, HostToolStdinClosedWithStore, HostToolStdinWriter,
+    HostToolStdinWriterWithStore, HostToolStreams, HostUnderlying, HostUnderlyingInvokeResult,
     HostUnderlyingInvokeResultWithStore, HostUnderlyingTool, HostUnderlyingToolWithStore,
     HostWithStore, InvocationResult, NotCancellable, Resource, StreamReader, StreamWriteError,
     ToolCallDispatch, ToolCallStdin, ToolCallTarget, ToolCommonHost, ToolName, ToolOutputEntry,
     ToolOutputWriterEntry, ToolRpcEntry, ToolRpcError, ToolStdinClosedEntry, ToolStdinEntry,
     ToolStdinStreamConsumer, ToolStdinStreamPumpTask, ToolStdinWriterEntry, TypedSchemaValue,
     UnderlyingError, UnderlyingInvokeResultEntry, UnderlyingToolEntry, WitRegisteredTool,
-    WorkerCtx, admit_tool_response_secret_holds, attachment_pair, boundary,
-    cleanup_failed_tool_dispatch, close_stdin, create_output_attachment, create_underlying_stdin,
-    dispatch_tool_attempt, dispatch_tool_call, durability, get_tool_invoke_results, input,
+    WorkerCtx, attachment_pair, boundary, cleanup_failed_tool_dispatch, close_stdin,
+    create_output_attachment, create_underlying_stdin, dispatch_tool_attempt, durability, input,
     invoke_tool_terminal, mpsc, observe_tool_invoke_plans, project_tool_response,
-    project_tool_unit, read_tool_attempt, reject_output, reserve_invocation_id_before_await,
-    resolve_tool_command, spawn_tool_execution, tool_admission_activity,
-    tool_rpc_for_current_owner, tool_rpc_resource,
+    read_tool_attempt, reject_output, reserve_invocation_id_before_await, resolve_tool_command,
+    spawn_tool_execution, tool_admission_activity, tool_rpc_for_current_owner, tool_rpc_resource,
 };
 
 impl<U: Send + 'static, Ctx: WorkerCtx> HostToolStdinWriterWithStore<U>
@@ -378,19 +375,6 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         delivery.deliver_at_accessor_terminal(accessor).await?;
         Ok(output)
     }
-
-    async fn get_invoke_results(
-        accessor: &Accessor<U, Self>,
-        futures: Vec<Resource<FutureInvokeResultEntry>>,
-    ) -> anyhow::Result<Vec<Result<InvocationResult, ToolRpcError>>> {
-        reserve_invocation_id_before_await(accessor, accessor.getter())?;
-        accessor.with(|mut access| {
-            access
-                .get()
-                .observe_function_call("golem::tool::host", "get-invoke-results");
-        });
-        get_tool_invoke_results(accessor, &futures).await
-    }
 }
 
 impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolCommonHost<Ctx> {
@@ -474,6 +458,9 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
         };
         let stderr_rep = stderr.as_ref().map(Resource::rep);
         let admission_activity = tool_admission_activity(accessor);
+        let endpoints = super::endpoints::ToolAdmissionEndpoints::new(
+            accessor, stdin_rep, stdout_rep, stderr_rep,
+        )?;
         // The next layer gets the middleware's own caller: no middleware changes the roles.
         let caller = accessor.with(|mut access| access.get().invocation_caller());
         let dispatch = dispatch_tool_attempt(
@@ -489,6 +476,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
             None,
         )
         .await;
+        endpoints.disarm();
         let state = match dispatch {
             Err(error) => {
                 return Err(cleanup_failed_tool_dispatch(
@@ -549,29 +537,31 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingInvokeResultWithStore<U>
             };
             Ok::<_, anyhow::Error>((plan, entry.response_edge.clone()))
         })?;
-        let response = observe_tool_invoke_plans(&accessor, vec![plan], async |mut responses| {
-            let response = responses
-                .pop()
-                .expect("a scalar underlying result await must return one response");
-            let response = if let Some(edge) = response_edge {
-                let mut streams =
-                    crate::durable_host::schema_value_stream::ExecutorProjectionStreams::new(
-                        &accessor,
-                    )?;
-                boundary::project_underlying_tool_response(response, &edge, &mut streams)
-            } else {
-                response
-            };
-            let response = admit_tool_response_secret_holds(
-                &accessor,
-                response,
-                crate::durable_host::concurrent::InvocationIdSource::GuestImport,
-                None,
-            )
+        let response =
+            observe_tool_invoke_plans(&accessor, vec![plan], async |mut responses, owner| {
+                let response = responses
+                    .pop()
+                    .expect("a scalar underlying result await must return one response");
+                let response = if let Some(edge) = response_edge {
+                    let mut streams =
+                        crate::durable_host::schema_value_stream::ExecutorProjectionStreams::new(
+                            &accessor,
+                        )?;
+                    boundary::project_underlying_tool_response(response, &edge, &mut streams)
+                } else {
+                    response
+                };
+                let response = super::endpoints::admit_tool_response_secret_holds_owned(
+                    &accessor,
+                    response,
+                    crate::durable_host::concurrent::InvocationIdSource::GuestImport,
+                    None,
+                    owner,
+                )
+                .await?;
+                Ok(project_tool_response(&accessor, response))
+            })
             .await?;
-            Ok(project_tool_response(&accessor, response))
-        })
-        .await?;
         match response {
             Ok(result) => Ok(Ok(result.result)),
             Err(ToolRpcError::RemoteToolError(error)) => Ok(Err(UnderlyingError::ToolError(error))),
@@ -594,50 +584,26 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingInvokeResultWithStore<U>
 }
 
 impl<U: Send + 'static, Ctx: WorkerCtx> HostToolRpcWithStore<U> for HasSelf<DurableWorkerCtx<Ctx>> {
-    async fn invoke(
+    async fn schedule(
+        accessor: &Accessor<U, Self>,
+        self_: Resource<ToolRpcEntry>,
+        scheduled_time: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant,
+        command_path: Vec<String>,
+        input: TypedSchemaValue,
+    ) -> anyhow::Result<Result<Resource<crate::durable_host::rpc::InvocationEntry>, ToolRpcError>>
+    {
+        super::start::schedule(accessor, self_, scheduled_time, command_path, input).await
+    }
+
+    async fn trigger(
         accessor: &Accessor<U, Self>,
         self_: Resource<ToolRpcEntry>,
         command_path: Vec<String>,
         input: TypedSchemaValue,
         stdin: Option<Resource<ToolStdinEntry>>,
-    ) -> anyhow::Result<Result<(), ToolRpcError>> {
-        reserve_invocation_id_before_await(accessor, accessor.getter())?;
-        accessor.with(|mut access| {
-            access
-                .get()
-                .observe_function_call("golem::tool::host::tool-rpc", "invoke");
-        });
-        let rpc = tool_rpc_resource(accessor, &self_)?;
-        let stdin_rep = stdin.as_ref().map(Resource::rep);
-        let _admission_activity = tool_admission_activity(accessor);
-        let dispatch = dispatch_tool_call(
-            accessor,
-            ToolCallTarget::Ambient(rpc),
-            command_path,
-            input,
-            stdin,
-            false,
-            false,
-            EntityCallMode::FireAndForget,
-        )
-        .await;
-        match dispatch {
-            Err(error) => Err(cleanup_failed_tool_dispatch(
-                accessor, stdin_rep, None, None, error,
-            )),
-            Ok(dispatch) => match dispatch {
-                ToolCallDispatch::Rejected { response, stdin } => {
-                    close_stdin(accessor, stdin)?;
-                    Ok(accessor.with(|mut access| {
-                        project_tool_unit((*response).map(|_| ()), access.get())
-                    }))
-                }
-                ToolCallDispatch::Accepted(accepted) => {
-                    spawn_tool_execution(accessor, *accepted, None, None).await?;
-                    Ok(Ok(()))
-                }
-            },
-        }
+    ) -> anyhow::Result<Result<Resource<crate::durable_host::rpc::InvocationEntry>, ToolRpcError>>
+    {
+        super::start::trigger(accessor, self_, command_path, input, stdin).await
     }
 
     async fn invoke_and_await(
@@ -659,94 +625,6 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostToolRpcWithStore<U> for HasSelf<Dura
         let response =
             invoke_tool_terminal(accessor, rpc, command_path, input, stdin, stdout, stderr).await?;
         Ok(project_tool_response(accessor, response))
-    }
-
-    async fn async_invoke_and_await(
-        accessor: &Accessor<U, Self>,
-        self_: Resource<ToolRpcEntry>,
-        command_path: Vec<String>,
-        input: TypedSchemaValue,
-        stdin: Option<Resource<ToolStdinEntry>>,
-        stdout: Option<Resource<ToolOutputEntry>>,
-        stderr: Option<Resource<ToolOutputEntry>>,
-    ) -> anyhow::Result<Resource<FutureInvokeResultEntry>> {
-        reserve_invocation_id_before_await(accessor, accessor.getter())?;
-        accessor.with(|mut access| {
-            access
-                .get()
-                .observe_function_call("golem::tool::host::tool-rpc", "async-invoke-and-await");
-        });
-        let rpc = tool_rpc_resource(accessor, &self_)?;
-        let stdout_requested = stdout.is_some();
-        let stderr_requested = stderr.is_some();
-        let stdin_rep = stdin.as_ref().map(Resource::rep);
-        let stdout_rep = stdout.as_ref().map(Resource::rep);
-        let stderr_rep = stderr.as_ref().map(Resource::rep);
-        let _admission_activity = tool_admission_activity(accessor);
-        let dispatch = dispatch_tool_call(
-            accessor,
-            ToolCallTarget::Ambient(rpc),
-            command_path,
-            input,
-            stdin,
-            stdout_requested,
-            stderr_requested,
-            EntityCallMode::Asynchronous,
-        )
-        .await;
-        match dispatch {
-            Err(error) => Err(cleanup_failed_tool_dispatch(
-                accessor, stdin_rep, stdout_rep, stderr_rep, error,
-            )),
-            Ok(dispatch) => match dispatch {
-                ToolCallDispatch::Rejected { response, stdin } => {
-                    close_stdin(accessor, stdin)?;
-                    reject_output(accessor, stdout)?;
-                    reject_output(accessor, stderr)?;
-                    let response = admit_tool_response_secret_holds(
-                        accessor,
-                        *response,
-                        crate::durable_host::concurrent::InvocationIdSource::GuestImport,
-                        None,
-                    )
-                    .await?;
-                    accessor.with(|mut access| {
-                        Ok(access.get().table().push(FutureInvokeResultEntry {
-                            state: FutureToolInvokeState::Ready(Box::new(response)),
-                        })?)
-                    })
-                }
-                ToolCallDispatch::Accepted(accepted) => {
-                    let execution =
-                        spawn_tool_execution(accessor, *accepted, stdout, stderr).await?;
-                    accessor.with(|mut access| {
-                        Ok(access.get().table().push(FutureInvokeResultEntry {
-                            state: FutureToolInvokeState::Active(execution),
-                        })?)
-                    })
-                }
-            },
-        }
-    }
-}
-
-impl<U: Send + 'static, Ctx: WorkerCtx> HostFutureInvokeResultWithStore<U>
-    for HasSelf<DurableWorkerCtx<Ctx>>
-{
-    async fn get(
-        accessor: &Accessor<U, Self>,
-        self_: Resource<FutureInvokeResultEntry>,
-    ) -> anyhow::Result<Result<InvocationResult, ToolRpcError>> {
-        reserve_invocation_id_before_await(accessor, accessor.getter())?;
-        accessor.with(|mut access| {
-            access
-                .get()
-                .observe_function_call("golem::tool::host::future-invoke-result", "get");
-        });
-        let mut responses = get_tool_invoke_results(accessor, &[self_]).await?;
-        Ok(responses
-            .pop()
-            .expect("a scalar tool result await must return one response"))
     }
 }
 
@@ -981,22 +859,6 @@ impl<Ctx: WorkerCtx> HostToolRpc for DurableWorkerCtx<Ctx> {
     async fn drop(&mut self, rep: Resource<ToolRpcEntry>) -> anyhow::Result<()> {
         self.observe_function_call("golem::tool::host::tool-rpc", "drop");
         let _ = self.table().delete(rep);
-        Ok(())
-    }
-}
-
-impl<Ctx: WorkerCtx> HostFutureInvokeResult for DurableWorkerCtx<Ctx> {
-    async fn cancel(&mut self, self_: Resource<FutureInvokeResultEntry>) -> anyhow::Result<()> {
-        self.observe_function_call("golem::tool::host::future-invoke-result", "cancel");
-        if let FutureToolInvokeState::Active(execution) = &self.table().get(&self_)?.state {
-            execution.cancel();
-        }
-        Ok(())
-    }
-
-    async fn drop(&mut self, rep: Resource<FutureInvokeResultEntry>) -> anyhow::Result<()> {
-        self.observe_function_call("golem::tool::host::future-invoke-result", "drop");
-        self.table().delete(rep)?;
         Ok(())
     }
 }

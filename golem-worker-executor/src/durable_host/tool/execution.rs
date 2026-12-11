@@ -15,14 +15,12 @@
 use super::ToolAccess;
 use super::{
     AcceptedToolCall, Accessor, Arc, AsContextMut, AtomicBool, AttachmentMemory, DurableWorkerCtx,
-    EntityCallMode, EntityInvocationDescriptor, FutureInvokeResultEntry, FutureToolInvokeGet,
-    FutureToolInvokeState, HasActiveAgents, HasSelf, HasWorker, InterruptKind,
-    InvocationExecutionMode, InvocationResult, Mutex, Notify, Ordering, OwnedToolEndpoints,
+    EntityCallMode, EntityInvocationDescriptor, FutureToolInvokeGet, HasActiveAgents, HasSelf,
+    HasWorker, InterruptKind, InvocationExecutionMode, Mutex, Notify, Ordering, OwnedToolEndpoints,
     Resource, SerializableToolRpcError, ToolBodyStdin, ToolCallStdin, ToolCaller, ToolExecution,
     ToolExecutionGetGuard, ToolExecutionState, ToolInvokeResponse, ToolOutputEntry,
-    ToolOutputWriterEntry, ToolRpcError, WorkerCtx, WorkerExecutorError,
-    admit_tool_response_secret_holds, anyhow, durability, materialize_output_writer, oneshot,
-    operation, project_tool_response, register_tool_admission,
+    ToolOutputWriterEntry, WorkerCtx, WorkerExecutorError, anyhow, durability,
+    materialize_output_writer, oneshot, operation, register_tool_admission,
 };
 use super::{Future, execute_accepted_tool_call};
 
@@ -137,67 +135,25 @@ pub(crate) async fn settle_tool_children_owned(
     Ok(())
 }
 
-pub(super) async fn get_tool_invoke_results<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
-    futures: &[Resource<FutureInvokeResultEntry>],
-) -> anyhow::Result<Vec<Result<InvocationResult, ToolRpcError>>>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
-    let plans = accessor.with(|mut access| -> anyhow::Result<Vec<_>> {
-        futures
-            .iter()
-            .map(|future| {
-                let entry = access.get().table().get(future)?;
-                Ok(match &entry.state {
-                    FutureToolInvokeState::Ready(response) => {
-                        FutureToolInvokeGet::Ready(response.clone())
-                    }
-                    FutureToolInvokeState::Active(execution) => execution.get_plan(),
-                })
-            })
-            .collect()
-    })?;
-
-    get_tool_invoke_plans(accessor, plans).await
-}
-
-pub(super) async fn get_tool_invoke_plans<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
-    plans: Vec<FutureToolInvokeGet>,
-) -> anyhow::Result<Vec<Result<InvocationResult, ToolRpcError>>>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
-    observe_tool_invoke_plans(accessor, plans, async |responses| {
-        let mut projected = Vec::with_capacity(responses.len());
-        for response in responses {
-            let response = admit_tool_response_secret_holds(
-                accessor,
-                response,
-                crate::durable_host::concurrent::InvocationIdSource::GuestImport,
-                None,
-            )
-            .await?;
-            projected.push(project_tool_response(accessor, response));
-        }
-        Ok(projected)
-    })
-    .await
-}
+pub(super) type ToolResultCall = crate::durable_host::concurrent::DurableCallSession<
+    golem_common::model::oplog::host_functions::GolemToolAwaitInvokeResults,
+    crate::durable_host::concurrent::Cancellable,
+>;
 
 /// Awaits accepted tool results as one guest-facing durable call and finishes them with
 /// `finish` before delivery. The entity `Start` records how a body ended, not when the guest
 /// received that result: a body terminal is selected by host tasks whose timing replay does not
 /// reproduce. This call records the guest's receipt as its own `CompletionDelivered` marker, so
 /// live and replay release the result at the same guest boundary. `finish` may make durable
-/// calls; they complete before the delivery, which stays the tail operation.
+/// calls under the supplied host-internal owner; they must not register their own guest
+/// delivery observer. The outer delivery stays the tail operation.
 pub(super) async fn observe_tool_invoke_plans<U, Ctx, R>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     plans: Vec<FutureToolInvokeGet>,
-    finish: impl AsyncFnOnce(Vec<ToolInvokeResponse>) -> anyhow::Result<R>,
+    finish: impl AsyncFnOnce(
+        Vec<ToolInvokeResponse>,
+        Option<(&ToolResultCall, bool)>,
+    ) -> anyhow::Result<R>,
 ) -> anyhow::Result<R>
 where
     U: Send + 'static,
@@ -224,7 +180,7 @@ where
         || accessor.with(|mut access| access.get().state.durability_is_suppressed())
     {
         let responses = await_tool_invoke_plans(accessor, plans).await?;
-        return finish(responses).await;
+        return finish(responses, None).await;
     }
     let request = HostRequestGolemToolAwaitInvokeResults { invocations };
     let expected: HostRequest = request.clone().into();
@@ -233,7 +189,10 @@ where
             accessor,
             accessor.getter(),
             DurableFunctionType::ReadLocal,
-            AccessClaimOptions::default(),
+            AccessClaimOptions {
+                host_internal_calls: true,
+                ..Default::default()
+            },
             request,
         )
         .await?;
@@ -257,8 +216,14 @@ where
             )));
         }
     }
+    let completed = if call.is_live() {
+        false
+    } else {
+        let replay = accessor.with(|mut access| access.get().state.replay_state.clone());
+        replay.has_visible_terminal(call.start_index()).await?
+    };
     let output = match await_tool_invoke_plans(accessor, plans).await {
-        Ok(responses) => finish(responses).await,
+        Ok(responses) => finish(responses, Some((&call, completed))).await,
         Err(error) => Err(error),
     };
     let output = match output {
@@ -577,9 +542,64 @@ async fn drive_tool_finalization<T: Send + 'static>(
 
 pub async fn spawn_tool_execution<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
+    accepted: AcceptedToolCall,
+    stdout: Option<Resource<ToolOutputEntry>>,
+    stderr: Option<Resource<ToolOutputEntry>>,
+) -> anyhow::Result<Arc<ToolExecution>> {
+    spawn_tool_execution_with_transfer(accessor, accepted, stdout, stderr, |_| {}).await
+}
+
+/// The synchronous import owns cancellation until its result is returned. Future-resource
+/// gets are only observers and must not acquire this ownership.
+pub(super) struct SynchronousToolExecution {
+    execution: Option<Arc<ToolExecution>>,
+    teardown: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl SynchronousToolExecution {
+    pub(super) fn disarm(mut self) {
+        self.execution.take();
+    }
+}
+
+impl Drop for SynchronousToolExecution {
+    fn drop(&mut self) {
+        if !(self.teardown)()
+            && let Some(execution) = self.execution.take()
+        {
+            execution.cancel();
+        }
+    }
+}
+
+pub(super) async fn spawn_synchronous_tool_execution<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
+    accepted: AcceptedToolCall,
+    stdout: Option<Resource<ToolOutputEntry>>,
+    stderr: Option<Resource<ToolOutputEntry>>,
+) -> anyhow::Result<(Arc<ToolExecution>, SynchronousToolExecution)> {
+    let teardown = accessor.with_tool(|mut access| access.get().stream_runtime_teardown_probe());
+    let mut cancellation = None;
+    let execution =
+        spawn_tool_execution_with_transfer(accessor, accepted, stdout, stderr, |execution| {
+            cancellation = Some(SynchronousToolExecution {
+                execution: Some(execution.clone()),
+                teardown,
+            });
+        })
+        .await?;
+    Ok((
+        execution,
+        cancellation.expect("execution ownership transferred"),
+    ))
+}
+
+async fn spawn_tool_execution_with_transfer<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
     mut accepted: AcceptedToolCall,
     stdout: Option<Resource<ToolOutputEntry>>,
     stderr: Option<Resource<ToolOutputEntry>>,
+    transferred: impl FnOnce(&Arc<ToolExecution>),
 ) -> anyhow::Result<Arc<ToolExecution>> {
     register_tool_admission(accessor, &mut accepted)?;
     let caller = ToolCaller::capture(accessor)?;
@@ -695,6 +715,7 @@ pub async fn spawn_tool_execution<Ctx: WorkerCtx>(
         owned_execution.complete(result);
     });
     accessor.retain_supervisor_join(supervisor);
+    transferred(&execution);
     if let Some(ready) = completed_supervisor_ready
         && ready.await.is_err()
     {

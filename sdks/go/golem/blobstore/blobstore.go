@@ -31,7 +31,7 @@ import (
 	bstore "github.com/golemcloud/golem/sdks/go/golem/internal/wit/wasi_blobstore_blobstore"
 	bscontainer "github.com/golemcloud/golem/sdks/go/golem/internal/wit/wasi_blobstore_container"
 	bstypes "github.com/golemcloud/golem/sdks/go/golem/internal/wit/wasi_blobstore_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Error is a blobstore host error (the host reports errors as plain strings).

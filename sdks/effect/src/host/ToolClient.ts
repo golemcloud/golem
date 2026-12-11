@@ -1,5 +1,6 @@
 import { Context, Layer } from "effect"
 import * as Host from "golem:tool/host@0.1.0"
+import { Invocation } from "golem:agent/host@2.0.0"
 
 /** @since 1.6.0 @category host services */
 export interface ToolClientShape {
@@ -10,6 +11,7 @@ export interface ToolClientShape {
   readonly createOutput: typeof Host.createOutput
   readonly rpc: (name: string) => Host.ToolRpc
   readonly createRpc: (name: string) => Host.ToolRpc
+  readonly getInvocation?: typeof Invocation.get
 }
 
 /** Injectable transport for the ambient Golem tool host. @since 1.6.0 @category host services */
@@ -28,5 +30,6 @@ export const ToolClientLive: Layer.Layer<ToolClient> = Layer.succeed(
     createOutput: Host.createOutput,
     rpc: (name) => new Host.ToolRpc(name),
     createRpc: (name) => Host.ToolRpc.create(name),
+    getInvocation: (id) => Invocation.get(id),
   }),
 )

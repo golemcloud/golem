@@ -22,7 +22,7 @@
 //! under test, as the real worker service does when it routes a call to the executor that owns
 //! the agent.
 //!
-//! It emulates `DeliverCardTransfer`, `ResumeWorker` and the invocation session
+//! It emulates `DeliverCardTransfer`, `ResumeWorker`, `InvocationHandle` and the invocation session
 //! `InvokeAgentSession`. With [`WorkerServiceOptions::component_owner`], it also emulates
 //! `PrepareWorker` and `ForkWorker`, and fills the owner into the start of a session: the calls
 //! that the executor sends through the worker service when the target agent lives on another
@@ -72,6 +72,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::GATE_TIMEOUT;
 use golem_worker_executor::services::component::ComponentService;
+use golem_worker_executor::services::environment_state::EnvironmentStateService;
 use golem_worker_executor::services::golem_config::WorkerServiceGrpcConfig;
 use golem_worker_executor::services::rpc::RemoteInvocationRpc;
 use golem_worker_executor::services::shard::ShardService;
@@ -274,13 +275,21 @@ impl EmulatedWorkerService {
 
     /// A remote RPC over a production `RemoteWorkerProxy` that calls this service, as an
     /// executor calls the worker service for a target on another executor.
-    pub fn remote_rpc(&self, shard_service: Arc<dyn ShardService>) -> RemoteInvocationRpc {
+    pub fn remote_rpc(
+        &self,
+        shard_service: Arc<dyn ShardService>,
+        environment_state_service: Arc<dyn EnvironmentStateService>,
+    ) -> RemoteInvocationRpc {
         let config = WorkerServiceGrpcConfig {
             host: "127.0.0.1".to_string(),
             port: self.port,
             ..WorkerServiceGrpcConfig::default()
         };
-        RemoteInvocationRpc::new(Arc::new(RemoteWorkerProxy::new(&config)), shard_service)
+        RemoteInvocationRpc::new(
+            Arc::new(RemoteWorkerProxy::new(&config)),
+            shard_service,
+            environment_state_service,
+        )
     }
 
     /// Sends the calls to `client` from now on. Each start of a test executor that uses the
@@ -724,9 +733,14 @@ impl WorkerService for Handler {
 
     async fn invocation_handle(
         &self,
-        _request: Request<executor::InvocationHandleRequest>,
+        request: Request<executor::InvocationHandleRequest>,
     ) -> Result<Response<executor::InvocationHandleResponse>, Status> {
-        unimplemented("InvocationHandle")
+        let mut client = self
+            .executor()
+            .await
+            .map_err(|_| Status::internal("emulated worker service: no executor started"))?
+            .client;
+        client.invocation_handle(request.into_inner()).await
     }
 
     async fn control_durable_stream_attachment(

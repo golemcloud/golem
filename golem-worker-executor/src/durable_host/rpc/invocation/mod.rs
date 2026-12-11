@@ -20,7 +20,7 @@
 //! locate the invocation by its ID and never admit work, so asking again is safe. Once the
 //! retries are exhausted, the failure traps and leaves the call's `Start` incomplete for repair.
 
-use super::values::{deliver_rpc_result, invoke_and_await_response_to_wire};
+use super::values::{deliver_rpc_result, schema_value_to_wire_output};
 use super::{
     AwaitedRpc, CallResolution, InvocationEntry, admit_rpc_result_secret_holds, replay_call,
     replay_call_deferred, suspendable,
@@ -49,11 +49,12 @@ use golem_common::model::RetryContext;
 use golem_common::model::oplog::host_functions::{
     GolemRpcInvocationAwait, GolemRpcInvocationCancel, GolemRpcInvocationStatus,
 };
+use golem_common::model::oplog::payload::types::SerializableInvocationOutput;
 use golem_common::model::oplog::types::{SerializableInvocationStatus, SerializableRpcError};
 use golem_common::model::oplog::{
     DurableFunctionType, HostPayloadPair, HostRequestGolemRpcInvocationHandle,
-    HostResponseGolemRpcInvocationCancel, HostResponseGolemRpcInvocationStatus,
-    HostResponseGolemRpcInvokeAndAwait,
+    HostResponseGolemRpcInvocationAwait, HostResponseGolemRpcInvocationCancel,
+    HostResponseGolemRpcInvocationStatus,
 };
 use golem_common::schema::schema_value::SchemaValue;
 use golem_schema::schema::wit::wire as core_wire;
@@ -67,18 +68,15 @@ impl<Ctx: WorkerCtx> HostInvocation for DurableWorkerCtx<Ctx> {
         id: core_wire::InvocationId,
     ) -> anyhow::Result<Resource<InvocationEntry>> {
         self.observe_function_call("golem::rpc::invocation", "get");
-        let agent_id = match id.owner {
-            core_wire::InvocationOwner::Agent(agent_id) => agent_id,
-            core_wire::InvocationOwner::Tool(tool) => {
-                return Err(anyhow::anyhow!(
-                    "invocation.get: the invocation ID of tool {tool} has no agent owner"
-                ));
+        let owner = match id.owner {
+            core_wire::InvocationOwner::Agent(agent_id) => {
+                golem_common::model::InvocationOwner::Agent(agent_id.into())
             }
+            core_wire::InvocationOwner::Tool(tool) => golem_common::model::InvocationOwner::Tool(
+                tool.parse().map_err(anyhow::Error::msg)?,
+            ),
         };
-        let id = OwnedInvocationId::new(
-            golem_common::model::AgentId::from(agent_id),
-            InvocationId(id.id.into()),
-        );
+        let id = OwnedInvocationId::new(owner, InvocationId(id.id.into()));
         Ok(self.table().push(InvocationEntry { id })?)
     }
 
@@ -120,7 +118,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostInvocationWithStore<U>
     async fn await_(
         accessor: &Accessor<U, Self>,
         self_: Resource<InvocationEntry>,
-    ) -> anyhow::Result<Result<Option<core_wire::SchemaValueTree>, RpcError>> {
+    ) -> anyhow::Result<Result<core_wire::InvocationOutput, RpcError>> {
         let id = handle_target(accessor, &self_)?;
         let handle = start_handle_call::<_, _, GolemRpcInvocationAwait>(
             accessor,
@@ -141,23 +139,22 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostInvocationWithStore<U>
                     await_outcome,
                 )
                 .await?;
-                let result = admit_rpc_result_secret_holds(accessor, result)
+                let result = admit_output_secret_holds(accessor, result)
                     .await
                     .map_err(|error| handle.trap(error))?;
                 handle
                     .complete_access_deferred(
                         accessor,
                         accessor.getter(),
-                        HostResponseGolemRpcInvokeAndAwait {
-                            result: result.map_err(SerializableRpcError::from).into(),
+                        HostResponseGolemRpcInvocationAwait {
+                            result: result.map_err(SerializableRpcError::from),
                         },
                     )
                     .await?
             }
         };
-        let result = response.result.into_inline().map_err(anyhow::Error::msg)?;
         deliver_rpc_result(accessor, delivery, None, |ctx| {
-            invoke_and_await_response_to_wire(result, ctx)
+            output_to_wire(response.result, ctx)
         })
         .await
     }
@@ -395,7 +392,7 @@ fn status_outcome(
 
 fn await_outcome(
     observed: Observed,
-) -> Result<Result<SchemaValue, InternalRpcError>, WorkerExecutorError> {
+) -> Result<Result<SerializableInvocationOutput, InternalRpcError>, WorkerExecutorError> {
     match outcome(observed)? {
         Ok(invocation_handle_success::Result::Output(output)) => awaited_output(output),
         Ok(_) => Err(mismatched("await")),
@@ -403,35 +400,85 @@ fn await_outcome(
     }
 }
 
-/// The method result of an awaited invocation. A handle awaits only an agent method's result
-/// without streams.
+/// The structured terminal of an invocation, without its stream attachments.
 fn awaited_output(
     output: InvocationSessionResult,
-) -> Result<Result<SchemaValue, InternalRpcError>, WorkerExecutorError> {
+) -> Result<Result<SerializableInvocationOutput, InternalRpcError>, WorkerExecutorError> {
     if !output.new_stream_mappings.is_empty() {
         return Ok(Err(InternalRpcError::ProtocolError {
             details: "an invocation handle cannot await a streaming result".to_string(),
         }));
     }
     match output.result {
-        Some(invocation_session_result::Result::MethodResult(value)) => {
-            Ok(Ok(SchemaValue::try_from(value).map_err(|error| {
+        Some(invocation_session_result::Result::MethodResult(value)) => Ok(Ok(
+            SerializableInvocationOutput::Agent(SchemaValue::try_from(value).map_err(|error| {
                 WorkerExecutorError::runtime(format!(
                     "invocation handle returned an undecodable result: {error}"
                 ))
-            })?))
-        }
-        Some(invocation_session_result::Result::NoResult(_)) => Ok(Ok(SchemaValue::Tuple {
-            elements: Vec::new(),
-        })),
-        Some(invocation_session_result::Result::ToolResult(_)) => {
-            Ok(Err(InternalRpcError::ProtocolError {
-                details: "the invocation is not an agent method invocation".to_string(),
-            }))
+            })?),
+        )),
+        Some(invocation_session_result::Result::NoResult(_)) => Ok(Ok(
+            SerializableInvocationOutput::Agent(SchemaValue::Tuple {
+                elements: Vec::new(),
+            }),
+        )),
+        Some(invocation_session_result::Result::ToolResult(value)) => {
+            let result = golem_common::model::oplog::PublicExternalToolResult::try_from(value)
+                .map_err(WorkerExecutorError::runtime)?;
+            Ok(Ok(SerializableInvocationOutput::Tool(match result {
+                golem_common::model::oplog::PublicExternalToolResult::Success(value) => Ok(value),
+                golem_common::model::oplog::PublicExternalToolResult::Failure(error) => Err(error),
+            })))
         }
         None => Err(WorkerExecutorError::runtime(
             "invocation handle returned an output without a result",
         )),
+    }
+}
+
+/// Admit secret handles in both successful values and declared tool error payloads before
+/// recording the result that the guest can observe.
+async fn admit_output_secret_holds<U: Send + 'static, Ctx: WorkerCtx>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    result: Result<SerializableInvocationOutput, InternalRpcError>,
+) -> Result<Result<SerializableInvocationOutput, InternalRpcError>, WorkerExecutorError> {
+    use golem_common::model::oplog::types::{SerializableToolError, SerializableToolRpcError};
+
+    let value = match &result {
+        Ok(SerializableInvocationOutput::Agent(value)) => Some(value),
+        Ok(SerializableInvocationOutput::Tool(Ok(value))) => {
+            value.result.as_ref().map(|v| v.value())
+        }
+        Ok(SerializableInvocationOutput::Tool(Err(SerializableToolRpcError::RemoteToolError(
+            error,
+        )))) => match error.as_ref() {
+            SerializableToolError::CustomError(error) => Some(error.payload.value()),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(value) = value
+        && let Err(error) = admit_rpc_result_secret_holds(accessor, Ok(value.clone())).await?
+    {
+        return Ok(Err(error));
+    }
+    Ok(result)
+}
+
+fn output_to_wire<Ctx: WorkerCtx>(
+    result: Result<SerializableInvocationOutput, SerializableRpcError>,
+    ctx: &mut DurableWorkerCtx<Ctx>,
+) -> anyhow::Result<Result<core_wire::InvocationOutput, RpcError>> {
+    match result {
+        Ok(SerializableInvocationOutput::Agent(value)) => Ok(Ok(
+            core_wire::InvocationOutput::Agent(schema_value_to_wire_output(&value, ctx)?),
+        )),
+        Ok(SerializableInvocationOutput::Tool(result)) => {
+            Ok(Ok(core_wire::InvocationOutput::Tool(
+                crate::durable_host::tool::project_tool_response_value(result, ctx),
+            )))
+        }
+        Err(error) => Ok(Err(InternalRpcError::from(error).into())),
     }
 }
 

@@ -9,7 +9,7 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem"
 	api "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_retry"
 	clock "github.com/golemcloud/golem/sdks/go/golem/internal/wit/wasi_clocks_0_3_0_monotonic_clock"
-	wt "go.bytecodealliance.org/pkg/wit/types"
+	wt "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 var sagaNow = clock.Now

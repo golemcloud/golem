@@ -1,0 +1,290 @@
+import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod/v4';
+import { ToolRpc, createStdin } from 'golem:tool/host@0.1.0';
+import { Invocation as HostInvocation } from 'golem:agent/host@2.0.0';
+import type { InvocationOutput, InvocationOwner } from 'golem:core/types@2.0.0';
+import { toolDefinition, getExtendedToolDefinition } from '../src/tool';
+import { ToolType } from '../src/toolReflection';
+import { encodeTool } from '../src/internal/tool';
+import { s } from '../src/schema/markers';
+import { client } from '../src/toolClient';
+import { InvocationId } from '../src/invocationId';
+import { mapInvocation } from '../src/bridge/agent';
+import { createToolClientRuntime, createToolClientTransport } from '../src/bridge/tool';
+import { typedSchemaValueToWit, t, v } from '../src/internal/schema-model';
+import { currentImportSignal, takeDroppedImports } from './mocks/importAbort';
+
+const empty = () =>
+  typedSchemaValueToWit({ graph: { defs: new Map(), root: t.record([]) }, value: v.record([]) });
+const text = (value: string) =>
+  typedSchemaValueToWit({ graph: { defs: new Map(), root: t.string() }, value: v.string(value) });
+const uuid = { highBits: 1n, lowBits: 2n };
+
+describe('tool invocation handles and native calls', () => {
+  it.each(
+    ['accepted', 'reconstructed'].flatMap((mode) =>
+      ['wrongGraph', 'unit', 'malformedError', 'json'].flatMap((failure) =>
+        ['secret-value', 'quota-token-handle', 'permission-card-handle', 'stream-value'].map(
+          (tag) => ({ mode, failure, tag }),
+        ),
+      ),
+    ),
+  )('disposes $mode $failure $tag rejected by final decoding', async ({ mode, failure, tag }) => {
+    const close = vi.fn(async () => ({ done: true as const, value: undefined }));
+    const dispose = vi.fn();
+    const raw =
+      tag === 'stream-value'
+        ? {
+            reader: { [Symbol.asyncIterator]: () => ({ next: vi.fn(), return: close }) },
+            [Symbol.dispose]: dispose,
+          }
+        : { [Symbol.dispose]: dispose };
+    const schema =
+      tag === 'secret-value'
+        ? s.secret(z.string())
+        : tag === 'quota-token-handle'
+          ? s.quotaToken()
+          : tag === 'permission-card-handle'
+            ? s.permissionCard({ polymorphic: false })
+            : s.stream(z.string());
+    const graph =
+      tag === 'secret-value'
+        ? t.secret(t.string())
+        : tag === 'quota-token-handle'
+          ? t.quotaToken({})
+          : tag === 'permission-card-handle'
+            ? t.permissionCard({ polymorphic: false })
+            : t.stream();
+    const payload = typedSchemaValueToWit({
+      graph: { defs: new Map(), root: graph },
+      value: v.string('unused'),
+    });
+    payload.value = { root: 0, valueNodes: [{ tag, val: raw } as never] };
+    if (failure === 'wrongGraph' || failure === 'malformedError') payload.graph = text('').graph;
+    const terminal: InvocationOutput = {
+      tag: 'tool',
+      val:
+        failure === 'malformedError'
+          ? {
+              tag: 'err',
+              val: {
+                tag: 'remote-tool-error',
+                val: { tag: 'custom-error', val: { name: 'failed', payload } },
+              },
+            }
+          : { tag: 'ok', val: payload },
+    };
+    const invocation = {
+      id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
+      await_: async () => terminal,
+      [Symbol.dispose]: vi.fn(),
+    };
+    vi.mocked(ToolRpc.create).mockReturnValue({ trigger: async () => invocation } as never);
+    vi.mocked(HostInvocation.get).mockReturnValue(invocation as never);
+    const definition = toolDefinition('probe').body((body) =>
+      body
+        .returns(failure === 'unit' ? z.void() : schema)
+        .error('failed', { kind: 'runtime', exitCode: 1, payload: schema }),
+    );
+    const command = new ToolType({
+      lookupName: 'probe',
+      definition: encodeTool(getExtendedToolDefinition(definition)),
+      implementedBy: { uuid },
+    }).client.command([]);
+    const rebuilt = () => command.getInvocation(new InvocationId({ tool: 'probe' }, uuid));
+    const handle =
+      mode === 'reconstructed'
+        ? failure === 'json'
+          ? mapInvocation(rebuilt(), (value) => command.result!.unpackJson(value!))
+          : rebuilt()
+        : failure === 'json'
+          ? await command.triggerJson({})
+          : await command.triggerValue(v.record([]));
+    await expect(handle.awaitResult()).rejects.toBeDefined();
+    expect(dispose).toHaveBeenCalledOnce();
+    if (tag === 'stream-value') expect(close).toHaveBeenCalledOnce();
+    handle[Symbol.dispose]();
+  });
+
+  it.each(['rpc', 'stdin', 'host'])(
+    'rolls back lowered inputs only before import: %s',
+    async (failure) => {
+      const resource = { [Symbol.dispose]: vi.fn() };
+      const input = text('unused');
+      input.value = { root: 0, valueNodes: [{ tag: 'secret-value', val: resource as never }] };
+      if (failure === 'rpc')
+        vi.mocked(ToolRpc).mockImplementationOnce(function () {
+          throw new Error('rpc setup');
+        });
+      else
+        vi.mocked(ToolRpc).mockImplementationOnce(function () {
+          return {
+            trigger: async () => {
+              throw new Error('host rejected');
+            },
+          } as never;
+        });
+      if (failure === 'stdin')
+        vi.mocked(createStdin).mockImplementationOnce(() => {
+          throw new Error('stdin setup');
+        });
+      await expect(
+        createToolClientTransport('probe').accept!(
+          [],
+          input,
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1]));
+              controller.close();
+            },
+          }),
+          undefined,
+        ),
+      ).rejects.toBeDefined();
+      expect(resource[Symbol.dispose]).toHaveBeenCalledTimes(failure === 'host' ? 0 : 1);
+    },
+  );
+
+  it('maps generated-client admission and reconstruction failures', async () => {
+    const denied = { tag: 'denied', val: 'not authorized' };
+    const mapped = new Error('mapped denial');
+    const onError = vi.fn((): never => {
+      throw mapped;
+    });
+    const runtime = createToolClientRuntime('probe', {
+      accept: async () => {
+        throw denied;
+      },
+      getInvocation: () => {
+        throw denied;
+      },
+      start: vi.fn(),
+    });
+    const input = { graph: { defs: new Map(), root: t.record([]) }, value: v.record([]) };
+    await expect(
+      runtime.accept!([], input, undefined, undefined, () => undefined, onError),
+    ).rejects.toBe(mapped);
+    expect(() =>
+      runtime.getInvocation!(new InvocationId({ tool: 'probe' }, uuid), () => undefined, onError),
+    ).toThrow(mapped);
+    expect(onError).toHaveBeenNthCalledWith(1, denied);
+    expect(onError).toHaveBeenNthCalledWith(2, denied);
+  });
+
+  it.each<InvocationOwner>([
+    { tag: 'agent', val: { uuid } },
+    { tag: 'tool', val: 'nested.tool/name' },
+  ])('uses a host-issued $tag owner for trigger, schedule and reconstruction', async (owner) => {
+    const raw = {
+      id: () => ({ owner, id: uuid }),
+      status: vi.fn(async () => 'completed' as const),
+      await_: vi.fn(
+        async (): Promise<InvocationOutput> => ({
+          tag: 'tool',
+          val: { tag: 'ok', val: text('done') },
+        }),
+      ),
+      cancel: vi.fn(async () => false),
+      [Symbol.dispose]: vi.fn(),
+    };
+    const trigger = vi.fn(async () => raw);
+    const schedule = vi.fn(async () => raw);
+    vi.mocked(ToolRpc).mockImplementationOnce(function () {
+      return { trigger, schedule } as never;
+    });
+    vi.mocked(HostInvocation.get).mockReturnValue(raw as never);
+    const method = client(toolDefinition('probe').body((body) => body.returns(z.string()))).probe;
+    const handle = await method.trigger({});
+    expect(handle.id.toWit()).toEqual({ owner, id: uuid });
+    const parsed = InvocationId.parse(handle.id.toString());
+    expect(parsed.toWit()).toEqual({ owner, id: uuid });
+    await expect(handle.awaitResult()).resolves.toBe('done');
+    await expect(handle.status()).resolves.toBe('completed');
+    await expect(handle.cancel()).resolves.toBe(false);
+    const at = { seconds: 10n, nanoseconds: 20 };
+    await expect((await method.schedule(at, {})).awaitResult()).resolves.toBe('done');
+    expect(schedule).toHaveBeenCalledWith(at, [], expect.anything());
+    await expect(method.getInvocation(parsed).awaitResult()).resolves.toBe('done');
+    expect(HostInvocation.get).toHaveBeenCalledWith({ owner, id: uuid });
+    handle[Symbol.dispose]();
+    expect(raw[Symbol.dispose]).toHaveBeenCalledOnce();
+  });
+
+  it('decodes the command-specific declared error from an accepted terminal', async () => {
+    const raw = {
+      id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
+      await_: async (): Promise<InvocationOutput> => ({
+        tag: 'tool',
+        val: {
+          tag: 'err',
+          val: {
+            tag: 'remote-tool-error',
+            val: { tag: 'custom-error', val: { name: 'failed', payload: text('declared') } },
+          },
+        },
+      }),
+    };
+    vi.mocked(ToolRpc).mockImplementationOnce(function () {
+      return { trigger: async () => raw } as never;
+    });
+    const method = client(
+      toolDefinition('probe').body((body) =>
+        body
+          .returns(z.void())
+          .error('failed', { kind: 'runtime', exitCode: 1, payload: z.string() }),
+      ),
+    ).probe;
+    await expect((await method.trigger({})).awaitResult()).rejects.toMatchObject({
+      cause: { tag: 'tool' },
+    });
+  });
+
+  it('cancels the actual imported subtask and never changes an already settled terminal', async () => {
+    takeDroppedImports();
+    let signal: ReturnType<typeof currentImportSignal>;
+    const invokeAndAwait = vi.fn(() => {
+      signal = currentImportSignal();
+      return new Promise<never>(() => {});
+    });
+    vi.mocked(ToolRpc).mockImplementationOnce(function () {
+      return { invokeAndAwait } as never;
+    });
+    const started = createToolClientTransport('probe').start([], empty(), undefined, false, false);
+    await vi.waitFor(() => expect(invokeAndAwait).toHaveBeenCalledOnce());
+    started.cancel();
+    expect(signal?.aborted).toBe(true);
+    expect(await started.settledResult).toMatchObject({
+      status: 'rejected',
+      reason: { tag: 'cancelled' },
+    });
+    expect(takeDroppedImports()).toBe(1);
+    vi.mocked(ToolRpc).mockImplementationOnce(function () {
+      return { invokeAndAwait: async () => ({}) } as never;
+    });
+    const completed = createToolClientTransport('probe').start(
+      [],
+      empty(),
+      undefined,
+      false,
+      false,
+    );
+    const terminal = await completed.settledResult;
+    completed.cancel();
+    expect(await completed.settledResult).toBe(terminal);
+    expect(takeDroppedImports()).toBe(0);
+  });
+
+  it('can cancel before the first import without calling the host', async () => {
+    const invokeAndAwait = vi.fn();
+    vi.mocked(ToolRpc).mockImplementationOnce(function () {
+      return { invokeAndAwait } as never;
+    });
+    const started = createToolClientTransport('probe').start([], empty(), undefined, false, false);
+    started.cancel();
+    expect(await started.settledResult).toMatchObject({
+      status: 'rejected',
+      reason: { tag: 'cancelled' },
+    });
+    expect(invokeAndAwait).not.toHaveBeenCalled();
+  });
+});

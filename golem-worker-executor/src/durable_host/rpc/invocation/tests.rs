@@ -20,6 +20,7 @@ use golem_api_grpc::proto::golem::worker::{
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationHandleSuccess, InvocationLifecycleState, invocation_handle_success,
 };
+use golem_common::model::oplog::payload::types::SerializableInvocationOutput;
 use golem_common::model::oplog::types::SerializableInvocationStatus;
 use golem_common::schema::schema_value::SchemaValue;
 use golem_schema::proto::golem::common::Empty;
@@ -128,15 +129,15 @@ fn await_of_a_cancelled_invocation_records_cancelled() {
 }
 
 #[test]
-fn await_records_a_unit_result_and_refuses_streams_and_tool_results() {
+fn await_records_a_unit_result_and_refuses_streams() {
     assert_eq!(
         await_outcome(Ok(success(invocation_handle_success::Result::Output(
             output(invocation_session_result::Result::NoResult(Empty {}))
         ))))
         .unwrap(),
-        Ok(SchemaValue::Tuple {
+        Ok(SerializableInvocationOutput::Agent(SchemaValue::Tuple {
             elements: Vec::new()
-        })
+        }))
     );
     let mut streaming = output(invocation_session_result::Result::NoResult(Empty {}));
     streaming.new_stream_mappings = vec![DurableStreamMapping::default()];
@@ -147,15 +148,60 @@ fn await_records_a_unit_result_and_refuses_streams_and_tool_results() {
         .unwrap(),
         Err(RpcError::ProtocolError { .. })
     ));
-    assert!(matches!(
+}
+
+#[test]
+fn await_preserves_tool_result_schemas_and_declared_errors() {
+    use golem_common::model::oplog::{
+        PublicExternalToolResult,
+        types::{
+            SerializableCustomToolError, SerializableToolError, SerializableToolInvocationResult,
+            SerializableToolRpcError,
+        },
+    };
+    use golem_common::schema::IntoTypedSchemaValue;
+
+    let value = ("matched".to_string(), 73_u32)
+        .into_typed_schema_value()
+        .unwrap();
+    let failure = SerializableToolRpcError::RemoteToolError(Box::new(
+        SerializableToolError::CustomError(Box::new(SerializableCustomToolError {
+            name: "missing-record".into(),
+            payload: (31_u64, "unavailable".to_string())
+                .into_typed_schema_value()
+                .unwrap(),
+        })),
+    ));
+    for expected in [
+        Ok(SerializableToolInvocationResult { result: None }),
+        Ok(SerializableToolInvocationResult {
+            result: Some(Box::new(value)),
+        }),
+        Err(failure),
+        Err(SerializableToolRpcError::Cancelled),
+    ] {
+        let public = match expected.clone() {
+            Ok(value) => PublicExternalToolResult::Success(value),
+            Err(error) => PublicExternalToolResult::Failure(error),
+        };
+        assert_eq!(
+            await_outcome(Ok(success(invocation_handle_success::Result::Output(
+                output(invocation_session_result::Result::ToolResult(
+                    public.try_into().unwrap()
+                )),
+            ))))
+            .unwrap(),
+            Ok(SerializableInvocationOutput::Tool(expected)),
+        );
+    }
+    assert!(
         await_outcome(Ok(success(invocation_handle_success::Result::Output(
             output(invocation_session_result::Result::ToolResult(
                 Default::default()
-            ))
+            )),
         ))))
-        .unwrap(),
-        Err(RpcError::ProtocolError { .. })
-    ));
+        .is_err()
+    );
 }
 
 #[test]

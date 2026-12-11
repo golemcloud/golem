@@ -4,7 +4,7 @@ use futures_concurrency::future::Join;
 use golem_rust::agentic::AgentStream;
 use golem_rust::bindings::golem::agent::host::{Datetime, WasmRpc};
 use golem_rust::bindings::golem::api::oplog::{GetOplog, OplogReadError, SearchOplog};
-use golem_rust::bindings::golem::tool::host as tool_host;
+use golem_rust::golem_agentic::golem::tool::host as tool_host;
 use golem_rust::retry::{
     CountBoxConfig, NamedRetryPolicy, PolicyNode, PredicateNode, RetryPolicy, RetryPredicate,
     get_retry_policies, get_retry_policy_by_name, remove_retry_policy, set_retry_policy,
@@ -19,6 +19,10 @@ use golem_rust::{
     infallible_transaction, oplog_commit, resolve_component_id, update_agent,
 };
 use serde::{Deserialize, Serialize};
+
+#[path = "../../tool-streaming/rust-caller/src/nested_call.rs"]
+mod nested_call;
+use nested_call::NestedRpc;
 
 pub(crate) mod gated_host_bindings {
     wit_bindgen::generate!({
@@ -289,13 +293,13 @@ pub trait GolemHostApi {
     fn fork_agent_result(&self, source_agent_id: AgentId, oplog_index: u64) -> Result<(), String>;
     fn revert_agent_result(&self, agent_id: AgentId, oplog_index: u64) -> Result<(), String>;
     fn revert_last_invocations_result(&self, agent_id: AgentId, count: u64) -> Result<(), String>;
-    async fn tool_rpc_invoke_result(
+    async fn tool_rpc_trigger_result(
         &self,
         tool_name: String,
         command_path: Vec<String>,
         input: String,
     ) -> Result<(), String>;
-    async fn tool_rpc_async_invoke_and_await_result(
+    async fn tool_rpc_spawned_invoke_and_await_result(
         &self,
         tool_name: String,
         command_path: Vec<String>,
@@ -1227,7 +1231,7 @@ impl GolemHostApi for GolemHostApiImpl {
         .map_err(|error| format!("{error:?}"))
     }
 
-    async fn tool_rpc_invoke_result(
+    async fn tool_rpc_trigger_result(
         &self,
         tool_name: String,
         command_path: Vec<String>,
@@ -1235,21 +1239,22 @@ impl GolemHostApi for GolemHostApiImpl {
     ) -> Result<(), String> {
         tool_host::ToolRpc::create(&tool_name)
             .map_err(|error| format!("{error:?}"))?
-            .invoke(&command_path, encode_tool_input(input)?, None)
+            .trigger(command_path, encode_tool_input(input)?, None)
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }
 
-    async fn tool_rpc_async_invoke_and_await_result(
+    async fn tool_rpc_spawned_invoke_and_await_result(
         &self,
         tool_name: String,
         command_path: Vec<String>,
         input: String,
     ) -> Result<(), String> {
-        tool_host::ToolRpc::create(&tool_name)
+        nested_call::Rpc::create(&tool_name)
             .map_err(|error| format!("{error:?}"))?
-            .async_invoke_and_await(&command_path, encode_tool_input(input)?, None, None, None)
-            .get()
+            .start_nested(&command_path, encode_tool_input(input)?, None, None, None)
+            .observe()
             .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
@@ -1275,9 +1280,9 @@ impl GolemHostApi for GolemHostApiImpl {
         checkpoint: Option<String>,
     ) -> (Result<(), String>, Result<Vec<u8>, String>) {
         let (stdout_target, mut stdout) = tool_host::create_output();
-        let result = tool_host::ToolRpc::create(&tool_name)
+        let result = nested_call::Rpc::create(&tool_name)
             .expect("tool RPC creation failed")
-            .async_invoke_and_await(
+            .start_nested(
                 &[],
                 encode_tool_input(String::new()).expect("encode empty tool input"),
                 None,
@@ -1306,7 +1311,7 @@ impl GolemHostApi for GolemHostApiImpl {
             }
             Ok(bytes)
         };
-        let (result, stdout) = (result.get(), read).join().await;
+        let (result, stdout) = (result.observe(), read).join().await;
         (
             result.map(|_| ()).map_err(|error| format!("{error:?}")),
             stdout,
@@ -1318,9 +1323,9 @@ impl GolemHostApi for GolemHostApiImpl {
         tool_name: String,
     ) -> (Result<(), String>, Result<Vec<u8>, String>) {
         let (stdout_target, mut stdout) = tool_host::create_output();
-        let result = tool_host::ToolRpc::create(&tool_name)
+        let result = nested_call::Rpc::create(&tool_name)
             .expect("tool RPC creation failed")
-            .async_invoke_and_await(
+            .start_nested(
                 &[],
                 encode_tool_input(String::new()).expect("encode empty tool input"),
                 None,
@@ -1347,7 +1352,7 @@ impl GolemHostApi for GolemHostApiImpl {
             }
             Ok(bytes)
         };
-        let (result, stdout) = (result.get(), read).join().await;
+        let (result, stdout) = (result.observe(), read).join().await;
         // Make the observed stream terminal part of a subsequent durable claim.
         // Returning it alone does not validate what reconstruction recomputes.
         let _ = tool_host::ToolRpc::create(&tool_name)

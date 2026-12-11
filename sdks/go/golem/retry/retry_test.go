@@ -22,7 +22,7 @@ import (
 	"time"
 
 	apiRetry "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_retry"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 func TestResolveResultDistinguishesHostErrorFromNoMatch(t *testing.T) {

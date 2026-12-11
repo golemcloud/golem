@@ -267,12 +267,16 @@ impl ScalaToolBridgeGenerator {
         let reserved_refs = reserved.iter().map(String::as_str).collect::<Vec<_>>();
         let method_names = unique_idents_with_reserved(planned_names, &reserved_refs);
         reserved.extend(method_names.clone());
+        let mut used = reserved.into_iter().collect::<BTreeSet<_>>();
 
         for ((index, is_accessor), method_name) in planned.into_iter().zip(method_names) {
             if is_accessor {
                 self.accessor_method(writer, index, client, &method_name)?;
             } else {
-                self.leaf_method(writer, index, client, &method_name)?;
+                let base = method_name.trim_matches('`');
+                let acceptance_names = ["Trigger", "ScheduleAt", "Invocation"]
+                    .map(|suffix| unique_name(format!("{base}{suffix}"), &mut used));
+                self.leaf_method(writer, index, client, &method_name, &acceptance_names)?;
             }
             writer.blank();
         }
@@ -340,6 +344,7 @@ impl ScalaToolBridgeGenerator {
         command_index: usize,
         client: &ClientNode,
         method_name: &str,
+        acceptance_names: &[String; 3],
     ) -> anyhow::Result<()> {
         let node = self.node(command_index)?.clone();
         let body = node
@@ -354,7 +359,8 @@ impl ScalaToolBridgeGenerator {
         let schema = self.record_schema(&all_fields)?;
         let schema = self.schema_graphs.borrow_mut().intern(schema);
         let param_names = self.param_names(&remaining_fields, &["stdin"]);
-        let mut params = self.param_decls(&remaining_fields, &param_names)?;
+        let structured_params = self.param_decls(&remaining_fields, &param_names)?;
+        let mut params = structured_params.clone();
         let stdin_expr = match &body.stdin {
             Some(stdin) if stdin.required => {
                 params.push("stdin: _root_.golem.tool.ToolInputStream".to_string());
@@ -387,6 +393,99 @@ impl ScalaToolBridgeGenerator {
             ));
         }
         writer.indent();
+        self.write_input(writer, &schema, &remaining_fields, &param_names)?;
+
+        let error_decoder = if body.errors.is_empty() {
+            format!(
+                "((_: _root_.golem.tool.NamedToolError) => _root_.scala.Left(\"remote tool returned an undeclared custom error\"): _root_.scala.Either[_root_.scala.Predef.String, {SCALA_NOTHING}])"
+            )
+        } else {
+            format!("{}.decodeError", self.error_type_ref(command_index, body))
+        };
+        if has_output {
+            writer.line(format!(
+                "_root_.golem.tool.ToolClientRuntime.start[{error_type}, {result_ty}](rpc, {path_expr}, __input, {stdin_expr}, {has_stdout}, {has_stderr}, {error_decoder}) {{ __result =>"
+            ));
+        } else {
+            let call = self.invoke_call(command_index, body, &path_expr, &stdin_expr)?;
+            writer.line(format!("val __call = {call}"));
+            writer.line("_root_.golem.tool.ToolClientRuntime.complete(__call) { __result =>");
+        }
+        writer.indent();
+        self.result_decode(writer, body)?;
+        writer.dedent();
+        writer.line("}");
+        writer.dedent();
+        writer.line("}");
+
+        let handle = format!(
+            "_root_.golem.runtime.rpc.Invocation[_root_.scala.Either[_root_.golem.tool.ToolError[{error_type}], {result_ty}]]"
+        );
+        let accepted = format!(
+            "_root_.scala.concurrent.Future[_root_.scala.Either[_root_.golem.tool.ToolError[{error_type}], {handle}]]"
+        );
+        let tool_name = scala_string_literal(&self.rpc_tool_name);
+        for schedule in [false, true] {
+            writer.blank();
+            let mut accepted_params = if schedule {
+                structured_params.clone()
+            } else {
+                params.clone()
+            };
+            if schedule {
+                accepted_params.push("__at: _root_.golem.Datetime".to_string());
+            }
+            let name = &acceptance_names[usize::from(schedule)];
+            writer.line(format!(
+                "def {name}({}): {accepted} = {{",
+                accepted_params.join(", ")
+            ));
+            writer.indent();
+            if schedule && body.stdin.as_ref().is_some_and(|stdin| stdin.required) {
+                writer.line("_root_.scala.concurrent.Future.successful(_root_.scala.Left(_root_.golem.tool.ToolError.InvalidInput(\"scheduled command requires stdin\")))");
+            } else {
+                self.write_input(writer, &schema, &remaining_fields, &param_names)?;
+                let call = if schedule {
+                    format!(
+                        "_root_.golem.runtime.tool.client.ToolRpcClient.schedule[{error_type}]({tool_name}, __at, {path_expr}, __record, {error_decoder})"
+                    )
+                } else {
+                    format!(
+                        "_root_.golem.runtime.tool.client.ToolRpcClient.trigger[{error_type}]({tool_name}, {path_expr}, __record, {stdin_expr}, {error_decoder})"
+                    )
+                };
+                writer.line(format!("val __call = __input match {{ case _root_.scala.Left(__e) => _root_.scala.concurrent.Future.successful(_root_.scala.Left(__e)); case _root_.scala.Right(__record) => {call} }}"));
+                writer.line(format!("_root_.golem.runtime.tool.client.ToolRpcClient.completeAcceptance[{error_type}, {result_ty}](__call) {{ __result =>"));
+                writer.indent();
+                self.result_decode(writer, body)?;
+                writer.dedent();
+                writer.line("}");
+            }
+            writer.dedent();
+            writer.line("}");
+        }
+        writer.blank();
+        writer.line(format!(
+            "def {}(__id: _root_.golem.InvocationId): {handle} =",
+            acceptance_names[2]
+        ));
+        writer.indent();
+        writer.line(format!("_root_.golem.runtime.tool.client.ToolRpcClient.decodeInvocation[{error_type}, {result_ty}](_root_.golem.runtime.tool.client.ToolRpcClient.get[{error_type}](__id, {error_decoder})) {{ __result =>"));
+        writer.indent();
+        self.result_decode(writer, body)?;
+        writer.dedent();
+        writer.line("}");
+        writer.dedent();
+        Ok(())
+    }
+
+    fn write_input(
+        &mut self,
+        writer: &mut ScalaWriter,
+        schema: &str,
+        remaining_fields: &[CanonicalInputField],
+        param_names: &[String],
+    ) -> anyhow::Result<()> {
         writer.line(format!(
             "val __input: _root_.scala.Either[_root_.golem.tool.ToolError[{SCALA_NOTHING}], _root_.golem.schema.TypedSchemaValue] ="
         ));
@@ -415,29 +514,6 @@ impl ScalaToolBridgeGenerator {
         writer.dedent();
         writer.line("}");
         writer.dedent();
-
-        if has_output {
-            let error_decoder = if body.errors.is_empty() {
-                format!(
-                    "((_: _root_.golem.tool.NamedToolError) => _root_.scala.Left(\"remote tool returned an undeclared custom error\"): _root_.scala.Either[_root_.scala.Predef.String, {SCALA_NOTHING}])"
-                )
-            } else {
-                format!("{}.decodeError", self.error_type_ref(command_index, body))
-            };
-            writer.line(format!(
-                "_root_.golem.tool.ToolClientRuntime.start[{error_type}, {result_ty}](rpc, {path_expr}, __input, {stdin_expr}, {has_stdout}, {has_stderr}, {error_decoder}) {{ __result =>"
-            ));
-        } else {
-            let call = self.invoke_call(command_index, body, &path_expr, &stdin_expr)?;
-            writer.line(format!("val __call = {call}"));
-            writer.line("_root_.golem.tool.ToolClientRuntime.complete(__call) { __result =>");
-        }
-        writer.indent();
-        self.result_decode(writer, body)?;
-        writer.dedent();
-        writer.line("}");
-        writer.dedent();
-        writer.line("}");
         Ok(())
     }
 
@@ -643,6 +719,8 @@ impl ScalaToolBridgeGenerator {
             "__typed",
             "__decoded",
             "__stdout",
+            "__at",
+            "__id",
             "rpc",
             "inherited",
             "decodeResultValue",
@@ -1232,6 +1310,13 @@ mod tests {
             "_root_.golem.schema.TypedSchemaValue(__schema, _root_.golem.schema.SchemaValue.RecordValue(__fields))",
             "_root_.golem.tool.ToolClientRuntime.invokeAndAwait[_root_.golem.bridge.client.grep.GrepError]",
             "_root_.golem.tool.ToolClientRuntime.start[_root_.scala.Nothing, _root_.scala.Unit]",
+            "def grepTrigger(",
+            "def grepScheduleAt(",
+            "def grepInvocation(__id: _root_.golem.InvocationId)",
+            "ToolRpcClient.trigger[_root_.golem.bridge.client.grep.GrepError](\"grep\"",
+            "ToolRpcClient.schedule[_root_.golem.bridge.client.grep.GrepError](\"grep\", __at",
+            "ToolRpcClient.completeAcceptance[",
+            "ToolRpcClient.decodeInvocation[",
             "object Codecs",
         ] {
             assert!(source.contains(shape), "missing {shape}:\n{source}");

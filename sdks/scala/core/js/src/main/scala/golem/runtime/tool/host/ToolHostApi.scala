@@ -67,7 +67,7 @@ sealed trait JsRegisteredTool extends js.Object {
 /**
  * Scala.js facade of the `golem:tool/host@0.1.0` interface: ambient tool
  * discovery (`get-all-tools` / `get-tool`), the `tool-rpc` resource and its
- * async invocation future, plus the decoding of thrown `rpc-error` values into
+ * native async invocations, plus the decoding of thrown `rpc-error` values into
  * the platform-neutral [[ToolRpcFailure]] model.
  */
 private[golem] object ToolHostApi {
@@ -117,6 +117,13 @@ private[golem] object ToolHostApi {
   def createOutput(): (RawToolOutput, RawByteStream) = {
     val endpoints = ToolHostModule.createOutput()
     (endpoints(0).asInstanceOf[RawToolOutput], endpoints(1).asInstanceOf[RawByteStream])
+  }
+
+  /** Releases a locally owned endpoint that was not moved into an import. */
+  def drop(raw: js.Any): Unit = {
+    val dispose = js.Dynamic.global.Reflect.applyDynamic("get")(raw, js.Dynamic.global.Symbol.selectDynamic("dispose"))
+    dispose.applyDynamic("call")(raw)
+    ()
   }
 
   @js.native
@@ -172,26 +179,23 @@ private[golem] object ToolHostApi {
       stdin: js.UndefOr[RawToolStdin]
     ): Unit = js.native
 
-    def asyncInvokeAndAwait(
+    def trigger(
       commandPath: js.Array[String],
       input: JsTypedSchemaValue,
-      stdin: js.UndefOr[RawToolStdin],
-      stdout: js.UndefOr[RawToolOutput],
-      stderr: js.UndefOr[RawToolOutput]
-    ): RawToolFutureInvokeResult = js.native
+      stdin: js.UndefOr[RawToolStdin]
+    ): js.Promise[golem.runtime.rpc.host.WasmRpcApi.RawInvocation] = js.native
+
+    def schedule(
+      scheduledTime: golem.host.js.JsDatetime,
+      commandPath: js.Array[String],
+      input: JsTypedSchemaValue
+    ): js.Promise[golem.runtime.rpc.host.WasmRpcApi.RawInvocation] = js.native
   }
 
   @js.native
   @JSImport("golem:tool/host@0.1.0", "ToolRpc")
   object RawToolRpc extends js.Object {
     def create(toolName: String): RawToolRpc = js.native
-  }
-
-  @js.native
-  @JSImport("golem:tool/host@0.1.0", "FutureInvokeResult")
-  final class RawToolFutureInvokeResult extends js.Object {
-    def get(): js.Promise[JsInvocationResult] = js.native
-    def cancel(): Unit                        = js.native
   }
 
   /** Decodes a rejected `stream-write-error` Promise value when recognized. */

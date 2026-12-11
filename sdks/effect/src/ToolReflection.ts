@@ -10,7 +10,15 @@ import {
   type ToolRuntimeError,
 } from "./BridgeTool.js"
 import { ToolClient } from "./host/ToolClient.js"
-import { discardRejectedPayload } from "./internal/tool/discardRejectedPayload.js"
+import { toolInvocation } from "./internal/tool/invocation.js"
+import type { Invocation, InvocationId } from "./InvocationId.js"
+import { mapInvocation } from "./internal/rpc.js"
+import { parseUuid } from "golem:core/types@2.0.0"
+import { agentIdToWit } from "./internal/agentId.js"
+import {
+  decodedToolFailure,
+  discardRejectedPayload,
+} from "./internal/tool/discardRejectedPayload.js"
 import { wholeToolCall } from "./internal/tool/resultObserver.js"
 import {
   cloneSchemaValue,
@@ -496,8 +504,21 @@ export class ToolCommand {
     )
   }
 
-  /** Admit work without a result or stdout observer. @since 1.6.0 @category invocation */
+  /** Accept work and retain its structured result. @since 1.6.0 @category invocation */
   triggerValue(input: Core.SchemaValueTree, stdin?: Stream.Stream<Uint8Array>) {
+    return this.acceptValue(input, stdin)
+  }
+
+  /** Schedule structured input without stdin. @since 1.6.0 @category invocation */
+  scheduleValue(at: import("golem:tool/host@0.1.0").Datetime, input: Core.SchemaValueTree) {
+    return this.acceptValue(input, undefined, at)
+  }
+
+  private acceptValue(
+    input: Core.SchemaValueTree,
+    stdin?: Stream.Stream<Uint8Array>,
+    at?: import("golem:tool/host@0.1.0").Datetime,
+  ) {
     const command = {
       inputSchema: this.inputSchema,
       wireGraph: this.wireGraph,
@@ -506,14 +527,11 @@ export class ToolCommand {
       stderr: this.stderr,
       toolName: this.toolName,
       path: this.path,
+      wrap: (raw: import("golem:agent/host@2.0.0").Invocation) => this.wrapInvocation(raw),
       validateConstraints: (value: Core.SchemaValueTree) => this.validateConstraints(value),
     }
     return Effect.gen(function* () {
-      if (command.stdout?.required || command.stderr?.required)
-        return yield* Effect.fail(
-          new ToolReflectionError("input", "command requires caller-readable output"),
-        )
-      if (command.stdin?.required && !stdin)
+      if (!at && command.stdin?.required && !stdin)
         return yield* Effect.fail(new ToolReflectionError("input", "command requires stdin"))
       if (
         !command.inputSchema ||
@@ -542,21 +560,26 @@ export class ToolCommand {
             ),
           )
         : undefined
-      yield* Effect.try({
-        try: () =>
-          rpc.invoke(
-            [...command.path],
-            {
-              graph: schemaGraphToWit(command.wireGraph!),
-              value: input,
-            },
-            source ? host.createStdinFromStream(source) : undefined,
-          ),
+      const raw = yield* Effect.tryPromise({
+        try: () => {
+          const wireInput = {
+            graph: schemaGraphToWit(command.wireGraph!),
+            value: input,
+          }
+          return at
+            ? rpc.schedule(at, [...command.path], wireInput)
+            : rpc.trigger(
+                [...command.path],
+                wireInput,
+                source ? host.createStdinFromStream(source) : undefined,
+              )
+        },
         catch: (cause) =>
           isRpcError(cause)
             ? ({ tag: "rpc", error: cause } as ToolRuntimeError<never>)
             : new ToolReflectionError("invoke", cause),
       })
+      return yield* command.wrap(raw)
     })
   }
 
@@ -565,7 +588,82 @@ export class ToolCommand {
     return Effect.try({
       try: () => this.packJson(input),
       catch: (cause) => new ToolReflectionError("input", cause),
-    }).pipe(Effect.flatMap((value) => this.triggerValue(value, stdin)))
+    }).pipe(
+      Effect.flatMap((value) => this.triggerValue(value, stdin)),
+      Effect.map((handle) => this.jsonInvocation(handle)),
+    )
+  }
+
+  /** Schedule canonical JSON input. @since 1.6.0 @category invocation */
+  scheduleJson(at: import("golem:tool/host@0.1.0").Datetime, input: JsonValue) {
+    return Effect.try({
+      try: () => this.packJson(input),
+      catch: (cause) => new ToolReflectionError("input", cause),
+    }).pipe(
+      Effect.flatMap((value) => this.scheduleValue(at, value)),
+      Effect.map((handle) => this.jsonInvocation(handle)),
+    )
+  }
+
+  private jsonInvocation<E>(handle: Invocation<Core.SchemaValueTree | undefined, E>) {
+    return mapInvocation(handle, (value) =>
+      value === undefined
+        ? Effect.succeed(undefined)
+        : discardRejectedPayload(
+            { graph: schemaGraphToWit(this.result!.graph), value },
+            Effect.try({
+              try: () => this.result!.unpackJson(value),
+              catch: (cause) => new ToolReflectionError("output", cause),
+            }),
+          ),
+    )
+  }
+
+  /** Rebuild a command-specific observer. @since 1.6.0 @category invocation */
+  getInvocation(id: InvocationId) {
+    const wrap = (raw: import("golem:agent/host@2.0.0").Invocation) => this.wrapInvocation(raw)
+    return Effect.gen(function* () {
+      const host = yield* ToolClient
+      const raw = yield* Effect.try({
+        try: () =>
+          host.getInvocation!({
+            owner:
+              id.toolName === undefined
+                ? { tag: "agent", val: agentIdToWit(id.agentId) }
+                : { tag: "tool", val: id.toolName },
+            id: parseUuid(id.uuid),
+          }),
+        catch: (cause) => new ToolReflectionError("invoke", cause),
+      })
+      return yield* wrap(raw)
+    })
+  }
+
+  private wrapInvocation(raw: import("golem:agent/host@2.0.0").Invocation) {
+    return toolInvocation(Effect.succeed(raw), (terminal) => {
+      if (terminal.tag === "err")
+        return Effect.fail(this.mapFailure({ tag: "rpc", error: terminal.val }))
+      const payload = terminal.val
+      return discardRejectedPayload(
+        payload,
+        Effect.try({
+          try: () => {
+            if (!this.result) {
+              if (payload) throw new Error("unexpected remote result")
+              return undefined
+            }
+            if (
+              !payload ||
+              !schemaShapesMatch(this.result.graph, schemaGraphFromWit(payload.graph)) ||
+              !this.result.validateValue(payload.value).success
+            )
+              throw new Error("missing or malformed remote result")
+            return payload.value
+          },
+          catch: (cause) => new ToolReflectionError("output", cause),
+        }),
+      )
+    })
   }
 
   private mapFailure(
@@ -579,7 +677,7 @@ export class ToolCommand {
       return error
     const custom = error.error.val.val
     const declared = this.errors.find((entry) => entry.name === custom.name)
-    if (!declared) return error
+    if (!declared) return decodedToolFailure(error)
     try {
       if (!declared.payload) {
         if (
@@ -588,20 +686,20 @@ export class ToolCommand {
             .success
         )
           return new ToolReflectionError("output", "custom error has an unexpected payload")
-        return { tag: "tool", error: { name: custom.name } }
+        return decodedToolFailure({ tag: "tool", error: { name: custom.name } })
       }
       if (
         !schemaShapesMatch(declared.payload.graph, schemaGraphFromWit(custom.payload.graph)) ||
         !declared.payload.validateValue(custom.payload.value).success
       )
         return new ToolReflectionError("output", "custom error payload is malformed")
-      return {
+      return decodedToolFailure({
         tag: "tool",
         error: {
           name: custom.name,
           value: declared.payload.unpackJson(custom.payload.value),
         },
-      }
+      })
     } catch (cause) {
       return new ToolReflectionError("output", cause)
     }
@@ -757,6 +855,24 @@ export class DynamicToolClient {
     input: Core.TypedSchemaValue,
     stdin?: Stream.Stream<Uint8Array>,
   ) {
+    return this.accept(path, input, stdin)
+  }
+
+  /** Schedule a caller-owned structured value. @since 1.6.0 @category invocation */
+  schedule(
+    at: import("golem:tool/host@0.1.0").Datetime,
+    path: ReadonlyArray<string>,
+    input: Core.TypedSchemaValue,
+  ) {
+    return this.accept(path, input, undefined, at)
+  }
+
+  private accept(
+    path: ReadonlyArray<string>,
+    input: Core.TypedSchemaValue,
+    stdin?: Stream.Stream<Uint8Array>,
+    at?: import("golem:tool/host@0.1.0").Datetime,
+  ) {
     const name = this.name
     return Effect.gen(function* () {
       const host = yield* ToolClient
@@ -772,14 +888,50 @@ export class DynamicToolClient {
             Stream.map(stdin, (value) => ({ tag: "ok" as const, val: value })),
           )
         : undefined
-      yield* Effect.try({
-        try: () =>
-          rpc.invoke([...path], input, source ? host.createStdinFromStream(source) : undefined),
-        catch: (cause) =>
-          isRpcError(cause)
-            ? ({ tag: "rpc", error: cause } as ToolRuntimeError<never>)
-            : new ToolReflectionError("invoke", cause),
-      })
+      return yield* toolInvocation(
+        Effect.tryPromise({
+          try: () =>
+            at
+              ? rpc.schedule(at, [...path], input)
+              : rpc.trigger(
+                  [...path],
+                  input,
+                  source ? host.createStdinFromStream(source) : undefined,
+                ),
+          catch: (cause) =>
+            isRpcError(cause)
+              ? ({ tag: "rpc", error: cause } as ToolRuntimeError<never>)
+              : new ToolReflectionError("invoke", cause),
+        }),
+        (terminal) =>
+          terminal.tag === "ok"
+            ? Effect.succeed(terminal.val)
+            : Effect.fail({ tag: "rpc" as const, error: terminal.val }),
+      )
+    })
+  }
+
+  /** Rebuild a packed result observer. @since 1.6.0 @category invocation */
+  getInvocation(id: InvocationId) {
+    return Effect.gen(function* () {
+      const host = yield* ToolClient
+      return yield* toolInvocation(
+        Effect.try({
+          try: () =>
+            host.getInvocation!({
+              owner:
+                id.toolName === undefined
+                  ? { tag: "agent", val: agentIdToWit(id.agentId) }
+                  : { tag: "tool", val: id.toolName },
+              id: parseUuid(id.uuid),
+            }),
+          catch: (cause) => new ToolReflectionError("invoke", cause),
+        }),
+        (terminal) =>
+          terminal.tag === "ok"
+            ? Effect.succeed(terminal.val)
+            : Effect.fail({ tag: "rpc" as const, error: terminal.val }),
+      )
     })
   }
 }

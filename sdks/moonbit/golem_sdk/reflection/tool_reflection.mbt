@@ -205,16 +205,23 @@ fn[E] reflected_protocol_error(message : String) -> @tool.ToolError[E] {
 }
 
 ///|
-fn[E] encode_reflected_input(
+async fn[E] encode_reflected_input(
   input : @model.TypedSchemaValue,
+  stdin~ : @async-core.Stream[Byte]? = None,
 ) -> Result[@types.TypedSchemaValue, @tool.ToolError[E]] {
-  try @model.typed_schema_value_to_wit(input) catch {
-    error => {
+  try {
+    errdefer {
       input.value.rollback_input_resources(@model_host.resource_drops())
+      if stdin is Some(stream) {
+        stream.drop_sync()
+      }
+    }
+    @model.typed_schema_value_to_wit_async(input)
+  } catch {
+    error =>
       Err(
         reflected_protocol_error("failed to encode tool input: \{Repr(error)}"),
       )
-    }
   } noraise {
     wire => Ok(wire)
   }
@@ -254,6 +261,9 @@ fn[E] decode_reflected_result(
 pub struct ReflectedToolInvocation {
   priv command : ToolCommand
   priv invocation : @tool.ToolInvocation[ReflectedToolCustomError]
+  priv terminal : Ref[
+    Result[@model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]]?,
+  ]
 }
 
 ///|
@@ -901,7 +911,7 @@ fn ToolCommand::decode_error(
 }
 
 ///|
-pub fn ToolCommand::start_value(
+pub async fn ToolCommand::start_value(
   self : ToolCommand,
   input : @model.SchemaValue,
   stdin~ : @async-core.Stream[Byte]? = None,
@@ -933,16 +943,10 @@ pub fn ToolCommand::start_value(
       return Err(error)
     }
   }
-  let wire_input = match encode_reflected_input(input) {
+  defer client.drop()
+  let wire_input = match encode_reflected_input(input, stdin~) {
     Ok(input) => input
-    Err(error) => {
-      client.drop()
-      match stdin {
-        Some(stdin) => stdin.drop_sync()
-        None => ()
-      }
-      return Err(error)
-    }
+    Err(error) => return Err(error)
   }
   let started = client.start(
     self.path,
@@ -950,16 +954,10 @@ pub fn ToolCommand::start_value(
     stdin,
     body.stdout is Some(_),
     body.stderr is Some(_),
-    fn(name, payload) {
-      let decoded = @model_host.typed_schema_value_from_wit(payload) catch {
-        error => return Some(Err("failed to decode tool error: \{Repr(error)}"))
-      }
-      self.decode_error(name, decoded)
-    },
+    self.wire_error_decoder(),
   )
-  client.drop()
   match started {
-    Ok(invocation) => Ok({ command: self, invocation, })
+    Ok(invocation) => Ok({ command: self, invocation, terminal: Ref(None), })
     Err(error) => Err(error)
   }
 }
@@ -1040,11 +1038,16 @@ pub async fn ToolCommand::invoke_json(
 }
 
 ///|
-pub fn ToolCommand::trigger_value(
+pub async fn ToolCommand::trigger_value(
   self : ToolCommand,
   input : @model.SchemaValue,
   stdin~ : @async-core.Stream[Byte]? = None,
-) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]] {
+) -> Result[
+  @rpc.Invocation[
+    Result[@model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]],
+  ],
+  @tool.ToolError[ReflectedToolCustomError],
+] {
   let body = match self.body {
     Some(body) => body
     None =>
@@ -1053,16 +1056,6 @@ pub fn ToolCommand::trigger_value(
           "selected command is a namespace and cannot be invoked",
         ),
       )
-  }
-  if body.stdout is Some(spec) && spec.required {
-    return Err(
-      reflected_invalid_input("command requires caller-readable stdout"),
-    )
-  }
-  if body.stderr is Some(spec) && spec.required {
-    return Err(
-      reflected_invalid_input("command requires caller-readable stderr"),
-    )
   }
   if body.stdin is Some(spec) && spec.required && stdin is None {
     return Err(reflected_invalid_input("command requires stdin"))
@@ -1073,23 +1066,38 @@ pub fn ToolCommand::trigger_value(
   }
   let client = match @tool.ToolClient::try_new(self.tool.lookup_name) {
     Ok(client) => client
+    Err(error) => {
+      input.value.rollback_input_resources(@model_host.resource_drops())
+      if stdin is Some(stream) {
+        stream.drop_sync()
+      }
+      return Err(error)
+    }
+  }
+  defer client.drop()
+  let wire = match encode_reflected_input(input, stdin~) {
+    Ok(wire) => wire
     Err(error) => return Err(error)
   }
-  let outcome = client.trigger(self.path, input, stdin, fn(name, payload) {
-    self.decode_error(name, payload)
+  client.trigger_wire(self.path, wire, stdin, self.wire_error_decoder(), value => {
+    self.decode_result(value)
   })
-  client.drop()
-  outcome
 }
 
 ///|
-pub fn ToolCommand::trigger_json(
+pub async fn ToolCommand::trigger_json(
   self : ToolCommand,
   input : Json,
   stdin~ : @async-core.Stream[Byte]? = None,
-) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]] {
+) -> Result[
+  @rpc.Invocation[Result[Json?, @tool.ToolError[ReflectedToolCustomError]]],
+  @tool.ToolError[ReflectedToolCustomError],
+] {
   match self.pack_json(input) {
-    Ok(value) => self.trigger_value(value, stdin~)
+    Ok(value) =>
+      self
+      .trigger_value(value, stdin~)
+      .map(handle => handle.map(value => self.invocation_json(value)))
     Err(error) => Err(error)
   }
 }
@@ -1122,10 +1130,19 @@ pub fn ReflectedToolInvocation::stderr(
 pub async fn ReflectedToolInvocation::get(
   self : ReflectedToolInvocation,
 ) -> Result[@model.SchemaValue?, @tool.ToolError[ReflectedToolCustomError]] {
-  match self.invocation.get() {
+  if self.terminal.val is Some(result) {
+    return result
+  }
+  let raw = self.invocation.get()
+  if self.terminal.val is Some(result) {
+    return result
+  }
+  let result = match raw {
     Ok(outcome) => self.command.decode_result(outcome)
     Err(error) => Err(error)
   }
+  self.terminal.val = Some(result)
+  result
 }
 
 ///|
@@ -1136,13 +1153,16 @@ pub async fn ReflectedToolInvocation::collect(
   ReflectedToolCustomError,
 ] {
   let collected = self.invocation.collect()
-  {
-    result: collected.result.bind(fn(value) {
+  let result = if self.terminal.val is Some(result) {
+    result
+  } else {
+    let result = collected.result.bind(value => {
       self.command.decode_result(value)
-    }),
-    stdout: collected.stdout,
-    stderr: collected.stderr,
+    })
+    self.terminal.val = Some(result)
+    result
   }
+  { result, stdout: collected.stdout, stderr: collected.stderr, }
 }
 
 ///|
@@ -1169,7 +1189,7 @@ pub async fn DynamicToolClient::invoke_value(
 }
 
 ///|
-pub fn DynamicToolClient::start_value(
+pub async fn DynamicToolClient::start_value(
   self : DynamicToolClient,
   path : Array[String],
   input : @model.TypedSchemaValue,
@@ -1191,16 +1211,10 @@ pub fn DynamicToolClient::start_value(
       return Err(error)
     }
   }
-  let wire_input = match encode_reflected_input(input) {
+  defer client.drop()
+  let wire_input = match encode_reflected_input(input, stdin~) {
     Ok(input) => input
-    Err(error) => {
-      client.drop()
-      match stdin {
-        Some(stdin) => stdin.drop_sync()
-        None => ()
-      }
-      return Err(error)
-    }
+    Err(error) => return Err(error)
   }
   let started = client.start(path, wire_input, stdin, stdout, stderr, fn(
     name,
@@ -1211,24 +1225,34 @@ pub fn DynamicToolClient::start_value(
     }
     Some(Ok({ name, payload: decoded, }))
   })
-  client.drop()
   started
 }
 
 ///|
-pub fn DynamicToolClient::trigger_value(
+pub async fn DynamicToolClient::trigger_value(
   self : DynamicToolClient,
   path : Array[String],
   input : @model.TypedSchemaValue,
   stdin~ : @async-core.Stream[Byte]? = None,
-) -> Result[Unit, @tool.ToolError[ReflectedToolCustomError]] {
+) -> Result[
+  @rpc.Invocation[
+    Result[@tool.InvocationResult, @tool.ToolError[ReflectedToolCustomError]],
+  ],
+  @tool.ToolError[ReflectedToolCustomError],
+] {
   let client = match @tool.ToolClient::try_new(self.name) {
     Ok(client) => client
-    Err(error) => return Err(error)
+    Err(error) => {
+      input.value.rollback_input_resources(@model_host.resource_drops())
+      if stdin is Some(stream) {
+        stream.drop_sync()
+      }
+      return Err(error)
+    }
   }
+  defer client.drop()
   let outcome = client.trigger(path, input, stdin, fn(name, payload) {
     Some(Ok({ name, payload, }))
   })
-  client.drop()
   outcome
 }

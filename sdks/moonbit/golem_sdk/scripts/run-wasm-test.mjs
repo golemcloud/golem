@@ -66,6 +66,7 @@ const RPC_HOST_ERROR_MESSAGES = [
 let schemaValueStreamHostMode = 0
 let toolHostMode = 0
 let toolPendingGet = false
+let acceptedToolCancelled = false
 let toolReplyNode = 0
 let toolReplyEmpty = []
 let toolNextOutput = 3001
@@ -411,8 +412,13 @@ const resourceDrops = {
   "quota-token": 0,
   "permission-card": 0,
   "schema-value-stream": 0,
-  "future-invoke-result": 0,
-  "future-invoke-result-cancel": 0,
+  "native-tool-call": 0,
+  "native-tool-cancel": 0,
+  "native-tool-terminal": 0,
+  "accepted-tool-call": 0,
+  "invocation-rebuild": 0,
+  "invocation-drop": 0,
+  "tool-rpc-drop": 0,
   "tool-output-readable": 0,
   "tool-output-cancel-read": 0,
 }
@@ -431,10 +437,17 @@ const rootImports = new Proxy(
         case "[waitable-set-new]":
           return () => nextWaitableSet++
         case "[subtask-cancel]":
-          return () =>
-            schemaValueStreamHostMode === 3 || schemaValueStreamHostMode === 4
+          return handle => {
+            if (handle === 901 && toolPendingGet) {
+              toolPendingGet = false
+              resourceDrops["native-tool-cancel"]++
+              resourceDrops["native-tool-terminal"]++
+              return toolHostMode === 9 || toolHostMode === 14 ? 4 : 2
+            }
+            return schemaValueStreamHostMode === 3 || schemaValueStreamHostMode === 4
               ? 3
               : 0
+          }
         case "[stream-new-unit]":
           return () => (802n << 32n) | 801n
         case "[async-lower][stream-read-unit]":
@@ -522,6 +535,48 @@ const importObject = {
     },
   },
   "golem:agent/host@2.0.0": {
+    "[method]invocation.id"(handle, ret) {
+      if (handle !== 7001) throw new Error("unknown invocation")
+      const memory = new DataView(instance.exports.memory.buffer)
+      new Uint8Array(instance.exports.memory.buffer, ret, 40).fill(0)
+      memory.setUint8(ret, 1)
+      permissionHostWriteString(memory, ret + 8, "sample")
+      memory.setBigUint64(ret + 24, 17n, true)
+      memory.setBigUint64(ret + 32, 29n, true)
+    },
+    "[static]invocation.get"(owner, pointer, length, high, low) {
+      if (owner !== 1 || permissionHostReadString(Number(pointer), Number(length)) !== "sample" || high !== 17n || low !== 29n) {
+        throw new Error("invocation ID changed during reconstruction")
+      }
+      resourceDrops["invocation-rebuild"]++
+      return 7001
+    },
+    "[async-lower][method]invocation.await"(_handle, ret) {
+      const memory = new DataView(instance.exports.memory.buffer)
+      new Uint8Array(instance.exports.memory.buffer, ret, 60).fill(0)
+      if (acceptedToolCancelled) {
+        memory.setUint8(ret, 1)
+        memory.setUint8(ret + 4, 6)
+      } else {
+        memory.setUint8(ret + 4, 1) // InvocationOutput::Tool(Ok(None))
+      }
+      return 2
+    },
+    "[async-lower][method]invocation.status"(_handle, ret) {
+      const memory = new DataView(instance.exports.memory.buffer)
+      new Uint8Array(instance.exports.memory.buffer, ret, 44).fill(0)
+      memory.setUint8(ret + 4, acceptedToolCancelled ? 8 : toolHostMode === 10 ? 1 : 6)
+      return 2
+    },
+    "[async-lower][method]invocation.cancel"(_handle, ret) {
+      const memory = new DataView(instance.exports.memory.buffer)
+      new Uint8Array(instance.exports.memory.buffer, ret, 44).fill(0)
+      const withdrawn = toolHostMode === 10 && !acceptedToolCancelled
+      memory.setUint8(ret + 4, withdrawn ? 1 : 0)
+      acceptedToolCancelled ||= withdrawn
+      return 2
+    },
+    "[resource-drop]invocation"() { resourceDrops["invocation-drop"]++ },
     "get-config-value"() {
       throw new Error("unexpected config read in SDK unit-test host")
     },
@@ -642,14 +697,24 @@ const importObject = {
           return resourceDrops["permission-card"]
         case 3:
           return resourceDrops["schema-value-stream"]
-        case 4:
-          return resourceDrops["future-invoke-result"]
-        case 5:
-          return resourceDrops["future-invoke-result-cancel"]
         case 6:
           return resourceDrops["tool-output-readable"]
         case 7:
           return resourceDrops["tool-output-cancel-read"]
+        case 8:
+          return resourceDrops["native-tool-call"]
+        case 9:
+          return resourceDrops["native-tool-cancel"]
+        case 10:
+          return resourceDrops["native-tool-terminal"]
+        case 11:
+          return resourceDrops["accepted-tool-call"]
+        case 12:
+          return resourceDrops["invocation-rebuild"]
+        case 13:
+          return resourceDrops["invocation-drop"]
+        case 14:
+          return resourceDrops["tool-rpc-drop"]
         default:
           throw new Error(`unknown resource kind requested by test: ${kind}`)
       }
@@ -701,6 +766,7 @@ const importObject = {
     },
     "set-tool-host-mode"(mode) {
       toolHostMode = mode
+      acceptedToolCancelled = false
       toolNextOutput = 3001
       toolOutputReads.clear()
     },
@@ -711,6 +777,7 @@ const importObject = {
     "settle-tool-result"() {
       if (!toolPendingGet) throw new Error("no active tool result get")
       toolPendingGet = false
+      resourceDrops["native-tool-terminal"]++
       return 901
     },
     "set-websocket-host-error"(errorCase) {
@@ -911,6 +978,8 @@ for (const imported of WebAssembly.Module.imports(module)) {
           return
         }
         case "[resource-drop]tool-rpc":
+          if (toolPendingGet) throw new Error("dropped tool RPC with an active native borrow")
+          resourceDrops["tool-rpc-drop"]++
           return
         case "create-output": {
           const resultPtr = args[0]
@@ -936,12 +1005,8 @@ for (const imported of WebAssembly.Module.imports(module)) {
         case "[stream-drop-readable-0]create-output":
           resourceDrops["tool-output-readable"]++
           return
-        case "[method]tool-rpc.async-invoke-and-await":
-          return 2001
-        case "[method]future-invoke-result.cancel":
-          resourceDrops["future-invoke-result-cancel"]++
-          return
-        case "[async-lower][method]future-invoke-result.get": {
+        case "[async-lower][method]tool-rpc.invoke-and-await": {
+          resourceDrops["native-tool-call"]++
           const resultPtr = args[1]
           new Uint8Array(instance.exports.memory.buffer, resultPtr, 56).fill(0)
           if (toolHostMode >= 4 && toolHostMode <= 7) {
@@ -963,7 +1028,12 @@ for (const imported of WebAssembly.Module.imports(module)) {
               toolPendingGet = true
               return (901 << 4) | 1
             }
+            resourceDrops["native-tool-terminal"]++
             return 2
+          }
+          if (toolHostMode === 9) {
+            toolPendingGet = true
+            return (901 << 4) | 1
           }
           if (toolHostMode === 1) {
             memory.setUint8(resultPtr, 1)
@@ -974,12 +1044,28 @@ for (const imported of WebAssembly.Module.imports(module)) {
             memory.setUint8(resultPtr + 40, 0)
             memory.setUint8(resultPtr + 48, 0)
           }
+          resourceDrops["native-tool-terminal"]++
           return 2
         }
-        case "[resource-drop]future-invoke-result":
-          if (toolPendingGet) throw new Error("dropped tool future with an active get borrow")
-          resourceDrops["future-invoke-result"]++
-          return
+        case "[async-lower][method]tool-rpc.trigger":
+        case "[async-lower][method]tool-rpc.schedule": {
+          if (toolHostMode < 10 || toolHostMode > 14) throw new Error("unexpected acceptance")
+          if (imported.name.endsWith("schedule")) {
+            if (memory.getBigInt64(args[0] + 8, true) !== 123n) throw new Error("schedule deadline changed")
+          }
+          resourceDrops["accepted-tool-call"]++
+          new Uint8Array(instance.exports.memory.buffer, args[1], 56).fill(0)
+          memory.setInt32(args[1] + 4, 7001, true)
+          if (toolHostMode === 13) {
+            memory.setUint8(args[1], 1)
+            memory.setUint8(args[1] + 4, 5)
+          }
+          if (toolHostMode >= 12) {
+            toolPendingGet = true
+            return (901 << 4) | 1
+          }
+          return 2
+        }
         default:
           throw new Error(`unsupported tool test import: ${imported.name}`)
       }

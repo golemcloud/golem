@@ -13,6 +13,8 @@ interface ImportSignal {
 }
 
 let dropped = 0
+let current: ImportSignal | undefined
+export const currentImportSignal = () => current
 
 /** The number of imports that an abort dropped since the last call. */
 export const __takeDroppedImports = (): number => {
@@ -22,7 +24,14 @@ export const __takeDroppedImports = (): number => {
 }
 
 export function withSignal<T>(signal: ImportSignal | undefined | null, fn: () => T): T {
-  const result = fn()
+  const previous = current
+  current = signal ?? undefined
+  let result: T
+  try {
+    result = fn()
+  } finally {
+    current = previous
+  }
   if (!signal || !(result instanceof Promise)) return result
   if (signal.aborted) {
     dropped++

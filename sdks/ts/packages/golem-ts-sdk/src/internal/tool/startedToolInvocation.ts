@@ -71,6 +71,11 @@ export function decodedToolError<T extends object>(error: T): T {
   return error;
 }
 
+/** @internal A declared failure whose payload has passed its final decoder. */
+export function isDecodedToolError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && decodedToolErrors.has(error);
+}
+
 export function ownToolResult<T extends object>(result: T, observer: ToolResultObserver): T {
   resultObservers.set(result, observer);
   return result;

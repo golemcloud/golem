@@ -446,6 +446,10 @@ oplog_payload! {
             input: TypedSchemaValue,
             has_stdin: bool,
         },
+        GolemToolSchedule {
+            invocation: HostRequestGolemToolInvoke,
+            scheduled_time: SerializableDateTime,
+        },
         GolemApiGetAgents {
             agent_type_name: AgentTypeName,
         },
@@ -616,6 +620,9 @@ oplog_payload! {
         },
         GolemRpcInvocationStatus {
             result: Result<SerializableInvocationStatus, SerializableRpcError>
+        },
+        GolemRpcInvocationAwait {
+            result: Result<types::SerializableInvocationOutput, SerializableRpcError>
         },
         GolemRpcInvocationCancel {
             result: Result<bool, SerializableRpcError>
@@ -913,8 +920,11 @@ oplog_payload! {
         GolemToolInvokeResult {
             result: Result<SerializableToolInvocationResult, SerializableToolRpcError>
         },
-        GolemToolUnitOrFailure {
-            result: Result<(), SerializableToolRpcError>
+        GolemToolStartPreparation {
+            result: Result<Vec<u8>, SerializableToolRpcError>
+        },
+        GolemToolInvocationAccepted {
+            result: Result<OwnedInvocationId, SerializableToolRpcError>
         },
         GolemApiAgents {
             result: Result<AgentsPage, String>
@@ -1035,7 +1045,7 @@ pub mod host_functions {
         (GolemRpcWasmRpcTrigger => "golem::rpc::wasm-rpc", "trigger", GolemRpcInvoke, GolemRpcInvocationAccepted, denied = denied::rpc::invocation_accepted),
         (GolemRpcWasmRpcSchedule => "golem::rpc::wasm-rpc", "schedule", GolemRpcScheduledInvocation, GolemRpcInvocationAccepted, denied = denied::rpc::invocation_accepted),
         (GolemRpcInvocationStatus => "golem::rpc::invocation", "status", GolemRpcInvocationHandle, GolemRpcInvocationStatus),
-        (GolemRpcInvocationAwait => "golem::rpc::invocation", "await", GolemRpcInvocationHandle, GolemRpcInvokeAndAwait),
+        (GolemRpcInvocationAwait => "golem::rpc::invocation", "await", GolemRpcInvocationHandle, GolemRpcInvocationAwait),
         (GolemRpcInvocationCancel => "golem::rpc::invocation", "cancel", GolemRpcInvocationHandle, GolemRpcInvocationCancel),
         (IoPollReady => "io::poll::pollable", "ready", NoInput, PollReady),
         (IoPollPoll => "io::poll", "poll", PollCount, PollResult),
@@ -1169,8 +1179,9 @@ pub mod host_functions {
         (P3SocketsTypesUdpSocketBind => "sockets::types::udp-socket", "bind", P3SocketsBind, P3SocketsBind),
         (P3SocketsTypesUdpSocketDisconnect => "sockets::types::udp-socket", "disconnect", NoInput, P3SocketsUdpDisconnect),
         (GolemToolRpcInvokeAndAwait => "golem::tool::host::tool-rpc", "invoke-and-await", GolemToolInvoke, GolemToolInvokeResult),
-        (GolemToolRpcInvoke => "golem::tool::host::tool-rpc", "invoke", GolemToolInvoke, GolemToolUnitOrFailure),
-        (GolemToolRpcAsyncInvokeAndAwait => "golem::tool::host::tool-rpc", "async-invoke-and-await", GolemToolInvoke, GolemToolInvokeResult),
+        (GolemToolStartPreparation => "golem::tool::internal", "prepare-start", GolemToolGetTool, GolemToolStartPreparation),
+        (GolemToolRpcTrigger => "golem::tool::host::tool-rpc", "trigger", GolemToolInvoke, GolemToolInvocationAccepted),
+        (GolemToolRpcSchedule => "golem::tool::host::tool-rpc", "schedule", GolemToolSchedule, GolemToolInvocationAccepted),
         (GolemApiGetAgents => "golem::api::get-agents", "get-next", GolemApiGetAgents, GolemApiAgents, denied = denied::golem_api::agents),
         (WasiCliEnvironmentGetEnvironment => "cli::environment", "get-environment", CliEnvironmentGetEnvironment, CliEnvironmentGetEnvironment),
         (GolemRpcWasmRpcPrepareInvocation => "golem::rpc::wasm-rpc", "prepare-invocation", GolemRpcPrepareInvocation, GolemRpcPrepareInvocation),

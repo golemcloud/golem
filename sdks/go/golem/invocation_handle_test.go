@@ -21,7 +21,7 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 var testInvocationID = InvocationID{AgentID: testAgentID, UUID: testInvocationUUID}
@@ -29,7 +29,7 @@ var testInvocationID = InvocationID{AgentID: testAgentID, UUID: testInvocationUU
 // scriptedInvocation answers each operation of a handle as scripted.
 type scriptedInvocation struct {
 	status    witTypes.Result[host.InvocationStatus, host.RpcError]
-	await     witTypes.Result[witTypes.Option[types.SchemaValueTree], host.RpcError]
+	await     witTypes.Result[types.InvocationOutput, host.RpcError]
 	cancel    witTypes.Result[bool, host.RpcError]
 	awaitedBy int
 }
@@ -38,7 +38,7 @@ func (s *scriptedInvocation) ops() link.InvocationOps {
 	return link.InvocationOps{
 		ID:     invocationIDToWit(testInvocationID),
 		Status: func() witTypes.Result[host.InvocationStatus, host.RpcError] { return s.status },
-		Await: func() witTypes.Result[witTypes.Option[types.SchemaValueTree], host.RpcError] {
+		Await: func() witTypes.Result[types.InvocationOutput, host.RpcError] {
 			s.awaitedBy++
 			return s.await
 		},
@@ -75,7 +75,7 @@ func TestAnInvocationIDRoundTripsThroughTheHostForm(t *testing.T) {
 func TestAnInvocationAwaitsAndDecodesItsResult(t *testing.T) {
 	money := Money{Amount: 7, Currency: "EUR"}
 	script := &scriptedInvocation{
-		await: witTypes.Ok[witTypes.Option[types.SchemaValueTree], host.RpcError](witTypes.Some(encodeValue(money))),
+		await: witTypes.Ok[types.InvocationOutput, host.RpcError](types.MakeInvocationOutputAgent(witTypes.Some(encodeValue(money)))),
 	}
 	inv := newInvocation(script.ops(), "charge", decodeOutput[Money])
 	if inv.ID() != testInvocationID {
@@ -90,11 +90,15 @@ func TestAnInvocationAwaitsAndDecodesItsResult(t *testing.T) {
 		t.Fatalf("the host was asked %d times, want 2", script.awaitedBy)
 	}
 
-	script.await = witTypes.Ok[witTypes.Option[types.SchemaValueTree], host.RpcError](witTypes.None[types.SchemaValueTree]())
+	script.await = witTypes.Ok[types.InvocationOutput, host.RpcError](types.MakeInvocationOutputAgent(witTypes.None[types.SchemaValueTree]()))
 	if _, err := inv.AwaitResult(); remoteKind(t, err) != RemoteProtocolError {
 		t.Fatalf("a missing result gave %v", err)
 	}
-	script.await = witTypes.Err[witTypes.Option[types.SchemaValueTree]](host.MakeRpcErrorCancelled("withdrawn"))
+	script.await = witTypes.Ok[types.InvocationOutput, host.RpcError](types.MakeInvocationOutputTool(witTypes.Ok[witTypes.Option[types.TypedSchemaValue], types.ToolRpcError](witTypes.None[types.TypedSchemaValue]())))
+	if _, err := inv.AwaitResult(); remoteKind(t, err) != RemoteProtocolError {
+		t.Fatalf("a tool result gave %v", err)
+	}
+	script.await = witTypes.Err[types.InvocationOutput](host.MakeRpcErrorCancelled("withdrawn"))
 	if _, err := inv.AwaitResult(); remoteKind(t, err) != RemoteCancelled {
 		t.Fatalf("a cancelled invocation gave %v", err)
 	}

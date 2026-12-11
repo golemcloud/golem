@@ -14,6 +14,7 @@
 
 import type { ToolRpcError } from 'golem:core/types@2.0.0';
 import { createToolClientTransport, isRpcError } from './bridge/tool';
+import { decodedToolError } from './internal/tool/startedToolInvocation';
 import {
   createToolClient,
   decodeDeclaredToolError,
@@ -114,9 +115,11 @@ function mapToolRpcError(
   }
 
   const decodedError = (declaredError: Awaited<ReturnType<typeof decodeDeclaredToolError>>) =>
-    declaredError.tag === 'unknown-error'
-      ? new ToolCallError(declaredError)
-      : new ToolCallError({ tag: 'tool', error: declaredError });
+    decodedToolError(
+      declaredError.tag === 'unknown-error'
+        ? new ToolCallError(declaredError)
+        : new ToolCallError({ tag: 'tool', error: declaredError }),
+    );
   const invalidPayload = (decodeError: unknown) =>
     decodeError instanceof ToolCallError
       ? decodeError

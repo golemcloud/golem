@@ -243,7 +243,10 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
     // Completed standalone invocation → public tool owner and identical result after restart.
     assert_eq!(
         id,
-        format!("streaming.{}", receipt["idempotencyKey"].as_str().unwrap())
+        format!(
+            "tool:streaming.{}",
+            receipt["idempotencyKey"].as_str().unwrap()
+        )
     );
     let client = service.invocation_http_client(&user.token).await;
     verify_standalone_result_after_service_restart(&service, &client, env.id.0, &id).await?;

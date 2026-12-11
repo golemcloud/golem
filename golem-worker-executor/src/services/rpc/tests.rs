@@ -22,6 +22,173 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::cell::Cell;
 use test_r::test;
 
+#[derive(Default)]
+pub(crate) struct HandleEnvironments;
+
+#[async_trait::async_trait]
+impl super::EnvironmentStateService for HandleEnvironments {
+    async fn get_agent_deployment(
+        &self,
+        _: golem_common::model::environment::EnvironmentId,
+        _: &golem_common::model::agent::AgentTypeName,
+    ) -> Result<Option<golem_service_base::model::AgentDeploymentDetails>, WorkerExecutorError>
+    {
+        unreachable!()
+    }
+
+    async fn get_agent_secrets(
+        &self,
+        _: golem_common::model::environment::EnvironmentId,
+    ) -> Result<
+        std::collections::HashMap<
+            golem_common::model::agent_secret::CanonicalAgentSecretPath,
+            golem_service_base::model::agent_secret::AgentSecret,
+        >,
+        WorkerExecutorError,
+    > {
+        unreachable!()
+    }
+
+    async fn get_agent_secret_revision(
+        &self,
+        _: golem_common::model::environment::EnvironmentId,
+        _: golem_common::model::agent_secret::AgentSecretOwner,
+        _: golem_common::model::agent_secret::AgentSecretId,
+        _: golem_common::model::agent_secret::CanonicalAgentSecretPath,
+        _: golem_common::model::agent_secret::AgentSecretRevisionSelector,
+        _: golem_common::model::agent_secret::AgentSecretReadMode,
+    ) -> Result<Option<golem_service_base::model::agent_secret::AgentSecret>, WorkerExecutorError>
+    {
+        unreachable!()
+    }
+
+    async fn get_retry_policies(
+        &self,
+        _: golem_common::model::environment::EnvironmentId,
+    ) -> Result<Vec<golem_common::model::retry_policy::NamedRetryPolicy>, WorkerExecutorError> {
+        unreachable!()
+    }
+}
+
+struct ToolHandleEnvironments {
+    lookup: Result<
+        Option<golem_common::model::type_id::TypeId>,
+        crate::services::environment_state::ToolDiscoveryError,
+    >,
+}
+
+#[async_trait::async_trait]
+impl super::EnvironmentStateService for ToolHandleEnvironments {
+    async fn get_agent_deployment(
+        &self,
+        environment: golem_common::model::environment::EnvironmentId,
+        name: &golem_common::model::agent::AgentTypeName,
+    ) -> Result<Option<golem_service_base::model::AgentDeploymentDetails>, WorkerExecutorError>
+    {
+        super::EnvironmentStateService::get_agent_deployment(&HandleEnvironments, environment, name)
+            .await
+    }
+
+    async fn get_agent_secrets(
+        &self,
+        environment: golem_common::model::environment::EnvironmentId,
+    ) -> Result<
+        std::collections::HashMap<
+            golem_common::model::agent_secret::CanonicalAgentSecretPath,
+            golem_service_base::model::agent_secret::AgentSecret,
+        >,
+        WorkerExecutorError,
+    > {
+        super::EnvironmentStateService::get_agent_secrets(&HandleEnvironments, environment).await
+    }
+
+    async fn get_agent_secret_revision(
+        &self,
+        environment: golem_common::model::environment::EnvironmentId,
+        owner: golem_common::model::agent_secret::AgentSecretOwner,
+        id: golem_common::model::agent_secret::AgentSecretId,
+        path: golem_common::model::agent_secret::CanonicalAgentSecretPath,
+        revision: golem_common::model::agent_secret::AgentSecretRevisionSelector,
+        mode: golem_common::model::agent_secret::AgentSecretReadMode,
+    ) -> Result<Option<golem_service_base::model::agent_secret::AgentSecret>, WorkerExecutorError>
+    {
+        super::EnvironmentStateService::get_agent_secret_revision(
+            &HandleEnvironments,
+            environment,
+            owner,
+            id,
+            path,
+            revision,
+            mode,
+        )
+        .await
+    }
+
+    async fn get_retry_policies(
+        &self,
+        environment: golem_common::model::environment::EnvironmentId,
+    ) -> Result<Vec<golem_common::model::retry_policy::NamedRetryPolicy>, WorkerExecutorError> {
+        super::EnvironmentStateService::get_retry_policies(&HandleEnvironments, environment).await
+    }
+
+    async fn resolve_tool_type_id(
+        &self,
+        _: golem_common::model::environment::EnvironmentId,
+        _: &golem_common::model::tool::ToolName,
+    ) -> Result<
+        Option<golem_common::model::type_id::TypeId>,
+        crate::services::environment_state::ToolDiscoveryError,
+    > {
+        self.lookup.clone()
+    }
+}
+
+#[test]
+async fn tool_handle_resolution_distinguishes_absence_from_operational_failure() {
+    use crate::services::environment_state::ToolDiscoveryError;
+    use golem_common::model::environment::EnvironmentId;
+    use golem_common::model::{InvocationId, InvocationOwner, OwnedInvocationId};
+    use golem_service_base::clients::registry::RegistryServiceError;
+
+    let invocation = OwnedInvocationId::new(
+        InvocationOwner::Tool("report".parse().unwrap()),
+        InvocationId::from(uuid::Uuid::from_u128(5)),
+    );
+    let environment = EnvironmentId(uuid::Uuid::from_u128(1));
+    let absent = super::invocation_handle_owner(
+        &invocation,
+        environment,
+        &ToolHandleEnvironments { lookup: Ok(None) },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        absent,
+        WorkerExecutorError::permission_denied(
+            "authority over the tool invocation could not be established"
+        )
+    );
+
+    let unavailable = super::invocation_handle_owner(
+        &invocation,
+        environment,
+        &ToolHandleEnvironments {
+            lookup: Err(ToolDiscoveryError::Mcp(
+                RegistryServiceError::internal_client_error("private MCP outage details"),
+            )),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        unavailable,
+        WorkerExecutorError::runtime(
+            "authority over the invocation could not be established; try again"
+        )
+    );
+    assert!(matches!(unavailable, WorkerExecutorError::Runtime { .. }));
+}
+
 #[test]
 async fn known_fresh_method_validation_uses_selected_revision_without_metadata_probe() {
     let probed_existing_worker = Cell::new(false);

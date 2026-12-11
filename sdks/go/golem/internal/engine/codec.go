@@ -22,7 +22,7 @@ import (
 	"strings"
 
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Codec is everything the SDK knows about one Go type: how to describe it in

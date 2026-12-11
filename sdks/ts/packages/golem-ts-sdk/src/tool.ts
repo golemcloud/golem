@@ -27,6 +27,8 @@ import type {
   TypedSchemaValue as WireTypedSchemaValue,
 } from 'golem:tool/common@0.1.0';
 import type { ByteStreamItem, ToolOutputWriter } from 'golem:tool/streams@0.1.0';
+import { Invocation } from './bridge/agent';
+import type { InvocationId } from './invocationId';
 import {
   compileToolHttp,
   compileToolMount,
@@ -38,6 +40,7 @@ import type { SchemaValueStream } from 'golem:core/types@2.0.0';
 import { unwrapSchemaValueStream } from './internal/schema-model/schemaValueStreamHandle';
 import {
   deferredStartedToolInvocation,
+  isDecodedToolError,
   mapSettledToolResult,
   resultFromSettledToolResult,
   startedToolInvocation,
@@ -84,7 +87,10 @@ import {
   type TypedSchemaValue,
 } from './internal/schema-model';
 import { ToolRegistry } from './internal/registry/toolRegistry';
-import { detachGuestPermissionCardResource } from './internal/schema-model/permissionCardHandle';
+import {
+  detachGuestPermissionCardResource,
+  restoreGuestPermissionCardHandleFromWire,
+} from './internal/schema-model/permissionCardHandle';
 import { PERMISSION_CARD_INTERNAL } from './internal/schema-model/permissionCardInternal';
 import type { ToolClientOptions } from './toolClient';
 import {
@@ -506,6 +512,34 @@ declare const TOOL_CLIENT_ERRORS: unique symbol;
 
 export interface ToolClientMethod<Args, Result, Errors = never> {
   (args: Simplify<Args>): Result;
+  trigger(
+    args: Simplify<Args>,
+  ): Promise<
+    Invocation<
+      Result extends Promise<infer T>
+        ? T
+        : Result extends StartedToolInvocation<infer T>
+          ? T
+          : never
+    >
+  >;
+  schedule(
+    at: import('golem:tool/host@0.1.0').Datetime,
+    args: Simplify<Omit<Args, 'stdin'>>,
+  ): Promise<
+    Invocation<
+      Result extends Promise<infer T>
+        ? T
+        : Result extends StartedToolInvocation<infer T>
+          ? T
+          : never
+    >
+  >;
+  getInvocation(
+    id: InvocationId,
+  ): Invocation<
+    Result extends Promise<infer T> ? T : Result extends StartedToolInvocation<infer T> ? T : never
+  >;
   readonly [TOOL_CLIENT_ERRORS]: Errors;
 }
 
@@ -912,6 +946,13 @@ export interface ToolClientInvocationResult {
 
 /** Raw WIT invocation seam used by typed tool clients. */
 export interface ToolClientTransport {
+  accept?(
+    commandPath: readonly string[],
+    input: WireTypedSchemaValue,
+    stdin: ToolInputStream | undefined,
+    at: import('golem:tool/host@0.1.0').Datetime | undefined,
+  ): Promise<import('golem:agent/host@2.0.0').Invocation>;
+  getInvocation?(id: InvocationId): import('golem:agent/host@2.0.0').Invocation;
   start(
     commandPath: readonly string[],
     input: WireTypedSchemaValue,
@@ -1928,7 +1969,7 @@ function createToolClientMethod(
   const inputModel = tool.canonicalInputModel(node);
   const callName = [tool.toolName, ...commandPath].join(' ');
 
-  return (args: Record<string, unknown>): unknown => {
+  const invoke = (args: Record<string, unknown>): unknown => {
     if (!commandBody.stdout && !commandBody.stderr) {
       return Promise.resolve()
         .then(() => prepareInput(true))
@@ -1939,13 +1980,24 @@ function createToolClientMethod(
     }
     const prepared = prepareStartedInput();
     if (prepared instanceof Promise) {
-      return deferredStartedToolInvocation(
-        prepared.then(({ input, stdin }) => startToolClientCall(input, stdin)) as Promise<
-          StartedToolInvocation<unknown>
-        >,
+      let cancelled = false;
+      const deferred = deferredStartedToolInvocation(
+        prepared.then(({ input, stdin }) => {
+          if (cancelled)
+            return withWireValueOwnership(input, () => {
+              throw { tag: 'cancelled' };
+            });
+          return startToolClientCall(input, stdin);
+        }) as Promise<StartedToolInvocation<unknown>>,
         commandBody.stdout !== undefined,
         commandBody.stderr !== undefined,
       );
+      const cancel = deferred.cancel;
+      deferred.cancel = () => {
+        cancelled = true;
+        cancel();
+      };
+      return deferred;
     }
     return startToolClientCall(prepared.input, prepared.stdin);
 
@@ -2087,6 +2139,44 @@ function createToolClientMethod(
       );
     }
   };
+  const wrap = (raw: import('golem:agent/host@2.0.0').Invocation) =>
+    Invocation.fromTool(raw, async (terminal) => {
+      if (terminal.tag === 'err')
+        throw await mapFailure(terminal.val, { phase: 'result', body: commandBody, callName });
+      try {
+        return await decodeToolClientResult(commandBody, { result: terminal.val }, callName);
+      } catch (error) {
+        throw await mapFailure(error, { phase: 'result', body: commandBody, callName });
+      }
+    });
+  const accept = async (
+    args: Record<string, unknown>,
+    at?: import('golem:tool/host@0.1.0').Datetime,
+  ) => {
+    if (!transport.accept) throw new Error('The transport does not support invocation handles');
+    const canonical = Object.fromEntries(
+      inputModel.fields.map((field) => [field.name, args[camelCase(field.name)]]),
+    );
+    const input = await inputModel.encodeWireAsync(canonical);
+    try {
+      return wrap(
+        await transport.accept(commandPath, input, args.stdin as ToolInputStream | undefined, at),
+      );
+    } catch (error) {
+      throw await mapFailure(error, { phase: 'invoke', body: commandBody, callName });
+    }
+  };
+  Object.assign(invoke, {
+    trigger: (args: Record<string, unknown>) => accept(args),
+    schedule: (at: import('golem:tool/host@0.1.0').Datetime, args: Record<string, unknown>) =>
+      accept(args, at),
+    getInvocation: (id: InvocationId) => {
+      if (!transport.getInvocation)
+        throw new Error('The transport does not support invocation handles');
+      return wrap(transport.getInvocation(id));
+    },
+  });
+  return invoke;
 }
 
 function decodeToolClientResult(
@@ -2380,7 +2470,27 @@ function decodeWireValue(
 const closedWireStreams = new WeakSet<object>();
 const disposedWireCapabilities = new WeakSet<object>();
 
-/** @internal Own wire endpoints until synchronous validation and conversion succeed. */
+/** @internal Return movable cards and release unsent input, including live stream endpoints. */
+export async function discardUnsentToolInput(wire: WireTypedSchemaValue): Promise<void> {
+  for (const node of wire.value.valueNodes) {
+    if (
+      node.tag === 'permission-card-handle' &&
+      node.val !== undefined &&
+      restoreGuestPermissionCardHandleFromWire(PERMISSION_CARD_INTERNAL, node.val, node)
+    ) {
+      (node as { val: unknown }).val = undefined;
+    }
+  }
+  try {
+    await withWireValueOwnership(wire, () => {
+      throw new Error('tool input was not transferred');
+    });
+  } catch {
+    // Cleanup must not replace the preparation failure or interruption.
+  }
+}
+
+/** @internal Own wire endpoints through final validation and conversion. */
 export function withWireValueOwnership<T>(
   wire: WireTypedSchemaValue,
   decode: (lift: () => TypedSchemaValue) => T,
@@ -2403,9 +2513,8 @@ export function withWireValueOwnership<T>(
     }
   }
   let typed: TypedSchemaValue | undefined;
-  try {
-    return decode(() => (typed = typedSchemaValueFromWit(wire)));
-  } catch (error) {
+  const reject = (error: unknown): never | Promise<never> => {
+    if (isDecodedToolError(error)) throw error;
     if (typed !== undefined) relinquishSchemaValueCapabilities(typed.value);
     const dispose = (): never => {
       for (const [raw, nodes] of resources) {
@@ -2441,6 +2550,12 @@ export function withWireValueOwnership<T>(
       );
       return dispose();
     })();
+  };
+  try {
+    const value = decode(() => (typed = typedSchemaValueFromWit(wire)));
+    return value instanceof Promise ? (value.catch(reject) as T) : value;
+  } catch (error) {
+    return reject(error);
   }
 }
 

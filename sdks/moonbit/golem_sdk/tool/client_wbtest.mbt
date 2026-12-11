@@ -72,7 +72,7 @@ test "a failed tool input encode keeps argument permission cards" {
   @test_support.reset_resource_drop_counts()
   // The encode fails before the client calls the host, so the RPC handle is
   // never used.
-  let client : ToolClient = { rpc: @toolHost.ToolRpc::ToolRpc(0), }
+  let client = ToolClient::from_rpc(@toolHost.ToolRpc::ToolRpc(0))
   let no_error = fn(
     _ : String,
     _ : @model.TypedSchemaValue,
@@ -80,13 +80,15 @@ test "a failed tool input encode keeps argument permission cards" {
     None
   }
   let card_a = @card.adopt(@types.PermissionCard::PermissionCard(631))
-  let triggered = client.trigger(
-    [],
-    failing_tool_input(card_a, 632),
-    None,
-    no_error,
-  )
-  assert_true(triggered is Err(_))
+  @test_support.run_async(async fn() {
+    let triggered = client.trigger(
+      [],
+      failing_tool_input(card_a, 632),
+      None,
+      no_error,
+    )
+    assert_true(triggered is Err(_))
+  })
   let card_b = @card.adopt(@types.PermissionCard::PermissionCard(634))
   @test_support.run_async(async fn() {
     let awaited = client.invoke_and_await(

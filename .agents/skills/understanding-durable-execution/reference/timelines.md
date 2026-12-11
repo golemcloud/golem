@@ -456,8 +456,8 @@ Owner O oplog
 ```
 
 #66 records how the body ended; host tasks select it, so its position says nothing about when
-O saw the result. O's result await (`invoke-and-await`,
-`get-invoke-results`, `underlying-invoke-result.get`) is its own guest-facing call #65, and #68
+O saw the result. O's result await (native async `invoke-and-await` or middleware
+`underlying-invoke-result.get`) is its own guest-facing call #65, and #68
 is the guest boundary. Replay releases the result at #68, at a blocked wait.
 
 Completed replay (`InvocationExecutionMode::ReplayingCompleted`): `StartClaim::owned_tool_invocation`

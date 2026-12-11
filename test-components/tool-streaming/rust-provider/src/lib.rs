@@ -4,7 +4,7 @@ use golem_rust::agentic::{
     pump_tool_stdin, spawn_local,
 };
 use golem_rust::golem_agentic::golem::agent::host as agent_host;
-use golem_rust::golem_agentic::golem::tool::host::{self as tool_host, ByteStreamFailure, ToolRpc};
+use golem_rust::golem_agentic::golem::tool::host::{self as tool_host, ByteStreamFailure};
 use golem_rust::permissions::{self, PermissionCard};
 use golem_rust::quota::QuotaToken;
 use golem_rust::schema::wit::direct::{
@@ -24,7 +24,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 use wasi::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
 
+#[path = "../../rust-caller/src/nested_call.rs"]
+mod nested_call;
 mod wallet_recovery;
+use nested_call::{NestedRpc, Rpc as ToolRpc};
 
 const MARKER: &[u8] = b"marker:";
 
@@ -1416,6 +1419,20 @@ pub trait Streaming {
 
     async fn no_stream(&self, value: String) -> Result<String, StreamingError>;
 
+    async fn unit(&self);
+
+    async fn terminal_owner(
+        &self,
+        value: String,
+        stdout: OutputStream,
+    ) -> Result<String, StreamingError>;
+
+    async fn read_input(&self, value: String, stdin: InputStream)
+    -> Result<String, StreamingError>;
+
+    #[command(annotations(read_only = true))]
+    async fn cacheable(&self, value: String) -> String;
+
     async fn invocation_id(&self, rpc_name: Option<String>) -> String;
 
     async fn echo_secret(
@@ -1645,26 +1662,25 @@ fn nested_input(bytes: Vec<u8>) -> InputStream {
     reader
 }
 
-fn launch_retained_crash_child() {
-    ToolRpc::create("streaming")
+async fn launch_ready_child(mode: &str) {
+    let (target, mut stdout) = tool_host::create_output();
+    let call = ToolRpc::create("streaming")
         .expect("tool RPC creation failed")
-        .invoke(
+        .start_nested(
             &["run".to_string()],
-            raw_run_input("hold-capable-terminal-child"),
+            raw_run_input(mode),
             Some(pump_tool_stdin(nested_input(Vec::new()))),
-        )
-        .expect("launch retained incapable crash-checkpoint child");
-}
-
-fn launch_atomic_idempotency_child() {
-    ToolRpc::create("streaming")
-        .expect("tool RPC creation failed")
-        .invoke(
-            &["run".to_string()],
-            raw_run_input("atomic-idempotency-child"),
-            Some(pump_tool_stdin(nested_input(Vec::new()))),
-        )
-        .expect("launch atomic idempotency child");
+            Some(target),
+            None,
+        );
+    let mut ready = Vec::new();
+    while let Some(chunk) = stdout.next().await {
+        ready.extend(chunk.expect("nested child readiness output"));
+    }
+    assert_eq!(ready, b"nested-child-ready");
+    spawn_local(async move {
+        call.observe().await.expect("nested child succeeds");
+    });
 }
 
 async fn send_idempotent_effect() {
@@ -1853,7 +1869,7 @@ async fn run_nested_open_stdin_wait(
     let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
     let (writer, nested_stdin, closed) = tool_host::create_stdin();
     let (nested_target, mut nested_stdout) = tool_host::create_output();
-    let nested = rpc.async_invoke_and_await(
+    let nested = rpc.start_nested(
         &["run".to_string()],
         raw_run_input("marker-echo"),
         Some(nested_stdin),
@@ -1880,7 +1896,7 @@ async fn run_nested_open_stdin_wait(
         output
     };
     let ((cause, ()), echoed, nested_result) =
-        ((closed.wait(), writes).join(), echoed, nested.get())
+        ((closed.wait(), writes).join(), echoed, nested.observe())
             .join()
             .await;
     nested_result.expect("nested marker-echo result");
@@ -1901,13 +1917,14 @@ async fn run_nested_capable_parent_end(
 ) -> Result<StreamSummary, StreamingError> {
     let rpc = ToolRpc::create("capable-streaming").expect("tool RPC creation failed");
     let (nested_target, nested_stdout) = tool_host::create_output();
-    let nested = rpc.async_invoke_and_await(
+    let nested = rpc.start_nested(
         &["run-capable".to_string()],
         raw_capable_input("/nested-capable-parent-end.bin"),
         Some(golem_rust::agentic::pump_tool_stdin(stdin)),
         Some(nested_target),
         None,
     );
+    nested.started().await;
     drop(nested);
     drop(nested_stdout);
     let output_closed = !write_chunk(&mut stdout, b"nested-capable-started".to_vec()).await;
@@ -2004,7 +2021,7 @@ async fn run_open_nested_invoke_wait(
     let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
     let (writer, nested_stdin, _closed) = tool_host::create_stdin();
     let (nested_target, mut nested_stdout) = tool_host::create_output();
-    let nested = rpc.async_invoke_and_await(
+    let nested = rpc.start_nested(
         &["run".to_string()],
         raw_run_input("marker-echo"),
         Some(nested_stdin),
@@ -2022,7 +2039,7 @@ async fn run_open_nested_invoke_wait(
         std::future::pending::<()>().await;
     };
     let result = async {
-        let result = nested.get().await;
+        let result = nested.observe().await;
         panic!("the nested call with open stdin returned {result:?}");
     };
     let checkpoint = async {
@@ -2531,11 +2548,16 @@ impl Streaming for StreamingImpl {
             output_closed: false,
         };
 
+        if mode == "native-trap-after-clean-eof" {
+            wait_at_crash_checkpoint(&(), "native-started-before-observation").await;
+        }
+
         if matches!(
             mode.as_str(),
             "marker-echo"
                 | "trap"
                 | "trap-after-clean-eof"
+                | "native-trap-after-clean-eof"
                 | "declared-error"
                 | "explicit-stdout-failure"
                 | "explicit-stdout-cancelled"
@@ -2752,9 +2774,28 @@ impl Streaming for StreamingImpl {
             }
             "hold-capable-terminal-child" => {
                 let _ = golem_rust::generate_idempotency_key();
+                stdout
+                    .write(b"nested-child-ready".to_vec())
+                    .await
+                    .expect("publish retained child readiness");
+                stdout
+                    .clone()
+                    .finish()
+                    .await
+                    .expect("finish retained child readiness");
                 wait_at_crash_checkpoint(&stdout, "capable-terminal-retained-child").await;
+                return Ok(summary);
             }
             "atomic-idempotency-child" => {
+                stdout
+                    .write(b"nested-child-ready".to_vec())
+                    .await
+                    .expect("publish atomic child readiness");
+                stdout
+                    .clone()
+                    .finish()
+                    .await
+                    .expect("finish atomic child readiness");
                 let error_mode = std::env::var("HTTP_ERROR_MODE").ok();
                 let error = async {
                     if error_mode.is_some() {
@@ -2785,6 +2826,7 @@ impl Streaming for StreamingImpl {
                     let _ = golem_rust::generate_idempotency_key();
                     send_idempotent_effect().await;
                 }
+                return Ok(summary);
             }
             "historical-reconstruction-gate" => {
                 while let Some(item) = stdin.next().await {
@@ -2857,7 +2899,10 @@ impl Streaming for StreamingImpl {
         if mode == "trap" {
             panic!("deterministic streaming tool trap");
         }
-        if mode == "trap-after-clean-eof" {
+        if matches!(
+            mode.as_str(),
+            "trap-after-clean-eof" | "native-trap-after-clean-eof"
+        ) {
             let _ = stdout.finish().await;
             wait_at_crash_checkpoint(&(), "provider-clean-stdout-before-trap").await;
             panic!("deterministic streaming tool trap after clean stdout");
@@ -2877,7 +2922,7 @@ impl Streaming for StreamingImpl {
                 golem_rust::Uuid::from_u64_pair(agent.uuid.high_bits, agent.uuid.low_bits)
                     .to_string()
             }
-            wire::InvocationOwner::Tool(name) => name,
+            wire::InvocationOwner::Tool(name) => format!("tool:{name}"),
         };
         format!(
             "{owner}.{}",
@@ -2885,7 +2930,145 @@ impl Streaming for StreamingImpl {
         )
     }
 
+    async fn cacheable(&self, value: String) -> String {
+        format!("cacheable:{value}")
+    }
+
+    async fn read_input(
+        &self,
+        value: String,
+        mut stdin: InputStream,
+    ) -> Result<String, StreamingError> {
+        let mut bytes = Vec::new();
+        if value != "ignore" {
+            while let Some(chunk) = stdin.next().await {
+                match chunk {
+                    Ok(chunk) => {
+                        bytes.extend(chunk);
+                        if value == "prefix" && bytes.len() >= 7 {
+                            bytes.truncate(7);
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        return Err(StreamingError::Declared {
+                            bytes_read: bytes.len() as u64,
+                        });
+                    }
+                }
+            }
+        }
+        record_native_order_external_effect().await;
+        let checksum: u64 = bytes
+            .iter()
+            .enumerate()
+            .map(|(i, byte)| (i as u64 + 1) * u64::from(*byte))
+            .sum();
+        Ok(format!("{}:{checksum}", bytes.len()))
+    }
+
+    async fn terminal_owner(
+        &self,
+        value: String,
+        _stdout: OutputStream,
+    ) -> Result<String, StreamingError> {
+        self.no_stream(value).await
+    }
+
+    async fn unit(&self) {}
+
     async fn no_stream(&self, value: String) -> Result<String, StreamingError> {
+        if value == "trigger-input-native-order"
+            || value == "trigger-input-ignore"
+            || value == "trigger-input-prefix"
+        {
+            #[derive(IntoSchema)]
+            struct Input {
+                value: String,
+            }
+            let ignore = value == "trigger-input-ignore";
+            let prefix = value == "trigger-input-prefix";
+            let input = Input {
+                value: if ignore {
+                    "ignore"
+                } else if prefix {
+                    "prefix"
+                } else {
+                    "read"
+                }
+                .into(),
+            }
+            .into_typed_schema_value()
+            .unwrap();
+            let stdin = if ignore || prefix {
+                let (mut writer, reader) = golem_rust::golem_agentic::wit_stream::new::<
+                    Result<Vec<u8>, ByteStreamFailure>,
+                >();
+                spawn_local(async move {
+                    if prefix {
+                        assert!(writer.write_all(vec![Ok(vec![47; 1024])]).await.is_empty());
+                        wait_at_promise_checkpoint("standalone-trigger-input-producer").await;
+                    }
+                    while writer.write_all(vec![Ok(vec![47; 1024])]).await.is_empty() {}
+                });
+                reader
+            } else {
+                nested_input(vec![19, 3, 255, 71, 0, 33])
+            };
+            let handle = ToolRpc::create("streaming")
+                .unwrap()
+                .trigger(
+                    vec!["read-input".into()],
+                    golem_rust::encode_typed_schema_value(&input).unwrap(),
+                    Some(pump_tool_stdin(stdin)),
+                )
+                .await
+                .expect("accept standalone stdin trigger");
+            if prefix {
+                wait_at_promise_checkpoint("standalone-trigger-input-cutoff").await;
+            }
+            let id = handle.id();
+            let wire::InvocationOwner::Tool(owner) = id.owner else {
+                panic!("standalone stdin owner")
+            };
+            return Ok(format!(
+                "tool:{owner}.{}",
+                golem_rust::Uuid::from_u64_pair(id.id.high_bits, id.id.low_bits)
+            ));
+        }
+        if let Some(deadline) = value.strip_prefix("schedule-native-order:") {
+            let (seconds, nanoseconds) = deadline.split_once(':').expect("schedule deadline");
+            let handle = StreamingClient::default()
+                .no_stream_schedule(
+                    golem_rust::ScheduledTime {
+                        seconds: seconds.parse().unwrap(),
+                        nanoseconds: nanoseconds.parse().unwrap(),
+                    },
+                    "native-order".into(),
+                )
+                .await
+                .expect("accept descendant schedule");
+            let golem_rust::InvocationOwner::Tool(_) = handle.id().owner() else {
+                panic!("standalone schedule owner")
+            };
+            return Ok(handle.id().to_string());
+        }
+        if value == "trigger-native-order" || value == "nested-trigger-native-order" {
+            let nested = value == "nested-trigger-native-order";
+            let rpc = StreamingClient::default();
+            let child = if nested {
+                rpc.no_stream("trigger-native-order".into())
+                    .await
+                    .expect("nested descendant trigger")
+            } else {
+                let handle = rpc
+                    .no_stream_trigger("native-order".into())
+                    .await
+                    .expect("accept descendant trigger");
+                handle.id().to_string()
+            };
+            return Ok(format!("{}\n{child}", self.invocation_id(None).await));
+        }
         if value == "first" || value == "second" {
             golem_rust::oplog_commit(0);
         }
@@ -2908,10 +3091,14 @@ impl Streaming for StreamingImpl {
             || value == "standalone-after-effect"
             || value == "standalone-promise"
             || value == "standalone-held-effect"
+            || value == "owner-exit"
         {
             record_native_order_external_effect().await;
             append_owner_file("/native-tool-order.log", b"T")
                 .expect("append native external tool invocation order");
+        }
+        if value == "owner-exit" {
+            std::process::exit(13);
         }
         if value == "standalone-after-effect" {
             wait_at_crash_checkpoint(&value, "standalone-after-effect").await;
@@ -3207,10 +3394,10 @@ impl CapableStreaming for CapableStreamingImpl {
         } else if let Some(path) = path.strip_prefix("hold-terminal:") {
             write_owner_file(path, &bytes)
                 .expect("capable terminal checkpoint must share the owner filesystem");
-            launch_retained_crash_child();
+            launch_ready_child("hold-capable-terminal-child").await;
             bytes.clone()
         } else if path == "atomic-idempotency-parent" {
-            launch_atomic_idempotency_child();
+            launch_ready_child("atomic-idempotency-child").await;
             bytes.clone()
         } else {
             write_owner_file(&path, &bytes).expect("capable tool must share the owner filesystem");
@@ -3299,7 +3486,8 @@ async fn sqlite_step(path: &str, mode: &str) -> String {
     let connection = rusqlite::Connection::open(path).expect("open the SQLite database");
     let (kind, argument) = mode.split_once(':').expect("SQLite mode has an argument");
     let begin = || sqlite_outcome(connection.execute("BEGIN IMMEDIATE", ()));
-    let insert = |value: &str| sqlite_outcome(connection.execute("INSERT INTO t VALUES (?1)", [value]));
+    let insert =
+        |value: &str| sqlite_outcome(connection.execute("INSERT INTO t VALUES (?1)", [value]));
     let commit = || sqlite_outcome(connection.execute("COMMIT", ()));
     match kind {
         "insert" => insert(argument),
@@ -3315,7 +3503,11 @@ async fn sqlite_step(path: &str, mode: &str) -> String {
         }
         "cross" => {
             let mut parts = argument.splitn(3, ':');
-            let millis = parts.next().expect("cross wait").parse().expect("cross wait");
+            let millis = parts
+                .next()
+                .expect("cross wait")
+                .parse()
+                .expect("cross wait");
             let other = parts.next().expect("cross path");
             let value = parts.next().expect("cross value");
             assert_eq!(begin(), "ok");

@@ -1,4 +1,170 @@
 ///|
+/// Decodes a shared tool outcome, retaining declared errors as typed data.
+pub fn[T, E] decode_invocation_output(
+  output : @types.InvocationOutput,
+  decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
+  decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]],
+) -> Result[T, ToolError[E]] {
+  match output {
+    Tool(Ok(value)) => decode({ result: value, stdout: None, stderr: None, })
+    Tool(Err(error)) => Err(map_wire_rpc_error(error, decode_error))
+    Agent(value) => {
+      if value is Some(value) {
+        @schema.WireReader::new(value).abort()
+      }
+      Err(tool_protocol_error("expected a tool invocation output, got agent"))
+    }
+  }
+}
+
+///|
+pub fn[T, E] get_invocation(
+  id : @rpc.InvocationId,
+  decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
+  decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]],
+) -> @rpc.Invocation[Result[T, ToolError[E]]] {
+  @rpc.Invocation::get_output(id, output => {
+    decode_invocation_output(output, decode_error, decode)
+  })
+}
+
+///|
+fn[E] model_accepted_error(
+  error : ToolError[NoToolError],
+  decode_error : (String, @model.TypedSchemaValue) -> Result[E, String]?,
+) -> ToolError[E] {
+  match error {
+    Rpc(error) => Rpc(error)
+    RemoteTool(error) => RemoteTool(error)
+    Tool(impossible) =>
+      match impossible {
+
+      }
+    UnknownToolError(name, payload) =>
+      map_rpc_error(
+        @types.RemoteToolError(@types.CustomError({ name, payload, })),
+        decode_error,
+      )
+  }
+}
+
+///|
+fn[E] model_accepted_invocation(
+  accepted : Result[
+    @rpc.Invocation[
+      Result[@toolCommon.InvocationResult, ToolError[NoToolError]],
+    ],
+    ToolError[NoToolError],
+  ],
+  decode_error : (String, @model.TypedSchemaValue) -> Result[E, String]?,
+) -> Result[
+  @rpc.Invocation[Result[InvocationResult, ToolError[E]]],
+  ToolError[E],
+] {
+  accepted
+  .map_err(error => model_accepted_error(error, decode_error))
+  .map(handle => {
+    handle.map(outcome => {
+      outcome
+      .map_err(error => model_accepted_error(error, decode_error))
+      .bind(decode_invocation_result)
+    })
+  })
+}
+
+///|
+pub async fn[T, E] ToolClient::trigger_wire(
+  self : ToolClient,
+  command_path : Array[String],
+  input : @types.TypedSchemaValue,
+  stdin : @async-core.Stream[Byte]?,
+  decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
+  decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]],
+) -> Result[@rpc.Invocation[Result[T, ToolError[E]]], ToolError[E]] {
+  if self.dropped.val {
+    @model.drop_wit_capabilities(input.value)
+    if stdin is Some(stream) {
+      stream.drop_sync()
+    }
+    return Err(tool_protocol_error("tool client was dropped"))
+  }
+  self.active.val += 1
+  defer {
+    self.active.val -= 1
+    if self.dropped.val && self.active.val == 0 {
+      self.rpc.drop()
+    }
+  }
+  match self.rpc.trigger(command_path, input, prepare_stdin(stdin)) {
+    Ok(raw) =>
+      Ok(
+        @rpc.Invocation::from_output(raw, output => {
+          decode_invocation_output(output, decode_error, decode)
+        }),
+      )
+    Err(error) => Err(map_wire_rpc_error(error, decode_error))
+  }
+}
+
+///|
+pub async fn[T, E] ToolClient::schedule_wire(
+  self : ToolClient,
+  scheduled_at : @systemClock.Instant,
+  command_path : Array[String],
+  input : @types.TypedSchemaValue,
+  decode_error : (String, @types.TypedSchemaValue) -> Result[E, String]?,
+  decode : (@toolCommon.InvocationResult) -> Result[T, ToolError[E]],
+) -> Result[@rpc.Invocation[Result[T, ToolError[E]]], ToolError[E]] {
+  if self.dropped.val {
+    @model.drop_wit_capabilities(input.value)
+    return Err(tool_protocol_error("tool client was dropped"))
+  }
+  self.active.val += 1
+  defer {
+    self.active.val -= 1
+    if self.dropped.val && self.active.val == 0 {
+      self.rpc.drop()
+    }
+  }
+  match self.rpc.schedule(scheduled_at, command_path, input) {
+    Ok(raw) =>
+      Ok(
+        @rpc.Invocation::from_output(raw, output => {
+          decode_invocation_output(output, decode_error, decode)
+        }),
+      )
+    Err(error) => Err(map_wire_rpc_error(error, decode_error))
+  }
+}
+
+///|
+pub async fn[E] ToolClient::schedule(
+  self : ToolClient,
+  scheduled_at : @systemClock.Instant,
+  command_path : Array[String],
+  input : @model.TypedSchemaValue,
+  decode_error : (String, @model.TypedSchemaValue) -> Result[E, String]?,
+) -> Result[
+  @rpc.Invocation[Result[InvocationResult, ToolError[E]]],
+  ToolError[E],
+] {
+  let wire = try {
+    errdefer input.value.rollback_input_resources(@model_host.resource_drops())
+    @model.typed_schema_value_to_wit_async(input)
+  } catch {
+    error => return Err(tool_protocol_error(repr(error)))
+  }
+  let accepted = self.schedule_wire(
+    scheduled_at,
+    command_path,
+    wire,
+    fn(_, _) -> Result[NoToolError, String]? { None },
+    result => Ok(result),
+  )
+  model_accepted_invocation(accepted, decode_error)
+}
+
+///|
 pub async fn[E] ToolClient::invoke_and_await_wire(
   self : ToolClient,
   command_path : Array[String],

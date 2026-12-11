@@ -82,7 +82,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         match Worker::get_exact_existing_suspended(self, target).await {
             Ok(worker) => {
                 prove_starter(&worker, key, caller, management_authorization).await?;
-                addresses_agent_invocations(&worker)?;
+                addresses_invocations(&worker)?;
                 Ok(HandleAccess::Owner(worker))
             }
             Err(WorkerExecutorError::AgentNotFound { .. }) => managed(management_authorization)
@@ -133,24 +133,25 @@ async fn prove_starter<Ctx: WorkerCtx, A>(
     }
 }
 
-/// A tool or oplog-processor owner has an agent-shaped address, so only the loaded owner shows
-/// that the ID does not name an agent invocation. The refusal waits for authority, as not-found
-/// does.
-fn addresses_agent_invocations<Ctx: WorkerCtx>(
+/// Internal owners also have agent-shaped addresses. Refuse oplog processors only after
+/// establishing authority, as with not-found; agents and standalone tools expose invocations.
+fn addresses_invocations<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
 ) -> Result<(), WorkerExecutorError> {
-    if worker.get_initial_worker_metadata().owner_kind
-        == golem_common::model::agent::OwnerKind::ComponentAgent
-    {
+    if matches!(
+        worker.get_initial_worker_metadata().owner_kind,
+        golem_common::model::agent::OwnerKind::ComponentAgent
+            | golem_common::model::agent::OwnerKind::StandaloneTool
+    ) {
         Ok(())
     } else {
         Err(WorkerExecutorError::invalid_request(
-            "invocation handles address agent invocations",
+            "invocation handles do not address oplog processors",
         ))
     }
 }
 
-fn unestablished() -> WorkerExecutorError {
+pub(super) fn unestablished() -> WorkerExecutorError {
     WorkerExecutorError::runtime(
         "authority over the invocation could not be established; try again",
     )
@@ -209,49 +210,108 @@ async fn awaited<Ctx: WorkerCtx>(
         Err(error) => invocation_handle_success::Result::InvocationFailure(error.into()),
         Ok(ObservedInvocationResult::NotFound) => not_found_result(),
         Ok(ObservedInvocationResult::Invocation(output)) => {
-            invocation_handle_success::Result::Output(method_output(base, output)?)
+            invocation_handle_success::Result::Output(invocation_output(base, output)?)
         }
         Ok(ObservedInvocationResult::Session {
             value,
             component_revision,
-        }) => invocation_handle_success::Result::Output(
-            golem_api_grpc::proto::golem::worker::InvocationSessionResult {
-                new_stream_mappings: value.proto_mappings(),
-                result: Some(invocation_session_result::Result::MethodResult(value.value)),
-                component_revision: Some(component_revision.get()),
-                ..base
-            },
-        ),
+            target,
+        }) => invocation_handle_success::Result::Output(session_output(
+            base,
+            value,
+            component_revision,
+            target,
+        )?),
     })
 }
 
-/// The recorded output of an agent method invocation.
-fn method_output(
+fn session_output(
+    base: golem_api_grpc::proto::golem::worker::InvocationSessionResult,
+    value: crate::durable_host::durable_session::SessionValue,
+    component_revision: golem_common::model::component::ComponentRevision,
+    target: golem_common::model::durable_stream::PersistedInvocationTarget,
+) -> Result<golem_api_grpc::proto::golem::worker::InvocationSessionResult, WorkerExecutorError> {
+    use golem_common::model::durable_stream::PersistedInvocationTarget;
+    use golem_common::schema::FromSchema;
+    let new_stream_mappings = value.proto_mappings();
+    let result = match target {
+        PersistedInvocationTarget::AgentMethod { .. } => {
+            invocation_session_result::Result::MethodResult(value.value)
+        }
+        PersistedInvocationTarget::ExternalTool { .. } => {
+            let value = golem_common::schema::streaming::decode_recursive_stream_value(
+                value.value,
+                |_, _| {
+                    Ok(golem_schema::schema::SchemaValueStream::from_host_endpoint(
+                        (),
+                    ))
+                },
+            )
+            .map_err(WorkerExecutorError::runtime)?;
+            let output = golem_common::model::tool::ToolInvocationOutput::from_value(&value)
+                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+            tool_output(output.outcome)?
+        }
+    };
+    Ok(
+        golem_api_grpc::proto::golem::worker::InvocationSessionResult {
+            new_stream_mappings,
+            result: Some(result),
+            component_revision: Some(component_revision.get()),
+            ..base
+        },
+    )
+}
+
+/// The recorded structured output, including the invocation's execution metadata.
+fn invocation_output(
     base: golem_api_grpc::proto::golem::worker::InvocationSessionResult,
     output: AgentInvocationOutput,
 ) -> Result<golem_api_grpc::proto::golem::worker::InvocationSessionResult, WorkerExecutorError> {
-    match output.result {
-        AgentInvocationResult::AgentMethod { output: value } => Ok(
-            golem_api_grpc::proto::golem::worker::InvocationSessionResult {
-                result: Some(invocation_session_result::Result::MethodResult(
-                    value.try_into().map_err(WorkerExecutorError::runtime)?,
-                )),
-                component_revision: output.component_revision.map(|revision| revision.get()),
-                fuel_consumed: output.consumed_fuel,
-                status: output.invocation_status.map(|status| {
-                    golem_api_grpc::proto::golem::worker::InvocationStatus::from(status) as i32
-                }),
-                oplog_index: output.oplog_index.map(u64::from),
-                background_failure: output
-                    .background_failure
-                    .map(|failure| WorkerExecutorError::from(failure).into()),
-                ..base
-            },
-        ),
-        _ => Err(WorkerExecutorError::invalid_request(
-            "invocation handle does not name an agent method",
-        )),
-    }
+    let result = match output.result {
+        AgentInvocationResult::AgentMethod { output: value } => {
+            invocation_session_result::Result::MethodResult(
+                value.try_into().map_err(WorkerExecutorError::runtime)?,
+            )
+        }
+        AgentInvocationResult::ExternalTool { result } => tool_output(result)?,
+        _ => {
+            return Err(WorkerExecutorError::invalid_request(
+                "invocation handle does not name an agent method or tool invocation",
+            ));
+        }
+    };
+    Ok(
+        golem_api_grpc::proto::golem::worker::InvocationSessionResult {
+            result: Some(result),
+            component_revision: output.component_revision.map(|revision| revision.get()),
+            fuel_consumed: output.consumed_fuel,
+            status: output.invocation_status.map(|status| {
+                golem_api_grpc::proto::golem::worker::InvocationStatus::from(status) as i32
+            }),
+            oplog_index: output.oplog_index.map(u64::from),
+            background_failure: output
+                .background_failure
+                .map(|failure| WorkerExecutorError::from(failure).into()),
+            ..base
+        },
+    )
+}
+
+fn tool_output(
+    result: Result<
+        golem_common::model::oplog::types::SerializableToolInvocationResult,
+        golem_common::model::oplog::types::SerializableToolRpcError,
+    >,
+) -> Result<invocation_session_result::Result, WorkerExecutorError> {
+    use golem_common::model::oplog::PublicExternalToolResult;
+    let result = match result {
+        Ok(value) => PublicExternalToolResult::Success(value),
+        Err(error) => PublicExternalToolResult::Failure(error),
+    };
+    Ok(invocation_session_result::Result::ToolResult(
+        result.try_into().map_err(WorkerExecutorError::runtime)?,
+    ))
 }
 
 /// Withdraws an invocation that has not started. A finished invocation is not cancelled, and a
@@ -336,6 +396,181 @@ async fn answer_after_deletion<Ctx: WorkerCtx>(
                 ))
             }
             result => result,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{invocation_output, session_output};
+    use crate::durable_host::durable_session::SessionValue;
+    use golem_api_grpc::proto::golem::worker::{
+        InvocationSessionResult, invocation_session_result,
+    };
+    use golem_common::model::agent::InvocationStatus;
+    use golem_common::model::component::ComponentRevision;
+    use golem_common::model::durable_stream::{
+        DurableStreamHandle, PersistedInvocationTarget, SessionStreamRole, StreamId,
+        StreamInvocationId, StreamSessionMappingRecord,
+    };
+    use golem_common::model::environment::EnvironmentId;
+    use golem_common::model::oplog::PublicExternalToolResult;
+    use golem_common::model::oplog::types::{
+        SerializableCustomToolError, SerializableToolError, SerializableToolInvocationResult,
+        SerializableToolRpcError,
+    };
+    use golem_common::model::tool::ToolInvocationOutput;
+    use golem_common::model::{
+        AgentFingerprint, AgentId, AgentInvocationOutput, AgentInvocationResult, InvocationId,
+        OplogIndex,
+    };
+    use golem_common::schema::{
+        IntoSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue,
+        schema_value_to_proto_with_streams,
+    };
+    use golem_schema::schema::{SchemaFingerprintV1, SchemaValueStream};
+    use test_r::test;
+
+    fn outcomes() -> Vec<Result<SerializableToolInvocationResult, SerializableToolRpcError>> {
+        let typed = || {
+            TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::string()),
+                SchemaValue::String("payload".into()),
+            )
+        };
+        vec![
+            Ok(SerializableToolInvocationResult {
+                result: Some(Box::new(typed())),
+            }),
+            Err(SerializableToolRpcError::RemoteToolError(Box::new(
+                SerializableToolError::CustomError(Box::new(SerializableCustomToolError {
+                    name: "Unavailable".into(),
+                    payload: typed(),
+                })),
+            ))),
+        ]
+    }
+
+    fn assert_outcome(
+        output: &InvocationSessionResult,
+        expected: Result<SerializableToolInvocationResult, SerializableToolRpcError>,
+    ) {
+        let Some(invocation_session_result::Result::ToolResult(result)) = output.result.clone()
+        else {
+            panic!("tool invocation was not projected as ToolResult: {output:?}");
+        };
+        let expected = match expected {
+            Ok(value) => PublicExternalToolResult::Success(value),
+            Err(error) => PublicExternalToolResult::Failure(error),
+        };
+        assert_eq!(
+            PublicExternalToolResult::try_from(result).unwrap(),
+            expected
+        );
+    }
+
+    fn base() -> InvocationSessionResult {
+        InvocationSessionResult {
+            agent_id: Some(AgentId::from_parts(3, 4).into()),
+            idempotency_key: Some(InvocationId::from(uuid::Uuid::from_u128(5)).into()),
+            agent_fingerprint: Some(uuid::Uuid::from_u128(6).into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ordinary_external_tool_projection_preserves_typed_outcome_and_metadata() {
+        for outcome in outcomes() {
+            let output = invocation_output(
+                base(),
+                AgentInvocationOutput {
+                    result: AgentInvocationResult::ExternalTool {
+                        result: outcome.clone(),
+                    },
+                    consumed_fuel: Some(42),
+                    invocation_status: Some(InvocationStatus::Complete),
+                    component_revision: Some(ComponentRevision::new(7).unwrap()),
+                    agent_id: None,
+                    idempotency_key: None,
+                    oplog_index: Some(OplogIndex::from_u64(13)),
+                    agent_fingerprint: None,
+                    background_failure: None,
+                },
+            )
+            .unwrap();
+            assert_outcome(&output, outcome);
+            assert_eq!(output.agent_id, base().agent_id);
+            assert_eq!(output.idempotency_key, base().idempotency_key);
+            assert_eq!(output.agent_fingerprint, base().agent_fingerprint);
+            assert_eq!(output.component_revision, Some(7));
+            assert_eq!(output.fuel_consumed, Some(42));
+            assert_eq!(output.oplog_index, Some(13));
+            assert_eq!(
+                output.status,
+                Some(golem_api_grpc::proto::golem::worker::InvocationStatus::Complete as i32)
+            );
+        }
+    }
+
+    #[test]
+    fn persisted_external_tool_projection_preserves_typed_outcome_and_stream_mappings() {
+        for outcome in outcomes() {
+            for streamed in [false, true] {
+                let envelope = ToolInvocationOutput {
+                    outcome: outcome.clone(),
+                    stdout: streamed.then(|| SchemaValueStream::from_host_endpoint(())),
+                    stderr: None,
+                };
+                let environment_id = EnvironmentId(uuid::Uuid::from_u128(1));
+                let agent_id = AgentId::from_parts(3, 4);
+                let fingerprint = AgentFingerprint(uuid::Uuid::from_u128(6));
+                let value = SessionValue {
+                    value: schema_value_to_proto_with_streams(envelope.to_value(), |_| Ok(19))
+                        .unwrap(),
+                    mappings: if streamed {
+                        vec![StreamSessionMappingRecord {
+                            transport_stream_id: 19,
+                            handle: DurableStreamHandle {
+                                format_version: 1,
+                                stream_id: StreamId(uuid::Uuid::from_u128(20)),
+                                producer_environment_id: environment_id,
+                                producer: agent_id,
+                                expected_producer_fingerprint: fingerprint,
+                                producer_generation: OplogIndex::INITIAL,
+                                source_invocation: StreamInvocationId {
+                                    callee_environment_id: environment_id,
+                                    callee: agent_id,
+                                    callee_fingerprint: fingerprint,
+                                    idempotency_key: InvocationId::from(uuid::Uuid::from_u128(5)),
+                                },
+                                component_revision: ComponentRevision::new(7).unwrap(),
+                                element_schema_fingerprint: SchemaFingerprintV1([0; 32]),
+                            },
+                            role: SessionStreamRole::ToolStdout,
+                        }]
+                    } else {
+                        vec![]
+                    },
+                };
+                let mappings = value.proto_mappings();
+                let output = session_output(
+                    base(),
+                    value,
+                    ComponentRevision::new(7).unwrap(),
+                    PersistedInvocationTarget::ExternalTool {
+                        tool_name: "report".into(),
+                        command_path: vec!["generate".into()],
+                    },
+                )
+                .unwrap();
+                assert_outcome(&output, outcome.clone());
+                assert_eq!(output.new_stream_mappings, mappings);
+                assert_eq!(output.new_stream_mappings.is_empty(), !streamed);
+                assert_eq!(output.component_revision, Some(7));
+                assert_eq!(output.agent_id, base().agent_id);
+                assert_eq!(output.idempotency_key, base().idempotency_key);
+                assert_eq!(output.agent_fingerprint, base().agent_fingerprint);
+            }
         }
     }
 }

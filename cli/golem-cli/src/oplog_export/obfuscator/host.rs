@@ -615,11 +615,14 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemToolRpcInvokeAndAwait => {
             pair::<host_functions::GolemToolRpcInvokeAndAwait>(Bare::Neither)
         }
-        HostFunctionName::GolemToolRpcInvoke => {
-            pair::<host_functions::GolemToolRpcInvoke>(Bare::Neither)
+        HostFunctionName::GolemToolStartPreparation => {
+            pair::<host_functions::GolemToolStartPreparation>(Bare::Neither)
         }
-        HostFunctionName::GolemToolRpcAsyncInvokeAndAwait => {
-            pair::<host_functions::GolemToolRpcAsyncInvokeAndAwait>(Bare::Neither)
+        HostFunctionName::GolemToolRpcTrigger => {
+            pair::<host_functions::GolemToolRpcTrigger>(Bare::Neither)
+        }
+        HostFunctionName::GolemToolRpcSchedule => {
+            pair::<host_functions::GolemToolRpcSchedule>(Bare::Neither)
         }
         HostFunctionName::GolemApiGetAgents => {
             pair::<host_functions::GolemApiGetAgents>(Bare::Neither)

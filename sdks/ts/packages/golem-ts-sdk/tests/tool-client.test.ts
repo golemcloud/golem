@@ -1079,20 +1079,18 @@ describe('tool runtime client', () => {
 
   it('lazily creates and reuses the default ToolRpc for streamless calls', async () => {
     const resultCodec = compileSchema(z.string());
-    const asyncInvokeAndAwait = vi.fn((_path: string[]) => ({
-      get: () =>
-        Promise.resolve({
-          result: typedSchemaValueToWit({
-            graph: resultCodec.graph,
-            value: resultCodec.toValue('ok'),
-          }),
+    const invokeAndAwait = vi.fn((_path: string[]) =>
+      Promise.resolve({
+        result: typedSchemaValueToWit({
+          graph: resultCodec.graph,
+          value: resultCodec.toValue('ok'),
         }),
-      cancel: vi.fn(),
-    }));
+      }),
+    );
     vi.mocked(ToolRpc)
       .mockClear()
       .mockImplementation(function () {
-        return { asyncInvokeAndAwait } as unknown as ToolRpc;
+        return { invokeAndAwait } as unknown as ToolRpc;
       });
     const definition = toolDefinition('default').body((body) => body.returns(z.string()));
     const runtime = client(definition);
@@ -1103,14 +1101,14 @@ describe('tool runtime client', () => {
 
     expect(ToolRpc).toHaveBeenCalledOnce();
     expect(ToolRpc).toHaveBeenCalledWith('default');
-    expect(asyncInvokeAndAwait).toHaveBeenCalledTimes(2);
-    expect(asyncInvokeAndAwait.mock.calls.every(([path]) => deepEqual(path, []))).toBe(true);
+    expect(invokeAndAwait).toHaveBeenCalledTimes(2);
+    expect(invokeAndAwait.mock.calls.every(([path]) => deepEqual(path, []))).toBe(true);
   });
 
   it('uses an explicit leaf lookup name for an adapted presented client', async () => {
     const get = vi.fn(async () => ({ result: undefined }));
     vi.mocked(ToolRpc).mockImplementationOnce(function () {
-      return { asyncInvokeAndAwait: vi.fn(() => ({ get, cancel: vi.fn() })) } as unknown as ToolRpc;
+      return { invokeAndAwait: get } as unknown as ToolRpc;
     });
     const presented = toolDefinition('presented').body((body) => body.returns(z.void()));
 
@@ -1124,10 +1122,7 @@ describe('tool runtime client', () => {
     vi.mocked(createOutput).mockReturnValueOnce([{}, streamItems(bytes())] as never);
     vi.mocked(ToolRpc).mockImplementationOnce(function () {
       return {
-        asyncInvokeAndAwait: vi.fn(() => ({
-          get: () => Promise.reject(rpcError),
-          cancel: vi.fn(),
-        })),
+        invokeAndAwait: vi.fn(() => Promise.reject(rpcError)),
       } as never;
     });
     const definition = toolDefinition('rejected-host-result').body((body) =>
@@ -1153,14 +1148,11 @@ describe('tool runtime client', () => {
 
   it('handles a rejected host result when stdout validation throws synchronously', async () => {
     const rpcError = { tag: 'denied', val: 'not allowed' } satisfies RpcError;
-    const cancel = vi.fn();
+    const invoke = vi.fn(() => Promise.reject(rpcError));
     vi.mocked(createOutput).mockReturnValueOnce([{}, undefined] as never);
     vi.mocked(ToolRpc).mockImplementationOnce(function () {
       return {
-        asyncInvokeAndAwait: vi.fn(() => ({
-          get: () => Promise.reject(rpcError),
-          cancel,
-        })),
+        invokeAndAwait: invoke,
       } as never;
     });
     const definition = toolDefinition('invalid-host-stdout').body((body) =>
@@ -1188,7 +1180,7 @@ describe('tool runtime client', () => {
           },
         },
       });
-      expect(cancel).toHaveBeenCalledOnce();
+      expect(invoke).not.toHaveBeenCalled();
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(unhandled).toEqual([]);
     } finally {
@@ -1211,14 +1203,11 @@ describe('tool runtime client', () => {
     const stdoutCapability = {};
     vi.mocked(createStdin).mockReturnValue([stdinWriter, stdinCapability, stdinClosed] as never);
     vi.mocked(createOutput).mockReturnValue([stdoutCapability, stdout] as never);
-    const asyncInvokeAndAwait = vi.fn(() => ({
-      get: () => Promise.resolve({}),
-      cancel: vi.fn(),
-    }));
+    const invokeAndAwait = vi.fn(() => Promise.resolve({}));
     vi.mocked(ToolRpc)
       .mockClear()
       .mockImplementation(function () {
-        return { asyncInvokeAndAwait } as unknown as ToolRpc;
+        return { invokeAndAwait } as unknown as ToolRpc;
       });
     const definition = toolDefinition('streams-host').body((body) =>
       body.stdin({ required: true }).stdout({ required: true }).returns(z.void()),
@@ -1231,8 +1220,8 @@ describe('tool runtime client', () => {
     });
 
     expect(ToolRpc).toHaveBeenCalledWith('streams-host');
-    expect(asyncInvokeAndAwait).toHaveBeenCalledOnce();
-    expect(asyncInvokeAndAwait).toHaveBeenCalledWith(
+    expect(invokeAndAwait).toHaveBeenCalledOnce();
+    expect(invokeAndAwait).toHaveBeenCalledWith(
       [],
       expect.anything(),
       stdinCapability,

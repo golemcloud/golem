@@ -14,6 +14,53 @@
 
 use test_r::test;
 
+#[test]
+fn invocation_handle_terminals_roundtrip_without_losing_tool_schemas() {
+    use super::types::{
+        SerializableCustomToolError, SerializableInvocationOutput, SerializableToolError,
+        SerializableToolInvocationResult, SerializableToolRpcError,
+    };
+    use crate::schema::{FromSchema, IntoTypedSchemaValue, SchemaValue};
+
+    for result in [
+        SerializableInvocationOutput::Agent(SchemaValue::String("agent-value".into())),
+        SerializableInvocationOutput::Agent(SchemaValue::Tuple { elements: vec![] }),
+        SerializableInvocationOutput::Tool(Ok(SerializableToolInvocationResult { result: None })),
+        SerializableInvocationOutput::Tool(Ok(SerializableToolInvocationResult {
+            result: Some(Box::new(
+                ("tool-value".to_string(), 71_u32)
+                    .into_typed_schema_value()
+                    .unwrap(),
+            )),
+        })),
+        SerializableInvocationOutput::Tool(Err(SerializableToolRpcError::RemoteToolError(
+            Box::new(SerializableToolError::CustomError(Box::new(
+                SerializableCustomToolError {
+                    name: "missing-record".into(),
+                    payload: (29_u64, "reason".to_string())
+                        .into_typed_schema_value()
+                        .unwrap(),
+                },
+            ))),
+        ))),
+    ] {
+        let response = super::HostResponseGolemRpcInvocationAwait { result: Ok(result) };
+        let bytes =
+            desert_rust::serialize_to_byte_vec(&super::HostResponse::from(response.clone()))
+                .unwrap();
+        let decoded: super::HostResponse = desert_rust::deserialize(&bytes).unwrap();
+        assert_eq!(
+            super::HostResponseGolemRpcInvocationAwait::try_from(decoded).unwrap(),
+            response
+        );
+        let typed = response.clone().into_typed_schema_value().unwrap();
+        assert_eq!(
+            super::HostResponseGolemRpcInvocationAwait::from_value(typed.value()).unwrap(),
+            response
+        );
+    }
+}
+
 fn substitution_fixture() -> Vec<super::types::SecretSubstitution> {
     use super::types::{SecretSubstitution, SecretSubstitutionAuth, SecretSubstitutionLocation};
     use crate::schema::schema_value::SecretOwner;
@@ -933,18 +980,17 @@ use crate::model::oplog::{
     HostResponseGolemApiOplogEntries, HostResponseGolemApiUnit,
     HostResponseGolemRpcInvocationAccepted, HostResponseGolemToolInvokeResult,
     HostResponseGolemToolResponseSecretHoldAdmission, HostResponseGolemToolTool,
-    HostResponseGolemToolTools, HostResponseGolemToolUnitOrFailure, HostResponseKVDelete,
-    HostResponseKVGet, HostResponseKVUnit, HostResponseMonotonicClockTimestamp,
-    HostResponseP3BlobstoreIncomingValueStream, HostResponseP3FileSystemStat,
-    HostResponseP3FileSystemWriteAdmission, HostResponseP3HttpClientConsumeBodyChunk,
-    HostResponseP3HttpClientConsumeBodyResult, HostResponseP3HttpClientRequestBodyTransmission,
-    HostResponseP3HttpClientSendResult, HostResponseP3KeyvalueIncomingValueStream,
-    HostResponseP3MonotonicClockUnit, HostResponseP3SocketsTcpAcquire,
-    HostResponseP3SocketsTcpReceive, HostResponseP3SocketsTcpReceiveChunk,
-    HostResponseP3SocketsTcpSend, HostResponseP3SocketsTcpSendChunk,
-    HostResponseP3SocketsUdpReceive, HostResponseP3SocketsUdpSend, HostResponsePermissionCheck,
-    HostResponseRandomBytes, HostResponseRandomSeed, HostResponseRandomU64, HostResponseWallClock,
-    host_functions,
+    HostResponseGolemToolTools, HostResponseKVDelete, HostResponseKVGet, HostResponseKVUnit,
+    HostResponseMonotonicClockTimestamp, HostResponseP3BlobstoreIncomingValueStream,
+    HostResponseP3FileSystemStat, HostResponseP3FileSystemWriteAdmission,
+    HostResponseP3HttpClientConsumeBodyChunk, HostResponseP3HttpClientConsumeBodyResult,
+    HostResponseP3HttpClientRequestBodyTransmission, HostResponseP3HttpClientSendResult,
+    HostResponseP3KeyvalueIncomingValueStream, HostResponseP3MonotonicClockUnit,
+    HostResponseP3SocketsTcpAcquire, HostResponseP3SocketsTcpReceive,
+    HostResponseP3SocketsTcpReceiveChunk, HostResponseP3SocketsTcpSend,
+    HostResponseP3SocketsTcpSendChunk, HostResponseP3SocketsUdpReceive,
+    HostResponseP3SocketsUdpSend, HostResponsePermissionCheck, HostResponseRandomBytes,
+    HostResponseRandomSeed, HostResponseRandomU64, HostResponseWallClock, host_functions,
 };
 use crate::model::{AgentFingerprint, AgentId, IdempotencyKey, InvocationId, OplogIndex};
 use crate::model::{ScanCursor, Timestamp};
@@ -2802,6 +2848,26 @@ fn tool_invocation_host_payload_pairs_roundtrip() {
             )),
         }),
     };
+    let scheduled = super::HostRequestGolemToolSchedule {
+        invocation: HostRequestGolemToolInvoke {
+            has_stdin: false,
+            ..request.clone()
+        },
+        scheduled_time: SerializableDateTime {
+            seconds: 123,
+            nanoseconds: 456,
+        },
+    };
+    let accepted = super::HostResponseGolemToolInvocationAccepted {
+        result: Err(SerializableToolRpcError::Cancelled),
+    };
+    assert_host_payload_pair_roundtrip::<host_functions::GolemToolRpcSchedule>(
+        scheduled.clone(),
+        accepted.clone(),
+    );
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemToolRpcSchedule>(
+        scheduled, accepted,
+    );
 
     assert_host_payload_pair_roundtrip::<host_functions::GolemToolRpcInvokeAndAwait>(
         request.clone(),
@@ -2811,7 +2877,7 @@ fn tool_invocation_host_payload_pairs_roundtrip() {
         request.clone(),
         response,
     );
-    assert_host_payload_pair_roundtrip::<host_functions::GolemToolRpcAsyncInvokeAndAwait>(
+    assert_host_payload_pair_roundtrip::<host_functions::GolemToolRpcInvokeAndAwait>(
         request.clone(),
         HostResponseGolemToolInvokeResult {
             result: Err(SerializableToolRpcError::RemoteToolError(Box::new(
@@ -2819,23 +2885,11 @@ fn tool_invocation_host_payload_pairs_roundtrip() {
             ))),
         },
     );
-    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemToolRpcAsyncInvokeAndAwait>(
-        request.clone(),
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemToolRpcInvokeAndAwait>(
+        request,
         HostResponseGolemToolInvokeResult {
             result: Err(SerializableToolRpcError::Denied(
                 "tool invocation denied".to_string(),
-            )),
-        },
-    );
-    assert_host_payload_pair_roundtrip::<host_functions::GolemToolRpcInvoke>(
-        request.clone(),
-        HostResponseGolemToolUnitOrFailure { result: Ok(()) },
-    );
-    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemToolRpcInvoke>(
-        request,
-        HostResponseGolemToolUnitOrFailure {
-            result: Err(SerializableToolRpcError::RemoteInternalError(
-                "tool task failed".to_string(),
             )),
         },
     );

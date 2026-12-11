@@ -19,6 +19,7 @@ package link
 
 import (
 	"io"
+	"time"
 
 	"github.com/golemcloud/golem/sdks/go/core/schema"
 	"github.com/golemcloud/golem/sdks/go/core/values"
@@ -27,7 +28,7 @@ import (
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	toolCommon "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_common"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Engine is the root package's type system: the variants, enums, flags,
@@ -104,7 +105,7 @@ type InvocationOps struct {
 	// Status reads the invocation's lifecycle state.
 	Status func() witTypes.Result[host.InvocationStatus, host.RpcError]
 	// Await waits for the invocation's result.
-	Await func() witTypes.Result[witTypes.Option[types.SchemaValueTree], host.RpcError]
+	Await func() witTypes.Result[types.InvocationOutput, host.RpcError]
 	// Cancel withdraws the invocation if it has not started.
 	Cancel func() witTypes.Result[bool, host.RpcError]
 }
@@ -125,4 +126,8 @@ var (
 	// ToolMetadata reads a tool.Metadata: the tool's lookup name and published
 	// metadata.
 	ToolMetadata func(any) (string, toolCommon.Tool)
+	// AdmitToolCall accepts independent work through the tool host.
+	AdmitToolCall func(string, []string, types.TypedSchemaValue, io.Reader, *time.Time) (InvocationOps, error)
+	// ToolCallError decodes the host's typed tool error.
+	ToolCallError func(string, []string, types.ToolRpcError) error
 )

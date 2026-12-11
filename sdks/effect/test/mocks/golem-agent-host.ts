@@ -185,7 +185,7 @@ export class Invocation {
   }
 
   async await_(): Promise<any> {
-    return settle(this.response)
+    return { tag: "agent", val: settle(this.response) }
   }
 
   async cancel(): Promise<boolean> {

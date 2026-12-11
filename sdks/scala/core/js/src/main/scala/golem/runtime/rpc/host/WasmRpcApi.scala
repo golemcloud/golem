@@ -97,7 +97,7 @@ private[golem] object WasmRpcApi {
       .map[Either[RpcError, A]](Right(_))
       .recover { case js.JavaScriptException(error) => Left(decodeRpcError(error)) }
 
-  private def datetimeToJs(datetime: Datetime): JsDatetime = {
+  private[golem] def datetimeToJs(datetime: Datetime): JsDatetime = {
     val totalMs            = datetime.epochMillis
     val truncatedWholeMs   = if (totalMs < 0.0) Math.ceil(totalMs) else Math.floor(totalMs)
     val wholeMs            = js.BigInt(truncatedWholeMs)
@@ -157,7 +157,7 @@ private[golem] object WasmRpcApi {
 
     private def metadata(raw: RawInvocationMetadata): InvocationMetadata = {
       val agentId = JsAgentId.toAgentId(raw.agentId)
-      InvocationMetadata(agentId, InvocationId(agentId, JsUuid.toUuid(raw.invocationId.id)))
+      InvocationMetadata(agentId, invocationIdFromJs(raw.invocationId))
     }
 
     /**
@@ -238,16 +238,25 @@ private[golem] object WasmRpcApi {
   private[golem] def invocationIdFromJs(raw: RawInvocationIdRecord): InvocationId =
     raw.owner.tag match {
       case "agent" =>
-        InvocationId(JsAgentId.toAgentId(raw.owner.value.asInstanceOf[JsAgentId]), JsUuid.toUuid(raw.id))
+        InvocationId(
+          InvocationId.Owner.Agent(JsAgentId.toAgentId(raw.owner.value.asInstanceOf[JsAgentId])),
+          JsUuid.toUuid(raw.id)
+        )
+      case "tool" =>
+        InvocationId(InvocationId.Owner.Tool(raw.owner.value.asInstanceOf[String]), JsUuid.toUuid(raw.id))
       case other =>
-        throw new IllegalStateException(s"protocol-error: invocation $other owner is not an agent")
+        throw new IllegalStateException(s"protocol-error: unknown invocation owner $other")
     }
 
   private def invocationIdToJs(id: InvocationId): RawInvocationIdRecord =
     js.Dynamic
       .literal(
-        "owner" -> js.Dynamic.literal("tag" -> "agent", "val" -> JsAgentId.fromAgentId(id.agentId)),
-        "id"    -> JsUuid.fromUuid(id.uuid)
+        "owner" -> (id.owner match {
+          case InvocationId.Owner.Agent(agentId) =>
+            js.Dynamic.literal("tag" -> "agent", "val" -> JsAgentId.fromAgentId(agentId))
+          case InvocationId.Owner.Tool(toolName) => js.Dynamic.literal("tag" -> "tool", "val" -> toolName)
+        }),
+        "id" -> JsUuid.fromUuid(id.uuid)
       )
       .asInstanceOf[RawInvocationIdRecord]
 
@@ -257,14 +266,20 @@ private[golem] object WasmRpcApi {
     def result: js.UndefOr[JsSchemaValueTree] = js.native
   }
 
+  @js.native
+  private[golem] trait RawInvocationOutput extends js.Object {
+    def tag: String                  = js.native
+    @JSName("val") def value: js.Any = js.native
+  }
+
   /** The `invocation` resource of `golem:agent/host`. */
   @js.native
   @JSImport("golem:agent/host@2.0.0", "Invocation")
   private[golem] class RawInvocation extends js.Object {
-    def id(): RawInvocationIdRecord                         = js.native
-    def status(): js.Promise[String]                        = js.native
-    def await_(): js.Promise[js.UndefOr[JsSchemaValueTree]] = js.native
-    def cancel(): js.Promise[Boolean]                       = js.native
+    def id(): RawInvocationIdRecord               = js.native
+    def status(): js.Promise[String]              = js.native
+    def await_(): js.Promise[RawInvocationOutput] = js.native
+    def cancel(): js.Promise[Boolean]             = js.native
   }
 
   @js.native

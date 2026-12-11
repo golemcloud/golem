@@ -320,16 +320,13 @@ object ToolReflectionSpec extends ZIOSpecDefault {
         val global        = js.Dynamic.global.globalThis
         val previous      = global.selectDynamic("__golemScalaTestHost")
         val pending       = Promise[JsInvocationResult]()
-        var drops         = 0
         var cancellations = 0
-        val observer      = js.Dynamic.literal(
-          "get"    -> js.Any.fromFunction0(() => FutureInterop.toPromise(pending.future)),
-          "cancel" -> js.Any.fromFunction0(() => cancellations += 1)
-        )
-        js.Dynamic.global.Reflect
-          .set(observer, js.Dynamic.global.Symbol.selectDynamic("dispose"), js.Any.fromFunction0(() => drops += 1))
-        val rpc = js.Dynamic.literal("asyncInvokeAndAwait" -> js.Any.fromFunction5 {
-          (_: js.Any, _: js.Any, _: js.Any, _: js.Any, _: js.Any) => observer
+        val rpc           = js.Dynamic.literal("invokeAndAwait" -> js.Any.fromFunction5 {
+          (_: js.Any, _: js.Any, _: js.Any, _: js.Any, _: js.Any) =>
+            val native = global.selectDynamic("__golemImportAbort")
+            val signal = native.current
+            signal.addEventListener("abort", js.Any.fromFunction0(() => cancellations += 1))
+            native.invoke(js.Any.fromFunction0(() => FutureInterop.toPromise(pending.future)))
         })
         global.updateDynamic("__golemScalaTestHost")(
           js.Dynamic.literal(

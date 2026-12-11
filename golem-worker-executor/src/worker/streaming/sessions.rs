@@ -15,7 +15,8 @@
 use golem_common::model::InvocationId;
 use golem_common::model::caller::{Caller, Principal};
 use golem_common::model::durable_stream::{
-    SessionFailure, StreamInvocationId, StreamSessionAcceptance,
+    SessionFailure, StreamCancellationRequest, StreamEndpointSide, StreamInvocationId,
+    StreamSessionAcceptance, StreamTerminal, StreamTerminalAuthor,
 };
 use golem_common::serialization::DecodeError;
 
@@ -593,6 +594,34 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .with_rpc(self.rpc())
             .with_consumer_journal(self.durable_stream_consumer_journal())
             .with_auth_ctx(self.durable_stream_consumer_auth_ctx()?);
+            // Foreign stdin belongs to the caller's producer, so finishing this local session
+            // cannot close it. Persist its cancellation intent before marking the session done.
+            for binding in &prepared.stream_mappings {
+                if binding.role == SessionStreamRole::ToolStdin
+                    && matches!(binding.source, StreamRecordReference::Foreign(_))
+                {
+                    streams
+                        .cancel_stream(
+                            binding.transport_stream_id,
+                            StreamCancellationRequest {
+                                direction: SessionStreamRole::Input,
+                                side: StreamEndpointSide::Consumer,
+                                authored_by: StreamTerminalAuthor::Host,
+                                terminal: StreamTerminal::ConsumerCancelled {
+                                    details: result
+                                        .as_ref()
+                                        .err()
+                                        .map(|(_, details)| details.clone()),
+                                },
+                            },
+                            None,
+                        )
+                        .await
+                        .map_err(|error| {
+                            error.into_worker_executor_error(WorkerExecutorError::runtime)
+                        })?;
+                }
+            }
             match result {
                 Ok(()) => streams.complete_or_defer_for_forwarded_inputs().await,
                 Err((cause, details)) => streams.fail(cause, details).await,

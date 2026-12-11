@@ -28,7 +28,7 @@ package cdctx
 import (
 	"unsafe"
 
-	witAsync "go.bytecodealliance.org/pkg/wit/async"
+	witAsync "github.com/golemcloud/golem/sdks/go/golem/internal/witasync"
 )
 
 //go:wasmimport golem:durability/durability@1.6.0 exchange-custom-invocation-context

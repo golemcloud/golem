@@ -3,6 +3,8 @@ import {
   AgentStream,
   client,
   defineAgent,
+  InvocationId,
+  isRemoteCallError,
   method,
   processExitStatusSchema,
   Result,
@@ -317,6 +319,8 @@ const Caller = defineAgent({
       input: {},
       returns: MatrixCoreObservation,
     }),
+    accepted_matrix_start: method({ input: {}, returns: z.array(z.string()) }),
+    accepted_matrix_observe: method({ input: { ids: z.array(z.string()) }, returns: MatrixCoreObservation }),
     child_process_tool_observation: method({
       input: {},
       returns: z.string(),
@@ -597,6 +601,107 @@ Caller.implement({
           errorReason: payload.reason,
           errorRetryable: payload.retryable,
         };
+      }
+    },
+    async accepted_matrix_start() {
+      const artifact = MatrixCoreClient.newClient().artifact();
+      const request = {
+        source: 'matrix.sample',
+        dimensions: { width: 3, height: 5 },
+        labels: ['north', 'east', 'south'],
+      };
+      const success = await artifact.$triggerinspect(request, 7n);
+      try {
+        const rejected = await artifact.$scheduleinspect(
+          { seconds: 0n, nanoseconds: 0 },
+          {
+            source: 'reject.me',
+            dimensions: { width: 13, height: 5 },
+            labels: ['unused', 'error'],
+          },
+          2n,
+        );
+        try {
+          const future = await artifact.$scheduleinspect(
+            { seconds: 4102444800n, nanoseconds: 0 },
+            request,
+            7n,
+          );
+          try {
+            if (!(await future.cancel())) throw new Error('future invocation was not cancelled');
+            return [success, rejected, future].map((handle) => {
+              const text = handle.id.toString();
+              if (InvocationId.parse(text).toString() !== text)
+                throw new Error('invocation ID did not round trip');
+              return text;
+            });
+          } finally {
+            future[Symbol.dispose]();
+          }
+        } finally {
+          rejected[Symbol.dispose]();
+        }
+      } finally {
+        success[Symbol.dispose]();
+      }
+    },
+    async accepted_matrix_observe({ ids }) {
+      if (ids.length !== 3) throw new Error('expected three invocation IDs');
+      const artifact = MatrixCoreClient.newClient().artifact();
+      const handles = ids.map((text) => {
+        const id = InvocationId.parse(text);
+        if (id.toString() !== text) throw new Error('invocation ID did not round trip');
+        return artifact.$getinspectInvocation(id);
+      });
+      const [successHandle, rejected, cancelled] = handles;
+      try {
+        const success = await successHandle!.awaitResult();
+        const repeated = await successHandle!.awaitResult();
+        if (!Object.entries(success).every(([key, value]) => Reflect.get(repeated, key) === value))
+          throw new Error('completed success changed');
+        let observed: { field: string; reason: string; retryable: boolean } | undefined;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            await rejected!.awaitResult();
+            throw new Error('expected declared error');
+          } catch (error) {
+            const failure = error as {
+              tag?: string;
+              error?: {
+                tag?: string;
+                value?: { field: string; reason: string; retryable: boolean };
+              };
+            };
+            if (failure.tag !== 'tool' || failure.error?.tag !== 'Rejected' || !failure.error.value)
+              throw error;
+            const value = failure.error.value;
+            if (
+              observed &&
+              (observed.field !== value.field ||
+                observed.reason !== value.reason ||
+                observed.retryable !== value.retryable)
+            )
+              throw new Error('completed declared error changed');
+            observed = value;
+          }
+          try {
+            await cancelled!.awaitResult();
+            throw new Error('expected cancellation');
+          } catch (error) {
+            if (!isRemoteCallError(error) || error.cause.tag !== 'cancelled') throw error;
+          }
+        }
+        for (const handle of handles)
+          if (await handle.cancel()) throw new Error('terminal invocation was cancelled again');
+        if (!observed) throw new Error('missing declared error');
+        return {
+          ...success,
+          errorField: observed.field,
+          errorReason: observed.reason,
+          errorRetryable: observed.retryable,
+        };
+      } finally {
+        for (const handle of handles) handle[Symbol.dispose]();
       }
     },
     async dualOutputDeclaredError() {

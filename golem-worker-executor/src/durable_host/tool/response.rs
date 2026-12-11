@@ -89,7 +89,7 @@ pub(super) fn project_tool_rpc_error<Ctx: WorkerCtx>(
     }
 }
 
-pub(super) fn project_tool_response_value<Ctx: WorkerCtx>(
+pub(crate) fn project_tool_response_value<Ctx: WorkerCtx>(
     response: ToolInvokeResponse,
     ctx: &mut DurableWorkerCtx<Ctx>,
 ) -> Result<Option<TypedSchemaValue>, ToolRpcError> {
@@ -121,13 +121,6 @@ where
             stderr: None,
         })
     })
-}
-
-pub(super) fn project_tool_unit<Ctx: WorkerCtx>(
-    response: Result<(), SerializableToolRpcError>,
-    ctx: &mut DurableWorkerCtx<Ctx>,
-) -> Result<(), ToolRpcError> {
-    response.map_err(|error| project_tool_rpc_error(error, ctx))
 }
 
 pub(super) fn decode_tool_terminal(

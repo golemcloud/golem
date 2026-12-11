@@ -13,6 +13,8 @@ package golem.reflection
 import golem.host.js.JsComponentId
 import golem.runtime.tool.client.ToolRpcClient
 import golem.runtime.tool.host.ToolHostApi
+import golem.runtime.rpc.Invocation
+import golem.{Datetime, InvocationId}
 import golem.schema._
 import golem.schema.SchemaTypeBody._
 import golem.schema.SchemaValue._
@@ -489,21 +491,78 @@ final class ToolCommand private[reflection] (
   def triggerValue(
     value: SchemaValue,
     stdin: Option[ToolInputStream] = None
-  ): Either[ToolError[NamedToolError], Unit] = ToolReflectionFailures.attempt {
-    if (body.isEmpty)
-      Left(ToolError.InvalidInput("selected command is a namespace and cannot be invoked"))
-    else if (body.exists(callable => callable.stdout.exists(_.required) || callable.stderr.exists(_.required)))
-      Left(ToolError.InvalidInput("command requires caller-readable output"))
-    else if (body.exists(_.stdin.exists(_.required)) && stdin.isEmpty)
-      Left(ToolError.InvalidInput("command requires stdin"))
-    else
-      checkedInput(value).flatMap(input =>
-        ToolRpcClient.trigger(tool.lookupName, path, input, stdin).left.map(mapFailure)
-      )
+  ): Future[Either[ToolError[NamedToolError], Invocation[Either[ToolError[NamedToolError], Option[SchemaValue]]]]] = {
+    val input = ToolReflectionFailures.attempt {
+      if (body.isEmpty) Left(ToolError.InvalidInput("selected command is a namespace and cannot be invoked"))
+      else if (body.exists(_.stdin.exists(_.required)) && stdin.isEmpty)
+        Left(ToolError.InvalidInput("command requires stdin"))
+      else checkedInput(value)
+    }
+    input match {
+      case Left(error)   => Future.successful(Left(error))
+      case Right(record) =>
+        ToolRpcClient.trigger(tool.lookupName, path, record, stdin, error => Right(error)).map(_.map(valueHandle))
+    }
   }
 
-  def triggerJson(value: Json, stdin: Option[ToolInputStream] = None): Either[ToolError[NamedToolError], Unit] =
-    packJson(value).flatMap(triggerValue(_, stdin))
+  def scheduleValue(
+    at: Datetime,
+    value: SchemaValue
+  ): Future[Either[ToolError[NamedToolError], Invocation[Either[ToolError[NamedToolError], Option[SchemaValue]]]]] = {
+    val input = ToolReflectionFailures.attempt {
+      if (body.isEmpty) Left(ToolError.InvalidInput("selected command is a namespace and cannot be invoked"))
+      else if (body.exists(_.stdin.exists(_.required))) Left(ToolError.InvalidInput("scheduled command requires stdin"))
+      else checkedInput(value)
+    }
+    input match {
+      case Left(error)   => Future.successful(Left(error))
+      case Right(record) =>
+        ToolRpcClient.schedule(tool.lookupName, at, path, record, error => Right(error)).map(_.map(valueHandle))
+    }
+  }
+
+  def getInvocation(id: InvocationId): Invocation[Either[ToolError[NamedToolError], Option[SchemaValue]]] =
+    valueHandle(ToolRpcClient.get(id, error => Right(error)))
+
+  private def valueHandle(
+    handle: Invocation[Either[ToolError[NamedToolError], ToolInvokeResult]]
+  ): Invocation[Either[ToolError[NamedToolError], Option[SchemaValue]]] =
+    ToolRpcClient.mapAccepted(handle)(value => value.result.foreach(result => SchemaWire.releaseOwned(result.value))) {
+      case Left(ToolError.Tool(error)) =>
+        Left(mapFailure(ToolRpcFailure.RemoteToolError(ToolInvokeError.UnknownToolError(error.name, error.payload))))
+      case Left(error)  => Left(error)
+      case Right(value) => decodeResult(value)
+    }
+
+  private def jsonHandle(
+    handle: Invocation[Either[ToolError[NamedToolError], Option[SchemaValue]]]
+  ): Invocation[Either[ToolError[NamedToolError], Option[Json]]] =
+    ToolRpcClient.mapAccepted(handle)(value => value.foreach(SchemaWire.releaseOwned(_)))(_.flatMap {
+      case None        => Right(None)
+      case Some(value) =>
+        result.get.unpackJson(value).left.map(issue => ToolError.MalformedRemoteOutput(issue.message)).map(Some(_))
+    })
+
+  def triggerJson(
+    value: Json,
+    stdin: Option[ToolInputStream] = None
+  ): Future[Either[ToolError[NamedToolError], Invocation[Either[ToolError[NamedToolError], Option[Json]]]]] =
+    packJson(value) match {
+      case Left(error)   => Future.successful(Left(error))
+      case Right(packed) => triggerValue(packed, stdin).map(_.map(jsonHandle))
+    }
+
+  def scheduleJson(
+    at: Datetime,
+    value: Json
+  ): Future[Either[ToolError[NamedToolError], Invocation[Either[ToolError[NamedToolError], Option[Json]]]]] =
+    packJson(value) match {
+      case Left(error)   => Future.successful(Left(error))
+      case Right(packed) => scheduleValue(at, packed).map(_.map(jsonHandle))
+    }
+
+  def getJsonInvocation(id: InvocationId): Invocation[Either[ToolError[NamedToolError], Option[Json]]] =
+    jsonHandle(getInvocation(id))
 }
 
 final case class ReflectedToolInvocation(
@@ -585,8 +644,18 @@ final class DynamicToolClient(val toolName: String) {
     path: List[String],
     input: TypedSchemaValue,
     stdin: Option[ToolInputStream] = None
-  ): Either[ToolError[NamedToolError], Unit] =
-    ToolReflectionFailures.attempt(ToolRpcClient.trigger(toolName, path, input, stdin).left.map(mapFailure))
+  ): Future[Either[ToolError[NamedToolError], Invocation[Either[ToolError[NamedToolError], ToolInvokeResult]]]] =
+    ToolRpcClient.trigger(toolName, path, input, stdin, error => Right(error))
+
+  def schedule(
+    at: Datetime,
+    path: List[String],
+    input: TypedSchemaValue
+  ): Future[Either[ToolError[NamedToolError], Invocation[Either[ToolError[NamedToolError], ToolInvokeResult]]]] =
+    ToolRpcClient.schedule(toolName, at, path, input, error => Right(error))
+
+  def getInvocation(id: InvocationId): Invocation[Either[ToolError[NamedToolError], ToolInvokeResult]] =
+    ToolRpcClient.get(id, error => Right(error))
 }
 
 final case class DynamicToolInvocation(

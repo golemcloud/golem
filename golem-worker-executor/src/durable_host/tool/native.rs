@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::ToolAccess;
-use super::attachment::{AttachmentStreamProducer, AttachmentStreamRead};
+use super::streams::AttachmentStreamRelay;
 use super::{
     Arc, AttachmentController, ByteStreamFailure, DurabilityHost, DurableInputEndpoint,
     DurableStreamHandle, EntityBodyFinalization, EntityBodyOutcome, EntityCallMode,
@@ -31,12 +31,7 @@ use super::{
     native_output_handles, operation, reject_output, spawn_tool_execution,
     tool_rpc_for_current_owner, validate_native_tool_output,
 };
-use crate::durable_host::stream_bus::{LiveStreamPublishError, LiveStreamPublisher};
-use crate::durable_host::stream_transport::{
-    FrontendInterrupt, SourceLifecycle, accounted_relay_stream_pair,
-};
-use crate::worker::suspension::RuntimeSource;
-use golem_schema::schema::SchemaValue;
+use crate::durable_host::stream_transport::accounted_relay_stream_pair;
 
 /// Runs an accepted external tool invocation against the actual primary context. The caller
 /// retains the context and its reconstruction task owner and drives their lifecycle.
@@ -75,89 +70,6 @@ pub async fn invoke_external_tool_host<Ctx: WorkerCtx>(
     received
         .await
         .map_err(|_| anyhow!("native tool task ended without a result"))
-}
-
-struct NativeOutputRelay {
-    source: AttachmentStreamProducer,
-    publisher: LiveStreamPublisher<SchemaValue>,
-    lifecycle: Arc<SourceLifecycle>,
-    runtime_source: Option<RuntimeSource>,
-    runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync + 'static>,
-    interrupt: FrontendInterrupt,
-    finished: bool,
-}
-
-impl NativeOutputRelay {
-    async fn run(mut self) -> anyhow::Result<()> {
-        let mut activity = self
-            .runtime_source
-            .as_ref()
-            .map(RuntimeSource::external_activity);
-        let relay = async {
-            loop {
-                let read = std::future::poll_fn(|cx| self.source.poll_read(cx));
-                let item = match (&mut activity, &self.runtime_source) {
-                    (Some(activity), Some(source)) => activity.receive(source, read).await,
-                    _ => read.await,
-                }
-                .map_err(anyhow::Error::from)?;
-                if (self.runtime_teardown)() {
-                    return Ok(false);
-                }
-                let publication = match item {
-                    AttachmentStreamRead::Chunk { bytes, .. } => {
-                        let mut result = Ok(0);
-                        for byte in bytes {
-                            result = self.publisher.publish_item(SchemaValue::U8(byte)).await;
-                            if result.is_err() {
-                                break;
-                            }
-                        }
-                        result.map(|_| false)
-                    }
-                    AttachmentStreamRead::Failure { failure, .. } => {
-                        let terminal = AttachmentStreamProducer::failure_terminal(failure);
-                        self.publisher
-                            .publish_terminal(terminal.authored_by, terminal.terminal)
-                            .await
-                            .map(|_| true)
-                    }
-                    AttachmentStreamRead::Terminal {
-                        result: wasmtime::component::StreamResult::Cancelled,
-                        ..
-                    } => return Ok(false),
-                    AttachmentStreamRead::Terminal { .. } => {
-                        self.publisher.publish_end().await.map(|_| true)
-                    }
-                };
-                match publication {
-                    Ok(false) => {}
-                    Ok(true) | Err(LiveStreamPublishError::Closed) => return Ok(true),
-                    Err(error) => anyhow::bail!("failed to relay tool output: {error:?}"),
-                }
-            }
-        };
-        let completed = tokio::select! {
-            biased;
-            _ = self.lifecycle.cancelled() => false,
-            kind = &mut self.interrupt => return Err(kind.into()),
-            result = relay => result?,
-        };
-        if completed {
-            self.finished = true;
-            self.lifecycle.finish();
-        }
-        Ok(())
-    }
-}
-
-impl Drop for NativeOutputRelay {
-    fn drop(&mut self) {
-        // Store loss leaves output reconstruction to the attachment's durable history.
-        if !self.finished {
-            self.lifecycle.abort();
-        }
-    }
 }
 
 pub(super) async fn invoke_native_tool<Ctx: WorkerCtx>(
@@ -657,7 +569,7 @@ impl NativeToolTask {
                 let (publisher, endpoint) =
                     accounted_relay_stream_pair(capacity, runtime_source.clone())
                         .map_err(wasmtime::Error::msg)?;
-                let relay = NativeOutputRelay {
+                let relay = AttachmentStreamRelay {
                     source: consumer.into_stream_producer(),
                     publisher,
                     lifecycle: endpoint.lifecycle(),
@@ -772,7 +684,7 @@ impl NativeToolTask {
             StreamSession,
             DurableStreamHandle,
             LiveStreamEndpoint,
-            NativeOutputRelay,
+            AttachmentStreamRelay,
         )>| async move {
             if let Some((streams, handle, endpoint, relay)) = drain {
                 tokio::try_join!(relay.run(), async {
@@ -853,7 +765,73 @@ mod tests {
     use crate::durable_host::stream_bus::LiveStreamEventPayload;
     use crate::durable_host::tool::attachment::{AttachmentMemory, attachment_pair};
     use golem_common::model::durable_stream::{StreamError, StreamTerminal, StreamTerminalAuthor};
+    use golem_schema::schema::SchemaValue;
     use test_r::test;
+
+    #[test]
+    #[test_r::timeout("5s")]
+    async fn native_output_relay_cutoff_wakes_a_pending_attachment_read() {
+        let (producer, consumer, _) = attachment_pair(8, AttachmentMemory::inert());
+        producer.configure_live();
+        let (publisher, endpoint) = accounted_relay_stream_pair(1, None).unwrap();
+        let lifecycle = endpoint.lifecycle();
+        let _primary = endpoint.activate();
+        let relay = AttachmentStreamRelay {
+            source: consumer.into_stream_producer(),
+            publisher,
+            lifecycle: lifecycle.clone(),
+            runtime_source: None,
+            runtime_teardown: Arc::new(|| false),
+            interrupt: Box::pin(std::future::pending()),
+            finished: false,
+        };
+        let mut run = Box::pin(relay.run());
+        assert!(futures::poll!(&mut run).is_pending());
+        let task = tokio::spawn(run);
+        tokio::task::yield_now().await;
+        lifecycle.source_cancellation().cancel();
+        task.await.unwrap().unwrap();
+        assert!(producer.write(vec![29]).await.is_err());
+        assert!(!lifecycle.is_aborted());
+    }
+
+    #[test]
+    #[test_r::timeout("5s")]
+    async fn native_output_relay_replays_only_the_recorded_cutoff_prefix() {
+        let (producer, consumer, _) = attachment_pair(8, AttachmentMemory::inert());
+        producer.configure_live();
+        producer.write(vec![17, 255, 39, 61, 83]).await.unwrap();
+        let controller = producer.controller();
+        let (publisher, endpoint) = accounted_relay_stream_pair(8, None).unwrap();
+        let lifecycle = endpoint.lifecycle();
+        lifecycle.configure_native_acceptance(3, Some(3));
+        lifecycle.source_cancellation().cancel();
+        let mut primary = endpoint.activate();
+        AttachmentStreamRelay {
+            source: consumer.into_stream_producer(),
+            publisher,
+            lifecycle: lifecycle.clone(),
+            runtime_source: None,
+            runtime_teardown: Arc::new(|| false),
+            interrupt: Box::pin(std::future::pending()),
+            finished: false,
+        }
+        .run()
+        .await
+        .unwrap();
+        for (offset, byte) in [17, 255, 39].into_iter().enumerate() {
+            let event = primary.recv().await.unwrap();
+            assert_eq!(event.offset, offset as u64);
+            assert_eq!(
+                event.payload,
+                LiveStreamEventPayload::Item(SchemaValue::U8(byte))
+            );
+        }
+        assert!(futures::poll!(Box::pin(primary.recv())).is_pending());
+        assert_eq!(controller.metadata().charged_bytes, 0);
+        assert!(producer.write(vec![107]).await.is_err());
+        assert!(!lifecycle.is_aborted());
+    }
 
     #[test]
     #[test_r::timeout("5s")]
@@ -866,7 +844,7 @@ mod tests {
         let (publisher, endpoint) = accounted_relay_stream_pair(1, None).unwrap();
         let lifecycle = endpoint.lifecycle();
         let mut primary = endpoint.activate();
-        let relay = NativeOutputRelay {
+        let relay = AttachmentStreamRelay {
             source: consumer.into_stream_producer(),
             publisher,
             lifecycle: lifecycle.clone(),
@@ -921,7 +899,7 @@ mod tests {
         let (publisher, endpoint) = accounted_relay_stream_pair(1, None).unwrap();
         let lifecycle = endpoint.lifecycle();
         let mut primary = endpoint.activate();
-        let relay = NativeOutputRelay {
+        let relay = AttachmentStreamRelay {
             source: consumer.into_stream_producer(),
             publisher,
             lifecycle: lifecycle.clone(),

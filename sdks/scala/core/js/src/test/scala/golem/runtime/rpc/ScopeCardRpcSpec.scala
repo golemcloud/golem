@@ -48,7 +48,9 @@ object ScopeCardRpcSpec extends ZIOSpecDefault {
       val handle = js.Dynamic.literal(
         id = (() => invocationIdRecord): js.Function0[js.Any],
         status = (() => js.Promise.resolve[String]("pending")): js.Function0[js.Promise[String]],
-        await_ = (() => js.Promise.resolve[js.Any](js.undefined)): js.Function0[js.Promise[js.Any]],
+        await_ = (
+          () => js.Promise.resolve[js.Any](js.Dynamic.literal(tag = "agent", `val` = js.undefined))
+        ): js.Function0[js.Promise[js.Any]],
         cancel = (() => js.Promise.resolve[Boolean](false)): js.Function0[js.Promise[Boolean]]
       )
       js.Dynamic.global.globalThis.updateDynamic("__golemScalaTestHost")(
@@ -171,7 +173,10 @@ object ScopeCardRpcSpec extends ZIOSpecDefault {
     test("Invocation.get rebuilds a Unit handle from its ID without a remote call") {
       val recorder = new Recorder
       recorder.install()
-      val id         = golem.InvocationId(golem.AgentId(new java.util.UUID(5L, 6L)), new java.util.UUID(1L, 2L))
+      val id = golem.InvocationId(
+        golem.InvocationId.Owner.Agent(golem.AgentId(new java.util.UUID(5L, 6L))),
+        new java.util.UUID(1L, 2L)
+      )
       val invocation = Invocation.get[Unit](id)
       ZIO.fromFuture { implicit ec =>
         for {

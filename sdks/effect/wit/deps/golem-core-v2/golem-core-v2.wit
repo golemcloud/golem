@@ -717,4 +717,11 @@ interface types {
         resource-exhausted(string),
     }
 
+    /// The structured terminal of an accepted invocation. Tool results retain
+    /// their schema and declared failure payload, independently of attachments.
+    variant invocation-output {
+        agent(option<schema-value-tree>),
+        tool(result<option<typed-schema-value>, tool-rpc-error>),
+    }
+
 }

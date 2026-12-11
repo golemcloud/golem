@@ -989,5 +989,18 @@ declare module 'golem:core/types@2.0.0' {
     tag: 'resource-exhausted'
     val: string
   };
+  /**
+   * The structured terminal of an accepted invocation. Tool results retain
+   * their schema and declared failure payload, independently of attachments.
+   */
+  export type InvocationOutput =
+  {
+    tag: 'agent'
+    val: SchemaValueTree | undefined
+  } |
+  {
+    tag: 'tool'
+    val: Result<TypedSchemaValue | undefined, ToolRpcError>
+  };
   export type Result<T, E> = { tag: 'ok', val: T } | { tag: 'err', val: E };
 }

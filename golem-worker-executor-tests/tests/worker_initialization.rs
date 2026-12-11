@@ -45,8 +45,8 @@ use golem_worker_executor::services::agent_types::local_type_id;
 use golem_worker_executor::services::oplog::OplogOps;
 use golem_worker_executor::services::rpc::Rpc;
 use golem_worker_executor::services::{
-    HasActiveAgents, HasOplog, HasOplogService, HasRpc, HasShardService, HasWorkerService,
-    UsesAllDeps,
+    HasActiveAgents, HasEnvironmentStateService, HasOplog, HasOplogService, HasRpc,
+    HasShardService, HasWorkerService, UsesAllDeps,
 };
 use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
@@ -701,7 +701,10 @@ async fn grpc_ephemeral_streaming_preparation_validates_freshness_and_reuses_the
     );
     let rpc_target = rpc_resolved.owned_agent_id.agent_id;
     let metadata = seed.get_initial_worker_metadata();
-    let remote = worker_service.remote_rpc(seed.all().shard_service());
+    let remote = worker_service.remote_rpc(
+        seed.all().shard_service(),
+        seed.all().environment_state_service(),
+    );
     remote
         .create_demand(
             rpc_resolved,

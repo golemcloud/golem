@@ -21,7 +21,7 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem/internal/secretref"
 	wire "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_durable_streams"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // withAuth lends the secret's handle to create while it runs; the host keeps

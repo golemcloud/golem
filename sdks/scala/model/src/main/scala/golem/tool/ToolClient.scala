@@ -162,7 +162,7 @@ object ToolClientRuntime {
         case Left(failure) => Left(mapInfallibleFailure(failure))
       }
 
-  private def mapRpcFailure[E](
+  private[golem] def mapRpcFailure[E](
     failure: ToolRpcFailure,
     decodeError: NamedToolError => Either[String, E]
   ): ToolError[E] =

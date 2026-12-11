@@ -101,6 +101,33 @@ async fn gol40_rust_sdk_proxy_reflection_and_terminal_rows_use_real_components(
         caller: callers::user_with_claims(USER_ISSUER, USER_SUBJECT, "{}"),
     };
 
+    let unit_id: String = fixture
+        .executor
+        .invoke_and_await_agent_as_caller(
+            &fixture.caller,
+            &agent.agent_id,
+            agent.caller.clone(),
+            "start_unit_trigger",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    for reconstruct in [false, true] {
+        if reconstruct {
+            fixture.executor.simulated_crash(&agent.worker_id).await?;
+        }
+        fixture
+            .executor
+            .invoke_and_await_agent_as_caller(
+                &fixture.caller,
+                &agent.agent_id,
+                agent.caller.clone(),
+                "observe_unit_trigger",
+                data_value!(unit_id.clone()),
+            )
+            .await?;
+    }
+
     assert_generated_proxy_parity(&agent).await?;
     assert_reflected_generated_parity(&agent).await?;
     assert_terminal_rows(&agent).await?;
@@ -139,8 +166,15 @@ async fn gol40_rust_sdk_proxy_reflection_and_terminal_rows_use_real_components(
         "gol40_rust_sdk_exception",
         data_value!(),
     );
-    // The caller observes the clean output bytes before the provider traps.
+    // The native import starts before any result or output is observed, and the caller
+    // observes the clean output bytes before the provider traps.
     let exception_gate = async {
+        let unobserved_caller = caller_checkpoints.reach("native-unobserved-caller").await?;
+        let started_provider = provider_checkpoints
+            .reach("native-started-before-observation")
+            .await?;
+        started_provider.release()?;
+        unobserved_caller.release()?;
         let provider_arrival = provider_checkpoints
             .reach("provider-clean-stdout-before-trap")
             .await?;
@@ -262,10 +296,7 @@ async fn assert_terminal_rows(agent: &ConformanceAgent<'_>) -> anyhow::Result<()
     assert_eq!(terminals.failed_bytes, b"marker:");
     assert_eq!(terminals.failed_terminal, "stream producer failed");
     assert!(terminals.failed_result);
-    assert_eq!(
-        terminals.cancellation_result,
-        "Err(ToolRpcError::Cancelled)"
-    );
+    assert_eq!(terminals.cancellation_result, "Err(Rpc(Cancelled))");
     assert!(terminals.cancellation_closed_stdin);
     assert_eq!(terminals.abandoned_writer_bytes, b"marker:");
     assert!(terminals.abandoned_writer_result);

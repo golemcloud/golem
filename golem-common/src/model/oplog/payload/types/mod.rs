@@ -1230,6 +1230,21 @@ pub struct SerializableToolStructuredResult {
     pub result: Option<SerializableToolResultValue>,
 }
 
+/// A handle observes the structured terminal without owning the invocation's attachments.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableInvocationOutput {
+    Agent(SchemaValue),
+    Tool(Result<SerializableToolInvocationResult, SerializableToolRpcError>),
+}
+
 #[derive(
     Debug,
     Clone,

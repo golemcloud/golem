@@ -8,6 +8,8 @@ import {
   "golemcloud/golem_sdk/interface/golem/tool/common",
   "golemcloud/golem_sdk/interface/golem/tool/host",
   "golemcloud/golem_sdk/interface/golem/tool/streams",
+  "golemcloud/golem_sdk/interface/wasi/clocks/system-clock",
+  "golemcloud/golem_sdk/rpc",
   "golemcloud/golem_sdk/schema",
   "golemcloud/golem_sdk/schema_model",
   "golemcloud/golem_sdk/tool-core",
@@ -24,6 +26,8 @@ pub fn[T : @schema.IntoSchema + @schema.FromSchema] decode_canonical_field(Array
 pub fn decode_canonical_input(@tool-core.ToolDef, Int32, @types.TypedSchemaValue, String) -> Array[@tool-core.CanonicalInputValue] raise @types.ToolError
 
 pub fn decode_invocation_input(@types.TypedSchemaValue, Int32, String) -> Array[@schema_model.SchemaValue] raise @types.ToolError
+
+pub fn[T, E] decode_invocation_output(@types.InvocationOutput, (String, @types.TypedSchemaValue) -> Result[E, String]?, (@common.InvocationResult) -> Result[T, ToolError[E]]) -> Result[T, ToolError[E]]
 
 pub fn[E : @tool-core.ToolErrorSchema] decode_named_tool_error(String, @schema_model.TypedSchemaValue) -> Result[E, String]?
 
@@ -60,6 +64,8 @@ pub fn[E] expect_stdout(@async-core.Stream[Byte]?) -> Result[@async-core.Stream[
 pub fn[E] expect_value(@schema_model.TypedSchemaValue?) -> Result[@schema_model.TypedSchemaValue, ToolError[E]]
 
 pub fn forward_canonical_input(Array[@tool-core.CanonicalInputValue], @tool-core.ToolDef, Int32) -> @types.TypedSchemaValue raise @types.ToolError
+
+pub fn[T, E] get_invocation(@rpc.InvocationId, (String, @types.TypedSchemaValue) -> Result[E, String]?, (@common.InvocationResult) -> Result[T, ToolError[E]]) -> @rpc.Invocation[Result[T, ToolError[E]]]
 
 pub fn get_registered_tool(String) -> Result[@common.Tool, @types.ToolError]
 
@@ -230,6 +236,7 @@ pub fn RpcError::to_repr(Self) -> @debug.Repr
 
 pub(all) struct ToolClient {
   rpc : @host.ToolRpc
+  // private fields
 }
 pub fn ToolClient::drop(Self) -> Unit
 pub fn ToolClient::for_definition(String, @common.Tool) -> Self
@@ -240,8 +247,11 @@ pub async fn[E : @schema.FromSchema] ToolClient::invoke_and_await_payload_error(
 pub async fn[E : @tool-core.ToolErrorSchema] ToolClient::invoke_and_await_tool_error(Self, Array[String], @schema_model.TypedSchemaValue, @async-core.Stream[Byte]?) -> Result[@tool-core.InvocationResult, ToolError[E]]
 pub async fn[E] ToolClient::invoke_and_await_wire(Self, Array[String], @types.TypedSchemaValue, @async-core.Stream[Byte]?, (String, @types.TypedSchemaValue) -> Result[E, String]?) -> Result[@common.InvocationResult, ToolError[E]]
 pub fn ToolClient::new(String) -> Self
-pub fn[E] ToolClient::start(Self, Array[String], @types.TypedSchemaValue, @async-core.Stream[Byte]?, Bool, Bool, (String, @types.TypedSchemaValue) -> Result[E, String]?) -> Result[ToolInvocation[E], ToolError[E]]
-pub fn[E] ToolClient::trigger(Self, Array[String], @schema_model.TypedSchemaValue, @async-core.Stream[Byte]?, (String, @schema_model.TypedSchemaValue) -> Result[E, String]?) -> Result[Unit, ToolError[E]]
+pub async fn[E] ToolClient::schedule(Self, @system-clock.Instant, Array[String], @schema_model.TypedSchemaValue, (String, @schema_model.TypedSchemaValue) -> Result[E, String]?) -> Result[@rpc.Invocation[Result[@tool-core.InvocationResult, ToolError[E]]], ToolError[E]]
+pub async fn[T, E] ToolClient::schedule_wire(Self, @system-clock.Instant, Array[String], @types.TypedSchemaValue, (String, @types.TypedSchemaValue) -> Result[E, String]?, (@common.InvocationResult) -> Result[T, ToolError[E]]) -> Result[@rpc.Invocation[Result[T, ToolError[E]]], ToolError[E]]
+pub async fn[E] ToolClient::start(Self, Array[String], @types.TypedSchemaValue, @async-core.Stream[Byte]?, Bool, Bool, (String, @types.TypedSchemaValue) -> Result[E, String]?) -> Result[ToolInvocation[E], ToolError[E]]
+pub async fn[E] ToolClient::trigger(Self, Array[String], @schema_model.TypedSchemaValue, @async-core.Stream[Byte]?, (String, @schema_model.TypedSchemaValue) -> Result[E, String]?) -> Result[@rpc.Invocation[Result[@tool-core.InvocationResult, ToolError[E]]], ToolError[E]]
+pub async fn[T, E] ToolClient::trigger_wire(Self, Array[String], @types.TypedSchemaValue, @async-core.Stream[Byte]?, (String, @types.TypedSchemaValue) -> Result[E, String]?, (@common.InvocationResult) -> Result[T, ToolError[E]]) -> Result[@rpc.Invocation[Result[T, ToolError[E]]], ToolError[E]]
 pub fn[E] ToolClient::try_new(String) -> Result[Self, ToolError[E]]
 
 pub(all) enum ToolError[E] {

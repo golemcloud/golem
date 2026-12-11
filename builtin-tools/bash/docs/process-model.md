@@ -42,11 +42,12 @@ onto upstream `737dd57e`) and Golem at `builtin-bash-tool`.
   compute loop in a sibling stage is still running.
 - Golem runs a tool body as one export in a transient Store and destroys the Store when the export
   returns (`golem-worker-executor/src/worker/instance.rs`, `invoke_scoped`). No shell task can
-  outlive `run`. Admitted sibling tool calls, including fire-and-forget ones, settle before the
-  parent operation completes.
-- A sibling tool call is cancelled only by `future-invoke-result.cancel()`
-  (`golem:tool/host`); dropping the handle detaches observation and does not cancel accepted work.
-  `cancel` is effective for live and incomplete-replay calls and a no-op for completed replays.
+  outlive `run`. Admitted nested sibling tool calls settle before the parent operation completes.
+  Independently accepted top-level invocations are not children of that operation.
+- A nested sibling tool call uses native async `tool-rpc.invoke-and-await`
+  (`golem:tool/host`). Dropping its pending call cancels the nested operation. Independent
+  top-level work uses `trigger` or `schedule` instead: dropping its accepted invocation handle
+  detaches observation without cancelling the work.
 - Finite uutils run through `run_uu`, which swaps process-global cwd and stdio synchronously and
   never across an await. Concurrent jobs are therefore safe, but such a utility cannot be preempted
   or killed mid-call and buffers its whole input first.
@@ -228,11 +229,13 @@ survive the transient Store.
 
 ### Bash tool: cancellable sibling tool calls
 
-`component/src/transport.rs` switches from `tool-rpc.invoke-and-await` to
-`tool-rpc.async-invoke-and-await`, keeping the `future-invoke-result` handle.
+`component/src/transport.rs` awaits native async `tool-rpc.invoke-and-await` in the
+bound-tool command's own future. It joins this wait with the stdin pump and both output drains,
+so attachment backpressure cannot prevent the call from completing.
 
-- A guard owned by the bound-tool command calls `cancel()` if the owning process is terminated by a
-  signal (a `kill`, or the end-of-run HUP/KILL) before `get()` returns.
+- Terminating the owning process by a signal (a `kill`, or the end-of-run HUP/KILL) drops the
+  pending native async call. Native cancellation cancels the nested operation; no public future
+  resource or explicit cancellation guard is needed.
 - Reader closure keeps its existing contract and never cancels accepted work. A bound tool writes
   its output only after the call completes, so a broken pipe cannot terminate a process while its
   call is pending.
@@ -242,12 +245,12 @@ survive the transient Store.
 sequenceDiagram
   participant K as kill 1043
   participant P as job process 1043
-  participant G as cancel guard
+  participant G as native async call
   participant T as sibling tool
   K->>P: mark TERM pending, wake
   P->>P: next poll: default action, terminate 143
   P->>G: future dropped
-  G->>T: future-invoke-result.cancel()
+  G->>T: native cancellation of nested operation
   T-->>G: operation settles as cancelled
 ```
 

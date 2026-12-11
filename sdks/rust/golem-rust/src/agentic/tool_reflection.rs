@@ -15,7 +15,7 @@
 //! Tool discovery and calls driven by a caller-visible metadata snapshot.
 
 use super::InputStream;
-use super::reflection::{GolemReflectError, SchemaRef};
+use super::reflection::{GolemReflectError, Invocation, OwnedInvocationId, SchemaRef};
 use super::tool_client::{self, InvocationResult, ToolError, ToolInvocation};
 use crate::golem_agentic::golem::tool::host::{self, ToolRpc};
 use crate::schema::tool::canonical::CanonicalSurfaceRef;
@@ -58,6 +58,8 @@ pub struct ReflectedToolCustomError {
     pub name: String,
     pub payload: TypedSchemaValue,
 }
+
+pub type ReflectedToolInvocation<T> = Invocation<Result<T, ToolError<ReflectedToolCustomError>>>;
 
 impl Display for ReflectedToolCustomError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -654,7 +656,7 @@ impl ToolCommand {
         })?;
         let command = self.clone();
         tool_client::start_tool_invocation(
-            &rpc,
+            &Rc::new(rpc),
             &self.path,
             &input,
             stdin,
@@ -666,53 +668,78 @@ impl ToolCommand {
         .await
         .map_err(ToolReflectionError::Tool)
     }
-    pub fn trigger_value(
+    pub async fn trigger_value(
         &self,
         value: SchemaValue,
         stdin: Option<InputStream>,
-    ) -> Result<(), ToolReflectionError> {
-        if self
-            .body()
-            .stdout
-            .as_ref()
-            .is_some_and(|spec| spec.required)
-        {
-            return Err(ToolReflectionError::InvalidInput(
-                GolemReflectError::InvalidInput(
-                    "command requires caller-readable stdout".to_string(),
-                ),
-            ));
-        }
-        if self
-            .body()
-            .stderr
-            .as_ref()
-            .is_some_and(|spec| spec.required)
-        {
-            return Err(ToolReflectionError::InvalidInput(
-                GolemReflectError::InvalidInput(
-                    "command requires caller-readable stderr".to_string(),
-                ),
-            ));
-        }
+    ) -> Result<ReflectedToolInvocation<Option<SchemaValue>>, ToolReflectionError> {
         if self.body().stdin.as_ref().is_some_and(|spec| spec.required) && stdin.is_none() {
             return Err(ToolReflectionError::InvalidInput(
                 GolemReflectError::InvalidInput("command requires stdin".to_string()),
             ));
         }
         let input = self.checked_input(value)?;
-        let encoded = crate::encode_typed_schema_value(&input).map_err(|error| {
-            ToolReflectionError::InvalidInput(GolemReflectError::SchemaEncode(error.to_string()))
-        })?;
         let rpc = ToolRpc::create(self.tool.lookup_name()).map_err(|error| {
             ToolReflectionError::Tool(tool_client::map_rpc_error(error, &|_, _| {
                 Ok::<Option<ReflectedToolCustomError>, String>(None)
             }))
         })?;
-        rpc.invoke(&self.path, encoded, stdin.map(tool_client::pump_tool_stdin))
-            .map_err(|error| {
-                ToolReflectionError::Tool(tool_client::map_rpc_error(error, &self.error_decoder()))
-            })
+        let command = self.clone();
+        tool_client::accept_tool_invocation(
+            &rpc,
+            None,
+            &self.path,
+            &input,
+            stdin,
+            move |result| command.decode_result(result),
+            self.error_decoder(),
+        )
+        .await
+        .map_err(ToolReflectionError::Tool)
+    }
+
+    pub async fn schedule_value(
+        &self,
+        at: crate::ScheduledTime,
+        value: SchemaValue,
+    ) -> Result<ReflectedToolInvocation<Option<SchemaValue>>, ToolReflectionError> {
+        if self.body().stdin.as_ref().is_some_and(|spec| spec.required) {
+            return Err(ToolReflectionError::InvalidInput(
+                GolemReflectError::InvalidInput(
+                    "scheduled commands cannot require stdin".to_string(),
+                ),
+            ));
+        }
+        let input = self.checked_input(value)?;
+        let rpc = ToolRpc::create(self.tool.lookup_name()).map_err(|error| {
+            ToolReflectionError::Tool(tool_client::map_rpc_error(error, &self.error_decoder()))
+        })?;
+        let command = self.clone();
+        tool_client::accept_tool_invocation(
+            &rpc,
+            Some(at),
+            &self.path,
+            &input,
+            None,
+            move |result| command.decode_result(result),
+            self.error_decoder(),
+        )
+        .await
+        .map_err(ToolReflectionError::Tool)
+    }
+
+    pub fn invocation(
+        &self,
+        id: &OwnedInvocationId,
+    ) -> ReflectedToolInvocation<Option<SchemaValue>> {
+        let command = self.clone();
+        Invocation::tool_from_id(
+            id,
+            tool_client::model_tool_decoder(
+                move |result| command.decode_result(result),
+                self.error_decoder(),
+            ),
+        )
     }
     fn decode_result(
         &self,
@@ -1028,7 +1055,7 @@ pub struct TypedToolCommand<I, O> {
 impl<I, O> TypedToolCommand<I, O>
 where
     I: crate::IntoSchema,
-    O: crate::FromSchema,
+    O: crate::FromSchema + 'static,
 {
     pub async fn invoke(&self, input: &I) -> Result<O, ToolReflectionError> {
         let value = input.to_value();
@@ -1048,10 +1075,70 @@ where
         )
         .await
         .map_err(ToolReflectionError::Tool)?;
-        let value = decode_caller_owned_result(&self.definition, result)?;
+        let value = decode_caller_owned_result(&self.definition, result)
+            .map_err(ToolReflectionError::Tool)?;
         O::from_value(&value).map_err(|error| {
             ToolReflectionError::Tool(ToolError::MalformedRemoteOutput(error.to_string()))
         })
+    }
+
+    pub async fn trigger(
+        &self,
+        input: &I,
+    ) -> Result<ReflectedToolInvocation<O>, ToolReflectionError> {
+        self.accept(None, input).await
+    }
+
+    pub async fn schedule(
+        &self,
+        at: crate::ScheduledTime,
+        input: &I,
+    ) -> Result<ReflectedToolInvocation<O>, ToolReflectionError> {
+        self.accept(Some(at), input).await
+    }
+
+    async fn accept(
+        &self,
+        at: Option<crate::ScheduledTime>,
+        input: &I,
+    ) -> Result<ReflectedToolInvocation<O>, ToolReflectionError> {
+        let value = input.to_value();
+        self.definition
+            .input
+            .validate_value(&value)
+            .map_err(ToolReflectionError::InvalidInput)?;
+        let input = TypedSchemaValue::new(self.definition.input.graph().clone(), value);
+        tool_client::accept_tool_invocation(
+            &self.rpc,
+            at,
+            &self.definition.path,
+            &input,
+            None,
+            self.decoder(),
+            |name, payload| Ok(Some(ReflectedToolCustomError { name, payload })),
+        )
+        .await
+        .map_err(ToolReflectionError::Tool)
+    }
+
+    pub fn invocation(&self, id: &OwnedInvocationId) -> ReflectedToolInvocation<O> {
+        Invocation::tool_from_id(
+            id,
+            tool_client::model_tool_decoder(self.decoder(), |name, payload| {
+                Ok(Some(ReflectedToolCustomError { name, payload }))
+            }),
+        )
+    }
+
+    fn decoder(
+        &self,
+    ) -> impl Fn(InvocationResult) -> Result<O, ToolError<ReflectedToolCustomError>> + 'static {
+        let definition = self.definition.clone();
+        move |result| {
+            let value = decode_caller_owned_result(&definition, result)?;
+            O::from_value(&value)
+                .map_err(|error| ToolError::MalformedRemoteOutput(error.to_string()))
+        }
     }
 }
 
@@ -1087,17 +1174,64 @@ impl<I: crate::IntoSchema> TypedUnitToolCommand<I> {
         }
         Ok(())
     }
+
+    pub async fn trigger(
+        &self,
+        input: &I,
+    ) -> Result<ReflectedToolInvocation<()>, ToolReflectionError> {
+        self.accept(None, input).await
+    }
+
+    pub async fn schedule(
+        &self,
+        at: crate::ScheduledTime,
+        input: &I,
+    ) -> Result<ReflectedToolInvocation<()>, ToolReflectionError> {
+        self.accept(Some(at), input).await
+    }
+
+    async fn accept(
+        &self,
+        at: Option<crate::ScheduledTime>,
+        input: &I,
+    ) -> Result<ReflectedToolInvocation<()>, ToolReflectionError> {
+        let value = input.to_value();
+        self.definition
+            .input
+            .validate_value(&value)
+            .map_err(ToolReflectionError::InvalidInput)?;
+        let input = TypedSchemaValue::new(self.definition.input.graph().clone(), value);
+        tool_client::accept_tool_invocation(
+            &self.rpc,
+            at,
+            &self.definition.path,
+            &input,
+            None,
+            |result| tool_client::expect_no_value(result.result),
+            |name, payload| Ok(Some(ReflectedToolCustomError { name, payload })),
+        )
+        .await
+        .map_err(ToolReflectionError::Tool)
+    }
+
+    pub fn invocation(&self, id: &OwnedInvocationId) -> ReflectedToolInvocation<()> {
+        Invocation::tool_from_id(
+            id,
+            tool_client::model_tool_decoder(
+                |result| tool_client::expect_no_value(result.result),
+                |name, payload| Ok(Some(ReflectedToolCustomError { name, payload })),
+            ),
+        )
+    }
 }
 
 fn decode_caller_owned_result(
     definition: &ToolClientCommandDefinition,
     result: InvocationResult,
-) -> Result<SchemaValue, ToolReflectionError> {
+) -> Result<SchemaValue, ToolError<ReflectedToolCustomError>> {
     let expected = definition.output.as_ref().expect("value command");
     let value = result.result.ok_or_else(|| {
-        ToolReflectionError::Tool(ToolError::MalformedRemoteOutput(
-            "tool returned unit instead of a value".to_string(),
-        ))
+        ToolError::MalformedRemoteOutput("tool returned unit instead of a value".to_string())
     })?;
     if !is_equivalent_cross_graph(
         value.graph(),
@@ -1105,13 +1239,13 @@ fn decode_caller_owned_result(
         expected.graph(),
         expected.root(),
     ) {
-        return Err(ToolReflectionError::Tool(ToolError::MalformedRemoteOutput(
+        return Err(ToolError::MalformedRemoteOutput(
             "tool result schema does not match the caller-owned definition".to_string(),
-        )));
+        ));
     }
-    expected.validate_value(value.value()).map_err(|error| {
-        ToolReflectionError::Tool(ToolError::MalformedRemoteOutput(error.to_string()))
-    })?;
+    expected
+        .validate_value(value.value())
+        .map_err(|error| ToolError::MalformedRemoteOutput(error.to_string()))?;
     Ok(value.into_parts().1)
 }
 
@@ -1171,7 +1305,7 @@ impl DynamicToolClient {
             })
         })?;
         tool_client::start_tool_invocation(
-            &rpc,
+            &Rc::new(rpc),
             path,
             input,
             stdin,
@@ -1183,28 +1317,55 @@ impl DynamicToolClient {
         .await
     }
 
-    pub fn trigger(
+    pub async fn trigger(
         &self,
         path: &[String],
         input: &TypedSchemaValue,
         stdin: Option<InputStream>,
-    ) -> Result<(), ToolError<ReflectedToolCustomError>> {
-        let encoded = crate::encode_typed_schema_value(input).map_err(|error| {
-            ToolError::Rpc(tool_client::RpcError::Protocol(format!(
-                "failed to encode tool input: {error}"
-            )))
-        })?;
+    ) -> Result<ReflectedToolInvocation<InvocationResult>, ToolError<ReflectedToolCustomError>>
+    {
         let rpc = ToolRpc::create(&self.name).map_err(|error| {
             tool_client::map_rpc_error(error, &|_, _| {
                 Ok::<Option<ReflectedToolCustomError>, String>(None)
             })
         })?;
-        rpc.invoke(path, encoded, stdin.map(tool_client::pump_tool_stdin))
-            .map_err(|error| {
-                tool_client::map_rpc_error(error, &|name, payload| {
-                    Ok(Some(ReflectedToolCustomError { name, payload }))
-                })
+        tool_client::accept_tool_invocation(&rpc, None, path, input, stdin, Ok, |name, payload| {
+            Ok(Some(ReflectedToolCustomError { name, payload }))
+        })
+        .await
+    }
+
+    pub async fn schedule(
+        &self,
+        at: crate::ScheduledTime,
+        path: &[String],
+        input: &TypedSchemaValue,
+    ) -> Result<ReflectedToolInvocation<InvocationResult>, ToolError<ReflectedToolCustomError>>
+    {
+        let rpc = ToolRpc::create(&self.name).map_err(|error| {
+            tool_client::map_rpc_error(error, &|_, _| {
+                Ok::<Option<ReflectedToolCustomError>, String>(None)
             })
+        })?;
+        tool_client::accept_tool_invocation(
+            &rpc,
+            Some(at),
+            path,
+            input,
+            None,
+            Ok,
+            |name, payload| Ok(Some(ReflectedToolCustomError { name, payload })),
+        )
+        .await
+    }
+
+    pub fn invocation(&self, id: &OwnedInvocationId) -> ReflectedToolInvocation<InvocationResult> {
+        Invocation::tool_from_id(
+            id,
+            tool_client::model_tool_decoder(Ok, |name, payload| {
+                Ok(Some(ReflectedToolCustomError { name, payload }))
+            }),
+        )
     }
 }
 
@@ -1319,7 +1480,7 @@ mod tests {
     }
 
     #[test]
-    async fn scalar_and_trigger_calls_reject_each_required_output_before_rpc() {
+    async fn scalar_calls_reject_each_required_output_before_rpc() {
         for (stdout, stderr, expected) in [
             (true, false, "command requires caller-readable stdout"),
             (false, true, "command requires caller-readable stderr"),
@@ -1337,10 +1498,6 @@ mod tests {
                     .await
                     .unwrap_err()
                     .to_string(),
-                format!("invalid tool input: invalid input: {expected}")
-            );
-            assert_eq!(
-                command.trigger_value(input, None).unwrap_err().to_string(),
                 format!("invalid tool input: invalid input: {expected}")
             );
             assert_eq!(

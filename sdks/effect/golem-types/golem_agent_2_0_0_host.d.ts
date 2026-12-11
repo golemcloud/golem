@@ -118,11 +118,12 @@ declare module 'golem:agent/host@2.0.0' {
     status(): Promise<InvocationStatus>;
     /**
      * Awaits the result of the invocation, without starting, resuming or resubmitting it.
-     * The result is `none` for a `unit` output and `some(value)` for a `single` output.
+     * An agent result is `none` for a `unit` output and `some(value)` for a `single`
+     * output. A tool result retains its schema and any declared error payload.
      * Fails with `cancelled` when the invocation was cancelled before it started.
      * @throws RpcError
      */
-    await_(): Promise<SchemaValueTree | undefined>;
+    await_(): Promise<InvocationOutput>;
     /**
      * Withdraws the invocation if it has not started yet, and returns `true`.
      * Returns `false` when the invocation already finished or was already cancelled,
@@ -139,6 +140,7 @@ declare module 'golem:agent/host@2.0.0' {
   export type SchemaValueTree = golemCore200Types.SchemaValueTree;
   export type PermissionCard = golemCore200Types.PermissionCard;
   export type InvocationId = golemCore200Types.InvocationId;
+  export type InvocationOutput = golemCore200Types.InvocationOutput;
   export type Datetime = wasiClocks030SystemClock.Instant;
   export type AgentError = golemAgent200Common.AgentError;
   export type AgentType = golemAgent200Common.AgentType;

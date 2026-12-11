@@ -46,7 +46,11 @@ impl DropPolicy for LeaveIncompleteOnDrop {
         sink
     }
 
-    fn unfinished_drop(call: DroppedCall, _sink: Option<&UnboundedSender<DropEvent>>) {
+    fn unfinished_drop(call: DroppedCall, sink: Option<&UnboundedSender<DropEvent>>) {
+        if call.entity_admission {
+            Cancellable::unfinished_drop(call, sink);
+            return;
+        }
         tracing::debug!(
             start_idx = %call.start_idx(),
             "durable call dropped unfinished; leaving committed Start incomplete for replay"

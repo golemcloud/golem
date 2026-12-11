@@ -12,6 +12,7 @@ use super::support::{
 use super::*;
 use golem_common::model::component::ComponentDto;
 use golem_common::schema::tool::Tool;
+use golem_worker_executor_test_utils::Teardown;
 use test_r::{test, timeout};
 
 /// The OIDC issuer of the users that call the matrix agents.
@@ -263,6 +264,49 @@ async fn run_matrix_pair(
         &owner_agent_id,
     );
 
+    if matches!(caller.language, "typescript" | "scala" | "effect" | "go") {
+        let ids: Vec<String> = executor
+            .invoke_and_await_agent_as_caller(
+                caller_component,
+                &agent_id,
+                matrix_user("matrix-caller-a"),
+                "accepted_matrix_start",
+                data_value!(),
+            )
+            .await?
+            .into_typed()?;
+        assert_eq!(ids.len(), 3);
+        for id in &ids {
+            let id: golem_common::model::OwnedInvocationId = id.parse().unwrap();
+            assert_eq!(id.agent_id(), Some(&calling_agent.agent_id));
+        }
+        for reconstruct in [false, true] {
+            if reconstruct {
+                executor.simulated_crash(&calling_agent).await?;
+            }
+            let accepted: MatrixObservation = executor
+                .invoke_and_await_agent_as_caller(
+                    caller_component,
+                    &agent_id,
+                    matrix_user("matrix-caller-a"),
+                    "accepted_matrix_observe",
+                    data_value!(ids.clone()),
+                )
+                .await?
+                .into_typed()?;
+            assert_matrix_observation(
+                &accepted,
+                caller.language,
+                provider.language,
+                &format!(
+                    "{}|{calling_agent_text}",
+                    callers::user_text(MATRIX_OIDC_ISSUER, "matrix-caller-a")
+                ),
+                &owner_agent_id,
+            );
+        }
+    }
+
     if rotate_user {
         let second_observation: MatrixObservation = executor
             .invoke_and_await_agent_as_caller(
@@ -340,5 +384,129 @@ async fn go_caller_closes_the_stdin_a_tool_does_not_read(
         released,
         "the caller's stdin pipe stayed open after the tool returned without reading it"
     );
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn go_native_tool_calls_preserve_cancellation_streams_and_accepted_handles(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_go_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    fixture
+        .environment_state
+        .set_agent_secret(environment_string_secret(
+            fixture.context.default_environment_id,
+            "secret",
+            "native-lifecycle-secret",
+        ));
+    fixture.deploy(fixture.provider_deployment_bound_to("GoToolNativeLifecycleCaller"));
+    let agent_id = agent_key!("GoToolNativeLifecycleCaller", "native-lifecycle");
+    for after_start in [false, true] {
+        let observation: String = fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.caller,
+                &agent_id,
+                "native_cancel_stream",
+                data_value!(after_start),
+            )
+            .await?
+            .into_typed()?;
+        assert_eq!(observation, "cancelled:control");
+    }
+    let owned: String = fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.caller,
+            &agent_id,
+            "native_cancel_owned",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    assert!(matches!(
+        owned.as_str(),
+        "cancelled:control" | "completed:control"
+    ));
+    for fail in [false, true] {
+        let observation: String = fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.caller,
+                &agent_id,
+                "native_detach_owned",
+                data_value!(fail),
+            )
+            .await?
+            .into_typed()?;
+        assert_eq!(observation, "detached:control");
+    }
+    let streams: String = fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.caller,
+            &agent_id,
+            "native_concurrent_streams",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(streams, "cancelled|marker:sibling|control");
+    let accepted: Vec<String> = fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.caller,
+            &agent_id,
+            "native_accepted_handles",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(accepted.len(), 4);
+    let owner = crate::agent::keyed_agent_id(fixture.caller.environment_id, &agent_id);
+    for id in &accepted {
+        let id: golem_common::model::OwnedInvocationId = id.parse().unwrap();
+        assert_eq!(id.agent_id(), Some(&owner.agent_id));
+    }
+    let mut executor = fixture.executor;
+    for reconstruct in [false, true] {
+        if reconstruct {
+            executor = executor.restart(Teardown::Drop).await?;
+        }
+        let rebuilt: Vec<String> = executor
+            .invoke_and_await_agent(
+                &fixture.caller,
+                &agent_id,
+                "native_accepted_rebuild",
+                data_value!(
+                    accepted[0].clone(),
+                    accepted[2].clone(),
+                    accepted[3].clone()
+                ),
+            )
+            .await?
+            .into_typed()?;
+        assert_eq!(
+            rebuilt,
+            [
+                "no-stream:accepted",
+                "no-stream:scheduled-accepted",
+                "rejected|request.source|unsupported source|false"
+            ]
+        );
+    }
     Ok(())
 }

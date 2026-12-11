@@ -1,12 +1,27 @@
 ///|
-/// Identifies one invocation: the ID of the agent and the UUID of the
-/// invocation. `Show` and `InvocationId::to_string` print
-/// `<agent-id>.<uuid>`, where both parts are UUIDs.
+/// Identifies one invocation by its host-issued owner and UUID. Agent IDs
+/// print as `<agent-id>.<uuid>`; tool IDs print as `tool:<name>.<uuid>`.
 #derive(Debug, Eq, Hash)
 pub struct InvocationId {
-  agent_id : @schema.AgentId
+  owner : InvocationOwner
   uuid : @schema.Uuid
 }
+
+///|
+#derive(Debug, Eq, Hash)
+pub(all) enum InvocationOwner {
+  Agent(@schema.AgentId)
+  Tool(String)
+}
+
+///|
+pub extend InvocationOwner with Debug::{to_repr}
+
+///|
+pub extend InvocationOwner with Eq::{equal, not_equal}
+
+///|
+pub extend InvocationOwner with Hash::{hash, hash_combine}
 
 ///|
 pub extend InvocationId with Debug::{to_repr}
@@ -37,12 +52,28 @@ pub fn InvocationId::new(
   agent_id : @schema.AgentId,
   uuid : @schema.Uuid,
 ) -> InvocationId {
-  { agent_id, uuid, }
+  { owner: Agent(agent_id), uuid, }
 }
 
 ///|
-pub fn InvocationId::agent_id(self : InvocationId) -> @schema.AgentId {
-  self.agent_id
+pub fn InvocationId::agent_id(self : InvocationId) -> @schema.AgentId? {
+  match self.owner {
+    Agent(id) => Some(id)
+    Tool(_) => None
+  }
+}
+
+///|
+pub fn InvocationId::owner(self : InvocationId) -> InvocationOwner {
+  self.owner
+}
+
+///|
+pub fn InvocationId::for_tool(
+  name : String,
+  uuid : @schema.Uuid,
+) -> InvocationId {
+  { owner: Tool(name), uuid, }
 }
 
 ///|
@@ -52,7 +83,10 @@ pub fn InvocationId::uuid(self : InvocationId) -> @schema.Uuid {
 
 ///|
 pub fn InvocationId::to_string(self : InvocationId) -> String {
-  "\{self.agent_id}.\{self.uuid}"
+  match self.owner {
+    Agent(id) => "\{id}.\{self.uuid}"
+    Tool(name) => "tool:\{name}.\{self.uuid}"
+  }
 }
 
 ///|
@@ -73,6 +107,16 @@ pub fn InvocationId::parse(
   let invalid = InvocationIdParseError(
     "invalid invocation id: expected <agent-id>.<uuid>, got '\{value}'",
   )
+  if value.has_prefix("tool:") {
+    let split = value.length() - uuid_text_length - 1
+    guard split > 5 && value.code_unit_at(split).to_int() == '.' else {
+      raise invalid
+    }
+    let uuid = @schema.Uuid::parse(value[split + 1:].to_owned()) catch {
+      _ => raise invalid
+    }
+    return InvocationId::for_tool(value[5:split].to_owned(), uuid)
+  }
   if value.length() != 2 * uuid_text_length + 1 ||
     value.code_unit_at(uuid_text_length).to_int() != '.' {
     raise invalid
@@ -83,7 +127,7 @@ pub fn InvocationId::parse(
   let uuid = @schema.Uuid::parse(value[uuid_text_length + 1:].to_owned()) catch {
     _ => raise invalid
   }
-  { agent_id, uuid, }
+  InvocationId::new(agent_id, uuid)
 }
 
 ///|
@@ -93,30 +137,32 @@ pub fn InvocationId::from_host(
   metadata : @agentHost.InvocationMetadata,
 ) -> InvocationId {
   {
-    agent_id: @schema.AgentId::from_wit(metadata.agent_id),
+    owner: Agent(@schema.AgentId::from_wit(metadata.agent_id)),
     uuid: @schema.Uuid::from_wit(metadata.invocation_id.id),
   }
 }
 
 ///|
-/// Reads the ID of an agent invocation. An agent method invocation always
-/// belongs to an agent, so another owner is a broken host and aborts.
+/// Reads the host-issued ID without changing its owner.
 pub fn InvocationId::from_wit(id : @types.InvocationId) -> InvocationId {
   match id.owner {
     Agent(agent_id) =>
       {
-        agent_id: @schema.AgentId::from_wit(agent_id),
+        owner: Agent(@schema.AgentId::from_wit(agent_id)),
         uuid: @schema.Uuid::from_wit(id.id),
       }
-    Tool(tool) =>
-      abort(
-        "the host returned an agent invocation that the tool '\{tool}' owns",
-      )
+    Tool(tool) => InvocationId::for_tool(tool, @schema.Uuid::from_wit(id.id))
   }
 }
 
 ///|
 /// The host form of the invocation ID.
 pub fn InvocationId::to_wit(self : InvocationId) -> @types.InvocationId {
-  { owner: Agent(self.agent_id.to_wit()), id: self.uuid.to_wit(), }
+  {
+    owner: match self.owner {
+      Agent(id) => Agent(id.to_wit())
+      Tool(name) => Tool(name)
+    },
+    id: self.uuid.to_wit(),
+  }
 }

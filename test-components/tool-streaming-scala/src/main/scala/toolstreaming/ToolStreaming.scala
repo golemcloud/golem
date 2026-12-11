@@ -1,10 +1,11 @@
 package toolstreaming
 
-import golem.{BaseAgent, UInt}
+import golem.{BaseAgent, Datetime, InvocationId, UInt}
 import golem.runtime.annotations.*
+import golem.runtime.rpc.{AgentRpcError, AgentRpcException}
 import golem.runtime.tool.client.ToolRpcClient
 import golem.schema.IntoSchema
-import golem.tool.{ByteStreamFailure, ToolError, ToolInputStream, ToolInvokeError, ToolOutputStream, ToolRpcFailure}
+import golem.tool.{ByteStreamFailure, RpcError, ToolError, ToolInputStream, ToolInvokeError, ToolOutputStream, ToolRpcFailure}
 import zio.blocks.async.*
 import zio.blocks.schema.Schema
 import zio.blocks.streams.{JvmType, Stream}
@@ -125,6 +126,8 @@ trait ScalaToolStreamingCaller extends BaseAgent {
   class Id(val name: String)
   def markerBeforeEof(payload: String): Future[ScalaStreamEvidence]
   def matrix_core_observation(): Future[MatrixCoreObservation]
+  def accepted_matrix_start(): Future[Seq[String]]
+  def accepted_matrix_observe(ids: Seq[String]): Future[MatrixCoreObservation]
   def invalidCommandPathCleanup(): Future[ScalaCleanupEvidence]
   def outputEvidence(mode: String): Future[ScalaOutputEvidence]
   def declaredErrorCompletion(): Future[ScalaOutputEvidence]
@@ -151,7 +154,70 @@ final class ScalaToolStreamingCallerImpl(name: String) extends ScalaToolStreamin
     for {
       success <- artifact.inspect(successRequest, multiplier = 7L)
       rejected <- artifact.inspect(rejectedRequest, multiplier = 7L)
-    } yield (success, rejected) match {
+    } yield matrixObservation(success, rejected)
+  }
+
+  override def accepted_matrix_start(): Future[Seq[String]] = {
+    val successRequest = MatrixRequest(
+      source = "matrix.sample",
+      dimensions = MatrixDimensions(width = UInt(3), height = UInt(5)),
+      labels = Seq("north", "east", "south")
+    )
+    val artifact = MatrixCoreToolClient().artifact()
+
+    def checkedId(id: InvocationId): String = {
+      val text = id.toString
+      val parsed = InvocationId.parse(text).fold(error => throw new IllegalStateException(error), identity)
+      require(parsed == id, s"tool invocation ID failed to round-trip: $text")
+      text
+    }
+
+    for {
+      accepted <- artifact.inspectTrigger(successRequest, multiplier = 7L)
+      handle = accepted.fold(error => throw new IllegalStateException(s"matrix trigger failed: $error"), identity)
+      successId = checkedId(handle.id)
+      scheduled <- artifact.inspectScheduleAt(successRequest.copy(source = "reject.me"), 7L, Datetime.fromEpochMillis(0))
+      rejectedHandle = scheduled.fold(error => throw new IllegalStateException(s"matrix schedule failed: $error"), identity)
+      rejectedId = checkedId(rejectedHandle.id)
+      pending <- artifact.inspectScheduleAt(successRequest, 7L, Datetime.fromEpochMillis(4102444800000.0))
+      pendingHandle = pending.fold(error => throw new IllegalStateException(s"matrix schedule failed: $error"), identity)
+      pendingId = checkedId(pendingHandle.id)
+      withdrawn <- pendingHandle.cancel()
+      _ = require(withdrawn, "future scheduled tool invocation was not withdrawn")
+    } yield Seq(successId, rejectedId, pendingId)
+  }
+
+  override def accepted_matrix_observe(ids: Seq[String]): Future[MatrixCoreObservation] = {
+    require(ids.size == 3, "expected success, declared-error and cancelled invocation IDs")
+    val parsed = ids.map(text => InvocationId.parse(text).fold(error => throw new IllegalStateException(error), identity))
+    require(parsed.distinct.size == 3, "accepted tool invocations must have distinct IDs")
+    val artifact = MatrixCoreToolClient().artifact()
+    val handles = parsed.map(artifact.inspectInvocation)
+    require(handles.map(_.id) == parsed, "reconstructed tool invocation IDs changed")
+
+    for {
+      success <- handles(0).awaitResult()
+      rejected <- handles(1).awaitResult()
+      repeatedSuccess <- handles(0).awaitResult()
+      repeatedRejected <- handles(1).awaitResult()
+      cancelledSuccess <- handles(0).cancel()
+      cancelledRejected <- handles(1).cancel()
+      cancellation <- handles(2).awaitResult().failed
+      repeatedCancellation <- handles(2).awaitResult().failed
+      cancelledAgain <- handles(2).cancel()
+      _ = require(success == repeatedSuccess && rejected == repeatedRejected, "completed tool results changed")
+      _ = require(!cancelledSuccess && !cancelledRejected && !cancelledAgain, "terminal tool invocation was cancelled again")
+      _ = require(cancellation.isInstanceOf[AgentRpcException] &&
+        cancellation.asInstanceOf[AgentRpcException].error.isInstanceOf[AgentRpcError.Cancelled] &&
+        cancellation == repeatedCancellation, s"cancelled tool terminal changed: $cancellation $repeatedCancellation")
+    } yield matrixObservation(success, rejected)
+  }
+
+  private def matrixObservation(
+      success: Either[ToolError[MatrixError], MatrixResult],
+      rejected: Either[ToolError[MatrixError], MatrixResult]
+  ): MatrixCoreObservation =
+    (success, rejected) match {
       case (
             Right(result),
             Left(ToolError.Tool(MatrixError.Rejected(error)))
@@ -171,7 +237,6 @@ final class ScalaToolStreamingCallerImpl(name: String) extends ScalaToolStreamin
       case other =>
         throw new IllegalStateException(s"unexpected matrix-core results: $other")
     }
-  }
 
   override def dualOutputDeclaredError(): Future[ScalaDualOutputEvidence] =
     ScalaStreamingToolClient().dualOutput() match {
@@ -255,7 +320,7 @@ final class ScalaToolStreamingCallerImpl(name: String) extends ScalaToolStreamin
                 val output = readAll(reader, Vector(marker))
                 invocation.result.zip(output).flatMap {
                   case (Right(bytesRead), bytes) =>
-                    Future.successful(ScalaStreamEvidence(new String(bytes, "UTF-8"), bytesRead))
+                    checkNativeCancellation().map(_ => ScalaStreamEvidence(new String(bytes, "UTF-8"), bytesRead))
                   case (Left(error), _) => Future.failed(new IllegalStateException(s"Scala tool failed: $error"))
                 }
                 case other =>
@@ -268,6 +333,40 @@ final class ScalaToolStreamingCallerImpl(name: String) extends ScalaToolStreamin
         }
     }
   }
+
+  private def checkNativeCancellation(): Future[Unit] =
+    List(false, true).foldLeft(Future.successful(())) { (previous, detach) =>
+      previous.flatMap { _ =>
+        val released = Promise[Unit]()
+        val cancelled = Promise[Unit]()
+        val input = new ToolInputStream {
+          override val stream: Stream[ByteStreamFailure, Byte] = Stream.unfoldAsync(()) { _ =>
+            Async.fromFuture(released.future).map(_ => Option.empty[(Byte, Unit)])
+          }(using JvmType.Infer.byte)
+          override def cancel(): Future[Unit] = {
+            cancelled.trySuccess(())
+            released.trySuccess(())
+            Future.successful(())
+          }
+        }
+        ScalaStreamingToolClient().stream("marker-echo", input) match {
+          case Left(error) => Future.failed(new IllegalStateException(s"cancel test failed to start: $error"))
+          case Right(invocation) =>
+            val output = invocation.stdout.get
+            for {
+              reader <- output.stream.startAsync.toFuture
+              marker <- readN(reader, "scala-marker:".length)
+              _ = require(new String(marker, "UTF-8") == "scala-marker:", "cancel test omitted live marker")
+              _ = if (detach) invocation.detach()
+              _ = invocation.cancel()
+              _ <- if (detach) invocation.result.failed.map(error => require(error.isInstanceOf[IllegalStateException] && error.getMessage == "tool result observer detached"))
+                else invocation.result.map(result => require(result == Left(ToolError.Rpc(RpcError.Cancelled)), s"unexpected cancel result: $result"))
+              _ <- cancelled.future
+              _ <- output.cancel()
+            } yield ()
+        }
+      }
+    }
 
   override def invalidCommandPathCleanup(): Future[ScalaCleanupEvidence] = {
     val sourceCompletion = Promise[Unit]()

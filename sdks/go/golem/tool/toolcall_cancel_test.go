@@ -18,7 +18,7 @@ import (
 	"testing"
 
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // The host future is released by wait, so a cancel afterwards (a deferred

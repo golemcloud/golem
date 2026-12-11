@@ -7,14 +7,16 @@
  * step (tools are stateless invocables).
  */
 declare module 'golem:tool/host@0.1.0' {
+  import * as golemAgent200Host from 'golem:agent/host@2.0.0';
   import * as golemCore200Types from 'golem:core/types@2.0.0';
   import * as golemTool010Common from 'golem:tool/common@0.1.0';
   import * as golemTool010Streams from 'golem:tool/streams@0.1.0';
+  import * as wasiClocks030SystemClock from 'wasi:clocks/system-clock@0.3.0';
   /**
    * Returns every tool **the calling agent has access to** in
    * the current environment, per the manifest's per-env and
    * per-agent binding rules (§5.6 / §6.4.3). The set returned
-   * is exactly the set the calling agent could `tool-rpc.invoke`
+   * is exactly the set the calling agent could `tool-rpc.invoke-and-await`
    * against; tools the calling agent has no binding for are
    * excluded. Mirrors the *function shape* of
    * `golem:agent/host`'s `get-all-agent-types`, with the
@@ -54,12 +56,6 @@ declare module 'golem:tool/host@0.1.0' {
    * Dropping the reader cancels only this attachment's consumer role.
    */
   export function createOutput(): [ToolOutput, AsyncIterable<ByteStreamItem>];
-  /**
-   * Waits for an explicit set of result observers as one causal batch. The
-   * input order controls the result order; filesystem-capable bodies become
-   * eligible together and execute in durable Start order.
-   */
-  export function getInvokeResults(futures: FutureInvokeResult[]): Promise<Result<InvocationResult, ToolRpcError>[]>;
   export class ToolStdinWriter {
     /**
      * @throws StreamWriteError
@@ -92,6 +88,18 @@ declare module 'golem:tool/host@0.1.0' {
      */
     static create(toolName: string): ToolRpc;
     /**
+     * Returns after independent top-level work is durably accepted. Dropping
+     * the handle detaches observation without cancelling the work.
+     * @throws ToolRpcError
+     */
+    trigger(commandPath: string[], input: TypedSchemaValue, stdin: ToolStdin | undefined): Promise<Invocation>;
+    /**
+     * Durably accepts structured work for execution no earlier than the
+     * deadline. The invocation handle can cancel the work before it starts.
+     * @throws ToolRpcError
+     */
+    schedule(scheduledTime: Datetime, commandPath: string[], input: TypedSchemaValue): Promise<Invocation>;
+    /**
      * Waits for the structured terminal. Callers that supplied stdout or
      * stderr must drive this wait and every already-created reader
      * concurrently. Callers that manually created an open stdin must likewise
@@ -99,31 +107,6 @@ declare module 'golem:tool/host@0.1.0' {
      * @throws ToolRpcError
      */
     invokeAndAwait(commandPath: string[], input: TypedSchemaValue, stdin: ToolStdin | undefined, stdout: ToolOutput | undefined, stderr: ToolOutput | undefined): Promise<InvocationResult>;
-    /**
-     * Durably admits fire-and-forget work. Declared output is discarded by
-     * the host so an absent caller reader cannot apply backpressure.
-     * @throws ToolRpcError
-     */
-    invoke(commandPath: string[], input: TypedSchemaValue, stdin: ToolStdin | undefined): void;
-    /**
-     * Durably admits work and returns an independently owned structured
-     * result observer. Each requested output was created by the caller and is
-     * observed independently from this future.
-     */
-    asyncInvokeAndAwait(commandPath: string[], input: TypedSchemaValue, stdin: ToolStdin | undefined, stdout: ToolOutput | undefined, stderr: ToolOutput | undefined): FutureInvokeResult;
-  }
-  export class FutureInvokeResult {
-    /**
-     * Sequential calls return the same immutable terminal. Only one call may
-     * be outstanding at a time.
-     * @throws ToolRpcError
-     */
-    get(): Promise<InvocationResult>;
-    /**
-     * Explicitly cancels the operation. Dropping this resource only detaches
-     * result observation and does not cancel accepted work.
-     */
-    cancel(): void;
   }
   export type Tool = golemTool010Common.Tool;
   export type InvocationResult = golemTool010Common.InvocationResult;
@@ -134,6 +117,8 @@ declare module 'golem:tool/host@0.1.0' {
   export type TypedSchemaValue = golemCore200Types.TypedSchemaValue;
   export type ComponentId = golemCore200Types.ComponentId;
   export type ToolRpcError = golemCore200Types.ToolRpcError;
+  export type Invocation = golemAgent200Host.Invocation;
+  export type Datetime = wasiClocks030SystemClock.Instant;
   /**
    * A tool registered in the environment, addressable by name from
    * any agent or other tool. `definition` carries the full metadata;

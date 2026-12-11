@@ -1,7 +1,7 @@
 package golem:agent@2.0.0;
 
 interface host {
-    use golem:core/types@2.0.0.{agent-id, promise-id, schema-graph, schema-value-tree, permission-card, invocation-id};
+    use golem:core/types@2.0.0.{agent-id, promise-id, schema-graph, schema-value-tree, permission-card, invocation-id, invocation-output};
     use wasi:clocks/system-clock@0.3.0.{instant as datetime};
     use common.{agent-error, agent-type, registered-agent-type, typed-agent-config-value};
 
@@ -173,7 +173,7 @@ interface host {
       schedule: async func(scheduled-time: datetime, method-name: string, input: schema-value-tree) -> result<invocation, rpc-error>;
     }
 
-    /// The handle of an accepted invocation of an agent method, addressed by its ID.
+    /// The handle of an accepted agent or tool invocation, addressed by its ID.
     ///
     /// The ID only locates the invocation: every operation is authorized on the target,
     /// which answers the invocation's recorded immediate caller or a caller with the
@@ -190,9 +190,10 @@ interface host {
       /// agent or the invocation no longer exists.
       status: async func() -> result<invocation-status, rpc-error>;
       /// Awaits the result of the invocation, without starting, resuming or resubmitting it.
-      /// The result is `none` for a `unit` output and `some(value)` for a `single` output.
+      /// An agent result is `none` for a `unit` output and `some(value)` for a `single`
+      /// output. A tool result retains its schema and any declared error payload.
       /// Fails with `cancelled` when the invocation was cancelled before it started.
-      %await: async func() -> result<option<schema-value-tree>, rpc-error>;
+      %await: async func() -> result<invocation-output, rpc-error>;
       /// Withdraws the invocation if it has not started yet, and returns `true`.
       /// Returns `false` when the invocation already finished or was already cancelled,
       /// and fails with `cannot-cancel-running` when it is running. A cancel that the

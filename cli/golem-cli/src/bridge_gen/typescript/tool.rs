@@ -226,6 +226,7 @@ impl TypeScriptToolBridgeGenerator {
                     SourceDialect::Promise => self.write_leaf(out, client, index, &name)?,
                     SourceDialect::Effect => self.write_effect_leaf(out, client, index, &name)?,
                 }
+                self.write_handle_methods(out, client, index, &name, dialect)?;
             }
         }
         out.push_str("}\n\n");
@@ -470,6 +471,127 @@ impl TypeScriptToolBridgeGenerator {
             out.push_str("    } catch (error) { if ((error as any)?.tag === 'rpc') throw error; throw protocol('invalid tool result', error); }\n");
         }
         out.push_str("  }\n");
+        Ok(())
+    }
+
+    fn write_handle_methods(
+        &self,
+        out: &mut String,
+        client: &ClientNode,
+        index: usize,
+        name: &str,
+        dialect: SourceDialect,
+    ) -> anyhow::Result<()> {
+        let body = self
+            .node(index)?
+            .body
+            .as_ref()
+            .context("leaf command has no body")?;
+        let (provided, remaining) = self.leaf_fields(index, &client.provided)?;
+        let mut all = provided;
+        all.extend(remaining.clone());
+        let graph = self
+            .schema_graphs
+            .borrow_mut()
+            .intern(self.record_schema(&all)?);
+        let names = self.param_names(&remaining, &["stdin", "at", "id"]);
+        let encoded = remaining
+            .iter()
+            .zip(&names)
+            .map(|(field, name)| self.inner.encode_schema_value(name, &field.type_))
+            .collect::<anyhow::Result<Vec<_>>>()?
+            .join(", ");
+        let result = self.return_type(body)?;
+        let error = self
+            .error_names
+            .get(&index)
+            .map(String::as_str)
+            .unwrap_or("never");
+        let path = serde_json::to_string(
+            &command_path(&self.tool, index)?
+                .into_iter()
+                .skip(1)
+                .collect::<Vec<_>>(),
+        )?;
+        let effect = matches!(dialect, SourceDialect::Effect);
+        let inherited = if effect {
+            "this.inherited.map(encode => encode())"
+        } else {
+            "this.inherited"
+        };
+        let decode_name = format!("$decode{name}");
+        let error_name = format!("$error{name}");
+        if effect {
+            out.push_str(&format!("  private {decode_name}(invocationResult: base.ToolInvocationResult): Effect.Effect<{result}, base.ToolRuntimeError<{error}>> {{\n    return Effect.suspend(() => {{ try {{\n"));
+            if body.result.is_none() {
+                out.push_str("      if (invocationResult.result !== undefined) throw new Error('unexpected tool result');\n      return Effect.void;\n");
+            } else {
+                out.push_str("      return Effect.try({ try: () => {\n");
+                self.write_result(out, body, true)?;
+                out.push_str(
+                    "      }, catch: error => protocol('invalid tool result', error) });\n",
+                );
+            }
+            out.push_str("    } catch (error) { return Effect.fail(protocol('invalid tool result', error)); } });\n  }\n");
+        } else {
+            out.push_str(&format!("  private {decode_name}(invocationResult: base.ToolInvocationResult): {result} {{\n"));
+            self.write_result(out, body, false)?;
+            out.push_str("  }\n");
+        }
+        out.push_str(&format!(
+            "  private {error_name}(error: unknown): never {{\n"
+        ));
+        self.write_invocation_error(out, body, error, "    ", dialect);
+        out.push_str("  }\n");
+        for scheduled in [false, true] {
+            let operation = if scheduled { "schedule" } else { "trigger" };
+            let mut args = self.params(
+                &remaining,
+                &names,
+                !scheduled && body.stdin.as_ref().is_some_and(|stdin| stdin.required),
+            )?;
+            if scheduled {
+                args.insert(0, "at: base.Datetime".to_string());
+            }
+            if !scheduled && let Some(stdin) = &body.stdin {
+                let optional = if stdin.required { "" } else { "?" };
+                args.push(format!("stdin{optional}: ToolInputStream"));
+            }
+            let stdin = if !scheduled && body.stdin.is_some() {
+                "stdin"
+            } else {
+                "undefined"
+            };
+            let at = if scheduled { "at" } else { "undefined" };
+            let return_type = if effect {
+                format!(
+                    "Effect.Effect<base.Invocation<{result}, base.ToolRuntimeError<{error}>>, base.ToolRuntimeError<{error}>, base.ToolRequirements | Scope.Scope>"
+                )
+            } else {
+                format!("Promise<base.Invocation<{result}>>")
+            };
+            out.push_str(&format!(
+                "  ${operation}{name}({}): {return_type} {{\n",
+                args.join(", ")
+            ));
+            let input = format!(
+                "{{ graph: {graph}, value: {{ tag: 'record' as const, fields: [...{inherited}, {encoded}] }} }}"
+            );
+            if effect {
+                out.push_str(&format!("    return Effect.try({{ try: (): base.TypedSchemaValue => ({input}), catch: error => protocol('failed to encode tool input', error) }}).pipe(Effect.flatMap(input => this.runtime.accept!({path}, input, {stdin}, {at}, value => this.{decode_name}(value), error => this.{error_name}(error))));\n"));
+            } else {
+                out.push_str(&format!("    return this.runtime.accept!({path}, {input}, {stdin}, {at}, value => this.{decode_name}(value), error => this.{error_name}(error));\n"));
+            }
+            out.push_str("  }\n");
+        }
+        let return_type = if effect {
+            format!(
+                "Effect.Effect<base.Invocation<{result}, base.ToolRuntimeError<{error}>>, base.ToolRuntimeError<{error}>, base.ToolRequirements | Scope.Scope>"
+            )
+        } else {
+            format!("base.Invocation<{result}>")
+        };
+        out.push_str(&format!("  $get{name}Invocation(id: base.InvocationId): {return_type} {{\n    return this.runtime.getInvocation!(id, value => this.{decode_name}(value), error => this.{error_name}(error));\n  }}\n"));
         Ok(())
     }
 
@@ -878,6 +1000,20 @@ mod tests {
         );
         assert!(source.contains("presented_search("), "{source}");
         assert!(source.contains("find("), "{source}");
+        assert!(source.contains("$triggerfind("), "{source}");
+        assert!(
+            source.contains("$schedulefind(at: base.Datetime"),
+            "{source}"
+        );
+        assert!(
+            source.contains("$getfindInvocation(id: base.InvocationId)"),
+            "{source}"
+        );
+        assert!(
+            source.contains("this.runtime.accept!([\"find\"]"),
+            "{source}"
+        );
+        assert!(source.contains("base.Invocation<"), "{source}");
         assert!(
             source.contains("base.createToolClientRuntime(\"lookup-tool\")"),
             "{source}"
@@ -887,6 +1023,10 @@ mod tests {
             "{source}"
         );
         if effect {
+            assert!(
+                source.contains("try: (): base.TypedSchemaValue =>"),
+                "{source}"
+            );
             assert!(
                 source.contains("base.client(PresentedSearchClient, \"lookup-tool\")"),
                 "{source}"

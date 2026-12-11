@@ -543,6 +543,7 @@ pub trait Bootstrap<Ctx: WorkerCtx> {
             Arc::new(RemoteInvocationRpc::new(
                 worker_proxy.clone(),
                 shard_service.clone(),
+                environment_state_service.clone(),
             )),
             active_agents.clone(),
             engine.clone(),
@@ -587,6 +588,7 @@ pub trait Bootstrap<Ctx: WorkerCtx> {
             Arc::new(RemoteInvocationRpc::new(
                 worker_proxy.clone(),
                 shard_service.clone(),
+                environment_state_service.clone(),
             )),
             direct_invocation_auth_service,
             active_agents.clone(),

@@ -1,5 +1,5 @@
 ///|
-/// The handle of an accepted invocation of an agent method, returned by the
+/// The handle of an accepted invocation of an agent method or tool command, returned by the
 /// `trigger_*` and `schedule_*` methods of a generated client, and rebuilt
 /// from its ID by the generated `get_*_invocation`.
 ///
@@ -9,14 +9,15 @@
 /// operation, and denies the others with `RpcError::Denied`.
 ///
 /// Dropping the handle, or cancelling a task that waits in `await_result`,
-/// only detaches the caller: the invocation keeps running. Trigger and
-/// schedule refuse a method that takes or returns a stream, and never lend a
-/// scope card. A running invocation cannot be cancelled: `cancel` raises
+/// only detaches the caller: the invocation keeps running. Agent trigger and
+/// schedule refuse streaming methods. Tool trigger supports stdin; tool schedule
+/// accepts only structured input. Neither lends a scope card.
+/// A running invocation cannot be cancelled: `cancel` raises
 /// `RpcError::CannotCancelRunning`.
 pub struct Invocation[T] {
   priv id : InvocationId
   priv raw : @agentHost.Invocation
-  priv decode : (@types.SchemaValueTree?) -> T raise
+  priv decode : (@types.InvocationOutput) -> T raise
 }
 
 ///|
@@ -26,7 +27,38 @@ pub fn[T] Invocation::from_raw(
   raw : @agentHost.Invocation,
   decode : (@types.SchemaValueTree?) -> T raise,
 ) -> Invocation[T] {
+  Invocation::from_output(raw, output => {
+    match output {
+      Agent(value) => decode(value)
+      Tool(value) => {
+        release_tool_output(value)
+        raise @agentHost.RpcError::ProtocolError(
+          "expected an agent invocation output, got tool",
+        )
+      }
+    }
+  })
+}
+
+///|
+/// Owns a shared invocation and decodes its agent or tool outcome.
+pub fn[T] Invocation::from_output(
+  raw : @agentHost.Invocation,
+  decode : (@types.InvocationOutput) -> T raise,
+) -> Invocation[T] {
   { id: InvocationId::from_wit(raw.id()), raw, decode, }
+}
+
+///|
+fn release_tool_output(
+  value : Result[@types.TypedSchemaValue?, @types.ToolRpcError],
+) -> Unit {
+  match value {
+    Ok(Some(value)) => @schema.WireReader::new(value.value).abort()
+    Err(@types.RemoteToolError(@types.CustomError(error))) =>
+      @schema.WireReader::new(error.payload.value).abort()
+    _ => ()
+  }
 }
 
 ///|
@@ -36,7 +68,26 @@ pub fn[T] Invocation::get(
   id : InvocationId,
   decode : (@types.SchemaValueTree?) -> T raise,
 ) -> Invocation[T] {
-  { id, raw: @agentHost.Invocation::get(id.to_wit()), decode, }
+  Invocation::from_raw(@agentHost.Invocation::get(id.to_wit()), decode)
+}
+
+///|
+/// Rebuilds a shared invocation without making a remote call.
+pub fn[T] Invocation::get_output(
+  id : InvocationId,
+  decode : (@types.InvocationOutput) -> T raise,
+) -> Invocation[T] {
+  Invocation::from_output(@agentHost.Invocation::get(id.to_wit()), decode)
+}
+
+///|
+/// Replaces the result decoder. The returned handle owns the same resource;
+/// use it instead of the original handle.
+pub fn[T, U] Invocation::map(
+  self : Invocation[T],
+  f : (T) -> U raise,
+) -> Invocation[U] {
+  { id: self.id, raw: self.raw, decode: output => f((self.decode)(output)), }
 }
 
 ///|

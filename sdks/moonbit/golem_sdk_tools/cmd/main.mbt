@@ -303,6 +303,16 @@ fn run_agents(project_root : String, component_dir : String) -> Unit raise {
         "Generated \{tool_client_path} with \{tools.length()} tool client(s)",
       )
       required_pkg_imports.push(("golemcloud/golem_sdk/tool", "@tool"))
+      if tool_client_formatted.contains("@rpc.") {
+        required_pkg_imports.push(("golemcloud/golem_sdk/rpc", "@rpc"))
+      }
+      if tool_client_formatted.contains("@systemClock.") {
+        required_pkg_imports.push(
+          (
+            "golemcloud/golem_sdk/interface/wasi/clocks/system-clock", "@systemClock",
+          ),
+        )
+      }
       required_pkg_imports.push(("golemcloud/golem_sdk/schema", "@schema"))
       required_pkg_imports.push(("golemcloud/golem_sdk/schema_model", "@model"))
       if tool_formatted.contains("@coreHttp.") {
