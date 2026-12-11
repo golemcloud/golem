@@ -62,7 +62,7 @@ impl TuiLaunchContext {
 #[allow(dead_code)]
 pub(crate) struct TuiContextTaskResult<T> {
     context_id: TuiContextId,
-    result: Result<T, String>,
+    result: Box<Result<T, String>>,
     logs: Vec<String>,
 }
 
@@ -75,13 +75,13 @@ impl<T> TuiContextTaskResult<T> {
     ) -> Self {
         Self {
             context_id,
-            result,
+            result: Box::new(result),
             logs,
         }
     }
 
     pub(crate) fn into_parts(self) -> (TuiContextId, Result<T, String>, Vec<String>) {
-        (self.context_id, self.result, self.logs)
+        (self.context_id, *self.result, self.logs)
     }
 }
 
@@ -149,11 +149,9 @@ impl TuiContextExecutor {
             };
             let logs = log_capture.take_lines();
             let _ = event_tx
-                .send(map_event(TuiContextTaskResult {
-                    context_id,
-                    result,
-                    logs,
-                }))
+                .send(map_event(TuiContextTaskResult::new(
+                    context_id, result, logs,
+                )))
                 .await;
         })
     }
@@ -226,7 +224,7 @@ mod tests {
         handle.abort();
 
         assert_eq!(event.0.context_id, TuiContextId(1));
-        assert_eq!(event.0.result, Ok((1, Arc::as_ptr(&context) as usize)));
+        assert_eq!(*event.0.result, Ok((1, Arc::as_ptr(&context) as usize)));
         assert!(event.0.logs.is_empty());
     }
 
@@ -250,7 +248,7 @@ mod tests {
         let event = rx.recv().await.expect("event");
         handle.abort();
 
-        assert_eq!(event.0.result, Ok(42));
+        assert_eq!(*event.0.result, Ok(42));
         assert_eq!(event.0.logs, ["starting", "> inside"]);
     }
 
@@ -282,7 +280,7 @@ mod tests {
             TestEvent,
         );
 
-        let mut events = vec![
+        let mut events = [
             rx.recv().await.expect("first event"),
             rx.recv().await.expect("second event"),
         ];
@@ -290,9 +288,9 @@ mod tests {
         second.abort();
         events.sort_by_key(|event| event.0.result.clone().unwrap());
 
-        assert_eq!(events[0].0.result, Ok("first"));
+        assert_eq!(*events[0].0.result, Ok("first"));
         assert_eq!(events[0].0.logs, ["first", "first done"]);
-        assert_eq!(events[1].0.result, Ok("second"));
+        assert_eq!(*events[1].0.result, Ok("second"));
         assert_eq!(events[1].0.logs, ["second", "second done"]);
     }
 
@@ -314,7 +312,7 @@ mod tests {
         let event = rx.recv().await.expect("event");
         handle.abort();
 
-        assert_eq!(event.0.result, Err("broken".to_string()));
+        assert_eq!(*event.0.result, Err("broken".to_string()));
         assert_eq!(event.0.logs, ["before failure"]);
     }
 
@@ -357,12 +355,12 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|event| event.0.result == Ok("id:1".to_string()))
+                .any(|event| *event.0.result == Ok("id:1".to_string()))
         );
         assert!(
             events
                 .iter()
-                .any(|event| event.0.result == Ok(format!("context:{:p}", Arc::as_ptr(&context))))
+                .any(|event| *event.0.result == Ok(format!("context:{:p}", Arc::as_ptr(&context))))
         );
     }
 
@@ -386,6 +384,6 @@ mod tests {
         handle.abort();
 
         assert_eq!(event.0.context_id, TuiContextId(2));
-        assert_eq!(event.0.result, Ok(2));
+        assert_eq!(*event.0.result, Ok(2));
     }
 }

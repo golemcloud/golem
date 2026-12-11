@@ -159,7 +159,7 @@ impl SshEditorServices {
         self.completions.command_finished(cwd);
     }
 
-    #[cfg(any(test, feature = "tui-preview"))]
+    #[cfg(feature = "tui-preview")]
     pub(crate) fn offline() -> Self {
         struct OfflineFetcher;
         impl Fetch for OfflineFetcher {
@@ -992,7 +992,8 @@ impl SshCommandHandler {
         let call = self.submit_call(session, script, key, fingerprint, ticker);
         tokio::select! {
             response = call => response,
-            _ = tokio::signal::ctrl_c() => (
+            // Live commands handle Ctrl+C themselves so the tool can return its stopped result.
+            _ = tokio::signal::ctrl_c(), if !session.stoppable => (
                 Submission::Interrupted(self.cancel(session, key).await),
                 None,
             ),
