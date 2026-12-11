@@ -16,6 +16,7 @@
 //! `agent_sdk_rust` component, whose `&self` methods and background work share one agent value.
 
 use crate::Tracing;
+use crate::background_work::FlakyHttpServer;
 use crate::fork::start_with_local_resume_and_snapshot_policy;
 use golem_api_grpc::proto::golem::worker::{
     InputStreamItem, InvocationRequest, StreamDirection, StreamEnd, StreamTerminalAuthor,
@@ -43,6 +44,7 @@ use golem_worker_executor_test_utils::{
 use pretty_assertions::assert_eq;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -810,15 +812,18 @@ async fn woken_entry(
 /// A leaves background work that waits on in-guest state and settles; B wakes it. The woken
 /// work does `action` and records `selected`, which belongs to A (Rule 8): it is numbered under
 /// A's anchor, not under B's, which the loop runs at the call. A real restart replays it, and
-/// the replayed agent keeps its effect once.
+/// the replayed agent keeps its effect once. With an `http_peer`, the woken work sends its
+/// request to it, and the peer sees one request, which the replay does not send again.
 async fn woken_work_of_a_settled_invocation_replays_under_its_anchor(
     deps: &WorkerExecutorTestDependencies,
     last_unique_id: &LastUniqueId,
     agent_sdk_rust: &PrecompiledComponent,
     action: &str,
-    url: String,
+    http_peer: Option<&FlakyHttpServer>,
     selected: impl Fn(&PublicOplogEntry) -> Option<Option<OplogIndex>>,
 ) -> anyhow::Result<()> {
+    let url = http_peer.map(|peer| peer.url.clone()).unwrap_or_default();
+    let requests = || http_peer.map(|peer| peer.connections.load(Ordering::SeqCst));
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -855,6 +860,11 @@ async fn woken_work_of_a_settled_invocation_replays_under_its_anchor(
         .invoke_and_await_typed(&component, &agent, "total", data_value!())
         .await?;
     assert_eq!(total, 1);
+    assert_eq!(
+        requests(),
+        http_peer.map(|_| 1),
+        "the woken {action} sends one request"
+    );
 
     let executor = executor.restart(Teardown::Drop).await?;
     let total: u64 = executor
@@ -863,6 +873,11 @@ async fn woken_work_of_a_settled_invocation_replays_under_its_anchor(
     assert_eq!(
         total, 1,
         "the restarted agent replays the woken {action} once"
+    );
+    assert_eq!(
+        requests(),
+        http_peer.map(|_| 1),
+        "the replay of the woken {action} sends no request again"
     );
 
     drop(executor);
@@ -883,7 +898,7 @@ async fn a_retry_policy_change_of_woken_work_replays_under_its_invocation(
         last_unique_id,
         agent_sdk_rust,
         "set-policy",
-        String::new(),
+        None,
         |entry| match entry {
             PublicOplogEntry::SetRetryPolicy(params) => {
                 Some(params.invocation_id.map(|id| id.anchor))
@@ -908,7 +923,7 @@ async fn a_custom_durable_invocation_of_woken_work_replays_under_its_invocation(
         last_unique_id,
         agent_sdk_rust,
         "custom",
-        String::new(),
+        None,
         |entry| match entry {
             PublicOplogEntry::Start(params) if params.function_name.ends_with("woken") => {
                 Some(params.invocation_id.map(|id| id.anchor))
@@ -934,7 +949,7 @@ async fn a_request_body_write_of_woken_work_replays_under_its_invocation(
         last_unique_id,
         agent_sdk_rust,
         "http",
-        server.url,
+        Some(&server),
         |entry| match entry {
             PublicOplogEntry::Start(params) if params.function_name.ends_with("contents-write") => {
                 Some(params.invocation_id.map(|id| id.anchor))
