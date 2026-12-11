@@ -503,6 +503,8 @@ struct LaggingMemory {
     rss: u64,
     /// Bytes that leave the reported RSS once the clock reaches the instant.
     releases: Vec<(tokio::time::Instant, u64)>,
+    /// The number of probe readings, one per reservation check.
+    readings: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -512,7 +514,8 @@ struct LaggingProbe {
 
 impl MemoryProbe for LaggingProbe {
     fn snapshot(&self) -> MemorySnapshot {
-        let memory = self.memory.lock().unwrap();
+        let mut memory = self.memory.lock().unwrap();
+        memory.readings += 1;
         let now = tokio::time::Instant::now();
         let released: u64 = memory
             .releases
@@ -581,6 +584,7 @@ fn lagging_gate(
         limit,
         rss: limit,
         releases: Vec::new(),
+        readings: 0,
     }));
     let controller = Arc::new(AdmissionController::new(
         Box::new(LaggingProbe {
@@ -660,6 +664,45 @@ fn rejects_at_the_deadline_without_evicting_again_under_persistent_pressure() {
         (false, Duration::from_millis(150), 1),
         "the window must not evict again or outlast its deadline"
     );
+}
+
+/// A waiter whose sleep in the window ends after the deadline, as when the
+/// executor is busy, checks the reservation once at the wake and rejects. It
+/// must not run the checks it missed while it was asleep.
+#[test]
+fn late_wake_checks_once_instead_of_catching_up_missed_polls() {
+    paused_runtime().block_on(async {
+        let (memory, controller, source) =
+            lagging_gate(1000, vec![(300, Duration::from_secs(3600))]);
+        let readings_before = memory.lock().unwrap().readings;
+        let started = tokio::time::Instant::now();
+        let mut admission = std::pin::pin!(controller.admit(300, &source));
+        std::future::poll_fn(|cx| {
+            assert!(
+                admission.as_mut().poll(cx).is_pending(),
+                "the waiter must sleep in the window"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(
+            memory.lock().unwrap().readings - readings_before,
+            2,
+            "the fast path and the check right after the eviction"
+        );
+
+        tokio::time::advance(Duration::from_millis(160)).await;
+        let grant = admission.await;
+
+        assert!(grant.is_none());
+        assert_eq!(started.elapsed(), Duration::from_millis(160));
+        assert_eq!(
+            memory.lock().unwrap().readings - readings_before,
+            3,
+            "one check at the late wake, and no catch-up checks"
+        );
+        assert_eq!(source.calls(), 1);
+    });
 }
 
 /// Eviction reclaims less than the shortfall, and another worker unloads at the

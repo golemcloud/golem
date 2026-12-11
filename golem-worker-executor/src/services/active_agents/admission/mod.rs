@@ -280,36 +280,29 @@ impl AdmissionController {
             remaining = remaining.saturating_sub(freed);
         }
 
-        // Re-measure against ground truth rather than trusting the freed tally:
-        // the probe is the authority, and other activity may have moved usage
-        // in either direction while we were evicting. The check-and-reserve is
-        // atomic so a concurrent admission cannot slip in between.
-        if self.try_reserve(request_bytes).is_ok() {
-            return AdmissionDecision::Admit;
-        }
-        if !reclaimed {
-            return AdmissionDecision::Reject;
-        }
-
         // Memory freed by eviction reaches the measured RSS only after a delay:
         // the probe serves a cached reading, and the process RSS itself drops
-        // some time after the evicted worker stops. Instead of rejecting on a
-        // reading taken before the eviction is visible, keep re-checking the
-        // atomic reservation for a bounded window. The deadline is fixed once,
-        // here, and the window never evicts again; persistent pressure still
-        // rejects at the deadline. A successful check returns without another
-        // await, so a cancelled waiter never holds a reservation.
-        let mut next_poll = tokio::time::Instant::now();
-        let deadline = next_poll + POST_EVICTION_OBSERVATION_WINDOW;
+        // some time after the evicted worker stops. After an eviction that
+        // reclaimed memory, keep re-checking the atomic reservation until a
+        // deadline fixed once, here, instead of rejecting on a reading taken
+        // before the eviction is visible. The window never evicts again, and
+        // persistent pressure still rejects at the deadline.
+        let deadline = tokio::time::Instant::now() + POST_EVICTION_OBSERVATION_WINDOW;
         loop {
-            next_poll = (next_poll + POST_EVICTION_POLL_INTERVAL).min(deadline);
-            tokio::time::sleep_until(next_poll).await;
+            // Re-measure against ground truth rather than trusting the freed
+            // tally: the probe is the authority, and other activity may have
+            // moved usage in either direction while we were evicting. The
+            // check-and-reserve is atomic so a concurrent admission cannot slip
+            // in between, and success returns without another await, so a
+            // cancelled waiter never holds a reservation.
             if self.try_reserve(request_bytes).is_ok() {
                 return AdmissionDecision::Admit;
             }
-            if next_poll >= deadline {
+            let now = tokio::time::Instant::now();
+            if !reclaimed || now >= deadline {
                 return AdmissionDecision::Reject;
             }
+            tokio::time::sleep_until((now + POST_EVICTION_POLL_INTERVAL).min(deadline)).await;
         }
     }
 
