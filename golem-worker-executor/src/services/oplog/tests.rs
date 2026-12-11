@@ -7434,8 +7434,9 @@ async fn an_open_whose_pin_loses_to_a_delete_fails_and_the_delete_keeps_the_leve
     let blobs: Arc<dyn BlobStorage + Send + Sync> = blob_storage.clone();
     assert_eq!(
         blob_objects(&blobs, &owned, 1).await,
-        2,
-        "the retired `Create` and the other chunk stay for the owner's delete or create"
+        3,
+        "the retired `Create`, the other chunk and the deletion record stay for the owner's \
+         delete or create"
     );
     assert!(
         !taking_over
@@ -7573,6 +7574,17 @@ async fn a_create_over_the_debris_of_a_stopped_delete_removes_it_first(_tracing:
                 .starts_with("chunk-1-1-")
         })
         .unwrap();
+    // The delete writes its deletion record before it retires the anchor.
+    blobs
+        .put_raw(
+            "test",
+            "mark",
+            namespace.clone(),
+            &Path::new(&incarnation_directory(&owned.agent_id, TEST_FINGERPRINT)).join("deleted"),
+            b"deleted",
+        )
+        .await
+        .unwrap();
     let (_, validator) = blobs
         .get_archive_chunk(&namespace, &anchor)
         .await
@@ -7613,6 +7625,59 @@ async fn a_create_over_the_debris_of_a_stopped_delete_removes_it_first(_tracing:
     );
     assert_eq!(blob_objects(&blobs, &owned, 1).await, 0);
     drop(oplog);
+}
+
+/// A removal of debris decides that the agent holds debris and then runs after a newer owner
+/// created the agent again, published it and released its rows, which removed the level's epoch
+/// record: the removal passes its fence, and it must keep the newer incarnation, whose directory
+/// no delete marked.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_debris_removal_keeps_an_incarnation_that_no_delete_marked(_tracing: &Tracing) {
+    let indexed = Arc::new(ReadCountingIndexedStorage::new());
+    let blob_storage = Arc::new(ReadCountingBlobStorage::new());
+    let (_, owned, metadata) = archive_open_agent("debris-removal-versus-recreate");
+    let recreated = BTreeMap::from([
+        (OplogIndex::INITIAL, anchor_create_entry(&owned, &metadata)),
+        (OplogIndex::from_u64(2), OplogEntry::suspend().rounded()),
+    ]);
+    let newer = blob_archive(indexed.clone(), blob_storage.clone(), 1);
+    let handle = newer
+        .open(
+            &owned,
+            AgentMode::Durable,
+            RECREATED_FINGERPRINT,
+            Some(ShardEpoch(6)),
+        )
+        .await
+        .unwrap();
+    handle
+        .append(&recreated.clone().into_iter().collect::<Vec<_>>())
+        .await
+        .unwrap();
+    handle.release_rows().await.unwrap();
+    drop(handle);
+
+    let removed = blob_archive(indexed.clone(), blob_storage.clone(), 1)
+        .delete(
+            &owned,
+            AgentMode::Durable,
+            ArchiveIncarnations::AllExcept(TEST_FINGERPRINT),
+            Some(ShardEpoch(5)),
+        )
+        .await;
+
+    assert!(
+        newer.exists(&owned, AgentMode::Durable).await.unwrap(),
+        "the newer incarnation survives the removal of debris, which returned {removed:?}"
+    );
+    assert_eq!(
+        newer
+            .read_source(&owned, AgentMode::Durable, OplogIndex::INITIAL, 2)
+            .await
+            .unwrap(),
+        recreated
+    );
 }
 
 /// First admission after a delete: a constructor that captured its epoch before a newer owner

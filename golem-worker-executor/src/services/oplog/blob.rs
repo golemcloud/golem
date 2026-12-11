@@ -186,6 +186,11 @@ impl OplogArchiveService for BlobOplogArchiveService {
     /// record no longer refuses, as after that owner released its rows, cannot remove the
     /// objects or the retention record of the agent created again.
     ///
+    /// A delete of one incarnation (`Only`) writes the record [`discovery::deletion_key`] in its
+    /// directory before it retires the `Create` chunk. A removal of debris (`AllExcept`) removes
+    /// only directories that hold that record and no published `Create` chunk, so it never takes
+    /// the directory of a live incarnation that a create made after it decided there was debris.
+    ///
     /// With `Some(expected_epoch)`, a level that holds `Create` gives it up only to that epoch.
     /// The delete reads each `Create` chunk with its validator before it checks the epoch, and
     /// replaces the chunk with a retired marker only while it still holds those bytes. A writable
@@ -220,10 +225,34 @@ impl OplogArchiveService for BlobOplogArchiveService {
                 )
                 .await
                 .map_err(|error| maintenance("list the incarnations of", &error))?
-                .into_keys()
-                .filter(|directory| *directory != kept)
+                .into_iter()
+                .filter(|(directory, listing)| {
+                    *directory != kept && listing.deleted && !listing.anchored
+                })
+                .map(|(directory, _)| directory)
                 .collect()
             }
+        };
+        // Only the delete of an incarnation marks its directory deleted; the removal of debris
+        // removes only marked directories, so it never removes a live incarnation that it did
+        // not see when it decided that the agent holds debris.
+        let marked = match incarnations {
+            ArchiveIncarnations::Only(_) => directories.as_slice(),
+            ArchiveIncarnations::AllExcept(_) => &[],
+        };
+        let mark_deleted = async || -> Result<(), OplogError> {
+            for directory in marked {
+                self.blob_storage
+                    .with("blob_oplog", "mark_deleted")
+                    .put_raw(
+                        namespace.clone(),
+                        Path::new(&discovery::deletion_key(directory)),
+                        b"deleted",
+                    )
+                    .await
+                    .map_err(|error| maintenance("mark the deletion of", &error))?;
+            }
+            Ok(())
         };
         if let Some(expected_epoch) = expected_epoch {
             // The read comes before the check: an open that pins after the read changes the
@@ -241,6 +270,7 @@ impl OplogArchiveService for BlobOplogArchiveService {
             // rows), so a newer owner's record refuses it before it touches the level.
             fence.record_epoch(expected_epoch).await?;
             fence.check_epoch(expected_epoch).await?;
+            mark_deleted().await?;
             for (path, validator, _) in anchors {
                 let retired = self
                     .blob_storage
@@ -253,7 +283,19 @@ impl OplogArchiveService for BlobOplogArchiveService {
                     .await
                     .map_err(|error| maintenance("retire the anchor of", &error))?;
                 if !retired {
-                    // A newer owner's open pinned it; its record refuses the check.
+                    // A newer owner's open pinned it; its record refuses the check. The mark
+                    // goes, so the live incarnation does not look deleted; a mark that stays
+                    // after a crash here is harmless while the anchor stays published.
+                    for directory in marked {
+                        let _ = self
+                            .blob_storage
+                            .with("blob_oplog", "unmark_deleted")
+                            .delete(
+                                namespace.clone(),
+                                Path::new(&discovery::deletion_key(directory)),
+                            )
+                            .await;
+                    }
                     fence.check_epoch(expected_epoch).await?;
                     return Err(maintenance(
                         "retire the anchor of",
@@ -261,6 +303,9 @@ impl OplogArchiveService for BlobOplogArchiveService {
                     ));
                 }
             }
+        }
+        if expected_epoch.is_none() {
+            mark_deleted().await?;
         }
         // A newer owner that recorded its epoch since refuses the removal of its record, and the
         // directories stay.

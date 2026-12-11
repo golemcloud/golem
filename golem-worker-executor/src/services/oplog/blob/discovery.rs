@@ -61,6 +61,15 @@ pub fn retention_key(directory: &str) -> String {
     join_blob_key(directory, "retention")
 }
 
+/// The key of the record that a delete of the incarnation writes before it retires the
+/// incarnation's `Create` chunk. Its name is not a chunk name, so the listings of the archive
+/// pass over it. The removal of debris before a create removes only directories that hold it.
+pub fn deletion_key(directory: &str) -> String {
+    join_blob_key(directory, DELETION_RECORD)
+}
+
+const DELETION_RECORD: &str = "deleted";
+
 /// A fresh key in the incarnation's directory for a chunk holding the entries `first..=last`.
 pub fn chunk_key(directory: &str, first: OplogIndex, last: OplogIndex) -> String {
     join_blob_key(
@@ -203,6 +212,8 @@ pub struct IncarnationListing {
     pub published: bool,
     /// The directory holds a published `Create` chunk, the anchor of a live incarnation.
     pub anchored: bool,
+    /// The directory holds the record of a delete of its incarnation ([`deletion_key`]).
+    pub deleted: bool,
     /// The published chunks of the directory, in listing order, so a read of the incarnation
     /// needs no second listing.
     pub chunks: Vec<(OplogIndex, OplogIndex, Box<Path>)>,
@@ -237,6 +248,10 @@ pub async fn incarnations(
                 return ControlFlow::Continue(());
             };
             let listing = incarnations.entry(directory.to_string()).or_default();
+            listing.deleted |= blob
+                .path
+                .file_name()
+                .is_some_and(|name| name == DELETION_RECORD);
             if let Some((_, first, last)) = listed_chunk(&blob) {
                 listing.published = true;
                 listing.anchored |= first == OplogIndex::INITIAL && last == OplogIndex::INITIAL;
