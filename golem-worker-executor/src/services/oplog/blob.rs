@@ -377,6 +377,22 @@ impl OplogArchiveService for BlobOplogArchiveService {
         .await
     }
 
+    async fn holds_debris(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> OplogArchiveResult<bool> {
+        Ok(discovery::incarnations(
+            self.blob_storage.as_ref(),
+            &self.namespace(owned_agent_id, agent_mode),
+            &owned_agent_id.agent_id,
+            None,
+        )
+        .await?
+        .values()
+        .any(|listing| listing.published || listing.deleted))
+    }
+
     async fn scan_for_type(
         &self,
         environment_id: &EnvironmentId,

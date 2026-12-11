@@ -264,6 +264,18 @@ pub trait OplogArchiveService: Debug + Send + Sync {
         agent_mode: AgentMode,
     ) -> OplogArchiveResult<bool>;
 
+    /// Whether the archive holds anything of the agent that a removal of debris must remove: an
+    /// entry, or what a stopped delete left of an incarnation. A level that keeps a deletion
+    /// record after the entries it marks answers for that record too, which [`Self::exists`]
+    /// does not count.
+    async fn holds_debris(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> OplogArchiveResult<bool> {
+        self.exists(owned_agent_id, agent_mode).await
+    }
+
     /// Scans the oplog archive for all workers belonging to the given component, in a paginated way.
     ///
     /// `modes` selects which agent modes to scan. `Some(mode)` scans only that mode;

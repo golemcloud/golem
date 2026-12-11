@@ -1679,7 +1679,14 @@ impl<B> ReadCountingBlobStorage<B> {
     }
 
     fn fail_next_delete(&self) {
-        self.fail_delete_after.store(1, Ordering::Relaxed);
+        self.fail_delete_after(0);
+    }
+
+    /// Fails the removal, of one object or of a directory, that follows `successful_deletes`
+    /// removals, before it reaches the storage.
+    fn fail_delete_after(&self, successful_deletes: usize) {
+        self.fail_delete_after
+            .store(successful_deletes + 1, Ordering::Relaxed);
     }
 
     fn hold_next_put(&self) {
@@ -7736,6 +7743,56 @@ async fn a_partly_failed_delete_leaves_its_chunks_to_the_removal_of_debris(_trac
     );
     let blobs: Arc<dyn BlobStorage + Send + Sync> = blob_storage.clone();
     assert_eq!(blob_objects(&blobs, &owned, 1).await, 0);
+}
+
+/// A delete that removed every chunk of its incarnation and then failed to remove the directory
+/// leaves only the deletion record, which holds no entry: a later create's removal of debris
+/// still finds it and removes it.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_deletion_record_that_a_failed_delete_left_alone_is_removed_by_the_next_create(
+    _tracing: &Tracing,
+) {
+    let (indexed, blob_storage, owned, metadata, _) =
+        blob_anchored_agent("record-left-by-failed-delete").await;
+    let blobs: Arc<dyn BlobStorage + Send + Sync> = blob_storage.clone();
+    let chunks = blob_objects(&blobs, &owned, 1).await;
+    blob_storage.fail_delete_after(chunks);
+    let deleted = blob_archive(indexed.clone(), blob_storage.clone(), 1)
+        .delete(
+            &owned,
+            AgentMode::Durable,
+            ArchiveIncarnations::Only(TEST_FINGERPRINT),
+            Some(ShardEpoch(5)),
+        )
+        .await;
+    assert!(deleted.is_err(), "the injected failure reaches the caller");
+    assert_eq!(
+        blob_objects(&blobs, &owned, 1).await,
+        1,
+        "only the deletion record stays"
+    );
+
+    let service = blob_anchored_service(&indexed, &blob_storage).await;
+    assert!(!service.exists(&owned, AgentMode::Durable).await.unwrap());
+    let oplog = service
+        .create(
+            &mut service.lock_lifecycle(&owned.agent_id).await,
+            &owned,
+            AgentMode::Durable,
+            anchor_create_entry(&owned, &metadata),
+            AgentMetadata {
+                fingerprint: RECREATED_FINGERPRINT,
+                ..metadata.clone()
+            },
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            Some(ShardEpoch(6)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blob_objects(&blobs, &owned, 1).await, 0);
+    drop(oplog);
 }
 
 /// First admission after a delete: a constructor that captured its epoch before a newer owner

@@ -65,7 +65,7 @@ impl MultiLayerOplogService {
             .map_err(unreadable)?;
         for layer in &self.lower {
             debris |= layer
-                .exists(owned_agent_id, agent_mode)
+                .holds_debris(owned_agent_id, agent_mode)
                 .await
                 .map_err(|error| unreadable(error.to_string()))?;
         }
