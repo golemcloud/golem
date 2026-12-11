@@ -249,6 +249,7 @@ fn test_observer_layers()
         invocation_waits::layer(),
         scheduler_waits::layer(),
         entity_fence_waits::layer(),
+        scope_cards::secret_egress::layer(),
     ]
 }
 

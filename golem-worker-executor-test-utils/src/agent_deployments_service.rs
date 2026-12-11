@@ -216,6 +216,28 @@ impl TestEnvironmentStateService {
             .insert(secret.path.clone(), secret);
     }
 
+    /// Deletes the secret at `path` with all its revisions, as the registry does.
+    pub fn remove_agent_secret(
+        &self,
+        environment_id: EnvironmentId,
+        path: &CanonicalAgentSecretPath,
+    ) {
+        let removed = self
+            .agent_secrets
+            .write()
+            .unwrap()
+            .get_mut(&environment_id)
+            .and_then(|secrets| secrets.remove(path));
+        if let Some(secret) = removed {
+            self.agent_secret_history
+                .write()
+                .unwrap()
+                .retain(|(environment, id, _), _| {
+                    *environment != environment_id || *id != secret.id
+                });
+        }
+    }
+
     pub fn agent_secret_revision_calls(&self) -> usize {
         self.agent_secret_revision_calls.load(Ordering::SeqCst)
     }

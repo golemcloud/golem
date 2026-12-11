@@ -513,6 +513,187 @@ async fn processor_foreign_secret_results_require_cards_including_mixed_batches(
     Ok(())
 }
 
+/// E6 of secret egress: an operator-authorized processor invocation bypasses permission
+/// targets, but never the destinations of a secret it substitutes (O1).
+#[test]
+#[timeout("3m")]
+async fn processor_secret_egress_is_limited_to_the_secret_destinations(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] provider_component: &PrecompiledComponent,
+    #[tagged_as("processor_component")] processor_component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use crate::scope_cards::{ScopeCardAuthority, ScopeCardService, configure_scope_card_root};
+    use golem_common::model::agent_secret::{
+        AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
+    };
+    use golem_common::model::card::{StoredCard, parse_polymorphic_permission};
+    use golem_common::model::component_metadata::ComponentProvisionConfig;
+    use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
+    use golem_service_base::model::agent_secret::AgentSecret;
+    use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Each server counts the requests that carry the secret value.
+    let value = format!("v-gol1141-{}", Uuid::new_v4());
+    let counting_server = |value: String| {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let router = Router::new().fallback(move |headers: axum::http::HeaderMap| {
+            let counter = counter.clone();
+            let value = value.clone();
+            async move {
+                if headers
+                    .get("x-api-key")
+                    .and_then(|header| header.to_str().ok())
+                    == Some(&value)
+                {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                "ok"
+            }
+        });
+        (hits, router)
+    };
+    let (allowed_hits, allowed_router) = counting_server(value.clone());
+    let (outside_hits, outside_router) = counting_server(value.clone());
+    let allowed = LocalHttpServer::serve(allowed_router).await?;
+    let outside = LocalHttpServer::serve(outside_router).await?;
+
+    let context = TestContext::new(last_unique_id);
+    let environments = Arc::new(TestEnvironmentStateService::default());
+    let authority = Arc::new(ScopeCardAuthority::default());
+    environments.set_agent_secret(AgentSecret {
+        id: AgentSecretId::new(),
+        environment_id: context.default_environment_id,
+        owner: AgentSecretOwner::Environment,
+        path: CanonicalAgentSecretPath(vec!["secretPath".into()]),
+        revision: AgentSecretRevision::INITIAL,
+        destinations: vec![format!("http://127.0.0.1:{}", allowed.port()).parse()?],
+        secret_type: SchemaGraph::anonymous(SchemaType::string()),
+        secret_value: Some(SchemaValue::String(value.clone())),
+    });
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            create_card_service: Some(Arc::new({
+                let authority = authority.clone();
+                move || {
+                    Arc::new(ScopeCardService {
+                        authority: authority.clone(),
+                    })
+                }
+            })),
+            environment_state_service: Some(environments.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let provider_component = executor
+        .component_dep(&context.default_environment_id, provider_component)
+        .unique()
+        .update_agent_provision_config("SecretHandleAgent", |config| {
+            config.initial_permissions.lower_bound.positive.push(
+                parse_polymorphic_permission(
+                    "secret(test@golem/test-app/test-env) @ * : hold : secretPath",
+                )
+                .unwrap(),
+            );
+        })
+        .store()
+        .await?;
+    let provider_key = agent_key!("SecretHandleAgent", "egress-provider");
+    configure_scope_card_root(&authority, &provider_component, &provider_key)?;
+    let provider = executor
+        .start_agent(&provider_component.id, provider_key)
+        .await?;
+    executor
+        .wait_for_status(&provider, AgentStatus::Idle, Duration::from_secs(20))
+        .await?;
+    let metadata = executor.get_worker_metadata(&provider).await?;
+    let first_entry = executor
+        .stored_oplog(&provider.agent_id)
+        .await
+        .into_iter()
+        .next()
+        .expect("the provider has an oplog");
+
+    let (tx, mut callbacks) = tokio::sync::mpsc::unbounded_channel();
+    let callback = LocalHttpServer::serve(Router::new().route(
+        "/batch",
+        post(move |Json(body): Json<serde_json::Value>| {
+            let tx = tx.clone();
+            async move {
+                tx.send(body).unwrap();
+            }
+        }),
+    ))
+    .await?;
+    let processor = executor
+        .component_dep(&context.default_environment_id, processor_component)
+        .unique()
+        .store()
+        .await?;
+    let mut config = ComponentProvisionConfig::default();
+    config
+        .initial_permissions
+        .lower_positive
+        .push(parse_polymorphic_permission(
+            "agent(?env/*/*) @ * : invoke : *",
+        )?);
+    authority.add_card(StoredCard::Polymorphic(config.initial_permissions.clone()));
+    deps.component_writer
+        .set_component_provision_config(&processor.id, processor.revision, config)
+        .await?;
+
+    let processor_agent =
+        OwnedAgentId::new(context.default_environment_id, &AgentId::random_reserved());
+    deliver(
+        &executor,
+        ProcessOplogEntriesRequest {
+            agent_id: Some(processor_agent.agent_id.into()),
+            component_id: Some(processor.id.into()),
+            environment_id: Some(context.default_environment_id.into()),
+            component_revision: processor.revision.into(),
+            idempotency_key: Some(InvocationId(Uuid::new_v4()).into()),
+            account_id: Some(context.account_id.into()),
+            config: [
+                ("callback-url".into(), callback.url("/batch")),
+                ("secret-provider".into(), provider.agent_id.to_string()),
+                (
+                    "egress-probe-url".into(),
+                    format!("{},{}", allowed.url("/"), outside.url("/")),
+                ),
+            ]
+            .into(),
+            metadata: Some(metadata.try_into().map_err(anyhow::Error::msg)?),
+            first_entry_index: 1,
+            entries: vec![first_entry.try_into().map_err(anyhow::Error::msg)?],
+            auth_ctx: Some(AuthCtx::system().into()),
+            caller: Some(callers::anonymous().into()),
+        },
+    )
+    .await?;
+    let batch = tokio::time::timeout(Duration::from_secs(30), callbacks.recv())
+        .await?
+        .unwrap();
+
+    assert_eq!(
+        batch["egress_probe"],
+        serde_json::json!({"Ok": [{"Ok": 200}, {"Err": "egress-auth:destination"}]}),
+        "operator authority reaches the destination and nothing else"
+    );
+    assert_eq!(allowed_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        outside_hits.load(Ordering::SeqCst),
+        0,
+        "no value may reach a non-destination"
+    );
+    Ok(())
+}
+
 #[test]
 #[timeout("120s")]
 async fn processor_reserved_id_is_rejected_at_ingress(

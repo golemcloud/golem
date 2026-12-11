@@ -21,6 +21,7 @@ use crate::durable_host::{DurableWorkerCtx, OwnerRuntime};
 use crate::services::environment_state::EnvironmentStateService;
 use crate::workerctx::WorkerCtx;
 use golem_common::base_model::oplog::secret::SecretStandInIdentity;
+use golem_common::model::AgentId;
 use golem_common::model::agent::ResolvedOwnerContext;
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
@@ -31,13 +32,16 @@ use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{PermissionTarget, SecretVerb};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::payload::types::{SecretEgressError, SecretRevealError};
+use golem_common::schema::SchemaValue;
 use golem_common::schema::schema_value::SecretValuePayload;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::auth::AuthorizationError;
 use std::collections::HashMap;
+use std::sync::Arc;
 use wasmtime::component::{Accessor, HasSelf};
 
-pub(super) const STAND_IN_PREFIX: &str = "golem_secret_";
+pub(crate) const STAND_IN_PREFIX: &str = "golem_secret_";
 
 pub(crate) fn is_secret_stand_in(value: &str) -> bool {
     value.strip_prefix(STAND_IN_PREFIX).is_some_and(|suffix| {
@@ -52,13 +56,26 @@ pub(crate) fn is_secret_stand_in(value: &str) -> bool {
 #[derive(Debug, Clone)]
 pub enum SecretEgressOperation<L> {
     Disguise,
+    /// A send by a host client. `revision` is `None` for a new request, which takes the
+    /// secret's current revision, and the recorded revision for a resend of a recorded request.
     HostClient {
         destination: Box<NormalizedHttpTarget>,
         location: L,
+        revision: Option<AgentSecretRevision>,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A secret value in host memory, on its way to the wire. `Debug` never prints it.
+#[derive(Clone, PartialEq)]
+pub struct SecretMaterial(pub Box<SchemaValue>);
+
+impl std::fmt::Debug for SecretMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretMaterial(‹redacted›)")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedSecretRevision<L> {
     pub environment_id: EnvironmentId,
     pub owner: AgentSecretOwner,
@@ -66,9 +83,10 @@ pub struct ResolvedSecretRevision<L> {
     pub path: CanonicalAgentSecretPath,
     pub revision: AgentSecretRevision,
     pub location: L,
+    pub material: SecretMaterial,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SecretEgressResolution<L> {
     Disguise,
     HostClient(ResolvedSecretRevision<L>),
@@ -79,16 +97,19 @@ pub enum SecretEgressSource<'a> {
     StandIn(&'a str),
 }
 
-/// Resolves a held handle or holder-bound token for a new live operation. The caller records its own result and
-/// calls this only when performing a new decision, never for a completed replay.
-/// No Store borrow survives an await, and no secret value leaves this boundary.
-pub async fn resolve_secret<U: Send + 'static, Ctx: WorkerCtx, L: Send>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
-    source: SecretEgressSource<'_>,
-    operation: SecretEgressOperation<L>,
-) -> Result<Result<SecretEgressResolution<L>, SecretEgressError>, WorkerExecutorError> {
-    let context = accessor.with(|mut access| {
-        let ctx = access.get();
+/// The holder's side of an egress decision, read from its Store in one window.
+pub(crate) struct EgressHolder {
+    environments: Arc<dyn EnvironmentStateService>,
+    environment_id: EnvironmentId,
+    agent_id: AgentId,
+    snapshot_authorization: bool,
+}
+
+impl EgressHolder {
+    /// Refuses tool, entity and component-baseline contexts before any lookup.
+    pub(crate) fn of<Ctx: WorkerCtx>(
+        ctx: &DurableWorkerCtx<Ctx>,
+    ) -> Result<Self, SecretEgressError> {
         if !egress_invocation_allowed(
             ctx.owner_context(),
             !matches!(ctx.runtime(), OwnerRuntime::Agent)
@@ -96,6 +117,72 @@ pub async fn resolve_secret<U: Send + 'static, Ctx: WorkerCtx, L: Send>(
         ) {
             return Err(SecretEgressError::UnsupportedInvocation);
         }
+        Ok(Self {
+            environments: ctx.state.environment_state_service.clone(),
+            environment_id: ctx.owner_component_metadata().environment_id,
+            agent_id: *ctx.agent_id(),
+            snapshot_authorization: ctx.state.durability_is_suppressed() && !ctx.state.is_live(),
+        })
+    }
+
+    /// The secret a stand-in names for this holder only.
+    pub(crate) fn stand_in<Ctx: WorkerCtx>(
+        &self,
+        ctx: &DurableWorkerCtx<Ctx>,
+        stand_in: &str,
+    ) -> Option<(SecretStandInIdentity, Vec<String>)> {
+        ctx.state
+            .secret_stand_ins
+            .lookup(self.environment_id, self.agent_id, stand_in)
+            .map(|mapping| (mapping.identity.clone(), mapping.path.clone()))
+    }
+
+    /// Resolves one secret for a new live operation, or re-decides a recorded one before a
+    /// resend. `authorize` decides the permission targets with the caller's live authority; it
+    /// is skipped while a snapshot loads, as for every other check, but the destinations of the
+    /// revision are checked in every mode.
+    pub(crate) async fn resolve<L>(
+        &self,
+        identity: &SecretStandInIdentity,
+        config_key: Option<&[String]>,
+        operation: SecretEgressOperation<L>,
+        authorize: impl AsyncFnOnce(
+            Vec<PermissionTarget>,
+            OperatorBypass,
+        )
+            -> Result<Result<(), SecretEgressError>, WorkerExecutorError>,
+    ) -> Result<Result<SecretEgressResolution<L>, SecretEgressError>, WorkerExecutorError> {
+        let snapshot_authorization = self.snapshot_authorization;
+        resolve_operation(
+            self.environments.as_ref(),
+            self.environment_id,
+            identity,
+            config_key,
+            operation,
+            async |targets, bypass| {
+                if snapshot_authorization {
+                    // Match snapshot-load authorization without bypassing the revision's destinations.
+                    return Ok(Ok(()));
+                }
+                authorize(targets, bypass).await
+            },
+        )
+        .await
+    }
+}
+
+/// Resolves a held handle or holder-bound token for a new live operation. The caller records its own result and
+/// calls this only when performing a new decision, never for a completed replay.
+/// No Store borrow survives an await, and the value leaves this boundary only as
+/// [`SecretMaterial`] for a host client to put on the wire.
+pub async fn resolve_secret<U: Send + 'static, Ctx: WorkerCtx, L: Send>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    source: SecretEgressSource<'_>,
+    operation: SecretEgressOperation<L>,
+) -> Result<Result<SecretEgressResolution<L>, SecretEgressError>, WorkerExecutorError> {
+    let context = accessor.with(|mut access| {
+        let ctx = access.get();
+        let holder = EgressHolder::of(ctx)?;
         let (identity, path) = match source {
             SecretEgressSource::Handle(handle) => {
                 let entry = SecretEntry::from_snapshot(handle)
@@ -103,61 +190,43 @@ pub async fn resolve_secret<U: Send + 'static, Ctx: WorkerCtx, L: Send>(
                 (entry.identity(), entry.config_key)
             }
             SecretEgressSource::StandIn(token) => {
-                let mapping = ctx
-                    .state
-                    .secret_stand_ins
-                    .lookup(
-                        ctx.owner_component_metadata().environment_id,
-                        *ctx.agent_id(),
-                        token,
-                    )
+                let (identity, path) = holder
+                    .stand_in(ctx, token)
                     .ok_or(SecretEgressError::StandInUnavailable)?;
-                (mapping.identity.clone(), Some(mapping.path.clone()))
+                (identity, Some(path))
             }
         };
-        Ok((
-            ctx.state.environment_state_service.clone(),
-            ctx.owner_component_metadata().environment_id,
-            ctx.state.durability_is_suppressed() && !ctx.state.is_live(),
-            identity,
-            path,
-        ))
+        Ok((holder, identity, path))
     });
-    let (environments, holder_environment_id, snapshot_authorization, identity, path) =
-        match context {
-            Ok(context) => context,
-            Err(error) => return Ok(Err(error)),
-        };
-    resolve_operation(
-        environments.as_ref(),
-        holder_environment_id,
-        &identity,
-        path.as_deref(),
-        operation,
-        async |targets, bypass| {
-            if snapshot_authorization {
-                // Match snapshot-load authorization without bypassing the revision's destinations.
-                return Ok(Ok(()));
-            }
-            Ok(authorize_live_permissions_at_serialized_access_with(
-                accessor,
-                accessor.getter(),
-                &targets,
-                bypass,
-            )
-            .await?
-            .map(|_| ())
-            .map_err(authorization_refusal))
-        },
-    )
-    .await
+    let (holder, identity, path) = match context {
+        Ok(context) => context,
+        Err(error) => return Ok(Err(error)),
+    };
+    holder
+        .resolve(
+            &identity,
+            path.as_deref(),
+            operation,
+            async |targets, bypass| {
+                Ok(authorize_live_permissions_at_serialized_access_with(
+                    accessor,
+                    accessor.getter(),
+                    &targets,
+                    bypass,
+                )
+                .await?
+                .map(|_| ())
+                .map_err(authorization_refusal))
+            },
+        )
+        .await
 }
 
 fn egress_invocation_allowed(owner: &ResolvedOwnerContext, entity_scope: bool) -> bool {
     !entity_scope && !matches!(owner, ResolvedOwnerContext::ComponentBaseline)
 }
 
-fn authorization_refusal(error: AuthorizationError) -> SecretEgressError {
+pub(crate) fn authorization_refusal(error: AuthorizationError) -> SecretEgressError {
     match error {
         AuthorizationError::PermissionNotAllowed(target)
         | AuthorizationError::PermissionEvaluationFailed { target, .. }
@@ -216,28 +285,29 @@ async fn resolve_operation<L>(
     let SecretEgressOperation::HostClient {
         destination,
         location,
+        revision,
     } = operation
     else {
         return Ok(Ok(SecretEgressResolution::Disguise));
     };
-    let Some(mut secret) = environments
-        .get_agent_secret_revision(
-            identity.environment_id,
-            owner,
-            AgentSecretId(identity.secret_id),
-            CanonicalAgentSecretPath(
-                config_key
-                    .expect("authorized canonical secret path")
-                    .to_vec(),
-            ),
-            AgentSecretRevisionSelector::Current,
-            AgentSecretReadMode::Live,
-        )
-        .await?
+    let path = CanonicalAgentSecretPath(
+        config_key
+            .expect("authorized canonical secret path")
+            .to_vec(),
+    );
+    let Some(mut secret) = revision_for_egress(
+        environments,
+        identity.environment_id,
+        owner,
+        AgentSecretId(identity.secret_id),
+        path,
+        revision,
+    )
+    .await?
     else {
         return Ok(Err(SecretEgressError::Unavailable));
     };
-    let has_value = secret.secret_value.take().is_some();
+    let material = secret.secret_value.take();
     let scheme = match destination.scheme.parse::<SecretDestinationScheme>() {
         Ok(scheme) => scheme,
         Err(_) => return Ok(Err(SecretEgressError::DestinationRejected)),
@@ -249,9 +319,9 @@ async fn resolve_operation<L>(
     {
         return Ok(Err(SecretEgressError::DestinationRejected));
     }
-    if !has_value {
+    let Some(material) = material else {
         return Ok(Err(SecretEgressError::Unavailable));
-    }
+    };
     Ok(Ok(SecretEgressResolution::HostClient(
         ResolvedSecretRevision {
             environment_id: secret.environment_id,
@@ -260,8 +330,47 @@ async fn resolve_operation<L>(
             path: secret.path,
             revision: secret.revision,
             location,
+            material: SecretMaterial(Box::new(material)),
         },
     )))
+}
+
+/// The value source of every egress path. The environment-state cache answers for an
+/// environment secret when it holds exactly the wanted revision (any revision for a new request,
+/// which takes the current one), with no registry call. Otherwise the registry reads it in live
+/// mode, so a deleted secret reads as not found. The cache never answers for another revision,
+/// so a lagging invalidation cannot change what a resend sends.
+async fn revision_for_egress(
+    environments: &dyn EnvironmentStateService,
+    environment_id: EnvironmentId,
+    owner: AgentSecretOwner,
+    secret_id: AgentSecretId,
+    path: CanonicalAgentSecretPath,
+    revision: Option<AgentSecretRevision>,
+) -> Result<Option<AgentSecret>, WorkerExecutorError> {
+    if matches!(owner, AgentSecretOwner::Environment)
+        && let Some(cached) = environments
+            .get_agent_secrets(environment_id)
+            .await?
+            .remove(&path)
+        && cached.id == secret_id
+        && revision.is_none_or(|revision| revision == cached.revision)
+    {
+        return Ok(Some(cached));
+    }
+    environments
+        .get_agent_secret_revision(
+            environment_id,
+            owner,
+            secret_id,
+            path,
+            revision.map_or(
+                AgentSecretRevisionSelector::Current,
+                AgentSecretRevisionSelector::Fixed,
+            ),
+            AgentSecretReadMode::Live,
+        )
+        .await
 }
 
 /// Builds a target from the secret's environment, never from the holder's environment.
@@ -415,6 +524,7 @@ mod tests {
         lookups: Mutex<Vec<EnvironmentId>>,
         revision: Mutex<Option<AgentSecret>>,
         revision_requests: Mutex<Vec<(AgentSecretRevisionSelector, AgentSecretReadMode)>>,
+        cached: Mutex<HashMap<CanonicalAgentSecretPath, AgentSecret>>,
         owner_error: AtomicBool,
         revision_error: AtomicBool,
     }
@@ -442,7 +552,7 @@ mod tests {
             &self,
             _: EnvironmentId,
         ) -> Result<HashMap<CanonicalAgentSecretPath, AgentSecret>, WorkerExecutorError> {
-            unreachable!()
+            Ok(self.cached.lock().unwrap().clone())
         }
         async fn get_agent_secret_revision(
             &self,
@@ -728,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    async fn host_client_authorizes_before_fetch_and_returns_current_revision_without_value() {
+    async fn host_client_authorizes_before_fetch_and_redacts_the_value_it_returns() {
         use golem_common::model::card::network_target::http_target;
         for (grants, denial) in [
             (vec![NETWORK], Some(SecretEgressError::HoldDenied)),
@@ -748,6 +858,7 @@ mod tests {
                         .unwrap()
                         .into(),
                     location: "authorization",
+                    revision: None,
                 },
                 async |targets, bypass| {
                     assert_eq!(bypass, OperatorBypass::CardRequired);
@@ -772,6 +883,9 @@ mod tests {
                         path: CanonicalAgentSecretPath(vec!["key".into()]),
                         revision: AgentSecretRevision::new(7).unwrap(),
                         location: "authorization",
+                        material: SecretMaterial(Box::new(SchemaValue::String(
+                            "private-value-not-returned".into()
+                        ))),
                     }))
                 );
                 assert!(!format!("{result:?}").contains("private-value-not-returned"));
@@ -783,6 +897,82 @@ mod tests {
                     )]
                 );
             }
+        }
+    }
+
+    #[test]
+    async fn host_client_reads_the_cache_only_for_the_exact_revision() {
+        use golem_common::model::card::network_target::http_target;
+        let r5 = AgentSecretRevision::new(5).unwrap();
+        let r7 = AgentSecretRevision::new(7).unwrap();
+        for (case, revision, cache_id_matches, expected_reads, expected_value) in [
+            ("current, cached", None, true, vec![], "cached-r7"),
+            ("recorded r7, cached", Some(r7), true, vec![], "cached-r7"),
+            (
+                "recorded r5 after rotation",
+                Some(r5),
+                true,
+                vec![(
+                    AgentSecretRevisionSelector::Fixed(r5),
+                    AgentSecretReadMode::Live,
+                )],
+                "registry-r5",
+            ),
+            (
+                "current, cache holds a recreated secret",
+                None,
+                false,
+                vec![(
+                    AgentSecretRevisionSelector::Current,
+                    AgentSecretReadMode::Live,
+                )],
+                "registry-r5",
+            ),
+        ] {
+            let (environments, entry) = egress_fixture();
+            let mut registry = environments.revision.lock().unwrap().clone().unwrap();
+            let mut cached = registry.clone();
+            registry.revision = r5;
+            registry.secret_value = Some(SchemaValue::String("registry-r5".into()));
+            *environments.revision.lock().unwrap() = Some(registry);
+            cached.secret_value = Some(SchemaValue::String("cached-r7".into()));
+            if !cache_id_matches {
+                cached.id = AgentSecretId::new();
+            }
+            environments
+                .cached
+                .lock()
+                .unwrap()
+                .insert(cached.path.clone(), cached);
+
+            let result = resolve_operation(
+                &environments,
+                entry.environment_id,
+                &entry.identity(),
+                entry.config_key.as_deref(),
+                SecretEgressOperation::HostClient {
+                    destination: http_target("https://api.example.com").unwrap().into(),
+                    location: (),
+                    revision,
+                },
+                async |_, _| Ok(Ok(())),
+            )
+            .await
+            .unwrap();
+
+            let Ok(SecretEgressResolution::HostClient(resolved)) = result else {
+                panic!("{case}: expected a resolution, got {result:?}");
+            };
+            assert_eq!(
+                resolved.material,
+                SecretMaterial(Box::new(SchemaValue::String(expected_value.into()))),
+                "{case}"
+            );
+            assert_eq!(
+                *environments.revision_requests.lock().unwrap(),
+                expected_reads,
+                "{case}"
+            );
         }
     }
 
@@ -809,6 +999,7 @@ mod tests {
                         .unwrap()
                         .into(),
                     location: (),
+                    revision: None,
                 },
                 async |_, bypass| {
                     assert_eq!(bypass, OperatorBypass::Allowed);
@@ -884,6 +1075,7 @@ mod tests {
                 SecretEgressOperation::HostClient {
                     destination: http_target("https://api.example.com").unwrap().into(),
                     location: (),
+                    revision: None,
                 },
                 async |_, _| {
                     if failure == "authorization" {
