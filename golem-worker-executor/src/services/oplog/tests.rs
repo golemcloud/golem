@@ -9751,11 +9751,14 @@ async fn a_blob_upload_paused_across_a_delete_and_a_same_epoch_recreate_cannot_l
 }
 
 /// A reservation that the deleted incarnation sent before the delete, and that lands after the
-/// agent was created again with the same ID at the same epoch, is invisible to the new
-/// incarnation, and the new incarnation's next writable open retires it.
+/// agent was created again with the same ID at the same epoch, lands in the deleted incarnation's
+/// directory. The new incarnation never reads it and never settles it: the zero-byte object stays
+/// there, and listings ignore it.
 #[test]
 #[test_r::timeout("30s")]
-async fn a_late_reservation_of_a_deleted_incarnation_is_invisible_and_retired(_tracing: &Tracing) {
+async fn a_late_reservation_of_a_deleted_incarnation_stays_invisible_in_its_directory(
+    _tracing: &Tracing,
+) {
     let entries = transfer_test_entries().into_iter().collect::<Vec<_>>();
     let storage = Arc::new(ReadCountingBlobStorage::new());
     let blobs: Arc<dyn BlobStorage + Send + Sync> = storage.clone();
@@ -9789,7 +9792,7 @@ async fn a_late_reservation_of_a_deleted_incarnation_is_invisible_and_retired(_t
         .open_fresh(
             &owned_agent_id,
             AgentMode::Durable,
-            TEST_FINGERPRINT,
+            RECREATED_FINGERPRINT,
             Some(ShardEpoch(1)),
         )
         .await
@@ -9797,23 +9800,31 @@ async fn a_late_reservation_of_a_deleted_incarnation_is_invisible_and_retired(_t
     incarnation_b.append(&entries).await.unwrap();
     storage.land_held_reserves().await;
 
-    let sizes = || async {
-        storage
-            .list_blobs_below(
-                "test",
-                "sizes",
-                blob_level_namespace(&owned_agent_id, 1),
-                Path::new(&agent_path_segment(&owned_agent_id.agent_id)),
-            )
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|blob| blob.size)
-            .collect::<Vec<_>>()
+    let sizes = |fingerprint| {
+        let storage = storage.clone();
+        let owned_agent_id = owned_agent_id.clone();
+        async move {
+            storage
+                .list_blobs_below(
+                    "test",
+                    "sizes",
+                    blob_level_namespace(&owned_agent_id, 1),
+                    Path::new(&incarnation_directory(
+                        &owned_agent_id.agent_id,
+                        fingerprint,
+                    )),
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|blob| blob.size)
+                .collect::<Vec<_>>()
+        }
     };
-    assert!(
-        sizes().await.contains(&0),
-        "the late reservation landed in the directory of the new incarnation"
+    assert_eq!(
+        sizes(TEST_FINGERPRINT).await,
+        vec![0],
+        "the late reservation landed in the directory of the deleted incarnation"
     );
     let expected = entries.iter().cloned().collect::<BTreeMap<_, _>>();
     let length = entries.len() as u64;
@@ -9831,21 +9842,39 @@ async fn a_late_reservation_of_a_deleted_incarnation_is_invisible_and_retired(_t
         .open(
             &owned_agent_id,
             AgentMode::Durable,
-            TEST_FINGERPRINT,
+            RECREATED_FINGERPRINT,
             Some(ShardEpoch(1)),
         )
         .await
         .unwrap();
-    assert!(
-        !sizes().await.contains(&0),
-        "the writable open retired the late reservation"
-    );
     assert_eq!(
         reopened
             .read_source(OplogIndex::INITIAL, length)
             .await
             .unwrap(),
         expected
+    );
+    assert_eq!(
+        service
+            .read_source(
+                &owned_agent_id,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                length
+            )
+            .await
+            .unwrap(),
+        expected,
+        "a read that does not know the incarnation reads the new one"
+    );
+    assert!(
+        !sizes(RECREATED_FINGERPRINT).await.contains(&0),
+        "the new incarnation holds no reservation"
+    );
+    assert_eq!(
+        sizes(TEST_FINGERPRINT).await,
+        vec![0],
+        "the writable open of the new incarnation leaves the deleted one's directory alone"
     );
 }
 

@@ -850,9 +850,10 @@ impl OplogArchive for BlobOplogArchive {
     /// A chunk needs no claim. The delete of the agent aborts its transfer and awaits it before it
     /// touches storage, and an open of the agent created again waits for the old handle's close,
     /// so no publication of the deleted incarnation starts after the delete. A request already on
-    /// its way can land late: a reservation is a zero-byte object that listings ignore and the
-    /// next writable open retires, and a replacement finds its reservation removed with the
-    /// incarnation's directory.
+    /// its way can land late, in the deleted incarnation's directory: a replacement finds its
+    /// reservation removed with the directory, and a reservation is a zero-byte object that
+    /// listings ignore. No writer settles that directory again, so such a reservation stays as
+    /// an orphan object, at most one for each upload that the delete stopped.
     async fn append_claimed(
         &self,
         chunk: &[(OplogIndex, OplogEntry)],
