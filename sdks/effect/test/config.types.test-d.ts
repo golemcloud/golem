@@ -1,6 +1,7 @@
 import { Context, Effect, Redacted, Schema, SchemaGetter, Scope } from "effect"
 import { expectTypeOf } from "vitest"
 import { defineAgent, defineAgentClient } from "../src/index.js"
+import type { CreateOptions } from "../src/Client.js"
 import {
   compileConfig,
   defineConfig,
@@ -111,22 +112,36 @@ const clientDefinition = {
   methods: {},
   config: ServicefulConfig,
 }
-const callerCreate = defineAgentClient(clientDefinition).client.create(
-  {},
-  { config: { label: "value" } },
-)
+const callerClient = defineAgentClient(clientDefinition).client
+const agentClient = defineAgent(clientDefinition).client
+const callerCreate = callerClient.create({}, { config: { label: "value" } })
 expectTypeOf<Effect.Services<typeof callerCreate>>().toEqualTypeOf<
   RpcClient | Scope.Scope | Encoder
 >()
 void callerCreate
-const agentCreate = defineAgent(clientDefinition).client.create({}, { config: { label: "value" } })
+const agentCreate = agentClient.create({}, { config: { label: "value" } })
 expectTypeOf<Effect.Services<typeof agentCreate>>().toEqualTypeOf<
   RpcClient | Scope.Scope | Encoder
 >()
 void agentCreate
-const callerUpsert = defineAgentClient(clientDefinition).client.upsert({})
+const callerUpsert = callerClient.upsert({})
 expectTypeOf<Effect.Services<typeof callerUpsert>>().toEqualTypeOf<RpcClient | Scope.Scope>()
 void callerUpsert
+
+for (const client of [callerClient, agentClient]) {
+  const plainCreate = client.create({})
+  expectTypeOf<Effect.Services<typeof plainCreate>>().toEqualTypeOf<RpcClient | Scope.Scope>()
+  void plainCreate
+  const envCreate = client.create({}, { keyed: true, env: { KEY: "value" } })
+  expectTypeOf<Effect.Services<typeof envCreate>>().toEqualTypeOf<RpcClient | Scope.Scope>()
+  void envCreate
+  const createWithOptions = (options?: CreateOptions<typeof ServicefulConfig.__fields>) =>
+    client.create({}, options)
+  expectTypeOf<Effect.Services<ReturnType<typeof createWithOptions>>>().toEqualTypeOf<
+    RpcClient | Scope.Scope | Encoder
+  >()
+  void createWithOptions
+}
 
 Effect.gen(function* () {
   const compiled = yield* ServicefulConfig.__compile()

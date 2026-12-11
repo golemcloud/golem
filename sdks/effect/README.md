@@ -1090,7 +1090,9 @@ reject their deliberately invalid assignments. Other exceptions stay next to the
 and explain the boundary, including service-free static defaults and config service identity.
 
 Config getters, override encoding, and secret decoding retain their schema services. A client's
-`create` effect requires the config's encoding services; `upsert` does not encode overrides.
+`create` effect requires the config's encoding services when its options can contain config
+overrides. Calls without config overrides, including env-only calls, do not require those services;
+`upsert` does not encode overrides.
 The agent dispatcher supplies host services to constructor, method, and snapshot codecs, including
 asynchronous snapshot encoders. Metadata schemas still erase arbitrary user-service requirements;
 the dispatcher does not supply those services. Provide them inside a schema transformation.
