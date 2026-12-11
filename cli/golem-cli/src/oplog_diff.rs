@@ -1070,7 +1070,8 @@ mod tests {
 
     /// A control is the entry of its effect with a requester. The requested cancel of a pending
     /// invocation is an item of that invocation; a requested interrupt, resume and crash are
-    /// items of the agent and of no invocation.
+    /// items of the agent and of no invocation. A resume that continues no interrupted
+    /// invocation writes a `ResumeRequested`, which is also an item of the agent.
     #[test]
     async fn a_requested_cancel_is_an_item_of_its_invocation_and_other_controls_of_the_agent() {
         let interrupted = PublicOplogEntry::Interrupted(InterruptedParams {
@@ -1085,8 +1086,12 @@ mod tests {
             timestamp: Timestamp::from(4),
             requester: caller(6),
         });
-        let cancelled = PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
+        let resume_requested = PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
             timestamp: Timestamp::from(5),
+            requester: caller(7),
+        });
+        let cancelled = PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
+            timestamp: Timestamp::from(6),
             invocation_id: InvocationId(Uuid::from_u128(0xd)),
             requester: Some(caller(8)),
         });
@@ -1096,7 +1101,8 @@ mod tests {
             (at(2), interrupted.clone()),
             (at(3), resumed.clone()),
             (at(4), crashed.clone()),
-            (at(5), cancelled.clone()),
+            (at(5), resume_requested.clone()),
+            (at(6), cancelled.clone()),
         ];
 
         let (of_agent, _) = entries_of(None, page.clone(), vec![]).await;
@@ -1110,11 +1116,12 @@ mod tests {
                 project(at(2), &interrupted),
                 project(at(3), &resumed),
                 project(at(4), &crashed),
-                project(at(5), &cancelled),
+                project(at(5), &resume_requested),
+                project(at(6), &cancelled),
             ]
         );
         assert_eq!(of_running, vec![project(started.0, &started.1)]);
-        assert_eq!(of_cancelled, vec![project(at(5), &cancelled)]);
+        assert_eq!(of_cancelled, vec![project(at(6), &cancelled)]);
     }
 
     /// The items of an invocation are its own steps and its calls; the calls of an overlapping
