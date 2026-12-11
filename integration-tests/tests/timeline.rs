@@ -117,8 +117,8 @@ fn shown(entry: &TimelineEntry) -> String {
 struct Invocations {
     /// `add_when_released`: starts first and waits for a promise until the end.
     waiting: InvocationId,
-    /// `leave_waiter`: starts while `waiting` waits, returns at once, and leaves background work
-    /// that waits on a timer after `waking` started.
+    /// `leave_waiter`: starts while `waiting` waits, waits on a short timer, returns, and leaves
+    /// background work that waits on a timer after `waking` started.
     leaving: InvocationId,
     /// `wake_waiters`: wakes the background work of `leaving`.
     waking: InvocationId,
@@ -368,6 +368,7 @@ fn check_invocations(
         [
             "pending leave_waiter",
             "started leave_waiter",
+            "wait clocks::monotonic-clock::wait-for",
             "finished",
             "wait clocks::monotonic-clock::wait-for",
             "settled",
@@ -411,14 +412,22 @@ fn check_overlap(timeline: &[TimelineEntry], agent_id: &OwnedAgentId, invocation
         invocations.waking,
         "started wake_waiters",
     );
-    let leaving_wait = position(
-        timeline,
-        agent_id,
-        invocations.leaving,
-        "wait clocks::monotonic-clock::wait-for",
-    );
+    let leaving = OwnedInvocationId::new(agent_id.agent_id, invocations.leaving).to_string();
+    let leaving_waits = timeline
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            entry.invocation_id.as_deref() == Some(leaving.as_str())
+                && shown(entry) == "wait clocks::monotonic-clock::wait-for"
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let [leaving_timer, leaving_wait] = leaving_waits[..] else {
+        panic!("`leave_waiter` waits on its own timer and on the timer of its background work")
+    };
     assert!(waiting_started < leaving_started);
-    assert!(leaving_started < waking_started);
+    assert!(leaving_started < leaving_timer);
+    assert!(leaving_timer < waking_started);
     assert!(waking_started < leaving_wait);
     assert!(leaving_wait < waiting_finished);
 }
