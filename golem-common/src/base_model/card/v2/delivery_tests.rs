@@ -155,25 +155,36 @@ fn a_held_confined_card_gives_a_handle_only_in_its_invocation() {
 }
 
 #[test]
-fn a_card_delivered_twice_is_recorded_once_and_survives_a_snapshot_load() {
+fn a_later_delivery_of_a_card_replaces_its_record_in_place() {
     let a = agent(1);
-    let c = card(10, vec![], None);
+    // A redeploy can extend the time bound of a declared card and keep its ID.
+    let first = card(10, vec![Bound::Time(Timestamp::from(1_000))], None);
+    let redeployed = card(10, vec![Bound::Time(Timestamp::from(3_000))], None);
+    let other = card(11, vec![], None);
     let set = DeliveredCards::fold(
         a.clone(),
         [
-            delivered(&c, &a, DeliveryVia::Input),
-            delivered(&c, &a, DeliveryVia::Result),
+            delivered(&first, &a, DeliveryVia::Input),
+            delivered(&other, &a, DeliveryVia::Input),
+            delivered(&redeployed, &a, DeliveryVia::Result),
         ],
     );
-    assert_eq!(set.len(), 1);
-    assert_eq!(set.deliveries().next().unwrap().via(), DeliveryVia::Input);
+    let order: Vec<_> = set.deliveries().map(|d| d.card_id().clone()).collect();
+    assert_eq!(order, vec![first.id.clone(), other.id.clone()]);
+    assert_eq!(set.deliveries().next().unwrap().via(), DeliveryVia::Result);
 
     let from_binary: DeliveredCards =
         desert_rust::deserialize(&desert_rust::serialize_to_byte_vec(&set).unwrap()).unwrap();
     let from_json: DeliveredCards =
         serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
-    assert_eq!(from_binary, set);
-    assert_eq!(from_json, set);
+    for mut set in [set, from_binary, from_json] {
+        // A snapshot between the two time bounds keeps the card.
+        set.apply(DeliveryEvent::Snapshot {
+            at: Timestamp::from(2_000),
+        });
+        assert!(set.contains(&first.id));
+        assert_eq!(admits(&set, &a, &redeployed), Ok(()));
+    }
 }
 
 #[test]

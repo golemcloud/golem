@@ -224,14 +224,14 @@ impl DeliveredCards {
         self.deliveries.contains_key(card_id)
     }
 
-    /// A delivery to another receiver, such as the source of a fork, adds nothing.
+    /// A delivery to another receiver, such as the source of a fork, adds nothing. A later
+    /// delivery of a card replaces its record in place, because a redeploy can change the bounds
+    /// of a declared card and keep its ID.
     pub fn apply(&mut self, event: DeliveryEvent) {
         match event {
             DeliveryEvent::Delivered(delivery) => {
                 if delivery.receiver == self.receiver {
-                    self.deliveries
-                        .entry(delivery.card_id.clone())
-                        .or_insert(*delivery);
+                    self.deliveries.insert(delivery.card_id.clone(), *delivery);
                 }
             }
             DeliveryEvent::InvocationFinished(invocation) => self
