@@ -1617,7 +1617,16 @@ pub(crate) struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    stop_after_calls: std::sync::Mutex<Option<StopAfterCalls>>,
 }
+
+/// The storage calls still to pass before the next one is held, the sender that reports the hold,
+/// and the receiver that releases it; see `ReadCountingBlobStorage::stop_after_calls`.
+type StopAfterCalls = (
+    usize,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 impl ReadCountingBlobStorage {
     pub(crate) fn new() -> Self {
@@ -1663,6 +1672,41 @@ impl<B> ReadCountingBlobStorage<B> {
             pause_chunk_get: std::sync::Mutex::new(None),
             pause_delete: std::sync::Mutex::new(None),
             pause_after_put: std::sync::Mutex::new(None),
+            stop_after_calls: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Holds the storage call that follows the next `calls` calls, of any kind, before it reaches
+    /// the storage, until the returned sender fires. The holder of a call that a test never
+    /// releases stops there, as a process that crashed between two storage calls.
+    fn stop_after_calls(
+        &self,
+        calls: usize,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.stop_after_calls.lock().unwrap() = Some((calls, started_tx, release_rx));
+        (started_rx, release_tx)
+    }
+
+    async fn stop_if_due(&self) {
+        let due = {
+            let mut armed = self.stop_after_calls.lock().unwrap();
+            match armed.as_mut() {
+                Some((0, _, _)) => armed.take().map(|(_, started, release)| (started, release)),
+                Some((remaining, _, _)) => {
+                    *remaining -= 1;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some((started, release)) = due {
+            let _ = started.send(());
+            let _ = release.await;
         }
     }
 
@@ -1829,6 +1873,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         to_namespace: BlobStorageNamespace,
         to: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<bool> {
+        self.stop_if_due().await;
         self.inner
             .copy_between_at(
                 target_label,
@@ -1848,6 +1893,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<Option<Vec<u8>>, anyhow::Error> {
+        self.stop_if_due().await;
         self.count_read();
         let pause = self.pause_read.lock().unwrap().take();
         if let Some((started, release)) = pause {
@@ -1873,6 +1919,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         offset: u64,
         length: u64,
     ) -> Result<Option<golem_service_base::storage::blob::BlobRangeStream>, anyhow::Error> {
+        self.stop_if_due().await;
         self.count_read();
         self.inner
             .get_range_stream_at(target_label, op_label, namespace, path, offset, length)
@@ -1886,6 +1933,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<Option<BlobMetadata>, anyhow::Error> {
+        self.stop_if_due().await;
         self.count_read();
         self.inner
             .get_metadata_at(target_label, op_label, namespace, path)
@@ -1900,6 +1948,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         path: &NormalizedBlobPath<'_>,
         data: &[u8],
     ) -> Result<(), anyhow::Error> {
+        self.stop_if_due().await;
         let put = self.puts.fetch_add(1, Ordering::Relaxed) + 1;
         let pause = self.pause_put.lock().unwrap().take();
         if let Some((started, release)) = pause {
@@ -1922,6 +1971,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         path: &NormalizedBlobPath<'_>,
         data: &[u8],
     ) -> Result<PutIfAbsent, anyhow::Error> {
+        self.stop_if_due().await;
         self.inner
             .put_raw_if_absent_at(target_label, op_label, namespace, path, data)
             .await
@@ -1933,6 +1983,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         path: &NormalizedBlobPath<'_>,
         reservation: &[u8],
     ) -> Result<String, anyhow::Error> {
+        self.stop_if_due().await;
         if self.hold_reserve.swap(false, Ordering::Relaxed) {
             self.held_reserves.lock().unwrap().push((
                 namespace.clone(),
@@ -1954,6 +2005,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         validator: &str,
         chunk: &[u8],
     ) -> Result<bool, anyhow::Error> {
+        self.stop_if_due().await;
         let put = self.puts.fetch_add(1, Ordering::Relaxed) + 1;
         let pause = self.pause_put.lock().unwrap().take();
         if let Some((started, release)) = pause {
@@ -1994,6 +2046,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: &BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<Option<(Vec<u8>, String)>, anyhow::Error> {
+        self.stop_if_due().await;
         let pause = self.pause_chunk_get.lock().unwrap().take();
         if let Some((started, release)) = pause {
             let _ = started.send(());
@@ -2011,6 +2064,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         start_after: Option<&BlobListCursor>,
         max_keys: u32,
     ) -> Result<BlobListPage, anyhow::Error> {
+        self.stop_if_due().await;
         self.count_read();
         self.lists.fetch_add(1, Ordering::Relaxed);
         self.inner
@@ -2032,6 +2086,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<(), anyhow::Error> {
+        self.stop_if_due().await;
         let pause = self.pause_delete.lock().unwrap().take();
         if let Some((started, release)) = pause {
             let _ = started.send(());
@@ -2070,6 +2125,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<(), anyhow::Error> {
+        self.stop_if_due().await;
         self.inner
             .create_dir_at(target_label, op_label, namespace, path)
             .await
@@ -2082,6 +2138,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<Vec<PathBuf>, anyhow::Error> {
+        self.stop_if_due().await;
         self.count_read();
         self.inner
             .list_dir_at(target_label, op_label, namespace, path)
@@ -2095,6 +2152,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<Box<[ListedBlob]>, anyhow::Error> {
+        self.stop_if_due().await;
         self.count_read();
         self.inner
             .list_blobs_below_at(target_label, op_label, namespace, path)
@@ -2108,6 +2166,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<Option<u64>, anyhow::Error> {
+        self.stop_if_due().await;
         let pause = self.pause_delete.lock().unwrap().take();
         if let Some((started, release)) = pause {
             let _ = started.send(());
@@ -2161,6 +2220,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> Result<ExistsResult, anyhow::Error> {
+        self.stop_if_due().await;
         self.count_read();
         self.inner
             .exists_at(target_label, op_label, namespace, path)
@@ -7793,6 +7853,254 @@ async fn a_deletion_record_that_a_failed_delete_left_alone_is_removed_by_the_nex
         .unwrap();
     assert_eq!(blob_objects(&blobs, &owned, 1).await, 0);
     drop(oplog);
+}
+
+/// The objects, with their bytes, in the blob level 1 directory of the agent's incarnation.
+async fn incarnation_objects(
+    blobs: &Arc<dyn BlobStorage + Send + Sync>,
+    owned: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+) -> BTreeMap<PathBuf, Vec<u8>> {
+    let namespace = blob_level_namespace(owned, 1);
+    let mut objects = BTreeMap::new();
+    let listed = blobs
+        .list_blobs_below(
+            "test",
+            "incarnation_objects",
+            namespace.clone(),
+            Path::new(&incarnation_directory(&owned.agent_id, fingerprint)),
+        )
+        .await
+        .unwrap();
+    for blob in listed.iter() {
+        let bytes = blobs
+            .get_raw("test", "incarnation_objects", namespace.clone(), &blob.path)
+            .await
+            .unwrap()
+            .unwrap_or_default();
+        objects.insert(blob.path.to_path_buf(), bytes);
+    }
+    objects
+}
+
+/// Starts the delete of the [`TEST_FINGERPRINT`] incarnation at epoch 5 with its storage call
+/// `call` held. Gives the held delete, or `None` when the delete made fewer calls and finished.
+async fn blob_delete_held_at_call(
+    indexed: &Arc<ReadCountingIndexedStorage>,
+    blob_storage: &Arc<ReadCountingBlobStorage>,
+    owned: &OwnedAgentId,
+    call: usize,
+) -> Option<(
+    tokio::task::JoinHandle<Result<(), OplogError>>,
+    oneshot::Sender<()>,
+)> {
+    let (mut started, release) = blob_storage.stop_after_calls(call);
+    let deleting = blob_archive(indexed.clone(), blob_storage.clone(), 1);
+    let mut delete = tokio::spawn({
+        let owned = owned.clone();
+        async move {
+            deleting
+                .delete(
+                    &owned,
+                    AgentMode::Durable,
+                    ArchiveIncarnations::Only(TEST_FINGERPRINT),
+                    Some(ShardEpoch(5)),
+                )
+                .await
+        }
+    });
+    tokio::select! {
+        _ = &mut started => Some((delete, release)),
+        finished = &mut delete => {
+            finished.unwrap().unwrap();
+            None
+        }
+    }
+}
+
+/// The removal of debris that a create of the [`RECREATED_FINGERPRINT`] incarnation at epoch 6
+/// runs before it appends its `Create`.
+async fn remove_blob_debris(
+    indexed: &Arc<ReadCountingIndexedStorage>,
+    blob_storage: &Arc<ReadCountingBlobStorage>,
+    owned: &OwnedAgentId,
+) {
+    blob_archive(indexed.clone(), blob_storage.clone(), 1)
+        .delete(
+            owned,
+            AgentMode::Durable,
+            ArchiveIncarnations::AllExcept(RECREATED_FINGERPRINT),
+            Some(ShardEpoch(6)),
+        )
+        .await
+        .unwrap();
+}
+
+/// A delete that stops for good before any one of its storage calls, as a process that crashed
+/// there, leaves a level that converges: a retry of the delete removes every object, and a
+/// create of the agent again, where the agent no longer exists, removes what the delete left and
+/// reads only its own entries.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_blob_delete_stopped_before_any_storage_call_converges_on_retry_and_on_create(
+    _tracing: &Tracing,
+) {
+    let mut call = 0;
+    loop {
+        assert!(call < 64, "the delete makes a bounded number of calls");
+        let (indexed, blob_storage, owned, metadata, _) =
+            blob_anchored_agent(&format!("delete-stopped-at-call-{call}")).await;
+        let Some((delete, release)) =
+            blob_delete_held_at_call(&indexed, &blob_storage, &owned, call).await
+        else {
+            break;
+        };
+        delete.abort();
+        assert!(delete.await.unwrap_err().is_cancelled());
+        drop(release);
+        let blobs: Arc<dyn BlobStorage + Send + Sync> = blob_storage.clone();
+
+        let service = blob_anchored_service(&indexed, &blob_storage).await;
+        if !service.exists(&owned, AgentMode::Durable).await.unwrap() {
+            let recreated = anchor_create_entry(&owned, &metadata);
+            let oplog = service
+                .create(
+                    &mut service.lock_lifecycle(&owned.agent_id).await,
+                    &owned,
+                    AgentMode::Durable,
+                    recreated.clone(),
+                    AgentMetadata {
+                        fingerprint: RECREATED_FINGERPRINT,
+                        ..metadata.clone()
+                    },
+                    default_last_known_status(),
+                    default_execution_status(AgentMode::Durable),
+                    Some(ShardEpoch(6)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                incarnation_objects(&blobs, &owned, TEST_FINGERPRINT).await,
+                BTreeMap::new(),
+                "the create removed the debris of the delete stopped at call {call}"
+            );
+            assert_eq!(
+                oplog.read_exact(OplogIndex::INITIAL, 1).await.unwrap(),
+                BTreeMap::from([(OplogIndex::INITIAL, recreated)]),
+                "the incarnation created after the delete stopped at call {call} reads only \
+                 its own entries"
+            );
+            drop(oplog);
+        }
+
+        let (indexed, blob_storage, owned, _, _) =
+            blob_anchored_agent(&format!("delete-retried-after-call-{call}")).await;
+        let (delete, release) = blob_delete_held_at_call(&indexed, &blob_storage, &owned, call)
+            .await
+            .unwrap();
+        delete.abort();
+        assert!(delete.await.unwrap_err().is_cancelled());
+        drop(release);
+        blob_archive(indexed.clone(), blob_storage.clone(), 1)
+            .delete(
+                &owned,
+                AgentMode::Durable,
+                ArchiveIncarnations::Only(TEST_FINGERPRINT),
+                Some(ShardEpoch(5)),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("the retry of the delete stopped at call {call} failed: {error}")
+            });
+        let blobs: Arc<dyn BlobStorage + Send + Sync> = blob_storage.clone();
+        assert_eq!(
+            blob_objects(&blobs, &owned, 1).await,
+            0,
+            "the retry of the delete stopped at call {call} removed every object"
+        );
+        call += 1;
+    }
+    assert!(call > 3, "the matrix reached the steps of the delete");
+}
+
+/// A delete held before any one of its storage calls while a newer owner creates the agent again
+/// at epoch 6, publishes it, and keeps or releases its rows: whatever the delete answers, every
+/// object of the newer incarnation stays as it was, and the removal of debris that a later create
+/// runs leaves no deletion record and no chunk of the deleted incarnation, other than an
+/// incarnation that the refused delete never took.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_blob_delete_held_at_any_storage_call_keeps_an_incarnation_created_meanwhile(
+    _tracing: &Tracing,
+) {
+    for release_rows in [false, true] {
+        let mut call = 0;
+        loop {
+            assert!(call < 64, "the delete makes a bounded number of calls");
+            let (indexed, blob_storage, owned, metadata, _) = blob_anchored_agent(&format!(
+                "delete-held-at-call-{call}-released-{release_rows}"
+            ))
+            .await;
+            let Some((delete, release)) =
+                blob_delete_held_at_call(&indexed, &blob_storage, &owned, call).await
+            else {
+                break;
+            };
+
+            let recreated = BTreeMap::from([
+                (OplogIndex::INITIAL, anchor_create_entry(&owned, &metadata)),
+                (OplogIndex::from_u64(2), OplogEntry::suspend().rounded()),
+            ]);
+            let handle = blob_archive(indexed.clone(), blob_storage.clone(), 1)
+                .open(
+                    &owned,
+                    AgentMode::Durable,
+                    RECREATED_FINGERPRINT,
+                    Some(ShardEpoch(6)),
+                )
+                .await
+                .unwrap();
+            handle
+                .append(&recreated.into_iter().collect::<Vec<_>>())
+                .await
+                .unwrap();
+            if release_rows {
+                handle.release_rows().await.unwrap();
+            }
+            drop(handle);
+            let blobs: Arc<dyn BlobStorage + Send + Sync> = blob_storage.clone();
+            let newer = incarnation_objects(&blobs, &owned, RECREATED_FINGERPRINT).await;
+
+            release.send(()).unwrap();
+            let deleted = delete.await.unwrap();
+            assert_eq!(
+                incarnation_objects(&blobs, &owned, RECREATED_FINGERPRINT).await,
+                newer,
+                "the delete held at call {call} (rows released: {release_rows}) returned \
+                 {deleted:?} and changed the newer incarnation"
+            );
+
+            remove_blob_debris(&indexed, &blob_storage, &owned).await;
+            assert_eq!(
+                incarnation_objects(&blobs, &owned, RECREATED_FINGERPRINT).await,
+                newer,
+                "the removal of debris after the delete held at call {call} (rows released: \
+                 {release_rows}) changed the newer incarnation"
+            );
+            let left = incarnation_objects(&blobs, &owned, TEST_FINGERPRINT).await;
+            assert!(
+                left.is_empty()
+                    || (deleted.is_err()
+                        && !left.keys().any(|path| path.ends_with("deleted"))
+                        && left.len() == 2),
+                "the delete held at call {call} (rows released: {release_rows}) returned \
+                 {deleted:?} and left {:?} after the removal of debris",
+                left.keys().collect::<Vec<_>>()
+            );
+            call += 1;
+        }
+        assert!(call > 3, "the matrix reached the steps of the delete");
+    }
 }
 
 /// First admission after a delete: a constructor that captured its epoch before a newer owner
