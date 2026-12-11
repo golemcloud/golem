@@ -894,6 +894,19 @@ interface oplog {
         filesystem-snapshot: string,
     }
 
+    /// Replaces the rejected periodic snapshot indexes of this agent incarnation.
+    record raw-periodic-snapshot-rejections-parameters {
+        timestamp: datetime,
+        fingerprint: uuid,
+        indexes: list<oplog-index>,
+    }
+
+    /// The replacement list of rejected periodic snapshot indexes.
+    record periodic-snapshot-rejections-parameters {
+        timestamp: datetime,
+        indexes: list<oplog-index>,
+    }
+
     /// The agent released a host resource whose only durable content is its span, and the
     /// span closed. `resource-start-index` is the `start` that opened the span.
     record span-closed-parameters {
@@ -1454,7 +1467,8 @@ interface oplog {
         /// An agent waiting on one of this agent's invocations asked to be woken when its result is committed
         rpc-waiter-registered(rpc-waiter-registered-parameters),
         /// The waiters of an invocation are no longer registered: they were woken, or a fork dropped them
-        rpc-waiters-woken(rpc-waiters-woken-parameters)
+        rpc-waiters-woken(rpc-waiters-woken-parameters),
+        periodic-snapshot-rejections(raw-periodic-snapshot-rejections-parameters)
     }
 
     variant public-oplog-entry {
@@ -1573,7 +1587,8 @@ interface oplog {
         /// An agent waiting on one of this agent's invocations asked to be woken when its result is committed
         rpc-waiter-registered(rpc-waiter-registered-parameters),
         /// The waiters of an invocation are no longer registered: they were woken, or a fork dropped them
-        rpc-waiters-woken(rpc-waiters-woken-parameters)
+        rpc-waiters-woken(rpc-waiters-woken-parameters),
+        periodic-snapshot-rejections(periodic-snapshot-rejections-parameters)
     }
 
     /// The kind of an entity that runs inside an agent

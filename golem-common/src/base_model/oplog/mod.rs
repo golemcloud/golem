@@ -1202,5 +1202,18 @@ oplog_entry! {
         public {
             invocation_id: InvocationId,
         }
+    },
+    /// Replaces the rejected periodic snapshot indexes of this agent incarnation.
+    PeriodicSnapshotRejections {
+        hint: true
+        wit_raw_type: "raw-periodic-snapshot-rejections-parameters"
+        wit_public_type: "periodic-snapshot-rejections-parameters"
+        raw {
+            fingerprint: AgentFingerprint,
+            indexes: Vec<OplogIndex>,
+        }
+        public {
+            indexes: Vec<OplogIndex>,
+        }
     }
 }

@@ -42,8 +42,7 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{
-    AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor,
-    ShardEpoch, Timestamp,
+    AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor, ShardEpoch, Timestamp,
 };
 use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -200,6 +199,20 @@ impl RetainedOplog {
         }
     }
 
+    /// The fixture over `service`, whose retention records are in `key_value_storage`.
+    pub fn over(
+        service: Arc<RetentionOplogService>,
+        key_value_storage: Arc<dyn KeyValueStorage + Send + Sync>,
+    ) -> Self {
+        let agent_id = AgentId::from_parts(7, 1);
+        Self {
+            service,
+            owned_agent_id: OwnedAgentId::new(EnvironmentId::new(), &agent_id),
+            component_id: ComponentId::new(),
+            key_value_storage,
+        }
+    }
+
     pub fn agent_id(&self) -> &AgentId {
         &self.owned_agent_id.agent_id
     }
@@ -221,7 +234,7 @@ impl RetainedOplog {
             parent: None,
             standalone_tool: None,
             last_known_status: AgentStatusRecord::default(),
-            fingerprint: AgentFingerprint::new(),
+            fingerprint: crate::services::oplog::tests::TEST_FINGERPRINT,
             agent_mode: AgentMode::Durable,
             create_request: CreateRequest::new(
                 CreateRequestKind::GetOrCreate,
@@ -352,6 +365,7 @@ impl RetainedOplog {
                 &mut self.service.lock_lifecycle(self.agent_id()).await,
                 &self.owned_agent_id,
                 AgentMode::Durable,
+                crate::services::oplog::tests::TEST_FINGERPRINT,
                 expected_epoch,
             )
             .await
@@ -438,7 +452,7 @@ impl Oplog for RecordingOplog {
         last_dropped_id.as_u64() * 2
     }
 
-    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, String> {
+    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError> {
         self.record(format!("try_drop_prefix({last_dropped_id})"));
         Ok(last_dropped_id.as_u64())
     }
@@ -780,10 +794,11 @@ impl OplogService for RecordingOplogService {
 
     async fn retention(
         &self,
-        _owned_agent_id: &OwnedAgentId,
-        _agent_mode: AgentMode,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
     ) -> Result<OplogRetention, UnreadableOplog> {
-        unreachable!()
+        self.record(format!("retention({owned_agent_id}, {agent_mode:?})"));
+        Ok(OplogRetention::FULL)
     }
 
     async fn delete(
@@ -791,6 +806,7 @@ impl OplogService for RecordingOplogService {
         lifecycle: &mut OplogLifecycleGuard,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        _fingerprint: golem_common::model::AgentFingerprint,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), OplogError> {
         lifecycle.assert_agent(&owned_agent_id.agent_id);

@@ -574,6 +574,14 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         invocation_id: uuid::Uuid::from(params.invocation_id).into(),
     } }
+    PeriodicSnapshotRejections { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        fingerprint: golem_common::model::AgentFingerprint(uuid::Uuid::from_u64_pair(
+            params.fingerprint.high_bits,
+            params.fingerprint.low_bits,
+        )),
+        indexes: params.indexes.into_iter().map(golem_common::base_model::OplogIndex::from_u64).collect(),
+    } }
 });
 
 golem_common::oplog_entry_metadata!(generate_entry_conversion;
@@ -1048,5 +1056,10 @@ before (value) {}
     RpcWaitersWoken { record () => RpcWaitersWokenParameters {
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
+    } }
+    PeriodicSnapshotRejections { record () => RawPeriodicSnapshotRejectionsParameters {
+        timestamp: timestamp.into(),
+        fingerprint: fingerprint.0.into(),
+        indexes: indexes.into_iter().map(Into::into).collect(),
     } }
 });

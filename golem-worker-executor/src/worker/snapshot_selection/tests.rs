@@ -469,6 +469,25 @@ fn indexes(indexes: &[u64]) -> BTreeSet<OplogIndex> {
 }
 
 #[test]
+fn a_fork_selects_a_copied_snapshot_that_its_source_rejected() {
+    let source = AgentFingerprint(uuid::Uuid::from_u128(12));
+    let fork = AgentFingerprint(uuid::Uuid::from_u128(13));
+    let status = AgentStatusRecord {
+        rejected_periodic_snapshots: Some((source, vec![OplogIndex::from_u64(10)])),
+        ..status(None, false, Some(None))
+    };
+    let selected = |fingerprint| {
+        let exclusions = SnapshotExclusions::default().with_persisted(
+            persisted_rejections(&status, fingerprint).iter().copied(),
+            &status,
+        );
+        selected_index(&status, exclusions.filter(&status, true, true))
+    };
+    assert_eq!(selected(source), Some(5));
+    assert_eq!(selected(fork), Some(10));
+}
+
+#[test]
 fn only_the_candidates_of_a_start_stay_rejected() {
     let both = status(Some(FilesystemSnapshotName::periodic()), true, Some(None));
     let last_only = status(Some(FilesystemSnapshotName::periodic()), true, None);

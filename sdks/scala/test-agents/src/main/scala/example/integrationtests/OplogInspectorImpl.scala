@@ -174,8 +174,10 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
       case OplogApi.OplogEntry.RolledBackRemoteTransaction(p)  => s"ROLLED_BACK_TX @ $ts begin=${p.beginIndex}"
       case OplogApi.OplogEntry.Snapshot(t, data, mime, fs)     =>
         s"SNAPSHOT @ ${t.seconds}s ${data.length}B mime=$mime fs=${fs.getOrElse("none")}"
-      case OplogApi.OplogEntry.SnapshotConfirmed(t, fs) => s"SNAPSHOT_CONFIRMED @ ${t.seconds}s fs=$fs"
-      case OplogApi.OplogEntry.SpanClosed(t, idx, sf)   =>
+      case OplogApi.OplogEntry.SnapshotConfirmed(t, fs)               => s"SNAPSHOT_CONFIRMED @ ${t.seconds}s fs=$fs"
+      case OplogApi.OplogEntry.PeriodicSnapshotRejections(t, indexes) =>
+        s"PERIODIC_SNAPSHOT_REJECTIONS @ ${t.seconds}s indexes=${indexes.mkString(",")}"
+      case OplogApi.OplogEntry.SpanClosed(t, idx, sf) =>
         s"SPAN_CLOSED @ ${t.seconds}s start=${idx.getOrElse("none")} span=${sf.spanId} outcome=${sf.outcome}"
       case OplogApi.OplogEntry.FilesystemOrderingPoint(t, anchor, point) =>
         s"FILESYSTEM_ORDERING_POINT @ ${t.seconds}s anchor=$anchor point=$point"

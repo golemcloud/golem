@@ -473,7 +473,7 @@ impl Oplog for ForwardingOplog {
         self.inner.drop_prefix(last_dropped_id).await
     }
 
-    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, String> {
+    async fn try_drop_prefix(&self, last_dropped_id: OplogIndex) -> Result<u64, OplogError> {
         self.inner.try_drop_prefix(last_dropped_id).await
     }
 

@@ -66,6 +66,7 @@ pub trait WorkerActivator<Ctx: WorkerCtx>: Send + Sync {
     async fn archive_oplog(
         &self,
         owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
         last_oplog_index: OplogIndex,
         wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError>;
@@ -156,6 +157,7 @@ impl<Ctx: WorkerCtx> WorkerActivator<Ctx> for LazyWorkerActivator<Ctx> {
     async fn archive_oplog(
         &self,
         owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
         last_oplog_index: OplogIndex,
         wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError> {
@@ -168,7 +170,7 @@ impl<Ctx: WorkerCtx> WorkerActivator<Ctx> for LazyWorkerActivator<Ctx> {
         match activator {
             Some(activator) => {
                 activator
-                    .archive_oplog(owned_agent_id, last_oplog_index, wait)
+                    .archive_oplog(owned_agent_id, expected_fingerprint, last_oplog_index, wait)
                     .await
             }
             None => Err(WorkerExecutorError::runtime(
@@ -414,13 +416,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
     async fn archive_oplog(
         &self,
         owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
         last_oplog_index: OplogIndex,
         wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError> {
         match self
             .all
             .active_agents()
-            .get_existing(&self.all, owned_agent_id)
+            .get_existing_with_fingerprint(&self.all, owned_agent_id, expected_fingerprint)
             .await
         {
             Ok(worker) => worker.archive_oplog(last_oplog_index, wait).await,

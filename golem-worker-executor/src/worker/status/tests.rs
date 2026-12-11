@@ -89,6 +89,39 @@ fn test_invocation_wallet_pin() -> golem_common::model::card::InvocationWalletPi
 }
 
 #[test]
+async fn periodic_snapshot_rejections_replace_the_set_and_survive_revert() {
+    let fingerprint = AgentFingerprint(Uuid::from_u128(12));
+    let original = vec![OplogIndex::from_u64(2), OplogIndex::from_u64(5)];
+    let replacement = vec![OplogIndex::from_u64(5)];
+    let fixture = TestCase::builder(0)
+        .snapshot()
+        .add(
+            OplogEntry::PeriodicSnapshotRejections {
+                timestamp: Timestamp::now_utc(),
+                fingerprint,
+                indexes: original.clone(),
+            },
+            move |mut status| {
+                status.rejected_periodic_snapshots = Some((fingerprint, original));
+                status
+            },
+        )
+        .add(
+            OplogEntry::PeriodicSnapshotRejections {
+                timestamp: Timestamp::now_utc(),
+                fingerprint,
+                indexes: replacement.clone(),
+            },
+            move |mut status| {
+                status.rejected_periodic_snapshots = Some((fingerprint, replacement));
+                status
+            },
+        )
+        .revert(OplogIndex::from_u64(2));
+    run_test_case(fixture.build()).await;
+}
+
+#[test]
 async fn secret_stand_ins_reconstruct_through_snapshot_suffix_and_revert() {
     use golem_common::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
     let mapping = SecretStandInMapping {
@@ -7271,6 +7304,7 @@ impl OplogService for TestCase {
         _lifecycle: &mut crate::services::oplog::OplogLifecycleGuard,
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
+        _fingerprint: golem_common::model::AgentFingerprint,
         _expected_epoch: Option<golem_common::model::ShardEpoch>,
     ) -> Result<(), crate::services::oplog::OplogError> {
         unreachable!()

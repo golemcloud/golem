@@ -447,9 +447,7 @@ impl RunningWorker {
         parent.hydrated_invocation_results.write().await.clear();
 
         let mut worker_metadata = parent.get_latest_worker_metadata().await;
-        let mut decision = parent
-            .decide_start(&worker_metadata.last_known_status)
-            .await?;
+        let mut decision = parent.decide_start(&worker_metadata.last_known_status);
         if let StartDecision::PersistStrategy {
             description,
             admission_index,

@@ -938,6 +938,14 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
             } => Entry::SnapshotConfirmed(RawSnapshotConfirmedParameters {
                 filesystem_snapshot: filesystem_snapshot.into(),
             }),
+            OplogEntry::PeriodicSnapshotRejections {
+                fingerprint, indexes, ..
+            } => Entry::PeriodicSnapshotRejections(
+                golem_api_grpc::proto::golem::worker::RawPeriodicSnapshotRejectionsParameters {
+                    fingerprint: Some(fingerprint.0.into()),
+                    indexes: indexes.into_iter().map(Into::into).collect(),
+                },
+            ),
             OplogEntry::SpanClosed {
                 resource_start_index,
                 span_finished,
@@ -1715,6 +1723,17 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 timestamp,
                 filesystem_snapshot: p.filesystem_snapshot.parse()?,
             }),
+            Entry::PeriodicSnapshotRejections(p) => {
+                let entry = OplogEntry::PeriodicSnapshotRejections {
+                    timestamp,
+                    fingerprint: crate::model::AgentFingerprint(
+                        p.fingerprint.ok_or("Missing fingerprint")?.into(),
+                    ),
+                    indexes: p.indexes.into_iter().map(OplogIndex::from_u64).collect(),
+                };
+                entry.check_well_formed()?;
+                Ok(entry)
+            }
             Entry::SpanClosed(p) => Ok(OplogEntry::SpanClosed {
                 timestamp,
                 entity_parent_start_index,

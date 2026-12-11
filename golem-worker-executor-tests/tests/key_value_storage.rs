@@ -16,11 +16,14 @@ use crate::WorkerExecutorTestDependencies;
 use crate::persistent_storage::{fresh_postgres_database, isolated_redis_kvs};
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use golem_common::config::DbSqliteConfig;
 use golem_common::model::AgentFingerprint;
 use golem_common::model::environment::EnvironmentId;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::components::redis::Redis;
+use golem_test_framework::dsl::{GATE_TIMEOUT, within};
 use golem_worker_executor::services::golem_config::KeyValueStoragePostgresConfig;
 use golem_worker_executor::storage::keyvalue::memory::InMemoryKeyValueStorage;
 use golem_worker_executor::storage::keyvalue::multi_sqlite::MultiSqliteKeyValueStorage;
@@ -29,6 +32,8 @@ use golem_worker_executor::storage::keyvalue::postgres::PostgresKeyValueStorage;
 use golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage;
 use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageNamespace};
 use pretty_assertions::assert_eq;
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -49,6 +54,9 @@ fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
     items
 }
 
+/// Removes the namespaces expired at the given Unix time in milliseconds, and answers how many.
+type ExpirySweep = Box<dyn Fn(i64) -> BoxFuture<'static, u64> + Send + Sync>;
+
 #[async_trait]
 trait GetKeyValueStorage: Debug {
     async fn get_key_value_storage(&self) -> Arc<dyn KeyValueStorage + Send + Sync>;
@@ -56,7 +64,30 @@ trait GetKeyValueStorage: Debug {
     fn observes_expiry(&self) -> bool {
         false
     }
+
+    /// A fresh storage with its expiry sweep, for a backend that sweeps expired namespaces.
+    async fn swept_key_value_storage(
+        &self,
+    ) -> Option<(Arc<dyn KeyValueStorage + Send + Sync>, ExpirySweep)> {
+        None
+    }
+
+    /// A fresh PostgreSQL storage with its expiry sweep and a pool on its database, through
+    /// which a test holds locks that order its writers against the sweep.
+    async fn postgres_key_value_storage(&self) -> Option<PostgresStorageUnderTest> {
+        None
+    }
 }
+
+/// A PostgreSQL key-value storage, its expiry sweep and a pool on the same database.
+struct PostgresStorageUnderTest {
+    storage: Arc<dyn KeyValueStorage + Send + Sync>,
+    sweep: ExpirySweep,
+    pool: PgPool,
+}
+
+/// How many namespaces one sweep in the tests removes at most.
+const SWEEP_BATCH: i64 = 1000;
 
 struct InMemoryKeyValueStorageWrapper;
 
@@ -112,6 +143,32 @@ impl GetKeyValueStorage for SqliteKeyValueStorageWrapper {
         let kvs = SqliteKeyValueStorage::configured(&config).await.unwrap();
         Arc::new(kvs)
     }
+
+    async fn swept_key_value_storage(
+        &self,
+    ) -> Option<(Arc<dyn KeyValueStorage + Send + Sync>, ExpirySweep)> {
+        let tempdir = tempfile::tempdir().unwrap();
+        let database = tempdir.path().join("kv.db").to_string_lossy().into_owned();
+        self.tempdirs.lock().unwrap().push(tempdir);
+        let config = DbSqliteConfig {
+            database,
+            max_connections: 10,
+            foreign_keys: false,
+        };
+        let kvs = Arc::new(SqliteKeyValueStorage::configured(&config).await.unwrap());
+        let swept = kvs.clone();
+        let sweep: ExpirySweep = Box::new(move |now| {
+            let swept = swept.clone();
+            async move {
+                swept
+                    .remove_expired_namespaces(now, SWEEP_BATCH)
+                    .await
+                    .unwrap()
+            }
+            .boxed()
+        });
+        Some((kvs, sweep))
+    }
 }
 
 struct MultiSqliteKeyValueStorageWrapper {
@@ -141,6 +198,27 @@ impl GetKeyValueStorage for MultiSqliteKeyValueStorageWrapper {
 
         let kvs = MultiSqliteKeyValueStorage::new(&path, 10, true);
         Arc::new(kvs)
+    }
+
+    async fn swept_key_value_storage(
+        &self,
+    ) -> Option<(Arc<dyn KeyValueStorage + Send + Sync>, ExpirySweep)> {
+        let tempdir = tempfile::tempdir().unwrap();
+        let path = tempdir.path().to_path_buf();
+        self.tempdirs.lock().unwrap().push(tempdir);
+        let kvs = Arc::new(MultiSqliteKeyValueStorage::new(&path, 10, true));
+        let swept = kvs.clone();
+        let sweep: ExpirySweep = Box::new(move |now| {
+            let swept = swept.clone();
+            async move {
+                swept
+                    .remove_expired_namespaces(now, SWEEP_BATCH)
+                    .await
+                    .unwrap()
+            }
+            .boxed()
+        });
+        Some((kvs, sweep))
     }
 }
 
@@ -178,6 +256,49 @@ impl GetKeyValueStorage for PostgresKeyValueStorageWrapper {
             .await
             .expect("Cannot create postgres key value storage");
         Arc::new(kvs)
+    }
+
+    async fn swept_key_value_storage(
+        &self,
+    ) -> Option<(Arc<dyn KeyValueStorage + Send + Sync>, ExpirySweep)> {
+        self.postgres_key_value_storage()
+            .await
+            .map(|under_test| (under_test.storage, under_test.sweep))
+    }
+
+    async fn postgres_key_value_storage(&self) -> Option<PostgresStorageUnderTest> {
+        let postgres = fresh_postgres_database(&self.postgres, "kv_swept").await;
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(
+                &self
+                    .postgres
+                    .public_connection_string_to_db(&postgres.database),
+            )
+            .await
+            .expect("Cannot connect to the postgres test database");
+        let config = KeyValueStoragePostgresConfig { postgres };
+        let kvs = Arc::new(
+            PostgresKeyValueStorage::configured(&config)
+                .await
+                .expect("Cannot create postgres key value storage"),
+        );
+        let swept = kvs.clone();
+        let sweep: ExpirySweep = Box::new(move |now| {
+            let swept = swept.clone();
+            async move {
+                swept
+                    .remove_expired_namespaces(now, SWEEP_BATCH)
+                    .await
+                    .unwrap()
+            }
+            .boxed()
+        });
+        Some(PostgresStorageUnderTest {
+            storage: kvs,
+            sweep,
+            pool,
+        })
     }
 }
 
@@ -940,6 +1061,293 @@ async fn set_with_expiry_contract(
             "a backend that does not observe expiry keeps the value"
         );
     }
+}
+
+/// A SQL backend records the expiry of an agent's cache namespace, and its sweep removes the
+/// namespace with its rows once it expired. A flat namespace, which all agents share, keeps its
+/// keys, and a namespace that a delete emptied keeps no expiry.
+#[test]
+async fn expired_cache_namespaces_are_swept_with_their_rows(
+    _deps: &WorkerExecutorTestDependencies,
+    #[dimension(kvs)] kvs: &Arc<dyn GetKeyValueStorage + Send + Sync>,
+) {
+    let Some((storage, sweep)) = kvs.swept_key_value_storage().await else {
+        return;
+    };
+    let expiring = cas_namespace();
+    let lasting = cas_namespace();
+    let flat = KeyValueStorageNamespace::Worker {
+        owned_agent_id: crate::fresh_owned_agent_id(),
+    };
+    for (namespace, fields, expiry) in [
+        (&expiring, &["a", "b"][..], Duration::ZERO),
+        (&lasting, &["a"][..], Duration::from_secs(3600)),
+        (&flat, &["flat-key"][..], Duration::ZERO),
+    ] {
+        let sets = fields
+            .iter()
+            .map(|field| (*field, b"value".as_slice()))
+            .collect::<Vec<_>>();
+        assert!(
+            storage
+                .compare_and_mutate_many(
+                    SVC,
+                    API,
+                    ENTITY,
+                    namespace.clone(),
+                    "guard",
+                    None,
+                    &sets,
+                    &[],
+                    expiry,
+                )
+                .await
+                .unwrap()
+        );
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    assert_eq!(
+        sweep(now + 1000).await,
+        1,
+        "only the expired namespace goes"
+    );
+    let keys = |namespace: &KeyValueStorageNamespace| {
+        let storage = storage.clone();
+        let namespace = namespace.clone();
+        async move { sorted(storage.keys(SVC, API, namespace).await.unwrap()) }
+    };
+    assert_eq!(keys(&expiring).await, Vec::<String>::new());
+    assert_eq!(keys(&lasting).await, vec!["a".to_string()]);
+    assert_eq!(
+        storage
+            .get(SVC, API, ENTITY, flat.clone(), "flat-key")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"value".as_slice())
+    );
+
+    storage
+        .del_many(SVC, API, lasting.clone(), Arc::from(vec!["a".to_string()]))
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep(now + 2 * 3600 * 1000).await,
+        0,
+        "the emptied namespace kept no expiry"
+    );
+
+    // An archival removes the status caches with compare-and-mutate calls that only delete.
+    let emptied_by_cas = cas_namespace();
+    let refused = cas_namespace();
+    for (namespace, expected, sets, deletions, applied) in [
+        (
+            &emptied_by_cas,
+            None,
+            &[("a", b"value".as_slice())][..],
+            &[][..],
+            true,
+        ),
+        (&emptied_by_cas, None, &[][..], &["a"][..], true),
+        (
+            &refused,
+            Some(b"missing".as_slice()),
+            &[("a", b"value".as_slice())][..],
+            &[][..],
+            false,
+        ),
+    ] {
+        assert_eq!(
+            storage
+                .compare_and_mutate_many(
+                    SVC,
+                    API,
+                    ENTITY,
+                    namespace.clone(),
+                    "guard",
+                    expected,
+                    sets,
+                    deletions,
+                    Duration::from_secs(3600),
+                )
+                .await
+                .unwrap(),
+            applied
+        );
+    }
+    assert_eq!(keys(&emptied_by_cas).await, Vec::<String>::new());
+    assert_eq!(
+        sweep(now + 2 * 3600 * 1000).await,
+        0,
+        "a namespace emptied by a deletion, or never written, keeps no expiry"
+    );
+}
+
+/// A compare-and-mutate that the compare refuses writes nothing, so it does not move the expiry
+/// of a namespace that holds rows: the namespace still expires at the deadline of its last
+/// write.
+#[test]
+async fn a_refused_compare_and_mutate_keeps_the_expiry_of_its_namespace(
+    _deps: &WorkerExecutorTestDependencies,
+    #[dimension(kvs)] kvs: &Arc<dyn GetKeyValueStorage + Send + Sync>,
+) {
+    let Some((storage, sweep)) = kvs.swept_key_value_storage().await else {
+        return;
+    };
+    let namespace = cas_namespace();
+    for (expected, expiry, applied) in [
+        (None, Duration::ZERO, true),
+        (Some(b"wrong".as_slice()), Duration::from_secs(3600), false),
+    ] {
+        assert_eq!(
+            storage
+                .compare_and_mutate_many(
+                    SVC,
+                    API,
+                    ENTITY,
+                    namespace.clone(),
+                    "guard",
+                    expected,
+                    &[("guard", b"value".as_slice())],
+                    &[],
+                    expiry,
+                )
+                .await
+                .unwrap(),
+            applied
+        );
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    assert_eq!(
+        sweep(now + 1000).await,
+        1,
+        "the refused write did not renew the expiry"
+    );
+    assert_eq!(
+        storage.keys(SVC, API, namespace).await.unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+/// A sweep that removes an expired namespace while a compare-and-mutate waits for the lock of
+/// its expiry row: the write's absent-key compare matches, because the sweep removed the key too,
+/// and the namespace it writes still gets the write's expiry, so a later sweep removes it.
+#[test]
+async fn a_write_that_waited_for_a_sweep_keeps_the_expiry_of_its_namespace(
+    _deps: &WorkerExecutorTestDependencies,
+    #[dimension(kvs)] kvs: &Arc<dyn GetKeyValueStorage + Send + Sync>,
+) {
+    let Some(PostgresStorageUnderTest {
+        storage,
+        sweep,
+        pool,
+    }) = kvs.postgres_key_value_storage().await
+    else {
+        return;
+    };
+    let namespace = cas_namespace();
+    // Setup: the namespace holds a row and its expiry has passed.
+    assert!(
+        storage
+            .compare_and_mutate_many(
+                SVC,
+                API,
+                ENTITY,
+                namespace.clone(),
+                "seed",
+                None,
+                &[("seed", b"value".as_slice())],
+                &[],
+                Duration::ZERO,
+            )
+            .await
+            .unwrap()
+    );
+
+    // Action: the sweep's transaction holds the expiry row while the write starts, and removes
+    // the namespace once the write waits for that row.
+    let mut sweeping = pool.begin().await.unwrap();
+    sqlx::query("SELECT namespace FROM kv_namespace_expiry FOR UPDATE;")
+        .execute(&mut *sweeping)
+        .await
+        .unwrap();
+    let write = tokio::spawn({
+        let storage = storage.clone();
+        let namespace = namespace.clone();
+        async move {
+            storage
+                .compare_and_mutate_many(
+                    SVC,
+                    API,
+                    ENTITY,
+                    namespace,
+                    "guard",
+                    None,
+                    &[
+                        ("guard", b"value".as_slice()),
+                        ("field", b"value".as_slice()),
+                    ],
+                    &[],
+                    Duration::from_secs(3600),
+                )
+                .await
+                .unwrap()
+        }
+    });
+    within(GATE_TIMEOUT, "the write to wait for the expiry row", async {
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock';",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    sqlx::query(
+        "WITH expired AS (DELETE FROM kv_namespace_expiry RETURNING namespace) DELETE FROM kv_storage WHERE namespace IN (SELECT namespace FROM expired);",
+    )
+    .execute(&mut *sweeping)
+    .await
+    .unwrap();
+    sweeping.commit().await.unwrap();
+
+    // Checks: the write matched and published its rows, and they expire with its deadline.
+    assert!(write.await.unwrap(), "the absent-key compare matches");
+    assert_eq!(
+        sorted(storage.keys(SVC, API, namespace.clone()).await.unwrap()),
+        vec!["field".to_string(), "guard".to_string()]
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert_eq!(
+        sweep(now + 1000).await,
+        0,
+        "the namespace does not expire before the write's deadline"
+    );
+    assert_eq!(
+        sweep(now + 2 * 3600 * 1000).await,
+        1,
+        "the namespace that the write published has an expiry"
+    );
+    assert_eq!(
+        storage.keys(SVC, API, namespace).await.unwrap(),
+        Vec::<String>::new()
+    );
 }
 
 #[test]

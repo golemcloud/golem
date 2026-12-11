@@ -885,6 +885,21 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.filesystem_snapshot)
                 ));
             }
+            PublicOplogEntry::PeriodicSnapshotRejections(params) => {
+                logln(format_message_highlight("PERIODIC SNAPSHOT REJECTIONS"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}indexes:           {:?}",
+                    params
+                        .indexes
+                        .iter()
+                        .map(|index| index.as_u64())
+                        .collect::<Vec<_>>()
+                ));
+            }
             PublicOplogEntry::SpanClosed(params) => {
                 logln(format_message_highlight("SPAN CLOSED"));
                 logln(format!(

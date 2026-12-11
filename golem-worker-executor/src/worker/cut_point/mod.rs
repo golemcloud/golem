@@ -288,6 +288,7 @@ where
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
+            | OplogEntry::PeriodicSnapshotRejections { .. }
             | OplogEntry::SpanClosed { .. }
             | OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::RpcWaiterRegistered { .. }

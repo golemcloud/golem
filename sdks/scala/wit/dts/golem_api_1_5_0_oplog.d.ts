@@ -959,6 +959,21 @@ declare module 'golem:api/oplog@1.5.0' {
     filesystemSnapshot: string;
   };
   /**
+   * Replaces the rejected periodic snapshot indexes of this agent incarnation.
+   */
+  export type RawPeriodicSnapshotRejectionsParameters = {
+    timestamp: Datetime;
+    fingerprint: Uuid;
+    indexes: OplogIndex[];
+  };
+  /**
+   * The replacement list of rejected periodic snapshot indexes.
+   */
+  export type PeriodicSnapshotRejectionsParameters = {
+    timestamp: Datetime;
+    indexes: OplogIndex[];
+  };
+  /**
    * The agent released a host resource whose only durable content is its span, and the
    * span closed. `resource-start-index` is the `start` that opened the span.
    */
@@ -1760,6 +1775,10 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'rpc-waiters-woken'
     val: RpcWaitersWokenParameters
+  } |
+  {
+    tag: 'periodic-snapshot-rejections'
+    val: RawPeriodicSnapshotRejectionsParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -2061,6 +2080,10 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'rpc-waiters-woken'
     val: RpcWaitersWokenParameters
+  } |
+  {
+    tag: 'periodic-snapshot-rejections'
+    val: PeriodicSnapshotRejectionsParameters
   };
   /**
    * The kind of an entity that runs inside an agent

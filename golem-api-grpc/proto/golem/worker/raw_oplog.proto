@@ -88,6 +88,7 @@ message RawOplogEntry {
     RawSecretStandInCreatedParameters secret_stand_in_created = 75;
     RawRpcWaiterRegisteredParameters rpc_waiter_registered = 76;
     RawRpcWaitersWokenParameters rpc_waiters_woken = 77;
+    RawPeriodicSnapshotRejectionsParameters periodic_snapshot_rejections = 78;
   }
 }
 
@@ -519,6 +520,11 @@ message RawRpcWaiterRegisteredParameters {
 
 message RawRpcWaitersWokenParameters {
   golem.common.UUID invocation_id = 1;
+}
+
+message RawPeriodicSnapshotRejectionsParameters {
+  golem.common.UUID fingerprint = 1;
+  repeated uint64 indexes = 2;
 }
 
 message RawSpanClosedParameters {

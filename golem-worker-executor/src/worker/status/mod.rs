@@ -307,6 +307,19 @@ fn update_status_with_precomputed_regions(
         calculate_received_card_transfers(last_known.received_card_transfers, &new_entries);
     let source_card_transfers =
         calculate_source_card_transfers(last_known.source_card_transfers, &new_entries);
+    // A rejection belongs to the incarnation, not to the invocation history being reverted.
+    let rejected_periodic_snapshots = new_entries
+        .values()
+        .rev()
+        .find_map(|entry| match entry {
+            OplogEntry::PeriodicSnapshotRejections {
+                fingerprint,
+                indexes,
+                ..
+            } => Some((*fingerprint, indexes.clone())),
+            _ => None,
+        })
+        .or(last_known.rejected_periodic_snapshots);
     let mut secret_stand_ins = last_known.secret_stand_ins;
     for (index, entry) in &new_entries {
         if !deleted_regions.is_in_deleted_region(*index)
@@ -523,6 +536,7 @@ fn update_status_with_precomputed_regions(
         authoritative_snapshot,
         last_automatic_snapshot,
         previous_usable_automatic_snapshot,
+        rejected_periodic_snapshots,
         invocations_since_snapshot,
         agent_mode,
     })

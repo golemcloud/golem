@@ -8470,6 +8470,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#RpcWaiterRegisteredParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#RpcWaitersWokenParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#PeriodicSnapshotRejectionsParams'
       discriminator:
         propertyName: type
         mapping:
@@ -8536,6 +8537,7 @@ components:
           SecretStandInCreated: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
           RpcWaiterRegistered: '#/components/schemas/PublicOplogEntry_r#RpcWaiterRegisteredParams'
           RpcWaitersWoken: '#/components/schemas/PublicOplogEntry_r#RpcWaitersWokenParams'
+          PeriodicSnapshotRejections: '#/components/schemas/PublicOplogEntry_r#PeriodicSnapshotRejectionsParams'
     PublicOplogEntryAttribution:
       type: object
       oneOf:
@@ -9053,6 +9055,18 @@ components:
             - PendingUpdate
             example: PendingUpdate
       - $ref: '#/components/schemas/r#PendingUpdateParams'
+    PublicOplogEntry_r#PeriodicSnapshotRejectionsParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - PeriodicSnapshotRejections
+            example: PeriodicSnapshotRejections
+      - $ref: '#/components/schemas/r#PeriodicSnapshotRejectionsParams'
     PublicOplogEntry_r#PreCommitRemoteTransactionParams:
       allOf:
       - type: object
@@ -13473,6 +13487,21 @@ components:
           format: uint64
         requester:
           $ref: '#/components/schemas/PublicCaller'
+    r#PeriodicSnapshotRejectionsParams:
+      type: object
+      title: r#PeriodicSnapshotRejectionsParams
+      required:
+      - timestamp
+      - indexes
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        indexes:
+          type: array
+          items:
+            type: integer
+            format: uint64
     r#PreCommitRemoteTransactionParams:
       type: object
       title: r#PreCommitRemoteTransactionParams
