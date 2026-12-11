@@ -24,6 +24,7 @@ use golem_api_grpc::proto::golem::worker::{
 use golem_common::model::AgentStatus;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::card::{CardId, ScopeCard};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::durable_stream::StreamTerminal;
 use golem_common::model::oplog::{
@@ -3832,8 +3833,9 @@ async fn a_task_resumed_after_its_invocation_settled_keeps_its_caller_after_the_
 }
 
 /// Bob's call settles while a task that it woke keeps the agent busy, so the executor ends Bob's
-/// call only when the next call runs. Carol's call starts in that moment. The late end of Bob's
-/// call must not touch Carol's caller: Carol's code reads Carol.
+/// call only when the next call runs. Carol's call starts in that moment, with a scope card. The
+/// late end of Bob's call must not touch Carol's invocation: Carol's code reads Carol, its own
+/// invocation ID, and its scope card.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
@@ -3879,28 +3881,52 @@ async fn the_late_end_of_a_settled_invocation_keeps_the_caller_of_a_newer_invoca
     assert_eq!(woken, 1);
     await_settled(&executor, &agent_id, "wake_waiters").await?;
     // Carol's call starts while the woken task still waits on its timer.
-    let observed: String = invoke_as(
-        &executor,
-        &component,
-        &agent,
-        cast.carol,
-        "observe_when_released",
-        data_value!(Option::<PromiseId>::None, 1u64),
-    )
-    .await?;
+    let scope_card = ScopeCard {
+        scope_card_id: CardId::new(),
+        root_card_ids: vec![CardId::new()],
+        lower_positive: Vec::new(),
+        lower_negative: Vec::new(),
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        expires_at: None,
+    };
+    let observed: String = executor
+        .invoke_and_await_agent_with_scope_card(
+            &component,
+            &agent,
+            callers::account(cast.carol),
+            &scope_card,
+            "observe_scope",
+            data_value!(),
+        )
+        .await?
+        .into_typed()?;
     anyhow::ensure!(
         method_invocations(&executor, &probe_id, "caller_summary")
             .await?
             .is_empty(),
         "the woken task called out before Carol's call ended, so the agent may have been idle"
     );
-    let (_, caller) = observed
+    let (invocation_id, rest) = observed
         .split_once(' ')
-        .expect("an invocation ID and a caller");
+        .expect("an invocation ID, a caller and a scope");
+    let (caller, scope) = rest
+        .rsplit_once(' ')
+        .expect("an invocation ID, a caller and a scope");
     assert_eq!(
         cast.who(caller),
         "Carol",
         "Carol's call reads its own caller: {observed}"
+    );
+    let carols = method_invocations(&executor, &agent_id, "observe_scope").await?;
+    assert_eq!(
+        invocation_id,
+        carols.first().expect("Carol's call started").0,
+        "Carol's call reads its own invocation ID: {observed}"
+    );
+    assert_eq!(
+        scope, "scope=yes",
+        "Carol's call keeps its scope card: {observed}"
     );
 
     await_probe_calls(&executor, &probe_id, 1).await?;

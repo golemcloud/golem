@@ -572,8 +572,10 @@ impl Invocations {
     /// invocation is not in flight is closed first: such an invocation ended without a
     /// settlement that closed it, for example by a failure. The new entry starts from the
     /// agent-level entry, which holds the state of the invocation that closed last, until the
-    /// loop sets the new invocation's own start index, context and caller. Beginning the loop's
-    /// invocation again after it closed reopens its entry unchanged.
+    /// loop sets the new invocation's own start index, context and caller. A new invocation
+    /// starts with the normal strictness: the invocation that closed last can be read-only, and
+    /// the end of its call does not reach the new entry. Beginning the loop's invocation again
+    /// after it closed reopens its entry unchanged.
     pub fn begin(&mut self, key: InvocationKey) {
         if key == self.loop_key && self.entries.contains_key(&key) {
             return;
@@ -615,6 +617,8 @@ impl Invocations {
         } else {
             entry.tail_work = TailWorkTracker::default();
             entry.operator_authorized = false;
+            entry.strictness = InvocationStrictness::Normal;
+            entry.read_only_method_name = None;
             entry.trap_retry_scopes.clear();
             entry.authority.rebind_scope();
             entry.replayed_terminal = None;
@@ -651,10 +655,15 @@ impl Invocations {
     /// of the loop's entry, and unattributed work, use its entry from now on. The loop focuses an
     /// invocation in flight before it records its result, drains its background work or ends its
     /// call.
-    pub fn focus(&mut self, key: InvocationKey) {
+    ///
+    /// Returns whether the loop's entry now holds the state of `key`: its open entry, or the
+    /// agent-level entry while `key` is the loop's invocation that closed. It is false when `key`
+    /// closed and a newer invocation began, so the loop's entry is the newer invocation's.
+    pub fn focus(&mut self, key: InvocationKey) -> bool {
         if self.is_open(key) {
             self.loop_key = key;
         }
+        self.loop_key == key
     }
 
     /// Makes the agent-level entry the one the loop acts on. Replay focuses it before it
@@ -930,6 +939,53 @@ mod tests {
         invocations.begin(third);
         assert!(!invocations.is_open(second));
         assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(7));
+    }
+
+    #[test]
+    fn the_late_end_of_a_replaced_invocation_cannot_focus_it() {
+        let mut invocations = Invocations::default();
+        let settled = invocation();
+        let newer = invocation();
+
+        invocations.begin(settled);
+        assert!(invocations.focus(settled));
+        invocations.close(settled);
+        // Until a newer invocation begins, the loop's entry holds the closed invocation's state.
+        assert!(invocations.focus(settled));
+
+        invocations.begin(newer);
+        invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(7);
+        // The end of the settled call comes late: its focus fails, and the loop's entry stays
+        // the newer invocation's.
+        assert!(!invocations.focus(settled));
+        assert_eq!(invocations.key(None), newer);
+        assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(7));
+    }
+
+    #[test]
+    fn a_new_invocation_starts_with_the_normal_strictness_after_a_read_only_one_closed() {
+        let mut invocations = Invocations::default();
+        let read_only = invocation();
+        let writer = invocation();
+
+        invocations.begin(read_only);
+        let entry = invocations.loop_entry_mut();
+        entry.strictness = InvocationStrictness::ReadOnly;
+        entry.read_only_method_name = Some("total".to_string());
+        invocations.close(read_only);
+
+        // Reopening the closed invocation keeps its strictness.
+        invocations.begin(read_only);
+        assert_eq!(
+            invocations.get(None).strictness,
+            InvocationStrictness::ReadOnly
+        );
+        invocations.close(read_only);
+
+        invocations.begin(writer);
+        let entry = invocations.get(None);
+        assert_eq!(entry.strictness, InvocationStrictness::Normal);
+        assert_eq!(entry.read_only_method_name, None);
     }
 
     fn scope_card(root_card_ids: Vec<CardId>) -> ScopeCard {

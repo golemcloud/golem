@@ -1819,10 +1819,11 @@ impl PrivateDurableWorkerState {
         self.tail_work.end_invocation();
     }
 
-    /// Makes the open invocation `invocation_key` the one the invocation loop acts on; see
+    /// Makes the open invocation `invocation_key` the one the invocation loop acts on, and
+    /// returns whether the loop's entry holds its state; see
     /// [`execution_state::Invocations::focus`].
-    fn focus_invocation(&mut self, invocation_key: attribution::InvocationKey) {
-        self.invocations.focus(invocation_key);
+    fn focus_invocation(&mut self, invocation_key: attribution::InvocationKey) -> bool {
+        self.invocations.focus(invocation_key)
     }
 
     /// Makes the agent-level entry the one the invocation loop acts on; see

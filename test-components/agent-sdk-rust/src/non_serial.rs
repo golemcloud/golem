@@ -35,6 +35,11 @@ pub trait SharedTally {
     /// invocation id is `<agent uuid>.<id>`.
     async fn observe_when_released(&self, release: Option<PromiseId>, amount: u64) -> String;
 
+    /// Returns what the host attributes to this call, in the form of `observe_when_released`,
+    /// and whether the wallet lists a scope card lent to the call:
+    /// `<invocation id> <original caller> scope=<yes|no>`.
+    fn observe_scope(&self) -> String;
+
     /// Waits `secs` seconds on a durable timer, then adds `amount` and returns the new total.
     async fn add_after_sleep(&self, secs: u64, amount: u64) -> u64;
 
@@ -212,6 +217,23 @@ impl SharedTallyImpl {
     }
 }
 
+/// What the host attributes to the running call: `<invocation id> <original caller>`, where the
+/// invocation id is `<agent uuid>.<id>`, or `none`.
+fn observed_attribution() -> String {
+    let invocation_id = invocation_context::invocation_id().map(|id| {
+        let owner = match id.owner {
+            InvocationOwner::Agent(agent_id) => golem_rust::Uuid::from(agent_id.uuid).to_string(),
+            InvocationOwner::Tool(name) => format!("tool:{name}"),
+        };
+        format!("{owner}.{}", golem_rust::Uuid::from(id.id))
+    });
+    let caller = Principal::from(invocation_context::caller().original);
+    format!(
+        "{} {caller}",
+        invocation_id.unwrap_or_else(|| "none".to_string())
+    )
+}
+
 #[agent_implementation]
 impl SharedTally for SharedTallyImpl {
     fn new(_name: String) -> Self {
@@ -252,19 +274,17 @@ impl SharedTally for SharedTallyImpl {
             await_promise(&release).await;
         }
         Self::add(&self.total, &self.additions, amount);
-        let invocation_id = invocation_context::invocation_id().map(|id| {
-            let owner = match id.owner {
-                InvocationOwner::Agent(agent_id) => {
-                    golem_rust::Uuid::from(agent_id.uuid).to_string()
-                }
-                InvocationOwner::Tool(name) => format!("tool:{name}"),
-            };
-            format!("{owner}.{}", golem_rust::Uuid::from(id.id))
-        });
-        let caller = Principal::from(invocation_context::caller().original);
+        observed_attribution()
+    }
+
+    fn observe_scope(&self) -> String {
+        let scope = golem_rust::permissions::wallet()
+            .iter()
+            .any(|card| matches!(card, golem_rust::permissions::WalletCard::Scope(_)));
         format!(
-            "{} {caller}",
-            invocation_id.unwrap_or_else(|| "none".to_string())
+            "{} scope={}",
+            observed_attribution(),
+            if scope { "yes" } else { "no" }
         )
     }
 

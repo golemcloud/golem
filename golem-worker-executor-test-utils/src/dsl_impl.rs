@@ -353,6 +353,45 @@ impl TestWorkerExecutor {
             request_key,
             idempotency_key,
             None,
+            None,
+            method_name,
+            params,
+        )
+        .await
+    }
+
+    /// Invokes `method_name` on the agent `agent_id` of `component` as `caller`, and lends the
+    /// call `scope_card`, as a calling agent lends a scope card to the method that it invokes.
+    #[tracing::instrument(level = "info", skip_all, fields(component_id = %component.id, %agent_id, method_name))]
+    pub async fn invoke_and_await_agent_with_scope_card(
+        &self,
+        component: &ComponentDto,
+        agent_id: &ParsedAgentKey,
+        caller: Caller,
+        scope_card: &golem_common::model::card::ScopeCard,
+        method_name: &str,
+        params: TypedSchemaValue,
+    ) -> anyhow::Result<AgentResult> {
+        let request_key = InvocationRequestKey::external(self.idempotency_scope(), None);
+        let (target, constructor) = invocation_target(
+            component,
+            agent_id,
+            &request_key.owner_key(method_name),
+            || {
+                Ok(local_type_id(
+                    component.environment_id,
+                    &agent_id.agent_type,
+                ))
+            },
+        )?;
+        self.invoke_and_await_target(
+            component,
+            target,
+            constructor,
+            request_key,
+            None,
+            Some(caller),
+            Some(scope_card),
             method_name,
             params,
         )
@@ -369,6 +408,7 @@ impl TestWorkerExecutor {
         request_key: InvocationRequestKey,
         idempotency_key: Option<&IdempotencyKey>,
         principal: Option<Caller>,
+        scope_card: Option<&golem_common::model::card::ScopeCard>,
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<AgentResult> {
@@ -378,6 +418,10 @@ impl TestWorkerExecutor {
             .input(params)?
             .caller(principal.unwrap_or_else(Caller::anonymous))
             .build()?;
+        start.scope_card = scope_card
+            .map(golem_api_grpc::proto::golem::worker::EncodedScopeCard::try_from)
+            .transpose()
+            .map_err(|error| anyhow!("invalid scope card: {error}"))?;
         start.target = Some(target);
         start.constructor = constructor;
         start.idempotency_key = idempotency_key.cloned().map(Into::into);
@@ -819,6 +863,7 @@ impl TestDsl for TestWorkerExecutor {
             request_key,
             idempotency_key,
             principal,
+            None,
             method_name,
             params,
         )
