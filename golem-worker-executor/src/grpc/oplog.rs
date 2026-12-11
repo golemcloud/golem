@@ -325,14 +325,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         )?;
 
         let identity = self
-            .worker_service()
-            .resolve_agent_identity(&owned_agent_id)
-            .await?
-            .ok_or_else(|| {
-                WorkerExecutorError::invalid_request(format!(
-                    "agent {owned_agent_id} does not exist"
-                ))
-            })?;
+            .read_identity(&owned_agent_id, request.expected_fingerprint)
+            .await?;
         let agent_mode = identity.agent_mode;
 
         let limits = self.oplog_query_limits(request.count)?;

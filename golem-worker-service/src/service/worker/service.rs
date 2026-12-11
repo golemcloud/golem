@@ -2431,7 +2431,7 @@ impl WorkerService {
     /// its stdout, stderr and `wasi:logging` output. It is the output that the live stream
     /// shows, so it needs the stream's `agent : view`, not an oplog read, and it returns only the
     /// output: not the attribution or the trace context of the entries. The read never loads
-    /// the agent.
+    /// the agent. It reads the incarnation that it authorized.
     pub async fn get_agent_log(
         &self,
         agent_id: &OwnedAgentId,
@@ -2441,18 +2441,19 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> Result<AgentLogPage, WorkerServiceError> {
-        self.managed_agent(
-            agent_id,
-            expected_fingerprint,
-            &auth_ctx,
-            &AgentAccess::agent(
-                CatalogOperation::ReadAgentOutput,
-                AgentVerb::View,
-                AgentResourcePattern::Empty,
-            ),
-            surface,
-        )
-        .await?;
+        let agent = self
+            .managed_agent(
+                agent_id,
+                expected_fingerprint,
+                &auth_ctx,
+                &AgentAccess::agent(
+                    CatalogOperation::ReadAgentOutput,
+                    AgentVerb::View,
+                    AgentResourcePattern::Empty,
+                ),
+                surface,
+            )
+            .await?;
 
         let page = self
             .worker_client
@@ -2461,6 +2462,7 @@ impl WorkerService {
                 cursor,
                 count,
                 agent_id.environment_id,
+                agent.metadata.fingerprint,
                 auth_ctx,
             )
             .await?;
@@ -6484,6 +6486,10 @@ mod tests {
         /// The fingerprint of an incarnation that replaced the one of `fingerprint`: the agent
         /// was deleted and created again under the same ID.
         recreated_fingerprint: Mutex<Option<AgentFingerprint>>,
+        /// The fingerprint of an incarnation that replaces the current one right after the next
+        /// metadata read: the agent is deleted and created again after the worker service checked
+        /// it and before the executor reads.
+        recreate_after_metadata: Mutex<Option<AgentFingerprint>>,
         oplog_entry_reads: Mutex<Vec<(OplogIndex, Option<ComponentRevision>, ClaimVisibility)>>,
         invocation_summary:
             Mutex<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>,
@@ -6534,6 +6540,7 @@ mod tests {
                 deleted_agent_ids: Mutex::new(Vec::new()),
                 fingerprint: AgentFingerprint::new(),
                 recreated_fingerprint: Mutex::new(None),
+                recreate_after_metadata: Mutex::new(None),
                 oplog_entry_reads: Mutex::new(Vec::new()),
                 invocation_summary: Mutex::new(None),
                 invocation_caller: Mutex::new(None),
@@ -6800,6 +6807,10 @@ mod tests {
                 return Err(WorkerServiceError::AgentNotFound(*agent_id));
             }
             let canonical_key = self.metadata_canonical_key.lock().unwrap().clone();
+            let fingerprint = self.current_fingerprint();
+            if let Some(recreated) = self.recreate_after_metadata.lock().unwrap().take() {
+                *self.recreated_fingerprint.lock().unwrap() = Some(recreated);
+            }
             match *self.metadata_component_revision.lock().unwrap() {
                 Some(component_revision) => Ok(ExistingAgent {
                     component_id: self.component_id,
@@ -6829,7 +6840,7 @@ mod tests {
                         skipped_regions: Vec::new(),
                         deleted_regions: Vec::new(),
                         last_oplog_index: OplogIndex::INITIAL,
-                        fingerprint: self.current_fingerprint(),
+                        fingerprint,
                         owner_kind: if agent_id.type_id().is_some() {
                             OwnerKind::ComponentAgent
                         } else {
@@ -6963,13 +6974,15 @@ mod tests {
 
         async fn get_agent_log(
             &self,
-            _: &AgentId,
+            agent_id: &AgentId,
             _: Option<OplogCursor>,
             _: u64,
             _: EnvironmentId,
+            expected_fingerprint: AgentFingerprint,
             _: AuthCtx,
         ) -> Result<GetOplogResponse, super::WorkerServiceError> {
             self.effects.lock().unwrap().push("agent-log");
+            self.check_incarnation(agent_id, expected_fingerprint)?;
             Ok(GetOplogResponse {
                 entries: entity_log_page_entries(),
                 next: Some(OplogCursor {

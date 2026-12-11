@@ -777,6 +777,7 @@ pub trait WorkerClient: Send + Sync {
         cursor: Option<OplogCursor>,
         count: u64,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> Result<GetOplogResponse, WorkerServiceError>;
 
@@ -2003,6 +2004,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         cursor: Option<OplogCursor>,
         count: u64,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> Result<GetOplogResponse, WorkerServiceError> {
         let agent_id = *agent_id;
@@ -2017,6 +2019,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         auth_ctx: Some(auth_ctx.clone().into()),
                         cursor: cursor.clone().map(|c| c.into()),
                         count,
+                        expected_fingerprint: Some(expected_fingerprint.0.into()),
                     },
                 ))
             },

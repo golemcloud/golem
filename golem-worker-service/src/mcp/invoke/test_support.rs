@@ -726,6 +726,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: Option<OplogCursor>,
         _: u64,
         _: EnvironmentId,
+        _: golem_common::model::AgentFingerprint,
         _: AuthCtx,
     ) -> Result<GetOplogResponse, crate::service::worker::WorkerServiceError> {
         unimplemented!()

@@ -512,6 +512,9 @@ message GetAgentLogRequest {
   // Without a value, the read starts at the retained start of the oplog.
   optional golem.worker.OplogCursor cursor = 4;
   uint64 count = 5;
+  // The fingerprint of the incarnation of the agent that the caller authorized. With it, the
+  // read fails as not found when the agent is another incarnation.
+  golem.common.UUID expected_fingerprint = 6;
 }
 
 message GetAgentLogResponse {

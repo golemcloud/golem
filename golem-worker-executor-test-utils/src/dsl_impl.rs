@@ -1000,6 +1000,7 @@ impl TestDsl for TestWorkerExecutor {
                     auth_ctx: Some(self.auth_ctx().into()),
                     cursor,
                     count: 100,
+                    expected_fingerprint: None,
                 })
                 .await?
                 .into_inner();
