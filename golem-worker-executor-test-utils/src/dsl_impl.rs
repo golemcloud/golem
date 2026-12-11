@@ -89,6 +89,18 @@ fn result_agent_id(
     Ok(OwnedAgentId::new(environment_id, &agent_id))
 }
 
+/// The failure of an oplog read, with its typed worker error for `downcast_ref`.
+fn oplog_read_failure(
+    context: &str,
+    error: golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError,
+) -> anyhow::Error {
+    let message = format!("{context}: {error:?}");
+    match WorkerExecutorError::try_from(error) {
+        Ok(error) => anyhow::Error::new(error).context(message),
+        Err(_) => anyhow!(message),
+    }
+}
+
 impl TestWorkerExecutor {
     /// Converts the entries of an oplog page, and reads each entry that the page omitted in
     /// full. Tests then see the full oplog, like `golem agent oplog` without `--omit-payloads`.
@@ -303,8 +315,9 @@ impl TestWorkerExecutor {
             match response.result {
                 Some(get_oplog_entry_response::Result::Chunk(chunk)) => encoded.extend(chunk),
                 Some(get_oplog_entry_response::Result::Failure(error)) => {
-                    return Err(anyhow!(
-                        "Failed to get oplog entry {oplog_index}: {error:?}"
+                    return Err(oplog_read_failure(
+                        &format!("Failed to get oplog entry {oplog_index}"),
+                        error,
                     ));
                 }
                 None => return Err(anyhow!("Empty oplog entry response")),
@@ -975,7 +988,7 @@ impl TestDsl for TestWorkerExecutor {
                         }
                     }
                     search_oplog_response::Result::Failure(error) => {
-                        return Err(anyhow!("Failed to search oplog: {error:?}"));
+                        return Err(oplog_read_failure("Failed to search oplog", error));
                     }
                 }
             } else {
@@ -1822,7 +1835,7 @@ impl TestWorkerExecutor {
                         }
                     }
                     get_oplog_response::Result::Failure(error) => {
-                        return Err(anyhow!("Failed to get oplog: {error:?}"));
+                        return Err(oplog_read_failure("Failed to get oplog", error));
                     }
                 }
             } else {
