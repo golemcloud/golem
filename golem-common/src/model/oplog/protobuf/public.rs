@@ -249,6 +249,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
             ),
             oplog_entry::Entry::AgentInvocationStarted(agent_invocation_started) => Ok(
                 PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+                    invocation_id: agent_invocation_started
+                        .invocation_id
+                        .ok_or("Missing invocation_id field")?
+                        .into(),
                     timestamp: agent_invocation_started
                         .timestamp
                         .ok_or("Missing timestamp field")?
@@ -1019,6 +1023,7 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                     entry: Some(oplog_entry::Entry::AgentInvocationStarted(
                         golem_api_grpc::proto::golem::worker::AgentInvocationStartedParameters {
                             timestamp: Some(agent_invocation_started.timestamp.into()),
+                            invocation_id: Some(agent_invocation_started.invocation_id.into()),
                             invocation: Some(agent_invocation_started.invocation.try_into()?),
                             wallet_pin: Some(public_invocation_wallet_pin_to_proto(
                                 agent_invocation_started.wallet_pin,

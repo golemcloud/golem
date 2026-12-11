@@ -66,12 +66,13 @@ function buildRelationships(entries, extraDropped) {
     if (e.type === 'AgentInvocationStarted') {
       const inv = p.invocation || {},
         n = base(e, 'invocation', invocationName(inv));
-      n.id = traceId(inv.invocationId);
+      n.id = traceId(p.invocationId);
       n.trace = traceId(inv.traceId);
       n.context = inv.invocationContext;
       n.result = null;
       n.returned = null;
       n.settled = null;
+      n.executionEnd = null;
       n.owner = n;
       if (Array.isArray(n.context)) {
         const local = (n.context[0] || []).find((s) => s.type === 'LocalSpan' && !s.inherited);
@@ -167,8 +168,26 @@ function buildRelationships(entries, extraDropped) {
         if (e.type === 'AgentInvocationReturned') n.returned = e;
         else if (e.type === 'AgentInvocationSettled') {
           n.settled = e;
+          n.executionEnd = e;
           n.end = e.ts;
-        } else n.result = e;
+        } else {
+          n.result = e;
+          // These invocation kinds record their terminal after their work. Methods with
+          // streams establish this through their recorded early return, not their result alone.
+          if (
+            n.returned ||
+            [
+              'LoadSnapshot',
+              'SaveSnapshot',
+              'ManualUpdate',
+              'ProcessOplogEntries',
+              'ExternalTool',
+            ].includes(n.e.entry.invocation?.type)
+          ) {
+            n.executionEnd = e;
+            n.end = e.ts;
+          }
+        }
       }
     } else if (
       ['End', 'Cancelled', 'CompletionDelivered', 'CompletionDiscarded'].includes(e.type)
@@ -190,7 +209,10 @@ function buildRelationships(entries, extraDropped) {
         ),
         e
       );
-    } else if (e.type === 'Error') n = candidate(invocationIds.get(traceId(p.invocationId)), e);
+    } else if (e.type === 'Error')
+      n =
+        exactCall(p.retryingStartIndex, e) ||
+        candidate(invocationIds.get(traceId(p.invocationId)), e);
     else if (p.invocationId != null && traceField(p.invocationId, 'anchor') != null)
       n = byIndex.get(traceIndex(traceField(p.invocationId, 'anchor')));
     const finished = p.spanFinished;

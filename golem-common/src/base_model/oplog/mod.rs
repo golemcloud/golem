@@ -208,6 +208,7 @@ oplog_entry! {
             wallet_pin: Box<InvocationWalletPin>,
         }
         public {
+            invocation_id: InvocationId,
             invocation: PublicAgentInvocation,
             wallet_pin: PublicInvocationWalletPin,
         }

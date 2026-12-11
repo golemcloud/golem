@@ -1705,6 +1705,7 @@ pub(crate) mod test_support {
         });
         let entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: Timestamp::from(0),
+            invocation_id: InvocationId(uuid::Uuid::from_u128(2)),
             invocation: PublicAgentInvocation::AgentMethodInvocation(
                 AgentMethodInvocationParameters {
                     invocation_id: InvocationId(uuid::Uuid::from_u128(2)),

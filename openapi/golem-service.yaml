@@ -27919,12 +27919,16 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          type: string
+          format: uuid
         invocation:
           $ref: '#/components/schemas/PublicAgentInvocation'
         walletPin:
           $ref: '#/components/schemas/PublicInvocationWalletPin'
       required:
       - timestamp
+      - invocationId
       - invocation
       - walletPin
     r#BeginRemoteTransactionParams:

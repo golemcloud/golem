@@ -565,6 +565,7 @@ fn wit_projection_preserves_invocation_wallet_pins() {
 
     let public_entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
         timestamp: Timestamp::now_utc().rounded(),
+        invocation_id: uuid::Uuid::from_u128(2).into(),
         invocation: PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
             invocation_id: uuid::Uuid::from_u128(2).into(),
             method_name: "test".to_string(),

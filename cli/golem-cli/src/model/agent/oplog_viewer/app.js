@@ -648,7 +648,7 @@ function init() {
   });
   $('#btn-trace').addEventListener('click', () => {
     clearTimeout(deb);
-    renderList();
+    if (state.root) renderList();
     setTraceMode(true);
   });
   $('#cb-hints').addEventListener('change', (ev) => {

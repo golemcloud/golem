@@ -594,7 +594,7 @@ function buildTree(entries, relationships) {
         n = mk('invocation', e, root);
         n.result = relation.result;
         n.returned = relation.returned;
-        n.end = relation.settled;
+        n.end = relation.executionEnd;
         break;
       case 'Start': {
         const parent = hostNodes.get(traceIndex(p.parentStartIndex));

@@ -552,14 +552,14 @@ function drawMinimap() {
     const x1 = (state.live.hi / last) * W;
     ctx.fillRect(x0, H - 4, Math.max(2, x1 - x0), 4);
   }
-  // Only settlement establishes an invocation's complete interval.
+  // Shade only invocation intervals with a recorded execution end.
   const positions = new Map(state.entries.map((e, i) => [e.index, i]));
   ctx.fillStyle = colors.invocation;
   ctx.globalAlpha = 0.18;
   for (const invocation of state.relationships.invocations) {
-    if (!invocation.settled) continue;
+    if (!invocation.executionEnd) continue;
     const i = positions.get(invocation.e.index),
-      j = positions.get(invocation.settled.index);
+      j = positions.get(invocation.executionEnd.index);
     ctx.fillRect((i / n) * W, 0, Math.max(1, ((j - i + 1) / n) * W), H2);
   }
   ctx.globalAlpha = 1;

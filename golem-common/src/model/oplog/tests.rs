@@ -1715,6 +1715,7 @@ fn cancelled_serialization_poem_serde_equivalence() {
 fn agent_invocation_started_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
         timestamp: Timestamp::now_utc().rounded(),
+        invocation_id: Uuid::from_u128(0x0123456789abcdef_fedcba9876543210).into(),
         invocation: PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
             invocation_id: Uuid::from_u128(0x0123456789abcdef_fedcba9876543210).into(),
             method_name: "test".to_string(),
@@ -2011,6 +2012,7 @@ fn exited_serialization_poem_serde_equivalence() {
 fn agent_invocation_started_with_initialization_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
         timestamp: Timestamp::now_utc().rounded(),
+        invocation_id: Uuid::from_u128(0x0123456789abcdef_fedcba9876543210).into(),
         invocation: PublicAgentInvocation::AgentInitialization(AgentInitializationParameters {
             invocation_id: Uuid::from_u128(0x0123456789abcdef_fedcba9876543210).into(),
             constructor_parameters: typed(
@@ -3476,6 +3478,7 @@ fn invocation_wallet_pin_protobuf_roundtrip_and_required_validation() {
 
     let public_entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
         timestamp: Timestamp::now_utc().rounded(),
+        invocation_id: Uuid::from_u128(1).into(),
         invocation: PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters {
             caller: public_sample_caller(),
         }),
@@ -3490,6 +3493,14 @@ fn invocation_wallet_pin_protobuf_roundtrip_and_required_validation() {
         PublicOplogEntry::try_from(public_proto.clone()).unwrap(),
         public_entry
     );
+    let mut missing_invocation_id = public_proto.clone();
+    if let Some(golem_api_grpc::proto::golem::worker::oplog_entry::Entry::AgentInvocationStarted(
+        params,
+    )) = &mut missing_invocation_id.entry
+    {
+        params.invocation_id = None;
+    }
+    assert!(PublicOplogEntry::try_from(missing_invocation_id).is_err());
     if let Some(golem_api_grpc::proto::golem::worker::oplog_entry::Entry::AgentInvocationStarted(
         params,
     )) = &mut public_proto.entry
@@ -4437,6 +4448,7 @@ fn claim_sets_beyond_serde_json_value() -> Vec<String> {
 fn started_entry_with_caller(caller: PublicCaller) -> PublicOplogEntry {
     PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
         timestamp: Timestamp::from(2_000),
+        invocation_id: Uuid::from_u128(1).into(),
         invocation: public_invocations_with_caller(caller)
             .into_iter()
             .nth(1)
@@ -4624,6 +4636,7 @@ fn oplog_search_matches_the_caller_pair_but_never_claims() {
         let caller = PublicCaller::new(&Caller::entry(bob.clone()), claims);
         let started = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp: Timestamp::from(2_000),
+            invocation_id: Uuid::from_u128(1).into(),
             invocation: public_invocations_with_caller(caller.clone())
                 .into_iter()
                 .nth(1)

@@ -29,6 +29,7 @@ const entry = (index, type, ms, fields = {}) => ({
 });
 const invocation = (index, id, ms) =>
   entry(index, 'AgentInvocationStarted', ms, {
+    invocationId: id,
     invocation: {
       type: 'AgentMethodInvocation',
       invocationId: id,
@@ -114,6 +115,53 @@ test('overlapping invocations keep their own result and settlement, including ne
   assert.equal(tree.get(3).end, null);
 });
 
+test('streamed results end execution, while scalar results still await settlement', () => {
+  const records = [
+    invocation(1, 'stream', 0),
+    entry(2, 'AgentInvocationReturned', 5, { invocationId: 'stream' }),
+    invocation(3, 'scalar', 7),
+    entry(4, 'AgentInvocationFinished', 20, { invocationId: 'scalar' }),
+    entry(5, 'AgentInvocationFinished', 50, { invocationId: 'stream' }),
+  ];
+  const model = build(records);
+  const [stream, scalar] = model.invocations;
+  assert.equal(stream.returned.index, 2);
+  assert.equal(stream.result.index, 5);
+  assert.equal(stream.end - stream.start, 50);
+  assert.equal(stream.settled, null);
+  assert.equal(model.tree.nodeOf.get(1).end.index, 5);
+  assert.match(viewer().traceOutcome(stream), /execution ended/);
+  assert.equal(scalar.end, null);
+  assert.equal(model.tree.nodeOf.get(3).end, null);
+  assert.match(viewer().traceOutcome(scalar), /execution end unknown/);
+  assert.equal(build(records.slice(0, -1)).invocations[0].end, null);
+});
+
+test('administrative and processor results join by the recorded start ID and end execution', () => {
+  for (const type of [
+    'LoadSnapshot',
+    'SaveSnapshot',
+    'ManualUpdate',
+    'ProcessOplogEntries',
+    'ExternalTool',
+  ]) {
+    for (const terminal of ['AgentInvocationFinished', 'AgentInvocationFailed']) {
+      const model = build([
+        entry(4, 'AgentInvocationStarted', 3, { invocationId: 'admin', invocation: { type } }),
+        invocation(5, 'unrelated', 10),
+        entry(6, terminal, 53, { invocationId: 'admin', startIndex: 4 }),
+      ]);
+      const n = model.invocations[0];
+      assert.equal(model.invocations[1].result, null);
+      assert.equal(n.result.index, 6);
+      assert.equal(n.end - n.start, 50);
+      assert.equal(model.tree.nodeOf.get(4).result.index, 6);
+      assert.equal(model.tree.nodeOf.get(4).end.index, 6);
+      assert.equal(model.eventOf.get(6).node, n);
+    }
+  }
+});
+
 test('observational ownership does not replace durable parentage or invent missing owners', () => {
   const model = build([
     invocation(1, 'a', 0),
@@ -165,8 +213,8 @@ test('outcomes are recorded facts and retries do not create additional execution
         spanStarted: span('s', 10),
         ...(outcome === 'denied' ? { denial: 'policy' } : {}),
       }),
-      entry(3, 'Error', 15, { invocationId: 'a', retryFrom: 2 }),
-      entry(4, 'Error', 20, { invocationId: 'a', retryFrom: 2 }),
+      entry(3, 'Error', 15, { invocationId: 'a', retryFrom: 1, retryingStartIndex: 2 }),
+      entry(4, 'Error', 20, { invocationId: 'a', retryFrom: 1, retryingStartIndex: 99 }),
       entry(5, outcome === 'cancelled' ? 'Cancelled' : 'End', 40, {
         startIndex: 2,
         spanFinished: { spanId: 's', finishedAt: timestamp(35), outcome },
@@ -176,6 +224,12 @@ test('outcomes are recorded facts and retries do not create additional execution
     assert.equal(model.calls.length, 1);
     assert.equal(model.calls[0].outcome, outcome);
     assert.equal(model.invocations[0].result, null);
+    assert.equal(model.eventOf.get(3).node, model.calls[0]);
+    assert.equal(model.eventOf.get(4).node, model.invocations[0]);
+    assert.deepEqual(
+      Array.from(model.calls[0].events, (e) => e.index),
+      [3, 5]
+    );
   }
 });
 
@@ -306,6 +360,7 @@ test('default obfuscated reports join full tokens and kept anchors without discl
       {
         entries: v.exportEntries([
           report(1, 'AgentInvocationStarted', 0, {
+            invocationId: token('id:abcdefgh-one'),
             invocation: variant('AgentMethodInvocation', {
               invocationId: token('id:abcdefgh-one'),
               methodName: text('one'),
@@ -313,6 +368,7 @@ test('default obfuscated reports join full tokens and kept anchors without discl
             }),
           }),
           report(2, 'AgentInvocationStarted', 1, {
+            invocationId: token('id:abcdefgh-two'),
             invocation: variant('AgentMethodInvocation', {
               invocationId: token('id:abcdefgh-two'),
               methodName: text('two'),

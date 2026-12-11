@@ -336,6 +336,7 @@ message AgentInvocationStartedParameters {
   google.protobuf.Timestamp timestamp = 1;
   PublicAgentInvocation invocation = 2;
   PublicInvocationWalletPin wallet_pin = 3;
+  golem.common.UUID invocation_id = 4;
 }
 
 message WalletVersionToken {

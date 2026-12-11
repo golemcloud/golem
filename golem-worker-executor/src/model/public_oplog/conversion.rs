@@ -562,6 +562,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 Ok(PublicOplogEntry::AgentInvocationStarted(
                     AgentInvocationStartedParams {
                         timestamp,
+                        invocation_id: idempotency_key,
                         invocation: public_invocation,
                         wallet_pin: golem_common::model::card::PublicInvocationWalletPin {
                             wallet_token: wallet_pin.wallet_token,

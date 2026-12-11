@@ -41,7 +41,11 @@ function traceOutcome(n) {
   if (n.kind === 'invocation')
     return n.result
       ? (invocationError(n) ? 'Failure result recorded' : 'Success result recorded') +
-          (n.settled ? '; settlement observed' : '; execution end unknown')
+          (n.settled
+            ? '; settlement observed'
+            : n.executionEnd
+              ? '; execution ended'
+              : '; execution end unknown')
       : n.settled
         ? 'Settlement observed'
         : 'No result or execution end loaded';
@@ -78,12 +82,17 @@ function renderTrace(resetOverview = false) {
     root.append(h('div', { class: 'empty' }, 'No loaded oplog entries.'));
     return;
   }
-  const chooseInvocation = (n) => {
+  const chooseInvocation = (n, control) => {
     traceState.invocation = n ? n.key : 'unattributed';
     traceState.selected = null;
     traceState.focus = false;
     traceState.limit = 300;
     renderTrace();
+    root
+      .querySelector(
+        `[data-invocation-key="${n ? n.key : 'unattributed'}"][data-control="${control}"]`
+      )
+      ?.focus();
   };
   let inv = model.invocations.find((n) => n.key === traceState.invocation);
   if (!inv && traceState.invocation !== 'unattributed') {
@@ -146,8 +155,10 @@ function renderTrace(resetOverview = false) {
         class: (n === inv ? 'active ' : '') + (n.end == null ? 'unknown' : ''),
         style: `left:min(${left}%, calc(100% - 4px));width:${Math.max(0.2, Math.min(100 - left, ((end - (n.start ?? model.lo)) / fullWidth) * 100))}%`,
         title: traceOutcome(n),
+        'data-invocation-key': n.key,
+        'data-control': 'bar',
         'aria-label': `Inspect ${n.label} at #${n.e.index}`,
-        onclick: () => chooseInvocation(n),
+        onclick: () => chooseInvocation(n, 'bar'),
       })
     );
     overviewList.append(
@@ -156,7 +167,13 @@ function renderTrace(resetOverview = false) {
         { class: 'trace-overview-row' },
         h(
           'button',
-          { class: n === inv ? 'active' : '', title: n.label, onclick: () => chooseInvocation(n) },
+          {
+            class: n === inv ? 'active' : '',
+            title: n.label,
+            'data-invocation-key': n.key,
+            'data-control': 'label',
+            onclick: () => chooseInvocation(n, 'label'),
+          },
           '#' + n.e.index + ' ' + (n.historical ? '[reverted] ' : '') + n.label
         ),
         track
@@ -170,7 +187,12 @@ function renderTrace(resetOverview = false) {
     overview.append(
       h(
         'button',
-        { class: !inv ? 'active' : '', onclick: () => chooseInvocation(null) },
+        {
+          class: !inv ? 'active' : '',
+          'data-invocation-key': 'unattributed',
+          'data-control': 'label',
+          onclick: () => chooseInvocation(null, 'label'),
+        },
         'Agent-level / unresolved ownership (' + unowned + ')'
       )
     );
