@@ -1068,6 +1068,114 @@ async fn concurrent_agent_limit_restarted_waiter_stops_without_permit_delete(
     .await
 }
 
+/// A management resume records its requester on a `ResumeRequested` also when the agent waits
+/// for a permit: alice's resume starts an unloaded idle agent, which waits behind the running agent
+/// that holds the only permit, and bob's resume finds it in `WaitingForPermit`. Both records are
+/// stored before the agent gets its permit.
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn a_resume_of_an_agent_waiting_for_a_permit_records_its_requester(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_concurrent_agent_limit(deps, &context, 1).await?;
+    let counters_component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let waiter = agent_key!("Counter", "resume-waits-for-permit");
+    let waiter_id = executor
+        .start_agent(&counters_component.id, waiter.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&counters_component, &waiter, "increment", data_value!())
+        .await?;
+    executor
+        .wait_for_status(&waiter_id, AgentStatus::Idle, GATE_TIMEOUT)
+        .await?;
+    let waiter_worker = executor
+        .production_active_agent(&waiter_id)
+        .await
+        .expect("the idle agent is active")
+        .primary();
+    assert!(waiter_worker.stop_if_idle().await, "the idle agent unloads");
+
+    // The gated /poll server keeps the holder Running with the only permit.
+    let poll_server = GatedPollServer::start().await?;
+    let http_component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let holder = agent_key!("HttpClient2");
+    let mut env = HashMap::new();
+    env.insert("PORT".to_string(), poll_server.port.to_string());
+    let holder_id = executor
+        .start_agent_with(&http_component.id, holder.clone(), env, Vec::new())
+        .await?;
+    executor
+        .invoke_agent(
+            &http_component,
+            &holder,
+            "start_polling",
+            data_value!("done"),
+        )
+        .await?;
+    executor
+        .wait_for_status(&holder_id, AgentStatus::Running, GATE_TIMEOUT)
+        .await?;
+
+    let alice = callers::user("https://idp.example", "alice");
+    let bob = callers::user("https://idp.example", "bob");
+    within(
+        GATE_TIMEOUT,
+        "alice's resume starts the agent and does not wait for its permit",
+        executor
+            .as_requester(alice.clone())
+            .resume(&waiter_id, false),
+    )
+    .await??;
+    within(
+        GATE_TIMEOUT,
+        "bob's resume finds the agent waiting for its permit",
+        executor.as_requester(bob.clone()).resume(&waiter_id, false),
+    )
+    .await??;
+    let requested = executor
+        .stored_oplog(&waiter_id.agent_id)
+        .await
+        .into_iter()
+        .filter_map(|entry| match entry {
+            OplogEntry::ResumeRequested { requester, .. } => Some(*requester),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requested,
+        vec![alice, bob],
+        "each resume names its requester before the agent gets its permit"
+    );
+    assert_eq!(
+        executor.get_worker_metadata(&holder_id).await?.status,
+        AgentStatus::Running,
+        "the holder keeps the only permit while the resumes are recorded"
+    );
+
+    poll_server.release.add_permits(1);
+    executor
+        .wait_for_status(&holder_id, AgentStatus::Idle, GATE_TIMEOUT)
+        .await?;
+    executor
+        .invoke_and_await_agent(&counters_component, &waiter, "increment", data_value!())
+        .await?;
+    drop(poll_server);
+    Ok(())
+}
+
 /// When the limit is reached with no idle agents, a new agent waits in
 /// WaitingForPermit until the running agent finishes and its permit is returned.
 ///

@@ -101,8 +101,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     }
                     return Err(error);
                 }
-                // A never-live agent writes only the outcome of its update, so its interrupted
-                // invocation does not resume.
+                // A never-live agent does not continue its interrupted invocation: it starts only to
+                // write the outcome of its update. A management resume of it is still recorded.
                 let resumes_interrupted = this.agent_mode() == AgentMode::Durable
                     && !status.never_live
                     && status.status == AgentStatus::Interrupted
@@ -142,7 +142,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
             LifecycleTransition::Running(running) => {
                 let sender = running.sender.clone();
-                if let Some(requester) = requester {
+                // A start that already failed refuses the resume, so it is read before the record.
+                let current = this.startup_attempt.current();
+                if let (Ok(_), Some(requester)) = (&current, requester) {
                     this.add_and_commit_oplog_internal(
                         &instance_guard,
                         OplogEntry::resume_requested(Box::new(requester)),
@@ -151,7 +153,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .await?;
                 }
                 sender.send(WorkerCommand::WorkAvailable).unwrap();
-                this.startup_attempt.current()
+                current
             }
             LifecycleTransition::Deleting => Err(WorkerExecutorError::invalid_request(
                 "Worker is being deleted",
