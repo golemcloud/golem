@@ -18,19 +18,17 @@
 use crate::Tracing;
 use golem_cli::call_tree::{CallTree, CallTreeCall, CallTreeNode, CallTreeNodeState, CallTreeWalk};
 use golem_cli::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
-use golem_client::api::{InvocationClient, RegistryServiceClient};
+use golem_client::api::InvocationClient;
 use golem_client::model::InvocationState;
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::Environment;
-use golem_common::model::permission_share::{
-    PermissionShareCreation, PermissionShareData, PermissionShareName,
-};
 use golem_common::model::{OwnedAgentId, OwnedInvocationId};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use integration_tests::registry::{env_path, share_permissions};
 use pretty_assertions::assert_eq;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
@@ -268,12 +266,7 @@ async fn trace_shows_a_node_without_oplog_read_as_opaque(
 ) -> anyhow::Result<()> {
     let fixture = call_tree_fixture(deps).await?;
     let viewer = deps.user().await?;
-    let prefix = format!(
-        "{}/{}/{}",
-        fixture.user.account_email.as_str(),
-        fixture.env.application_name.0,
-        fixture.env.name.0
-    );
+    let prefix = env_path(&fixture.user, &fixture.env);
     let email = viewer.account_email.as_str();
     let oplog_read = |agent: &OwnedAgentId| {
         format!(
@@ -281,32 +274,21 @@ async fn trace_shows_a_node_without_oplog_read_as_opaque(
             fixture.caller.component_name.0, agent.agent_id
         )
     };
-    fixture
-        .user
-        .registry_service_client()
-        .await
-        .create_permission_share(
-            &fixture.user.account_id.0,
-            &PermissionShareCreation {
-                target_account_email: viewer.account_email.clone(),
-                name: PermissionShareName("call-tree-without-billing".into()),
-                data: PermissionShareData {
-                    // Every agent is visible, and every oplog but Billing's is readable: the
-                    // receipt that Billing schedules is readable on its own.
-                    lower_positive: vec![
-                        format!("environment({prefix}) @ {email} : view :"),
-                        format!("component({prefix}/*) @ {email} : view : *"),
-                        format!("agent({prefix}/*/*) @ {email} : view : *"),
-                        oplog_read(&fixture.chat),
-                        oplog_read(&fixture.receipt),
-                    ],
-                    lower_negative: vec![],
-                    upper_positive: vec![],
-                    upper_negative: vec![],
-                },
-            },
-        )
-        .await?;
+    // Every agent is visible, and every oplog but Billing's is readable: the receipt that
+    // Billing schedules is readable on its own.
+    share_permissions(
+        &fixture.user,
+        &viewer,
+        "call-tree-without-billing",
+        vec![
+            format!("environment({prefix}) @ {email} : view :"),
+            format!("component({prefix}/*) @ {email} : view : *"),
+            format!("agent({prefix}/*/*) @ {email} : view : *"),
+            oplog_read(&fixture.chat),
+            oplog_read(&fixture.receipt),
+        ],
+    )
+    .await?;
 
     let tree = trace(deps, &fixture, &viewer.token).await?;
 
