@@ -12,6 +12,7 @@ use golem_service_base::custom_api::{
 const OFFSET: &str = "GolemDSOffset";
 const READ_OFFSET: &str = "GolemDSReadOffset";
 const SESSION: &str = "GolemDSSessionId";
+const FORK: &str = "GolemDSForkName";
 const MANIFEST: &str = "GolemDSManifest";
 const PROBLEM: &str = "GolemDSProblem";
 
@@ -241,7 +242,7 @@ pub(super) fn emit(
         base.trim_end_matches('/')
     );
     let mut fork_parameters = session_parameters.clone();
-    fork_parameters.push(path_parameter(&fork_name, reference(SESSION)));
+    fork_parameters.push(path_parameter(&fork_name, reference(FORK)));
     for method in ["get", "head"] {
         let mut r = responses(&[("200", "Fork manifest and immutable fork point")], false);
         r["200"]["headers"] = json!({"Stream-Closed": header("Present as true only when all slots are closed or deleted; otherwise omitted", json!({"type":"string","enum":["true"]})), "Cache-Control": header("Session metadata is not cached", string_schema())});
@@ -371,7 +372,7 @@ pub(super) fn emit(
         for path in [&path, &fork_path] {
             let mut parameters = parameters.clone();
             if path == &fork_path {
-                parameters.push(path_parameter(&fork_name, reference(SESSION)));
+                parameters.push(path_parameter(&fork_name, reference(FORK)));
             }
             operation(
                 path,
@@ -487,7 +488,7 @@ pub(super) fn emit(
                 let mut parameters = parameters.clone();
                 if path == &fork_path {
                     parameters.retain(|p| p["in"] == "path" || p["in"] == "header");
-                    parameters.push(path_parameter(&fork_name, reference(SESSION)));
+                    parameters.push(path_parameter(&fork_name, reference(FORK)));
                 }
                 let mut responses = r.clone();
                 if path != &fork_path && url_bound {
@@ -666,6 +667,10 @@ fn add_components(components: &mut Map<String, Value>) -> Result<(), String> {
         ),
         (
             SESSION,
+            json!({"type":"string","format":"uuid","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}),
+        ),
+        (
+            FORK,
             json!({"type":"string","pattern":"^[A-Za-z0-9._-]{1,128}$"}),
         ),
         (

@@ -24,7 +24,8 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_session_public::{
-    new_durable_stream_session_id, validate_durable_stream_session_id,
+    new_durable_stream_session_id, validate_durable_stream_fork_name,
+    validate_durable_stream_session_id,
 };
 use golem_common::model::{AgentId, IdempotencyKey};
 use golem_service_base::custom_api::{
@@ -178,12 +179,19 @@ impl DurableStreamsHandler {
             .as_deref()
             .is_some_and(|session| validate_durable_stream_session_id(session).is_err())
         {
-            return Ok(response(StatusCode::NOT_FOUND));
+            // A creating request names a session that cannot exist; any other request names an
+            // unknown one.
+            let creating = request.underlying.method() == Method::PUT && suffix.fork.is_none();
+            return Ok(response(if creating {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::NOT_FOUND
+            }));
         }
         if suffix
             .fork
             .as_deref()
-            .is_some_and(|fork| validate_durable_stream_session_id(fork).is_err())
+            .is_some_and(|fork| validate_durable_stream_fork_name(fork).is_err())
         {
             return Ok(response(StatusCode::NOT_FOUND));
         }
@@ -852,7 +860,14 @@ mod tests {
             let resolver = test_resolver(vec![route]);
             let request = poem::Request::builder()
                 .method(method.parse().unwrap())
-                .uri(format!("{path}?unknown=x").parse().unwrap())
+                .uri(
+                    format!(
+                        "{}?unknown=x",
+                        path.replace("/session", "/0f8fad5b-d9cb-469f-a165-70867728950e")
+                    )
+                    .parse()
+                    .unwrap(),
+                )
                 .header("host", "example.com")
                 .body(poem::Body::from_bytes_stream(futures::stream::poll_fn(
                     |_| -> std::task::Poll<Option<Result<bytes::Bytes, std::io::Error>>> {
@@ -871,6 +886,107 @@ mod tests {
                 matches!(error, RequestHandlerError::UnknownQueryParameter { ref name } if name == "unknown"),
                 "{method} {path}: {error}"
             );
+        }
+        assert!(harness.metadata_reads.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    async fn a_malformed_session_id_is_refused_before_any_effect() {
+        use crate::custom_api::route_resolver::tests::{test_resolver, test_route};
+        use golem_service_base::custom_api::{AgentRouteMode, RouteBehaviour};
+        let harness = crate::mcp::InvocationHarness::with_run_method(AgentMode::Durable);
+        let handler = DurableStreamsHandler::new(
+            harness.worker_service.clone(),
+            Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
+            &DurableStreamsConfig::default(),
+        );
+        let valid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let uppercase = valid.to_uppercase();
+        let braced = format!("{{{valid}}}");
+        let unhyphenated = valid.replace('-', "");
+        let sessions = [uppercase.as_str(), &braced, &unhyphenated, "report-42"];
+        let endpoints = [
+            ("PUT", "/run/invocations/{session}", StatusCode::BAD_REQUEST),
+            (
+                "PUT",
+                "/run/invocations/{session}/streams/events",
+                StatusCode::BAD_REQUEST,
+            ),
+            ("HEAD", "/run/invocations/{session}", StatusCode::NOT_FOUND),
+            ("GET", "/run/invocations/{session}", StatusCode::NOT_FOUND),
+            (
+                "DELETE",
+                "/run/invocations/{session}",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "GET",
+                "/run/invocations/{session}/streams/events",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                "/run/invocations/{session}/streams/events",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "PUT",
+                "/run/forks/fork/invocations/{session}/streams/events",
+                StatusCode::NOT_FOUND,
+            ),
+        ];
+        let routes = endpoints
+            .iter()
+            .enumerate()
+            .map(|(index, (method, pattern, _))| {
+                let pattern = pattern
+                    .replace("/fork/", "/{fork}/")
+                    .replace("/events", "/{slot}");
+                let mut route = test_route(index as i32 + 1, &pattern, Some(method), "typed");
+                let RouteBehaviour::CallAgent(call) = &mut route.behavior else {
+                    unreachable!()
+                };
+                call.route_mode = AgentRouteMode::DurableStreams;
+                call.durable_streams = Some(DurableStreamRoutePolicy {
+                    family_id: 1,
+                    slots: vec![DurableStreamSlot {
+                        canonical_name: "events".into(),
+                        public_name: "events".into(),
+                        direction: DurableStreamSlotDirection::Input,
+                        content_type: "application/json".into(),
+                        representation: DurableStreamRepresentation::Json,
+                    }],
+                    allow_external_writes: true,
+                    allow_stream_delete: true,
+                    allow_invocation_delete: true,
+                    load: None,
+                });
+                route
+            })
+            .collect();
+        let resolver = test_resolver(routes);
+        for session in sessions {
+            for (method, pattern, expected) in &endpoints {
+                let path = pattern.replace(
+                    "{session}",
+                    &session.replace('{', "%7B").replace('}', "%7D"),
+                );
+                let request = poem::Request::builder()
+                    .method(method.parse().unwrap())
+                    .uri(path.parse().unwrap())
+                    .header("host", "example.com")
+                    .finish();
+                let route = resolver.resolve_matching_route(&request).await.unwrap();
+                let super::super::RichRouteBehaviour::CallAgent(call) = &route.route.behavior
+                else {
+                    unreachable!()
+                };
+                let response = handler
+                    .handle(&mut RichRequest::new(request), &route, call)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status, *expected, "{method} {path}");
+            }
         }
         assert!(harness.metadata_reads.lock().unwrap().is_empty());
     }

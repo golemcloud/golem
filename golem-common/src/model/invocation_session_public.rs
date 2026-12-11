@@ -39,16 +39,25 @@ pub fn new_durable_stream_session_id() -> String {
     crate::model::IdempotencyKey::fresh().value
 }
 
-/// Validates an invocation idempotency key used as a Durable Streams URL segment.
+/// Validates a Durable Streams session ID. Only the canonical lowercase hyphenated text of a
+/// UUID is accepted, so one session has exactly one URL.
 pub fn validate_durable_stream_session_id(id: &str) -> Result<(), String> {
-    if id.is_empty()
-        || id.len() > 128
-        || !id
+    match uuid::Uuid::try_parse(id) {
+        Ok(uuid) if uuid.hyphenated().to_string() == id => Ok(()),
+        _ => Err("Durable Streams session id must be a lowercase hyphenated UUID".into()),
+    }
+}
+
+/// Validates a Durable Streams fork name used as a URL segment.
+pub fn validate_durable_stream_fork_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {
         return Err(
-            "Durable Streams session id must contain 1–128 ASCII letters, digits, '.', '_' or '-'"
+            "Durable Streams fork name must contain 1–128 ASCII letters, digits, '.', '_' or '-'"
                 .into(),
         );
     }
@@ -1874,7 +1883,8 @@ mod tests {
         PublicByteStreamRole, PublicClientMessage, PublicErrorCode, PublicInvocationResult,
         PublicNativeToolTarget, PublicServerMessage, PublicTypedValue, decode_binary_message,
         decode_client_text, decode_server_text, encode_client_text, encode_text,
-        validate_durable_stream_session_id, validate_message_size,
+        validate_durable_stream_fork_name, validate_durable_stream_session_id,
+        validate_message_size,
     };
     use crate::schema::{SchemaGraph, SchemaType};
     use serde::Deserialize;
@@ -2531,12 +2541,28 @@ mod tests {
     }
 
     #[test]
-    fn durable_stream_session_id_url_alphabet_and_length() {
-        for id in ["a", "Session_42.v1-retry", &"a".repeat(128)] {
-            assert!(validate_durable_stream_session_id(id).is_ok(), "{id:?}");
-        }
-        for id in ["", "a/b", "a?b", "a#b", "a%b", "a b", "é", &"a".repeat(129)] {
+    fn durable_stream_session_ids_accept_only_canonical_uuid_text() {
+        assert!(validate_durable_stream_session_id("0f8fad5b-d9cb-469f-a165-70867728950e").is_ok());
+        for id in [
+            "",
+            "0F8FAD5B-D9CB-469F-A165-70867728950E",
+            "{0f8fad5b-d9cb-469f-a165-70867728950e}",
+            "0f8fad5bd9cb469fa16570867728950e",
+            "urn:uuid:0f8fad5b-d9cb-469f-a165-70867728950e",
+            "0f8fad5b-d9cb-469f-a165-70867728950",
+            "Session_42.v1-retry",
+        ] {
             assert!(validate_durable_stream_session_id(id).is_err(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn durable_stream_fork_name_url_alphabet_and_length() {
+        for name in ["a", "Fork_42.v1-retry", &"a".repeat(128)] {
+            assert!(validate_durable_stream_fork_name(name).is_ok(), "{name:?}");
+        }
+        for name in ["", "a/b", "a?b", "a#b", "a%b", "a b", "é", &"a".repeat(129)] {
+            assert!(validate_durable_stream_fork_name(name).is_err(), "{name:?}");
         }
     }
 }

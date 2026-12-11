@@ -1011,7 +1011,7 @@ mod mounted_tests {
             Request::builder()
                 .method(http::Method::POST)
                 .uri(
-                    "/run/invocations/new-session/streams/events"
+                    "/run/invocations/0f8fad5b-d9cb-469f-a165-70867728950e/streams/events"
                         .parse()
                         .unwrap(),
                 )

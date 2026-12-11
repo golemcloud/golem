@@ -103,6 +103,10 @@ async fn execute<Ctx: WorkerCtx>(
     service: &DefaultWorkerFork<Ctx>,
     request: &ForkStreamSlotRequest,
 ) -> Result<ForkStreamSlotSuccess, Error> {
+    golem_common::model::invocation_session_public::validate_durable_stream_session_id(
+        &request.session,
+    )
+    .map_err(WorkerExecutorError::invalid_request)?;
     let source_id: AgentId = request
         .source_agent_id
         .and_then(|id| id.try_into().ok())

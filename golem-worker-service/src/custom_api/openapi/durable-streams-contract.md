@@ -39,8 +39,9 @@ with mixed body/header parameters it does not validate query arguments either.
 Do not make method arguments universally required on these operations.
 
 The family is `<base>`, `<base>/invocations/{session}`, and
-`<base>/invocations/{session}/streams/<literal-slot>`. Session IDs match
-`^[A-Za-z0-9._-]{1,128}$`; generated IDs are ULIDs but callers may use other IDs.
+`<base>/invocations/{session}/streams/<literal-slot>`. Session IDs are canonical
+lowercase hyphenated UUIDs. A creating PUT with any other session ID returns 400;
+every other operation returns 404. Fork names match `^[A-Za-z0-9._-]{1,128}$`.
 Resolve schema references before deriving slots:
 
 | Compiled schema | Slots |
@@ -124,12 +125,12 @@ expiry lifetime and require revalidation; all other expiring responses are
 no-store. Do not emit subscriptions, SDK opt-outs or annotation overrides that
 do not exist.
 
-Public session IDs are stable URL identities, not invocation idempotency keys.
-Durable creation binds the public ID to a fresh invocation key; expiry retires that
-binding, and a later explicit PUT may recreate the same URL with another key.
-Ephemeral sessions are fail-stop and cannot be recreated. Export-fork retries use
-the immutable target creation receipt, so an already-created target remains
-discoverable after the source advances, expires, is tombstoned or is deleted.
+Public session IDs are stable URL identities. The invocation key derives from the
+route scope, the operation and the session ID, so every replica resolves the same
+session without a stored binding. After expiry the session returns 404 and a PUT
+does not create it again. Export-fork retries use the immutable target creation
+receipt, so an already-created target remains discoverable after the source
+advances, expires, is tombstoned or is deleted.
 
 Fork sessions use `<base>/forks/{fork}/invocations/{session}` and expose GET/HEAD.
 Their concrete slot paths expose PUT with Stream-Forked-From, optional

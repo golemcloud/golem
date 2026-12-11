@@ -1,6 +1,10 @@
 {
   "components": {
     "schemas": {
+      "GolemDSForkName": {
+        "pattern": "^[A-Za-z0-9._-]{1,128}$",
+        "type": "string"
+      },
       "GolemDSManifest": {
         "properties": {
           "closed": {
@@ -104,7 +108,8 @@
         "type": "string"
       },
       "GolemDSSessionId": {
-        "pattern": "^[A-Za-z0-9._-]{1,128}$",
+        "format": "uuid",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
         "type": "string"
       },
       "GolemDSSlot_2f73747265616d_24726573756c74": {
@@ -333,7 +338,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           }
@@ -409,7 +414,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           }
@@ -495,7 +500,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           }
@@ -603,7 +608,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           }
@@ -850,7 +855,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           }
@@ -961,7 +966,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           },
@@ -1252,7 +1257,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           }
@@ -1360,7 +1365,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           }
@@ -1607,7 +1612,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           }
@@ -1793,7 +1798,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           }
@@ -2026,7 +2031,7 @@
             "name": "fork",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/GolemDSSessionId"
+              "$ref": "#/components/schemas/GolemDSForkName"
             },
             "style": "simple"
           },

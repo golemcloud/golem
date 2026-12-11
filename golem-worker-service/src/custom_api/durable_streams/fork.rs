@@ -17,7 +17,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::model::AgentId;
 use golem_common::model::durable_stream::StreamOffset;
-use golem_common::model::invocation_session_public::validate_durable_stream_session_id;
+use golem_common::model::invocation_session_public::validate_durable_stream_fork_name;
 use golem_service_base::custom_api::CallAgentBehaviour;
 use golem_service_base::model::auth::AuthCtx;
 use http::StatusCode;
@@ -285,7 +285,7 @@ fn parse_source_path(
     let fork = source
         .strip_prefix(&prefix)
         .and_then(|s| s.strip_suffix(&suffix))
-        .filter(|s| !s.contains('/') && validate_durable_stream_session_id(s).is_ok())
+        .filter(|s| !s.contains('/') && validate_durable_stream_fork_name(s).is_ok())
         .ok_or_else(|| {
             anyhow::anyhow!("fork source must identify the same route, session, and slot")
         })?;
