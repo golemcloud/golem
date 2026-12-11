@@ -6395,24 +6395,33 @@ mod tests {
         })
     }
 
-    /// A page of the recorded output of a tool: a line with a trace context, and a line that the
-    /// page leaves out because it is too large.
+    /// The time of each entry of [`entity_log_page_entries`].
+    const ENTITY_LOG_TIME: &str = "2026-01-02T03:04:05Z";
+    /// The invocation that wrote the line of [`entity_log_page_entries`].
+    const ENTITY_LOG_INVOCATION: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
+
+    /// A page of the recorded output of a tool: a line with a trace context, an entry that is not
+    /// a `Log` entry, and a line that the page leaves out because it is too large.
     fn entity_log_page_entries() -> Vec<golem_common::model::oplog::PublicOplogPageEntry> {
         use golem_common::model::invocation_context::{SpanId, TraceId};
-        use golem_common::model::oplog::public_oplog_entry::LogParams;
+        use golem_common::model::oplog::public_oplog_entry::{LogParams, SuspendParams};
         use golem_common::model::oplog::{
             LogLevel, LogTraceContext, OmittedOplogEntry, PublicOplogEntry,
             PublicOplogEntryWithIndex, PublicOplogPageEntry,
         };
+        use std::str::FromStr;
+        let timestamp = golem_common::model::Timestamp::from_str(ENTITY_LOG_TIME).unwrap();
         vec![
             PublicOplogPageEntry::Included(PublicOplogEntryWithIndex {
                 oplog_index: OplogIndex::from_u64(4),
                 attribution: secret_tool_attribution(),
                 entry: PublicOplogEntry::Log(LogParams {
-                    timestamp: golem_common::model::Timestamp::now_utc(),
-                    invocation_id: None,
-                    level: LogLevel::Stdout,
-                    context: String::new(),
+                    timestamp,
+                    invocation_id: Some(
+                        uuid::Uuid::from_str(ENTITY_LOG_INVOCATION).unwrap().into(),
+                    ),
+                    level: LogLevel::Warn,
+                    context: "tool-context".to_string(),
                     message: "hello\n".to_string(),
                     trace_context: Some(LogTraceContext {
                         trace_id: TraceId::generate(),
@@ -6420,10 +6429,15 @@ mod tests {
                     }),
                 }),
             }),
-            PublicOplogPageEntry::Omitted(OmittedOplogEntry {
+            PublicOplogPageEntry::Included(PublicOplogEntryWithIndex {
                 oplog_index: OplogIndex::from_u64(5),
                 attribution: secret_tool_attribution(),
-                timestamp: golem_common::model::Timestamp::now_utc(),
+                entry: PublicOplogEntry::Suspend(SuspendParams { timestamp }),
+            }),
+            PublicOplogPageEntry::Omitted(OmittedOplogEntry {
+                oplog_index: OplogIndex::from_u64(6),
+                attribution: secret_tool_attribution(),
+                timestamp,
                 entry_type: "Log".to_string(),
                 size: 1 << 20,
                 component_revision: ComponentRevision::INITIAL,
@@ -6912,9 +6926,13 @@ mod tests {
             self.effects.lock().unwrap().push("agent-log");
             Ok(GetOplogResponse {
                 entries: entity_log_page_entries(),
-                next: None,
-                first_index_in_chunk: 0,
-                last_index: 0,
+                next: Some(OplogCursor {
+                    next_oplog_index: 7,
+                    current_component_revision: 3,
+                    query_hash: "log-query".to_string(),
+                }),
+                first_index_in_chunk: 4,
+                last_index: 9,
                 scan: None,
             })
         }
@@ -8762,13 +8780,37 @@ mod tests {
 
         // The view of the agent shows its output, as the live stream does, and not what only an
         // oplog read shows: the attribution of a tool's line, also of a line that the page leaves
-        // out, and the trace context.
+        // out, the trace context, and the entries that are not `Log` entries. The page keeps its
+        // cursor and the last oplog index, which the unpaged read stops at.
         let page = serde_json::to_value(&page).unwrap();
-        let entries = page["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 2, "{page:#}");
-        assert_eq!(entries[0]["message"], "hello\n", "{page:#}");
-        assert_eq!(entries[1]["type"], "Omitted", "{page:#}");
-        assert_eq!(entries[1]["oplogIndex"], 5, "{page:#}");
+        let time = serde_json::to_value(
+            <golem_common::model::Timestamp as std::str::FromStr>::from_str(ENTITY_LOG_TIME)
+                .unwrap(),
+        )
+        .unwrap();
+        let level = serde_json::to_value(golem_common::model::oplog::LogLevel::Warn).unwrap();
+        let expected = serde_json::json!({
+            "entries": [
+                {
+                    "type": "Line",
+                    "oplogIndex": 4,
+                    "timestamp": time,
+                    "invocationId": ENTITY_LOG_INVOCATION,
+                    "level": level,
+                    "context": "tool-context",
+                    "message": "hello\n",
+                },
+                {
+                    "type": "Omitted",
+                    "oplogIndex": 6,
+                    "timestamp": time,
+                    "size": 1 << 20,
+                },
+            ],
+            "next": { "nextOplogIndex": 7, "currentComponentRevision": 3, "queryHash": "log-query" },
+            "lastIndex": 9,
+        });
+        assert_eq!(page, expected, "{page:#}");
         let text = page.to_string();
         for oplog_only in ["attribution", "secret-tool", "traceContext", "entryType"] {
             assert!(
