@@ -6458,6 +6458,95 @@ async fn a_public_log_names_the_invocation_that_its_writer_anchor_reaches() {
     );
 }
 
+/// A remote range read of a `Log` line names the invocation that wrote it, also when the line's
+/// `AgentInvocationStarted` is below the range: the public form of an entry includes its writer,
+/// as it includes its entity attribution. The lookup of the writer is not part of the range, so
+/// the read charges only the line to its allowance.
+#[test]
+async fn a_range_read_of_a_line_names_its_writer_below_the_range_and_charges_only_the_range() {
+    let retained = RetainedAttribution::new().await;
+    retained.oplog.add(log_entry(1)).await.unwrap();
+    let caller = crate::test_callers::sample_caller();
+    let payloads = invocation_payloads_with_caller(&retained.owned_agent_id, &caller);
+    let [method] =
+        add_invocation_entries(&retained.oplog, payloads.into_iter().take(1).collect()).await[..]
+    else {
+        panic!("one started entry for the method")
+    };
+    retained.oplog.add(log_entry(1)).await.unwrap();
+    let line = retained
+        .oplog
+        .add(OplogEntry::Log {
+            timestamp: Timestamp::now_utc(),
+            parent_start_index: None,
+            invocation: Some(method),
+            level: LogLevel::Stdout,
+            context: String::new(),
+            message: "method".to_string(),
+            trace_context: None,
+        })
+        .await
+        .unwrap();
+    retained.oplog.commit(CommitLevel::Always).await.unwrap();
+    let retention = retained
+        .oplog_service
+        .retention(&retained.owned_agent_id, AgentMode::Durable)
+        .await
+        .unwrap();
+    // A cursor at the line holds the revision, so the read reads no entry before the range.
+    let cursor = OplogCursor {
+        next_oplog_index: line.as_u64(),
+        current_component_revision: ComponentRevision::INITIAL.into(),
+        query_hash: OplogCursor::query_hash(None),
+    };
+
+    let page = get_public_oplog_range_page(
+        Arc::new(PanicComponentService),
+        retained.oplog_service.clone(),
+        &retained.owned_agent_id,
+        AgentMode::Durable,
+        retention,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        Some(cursor),
+        Some(line),
+        line,
+        PublicOplogPageLimits {
+            count: 10,
+            max_bytes: 1_000_000,
+            max_entry_bytes: 1_000_000,
+        },
+        OplogScanAllowance {
+            entries: 1,
+            millis: 600_000,
+        },
+        ClaimVisibility::Hidden,
+    )
+    .await
+    .unwrap();
+
+    let entries = public_page_entries(&page.entries);
+    let [PublicOplogPageEntry::Included(entry)] = &entries[..] else {
+        panic!("expected the line alone, got {entries:?}");
+    };
+    assert_eq!(entry.oplog_index, line);
+    let PublicOplogEntry::Log(log) = &entry.entry else {
+        panic!("expected a log entry, got {entry:?}");
+    };
+    assert!(method < line);
+    assert_eq!(
+        log.invocation_id,
+        Some(Uuid::from_u128(0x100).into()),
+        "the line names the invocation of its `AgentInvocationStarted` below the range"
+    );
+    assert_eq!(
+        (page.scan.charged_entries, page.scan.exhausted, page.next),
+        (1, false, None),
+        "the read charges only the line of the range, and completes within an allowance of one"
+    );
+}
+
 /// An entity `Start` at or after the retained start whose ancestor is below the start keeps its
 /// entity attribution, without the ancestors below the start.
 #[test]

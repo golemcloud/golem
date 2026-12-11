@@ -1026,7 +1026,10 @@ fn checked_range_start(
 /// The allowance covers the entries that the read reads to find the component revision at
 /// `from`, when it has no cursor, and the entries that it reads for the page, also those that the
 /// byte limit of the page leaves out. The read checks it between storage batches, so a batch can
-/// take it past its limit, as the scan budget of a search can.
+/// take it past its limit, as the scan budget of a search can. It does not cover the owning
+/// entries that the public form of an entry reads outside the range: the entity `Start` entries
+/// of its attribution and the `AgentInvocationStarted` of a `Log` entry's writer. The read needs
+/// no grant of these indexes, because the public form of the entry includes them.
 /// When the allowance runs out before the end of the range, the page reports `exhausted`; a page
 /// that reaches the end of the range is complete, also when it spent the allowance. A cursor
 /// continues the range where the page stopped; it must be within the range.
