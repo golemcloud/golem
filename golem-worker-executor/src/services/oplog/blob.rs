@@ -104,23 +104,28 @@ impl BlobOplogArchiveService {
         BlobOplogArchive::blob_namespace(owned_agent_id, agent_mode, self.level)
     }
 
-    /// The directory of the incarnation that the level holds for the agent, for a read that
-    /// does not know the incarnation; see [`discovery::current_incarnation`].
+    /// The directory of the incarnation that the level holds for the agent, with its published
+    /// chunks, for a read that does not know the incarnation; see
+    /// [`discovery::current_incarnation`]. One listing of the agent gives both.
     async fn incarnation(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-    ) -> OplogArchiveResult<Option<String>> {
-        let incarnations = discovery::incarnations(
+    ) -> OplogArchiveResult<Option<(String, discovery::IncarnationListing)>> {
+        let mut incarnations = discovery::incarnations(
             self.blob_storage.as_ref(),
             &self.namespace(owned_agent_id, agent_mode),
             &owned_agent_id.agent_id,
         )
         .await?;
-        Ok(discovery::current_incarnation(
-            &incarnations,
-            &owned_agent_id.agent_id,
-        ))
+        Ok(
+            discovery::current_incarnation(&incarnations, &owned_agent_id.agent_id).map(
+                |directory| {
+                    let listing = incarnations.remove(&directory).unwrap_or_default();
+                    (directory, listing)
+                },
+            ),
+        )
     }
 
     async fn open_directory(
@@ -278,7 +283,7 @@ impl OplogArchiveService for BlobOplogArchiveService {
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
         let source = OplogReadSource::Archive(self.level);
-        let Some(directory) = self
+        let Some((directory, listing)) = self
             .incarnation(owned_agent_id, agent_mode)
             .await
             .map_err(|error| OplogReadError::of_archive(source, error))?
@@ -289,7 +294,7 @@ impl OplogArchiveService for BlobOplogArchiveService {
             .open_directory(owned_agent_id, agent_mode, directory, None)
             .await
             .map_err(|error| OplogReadError::of_archive(source, error))?;
-        archive.read_source(idx, n).await
+        archive.read_chunks(listing.chunks, idx, n).await
     }
 
     async fn exists(
@@ -330,15 +335,11 @@ impl OplogArchiveService for BlobOplogArchiveService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> OplogArchiveResult<OplogIndex> {
-        let Some(directory) = self.incarnation(owned_agent_id, agent_mode).await? else {
-            return Ok(OplogIndex::NONE);
-        };
-        discovery::last_index(
-            self.blob_storage.as_ref(),
-            &self.namespace(owned_agent_id, agent_mode),
-            &directory,
-        )
-        .await
+        Ok(self
+            .incarnation(owned_agent_id, agent_mode)
+            .await?
+            .and_then(|(_, listing)| listing.chunks.into_iter().map(|(_, last, _)| last).max())
+            .unwrap_or(OplogIndex::NONE))
     }
 
     async fn released_retention(
@@ -346,7 +347,7 @@ impl OplogArchiveService for BlobOplogArchiveService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> OplogArchiveResult<Option<OplogRetention>> {
-        let Some(directory) = self.incarnation(owned_agent_id, agent_mode).await? else {
+        let Some((directory, _)) = self.incarnation(owned_agent_id, agent_mode).await? else {
             return Ok(None);
         };
         let key = discovery::retention_key(&directory);
@@ -435,6 +436,56 @@ struct BlobOplogArchive {
 }
 
 impl BlobOplogArchive {
+    /// Every entry of `idx..idx + n` that the listed `chunks` hold. Chunks of the same oplog
+    /// that cover the same index hold the same entry, so the first one read is kept.
+    async fn read_chunks(
+        &self,
+        mut chunks: Vec<(OplogIndex, OplogIndex, Box<Path>)>,
+        idx: OplogIndex,
+        n: u64,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
+        if n == 0 {
+            return Ok(BTreeMap::new());
+        }
+        let end = OplogIndex::from_u64(idx.as_u64().saturating_add(n - 1));
+        chunks.retain(|(first, last, _)| *first <= end && *last >= idx);
+        chunks.sort_by_key(|(_, last, _)| std::cmp::Reverse(*last));
+
+        let mut result = BTreeMap::new();
+        for (first, last, path) in chunks {
+            let from = first.max(idx);
+            let to = last.min(end);
+            {
+                let mut cache = self.cache.lock().unwrap();
+                let mut index = from;
+                while index <= to {
+                    if let std::collections::btree_map::Entry::Vacant(vacant) = result.entry(index)
+                    {
+                        let Some(entry) = cache.get(&index) else {
+                            break;
+                        };
+                        vacant.insert(entry.clone());
+                    }
+                    index = index.next();
+                }
+                if index > to {
+                    continue;
+                }
+            }
+            let Some(entries) = self.load_chunk(first, last, &path).await? else {
+                continue;
+            };
+            let mut cache = self.cache.lock().unwrap();
+            for (index, entry) in entries {
+                cache.insert(index, entry.clone());
+                if index >= idx && index <= end {
+                    result.entry(index).or_insert(entry);
+                }
+            }
+        }
+        Ok(result)
+    }
+
     /// A handle that writes as the owner of `shard_epoch`, recorded on the level's fence; `None`
     /// records and asserts nothing, for reads and executors without a shard assignment. A handle
     /// that records its epoch settles the reservations of earlier writers before it is returned,
@@ -765,8 +816,7 @@ impl OplogArchive for BlobOplogArchive {
             return Ok(BTreeMap::new());
         }
         let end = OplogIndex::from_u64(idx.as_u64().saturating_add(n - 1));
-        let source = OplogReadSource::Archive(self.level);
-        let mut chunks = discovery::list_chunks(
+        let chunks = discovery::list_chunks(
             self.blob_storage.as_ref(),
             &self.namespace(),
             &self.directory,
@@ -774,42 +824,8 @@ impl OplogArchive for BlobOplogArchive {
             |first, last| first <= end && last >= idx,
         )
         .await
-        .map_err(|error| OplogReadError::of_archive(source, error))?;
-        chunks.sort_by_key(|(_, last, _)| std::cmp::Reverse(*last));
-
-        let mut result = BTreeMap::new();
-        for (first, last, path) in chunks {
-            let from = first.max(idx);
-            let to = last.min(end);
-            {
-                let mut cache = self.cache.lock().unwrap();
-                let mut index = from;
-                while index <= to {
-                    if let std::collections::btree_map::Entry::Vacant(vacant) = result.entry(index)
-                    {
-                        let Some(entry) = cache.get(&index) else {
-                            break;
-                        };
-                        vacant.insert(entry.clone());
-                    }
-                    index = index.next();
-                }
-                if index > to {
-                    continue;
-                }
-            }
-            let Some(entries) = self.load_chunk(first, last, &path).await? else {
-                continue;
-            };
-            let mut cache = self.cache.lock().unwrap();
-            for (index, entry) in entries {
-                cache.insert(index, entry.clone());
-                if index >= idx && index <= end {
-                    result.entry(index).or_insert(entry);
-                }
-            }
-        }
-        Ok(result)
+        .map_err(|error| OplogReadError::of_archive(OplogReadSource::Archive(self.level), error))?;
+        self.read_chunks(chunks, idx, n).await
     }
 
     /// Publishes each sub-chunk as its own object. The level holds what a listing finds, so a

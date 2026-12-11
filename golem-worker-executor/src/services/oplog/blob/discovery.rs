@@ -197,12 +197,15 @@ pub async fn exists(
 }
 
 /// What a listing shows of one incarnation directory of the agent.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct IncarnationListing {
     /// The directory holds a published chunk.
     pub published: bool,
     /// The directory holds a published `Create` chunk, the anchor of a live incarnation.
     pub anchored: bool,
+    /// The published chunks of the directory, in listing order, so a read of the incarnation
+    /// needs no second listing.
+    pub chunks: Vec<(OplogIndex, OplogIndex, Box<Path>)>,
 }
 
 /// Every incarnation directory of the agent that holds an object, chunk or not.
@@ -237,6 +240,7 @@ pub async fn incarnations(
             if let Some((_, first, last)) = listed_chunk(&blob) {
                 listing.published = true;
                 listing.anchored |= first == OplogIndex::INITIAL && last == OplogIndex::INITIAL;
+                listing.chunks.push((first, last, blob.path.clone()));
             }
             ControlFlow::Continue(())
         },

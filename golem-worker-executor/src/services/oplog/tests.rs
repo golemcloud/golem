@@ -9879,7 +9879,7 @@ async fn a_late_reservation_of_a_deleted_incarnation_stays_invisible_in_its_dire
 }
 
 /// A read of a blob level lists the agent's directory once and reads only the chunks that
-/// overlap the range, each once.
+/// overlap the range, each once, through a handle and through the service.
 #[test]
 async fn a_blob_read_lists_once_and_reads_only_the_overlapping_chunks(_tracing: &Tracing) {
     let storage = Arc::new(ReadCountingBlobStorage::new());
@@ -9948,6 +9948,34 @@ async fn a_blob_read_lists_once_and_reads_only_the_overlapping_chunks(_tracing: 
         (2, 0, 0),
         "the last index and the length come from listings alone"
     );
+
+    storage.reset();
+    assert_eq!(
+        service
+            .read_source(
+                &owned_agent_id,
+                AgentMode::Durable,
+                OplogIndex::from_u64(4),
+                2
+            )
+            .await
+            .unwrap(),
+        entries[3..5].iter().cloned().collect::<BTreeMap<_, _>>()
+    );
+    assert_eq!(
+        storage.read_cost(),
+        (1, 2, sizes[&3] + sizes[&5]),
+        "a read that does not know the incarnation lists the agent once"
+    );
+    storage.reset();
+    assert_eq!(
+        service
+            .get_last_index(&owned_agent_id, AgentMode::Durable)
+            .await
+            .unwrap(),
+        OplogIndex::from_u64(6)
+    );
+    assert_eq!(storage.read_cost(), (1, 0, 0));
 }
 
 #[test]
