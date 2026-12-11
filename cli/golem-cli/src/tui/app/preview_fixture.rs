@@ -39,6 +39,8 @@ pub(in crate::tui) fn render_preview_buffer(
         case_id,
         "ops-overview"
             | "ops-agents"
+            | "ops-agents-key-search"
+            | "ops-agents-unkeyed"
             | "ops-agent-detail"
             | "ops-ssh"
             | "ops-oplog"
@@ -86,7 +88,11 @@ fn preview_app(case_id: &str) -> TuiApp {
     let mut ops = OpsWorkspace::default();
     ops.select_destination(match case_id {
         "ops-overview" => OpsDestination::Overview,
-        "ops-agents" | "ops-agent-detail" | "ops-ssh" => OpsDestination::Agents,
+        "ops-agents"
+        | "ops-agents-key-search"
+        | "ops-agents-unkeyed"
+        | "ops-agent-detail"
+        | "ops-ssh" => OpsDestination::Agents,
         "ops-oplog" | "ops-oplog-entries" => OpsDestination::Oplog,
         "ops-stream" => OpsDestination::Stream,
         "ops-metrics-dashboard" | "ops-metrics-explore" => OpsDestination::Metrics,
@@ -159,7 +165,8 @@ fn preview_app(case_id: &str) -> TuiApp {
     };
     app.ops.agents.agents = vec![
         AgentListItem {
-            agent_id: "checkout(cart-17)".into(),
+            agent_id: "00000007-0000-8000-8000-000000000017".into(),
+            agent_key: Some("CheckoutAgent(\"cart-17\")".into()),
             component: Some("checkout".into()),
             agent_type: Some("CheckoutAgent".into()),
             revision: "7".into(),
@@ -168,7 +175,8 @@ fn preview_app(case_id: &str) -> TuiApp {
             status: AgentStatus::Running,
             last_error_kind: None,
             raw: serde_json::json!({
-                "agentId": "checkout(cart-17)",
+                "agentId": "00000007-0000-8000-8000-000000000017",
+                "agentKey": "CheckoutAgent(\"cart-17\")",
                 "agentType": "CheckoutAgent",
                 "componentRevision": 7,
                 "createdAt": "2026-09-23T12:00:00Z",
@@ -177,7 +185,8 @@ fn preview_app(case_id: &str) -> TuiApp {
             }),
         },
         AgentListItem {
-            agent_id: "orders(order-04)".into(),
+            agent_id: "00000008-0000-8000-8000-000000000004".into(),
+            agent_key: None,
             component: Some("orders".into()),
             agent_type: Some("OrderAgent".into()),
             revision: "4".into(),
@@ -186,7 +195,8 @@ fn preview_app(case_id: &str) -> TuiApp {
             status: AgentStatus::Idle,
             last_error_kind: None,
             raw: serde_json::json!({
-                "agentId": "orders(order-04)",
+                "agentId": "00000008-0000-8000-8000-000000000004",
+                "agentKey": null,
                 "agentType": "OrderAgent",
                 "componentRevision": 4,
                 "createdAt": "2026-09-23T11:30:00Z",
@@ -224,11 +234,17 @@ fn preview_app(case_id: &str) -> TuiApp {
         app.ops.stream.status = StreamStatus::Connected;
         app.ops.stream.target = Some(AgentIdentity {
             component: "checkout".into(),
-            agent_id: "checkout(cart-17)".into(),
+            agent_id: "00000007-0000-8000-8000-000000000017".into(),
         });
         app.ops.stream.unread = 3;
     }
     match case_id {
+        "ops-agents-key-search" => {
+            app.ops.agents.query_scope = AgentQueryScope::Key;
+            app.ops.agents.query = "CART-17".into();
+            app.mode.replace(InteractionMode::AgentFilter);
+        }
+        "ops-agents-unkeyed" => app.ops.agents.selected = 1,
         "ops-agent-detail" => populate_agent_detail(&mut app),
         "ops-ssh" => populate_ssh(&mut app),
         "ops-oplog" => {
@@ -326,11 +342,11 @@ fn populate_agent_detail(app: &mut TuiApp) {
 fn populate_oplog(app: &mut TuiApp) {
     let checkout = AgentIdentity {
         component: "checkout".into(),
-        agent_id: "checkout(cart-17)".into(),
+        agent_id: "00000007-0000-8000-8000-000000000017".into(),
     };
     let orders = AgentIdentity {
         component: "orders".into(),
-        agent_id: "orders(order-04)".into(),
+        agent_id: "00000008-0000-8000-8000-000000000004".into(),
     };
     app.ops.open_oplog(OplogRoute {
         agents: vec![checkout.clone(), orders.clone()],
@@ -443,7 +459,7 @@ fn preview_oplog_progress(
 fn populate_stream(app: &mut TuiApp) {
     let target = AgentIdentity {
         component: "checkout".into(),
-        agent_id: "checkout(cart-17)".into(),
+        agent_id: "00000007-0000-8000-8000-000000000017".into(),
     };
     app.ops.open_stream(target.clone());
     app.ops.stream.target = Some(target);
@@ -619,11 +635,11 @@ fn populate_metrics_explore(app: &mut TuiApp) {
     app.ops.metrics.agent_scope = vec![
         AgentIdentity {
             component: "checkout".into(),
-            agent_id: "checkout(cart-17)".into(),
+            agent_id: "00000007-0000-8000-8000-000000000017".into(),
         },
         AgentIdentity {
             component: "orders".into(),
-            agent_id: "orders(order-04)".into(),
+            agent_id: "00000008-0000-8000-8000-000000000004".into(),
         },
     ];
     app.ops.metrics.families = vec![
@@ -653,7 +669,7 @@ fn populate_metrics_explore(app: &mut TuiApp) {
         preview_metric_series(
             "checkout-rate",
             "rate",
-            "checkout(cart-17)",
+            "00000007-0000-8000-8000-000000000017",
             "CheckoutAgent",
             24.0,
             now,
@@ -661,7 +677,7 @@ fn populate_metrics_explore(app: &mut TuiApp) {
         preview_metric_series(
             "orders-rate",
             "rate",
-            "orders(order-04)",
+            "00000008-0000-8000-8000-000000000004",
             "OrderAgent",
             17.0,
             now,
@@ -669,7 +685,7 @@ fn populate_metrics_explore(app: &mut TuiApp) {
         preview_metric_series(
             "checkout-p95",
             "p95",
-            "checkout(cart-17)",
+            "00000007-0000-8000-8000-000000000017",
             "CheckoutAgent",
             18.4,
             now,

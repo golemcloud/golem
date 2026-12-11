@@ -529,7 +529,7 @@ pub(super) const ACTIONS: &[ActionDefinition] = &[
     ActionDefinition {
         id: ActionId::CycleAgentFindScope,
         label: "Cycle Agent Find Field",
-        description: "Search loaded agents by AgentID, component, or agent type",
+        description: "Search loaded agents by AgentID, key, component, or agent type",
         shortcut: None,
         category: ActionCategory::Explore,
         palette_placement: PalettePlacement::Context(Workspace::Ops),

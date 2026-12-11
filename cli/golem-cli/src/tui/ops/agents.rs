@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(in crate::tui) const AGENT_PAGE_SIZE: u64 = 200;
 
-pub(in crate::tui) const AGENT_COLUMNS: [PaneTableColumn<'static>; 7] = [
+pub(in crate::tui) const AGENT_COLUMNS: [PaneTableColumn<'static>; 8] = [
     PaneTableColumn {
         id: "agent_id",
         title: "AgentID",
@@ -40,6 +40,16 @@ pub(in crate::tui) const AGENT_COLUMNS: [PaneTableColumn<'static>; 7] = [
         width: 32,
         alignment: Alignment::Left,
         required: true,
+        default_visible: true,
+        policy: CellPolicy::Ellipsis,
+    },
+    PaneTableColumn {
+        id: "key",
+        title: "Key",
+        minimum_width: 18,
+        width: 32,
+        alignment: Alignment::Left,
+        required: false,
         default_visible: true,
         policy: CellPolicy::Ellipsis,
     },
@@ -289,6 +299,7 @@ pub(in crate::tui) enum AgentOverviewFocus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(in crate::tui) enum AgentQueryScope {
     AgentId,
+    Key,
     Component,
     AgentType,
 }
@@ -296,7 +307,8 @@ pub(in crate::tui) enum AgentQueryScope {
 impl AgentQueryScope {
     pub(in crate::tui) fn next(self) -> Self {
         match self {
-            Self::AgentId => Self::Component,
+            Self::AgentId => Self::Key,
+            Self::Key => Self::Component,
             Self::Component => Self::AgentType,
             Self::AgentType => Self::AgentId,
         }
@@ -305,6 +317,7 @@ impl AgentQueryScope {
     pub(in crate::tui) fn label(self) -> &'static str {
         match self {
             Self::AgentId => "AgentID",
+            Self::Key => "Key",
             Self::Component => "Component",
             Self::AgentType => "Agent type",
         }
@@ -313,6 +326,7 @@ impl AgentQueryScope {
     fn value(self, agent: &AgentListItem) -> &str {
         match self {
             Self::AgentId => &agent.agent_id,
+            Self::Key => agent.agent_key.as_deref().unwrap_or(""),
             Self::Component => agent.component.as_deref().unwrap_or(""),
             Self::AgentType => agent.agent_type.as_deref().unwrap_or(""),
         }
@@ -467,6 +481,7 @@ impl AgentModeFilter {
 #[derive(Clone, Debug)]
 pub(in crate::tui) struct AgentListItem {
     pub(in crate::tui) agent_id: String,
+    pub(in crate::tui) agent_key: Option<String>,
     pub(in crate::tui) component: Option<String>,
     pub(in crate::tui) agent_type: Option<String>,
     pub(in crate::tui) revision: String,
@@ -510,6 +525,7 @@ impl AgentListItem {
 pub(in crate::tui) fn table_row(agent: &AgentListItem) -> Vec<String> {
     vec![
         agent.agent_id.clone(),
+        agent.agent_key.clone().unwrap_or_else(|| "-".to_string()),
         agent.status_label(),
         agent.agent_type.clone().unwrap_or_else(|| "-".to_string()),
         agent.component.clone().unwrap_or_else(|| "-".to_string()),
@@ -531,6 +547,7 @@ pub(in crate::tui) fn items_from_metadata_response(
 
 pub(in crate::tui) fn item_from_metadata(agent: AgentMetadataView) -> AgentListItem {
     let agent_id = agent.agent_id.to_string();
+    let agent_key = agent.agent_key.clone();
     let component = Some(agent.component_name.0.clone());
     let agent_type = agent.agent_type.as_ref().map(|name| name.0.clone());
     let status = agent.status;
@@ -542,6 +559,7 @@ pub(in crate::tui) fn item_from_metadata(agent: AgentMetadataView) -> AgentListI
 
     AgentListItem {
         agent_id,
+        agent_key,
         component,
         agent_type,
         revision,

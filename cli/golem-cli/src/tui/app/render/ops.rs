@@ -4441,6 +4441,7 @@ fn render_ops_agents_overview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .map(|agent| {
             vec![
                 None,
+                None,
                 Some(agent.status_tone()),
                 None,
                 None,
@@ -4456,6 +4457,7 @@ fn render_ops_agents_overview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .map(|agent| {
             vec![
                 Some(agent_id_table_cell(&agent.agent_id)),
+                agent.agent_key.as_deref().map(agent_id_table_cell),
                 None,
                 None,
                 None,
@@ -4708,21 +4710,28 @@ pub(in crate::tui::app) fn build_ops_agent_details_lines(
     ];
     if let Some(agent) = agent {
         let value_width = width.saturating_sub(12) as usize;
-        let formatted_agent_id =
-            format_agent_id_for_terminal(&agent.agent_id, false, Some(value_width.max(20)));
-        let mut id_lines = formatted_agent_id.lines();
-        if let Some(first) = id_lines.next() {
-            let mut spans = vec![
-                Span::styled(fit("AgentID", 10), Style::default().fg(theme().text_muted)),
-                Span::raw("  "),
-            ];
-            spans.extend(agent_id_line_spans(first));
-            lines.push(Line::from(spans));
-        }
-        for line in id_lines {
-            let mut spans = vec![Span::raw(" ".repeat(12))];
-            spans.extend(agent_id_line_spans(line));
-            lines.push(Line::from(spans));
+        for (label, value) in [
+            ("AgentID", agent.agent_id.as_str()),
+            ("Key", agent.agent_key.as_deref().unwrap_or("-")),
+        ] {
+            let formatted = format_agent_id_for_terminal(value, false, Some(value_width.max(20)));
+            for (index, line) in formatted
+                .lines()
+                .flat_map(|line| {
+                    wrap_styled_line(Line::from(agent_id_line_spans(line)), value_width)
+                })
+                .enumerate()
+            {
+                let mut spans = vec![
+                    Span::styled(
+                        fit(if index == 0 { label } else { "" }, 10),
+                        Style::default().fg(theme().text_muted),
+                    ),
+                    Span::raw("  "),
+                ];
+                spans.extend(line.spans);
+                lines.push(Line::from(spans));
+            }
         }
         let status = agent.status_label();
         lines.push(Line::from(vec![

@@ -57,6 +57,8 @@ impl PreviewCase {
 const CASES: &[PreviewCase] = &[
     PreviewCase::new("ops-overview", "Ops / overview", 120, 30),
     PreviewCase::new("ops-agents", "Ops / agents overview", 120, 30),
+    PreviewCase::new("ops-agents-key-search", "Ops / agent key search", 120, 30),
+    PreviewCase::new("ops-agents-unkeyed", "Ops / unkeyed agent", 120, 30),
     PreviewCase::new("ops-agent-detail", "Ops / Agent details", 120, 30),
     PreviewCase::new("ops-ssh", "Ops / Agent SSH", 120, 30),
     PreviewCase::new("ops-oplog", "Ops / Oplog journal", 140, 32),
@@ -580,13 +582,15 @@ mod tests {
         assert!(text.contains("preview-app"));
         assert!(text.contains("local"));
         assert!(text.contains("Agents"));
-        assert!(text.contains("checkout(cart-17)"));
-        assert!(text.contains("orders(order-04)"));
+        assert!(text.contains("CheckoutAgent(\"cart-17\")"));
+        assert!(text.contains("00000007-0000-8000-8000-"));
     }
 
     #[test]
     fn destination_fixtures_contain_meaningful_ready_state() {
         for (case_id, expected) in [
+            ("ops-agents-key-search", "CART-17"),
+            ("ops-agents-unkeyed", "OrderAgent"),
             ("ops-agent-detail", "Agent type metadata"),
             ("ops-ssh", "logs/agent.log"),
             ("ops-oplog", "payment provider timed out"),

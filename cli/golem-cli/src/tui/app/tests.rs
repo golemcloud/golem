@@ -2100,6 +2100,84 @@ fn agent_filter_defaults_to_case_insensitive_agent_id_substrings() {
 }
 
 #[test]
+fn agent_key_search_keeps_uuid_identity_and_excludes_unkeyed_agents() {
+    let mut app = test_app();
+    let mut keyed = sample_agent_metadata_view("cart", "CartAgent(\"Alice\")", AgentStatus::Idle);
+    keyed.agent_id = golem_common::model::AgentId::from_parts(7, 1);
+    let mut unkeyed = keyed.clone();
+    unkeyed.agent_id = golem_common::model::AgentId::from_parts(7, 2);
+    unkeyed.agent_key = None;
+    unkeyed.origin = golem_common::model::agent::AgentOrigin::Created;
+    let mut other = keyed.clone();
+    other.agent_id = golem_common::model::AgentId::from_parts(7, 3);
+    other.agent_key = Some("CartAgent(\"Bob\")".to_string());
+    app.ops.agents.agents =
+        agents::items_from_metadata_response(sample_agents_metadata_response(vec![
+            unkeyed, keyed, other,
+        ]));
+
+    app.ops.agents.query = "ALICE".to_string();
+    assert!(app.filtered_agents().is_empty());
+    app.execute_action(ActionId::CycleAgentFindScope, None);
+    assert_eq!(app.ops.agents.query_scope, AgentQueryScope::Key);
+    let filtered = app.filtered_agents();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(
+        filtered[0].identity().agent_id,
+        "00000007-0000-8000-8000-000000000001"
+    );
+    let frame = render_app_text_at(&app, 180, 40);
+    assert!(frame.contains("CartAgent(\"Alice\")"), "{frame}");
+    assert!(
+        frame.contains("00000007-0000-8000-8000-000000000001"),
+        "{frame}"
+    );
+
+    app.ops.agents.query = "cartagent".to_string();
+    assert_eq!(
+        app.filtered_agents()
+            .iter()
+            .map(|agent| agent.agent_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "00000007-0000-8000-8000-000000000001",
+            "00000007-0000-8000-8000-000000000003",
+        ]
+    );
+    app.ops.agents.query = "000000000002".to_string();
+    assert!(app.filtered_agents().is_empty());
+    app.ops.agents.query_scope = AgentQueryScope::AgentId;
+    let filtered = app.filtered_agents();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(
+        filtered[0].identity().agent_id,
+        "00000007-0000-8000-8000-000000000002"
+    );
+    let details = build_ops_agent_details_lines(Some(filtered[0]), 0, &BTreeMap::new(), None, 40);
+    let id_lines = details
+        .iter()
+        .skip_while(|line| !line.to_string().starts_with("AgentID"))
+        .take_while(|line| !line.to_string().starts_with("Key"))
+        .collect::<Vec<_>>();
+    assert!(id_lines.iter().all(|line| line.width() <= 40));
+    assert_eq!(
+        id_lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<String>()
+            .split_whitespace()
+            .skip(1)
+            .collect::<String>(),
+        "00000007-0000-8000-8000-000000000002"
+    );
+    assert!(
+        details.iter().any(|line| {
+            line.to_string().split_whitespace().collect::<Vec<_>>() == ["Key", "-"]
+        })
+    );
+}
+
+#[test]
 fn agent_filter_is_literal_scoped_and_preserves_loaded_order() {
     let mut app = test_app();
     app.ops.agents.agents = sample_agents();
@@ -2848,6 +2926,7 @@ fn agent_find_exposes_only_explicit_scopes() {
 
     for (scope, label) in [
         (AgentQueryScope::AgentId, "AgentID"),
+        (AgentQueryScope::Key, "Key"),
         (AgentQueryScope::Component, "Component"),
         (AgentQueryScope::AgentType, "Agent type"),
     ] {
@@ -4568,17 +4647,15 @@ fn column_chooser_applies_only_on_confirmation() {
 
     app.execute_action(ActionId::OpenAgentColumns, None);
     app.handle_key(key(KeyCode::Down));
-    app.handle_key(key(KeyCode::Down));
     app.handle_key(key(KeyCode::Char(' ')));
     app.handle_key(key(KeyCode::Esc));
-    assert!(app.ops.agents.table.column_visible("type"));
+    assert!(app.ops.agents.table.column_visible("key"));
 
     app.execute_action(ActionId::OpenAgentColumns, None);
     app.handle_key(key(KeyCode::Down));
-    app.handle_key(key(KeyCode::Down));
     app.handle_key(key(KeyCode::Char(' ')));
     app.handle_key(key(KeyCode::Enter));
-    assert!(!app.ops.agents.table.column_visible("type"));
+    assert!(!app.ops.agents.table.column_visible("key"));
 }
 
 #[test]
@@ -4714,6 +4791,7 @@ fn typed_agent_metadata_maps_to_agent_list_item() {
         "e97d5add-7699-57f2-b744-40414108d97d"
     );
     assert_eq!(items[0].raw["agentKey"], "CartAgent(\"cart-1\")");
+    assert_eq!(items[0].agent_key.as_deref(), Some("CartAgent(\"cart-1\")"));
 }
 
 #[test]
@@ -5728,6 +5806,7 @@ fn tight_agent_tables_reserve_more_width_for_agent_id() {
     let state = PaneTableState::new(&AGENT_COLUMNS, 0);
     let rows: &[&[&str]] = &[&[
         "agent-with-a-long-structured-identifier",
+        "CartAgent(\"alice\")",
         "Running",
         "LongAgentType",
         "long-component-name",
@@ -5739,7 +5818,7 @@ fn tight_agent_tables_reserve_more_width_for_agent_id() {
     let resolved = responsive_table_columns(&AGENT_COLUMNS, rows, &state, 48);
 
     assert_eq!(resolved[0].width, 18);
-    assert!(resolved[0].width > resolved[1].width);
+    assert!(resolved[0].width >= resolved[1].width);
     assert!(resolved[0].width > resolved[2].width);
     assert!(resolved[0].width > resolved[3].width);
 }
@@ -6959,6 +7038,7 @@ fn sample_agents() -> Vec<AgentListItem> {
     vec![
         AgentListItem {
             agent_id: "cart-1".to_string(),
+            agent_key: Some("CartAgent(\"cart-1\")".to_string()),
             component: Some("cart".to_string()),
             agent_type: Some("CartAgent".to_string()),
             revision: "1".to_string(),
@@ -6970,6 +7050,7 @@ fn sample_agents() -> Vec<AgentListItem> {
         },
         AgentListItem {
             agent_id: "cart-2".to_string(),
+            agent_key: Some("CartAgent(\"cart-2\")".to_string()),
             component: Some("cart".to_string()),
             agent_type: Some("CartAgent".to_string()),
             revision: "1".to_string(),
@@ -6981,6 +7062,7 @@ fn sample_agents() -> Vec<AgentListItem> {
         },
         AgentListItem {
             agent_id: "order-1".to_string(),
+            agent_key: None,
             component: Some("orders".to_string()),
             agent_type: Some("OrderAgent".to_string()),
             revision: "1".to_string(),
