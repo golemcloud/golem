@@ -1,6 +1,7 @@
 use golem_rust::agentic::{AgentStream, Config, Secret};
 use golem_rust::durable_streams::{
-    Checkpoint, DurableStreamWriter, ExternalDurableStream, ReadOptions, Transport, WriteOptions,
+    Checkpoint, DurableStreamWriter, ExternalDurableStream, ReadOptions, RetryOptions, Transport,
+    WriteOptions,
 };
 use golem_rust::{ConfigSchema, agent_definition, agent_implementation};
 use serde_json::value::RawValue;
@@ -24,6 +25,7 @@ pub trait ExternalDurableStreams {
         limit: u32,
         delay_ms: u64,
     ) -> Result<Vec<String>, String>;
+    async fn consume_json_once(&self, url: String, timeout_ms: u64) -> Result<Vec<String>, String>;
     async fn consume_bytes(
         &self,
         url: String,
@@ -225,6 +227,18 @@ impl ExternalDurableStreams for ExternalDurableStreamsImpl {
         delay_ms: u64,
     ) -> Result<Vec<String>, String> {
         consume_json(url, options(offset, transport)?, limit, delay_ms).await
+    }
+
+    async fn consume_json_once(&self, url: String, timeout_ms: u64) -> Result<Vec<String>, String> {
+        let options = ReadOptions {
+            timeout_ms,
+            retry: RetryOptions {
+                max_retries: 0,
+                ..RetryOptions::default()
+            },
+            ..options("-1".into(), "catch-up".into())?
+        };
+        consume_json(url, options, u32::MAX, 0).await
     }
 
     async fn consume_bytes(
