@@ -871,18 +871,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     /// Whether `invocation` still has an open custom durable invocation or ownership scope. A
-    /// record whose owner's entry is gone belongs to the invocation the loop runs.
+    /// record whose owner's entry is gone belongs to the invocation the loop runs, unless its
+    /// owner's tasks still run ([`execution_state::Invocations::owner_key`]).
     fn has_open_custom_durability_state(&self, invocation: attribution::InvocationKey) -> bool {
         let invocations = &self.state.invocations;
         self.state
             .active_custom_invocations
             .values()
-            .any(|active| invocations.key(Some(active.owner)) == invocation)
+            .any(|active| invocations.owner_key(Some(active.owner)) == invocation)
             || self
                 .state
                 .custom_invocation_scopes
                 .values()
-                .any(|scope| invocations.key(Some(scope.owner)) == invocation)
+                .any(|scope| invocations.owner_key(Some(scope.owner)) == invocation)
     }
 
     /// Closes the custom durable invocations and ownership scopes of `invocation`.
@@ -890,7 +891,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let invocations = &self.state.invocations;
         let mut resources = Vec::new();
         self.state.custom_invocation_scopes.retain(|_, scope| {
-            let owned = invocations.key(Some(scope.owner)) == invocation;
+            let owned = invocations.owner_key(Some(scope.owner)) == invocation;
             if owned {
                 resources.push(scope.resource_rep);
             }
@@ -898,7 +899,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         });
         self.state
             .active_custom_invocations
-            .retain(|_, active| invocations.key(Some(active.owner)) != invocation);
+            .retain(|_, active| invocations.owner_key(Some(active.owner)) != invocation);
         for resource_rep in resources {
             let _ = self
                 .table()
