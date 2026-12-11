@@ -349,11 +349,12 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
     },
     // --- Complex entries ---
 
-    test("AgentInvocationStarted preserves the required wallet pin") {
+    test("AgentInvocationStarted preserves the snapshot invocation ID and wallet pin") {
       val raw = wrapEntry(
         "agent-invocation-started",
         js.Dynamic.literal(
           timestamp = ts(),
+          invocationId = js.Dynamic.literal(highBits = js.BigInt("123"), lowBits = js.BigInt("456")),
           invocation = js.Dynamic.literal(tag = "save-snapshot", `val` = js.Dynamic.literal(caller = callerJs)),
           walletPin = js.Dynamic.literal(
             walletToken = js.Dynamic.literal(
@@ -368,7 +369,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       )
       val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.AgentInvocationStarted].params
       assertTrue(
-        parsed.invocationId.isEmpty,
+        parsed.invocationId.contains(new java.util.UUID(123L, 456L)),
         parsed.caller.contains(expectedCaller),
         parsed.walletPin.walletToken.walletIdHash.toSeq == Seq[Byte](1, 2, -1),
         parsed.walletPin.walletToken.generation == BigInt(7),
@@ -1097,6 +1098,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
               "agent-invocation-started",
               js.Dynamic.literal(
                 timestamp = ts(),
+                invocationId = invocationUuidJs,
                 invocation = invocation,
                 walletPin = js.Dynamic.literal(
                   walletToken = js.Dynamic.literal(walletIdHash = new Uint8Array(0), generation = js.BigInt("7"))
@@ -1159,6 +1161,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
               "agent-invocation-started",
               js.Dynamic.literal(
                 timestamp = ts(),
+                invocationId = invocationUuidJs,
                 invocation = invocation,
                 walletPin = js.Dynamic.literal(
                   walletToken = js.Dynamic.literal(walletIdHash = new Uint8Array(0), generation = js.BigInt("7"))

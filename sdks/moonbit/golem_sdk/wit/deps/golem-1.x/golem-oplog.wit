@@ -303,6 +303,7 @@ interface oplog {
 
     record agent-invocation-started-parameters {
         timestamp: datetime,
+        invocation-id: uuid,
         invocation: agent-invocation,
         wallet-pin: public-invocation-wallet-pin,
     }

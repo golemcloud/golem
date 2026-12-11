@@ -133,16 +133,12 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         partial: partial.map(encode_public_typed_schema_value).transpose()?,
         span_finished: span_finished.map(public_span_finished_to_wit),
     } }
-    AgentInvocationStarted { override (PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
-        timestamp,
-        invocation_id: _,
-        invocation,
-        wallet_pin,
-    })) => Ok(Self::AgentInvocationStarted(oplog::AgentInvocationStartedParameters {
+    AgentInvocationStarted { record AgentInvocationStartedParams => AgentInvocationStartedParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
         invocation: invocation.try_into()?,
         wallet_pin: public_invocation_wallet_pin_to_wit(wallet_pin),
-    })) }
+    } }
     AgentInvocationReturned { record AgentInvocationReturnedParams => AgentInvocationReturnedParameters {
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
