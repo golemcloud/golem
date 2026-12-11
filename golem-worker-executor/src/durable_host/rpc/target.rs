@@ -20,6 +20,7 @@ use super::{
 use crate::durable_host::DurabilityHost;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::IdempotencyKeyPosition;
+use crate::durable_host::InternalRetryResult;
 use crate::durable_host::authorization::targets::agent_method_target;
 use crate::durable_host::concurrent::CallReplayOutcome;
 use crate::durable_host::concurrent::DurableCallSession;
@@ -44,8 +45,10 @@ use golem_common::model::OplogIndex;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigEntryDto;
+use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::InvocationFreshnessDisposition;
 use golem_common::model::agent::ParsedAgentId;
+use golem_common::model::agent::RegisteredAgentTypeImplementer;
 use golem_common::model::card::AgentVerb;
 use golem_common::model::card::owner::AgentOwnerLeafPattern;
 use golem_common::model::card::owner::AgentOwnerPattern;
@@ -59,8 +62,10 @@ use golem_common::model::oplog::AttributeMap;
 use golem_common::model::oplog::DurableFunctionType;
 use golem_common::model::oplog::HostPayloadPair;
 use golem_common::model::oplog::HostRequest;
+use golem_common::model::oplog::HostRequestGolemAgentGetAgentType;
 use golem_common::model::oplog::HostRequestGolemRpcActivate;
 use golem_common::model::oplog::HostResponseGolemRpcActivate;
+use golem_common::model::oplog::HostResponseGolemRpcAgentTypeImplementer;
 use golem_common::model::oplog::HostResponseGolemRpcCreate;
 use golem_common::model::oplog::OplogEntry;
 use golem_common::model::oplog::SpanFinished;
@@ -69,11 +74,13 @@ use golem_common::model::oplog::SpanOutcome;
 use golem_common::model::oplog::SpanStarted;
 use golem_common::model::oplog::host_functions::GolemRpcWasmRpcActivate;
 use golem_common::model::oplog::host_functions::GolemRpcWasmRpcNew;
+use golem_common::model::oplog::host_functions::GolemRpcWasmRpcResolveAgentType;
 use golem_common::model::oplog::payload::HostRequestGolemRpcCreate;
 use golem_common::model::oplog::types::SerializableRpcError;
 use golem_common::schema::agent::AgentTypeSchema;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::component::Component;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -845,4 +852,91 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         };
         Ok(Ok(RpcTargetAdmission::Recorded))
     }
+}
+
+/// The target an RPC client resolved for an agent type: the recorded implementer, and the agent
+/// type schema and component metadata of the implementing component revision.
+pub(crate) struct ResolvedRpcAgentType {
+    pub implemented_by: RegisteredAgentTypeImplementer,
+    pub agent_type: AgentTypeSchema,
+    pub component: Component,
+}
+
+/// Durably selects the implementer of `agent_type_name` for an RPC client or agent id. The `End` records
+/// only the implementer, never the agent type schema. Live and replay both load the schema from
+/// the metadata of the recorded component revision, so a completed resolution never consults
+/// current discovery again.
+pub(crate) async fn resolve_rpc_agent_type<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    agent_type_name: &AgentTypeName,
+) -> anyhow::Result<Option<ResolvedRpcAgentType>> {
+    let mut handle = DurableCallSession::<GolemRpcWasmRpcResolveAgentType, NotCancellable>::start(
+        ctx,
+        HostRequestGolemAgentGetAgentType {
+            agent_type_name: agent_type_name.clone(),
+        },
+        DurableFunctionType::ReadRemote,
+    )
+    .await?;
+
+    let response = 'result: {
+        if !handle.is_live() {
+            match handle.replay(ctx).await? {
+                CallReplayOutcome::Replayed(replayed) => break 'result replayed,
+                CallReplayOutcome::Incomplete(live) => handle = live,
+            }
+        }
+
+        let owner_component_id = ctx.owner_component_metadata().id;
+        let owner_component_revision = ctx.owner_component_metadata().revision;
+        let result = loop {
+            let result = ctx
+                .agent_types_service()
+                .get(
+                    ctx.owned_agent_id.environment_id,
+                    owner_component_id,
+                    owner_component_revision,
+                    agent_type_name,
+                )
+                .await
+                .map(|registered| registered.map(|registered| registered.implemented_by))
+                .map_err(|err| err.to_string());
+            match handle
+                .try_trigger_retry_or_loop(ctx, &result, |_| HostFailureKind::Transient)
+                .await?
+            {
+                InternalRetryResult::Persist => break result,
+                InternalRetryResult::RetryInternally => continue,
+            }
+        };
+        handle
+            .complete(ctx, HostResponseGolemRpcAgentTypeImplementer { result })
+            .await?
+    };
+
+    let Some(implemented_by) = response.result.map_err(|err| anyhow::anyhow!(err))? else {
+        return Ok(None);
+    };
+    let component = ctx
+        .component_service()
+        .get_metadata(
+            implemented_by.component_id,
+            Some(implemented_by.component_revision),
+        )
+        .await?;
+    let agent_type = component
+        .metadata
+        .find_agent_type_by_name(agent_type_name)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Agent type {agent_type_name} is missing from component {} revision {}",
+                implemented_by.component_id,
+                implemented_by.component_revision
+            )
+        })?;
+    Ok(Some(ResolvedRpcAgentType {
+        implemented_by,
+        agent_type,
+        component,
+    }))
 }

@@ -1377,6 +1377,25 @@ fn agent_type_by_agent_id_host_payload_pair_roundtrips() {
 }
 
 #[test]
+fn rpc_agent_type_resolution_records_only_the_implementer() {
+    let implemented_by = crate::model::agent::RegisteredAgentTypeImplementer {
+        component_id: ComponentId::new(),
+        component_revision: ComponentRevision::try_from(3_u64).unwrap(),
+        component_name: "target".to_string(),
+        account_id: crate::model::account::AccountId::new(),
+        account_email: crate::model::account::AccountEmail::new("owner@example.com"),
+    };
+    assert_host_payload_pair_roundtrip::<host_functions::GolemRpcWasmRpcResolveAgentType>(
+        crate::model::oplog::HostRequestGolemAgentGetAgentType {
+            agent_type_name: crate::model::agent::AgentTypeName("Counter".to_string()),
+        },
+        crate::model::oplog::HostResponseGolemRpcAgentTypeImplementer {
+            result: Ok(Some(implemented_by)),
+        },
+    );
+}
+
+#[test]
 fn p3_clock_host_payload_pairs_roundtrip() {
     assert_host_payload_pair_roundtrip::<host_functions::P3SystemClockNow>(
         HostRequestNoInput {},
