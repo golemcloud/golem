@@ -125,7 +125,7 @@ golem agent oplog <AGENT_ID> --query "requester:/.+/"
 
 Find entries by their metadata only: `entry-type` matches the type of the entry and `function-name` the host function of a `Start` entry, so a payload value with the same text does not match (write a `/` in a regular expression as `\/`):
 ```shell
-golem agent oplog <AGENT_ID> --query 'entry-type:/^(Interrupted|Resumed)$/ AND requester:/.+/'
+golem agent oplog <AGENT_ID> --query 'entry-type:/^(Interrupted|Resumed|ResumeRequested)$/ AND requester:/.+/'
 golem agent oplog <AGENT_ID> --query 'function-name:/^http::client::send$/'
 ```
 
@@ -157,7 +157,7 @@ golem agent oplog <AGENT_ID> --obfuscate --serve
 
 ## `agent timeline` and `invocation timeline` — What Happened, in Order
 
-Read what happened in an agent, or in one of its invocations, in oplog order: invocation steps (scheduled or pending, started, returned, finished, failed, settled, cancelled) with their operation and caller, waits, outgoing calls (agent calls, tool calls and HTTP requests), tool calls that the host rejected, controls with the principal that asked for them (`actor`), and errors. A control is the entry of its effect: an interrupt, a resume, a simulated crash, the cancel of a pending invocation, an update, a revert, or the activation or deactivation of a processor. The executor's own interrupts and resumes are not on the timeline, and its own cancel of a pending invocation is the `cancelled` step of that invocation. A wait or a call that the host denied before it ran has its `denial`. Each entry has its oplog index, its timestamp and its invocation ID (`<agent ID>.<UUID>`), or none for an entry of the agent itself. Invocations can overlap; each call belongs to the invocation that made it, also when other invocations started after it.
+Read what happened in an agent, or in one of its invocations, in oplog order: invocation steps (scheduled or pending, started, returned, finished, failed, settled, cancelled) with their operation and caller, waits, outgoing calls (agent calls, tool calls and HTTP requests), tool calls that the host rejected, controls with the principal that asked for them (`actor`), and errors. A control is the entry of its effect: an interrupt, a resume (`Resumed` when it continues an interrupted invocation, `ResumeRequested` otherwise), a simulated crash, the cancel of a pending invocation, an update, a revert, or the activation or deactivation of a processor. The executor's own interrupts and resumes are not on the timeline, and its own cancel of a pending invocation is the `cancelled` step of that invocation. A wait or a call that the host denied before it ran has its `denial`. Each entry has its oplog index, its timestamp and its invocation ID (`<agent ID>.<UUID>`), or none for an entry of the agent itself. Invocations can overlap; each call belongs to the invocation that made it, also when other invocations started after it.
 
 ```shell
 golem agent timeline <AGENT_ID> [--cursor <CURSOR>]

@@ -73,6 +73,7 @@ const KINDS: &[&str] = &[
     "CancelPendingInvocation",
     "Error",
     "SimulatedCrash",
+    "ResumeRequested",
     "PendingUpdate",
     "Revert",
     "ActivatePlugin",
@@ -275,6 +276,7 @@ fn classify(entry: &PublicOplogEntry) -> Option<(TimelineEvent, Owner)> {
         }
         E::Interrupted(params) => control("interrupt", params.requester.as_ref()?, Owner::Agent),
         E::Resumed(params) => control("resume", params.requester.as_ref()?, Owner::Agent),
+        E::ResumeRequested(params) => control("resume", &params.requester, Owner::Agent),
         E::SimulatedCrash(params) => control("simulate-crash", &params.requester, Owner::Agent),
         E::PendingUpdate(params) => control("update", &params.requester, Owner::Agent),
         E::Revert(params) => control("revert", &params.requester, Owner::Agent),
@@ -667,6 +669,14 @@ mod tests {
         (at(index), entry)
     }
 
+    fn resume_requested(index: u64, actor: u128) -> (OplogIndex, PublicOplogEntry) {
+        let entry = PublicOplogEntry::ResumeRequested(ResumeRequestedParams {
+            timestamp: timestamp(index),
+            requester: account(actor),
+        });
+        (at(index), entry)
+    }
+
     fn crashed(index: u64, actor: u128) -> (OplogIndex, PublicOplogEntry) {
         let entry = PublicOplogEntry::SimulatedCrash(SimulatedCrashParams {
             timestamp: timestamp(index),
@@ -884,9 +894,10 @@ mod tests {
 
     /// A control is the entry of its effect with a requester. The timeline of an invocation has
     /// the entries of that invocation, with the cancel of it and its actor; an interrupt, a resume
-    /// and a crash of the agent are the agent's own entries. The executor's own interrupt, resume
-    /// and cancel have no requester: the interrupt and the resume are not on the timeline, and the
-    /// cancel is a step of its invocation.
+    /// and a crash of the agent are the agent's own entries. A resume that writes no `Resumed`
+    /// writes a `ResumeRequested`, which is also a resume of the agent. The executor's own
+    /// interrupt, resume and cancel have no requester: the interrupt and the resume are not on the
+    /// timeline, and the cancel is a step of its invocation.
     #[test]
     async fn the_cancel_of_an_invocation_is_on_its_timeline_with_its_actor() {
         let page = vec![
@@ -910,6 +921,7 @@ mod tests {
                     trace_context: None,
                 }),
             ),
+            resume_requested(12, 5),
         ];
 
         let (agent, _) = build(None, page.clone(), vec![]).await;
@@ -938,6 +950,7 @@ mod tests {
                 entry(8, None, control("simulate-crash", 6)),
                 invocation_entries[1].clone(),
                 entry(10, Some(0xe), step(InvocationPhase::Cancelled, None)),
+                entry(12, None, control("resume", 5)),
             ]
         );
         assert_eq!(of_invocation, invocation_entries);
@@ -1016,6 +1029,7 @@ mod tests {
             finished(3, 0xa).1,
             interrupted(4, Some(7)).1,
             resumed(4, Some(7)).1,
+            resume_requested(4, 7).1,
             crashed(4, 7).1,
             cancelled(4, 0xd, Some(7)).1,
             cancelled(4, 0xd, None).1,
