@@ -76,6 +76,21 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         Ok(identity)
     }
 
+    /// Fails a read as not found when the agent is no longer the incarnation that the read
+    /// resolved before it read the oplog. The storage of an oplog does not name the incarnation,
+    /// so a read that the deletion of the agent and its creation again under the same ID overtook
+    /// can read entries of the new incarnation. A fingerprint names one incarnation only, so when
+    /// the agent is still that incarnation after the read, every entry that the read read is of it.
+    async fn confirm_read_identity(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> Result<(), WorkerExecutorError> {
+        self.read_identity(owned_agent_id, Some(fingerprint.0.into()))
+            .await
+            .map(|_| ())
+    }
+
     pub(super) async fn get_oplog_internal(
         &self,
         request: GetOplogRequest,
@@ -123,6 +138,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 claims,
             )
             .await?;
+            self.confirm_read_identity(&owned_agent_id, identity.fingerprint)
+                .await?;
             return Ok(GetOplogResponse {
                 result: Some(
                     golem::workerexecutor::v1::get_oplog_response::Result::Success(
@@ -161,6 +178,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             claims,
         )
         .await?;
+        self.confirm_read_identity(&owned_agent_id, identity.fingerprint)
+            .await?;
 
         let next = oplog_page_cursor(
             chunk.next_oplog_index,
@@ -227,6 +246,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 .map_err(WorkerExecutorError::invalid_request)?,
         )
         .await?;
+        self.confirm_read_identity(&owned_agent_id, identity.fingerprint)
+            .await?;
         let entry: golem::worker::OplogEntryWithIndex =
             entry.try_into().map_err(WorkerExecutorError::unknown)?;
         Ok((prost::Message::encode_to_vec(&entry), admission))
@@ -287,6 +308,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 .map_err(WorkerExecutorError::invalid_request)?,
         )
         .await?;
+        self.confirm_read_identity(&owned_agent_id, identity.fingerprint)
+            .await?;
 
         let next = oplog_page_cursor(
             chunk.next_oplog_index,
@@ -363,6 +386,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             self.services.config().limits.scan_budget,
         )
         .await?;
+        self.confirm_read_identity(&owned_agent_id, identity.fingerprint)
+            .await?;
 
         let next = oplog_page_cursor(
             page.next_oplog_index,

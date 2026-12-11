@@ -251,6 +251,16 @@ impl OplogService for OplogFixtureService {
         count: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.deps.record_oplog_service_read(id, index, count);
+        let gate = self
+            .deps
+            .oplog_service_read_gates
+            .lock()
+            .unwrap()
+            .remove(&(id.agent_id, index));
+        if let Some(gate) = gate {
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.await;
+        }
         self.inner.read_exact(id, mode, index, count).await
     }
 

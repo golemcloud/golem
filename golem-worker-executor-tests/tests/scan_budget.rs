@@ -33,7 +33,7 @@ use golem_common::model::oplog::{
 use golem_common::model::{AgentFilter, AgentFingerprint, OwnedAgentId, PromiseId, ScanCursor};
 use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{GATE_TIMEOUT, TestDsl, within};
 use golem_worker_executor::model::public_oplog::LOG_PAGE_CURSOR_QUERY;
 use golem_worker_executor::services::golem_config::ScanBudget;
 use golem_worker_executor_test_utils::{
@@ -1197,6 +1197,117 @@ async fn an_oplog_read_of_a_missing_agent_is_not_found(
     Ok(())
 }
 
+/// The public oplog reads of the executor.
+#[derive(Debug, Clone, Copy)]
+enum OplogRead {
+    Page,
+    Range,
+    Entry,
+    Search,
+    RecordedOutput,
+}
+
+impl OplogRead {
+    const ALL: [Self; 5] = [
+        Self::Page,
+        Self::Range,
+        Self::Entry,
+        Self::Search,
+        Self::RecordedOutput,
+    ];
+
+    /// Whether the read of the incarnation of `worker_id` that `fingerprint` names fails as not
+    /// found. Every read reads the oplog from its first entry.
+    async fn is_not_found(
+        self,
+        executor: &TestWorkerExecutor,
+        worker_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> anyhow::Result<bool> {
+        Ok(match self {
+            Self::Page => matches!(
+                get_oplog(executor, worker_id, fingerprint, None, PAGE).await?,
+                get_oplog_response::Result::Failure(failure) if is_agent_not_found(&failure)
+            ),
+            Self::Range => matches!(
+                get_oplog_range(executor, worker_id, fingerprint).await?,
+                get_oplog_response::Result::Failure(failure) if is_agent_not_found(&failure)
+            ),
+            Self::Entry => matches!(
+                get_oplog_entry(executor, worker_id, fingerprint).await?,
+                get_oplog_entry_response::Result::Failure(failure) if is_agent_not_found(&failure)
+            ),
+            Self::Search => matches!(
+                search_oplog(executor, worker_id, fingerprint, None, RARE_QUERY, PAGE).await?,
+                search_oplog_response::Result::Failure(failure) if is_agent_not_found(&failure)
+            ),
+            Self::RecordedOutput => matches!(
+                get_agent_log(executor, worker_id, fingerprint, None).await?,
+                get_agent_log_response::Result::Failure(failure) if is_agent_not_found(&failure)
+            ),
+        })
+    }
+}
+
+/// An oplog read that resolved the agent before the agent was deleted and created again, and
+/// that reads the oplog after it, fails as not found: the storage of the oplog does not name the
+/// incarnation, so the read checks the incarnation again after it read the entries.
+#[test]
+#[timeout("4m")]
+async fn an_oplog_read_that_a_recreation_overtakes_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        Default::default(),
+    )
+    .await?;
+    let agent = agent_key!("GolemHostApi", "overtaken-oplog-read");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+
+    let mut not_found = Vec::new();
+    for read in OplogRead::ALL {
+        let authorized = executor.get_worker_metadata(&worker_id).await?.fingerprint;
+        let end = executor.get_oplog_last_index(&worker_id).await?;
+        let (read_entered, release_read) =
+            executor.gate_next_oplog_service_read(&worker_id.agent_id, OplogIndex::INITIAL);
+        let reading = tokio::spawn({
+            let executor = executor.clone();
+            let worker_id = worker_id.clone();
+            async move { read.is_not_found(&executor, &worker_id, authorized).await }
+        });
+        within(GATE_TIMEOUT, format!("the {read:?} read"), read_entered).await??;
+
+        executor.delete_worker(&worker_id).await?;
+        executor.start_agent(&component.id, agent.clone()).await?;
+        // The new incarnation is longer than the one that the read resolved, so the read of its
+        // entries does not fail on its own.
+        while executor.get_oplog_last_index(&worker_id).await? <= end {
+            executor
+                .invoke_and_await_agent(&component, &agent, KEY_METHOD, data_value!())
+                .await?;
+        }
+        release_read.send(()).unwrap();
+        not_found.push((read, reading.await??));
+    }
+
+    assert_eq!(
+        format!("{not_found:?}"),
+        format!("{:?}", OplogRead::ALL.map(|read| (read, true))),
+        "no read may give the entries of the incarnation that overtook it"
+    );
+    Ok(())
+}
+
 /// A reader agent whose guest reads read the oplog of a target agent, with the read permission
 /// for every oplog, and the incarnation of the target when the test started.
 struct GuestReadOfAnotherAgent {
@@ -1418,6 +1529,62 @@ async fn a_guest_search_of_another_incarnation_is_not_found(
         continued,
         Err(GUEST_AGENT_NOT_FOUND.to_string()),
         "the search must not continue in the new incarnation"
+    );
+    Ok(())
+}
+
+/// A guest batch that resolved the agent before the agent was deleted and created again, and that
+/// reads the oplog after it, fails with `agent-not-found`: the storage of the oplog does not name
+/// the incarnation, so the batch checks the incarnation again after it read the entries.
+#[test]
+#[timeout("4m")]
+async fn a_guest_batch_that_a_recreation_overtakes_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let test =
+        GuestReadOfAnotherAgent::start(deps, last_unique_id, host_api_tests, Default::default())
+            .await?;
+    // The first batch reads past the end of the oplog, and the next batch starts there.
+    let next = test.executor.get_oplog_last_index(&test.target_id).await? + 1;
+    test.reader_call::<()>(
+        "open_kept_oplog_read",
+        data_value!(test.target_id.agent_id, next),
+    )
+    .await?
+    .map_err(anyhow::Error::msg)?;
+    let old_end = test.grow_target_past(next).await?;
+
+    let (read_entered, release_read) = test
+        .executor
+        .gate_next_oplog_service_read(&test.target_id.agent_id, OplogIndex::from_u64(next));
+    // The read gets one batch, so the next batch, which would find the new incarnation before it
+    // reads, does not decide the result.
+    let continued = tokio::spawn({
+        let executor = test.executor.clone();
+        let component = test.component.clone();
+        let reader = test.reader.clone();
+        async move {
+            executor
+                .invoke_and_await_typed::<Result<u64, String>>(
+                    &component,
+                    &reader,
+                    "continue_kept_oplog_read",
+                    data_value!(1u64),
+                )
+                .await
+        }
+    });
+    within(GATE_TIMEOUT, "the read of the next batch", read_entered).await??;
+    test.recreate_target_past(old_end).await?;
+    release_read.send(()).unwrap();
+
+    assert_eq!(
+        continued.await??,
+        Err(GUEST_AGENT_NOT_FOUND.to_string()),
+        "a batch must not give the entries of the incarnation that overtook its read"
     );
     Ok(())
 }

@@ -506,6 +506,29 @@ async fn guest_read_start<Ctx: WorkerCtx>(
     Ok((identity, revision_at))
 }
 
+/// Fails a guest batch with `agent-not-found` when the agent is no longer the incarnation that
+/// the batch resolved before it read the oplog. The storage of an oplog does not name the
+/// incarnation, so a batch that the deletion of the agent and its creation again under the same
+/// ID overtook can read entries of the new incarnation. Only a live batch reads the oplog, so
+/// replay does not run this check: it restores the recorded response.
+async fn confirm_guest_read_identity<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    owned_agent_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+) -> Result<(), String> {
+    let current = ctx
+        .state
+        .worker_service
+        .resolve_agent_identity(owned_agent_id)
+        .await
+        .map_err(|err| err.to_string())?;
+    if current.is_some_and(|identity| identity.fingerprint == fingerprint) {
+        Ok(())
+    } else {
+        Err(OPLOG_AGENT_NOT_FOUND.to_string())
+    }
+}
+
 async fn get_oplog_chunk<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     entry: &GetOplogEntry,
@@ -692,6 +715,12 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
                 .await?
             {
                 result = Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
+            }
+            if let Ok((_, fingerprint)) = &result
+                && let Err(error) =
+                    confirm_guest_read_identity(self, &entry.owned_agent_id, *fingerprint).await
+            {
+                result = Err(error);
             }
             let response = match result {
                 Ok((chunk, fingerprint)) if chunk.next_oplog_index != entry.next_oplog_index => {
@@ -907,6 +936,12 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
                 .await?
             {
                 result = Err(AGENT_OPERATION_PERMISSION_DENIED.to_string());
+            }
+            if let Ok((_, fingerprint)) = &result
+                && let Err(error) =
+                    confirm_guest_read_identity(self, &entry.owned_agent_id, *fingerprint).await
+            {
+                result = Err(error);
             }
             let response = match result {
                 Ok((chunk, fingerprint)) if chunk.next_oplog_index != entry.next_oplog_index => {
