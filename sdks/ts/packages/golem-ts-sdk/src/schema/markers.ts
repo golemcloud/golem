@@ -219,20 +219,16 @@ export function isMarkerSchema(value: unknown): value is MarkerSchema<unknown, M
 }
 
 /**
- * The child schema of a lazy schema: the result of the thunk that a Zod v4
- * definition (`type: 'lazy'`), a Zod v3 definition (`typeName: 'ZodLazy'`) or a
- * Valibot schema (`type: 'lazy'`) keeps on `getter`. The walkers call the same
- * thunk; a Valibot thunk ignores its input for a schema definition.
+ * The thunk of a lazy schema: the `getter` that a Zod v4 definition
+ * (`type: 'lazy'`), a Zod v3 definition (`typeName: 'ZodLazy'`) or a Valibot
+ * schema (`type: 'lazy'`) keeps. The walkers call the same thunk; a Valibot thunk
+ * ignores its input for a schema definition.
  */
-function lazyChild(value: object): unknown {
+function lazyGetter(value: object): ((input: unknown) => unknown) | undefined {
   const node = value as { type?: unknown; typeName?: unknown; getter?: unknown };
   if (typeof node.getter !== 'function') return undefined;
   if (node.type !== 'lazy' && node.typeName !== 'ZodLazy') return undefined;
-  try {
-    return (node.getter as (input: unknown) => unknown)(undefined);
-  } catch {
-    return undefined;
-  }
+  return node.getter as (input: unknown) => unknown;
 }
 
 /** The most lazy schema thunks that {@link containsMarker} calls. */
@@ -242,22 +238,30 @@ const MAX_LAZY_SCHEMAS = 1000;
  * Whether an SDK marker is reachable from `schema` through its own properties
  * and the thunks of lazy schemas. It does not depend on the order in which a
  * walker visits the fields. A recursive lazy factory can return a new schema at
- * each level, so the scan calls at most {@link MAX_LAZY_SCHEMAS} thunks, and
- * returns `false` when it reaches that limit.
+ * each level, so the scan calls each thunk once and at most
+ * {@link MAX_LAZY_SCHEMAS} thunks in total. After that limit it still visits
+ * every other value, so only a marker that is reachable solely through an
+ * uncalled thunk is not found.
  */
 export function containsMarker(schema: unknown): boolean {
   const seen = new WeakSet<object>();
+  const called = new WeakSet<object>();
   const pending: unknown[] = [schema];
-  let lazySchemas = 0;
+  let calledCount = 0;
   while (pending.length > 0) {
     const value = pending.pop();
     if (value === null || typeof value !== 'object' || seen.has(value)) continue;
     seen.add(value);
     if (isMarkerSchema(value)) return true;
-    const lazy = lazyChild(value);
-    if (lazy !== undefined) {
-      if (++lazySchemas > MAX_LAZY_SCHEMAS) return false;
-      pending.push(lazy);
+    const getter = lazyGetter(value);
+    if (getter !== undefined && !called.has(getter) && calledCount < MAX_LAZY_SCHEMAS) {
+      called.add(getter);
+      calledCount++;
+      try {
+        pending.push(getter(undefined));
+      } catch {
+        // A throwing thunk holds no marker that the walker could compile.
+      }
     }
     for (const key of Object.keys(value)) {
       try {

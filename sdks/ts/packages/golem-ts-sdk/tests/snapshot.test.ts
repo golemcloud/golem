@@ -6,6 +6,7 @@
 import { constants, DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import * as vb from 'valibot';
 import { defineAgent } from '../src/defineAgent';
 import { method } from '../src/method';
 import { AgentInitiatorRegistry } from '../src/internal/registry/agentInitiatorRegistry';
@@ -671,6 +672,76 @@ describe('snapshot — typed state', () => {
       expect(expansions).toBeLessThanOrEqual(1001);
       expect(AgentTypeRegistry.getRegistrationError(name)).toBeUndefined();
     }
+  });
+
+  it.each([
+    ['Zod', 'first'],
+    ['Zod', 'last'],
+    ['Valibot', 'first'],
+    ['Valibot', 'last'],
+  ] as const)(
+    'saves a %s PrincipalRef declared %s among more lazy fields than the scan calls',
+    async (vendor, order) => {
+      const names = Array.from({ length: 1001 }, (_, i) => `field${i}`);
+      const lazyFields = Object.fromEntries(
+        names.map((field) => {
+          const leaf = vendor === 'Zod' ? z.string() : vb.string();
+          return [
+            field,
+            vendor === 'Zod'
+              ? z.lazy(() => leaf as z.ZodString)
+              : vb.lazy(() => leaf as vb.StringSchema<undefined>),
+          ];
+        }),
+      );
+      const values = Object.fromEntries(names.map((field) => [field, field]));
+      const owner = new PrincipalRef('https://example.test/', 'alice');
+      const marker =
+        vendor === 'Zod'
+          ? s.principalRef()
+          : (s.principalRef() as unknown as vb.GenericSchema<PrincipalRef>);
+      const shape =
+        order === 'first' ? { owner: marker, ...lazyFields } : { ...lazyFields, owner: marker };
+      const state = vendor === 'Zod' ? z.object(shape as never) : vb.object(shape as never);
+      const name = `LazyFieldOrder${vendor}${order}`;
+      defineAgent({
+        name,
+        id: { name: z.string() },
+        methods: {},
+        snapshotting: { state },
+      } as never).implement({ init: () => ({ ...values, owner }), methods: {} } as never);
+      const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+      expect(jsonOf(snapshot.data).owner).toEqual({ issuer: owner.issuer, subject: owner.subject });
+    },
+  );
+
+  it('does not spend the lazy scan budget on one getter that many wrappers share', async () => {
+    const owner = new PrincipalRef('https://example.test/', 'alice');
+    const shared = () => z.object({ v: z.string() });
+    const names = Array.from({ length: 1001 }, (_, i) => `field${i}`);
+    const name = 'LazySharedGetter';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      methods: {},
+      snapshotting: {
+        state: z.object({
+          holder: z.lazy(() => z.object({ owner: s.principalRef() })),
+          ...Object.fromEntries(names.map((field) => [field, z.lazy(shared)])),
+        }),
+      },
+    } as never).implement({
+      init: () => ({
+        holder: { owner },
+        ...Object.fromEntries(names.map((field) => [field, { v: field }])),
+      }),
+      methods: {},
+    } as never);
+    const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+    expect(jsonOf(snapshot.data).holder.owner).toEqual({
+      issuer: owner.issuer,
+      subject: owner.subject,
+    });
   });
 
   it('refuses at registration a marker state that holds a capability', () => {
