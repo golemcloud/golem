@@ -1003,17 +1003,21 @@ impl TestDsl for TestWorkerExecutor {
 
             match response.result {
                 Some(get_agent_log_response::Result::Success(page)) => {
-                    result.extend(
-                        self.full_oplog_entries(
+                    // The executor's recorded-output page holds only `Log` entries.
+                    for entry in self
+                        .full_oplog_entries(
                             &agent_id.agent_id,
                             agent_id.environment_id,
                             page.entries,
                             ClaimVisibility::Hidden,
                         )
                         .await?
-                        .into_iter()
-                        .filter_map(AgentLogLine::from_oplog_entry),
-                    );
+                    {
+                        let index = entry.oplog_index;
+                        result.push(AgentLogLine::from_oplog_entry(entry).ok_or_else(|| {
+                            anyhow!("the recorded output holds a non-log entry at {index}")
+                        })?);
+                    }
                     match page.next {
                         Some(next) => cursor = Some(next),
                         None => break,
