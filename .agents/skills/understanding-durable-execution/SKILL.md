@@ -2411,7 +2411,10 @@ would capture host-task context too early for the per-poll switch.
 - A call of an invocation whose execution-state entry closed, such as a guest task that resumes
   after its invocation settled, still belongs to that invocation (spec Rule 8): it continues the
   closed invocation's anchor and ordinals (`Invocations::closed_numbering`, used by
-  `DurableWorkerCtx::numbering_root`), kept until the invocation's task groups exit.
+  `DurableWorkerCtx::numbering_root`), kept until the invocation's task groups exit. Every
+  identity replay must reproduce takes this anchor: import and direct-call ids, the positional
+  read of a retry-policy change, a root custom durable invocation and the owner of its scope
+  (`Invocations::owner_key`), native HTTP request-body writes and guest stream reads.
   `Invocations::key` would read the entry of the invocation the loop runs at that call, which
   depends on scheduling: a live run that numbered the call under that invocation made replay count
   it as that invocation's own work and close it as abandoned.

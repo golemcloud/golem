@@ -343,7 +343,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     self.entity_parent_start_index(),
                     self.entity_parent_start_index()
                         .is_none()
-                        .then(|| self.invocation_anchor())
+                        .then(|| self.numbering_anchor())
                         .flatten(),
                     self.entity_tool_operation()
                         .map(|operation| (operation, request)),

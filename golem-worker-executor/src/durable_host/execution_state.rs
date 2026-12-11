@@ -740,6 +740,16 @@ impl Invocations {
             .map(|(anchor, ordinals)| (*anchor, ordinals))
     }
 
+    /// The invocation that owns what the guest calls of `attributed` open, such as custom
+    /// durable invocations and their scopes: `attributed` while it is a closed invocation whose
+    /// calls continue its own numbering ([`Self::closed_numbering`]), otherwise [`Self::key`].
+    pub fn owner_key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
+        match attributed {
+            Some(key) if self.closed_numbering(Some(key)).is_some() => key,
+            attributed => self.key(attributed),
+        }
+    }
+
     /// Forgets the numbering of the closed invocations that `keep` does not keep: those whose
     /// tasks all exited, so that no guest call of theirs can start anymore.
     pub fn retain_closed_numbering(&mut self, keep: impl Fn(InvocationKey) -> bool) {

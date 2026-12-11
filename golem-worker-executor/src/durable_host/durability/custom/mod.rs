@@ -487,7 +487,7 @@ fn open_live_custom_durable_invocation<U: Send + 'static, Ctx: WorkerCtx>(
             context: next.clone(),
             finishing: false,
         })?;
-        let owner = access.get().state.attributed_key();
+        let owner = access.get().state.attributed_owner_key();
         access.get().state.custom_invocation_scopes.insert(
             scope_id,
             OpenCustomInvocationScope {
@@ -949,7 +949,7 @@ async fn begin_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
             .transpose()?;
         let parent_start_index = contextual_parent;
         let anchor = parent_start_index
-            .or_else(|| ctx.invocation_anchor())
+            .or_else(|| ctx.numbering_anchor())
             .ok_or_else(|| {
                 anyhow::anyhow!("custom durability requires an active agent invocation")
             })?;
@@ -1143,7 +1143,7 @@ async fn begin_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
             })?;
         let start_index = lifecycle.wait_start().await?;
         accessor.with(|mut access| {
-            let owner = access.get().state.attributed_key();
+            let owner = access.get().state.attributed_owner_key();
             access.get().state.active_custom_invocations.insert(
                 start_index,
                 ActiveCustomInvocation {
@@ -1180,7 +1180,7 @@ async fn begin_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
                 )
                 .await?;
             accessor.with(|mut access| {
-                let owner = access.get().state.attributed_key();
+                let owner = access.get().state.attributed_owner_key();
                 access.get().state.active_custom_invocations.insert(
                     start_index,
                     ActiveCustomInvocation {

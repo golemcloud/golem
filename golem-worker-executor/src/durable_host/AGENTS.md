@@ -67,7 +67,8 @@ allowed only when appended and committed before the guest can observe them and r
 replay (as `caller_attempt_id` does); unrecorded guest-observable randomness is a bug.
 Scheduling is not recorded data either: a guest call of an invocation that already closed is
 numbered under that invocation's anchor and ordinals (`numbering_root`), never under the
-invocation the loop happens to run.
+invocation the loop happens to run. Read an anchor that a guest call records or replays under
+through `numbering_root`/`numbering_anchor`, not `invocation_anchor`.
 
 ## Repair is owned by the call's protocol
 

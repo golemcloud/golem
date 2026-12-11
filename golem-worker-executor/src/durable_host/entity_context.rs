@@ -306,7 +306,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// still belongs to that invocation, so in the primary Store it continues the closed
     /// invocation's numbering, not the numbering of whichever invocation the loop runs at the
     /// call, which replay does not reproduce.
-    fn numbering_root(&self) -> Option<(OplogIndex, durability::ImportOrdinals)> {
+    pub(crate) fn numbering_root(&self) -> Option<(OplogIndex, durability::ImportOrdinals)> {
         if self.entity_parent_start_index().is_none()
             && let Some((anchor, ordinals)) = self
                 .state
@@ -319,6 +319,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .map(|root| (root, self.state.invocation_state().import_ordinals.clone()))
     }
 
+    /// The anchor of [`Self::numbering_root`]: the invocation that the guest calls of the running
+    /// code record and that replay reads them under.
+    pub(crate) fn numbering_anchor(&self) -> Option<OplogIndex> {
+        self.numbering_root().map(|(anchor, _)| anchor)
+    }
+
     /// The observation of a guest read of a durable stream that this Store makes: the entity body
     /// that encloses it, or, in the primary Store, the agent invocation that makes it.
     pub fn guest_stream_observation(
@@ -329,13 +335,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             parent_start_index,
             invocation: parent_start_index
                 .is_none()
-                .then(|| self.invocation_anchor())
+                .then(|| self.numbering_anchor())
                 .flatten(),
         }
     }
 
     pub(in crate::durable_host) fn guest_read_order(&self) -> Option<replay_state::GuestReadOrder> {
-        self.invocation_anchor()
+        self.numbering_anchor()
             .map(|anchor| replay_state::GuestReadOrder { anchor })
     }
 

@@ -704,58 +704,23 @@ async fn agent_level_work_runs_after_the_last_invocation_settled(
         .await?;
     assert_eq!(woken, 1);
 
-    poll_until(
-        Duration::from_secs(10),
-        Duration::from_millis(100),
-        "the timer of the woken background work to complete without another invocation",
-        || async {
-            let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-            let timer = oplog.iter().find_map(|entry| match &entry.entry {
-                PublicOplogEntry::Start(params) if params.function_name.ends_with("wait-for") => {
-                    Some(entry.oplog_index)
-                }
-                _ => None,
-            });
-            let ended = timer.is_some_and(|start| {
-                oplog.iter().any(|entry| {
-                    matches!(&entry.entry, PublicOplogEntry::End(params) if params.start_index == start)
-                })
-            });
-            Ok(if ended {
-                Ok(())
-            } else {
-                Err(format!("the timer started at {timer:?} has not ended"))
-            })
-        },
-    )
+    let (oplog, woken_timer) = woken_entry(&executor, &agent_id, "leave_waiter", |entry| {
+        matches!(entry, PublicOplogEntry::Start(params) if params.function_name.ends_with("wait-for"))
+    })
     .await?;
-    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-    let leave_waiter = oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(params)
-                if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
-                    if call.method_name == "leave_waiter") =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .expect("leave_waiter started");
+    let (left, _) = started_and_settled(&oplog, "leave_waiter");
     let timer = oplog
         .iter()
         .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params) if params.function_name.ends_with("wait-for") => {
-                Some(params)
-            }
+            PublicOplogEntry::Start(params) if entry.oplog_index == woken_timer => Some(params),
             _ => None,
         })
-        .expect("the woken background work starts a timer");
+        .expect("the woken timer is a Start");
     assert_eq!(
-        timer.invocation_id.map(|id| id.anchor),
-        Some(leave_waiter),
-        "the woken work belongs to the invocation that started it (Rule 8), not to the \
-         invocation that woke it"
+        timer.invocation_id.map(|id| (id.anchor, id.ordinal)),
+        Some((left, 1)),
+        "the woken work belongs to the invocation that started it (Rule 8) and continues its \
+         numbering after the timer that leave_waiter waited on before it returned"
     );
     let total: u64 = executor
         .invoke_and_await_typed(&component, &agent, "total", data_value!())
@@ -770,6 +735,214 @@ async fn agent_level_work_runs_after_the_last_invocation_settled(
 
     drop(executor);
     Ok(())
+}
+
+/// The `AgentInvocationStarted` and the `AgentInvocationSettled` of the first invocation of
+/// `method`.
+fn started_and_settled(
+    oplog: &[PublicOplogEntryWithIndex],
+    method: &str,
+) -> (OplogIndex, Option<OplogIndex>) {
+    let (started, invocation_id) = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(call)
+                    if call.method_name == method =>
+                {
+                    Some((entry.oplog_index, call.invocation_id))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{method} started"));
+    let settled = oplog.iter().find_map(|entry| match &entry.entry {
+        PublicOplogEntry::AgentInvocationSettled(params)
+            if params.invocation_id == invocation_id =>
+        {
+            Some(entry.oplog_index)
+        }
+        _ => None,
+    });
+    (started, settled)
+}
+
+/// Waits until the background work that `method` left, woken after `method` settled, recorded
+/// the entry that `woken` selects, and its `End` when the entry is a `Start`, with no further
+/// invocation. Returns the oplog and the index of the entry.
+async fn woken_entry(
+    executor: &impl TestDsl,
+    agent_id: &OwnedAgentId,
+    method: &str,
+    woken: impl Fn(&PublicOplogEntry) -> bool,
+) -> anyhow::Result<(Vec<PublicOplogEntryWithIndex>, OplogIndex)> {
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+        format!("the woken background work of {method} to record its entry"),
+        || async {
+            let oplog = executor.get_oplog(agent_id, OplogIndex::INITIAL).await?;
+            let Some(settled) = started_and_settled(&oplog, method).1 else {
+                return Ok(Err(format!("{method} has not settled")));
+            };
+            let Some(entry) = oplog
+                .iter()
+                .find(|entry| entry.oplog_index > settled && woken(&entry.entry))
+            else {
+                return Ok(Err(format!("nothing woken after {settled}")));
+            };
+            let ended = !matches!(entry.entry, PublicOplogEntry::Start(_))
+                || oplog.iter().any(|end| {
+                    matches!(&end.entry, PublicOplogEntry::End(params)
+                        if params.start_index == entry.oplog_index)
+                });
+            Ok(if ended {
+                Ok((oplog.clone(), entry.oplog_index))
+            } else {
+                Err(format!("the Start at {} has not ended", entry.oplog_index))
+            })
+        },
+    )
+    .await
+}
+
+/// A leaves background work that waits on in-guest state and settles; B wakes it. The woken
+/// work does `action` and records `selected`, which belongs to A (Rule 8): it is numbered under
+/// A's anchor, not under B's, which the loop runs at the call. A real restart replays it, and
+/// the replayed agent keeps its effect once.
+async fn woken_work_of_a_settled_invocation_replays_under_its_anchor(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    agent_sdk_rust: &PrecompiledComponent,
+    action: &str,
+    url: String,
+    selected: impl Fn(&PublicOplogEntry) -> Option<Option<OplogIndex>>,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("SharedTally", context.redis_prefix());
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let left: String = executor
+        .invoke_and_await_typed(&component, &agent, "leave_worker", data_value!(action, url))
+        .await?;
+    assert_eq!(left, "returned");
+    let woken: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "wake_waiters", data_value!())
+        .await?;
+    assert_eq!(woken, 1);
+
+    let (oplog, entry) = woken_entry(&executor, &agent_id, "leave_worker", |entry| {
+        selected(entry).is_some()
+    })
+    .await?;
+    let (left, _) = started_and_settled(&oplog, "leave_worker");
+    let recorded = oplog
+        .iter()
+        .find(|candidate| candidate.oplog_index == entry)
+        .and_then(|candidate| selected(&candidate.entry))
+        .expect("the woken entry is selected");
+    assert_eq!(
+        recorded,
+        Some(left),
+        "the woken {action} belongs to leave_worker, not to wake_waiters"
+    );
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
+    assert_eq!(total, 1);
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
+    assert_eq!(
+        total, 1,
+        "the restarted agent replays the woken {action} once"
+    );
+
+    drop(executor);
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_retry_policy_change_of_woken_work_replays_under_its_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    woken_work_of_a_settled_invocation_replays_under_its_anchor(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        "set-policy",
+        String::new(),
+        |entry| match entry {
+            PublicOplogEntry::SetRetryPolicy(params) => {
+                Some(params.invocation_id.map(|id| id.anchor))
+            }
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_custom_durable_invocation_of_woken_work_replays_under_its_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    woken_work_of_a_settled_invocation_replays_under_its_anchor(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        "custom",
+        String::new(),
+        |entry| match entry {
+            PublicOplogEntry::Start(params) if params.function_name.ends_with("woken") => {
+                Some(params.invocation_id.map(|id| id.anchor))
+            }
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_request_body_write_of_woken_work_replays_under_its_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let server = crate::background_work::start_flaky_http_server(0).await;
+    woken_work_of_a_settled_invocation_replays_under_its_anchor(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        "http",
+        server.url,
+        |entry| match entry {
+            PublicOplogEntry::Start(params) if params.function_name.ends_with("contents-write") => {
+                Some(params.invocation_id.map(|id| id.anchor))
+            }
+            _ => None,
+        },
+    )
+    .await
 }
 
 /// Filesystem effects take one recorded order. A creates directories while B probes which of them

@@ -1791,6 +1791,12 @@ impl PrivateDurableWorkerState {
         self.invocations.key(self.attribution.resolve())
     }
 
+    /// The invocation that owns what the running host code opens; see
+    /// [`execution_state::Invocations::owner_key`].
+    pub fn attributed_owner_key(&self) -> attribution::InvocationKey {
+        self.invocations.owner_key(self.attribution.resolve())
+    }
+
     /// Begins the invocation the invocation loop runs next.
     pub fn set_current_idempotency_key(
         &mut self,
@@ -1833,9 +1839,9 @@ impl PrivateDurableWorkerState {
         self.attribution.retain_export_returned(|key| {
             key == invocations.loop_key() || invocations.is_open(key)
         });
-        let attribution = &self.attribution;
+        let running = self.attribution.task_group_keys();
         self.invocations
-            .retain_closed_numbering(|key| attribution.has_task_group(key));
+            .retain_closed_numbering(|key| running.contains(&key));
     }
 
     /// Sets the `AgentInvocationStarted` index of the invocation the loop runs.
