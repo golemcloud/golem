@@ -18,7 +18,7 @@ Call the built-in `bash` release `0.4.0` inside an async agent method:
 ```moonbit
 let client = @bash.BashClient::new()
 defer client.drop()
-match client.run("printf 'hello\\n'", "", 600U, None) {
+match client.run("printf 'hello\\n'", "", 600U) {
   Ok(run) => {
     let collected = run.collect()
     match (collected.result, collected.stdout) {

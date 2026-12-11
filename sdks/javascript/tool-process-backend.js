@@ -487,8 +487,8 @@ function deadlineCancelled(collected) {
   );
 }
 
-// The Bash tool's stdin is a cancellation signal, not the script's input, so a
-// shell command refuses data instead of dropping it.
+// A Bash tool `run` reads no input, so a shell command refuses data instead of
+// dropping it.
 const SHELL_STDIN_UNSUPPORTED = "shell commands do not read stdin";
 
 function createInput(host, command, resources, onFailure, refuseData = false) {
