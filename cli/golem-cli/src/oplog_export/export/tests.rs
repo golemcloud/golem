@@ -24,7 +24,9 @@ use golem_common::model::oplog::{
     HostRequest, HostRequestGolemRpcInvoke, LogLevel, PublicDurableFunctionType,
     PublicOplogEntryAttribution, host_functions,
 };
-use golem_common::model::{AgentId, IdempotencyKey, InvocationRequestKey, OplogIndex, Timestamp};
+use golem_common::model::{
+    AgentFingerprint, AgentId, IdempotencyKey, InvocationRequestKey, OplogIndex, Timestamp,
+};
 use golem_common::schema::{IntoTypedSchemaValue, SchemaValue, TypedSchemaValue};
 use golem_schema::Empty;
 use std::collections::HashSet;
@@ -184,7 +186,7 @@ impl OplogReads for FakeReads {
         let next = (matching.len() > taken.len()).then(|| OplogCursor {
             next_oplog_index: taken.last().unwrap().entry.oplog_index.as_u64() + 1,
             current_component_revision: REVISION,
-            query_hash: OplogCursor::query_hash(query),
+            query_hash: OplogCursor::query_hash(AgentFingerprint(instance_id), query),
         });
         Ok(OplogPage {
             entries: taken
@@ -221,7 +223,7 @@ impl OplogReads for FakeReads {
         let cursor_at = |index: u64| OplogCursor {
             next_oplog_index: index,
             current_component_revision: REVISION,
-            query_hash: OplogCursor::query_hash(None),
+            query_hash: OplogCursor::query_hash(AgentFingerprint(self.instance_ids[0]), None),
         };
         let scan = |charged_entries: u64, charged_millis: u64, exhausted: bool| OplogScan {
             limit,

@@ -88,12 +88,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         let cursor = request.cursor.map(Into::into);
-        check_oplog_cursor_query(&owned_agent_id, cursor.as_ref(), None)?;
 
         let component_service = self.component_service();
         let identity = self
             .read_identity(&owned_agent_id, request.expected_fingerprint)
             .await?;
+        check_oplog_cursor_query(&owned_agent_id, identity.fingerprint, cursor.as_ref(), None)?;
         let agent_mode = identity.agent_mode;
         let agent_type_name = &identity.create_parameters().agent_type_name;
 
@@ -118,6 +118,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 identity.create_parameters().component_id,
                 identity.create_parameters().owner_kind,
                 agent_type_name.as_ref(),
+                identity.fingerprint,
                 cursor,
                 request.from_oplog_index.map(OplogIndex::from_u64),
                 OplogIndex::from_u64(to),
@@ -169,6 +170,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             chunk.next_oplog_index,
             chunk.current_component_revision,
             chunk.last_index,
+            identity.fingerprint,
             None,
         )
         .map(Into::into);
@@ -243,12 +245,17 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         let cursor = request.cursor.map(Into::into);
-        check_oplog_cursor_query(&owned_agent_id, cursor.as_ref(), Some(&request.query))?;
 
         let component_service = self.component_service();
         let identity = self
             .read_identity(&owned_agent_id, request.expected_fingerprint)
             .await?;
+        check_oplog_cursor_query(
+            &owned_agent_id,
+            identity.fingerprint,
+            cursor.as_ref(),
+            Some(&request.query),
+        )?;
         let agent_mode = identity.agent_mode;
         let agent_type_name = &identity.create_parameters().agent_type_name;
 
@@ -289,6 +296,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             chunk.next_oplog_index,
             chunk.current_component_revision,
             chunk.last_index,
+            identity.fingerprint,
             Some(&request.query),
         )
         .map(Into::into);
@@ -318,15 +326,16 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         let cursor = request.cursor.map(Into::into);
-        check_oplog_cursor_query(
-            &owned_agent_id,
-            cursor.as_ref(),
-            Some(LOG_PAGE_CURSOR_QUERY),
-        )?;
 
         let identity = self
             .read_identity(&owned_agent_id, request.expected_fingerprint)
             .await?;
+        check_oplog_cursor_query(
+            &owned_agent_id,
+            identity.fingerprint,
+            cursor.as_ref(),
+            Some(LOG_PAGE_CURSOR_QUERY),
+        )?;
         let agent_mode = identity.agent_mode;
 
         let limits = self.oplog_query_limits(request.count)?;
@@ -363,6 +372,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             page.next_oplog_index,
             page.current_component_revision,
             page.last_index,
+            identity.fingerprint,
             Some(LOG_PAGE_CURSOR_QUERY),
         )
         .map(Into::into);
