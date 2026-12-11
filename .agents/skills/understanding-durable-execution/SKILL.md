@@ -4903,7 +4903,8 @@ own error. A failed batch keeps the fingerprint. Tests:
 `tests/scan_budget.rs::a_guest_read_of_another_incarnation_is_not_found`,
 `a_guest_search_of_another_incarnation_is_not_found`,
 `a_guest_read_with_an_empty_first_batch_keeps_its_incarnation`,
-`a_first_guest_batch_whose_status_lookup_a_deletion_overtakes_is_not_found`, and the four
+`a_first_guest_batch_whose_status_lookup_a_deletion_overtakes_is_not_found`,
+`a_first_guest_search_batch_whose_status_lookup_a_deletion_overtakes_is_not_found`, and the four
 `a_guest_{read,search}_batch_that_a_{recreation,deletion}_overtakes_is_not_found` tests.
 A guest batch that starts after index 1 takes the component revision at its start from the latest
 status of the agent, not from a scan of the entries before its start. A `Revert` entry records the
