@@ -222,8 +222,9 @@ impl<'a> PublicOplogAttributionResolver<'a> {
     /// The anchor follows the rule of the entity attribution: `access` decides whether the read
     /// may read an anchor that it did not load itself. A remote read allows every anchor, also one
     /// outside the range that the caller asked for, because the public form of an entry includes
-    /// its writer, and its scan allowance does not count the lookup. The enrichment of a guest
-    /// checks each anchor outside its batch against the guest's oplog grant.
+    /// its writer. The entry count of its scan allowance does not count the entries of the lookup,
+    /// but the time of the lookup is part of the time that the read charges. The enrichment of a
+    /// guest checks each anchor outside its batch against the guest's oplog grant.
     async fn log_invocation_id(
         &mut self,
         index: OplogIndex,

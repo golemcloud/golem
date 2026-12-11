@@ -6461,7 +6461,8 @@ async fn a_public_log_names_the_invocation_that_its_writer_anchor_reaches() {
 /// A remote range read of a `Log` line names the invocation that wrote it, also when the line's
 /// `AgentInvocationStarted` is below the range: the public form of an entry includes its writer,
 /// as it includes its entity attribution. The lookup of the writer is not part of the range, so
-/// the read charges only the line to its allowance.
+/// the entry count of the read charges only the line. The time of the lookup is part of the time
+/// that the read charges.
 #[test]
 async fn a_range_read_of_a_line_names_its_writer_below_the_range_and_charges_only_the_range() {
     let retained = RetainedAttribution::new().await;
@@ -6544,6 +6545,10 @@ async fn a_range_read_of_a_line_names_its_writer_below_the_range_and_charges_onl
         (page.scan.charged_entries, page.scan.exhausted, page.next),
         (1, false, None),
         "the read charges only the line of the range, and completes within an allowance of one"
+    );
+    assert!(
+        page.scan.charged_millis >= 1,
+        "the read charges its time, which includes the lookup of the writer"
     );
 }
 
