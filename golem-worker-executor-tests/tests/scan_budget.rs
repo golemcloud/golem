@@ -28,12 +28,13 @@ use golem_common::model::caller::ClaimVisibility;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
-    OplogCursor as CommonOplogCursor, OplogIndex, PublicOplogEntry, PublicOplogPageEntry,
+    LogLevel, OplogCursor as CommonOplogCursor, OplogEntry, OplogIndex, PublicOplogEntry,
+    PublicOplogPageEntry,
 };
 use golem_common::model::{AgentFilter, AgentFingerprint, OwnedAgentId, PromiseId, ScanCursor};
 use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::{GATE_TIMEOUT, TestDsl, within};
+use golem_test_framework::dsl::{GATE_TIMEOUT, TestDsl, poll_until, within};
 use golem_worker_executor::model::public_oplog::LOG_PAGE_CURSOR_QUERY;
 use golem_worker_executor::services::golem_config::ScanBudget;
 use golem_worker_executor_test_utils::{
@@ -1730,5 +1731,83 @@ async fn a_guest_search_batch_that_a_deletion_overtakes_is_not_found(
     )
     .await?;
     assert_eq!(result, Err(GUEST_AGENT_NOT_FOUND.to_string()));
+    Ok(())
+}
+
+/// A first guest batch whose status lookup a deletion of its agent overtakes fails with
+/// `agent-not-found`: the lookup reads the entries after the cached status of the agent for the
+/// component revision at the start of the read, and that read of the deleted oplog fails.
+#[test]
+#[timeout("4m")]
+async fn a_first_guest_batch_whose_status_lookup_a_deletion_overtakes_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let test =
+        GuestReadOfAnotherAgent::start(deps, last_unique_id, host_api_tests, Default::default())
+            .await?;
+    let agent_id = test.target_id.agent_id;
+    let end = OplogIndex::from_u64(test.executor.get_oplog_last_index(&test.target_id).await?);
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        "the cached status of the target to reach the end of its oplog",
+        || async {
+            let cached = test.executor.cached_status_index(&agent_id).await?;
+            Ok(if cached == Some(end) {
+                Ok(())
+            } else {
+                Err(format!("cached status at {cached:?}"))
+            })
+        },
+    )
+    .await?;
+    // The target does not fold this entry into its status, so the status lookup reads it.
+    let unfolded = test
+        .executor
+        .commit_oplog_entry_bypassing_worker_status(
+            &agent_id,
+            OplogEntry::Log {
+                timestamp: golem_common::model::Timestamp::now_utc(),
+                invocation: None,
+                parent_start_index: None,
+                level: LogLevel::Stderr,
+                context: String::new(),
+                message: "unfolded".to_string(),
+                trace_context: None,
+            },
+        )
+        .await?;
+    assert_eq!(unfolded, end.next());
+
+    let (read_entered, release_read) = test
+        .executor
+        .gate_next_oplog_service_read(&agent_id, unfolded);
+    let opened = tokio::spawn({
+        let executor = test.executor.clone();
+        let component = test.component.clone();
+        let reader = test.reader.clone();
+        async move {
+            executor
+                .invoke_and_await_typed::<Result<(), String>>(
+                    &component,
+                    &reader,
+                    "open_kept_oplog_read",
+                    data_value!(agent_id, 1u64),
+                )
+                .await
+        }
+    });
+    within(
+        GATE_TIMEOUT,
+        "the status lookup of the first batch",
+        read_entered,
+    )
+    .await??;
+    test.executor.delete_worker(&test.target_id).await?;
+    release_read.send(()).unwrap();
+    assert_eq!(opened.await??, Err(GUEST_AGENT_NOT_FOUND.to_string()));
     Ok(())
 }
