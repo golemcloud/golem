@@ -18,8 +18,9 @@ use golem_api_grpc::proto::golem::worker::v1::{
     StaleCursor, StaleCursorPastEnd, WorkerExecutionError, stale_cursor, worker_execution_error,
 };
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    GetAgentLogRequest, GetOplogRequest, SearchOplogRequest, SearchOplogSuccessResponse,
-    get_agent_log_response, get_oplog_response, search_oplog_response,
+    GetAgentLogRequest, GetOplogEntryRequest, GetOplogRequest, SearchOplogRequest,
+    SearchOplogSuccessResponse, get_agent_log_response, get_oplog_entry_response,
+    get_oplog_response, search_oplog_response,
 };
 use golem_common::base_model::worker_filter::StringFilterComparator;
 use golem_common::model::agent::AgentTypeName;
@@ -28,7 +29,7 @@ use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
     OplogCursor as CommonOplogCursor, OplogIndex, PublicOplogEntry, PublicOplogPageEntry,
 };
-use golem_common::model::{AgentFilter, OwnedAgentId, PromiseId, ScanCursor};
+use golem_common::model::{AgentFilter, AgentFingerprint, OwnedAgentId, PromiseId, ScanCursor};
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
@@ -169,7 +170,8 @@ async fn search_page(
     worker_id: &OwnedAgentId,
     cursor: Option<OplogCursor>,
 ) -> anyhow::Result<SearchOplogSuccessResponse> {
-    match search_oplog(executor, worker_id, cursor, RARE_QUERY, PAGE).await? {
+    let fingerprint = executor.get_worker_metadata(worker_id).await?.fingerprint;
+    match search_oplog(executor, worker_id, fingerprint, cursor, RARE_QUERY, PAGE).await? {
         search_oplog_response::Result::Success(page) => Ok(page),
         other => Err(anyhow::anyhow!("the oplog search failed: {other:?}")),
     }
@@ -515,9 +517,11 @@ async fn agent_list_with_an_unbounded_count_stops_at_the_scan_budget(
     Ok(())
 }
 
+/// A page of the oplog of the incarnation of `worker_id` that `fingerprint` names.
 async fn get_oplog(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
     cursor: Option<OplogCursor>,
     count: u64,
 ) -> anyhow::Result<get_oplog_response::Result> {
@@ -534,6 +538,7 @@ async fn get_oplog(
             claims: ClaimVisibility::Hidden.to_protobuf(),
             to_oplog_index: None,
             scan_allowance: None,
+            expected_fingerprint: Some(fingerprint.0.into()),
         })
         .await?
         .into_inner()
@@ -541,9 +546,11 @@ async fn get_oplog(
         .ok_or_else(|| anyhow::anyhow!("the oplog read has no result"))
 }
 
+/// A page of a search of the oplog of the incarnation of `worker_id` that `fingerprint` names.
 async fn search_oplog(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
     cursor: Option<OplogCursor>,
     query: &str,
     count: u64,
@@ -559,6 +566,7 @@ async fn search_oplog(
             query: query.to_string(),
             auth_ctx: Some(executor.auth_ctx().into()),
             claims: ClaimVisibility::Hidden.to_protobuf(),
+            expected_fingerprint: Some(fingerprint.0.into()),
         })
         .await?
         .into_inner()
@@ -625,6 +633,7 @@ async fn a_cursor_past_the_end_of_the_oplog_is_refused_as_stale(
     let worker_id = executor
         .start_agent(&component.id, agent_key!("GolemHostApi", "stale-cursor"))
         .await?;
+    let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
     let last_index = executor.get_oplog_last_index(&worker_id).await?;
     let cursor_at = |next_oplog_index, query| OplogCursor {
         next_oplog_index,
@@ -645,6 +654,7 @@ async fn a_cursor_past_the_end_of_the_oplog_is_refused_as_stale(
     let at_last = get_oplog(
         &executor,
         &worker_id,
+        fingerprint,
         Some(cursor_at(last_index, None)),
         PAGE,
     )
@@ -658,7 +668,14 @@ async fn a_cursor_past_the_end_of_the_oplog_is_refused_as_stale(
     );
 
     // A cursor past it did not come from a page of this oplog, for get and for search.
-    let got = get_oplog(&executor, &worker_id, Some(cursor_at(past_end, None)), PAGE).await?;
+    let got = get_oplog(
+        &executor,
+        &worker_id,
+        fingerprint,
+        Some(cursor_at(past_end, None)),
+        PAGE,
+    )
+    .await?;
     assert!(
         matches!(&got, get_oplog_response::Result::Failure(failure) if is_past_end(failure)),
         "expected a stale cursor past the end, got {got:?}"
@@ -666,6 +683,7 @@ async fn a_cursor_past_the_end_of_the_oplog_is_refused_as_stale(
     let searched = search_oplog(
         &executor,
         &worker_id,
+        fingerprint,
         Some(cursor_at(past_end, Some(RARE_QUERY))),
         RARE_QUERY,
         PAGE,
@@ -705,8 +723,17 @@ async fn no_search_has_the_query_of_the_recorded_output_cursors(
             agent_key!("GolemHostApi", "log-cursor-query"),
         )
         .await?;
+    let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
 
-    let searched = search_oplog(&executor, &worker_id, None, LOG_PAGE_CURSOR_QUERY, 1).await?;
+    let searched = search_oplog(
+        &executor,
+        &worker_id,
+        fingerprint,
+        None,
+        LOG_PAGE_CURSOR_QUERY,
+        1,
+    )
+    .await?;
     assert!(
         matches!(&searched, search_oplog_response::Result::Failure(_)),
         "a search with the query of the recorded-output cursors must be refused, got {searched:?}"
@@ -737,18 +764,20 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
+    let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
     executor
         .invoke_and_await_agent(&component, &agent_id, KEY_METHOD, data_value!())
         .await?;
 
     // The query matches more than one entry, so a page of one match hands out a cursor.
-    let search_cursor = match search_oplog(&executor, &worker_id, None, RARE_QUERY, 1).await? {
-        search_oplog_response::Result::Success(page) => page
-            .next
-            .expect("a page of the first of several matches has a cursor"),
-        other => panic!("the first search page failed: {other:?}"),
-    };
-    let get_cursor = match get_oplog(&executor, &worker_id, None, 1).await? {
+    let search_cursor =
+        match search_oplog(&executor, &worker_id, fingerprint, None, RARE_QUERY, 1).await? {
+            search_oplog_response::Result::Success(page) => page
+                .next
+                .expect("a page of the first of several matches has a cursor"),
+            other => panic!("the first search page failed: {other:?}"),
+        };
+    let get_cursor = match get_oplog(&executor, &worker_id, fingerprint, None, 1).await? {
         get_oplog_response::Result::Success(page) => {
             page.next.expect("a page of the first entry has a cursor")
         }
@@ -759,6 +788,7 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     let same = search_oplog(
         &executor,
         &worker_id,
+        fingerprint,
         Some(search_cursor.clone()),
         RARE_QUERY,
         PAGE,
@@ -782,6 +812,7 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     let other_query = search_oplog(
         &executor,
         &worker_id,
+        fingerprint,
         Some(search_cursor.clone()),
         KEY_METHOD,
         PAGE,
@@ -791,7 +822,14 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
         matches!(&other_query, search_oplog_response::Result::Failure(failure) if is_query_mismatch(failure, &search_cursor)),
         "a search of another query must refuse the cursor, got {other_query:?}"
     );
-    let get = get_oplog(&executor, &worker_id, Some(search_cursor.clone()), PAGE).await?;
+    let get = get_oplog(
+        &executor,
+        &worker_id,
+        fingerprint,
+        Some(search_cursor.clone()),
+        PAGE,
+    )
+    .await?;
     assert!(
         matches!(&get, get_oplog_response::Result::Failure(failure) if is_query_mismatch(failure, &search_cursor)),
         "a read without a query must refuse the cursor of a search, got {get:?}"
@@ -799,6 +837,7 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     let search_of_get = search_oplog(
         &executor,
         &worker_id,
+        fingerprint,
         Some(get_cursor.clone()),
         RARE_QUERY,
         PAGE,
@@ -819,6 +858,7 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     let missing_same_query = search_oplog(
         &executor,
         &missing_id,
+        AgentFingerprint::new(),
         Some(search_cursor.clone()),
         RARE_QUERY,
         PAGE,
@@ -832,6 +872,7 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     let missing_other_query = search_oplog(
         &executor,
         &missing_id,
+        AgentFingerprint::new(),
         Some(search_cursor.clone()),
         KEY_METHOD,
         PAGE,
@@ -842,7 +883,14 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
             if matches!(stale_reason(failure, &missing_id, search_cursor.next_oplog_index), Some(stale_cursor::Reason::QueryMismatch(_)))),
         "a search must refuse the cursor of another query before it resolves the agent, got {missing_other_query:?}"
     );
-    let missing_get = get_oplog(&executor, &missing_id, Some(search_cursor.clone()), PAGE).await?;
+    let missing_get = get_oplog(
+        &executor,
+        &missing_id,
+        AgentFingerprint::new(),
+        Some(search_cursor.clone()),
+        PAGE,
+    )
+    .await?;
     assert!(
         matches!(&missing_get, get_oplog_response::Result::Failure(failure)
             if matches!(stale_reason(failure, &missing_id, search_cursor.next_oplog_index), Some(stale_cursor::Reason::QueryMismatch(_)))),
@@ -867,7 +915,14 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
             "a recorded-output read must refuse the cursor {cursor:?}, got {log:?}"
         );
     }
-    let get_of_log = get_oplog(&executor, &worker_id, Some(log_cursor.clone()), PAGE).await?;
+    let get_of_log = get_oplog(
+        &executor,
+        &worker_id,
+        fingerprint,
+        Some(log_cursor.clone()),
+        PAGE,
+    )
+    .await?;
     assert!(
         matches!(&get_of_log, get_oplog_response::Result::Failure(failure) if is_query_mismatch(failure, &log_cursor)),
         "a read must refuse the cursor of a recorded-output read, got {get_of_log:?}"
@@ -875,6 +930,7 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     let search_of_log = search_oplog(
         &executor,
         &worker_id,
+        fingerprint,
         Some(log_cursor.clone()),
         RARE_QUERY,
         PAGE,
@@ -883,6 +939,146 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     assert!(
         matches!(&search_of_log, search_oplog_response::Result::Failure(failure) if is_query_mismatch(failure, &log_cursor)),
         "a search must refuse the cursor of a recorded-output read, got {search_of_log:?}"
+    );
+    Ok(())
+}
+
+/// Whether a failed oplog read reports that the agent is not found.
+fn is_agent_not_found(failure: &WorkerExecutionError) -> bool {
+    matches!(
+        failure.error,
+        Some(worker_execution_error::Error::AgentNotFound(_))
+    )
+}
+
+/// A range read of the first entry of the incarnation of `worker_id` that `fingerprint` names.
+async fn get_oplog_range(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+) -> anyhow::Result<get_oplog_response::Result> {
+    executor
+        .client
+        .clone()
+        .get_oplog(GetOplogRequest {
+            agent_id: Some(worker_id.agent_id.into()),
+            environment_id: Some(worker_id.environment_id.into()),
+            from_oplog_index: Some(1),
+            cursor: None,
+            count: PAGE,
+            auth_ctx: Some(executor.auth_ctx().into()),
+            claims: ClaimVisibility::Hidden.to_protobuf(),
+            to_oplog_index: Some(1),
+            scan_allowance: None,
+            expected_fingerprint: Some(fingerprint.0.into()),
+        })
+        .await?
+        .into_inner()
+        .result
+        .ok_or_else(|| anyhow::anyhow!("the oplog range read has no result"))
+}
+
+/// The first frame of a read of the first oplog entry of the incarnation of `worker_id` that
+/// `fingerprint` names.
+async fn get_oplog_entry(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+) -> anyhow::Result<get_oplog_entry_response::Result> {
+    executor
+        .client
+        .clone()
+        .get_oplog_entry(GetOplogEntryRequest {
+            agent_id: Some(worker_id.agent_id.into()),
+            environment_id: Some(worker_id.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            oplog_index: 1,
+            component_revision: None,
+            claims: ClaimVisibility::Hidden.to_protobuf(),
+            expected_fingerprint: Some(fingerprint.0.into()),
+        })
+        .await?
+        .into_inner()
+        .message()
+        .await?
+        .and_then(|frame| frame.result)
+        .ok_or_else(|| anyhow::anyhow!("the oplog entry read has no result"))
+}
+
+/// An oplog read names the incarnation that its caller authorized. When the agent was deleted
+/// and created again under the same ID, the read of the earlier incarnation is not found, and
+/// does not read the entries of the new one.
+#[test]
+#[timeout("4m")]
+async fn an_oplog_read_of_another_incarnation_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        Default::default(),
+    )
+    .await?;
+    let worker_id = executor
+        .start_agent(
+            &component.id,
+            agent_key!("GolemHostApi", "oplog-incarnation"),
+        )
+        .await?;
+    let current = executor.get_worker_metadata(&worker_id).await?.fingerprint;
+    // The incarnation that a caller authorized before the agent was deleted and created again.
+    let replaced = AgentFingerprint::new();
+
+    let page = get_oplog(&executor, &worker_id, current, None, PAGE).await?;
+    assert!(
+        matches!(&page, get_oplog_response::Result::Success(_)),
+        "a page read of the current incarnation must succeed, got {page:?}"
+    );
+    let page = get_oplog(&executor, &worker_id, replaced, None, PAGE).await?;
+    assert!(
+        matches!(&page, get_oplog_response::Result::Failure(failure) if is_agent_not_found(failure)),
+        "a page read of another incarnation must fail as not found, got {page:?}"
+    );
+
+    let range = get_oplog_range(&executor, &worker_id, current).await?;
+    assert!(
+        matches!(&range, get_oplog_response::Result::Success(_)),
+        "a range read of the current incarnation must succeed, got {range:?}"
+    );
+    let range = get_oplog_range(&executor, &worker_id, replaced).await?;
+    assert!(
+        matches!(&range, get_oplog_response::Result::Failure(failure) if is_agent_not_found(failure)),
+        "a range read of another incarnation must fail as not found, got {range:?}"
+    );
+
+    let entry = get_oplog_entry(&executor, &worker_id, current).await?;
+    assert!(
+        matches!(&entry, get_oplog_entry_response::Result::Chunk(_)),
+        "an entry read of the current incarnation must succeed, got {entry:?}"
+    );
+    let entry = get_oplog_entry(&executor, &worker_id, replaced).await?;
+    assert!(
+        matches!(&entry, get_oplog_entry_response::Result::Failure(failure) if is_agent_not_found(failure)),
+        "an entry read of another incarnation must fail as not found, got {entry:?}"
+    );
+
+    let search = search_oplog(&executor, &worker_id, current, None, RARE_QUERY, PAGE).await?;
+    assert!(
+        matches!(&search, search_oplog_response::Result::Success(_)),
+        "a search of the current incarnation must succeed, got {search:?}"
+    );
+    let search = search_oplog(&executor, &worker_id, replaced, None, RARE_QUERY, PAGE).await?;
+    assert!(
+        matches!(&search, search_oplog_response::Result::Failure(failure) if is_agent_not_found(failure)),
+        "a search of another incarnation must fail as not found, got {search:?}"
     );
     Ok(())
 }

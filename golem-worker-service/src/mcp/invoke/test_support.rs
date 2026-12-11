@@ -713,6 +713,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: Option<crate::service::worker::OplogRangeRead>,
         _: golem_common::model::caller::ClaimVisibility,
         _: EnvironmentId,
+        _: golem_common::model::AgentFingerprint,
         _: AuthCtx,
     ) -> Result<GetOplogResponse, crate::service::worker::WorkerServiceError> {
         unimplemented!()
@@ -726,6 +727,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: String,
         _: golem_common::model::caller::ClaimVisibility,
         _: EnvironmentId,
+        _: golem_common::model::AgentFingerprint,
         _: AuthCtx,
     ) -> Result<GetOplogResponse, crate::service::worker::WorkerServiceError> {
         unimplemented!()
@@ -749,6 +751,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: Option<golem_common::model::component::ComponentRevision>,
         _: golem_common::model::caller::ClaimVisibility,
         _: EnvironmentId,
+        _: golem_common::model::AgentFingerprint,
         _: AuthCtx,
     ) -> Result<
         golem_common::model::oplog::PublicOplogEntryWithIndex,
