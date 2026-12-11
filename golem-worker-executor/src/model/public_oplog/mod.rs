@@ -52,7 +52,7 @@ use golem_common::model::entity::{
     AgentEntity, EntityCallMode, EntityInvocationDescriptor, EntityInvocationRequest,
 };
 use golem_common::model::invocation_context::InvocationContextStack;
-use golem_common::model::lucene::Query;
+use golem_common::model::lucene::CompiledQuery;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::public_oplog_entry::{
     ActivatePluginParams, AgentInvocationFailedParams, AgentInvocationFinishedParams,

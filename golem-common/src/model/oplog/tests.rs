@@ -28,7 +28,7 @@ use crate::model::component::ComponentRevision;
 use crate::model::component::PluginPriority;
 use crate::model::environment::EnvironmentId;
 use crate::model::invocation_context::{SpanId, TraceId};
-use crate::model::lucene::Query;
+use crate::model::lucene::{CompiledQuery, Query};
 use crate::model::oplog::host_functions::HostFunctionName;
 use crate::model::oplog::payload::types::{SecretRevealAudit, SerializableDateTime};
 use crate::model::oplog::payload::{HostRequestSecretReveal, HostResponseSecretRevealed};
@@ -612,7 +612,7 @@ fn stream_terminal_binary_and_raw_public_protobuf_roundtrip() {
             timestamp,
             record: record.clone().into_typed_schema_value().unwrap(),
         });
-        assert!(public.matches(&Query::parse("stream-terminal").unwrap()));
+        assert!(public.matches(&CompiledQuery::parse("stream-terminal").unwrap()));
         let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
             public.clone().try_into().unwrap();
         assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
@@ -1435,8 +1435,8 @@ fn matcher_matches_payload_less_variant_case_name() {
         denial: None,
     });
 
-    assert!(entry.matches(&Query::parse("none").unwrap()));
-    assert!(entry.matches(&Query::parse("request:none").unwrap()));
+    assert!(entry.matches(&CompiledQuery::parse("none").unwrap()));
+    assert!(entry.matches(&CompiledQuery::parse("request:none").unwrap()));
 }
 
 #[test]
@@ -1459,8 +1459,112 @@ fn matcher_matches_variant_payload_under_case_path() {
         denial: None,
     });
 
-    assert!(entry.matches(&Query::parse("some").unwrap()));
-    assert!(entry.matches(&Query::parse("request.some:42").unwrap()));
+    assert!(entry.matches(&CompiledQuery::parse("some").unwrap()));
+    assert!(entry.matches(&CompiledQuery::parse("request.some:42").unwrap()));
+}
+
+/// The fields `entry-type` and `function-name` match only the type of the entry and the function
+/// name of a `Start`, also when a payload has a field with the same name. A search without a
+/// field still matches the payload.
+#[test]
+fn entry_type_and_function_name_match_only_the_entry_metadata() {
+    let start = |function_name: &str| {
+        PublicOplogEntry::Start(StartParams {
+            timestamp: Timestamp::now_utc().rounded(),
+            parent_start_index: None,
+            function_name: function_name.to_string(),
+            invocation_id: None,
+            observational_owner: None,
+            request: Some(typed(
+                SchemaType::record(vec![nf("url", SchemaType::string())]),
+                SchemaValue::Record {
+                    fields: vec![SchemaValue::String("golem::api::get_promise_result".into())],
+                },
+            )),
+            durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
+            span_started: None,
+            denial: None,
+        })
+    };
+    let frame = PublicOplogEntry::HostStreamFrame(
+        crate::model::oplog::public_oplog_entry::HostStreamFrameParams {
+            timestamp: Timestamp::now_utc().rounded(),
+            parent_start_index: OplogIndex::from_u64(2),
+            kind: crate::model::oplog::HostStreamKind::P3HttpRequestBody,
+            payload: typed(
+                SchemaType::record(vec![
+                    nf("entry-type", SchemaType::string()),
+                    nf("function-name", SchemaType::string()),
+                ]),
+                SchemaValue::Record {
+                    fields: vec![
+                        SchemaValue::String("Start".into()),
+                        SchemaValue::String("http::client::send".into()),
+                    ],
+                },
+            ),
+        },
+    );
+    let send = start("http::client::send");
+    let matches = |entry: &PublicOplogEntry, query: &str| {
+        entry.matches(&CompiledQuery::parse(query).unwrap())
+    };
+
+    assert!(matches(&send, "entry-type:/^Start$/"));
+    assert!(matches(&send, "function-name:/^http::client::send$/"));
+    assert!(matches(&send, "function-name:client"));
+    assert!(!matches(&send, "entry-type:/^End$/"));
+    assert!(!matches(
+        &send,
+        "function-name:/^golem::api::get_promise_result$/"
+    ));
+    assert!(matches(&send, "\"golem::api::get_promise_result\""));
+    assert!(matches(&frame, "entry-type:/^HostStreamFrame$/"));
+    assert!(!matches(&frame, "entry-type:/^Start$/"));
+    assert!(!matches(&frame, "function-name:/^http::client::send$/"));
+    assert!(matches(&frame, "\"http::client::send\""));
+}
+
+/// A field path matches in any case, with the lowercase of the whole name: the key `ΟΣ` of a span
+/// attribute ends with a final sigma, which lowercases to `ς` and not to `σ`.
+#[test]
+fn a_field_path_matches_a_non_ascii_key_in_any_case() {
+    let entry = PublicOplogEntry::Start(StartParams {
+        timestamp: Timestamp::now_utc().rounded(),
+        parent_start_index: None,
+        function_name: "test".to_string(),
+        invocation_id: None,
+        observational_owner: None,
+        request: None,
+        durable_function_type: PublicDurableFunctionType::ReadRemote(Empty {}),
+        span_started: Some(PublicSpanStarted {
+            span_id: SpanId::generate(),
+            trace_id: TraceId::generate(),
+            trace_states: vec![],
+            parent_span_id: None,
+            links: vec![],
+            started_at: Timestamp::now_utc().rounded(),
+            attributes: vec![PublicAttribute {
+                key: "ΟΣ".into(),
+                value: PublicAttributeValue::String(StringAttributeValue {
+                    value: "needle".into(),
+                }),
+            }],
+            kind: PublicSpanKind::Internal,
+        }),
+        denial: None,
+    });
+
+    for query in [
+        "span-started.attributes.ΟΣ:needle",
+        "span-started.attributes.ος:needle",
+        "SPAN-STARTED.attributes.ΟΣ:needle",
+    ] {
+        assert!(
+            entry.matches(&CompiledQuery::parse(query).unwrap()),
+            "{query}"
+        );
+    }
 }
 
 #[test]
@@ -1536,9 +1640,12 @@ fn matcher_matches_secret_stand_in_hint_names_and_path() {
         "secretstandincreated",
         "secret:service.token",
     ] {
-        assert!(entry.matches(&Query::parse(query).unwrap()), "{query}");
+        assert!(
+            entry.matches(&CompiledQuery::parse(query).unwrap()),
+            "{query}"
+        );
     }
-    assert!(!entry.matches(&Query::parse("secret:other.token").unwrap()));
+    assert!(!entry.matches(&CompiledQuery::parse("secret:other.token").unwrap()));
 }
 
 #[test]
@@ -1567,10 +1674,15 @@ fn matcher_matches_secret_reveal_request_payload() {
         denial: None,
     });
 
-    assert!(entry.matches(&Query::parse("reveal").unwrap()));
-    assert!(entry.matches(
-        &Query::parse("request.identity.secret_id:00000000-0000-0000-0000-000000000123").unwrap()
-    ));
+    assert!(entry.matches(&CompiledQuery::parse("reveal").unwrap()));
+    assert!(
+        entry.matches(
+            &CompiledQuery::parse(
+                "request.identity.secret_id:00000000-0000-0000-0000-000000000123"
+            )
+            .unwrap()
+        )
+    );
 }
 
 #[test]
@@ -1616,7 +1728,7 @@ fn matcher_matches_span_started_trace_context() {
         "span-started.links.trace-states:linkstate".to_string(),
     ] {
         assert!(
-            entry.matches(&Query::parse(&query).unwrap()),
+            entry.matches(&CompiledQuery::parse(&query).unwrap()),
             "query: {query}"
         );
     }
@@ -1648,14 +1760,16 @@ fn matcher_matches_all_structured_span_terminal_fields() {
     ];
     let unmatched = queries
         .into_iter()
-        .filter(|query| !entry.matches(&Query::parse(query).unwrap()))
+        .filter(|query| !entry.matches(&CompiledQuery::parse(query).unwrap()))
         .collect::<Vec<_>>();
     assert!(unmatched.is_empty(), "unmatched queries: {unmatched:?}");
-    assert!(!entry.matches(&Query::parse(&format!("span-attributes.span-id:{span_id}")).unwrap()));
     assert!(
         !entry
-            .matches(&Query::parse(&format!("span-finished.span-id:{attribute_span_id}")).unwrap())
+            .matches(&CompiledQuery::parse(&format!("span-attributes.span-id:{span_id}")).unwrap())
     );
+    assert!(!entry.matches(
+        &CompiledQuery::parse(&format!("span-finished.span-id:{attribute_span_id}")).unwrap()
+    ));
 }
 
 #[test]
@@ -1690,10 +1804,10 @@ fn matcher_matches_secret_revealed_response_payload() {
     });
 
     assert!(entry.matches(
-        &Query::parse("response.secret_id:00000000-0000-0000-0000-000000000123").unwrap()
+        &CompiledQuery::parse("response.secret_id:00000000-0000-0000-0000-000000000123").unwrap()
     ));
-    assert!(entry.matches(&Query::parse("response.result.ok:0").unwrap()));
-    assert!(entry.matches(&Query::parse("response.audit.config_key:password").unwrap()));
+    assert!(entry.matches(&CompiledQuery::parse("response.result.ok:0").unwrap()));
+    assert!(entry.matches(&CompiledQuery::parse("response.audit.config_key:password").unwrap()));
 }
 
 #[test]
@@ -3160,9 +3274,7 @@ fn span_closed_is_a_hint_and_roundtrips() {
         let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
             public.clone().try_into().unwrap();
         assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
-        assert!(public.matches(&Query::Term {
-            value: "span-closed".to_string(),
-        }));
+        assert!(public.matches(&CompiledQuery::parse("span-closed").unwrap()));
         let super::OplogEnrichmentEntry::Other(raw) =
             super::OplogEnrichmentEntry::try_from(public).unwrap()
         else {
@@ -3238,12 +3350,24 @@ fn rpc_waiter_entries_are_hints_and_roundtrip() {
         let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
             public.clone().try_into().unwrap();
         assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
-        assert!(public.matches(&Query::Term {
-            value: term.to_string(),
-        }));
-        assert!(public.matches(&Query::Term {
-            value: invocation_id.to_string(),
-        }));
+        assert!(
+            public.matches(
+                &Query::Term {
+                    value: term.to_string(),
+                }
+                .compile()
+                .unwrap()
+            )
+        );
+        assert!(
+            public.matches(
+                &Query::Term {
+                    value: invocation_id.to_string(),
+                }
+                .compile()
+                .unwrap()
+            )
+        );
         let super::OplogEnrichmentEntry::Other(projected) =
             super::OplogEnrichmentEntry::try_from(public).unwrap()
         else {
@@ -3280,9 +3404,7 @@ fn filesystem_ordering_point_is_a_hint_and_roundtrips() {
     let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
         public.clone().try_into().unwrap();
     assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
-    assert!(public.matches(&Query::Term {
-        value: "filesystem-ordering-point".to_string(),
-    }));
+    assert!(public.matches(&CompiledQuery::parse("filesystem-ordering-point").unwrap()));
     let super::OplogEnrichmentEntry::Other(projected) =
         super::OplogEnrichmentEntry::try_from(public).unwrap()
     else {
@@ -4667,7 +4789,7 @@ fn oplog_search_matches_the_caller_pair_but_never_claims() {
                 "caller.immediate:idp",
             ] {
                 assert!(
-                    entry.matches(&Query::parse(query).unwrap()),
+                    entry.matches(&CompiledQuery::parse(query).unwrap()),
                     "{query} must match {entry:?}"
                 );
             }
@@ -4680,7 +4802,7 @@ fn oplog_search_matches_the_caller_pair_but_never_claims() {
                 "caller:account",
             ] {
                 assert!(
-                    !entry.matches(&Query::parse(query).unwrap()),
+                    !entry.matches(&CompiledQuery::parse(query).unwrap()),
                     "{query} must not match {entry:?}"
                 );
             }
@@ -4880,7 +5002,7 @@ fn oplog_search_matches_the_requester_pair_but_never_claims() {
                 "requester.immediate:idp",
             ] {
                 assert!(
-                    entry.matches(&Query::parse(query).unwrap()),
+                    entry.matches(&CompiledQuery::parse(query).unwrap()),
                     "{query} must match {entry:?}"
                 );
             }
@@ -4894,7 +5016,7 @@ fn oplog_search_matches_the_requester_pair_but_never_claims() {
                 "caller:bob",
             ] {
                 assert!(
-                    !entry.matches(&Query::parse(query).unwrap()),
+                    !entry.matches(&CompiledQuery::parse(query).unwrap()),
                     "{query} must not match {entry:?}"
                 );
             }
@@ -5265,7 +5387,7 @@ fn oplog_search_finds_control_records_by_each_role_of_their_requester() {
                 "requester:/.+/".to_string(),
             ] {
                 assert!(
-                    entry.matches(&Query::parse(&query).unwrap()),
+                    entry.matches(&CompiledQuery::parse(&query).unwrap()),
                     "{query} must match {entry:?}"
                 );
             }
@@ -5278,15 +5400,15 @@ fn oplog_search_finds_control_records_by_each_role_of_their_requester() {
                 "caller:alpha".to_string(),
             ] {
                 assert!(
-                    !entry.matches(&Query::parse(&query).unwrap()),
+                    !entry.matches(&CompiledQuery::parse(&query).unwrap()),
                     "{query} must not match {entry:?}"
                 );
             }
         }
     }
 
-    let crash = Query::parse("simulated-crash").unwrap();
-    let resume_requested = Query::parse("resume-requested").unwrap();
+    let crash = CompiledQuery::parse("simulated-crash").unwrap();
+    let resume_requested = CompiledQuery::parse("resume-requested").unwrap();
     for entry in public_control_records(&first)
         .into_iter()
         .chain(public_internal_records())
@@ -5337,7 +5459,7 @@ fn oplog_search_finds_control_records_by_each_role_of_their_requester() {
     let mut expected = public_control_records(&first);
     expected.extend(admissions);
     oplog.extend(expected.clone());
-    let query = Query::parse("requester:/.+/").unwrap();
+    let query = CompiledQuery::parse("requester:/.+/").unwrap();
     let selected: Vec<PublicOplogEntry> = oplog
         .into_iter()
         .filter(|entry| entry.matches(&query))

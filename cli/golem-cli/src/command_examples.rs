@@ -383,6 +383,16 @@ pub const AGENT_OPLOG: &str = "Examples:
   # Write the obfuscated report into an HTML viewer and open it
   golem-cli agent oplog 'CounterAgent(\"my-counter\")' --obfuscate --html report.html --open";
 
+pub const AGENT_TIMELINE: &str = "Examples:
+  # Show the first page of an agent's timeline
+  golem-cli agent timeline 'CounterAgent(\"my-counter\")'
+
+  # Show the next page, with the cursor of the previous one
+  golem-cli agent timeline 'CounterAgent(\"my-counter\")' --cursor '<cursor-of-previous-page>'
+
+  # Read one page as one `agent.timeline` document
+  golem-cli --format json agent timeline 'CounterAgent(\"my-counter\")'";
+
 pub const AGENT_REVERT: &str = "Examples:
   # Undo the agent's last N invocations
   golem-cli agent revert 'CounterAgent(\"c1\")' --number-of-invocations 1
@@ -414,6 +424,13 @@ pub const INVOCATION_LIST: &str = "Examples:
 
   # The next page, with the cursor printed by the previous one
   golem-cli invocation list --agent 'CounterAgent(\"my-counter\")' --cursor <CURSOR>";
+
+pub const INVOCATION_TIMELINE: &str = "Examples:
+  # Show the first page of the timeline of an invocation, by its ID as `invocation list` prints it
+  golem-cli invocation timeline '<AGENT ID>.<UUID>'
+
+  # Show the next page, with the cursor of the previous one
+  golem-cli invocation timeline '<AGENT ID>.<UUID>' --cursor '<cursor-of-previous-page>'";
 
 pub const INVOCATION_CANCEL: &str = "Examples:
   # Cancel a still-pending invocation by its idempotency key

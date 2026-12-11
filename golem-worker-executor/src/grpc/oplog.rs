@@ -21,6 +21,7 @@ use super::{
     get_public_oplog_range_page, golem, min, oplog_page_cursor, oplog_page_start,
     oplog_range_allowance, search_public_oplog_page,
 };
+use crate::worker::status::cached_component_revision_at;
 use golem_common::base_model::caller::ClaimVisibility;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -197,6 +198,28 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .acquire_owned()
             .await
             .expect("the oplog entry read semaphore is never closed");
+        let oplog_index = OplogIndex::from_u64(request.oplog_index);
+        // Without a revision from a page, the `Create` entry decodes with its own revision, and
+        // another entry with the cached status when it covers the entries before the entry.
+        // Otherwise the read scans the retained entries before the entry, after it checked the
+        // index. The read never recomputes the status, which can read below the retained start.
+        let component_revision = match component_revision {
+            Some(component_revision) => Some(component_revision),
+            None if oplog_index <= OplogIndex::INITIAL => {
+                Some(identity.create_parameters().component_revision)
+            }
+            None => self
+                .worker_service()
+                .read_cached_status(&owned_agent_id, identity.fingerprint, identity.agent_mode)
+                .await?
+                .and_then(|status| {
+                    cached_component_revision_at(
+                        &status,
+                        identity.create_parameters().component_revision,
+                        oplog_index,
+                    )
+                }),
+        };
         let entry = get_public_oplog_entry(
             self.component_service(),
             self.oplog_service(),
@@ -205,7 +228,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             identity.create_parameters().component_id,
             identity.create_parameters().owner_kind,
             agent_type_name.as_ref(),
-            OplogIndex::from_u64(request.oplog_index),
+            oplog_index,
             component_revision,
             ClaimVisibility::from_protobuf(request.claims)
                 .map_err(WorkerExecutorError::invalid_request)?,

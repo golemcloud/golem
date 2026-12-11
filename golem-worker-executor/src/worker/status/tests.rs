@@ -13402,6 +13402,65 @@ async fn a_region_read_that_ends_before_the_horizon_is_missing_history() {
     );
 }
 
+/// A cached status gives the decoding revision of an entry only when it covers the entries before
+/// the entry. The status ends at the `SuccessfulUpdate` to revision 2 at index 3: it gives
+/// revision 2 for index 4, and no revision for index 5, because the entry at index 4, which the
+/// status does not have, could switch the revision again.
+#[test]
+fn a_cached_status_gives_no_revision_for_an_entry_after_its_end() {
+    let revision = |value: u64| ComponentRevision::new(value).unwrap();
+    let create = TestCase::builder(1).build().entries[0].oplog_entry.clone();
+    let entries: BTreeMap<OplogIndex, OplogEntry> = [
+        (1, create),
+        (
+            2,
+            OplogEntry::pending_update(
+                UpdateDescription::Automatic {
+                    target_revision: revision(2),
+                },
+                None,
+                Box::new(Caller::anonymous()),
+            ),
+        ),
+        (
+            3,
+            OplogEntry::successful_update(revision(2), 100, None, HashSet::new(), None, None),
+        ),
+    ]
+    .into_iter()
+    .map(|(index, entry)| (OplogIndex::from_u64(index), entry))
+    .collect();
+    let status = crate::worker::status::update_status_with_new_entries(
+        AgentMode::Durable,
+        AgentStatusRecord::default(),
+        entries,
+        &RetryConfig::default(),
+    )
+    .unwrap()
+    .expect("a fold from the beginning");
+    assert_eq!(status.oplog_idx, OplogIndex::from_u64(3));
+
+    let at = |index: u64| {
+        crate::worker::status::cached_component_revision_at(
+            &status,
+            revision(1),
+            OplogIndex::from_u64(index),
+        )
+        .map(|revision| revision.get())
+    };
+    assert_eq!(at(3), Some(1), "the update itself decodes with revision 1");
+    assert_eq!(
+        at(4),
+        Some(2),
+        "the status covers the entries before index 4"
+    );
+    assert_eq!(
+        at(5),
+        None,
+        "the status ends before the entry before index 5"
+    );
+}
+
 /// A read of the oplog decodes an entry with the revision of the last revision switch before it,
 /// also a switch in a region that a revert deleted, because the read returns these entries too. A
 /// guest batch that starts after index 1 takes this revision from the status. The oplog holds an

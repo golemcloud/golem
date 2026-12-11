@@ -238,6 +238,8 @@ Use `golem agent oplog --query` to return matching entries. `--query` cannot be 
 
 Wildcards, range queries, and fuzzy matching are not supported. Use regular expressions rather than treating `*` or `?` in a bare term as wildcards.
 
+A query that does not parse, or that has an invalid regular expression, fails the search as an invalid request before any entry is read.
+
 The terms and fields are interpreted in the following way:
 
 | Oplog entry                                                  | Matching queries                                                                                                                                              |
@@ -286,7 +288,12 @@ The terms and fields are interpreted in the following way:
 
 Unquoted terms match substrings: `start` also matches `agent-invocation-started`, and `snapshot` also matches `snapshot-confirmed`. These are searchable aliases, not exact entry-type filters; a term can also match a payload. Most entry kinds also match their name without dashes (for example `pendingupdate`), except `CancelPendingInvocation`.
 
-Search does not inspect every displayed field. Displayed metadata such as timestamps, indices, and the host function's name does not automatically provide a field qualifier. Search a host function or agent method name with a bare term, not `function_name:...`. Invocation arguments and results are not searched by the invocation entries above.
+Two fields match the metadata of an entry and nothing else, so a payload value or a field with the same name cannot match them:
+
+- `entry-type` matches the type of the entry, as the first column of the table above names it, for example `entry-type:/^(Interrupted|Resumed|ResumeRequested)$/ AND requester:/.+/` finds the interrupts and the resumes that a principal requested.
+- `function-name` matches the name of the host function of a `Start` entry, for example `function-name:/^http::client::send$/`. A `/` in a regular expression is written as `\/`, for example `function-name:/^golem:websocket\/client::receive$/`.
+
+Search does not inspect every displayed field. Displayed metadata such as timestamps and indices does not provide a field qualifier. Search a host function name with `function-name:` or a bare term, and an agent method name with a bare term. Invocation arguments and results are not searched by the invocation entries above.
 
 The cases marked with **(\*)** support paths into typed values. For host calls, start with `request`, `response`, or `partial`, followed by record field names, for example `request.product-id:123`. Tuple elements use numeric segments, such as `request.0`; list elements share the list's path rather than adding an index. Field paths are case-insensitive and must match the complete exposed path. Tool attachment and stream records start at their own typed root, without a `request` prefix. A stream handle inside a typed value does not cause search to read the stream's contents.
 
