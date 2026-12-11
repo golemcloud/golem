@@ -291,8 +291,7 @@ impl RemoteAgentType {
                     reference.implemented_by.component_id,
                     reference.implemented_by.component_revision,
                 )
-            })?
-            .clone();
+            })?;
         Self::new(
             RegisteredAgentType {
                 type_id: reference.type_id,

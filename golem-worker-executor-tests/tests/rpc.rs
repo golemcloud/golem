@@ -819,18 +819,25 @@ async fn raw_rpc_suspension_case(
         component,
         ..
     } = ExecutorTest::start_with_overrides(deps, last_unique_id, fixture, overrides).await?;
+    let provider = executor
+        .component_dep(&executor.context.default_environment_id, fixture)
+        .name("rpc-resolution-provider")
+        .unique()
+        .store()
+        .await?;
+    // The discovery wrapper prefers the newest revision. Keep the provider ahead of the caller
+    // so both deployments can declare these types without sharing a component identity.
+    let provider = executor
+        .update_component(&provider.id, &fixture.wasm_name)
+        .await?;
+    assert_ne!(provider.id, component.id);
     let target_name = "raw-rpc-target";
     let target_id = agent_key!("RpcBlockingCounter", target_name);
     let target = executor
-        .start_agent(&component.id, target_id.clone())
+        .start_agent(&provider.id, target_id.clone())
         .await?;
     let promise = executor
-        .invoke_and_await_typed::<PromiseId>(
-            &component,
-            &target_id,
-            "create_promise",
-            data_value!(),
-        )
+        .invoke_and_await_typed::<PromiseId>(&provider, &target_id, "create_promise", data_value!())
         .await?;
     if !suspend {
         executor
@@ -879,7 +886,7 @@ async fn raw_rpc_suspension_case(
     }
 
     let count = executor
-        .invoke_and_await_typed::<u64>(&component, &target_id, "get_value", data_value!())
+        .invoke_and_await_typed::<u64>(&provider, &target_id, "get_value", data_value!())
         .await?;
 
     // The target ran the call once, and every attempt carried the same key.
@@ -929,16 +936,16 @@ async fn raw_rpc_suspension_case(
             recorded.agent_type_name,
             AgentTypeName("RpcBlockingCounter".into())
         );
-        assert_eq!(recorded.implemented_by.component_id, component.id);
+        assert_eq!(recorded.implemented_by.component_id, provider.id);
         assert_eq!(
             recorded.implemented_by.component_revision,
-            component.revision
+            provider.revision
         );
 
         // Redeploy without changing the caller's revision. Completed resolution must keep
         // the old selection, while the new invocation resolves the new deployment.
         let updated = executor
-            .update_component(&component.id, &fixture.wasm_name)
+            .update_component(&provider.id, &fixture.wasm_name)
             .await?;
         let executor = executor.restart(Teardown::Drop).await?;
         type_lookups.lock().unwrap().clear();
@@ -977,17 +984,20 @@ async fn raw_rpc_suspension_case(
             let historical_revisions: Vec<_> = lookups[..fresh_discovery]
                 .iter()
                 .filter_map(|lookup| match lookup {
-                    TypeResolutionLookup::Metadata(id, revision) if *id == component.id => {
+                    TypeResolutionLookup::Metadata(id, revision) if *id == provider.id => {
                         Some(*revision)
                     }
                     _ => None,
                 })
                 .collect();
-            assert!(!historical_revisions.is_empty(), "{lookups:?}");
+            assert!(
+                !historical_revisions.is_empty(),
+                "RPC replay must read provider metadata independently of caller acquisition: {lookups:?}"
+            );
             assert!(
                 historical_revisions
                     .iter()
-                    .all(|revision| *revision == Some(component.revision)),
+                    .all(|revision| *revision == Some(provider.revision)),
                 "reconstruction must load the recorded revision before fresh discovery: {lookups:?}"
             );
         }
@@ -996,7 +1006,7 @@ async fn raw_rpc_suspension_case(
         print_rpc_memory_oplog(&oplog);
         eprintln!("RPC attempts after restart: {:?}", attempts.lock().unwrap());
         let count = executor
-            .invoke_and_await_typed::<u64>(&component, &target_id, "get_value", data_value!())
+            .invoke_and_await_typed::<u64>(&provider, &target_id, "get_value", data_value!())
             .await?;
 
         // The replayed history dispatched only the fresh call, and kept its span identities.
