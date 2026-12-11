@@ -108,9 +108,13 @@ export type NonSecretOverride<F extends ConfigFields> = [OverrideKey<F>] extends
     }
 
 type FieldSchema<S extends ConfigField> = S extends Static<infer Inner> ? Inner : S
+/** Services required to encode config overrides. @since 1.6.0 @category models */
+export type ConfigEncodingServices<F extends ConfigFields> = FieldSchema<
+  F[keyof F]
+>["EncodingServices"]
 type CompiledFields<F extends ConfigFields> = CompiledConfig<
   FieldSchema<F[keyof F]>["DecodingServices"],
-  FieldSchema<F[keyof F]>["EncodingServices"],
+  ConfigEncodingServices<F>,
   ConfigShape<F>
 >
 

@@ -1,5 +1,18 @@
 import { describe, expect, it } from "@effect/vitest"
-import { Cause, DateTime, Effect, Exit, Fiber, Layer, Option, Result, Schema, Stream } from "effect"
+import {
+  Cause,
+  Context,
+  DateTime,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Option,
+  Result,
+  Schema,
+  SchemaGetter,
+  Stream,
+} from "effect"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type * as AgentHost from "golem:agent/host@2.0.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
@@ -877,6 +890,47 @@ describe("Client 1.6 durable lifecycle", () => {
 })
 
 describe("Client 1.6 config and ephemeral receipts", () => {
+  it.effect("encodes create overrides with the caller's schema services", () =>
+    Effect.gen(function* () {
+      class Encoder extends Context.Service<Encoder, string>()("test/CreateConfigEncoder") {}
+      class ClientConfig extends defineConfig("ServicefulClientConfig", {
+        greeting: Schema.String.pipe(
+          Schema.decodeTo(Schema.String, {
+            decode: SchemaGetter.passthrough(),
+            encode: SchemaGetter.transformEffect((value) =>
+              Effect.map(Encoder, (prefix) => `${prefix}:${value}`),
+            ),
+          }),
+        ),
+      }) {}
+      const caller = defineAgentClient({
+        name: "Configured",
+        id: {},
+        config: ClientConfig,
+        methods: {},
+      })
+      const runtime = makeRuntime()
+      for (const prefix of ["first", "second"]) {
+        yield* caller.client
+          .create({}, { config: { greeting: "hello" } })
+          .pipe(
+            Effect.scoped,
+            Effect.provide(runtime.layer),
+            Effect.provideService(Encoder, prefix),
+          )
+      }
+      const values = runtime.opens.map(({ target }) => {
+        if (target.kind !== "create") throw new Error("expected create")
+        expect(target.options.agentConfig.map((entry) => entry.path)).toEqual([["greeting"]])
+        return target.options.agentConfig[0]!.value.value
+      })
+      expect(values).toEqual([
+        yield* encode(Schema.String, "first:hello"),
+        yield* encode(Schema.String, "second:hello"),
+      ])
+    }),
+  )
+
   it.effect("passes config and env overrides to create and rejects a secret override", () =>
     Effect.gen(function* () {
       class ClientConfig extends defineConfig("ClientConfig", {

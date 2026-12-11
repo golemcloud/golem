@@ -38,7 +38,7 @@
     ],
     "paths": {
       "@golemcloud/effect-golem": ["./src/index.ts"],
-      "effect": ["./node_modules/effect"]
+      "effect": ["./node_modules/effect/dist/index.d.ts"]
     }
   },
   "include": ["src/**/*", "test/**/*", "golem-types/**/*"],

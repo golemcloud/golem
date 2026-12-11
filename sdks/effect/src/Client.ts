@@ -8,6 +8,7 @@ import type { AgentMetadata } from "./Agent.js"
 import {
   ConfigError,
   encodeOverrides,
+  type ConfigEncodingServices,
   type ConfigFields,
   type NonSecretOverride,
 } from "./Config.js"
@@ -247,7 +248,7 @@ export interface DurableClient<
   ) => Effect.Effect<
     RemoteAgent<M>,
     RemoteCallError | UnsupportedSchemaError | ConfigError,
-    RpcClient | Scope.Scope
+    RpcClient | Scope.Scope | ConfigEncodingServices<F>
   >
   /**
    * Connect to the existing agent with the given ID. It never creates an agent: an unknown ID or

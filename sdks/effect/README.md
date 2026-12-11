@@ -1089,8 +1089,9 @@ Dynamic codec internals use erased error and service types, so the blanket
 reject their deliberately invalid assignments. Other exceptions stay next to the relevant code
 and explain the boundary, including service-free static defaults and config service identity.
 
-Config getters, override encoding, and secret decoding retain their schema services. The agent
-dispatcher supplies host services to constructor, method, and snapshot codecs, including
+Config getters, override encoding, and secret decoding retain their schema services. A client's
+`create` effect requires the config's encoding services; `upsert` does not encode overrides.
+The agent dispatcher supplies host services to constructor, method, and snapshot codecs, including
 asynchronous snapshot encoders. Metadata schemas still erase arbitrary user-service requirements;
 the dispatcher does not supply those services. Provide them inside a schema transformation.
 

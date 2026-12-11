@@ -1,5 +1,6 @@
-import { Context, Effect, Redacted, Schema, SchemaGetter } from "effect"
+import { Context, Effect, Redacted, Schema, SchemaGetter, Scope } from "effect"
 import { expectTypeOf } from "vitest"
+import { defineAgent, defineAgentClient } from "../src/index.js"
 import {
   compileConfig,
   defineConfig,
@@ -11,6 +12,7 @@ import {
 } from "../src/Config.js"
 import type { Secret } from "../src/Capability.js"
 import { SecretsClient } from "../src/host/SecretsClient.js"
+import { RpcClient } from "../src/host/RpcClient.js"
 import * as Secrets from "../src/Secrets.js"
 import type { UnsupportedSchemaError } from "../src/WitCodec.js"
 
@@ -102,6 +104,29 @@ const ServicefulConfig = defineConfig("ServicefulConfigTypes", {
   optionalToken: Schema.optional(Schema.Redacted(serviceful)),
   staticLabel: staticField(serviceful),
 })
+
+const clientDefinition = {
+  name: "ServicefulConfigClient",
+  id: {},
+  methods: {},
+  config: ServicefulConfig,
+}
+const callerCreate = defineAgentClient(clientDefinition).client.create(
+  {},
+  { config: { label: "value" } },
+)
+expectTypeOf<Effect.Services<typeof callerCreate>>().toEqualTypeOf<
+  RpcClient | Scope.Scope | Encoder
+>()
+void callerCreate
+const agentCreate = defineAgent(clientDefinition).client.create({}, { config: { label: "value" } })
+expectTypeOf<Effect.Services<typeof agentCreate>>().toEqualTypeOf<
+  RpcClient | Scope.Scope | Encoder
+>()
+void agentCreate
+const callerUpsert = defineAgentClient(clientDefinition).client.upsert({})
+expectTypeOf<Effect.Services<typeof callerUpsert>>().toEqualTypeOf<RpcClient | Scope.Scope>()
+void callerUpsert
 
 Effect.gen(function* () {
   const compiled = yield* ServicefulConfig.__compile()
