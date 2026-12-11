@@ -176,6 +176,8 @@ function buildRelationships(entries, extraDropped) {
           // streams establish this through their recorded early return, not their result alone.
           if (
             n.returned ||
+            (n.e.entry.invocation?.type === 'AgentInitialization' &&
+              e.type === 'AgentInvocationFailed') ||
             [
               'LoadSnapshot',
               'SaveSnapshot',

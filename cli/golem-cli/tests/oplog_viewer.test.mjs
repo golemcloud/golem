@@ -137,6 +137,36 @@ test('streamed results end execution, while scalar results still await settlemen
   assert.equal(build(records.slice(0, -1)).invocations[0].end, null);
 });
 
+test('failed constructors end execution, while successful constructors await settlement', () => {
+  for (const terminal of ['AgentInvocationFailed', 'AgentInvocationFinished']) {
+    const records = [
+      entry(1, 'AgentInvocationStarted', 410, {
+        invocationId: 'constructor',
+        invocation: { type: 'AgentInitialization' },
+      }),
+      entry(2, terminal, 435, { invocationId: 'constructor', startIndex: 1 }),
+    ];
+    const model = build(records);
+    const n = model.invocations[0];
+    assert.equal(n.result.index, 2);
+    if (terminal === 'AgentInvocationFailed') {
+      assert.equal(n.end - n.start, 25);
+      assert.equal(model.tree.nodeOf.get(1).end.index, 2);
+      assert.doesNotMatch(viewer().traceOutcome(n), /end unknown/);
+    } else {
+      assert.equal(n.end, null);
+      assert.equal(model.tree.nodeOf.get(1).end, null);
+      assert.match(viewer().traceOutcome(n), /end unknown/);
+      const settled = build([
+        ...records,
+        entry(3, 'AgentInvocationSettled', 470, { invocationId: 'constructor' }),
+      ]);
+      assert.equal(settled.invocations[0].end - settled.invocations[0].start, 60);
+      assert.equal(settled.tree.nodeOf.get(1).end.index, 3);
+    }
+  }
+});
+
 test('administrative and processor results join by the recorded start ID and end execution', () => {
   for (const type of [
     'LoadSnapshot',
