@@ -4891,6 +4891,17 @@ its divergence index outside the window, the batch also checks the grant for tha
 it. A failed batch, such as a refused one, leaves the resource as it was, also its component
 revision. A `get-oplog` resource that starts at index 0 starts at index 1, so its grant check covers the
 indexes it reads.
+A guest read reads one incarnation of its agent. The first successful batch, also an empty one,
+records the fingerprint of the agent in its response (`HostResponseGolemApiOplogChunk.fingerprint`),
+and `apply` keeps it in the resource, in a live run and in replay; replay of a completed batch
+resolves no agent. A later live batch fails with `agent-not-found` when the agent does not exist or
+is another incarnation: it checks before it reads the entries, and again after it read them,
+because the oplog storage of an agent that was deleted and created again under the same ID has the
+same key. A failed batch keeps the fingerprint. Tests:
+`tests/scan_budget.rs::a_guest_read_of_another_incarnation_is_not_found`,
+`a_guest_search_of_another_incarnation_is_not_found`,
+`a_guest_read_with_an_empty_first_batch_keeps_its_incarnation`,
+`a_guest_batch_that_a_recreation_overtakes_is_not_found`.
 A guest batch that starts after index 1 takes the component revision at its start from the latest
 status of the agent, not from a scan of the entries before its start. A `Revert` entry records the
 revision that the agent runs the entries after it with (`restored_revision`, the revision of the
