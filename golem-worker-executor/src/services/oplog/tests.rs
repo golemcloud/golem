@@ -7165,7 +7165,9 @@ async fn open_as_owner(
         .unwrap()
 }
 
-/// A `Create` entry of a new incarnation of the agent.
+/// The `Create` entry of the incarnation `metadata.fingerprint` of the agent. Its instance ID is
+/// that fingerprint, as for a created agent, so a cold load that resolves the incarnation from
+/// the entry opens the same incarnation directory.
 fn anchor_create_entry(owned: &OwnedAgentId, metadata: &AgentMetadata) -> OplogEntry {
     create_test_entry(
         owned.agent_id,
@@ -7173,9 +7175,26 @@ fn anchor_create_entry(owned: &OwnedAgentId, metadata: &AgentMetadata) -> OplogE
         ComponentRevision::new(1).unwrap(),
         owned.environment_id(),
         metadata.created_by,
-        Uuid::new_v4(),
+        metadata.fingerprint.0,
     )
     .rounded()
+}
+
+/// The metadata of the agent created again, as the incarnation [`RECREATED_FINGERPRINT`].
+fn recreated_metadata(metadata: &AgentMetadata) -> AgentMetadata {
+    AgentMetadata {
+        fingerprint: RECREATED_FINGERPRINT,
+        ..metadata.clone()
+    }
+}
+
+/// The incarnation that a cold load resolves from what a read of the agent's first entry gives:
+/// the instance ID of its `Create` entry.
+fn fingerprint_of_create(entries: BTreeMap<OplogIndex, OplogEntry>) -> AgentFingerprint {
+    match entries.get(&OplogIndex::INITIAL) {
+        Some(OplogEntry::Create { parameters, .. }) => AgentFingerprint(parameters.instance_id),
+        other => panic!("expected a `Create` entry, got {other:?}"),
+    }
 }
 
 /// An agent whose whole oplog is in the blob level at epoch 5: `Create` and one more entry.
@@ -7310,7 +7329,10 @@ async fn a_delete_paused_after_its_fence_keeps_the_chunks_of_a_newer_incarnation
     removal_started.await.unwrap();
 
     let recreated = BTreeMap::from([
-        (OplogIndex::INITIAL, anchor_create_entry(&owned, &metadata)),
+        (
+            OplogIndex::INITIAL,
+            anchor_create_entry(&owned, &recreated_metadata(&metadata)),
+        ),
         (OplogIndex::from_u64(2), OplogEntry::suspend().rounded()),
     ]);
     let newer = blob_archive(indexed.clone(), blob_storage.clone(), 1);
@@ -7333,19 +7355,7 @@ async fn a_delete_paused_after_its_fence_keeps_the_chunks_of_a_newer_incarnation
         newer.exists(&owned, AgentMode::Durable).await.unwrap(),
         "the newer incarnation's `Create` chunk survives the old delete"
     );
-    let reopened = newer
-        .open(
-            &owned,
-            AgentMode::Durable,
-            RECREATED_FINGERPRINT,
-            Some(ShardEpoch(6)),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        reopened.get_last_index().await.unwrap(),
-        OplogIndex::from_u64(2)
-    );
+    assert_blob_cold_load_reads(&newer, &owned, &recreated).await;
 }
 
 /// A delete that retired the blob `Create` and pauses before it removes the fence, while a newer
@@ -7377,7 +7387,10 @@ async fn a_delete_paused_after_its_retirement_keeps_a_newer_released_incarnation
     retired.await.unwrap();
 
     let recreated = BTreeMap::from([
-        (OplogIndex::INITIAL, anchor_create_entry(&owned, &metadata)),
+        (
+            OplogIndex::INITIAL,
+            anchor_create_entry(&owned, &recreated_metadata(&metadata)),
+        ),
         (OplogIndex::from_u64(2), OplogEntry::suspend().rounded()),
     ]);
     let newer = blob_archive(indexed.clone(), blob_storage.clone(), 1);
@@ -7403,6 +7416,7 @@ async fn a_delete_paused_after_its_retirement_keeps_a_newer_released_incarnation
         newer.exists(&owned, AgentMode::Durable).await.unwrap(),
         "the newer incarnation's `Create` chunk survives the old delete, which returned {deleted:?}"
     );
+    assert_blob_cold_load_reads(&newer, &owned, &recreated).await;
 }
 
 /// A delete that reads the blob `Create` while a newer owner opens and pins it: the delete reads
@@ -7615,14 +7629,14 @@ async fn an_agent_deleted_before_a_takeover_does_not_exist_for_it(_tracing: &Tra
             .await
             .unwrap()
     );
-    let recreated = anchor_create_entry(&owned, &metadata);
+    let recreated = anchor_create_entry(&owned, &recreated_metadata(&metadata));
     let oplog = taking_over
         .create(
             &mut taking_over.lock_lifecycle(&owned.agent_id).await,
             &owned,
             AgentMode::Durable,
             recreated.clone(),
-            metadata.clone(),
+            recreated_metadata(&metadata),
             default_last_known_status(),
             default_execution_status(AgentMode::Durable),
             Some(ShardEpoch(6)),
@@ -7631,7 +7645,80 @@ async fn an_agent_deleted_before_a_takeover_does_not_exist_for_it(_tracing: &Tra
         .unwrap();
     assert_eq!(
         oplog.read_exact(OplogIndex::INITIAL, 1).await.unwrap(),
-        BTreeMap::from([(OplogIndex::INITIAL, recreated)])
+        BTreeMap::from([(OplogIndex::INITIAL, recreated.clone())])
+    );
+    drop(oplog);
+    assert_cold_load_reads(
+        &indexed,
+        &blob_storage,
+        &owned,
+        &metadata,
+        &BTreeMap::from([(OplogIndex::INITIAL, recreated)]),
+    )
+    .await;
+}
+
+/// Opens the agent on a fresh service at a newer epoch as a cold load does, as the incarnation
+/// that its `Create` entry names, and asserts that this is [`RECREATED_FINGERPRINT`] and that the
+/// open reads `expected` from the start.
+async fn assert_cold_load_reads(
+    indexed: &Arc<ReadCountingIndexedStorage>,
+    blob_storage: &Arc<ReadCountingBlobStorage>,
+    owned: &OwnedAgentId,
+    metadata: &AgentMetadata,
+    expected: &BTreeMap<OplogIndex, OplogEntry>,
+) {
+    let service = blob_anchored_service(indexed, blob_storage).await;
+    let fingerprint = fingerprint_of_create(
+        service
+            .read_source(owned, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(fingerprint, RECREATED_FINGERPRINT);
+    let reopened = open_as_owner(
+        &service,
+        owned,
+        &AgentMetadata {
+            fingerprint,
+            ..metadata.clone()
+        },
+        7,
+    )
+    .await;
+    assert_eq!(
+        reopened
+            .read_exact(OplogIndex::INITIAL, expected.len() as u64)
+            .await
+            .unwrap(),
+        *expected
+    );
+}
+
+/// Opens the blob level as a cold load does, as the incarnation that its `Create` entry names,
+/// and asserts that this is [`RECREATED_FINGERPRINT`] and that its directory holds `expected`.
+async fn assert_blob_cold_load_reads(
+    level: &BlobOplogArchiveService,
+    owned: &OwnedAgentId,
+    expected: &BTreeMap<OplogIndex, OplogEntry>,
+) {
+    let fingerprint = fingerprint_of_create(
+        level
+            .read_source(owned, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(fingerprint, RECREATED_FINGERPRINT);
+    let reopened = level
+        .open(owned, AgentMode::Durable, fingerprint, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .read_source(OplogIndex::INITIAL, expected.len() as u64)
+            .await
+            .unwrap(),
+        *expected
     );
 }
 
@@ -7688,17 +7775,14 @@ async fn a_create_over_the_debris_of_a_stopped_delete_removes_it_first(_tracing:
 
     let service = blob_anchored_service(&indexed, &blob_storage).await;
     assert!(!service.exists(&owned, AgentMode::Durable).await.unwrap());
-    let recreated = anchor_create_entry(&owned, &metadata);
+    let recreated = anchor_create_entry(&owned, &recreated_metadata(&metadata));
     let oplog = service
         .create(
             &mut service.lock_lifecycle(&owned.agent_id).await,
             &owned,
             AgentMode::Durable,
             recreated.clone(),
-            AgentMetadata {
-                fingerprint: RECREATED_FINGERPRINT,
-                ..metadata.clone()
-            },
+            recreated_metadata(&metadata),
             default_last_known_status(),
             default_execution_status(AgentMode::Durable),
             Some(ShardEpoch(6)),
@@ -7710,10 +7794,18 @@ async fn a_create_over_the_debris_of_a_stopped_delete_removes_it_first(_tracing:
             .read_source(&owned, AgentMode::Durable, OplogIndex::INITIAL, 2)
             .await
             .unwrap(),
-        BTreeMap::from([(OplogIndex::INITIAL, recreated)])
+        BTreeMap::from([(OplogIndex::INITIAL, recreated.clone())])
     );
     assert_eq!(blob_objects(&blobs, &owned, 1).await, 0);
     drop(oplog);
+    assert_cold_load_reads(
+        &indexed,
+        &blob_storage,
+        &owned,
+        &metadata,
+        &BTreeMap::from([(OplogIndex::INITIAL, recreated)]),
+    )
+    .await;
 }
 
 /// A removal of debris decides that the agent holds debris and then runs after a newer owner
@@ -7727,7 +7819,10 @@ async fn a_debris_removal_keeps_an_incarnation_that_no_delete_marked(_tracing: &
     let blob_storage = Arc::new(ReadCountingBlobStorage::new());
     let (_, owned, metadata) = archive_open_agent("debris-removal-versus-recreate");
     let recreated = BTreeMap::from([
-        (OplogIndex::INITIAL, anchor_create_entry(&owned, &metadata)),
+        (
+            OplogIndex::INITIAL,
+            anchor_create_entry(&owned, &recreated_metadata(&metadata)),
+        ),
         (OplogIndex::from_u64(2), OplogEntry::suspend().rounded()),
     ]);
     let newer = blob_archive(indexed.clone(), blob_storage.clone(), 1);
@@ -7760,13 +7855,7 @@ async fn a_debris_removal_keeps_an_incarnation_that_no_delete_marked(_tracing: &
         newer.exists(&owned, AgentMode::Durable).await.unwrap(),
         "the newer incarnation survives the removal of debris, which returned {removed:?}"
     );
-    assert_eq!(
-        newer
-            .read_source(&owned, AgentMode::Durable, OplogIndex::INITIAL, 2)
-            .await
-            .unwrap(),
-        recreated
-    );
+    assert_blob_cold_load_reads(&newer, &owned, &recreated).await;
 }
 
 /// A delete whose directory removal takes the deletion record and fails on the chunks, as an S3
@@ -7835,16 +7924,14 @@ async fn a_deletion_record_that_a_failed_delete_left_alone_is_removed_by_the_nex
 
     let service = blob_anchored_service(&indexed, &blob_storage).await;
     assert!(!service.exists(&owned, AgentMode::Durable).await.unwrap());
+    let recreated = anchor_create_entry(&owned, &recreated_metadata(&metadata));
     let oplog = service
         .create(
             &mut service.lock_lifecycle(&owned.agent_id).await,
             &owned,
             AgentMode::Durable,
-            anchor_create_entry(&owned, &metadata),
-            AgentMetadata {
-                fingerprint: RECREATED_FINGERPRINT,
-                ..metadata.clone()
-            },
+            recreated.clone(),
+            recreated_metadata(&metadata),
             default_last_known_status(),
             default_execution_status(AgentMode::Durable),
             Some(ShardEpoch(6)),
@@ -7853,6 +7940,14 @@ async fn a_deletion_record_that_a_failed_delete_left_alone_is_removed_by_the_nex
         .unwrap();
     assert_eq!(blob_objects(&blobs, &owned, 1).await, 0);
     drop(oplog);
+    assert_cold_load_reads(
+        &indexed,
+        &blob_storage,
+        &owned,
+        &metadata,
+        &BTreeMap::from([(OplogIndex::INITIAL, recreated)]),
+    )
+    .await;
 }
 
 /// The objects, with their bytes, in the blob level 1 directory of the agent's incarnation.
@@ -7962,17 +8057,14 @@ async fn a_blob_delete_stopped_before_any_storage_call_converges_on_retry_and_on
 
         let service = blob_anchored_service(&indexed, &blob_storage).await;
         if !service.exists(&owned, AgentMode::Durable).await.unwrap() {
-            let recreated = anchor_create_entry(&owned, &metadata);
+            let recreated = anchor_create_entry(&owned, &recreated_metadata(&metadata));
             let oplog = service
                 .create(
                     &mut service.lock_lifecycle(&owned.agent_id).await,
                     &owned,
                     AgentMode::Durable,
                     recreated.clone(),
-                    AgentMetadata {
-                        fingerprint: RECREATED_FINGERPRINT,
-                        ..metadata.clone()
-                    },
+                    recreated_metadata(&metadata),
                     default_last_known_status(),
                     default_execution_status(AgentMode::Durable),
                     Some(ShardEpoch(6)),
@@ -7984,13 +8076,15 @@ async fn a_blob_delete_stopped_before_any_storage_call_converges_on_retry_and_on
                 BTreeMap::new(),
                 "the create removed the debris of the delete stopped at call {call}"
             );
+            let expected = BTreeMap::from([(OplogIndex::INITIAL, recreated)]);
             assert_eq!(
                 oplog.read_exact(OplogIndex::INITIAL, 1).await.unwrap(),
-                BTreeMap::from([(OplogIndex::INITIAL, recreated)]),
+                expected,
                 "the incarnation created after the delete stopped at call {call} reads only \
                  its own entries"
             );
             drop(oplog);
+            assert_cold_load_reads(&indexed, &blob_storage, &owned, &metadata, &expected).await;
         }
 
         let (indexed, blob_storage, owned, _, _) =
@@ -8048,7 +8142,10 @@ async fn a_blob_delete_held_at_any_storage_call_keeps_an_incarnation_created_mea
             };
 
             let recreated = BTreeMap::from([
-                (OplogIndex::INITIAL, anchor_create_entry(&owned, &metadata)),
+                (
+                    OplogIndex::INITIAL,
+                    anchor_create_entry(&owned, &recreated_metadata(&metadata)),
+                ),
                 (OplogIndex::from_u64(2), OplogEntry::suspend().rounded()),
             ]);
             let handle = blob_archive(indexed.clone(), blob_storage.clone(), 1)
@@ -8061,7 +8158,7 @@ async fn a_blob_delete_held_at_any_storage_call_keeps_an_incarnation_created_mea
                 .await
                 .unwrap();
             handle
-                .append(&recreated.into_iter().collect::<Vec<_>>())
+                .append(&recreated.clone().into_iter().collect::<Vec<_>>())
                 .await
                 .unwrap();
             if release_rows {
@@ -8097,6 +8194,14 @@ async fn a_blob_delete_held_at_any_storage_call_keeps_an_incarnation_created_mea
                  {deleted:?} and left {:?} after the removal of debris",
                 left.keys().collect::<Vec<_>>()
             );
+            if left.is_empty() {
+                assert_blob_cold_load_reads(
+                    &blob_archive(indexed.clone(), blob_storage.clone(), 1),
+                    &owned,
+                    &recreated,
+                )
+                .await;
+            }
             call += 1;
         }
         assert!(call > 3, "the matrix reached the steps of the delete");
@@ -8114,10 +8219,12 @@ async fn a_paused_constructor_creates_after_a_newer_owner_deleted_the_agent(_tra
     let (_, owned, metadata) = archive_open_agent("paused-constructor-after-delete");
     let older = blob_anchored_service(&indexed, &blob_storage).await;
     let newer = blob_anchored_service(&indexed, &blob_storage).await;
-    let create = |service: &Arc<MultiLayerOplogService>, entry: OplogEntry, epoch: u64| {
+    let create = |service: &Arc<MultiLayerOplogService>,
+                  entry: OplogEntry,
+                  metadata: AgentMetadata,
+                  epoch: u64| {
         let service = service.clone();
         let owned = owned.clone();
-        let metadata = metadata.clone();
         async move {
             service
                 .create(
@@ -8136,7 +8243,13 @@ async fn a_paused_constructor_creates_after_a_newer_owner_deleted_the_agent(_tra
     };
 
     // The older constructor has captured epoch 5; the newer owner creates and deletes the agent.
-    let deleted = create(&newer, anchor_create_entry(&owned, &metadata), 6).await;
+    let deleted = create(
+        &newer,
+        anchor_create_entry(&owned, &metadata),
+        metadata.clone(),
+        6,
+    )
+    .await;
     drop(deleted);
     newer
         .delete(
@@ -8149,9 +8262,15 @@ async fn a_paused_constructor_creates_after_a_newer_owner_deleted_the_agent(_tra
         .await
         .unwrap();
 
-    let constructed = anchor_create_entry(&owned, &metadata);
-    let stale = create(&older, constructed.clone(), 5).await;
-    let owner = open_as_owner(&newer, &owned, &metadata, 6).await;
+    let constructed = anchor_create_entry(&owned, &recreated_metadata(&metadata));
+    let stale = create(
+        &older,
+        constructed.clone(),
+        recreated_metadata(&metadata),
+        5,
+    )
+    .await;
+    let owner = open_as_owner(&newer, &owned, &recreated_metadata(&metadata), 6).await;
     assert_eq!(
         owner.read_exact(OplogIndex::INITIAL, 1).await.unwrap(),
         BTreeMap::from([(OplogIndex::INITIAL, constructed)])
