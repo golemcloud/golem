@@ -166,7 +166,7 @@ fn a_card_delivered_twice_is_recorded_once_and_survives_a_snapshot_load() {
         ],
     );
     assert_eq!(set.len(), 1);
-    assert_eq!(set.deliveries()[0].via(), DeliveryVia::Input);
+    assert_eq!(set.deliveries().next().unwrap().via(), DeliveryVia::Input);
 
     let from_binary: DeliveredCards =
         desert_rust::deserialize(&desert_rust::serialize_to_byte_vec(&set).unwrap()).unwrap();
@@ -333,7 +333,21 @@ fn pruning_uses_only_recorded_facts() {
     assert!(set.contains(&revoked.id));
     assert!(set.contains(&deleted_agent.id));
     assert_eq!(admits(&set, &a, &revoked), Ok(()));
-    assert_eq!(set.len(), 5);
+
+    // Pruning keeps the order of the first deliveries, so a snapshot of the set is the same on
+    // every replay.
+    let kept: Vec<_> = set.deliveries().map(|d| d.card_id().clone()).collect();
+    let expected: Vec<_> = [
+        &at_snapshot,
+        &not_yet,
+        &other_invocation,
+        &revoked,
+        &deleted_agent,
+    ]
+    .iter()
+    .map(|c| c.id.clone())
+    .collect();
+    assert_eq!(kept, expected);
 }
 
 #[test]

@@ -15,8 +15,8 @@
 use super::{Bound, Card, CardId, CardIdError, InvocationRef};
 use crate::base_model::caller::Pair;
 use crate::base_model::{AgentFingerprint, Timestamp};
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
@@ -184,14 +184,15 @@ pub enum DeliveryEvent {
 #[serde(try_from = "DeliveredCardsRecord", into = "DeliveredCardsRecord")]
 pub struct DeliveredCards {
     receiver: Receiver,
-    deliveries: Vec<Delivery>,
+    /// Keyed by card ID, in the order of the first delivery, so a snapshot keeps a fixed order.
+    deliveries: IndexMap<CardId, Delivery>,
 }
 
 impl DeliveredCards {
     pub fn new(receiver: Receiver) -> Self {
         Self {
             receiver,
-            deliveries: Vec::new(),
+            deliveries: IndexMap::new(),
         }
     }
 
@@ -207,8 +208,8 @@ impl DeliveredCards {
         &self.receiver
     }
 
-    pub fn deliveries(&self) -> &[Delivery] {
-        &self.deliveries
+    pub fn deliveries(&self) -> impl ExactSizeIterator<Item = &Delivery> {
+        self.deliveries.values()
     }
 
     pub fn len(&self) -> usize {
@@ -220,25 +221,25 @@ impl DeliveredCards {
     }
 
     pub fn contains(&self, card_id: &CardId) -> bool {
-        self.deliveries
-            .iter()
-            .any(|delivery| delivery.card_id == *card_id)
+        self.deliveries.contains_key(card_id)
     }
 
     /// A delivery to another receiver, such as the source of a fork, adds nothing.
     pub fn apply(&mut self, event: DeliveryEvent) {
         match event {
             DeliveryEvent::Delivered(delivery) => {
-                if delivery.receiver == self.receiver && !self.contains(&delivery.card_id) {
-                    self.deliveries.push(*delivery);
+                if delivery.receiver == self.receiver {
+                    self.deliveries
+                        .entry(delivery.card_id.clone())
+                        .or_insert(*delivery);
                 }
             }
             DeliveryEvent::InvocationFinished(invocation) => self
                 .deliveries
-                .retain(|delivery| !delivery.ends_with(&invocation)),
+                .retain(|_, delivery| !delivery.ends_with(&invocation)),
             DeliveryEvent::Snapshot { at } => self
                 .deliveries
-                .retain(|delivery| !delivery.expired_before(at)),
+                .retain(|_, delivery| !delivery.expired_before(at)),
         }
     }
 
@@ -261,8 +262,7 @@ impl DeliveredCards {
                     return Err(HandleRefusal::NotHeldOrDelivered);
                 }
                 self.deliveries
-                    .iter()
-                    .find(|delivery| delivery.card_id == *card_id)
+                    .get(card_id)
                     .ok_or(HandleRefusal::NotHeldOrDelivered)?
                     .confinement
                     .as_ref()
@@ -297,18 +297,21 @@ impl TryFrom<DeliveredCardsRecord> for DeliveredCards {
     type Error = DeliveredCardsError;
 
     fn try_from(record: DeliveredCardsRecord) -> Result<Self, Self::Error> {
-        let mut card_ids = HashSet::new();
-        for delivery in &record.deliveries {
+        let mut deliveries = IndexMap::with_capacity(record.deliveries.len());
+        for delivery in record.deliveries {
             if delivery.receiver != record.receiver {
                 return Err(DeliveredCardsError::Receiver);
             }
-            if !card_ids.insert(&delivery.card_id) {
+            if deliveries
+                .insert(delivery.card_id.clone(), delivery)
+                .is_some()
+            {
                 return Err(DeliveredCardsError::Duplicate);
             }
         }
         Ok(Self {
             receiver: record.receiver,
-            deliveries: record.deliveries,
+            deliveries,
         })
     }
 }
@@ -317,7 +320,7 @@ impl From<DeliveredCards> for DeliveredCardsRecord {
     fn from(cards: DeliveredCards) -> Self {
         Self {
             receiver: cards.receiver,
-            deliveries: cards.deliveries,
+            deliveries: cards.deliveries.into_values().collect(),
         }
     }
 }
