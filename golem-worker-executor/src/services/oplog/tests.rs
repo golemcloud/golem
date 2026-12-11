@@ -1583,6 +1583,9 @@ pub(crate) struct ReadCountingBlobStorage<B = InMemoryBlobStorage> {
     /// Keeps the next reservation back and reports a lost connection; `land_held_reserves`
     /// sends it later, as a request that outlives the call that issued it.
     hold_reserve: AtomicBool,
+    /// Makes the next directory delete remove only the deletion record and then fail, as an S3
+    /// `DeleteObjects` request that reports some keys failed can.
+    partial_delete_dir: AtomicBool,
     held_reserves: std::sync::Mutex<Vec<(BlobStorageNamespace, PathBuf, Vec<u8>)>>,
     pause_put: std::sync::Mutex<
         Option<(
@@ -1653,6 +1656,7 @@ impl<B> ReadCountingBlobStorage<B> {
             hold_put: AtomicBool::new(false),
             held_puts: std::sync::Mutex::new(Vec::new()),
             hold_reserve: AtomicBool::new(false),
+            partial_delete_dir: AtomicBool::new(false),
             held_reserves: std::sync::Mutex::new(Vec::new()),
             pause_put: std::sync::Mutex::new(None),
             pause_read: std::sync::Mutex::new(None),
@@ -1680,6 +1684,10 @@ impl<B> ReadCountingBlobStorage<B> {
 
     fn hold_next_put(&self) {
         self.hold_put.store(true, Ordering::Relaxed);
+    }
+
+    fn partially_fail_next_delete_dir(&self) {
+        self.partial_delete_dir.store(true, Ordering::Relaxed);
     }
 
     fn hold_next_reserve(&self) {
@@ -2097,6 +2105,20 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCountingBlobStorage<B> {
         if let Some((started, release)) = pause {
             let _ = started.send(());
             let _ = release.await;
+        }
+        if self.partial_delete_dir.swap(false, Ordering::Relaxed) {
+            for blob in self
+                .inner
+                .list_blobs_below(target_label, op_label, namespace.clone(), path)
+                .await?
+            {
+                if blob.path.file_name().is_some_and(|name| name == "deleted") {
+                    self.inner
+                        .delete(target_label, op_label, namespace.clone(), &blob.path)
+                        .await?;
+                }
+            }
+            return Err(anyhow::anyhow!("injected partial blob directory delete"));
         }
         if self
             .fail_delete_after
@@ -7678,6 +7700,42 @@ async fn a_debris_removal_keeps_an_incarnation_that_no_delete_marked(_tracing: &
             .unwrap(),
         recreated
     );
+}
+
+/// A delete whose directory removal takes the deletion record and fails on the chunks, as an S3
+/// `DeleteObjects` request can report per key, must not leave chunks that the removal of debris
+/// no longer recognises: a later create's removal of debris removes the deleted incarnation.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_partly_failed_delete_leaves_its_chunks_to_the_removal_of_debris(_tracing: &Tracing) {
+    let (indexed, blob_storage, owned, _, _) = blob_anchored_agent("partly-failed-delete").await;
+    let service = blob_archive(indexed.clone(), blob_storage.clone(), 1);
+    blob_storage.partially_fail_next_delete_dir();
+    let deleted = service
+        .delete(
+            &owned,
+            AgentMode::Durable,
+            ArchiveIncarnations::Only(TEST_FINGERPRINT),
+            Some(ShardEpoch(5)),
+        )
+        .await;
+    assert!(deleted.is_err(), "the injected failure reaches the caller");
+
+    service
+        .delete(
+            &owned,
+            AgentMode::Durable,
+            ArchiveIncarnations::AllExcept(RECREATED_FINGERPRINT),
+            Some(ShardEpoch(6)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !service.exists(&owned, AgentMode::Durable).await.unwrap(),
+        "no chunk of the deleted incarnation stays"
+    );
+    let blobs: Arc<dyn BlobStorage + Send + Sync> = blob_storage.clone();
+    assert_eq!(blob_objects(&blobs, &owned, 1).await, 0);
 }
 
 /// First admission after a delete: a constructor that captured its epoch before a newer owner

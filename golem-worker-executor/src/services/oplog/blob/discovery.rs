@@ -37,7 +37,7 @@ use golem_service_base::storage::blob::{
 };
 use std::collections::BTreeMap;
 use std::ops::{ControlFlow, RangeInclusive};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -69,6 +69,36 @@ pub fn deletion_key(directory: &str) -> String {
 }
 
 const DELETION_RECORD: &str = "deleted";
+
+/// Every object in the incarnation's directory except its deletion record ([`deletion_key`]):
+/// what a delete removes before it removes the record, so a delete that stops part way still
+/// leaves the record that lets a later removal of debris finish it.
+pub async fn objects_before_deletion_record(
+    storage: &dyn BlobStorage,
+    namespace: &BlobStorageNamespace,
+    directory: &str,
+) -> OplogArchiveResult<Vec<PathBuf>> {
+    let mut objects = Vec::new();
+    visit_blobs(
+        storage,
+        namespace,
+        directory,
+        "delete",
+        MAX_PAGE_KEYS,
+        |blob| {
+            if blob
+                .path
+                .file_name()
+                .is_none_or(|name| name != DELETION_RECORD)
+            {
+                objects.push(blob.path.to_path_buf());
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await?;
+    Ok(objects)
+}
 
 /// A fresh key in the incarnation's directory for a chunk holding the entries `first..=last`.
 pub fn chunk_key(directory: &str, first: OplogIndex, last: OplogIndex) -> String {

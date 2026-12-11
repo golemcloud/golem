@@ -314,6 +314,21 @@ impl OplogArchiveService for BlobOplogArchiveService {
         // directories stay.
         fence.delete(expected_epoch).await?;
         for directory in directories {
+            // The deletion record goes last: a backend that removes some objects of a directory
+            // and fails on others, as an S3 `DeleteObjects` request can, must not leave chunks
+            // without the record that makes them debris.
+            let objects = discovery::objects_before_deletion_record(
+                self.blob_storage.as_ref(),
+                &namespace,
+                &directory,
+            )
+            .await
+            .map_err(|error| maintenance("list", &error))?;
+            self.blob_storage
+                .with("blob_oplog", "delete")
+                .delete_many(namespace.clone(), &objects)
+                .await
+                .map_err(|error| maintenance("drop", &error))?;
             self.blob_storage
                 .with("blob_oplog", "delete")
                 .delete_dir(namespace.clone(), Path::new(&directory))
