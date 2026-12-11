@@ -1998,7 +1998,11 @@ async fn entity_attribution_is_nested_page_independent_and_order_preserving() {
             max_bytes: 1_000_000,
             max_entry_bytes: 1_000_000,
         },
-        "last-entity-attribution-needle",
+        PublicOplogSearchQuery {
+            text: Some(&Query::parse("last-entity-attribution-needle").unwrap()),
+            from: None,
+            to: None,
+        },
         ScanBudget::default(),
         ClaimVisibility::Hidden,
     )

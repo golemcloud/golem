@@ -503,9 +503,11 @@ mod tests {
 
     #[test]
     fn selected_completion_replaces_only_the_requested_word() {
-        let mut state = SshState::default();
-        state.input = "echo alp suffix".to_string();
-        state.cursor = "echo alp".len();
+        let mut state = SshState {
+            input: "echo alp suffix".to_string(),
+            cursor: "echo alp".len(),
+            ..Default::default()
+        };
         state.completion.candidates = vec![SshCompletionCandidate {
             value: "alpha".to_string(),
             kind: SshCompletionKind::File,

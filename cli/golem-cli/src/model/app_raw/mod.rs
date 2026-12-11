@@ -1404,7 +1404,7 @@ impl DeploymentSubdomain {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LocalServer {
     #[serde(
@@ -1429,22 +1429,6 @@ pub struct LocalServer {
     pub observability: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub agent_filesystem_root: Option<PathBuf>,
-}
-
-impl Default for LocalServer {
-    fn default() -> Self {
-        Self {
-            system_memory_override: None,
-            router_addr: None,
-            router_port: None,
-            custom_request_port: None,
-            mcp_port: None,
-            ports_file: None,
-            data_dir: None,
-            observability: None,
-            agent_filesystem_root: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

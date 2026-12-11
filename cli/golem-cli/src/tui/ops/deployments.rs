@@ -262,7 +262,7 @@ impl DeploymentsState {
         self.loading = false;
         match result {
             Ok(DeploymentsPayload::History(mut history)) => {
-                history.sort_by(|left, right| right.revision.cmp(&left.revision));
+                history.sort_by_key(|record| std::cmp::Reverse(record.revision));
                 let selected_revision = self.selected_record().map(|record| record.revision);
                 self.history = history;
                 self.selected = selected_revision
