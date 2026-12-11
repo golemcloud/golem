@@ -66,22 +66,6 @@ pub(crate) fn expiry_policy_from_proto(
     }
 }
 
-pub(crate) fn creation_intent_from_proto(
-    value: i32,
-) -> Result<worker::StreamSessionCreationIntent, WorkerExecutorError> {
-    match proto::StreamSessionCreationIntent::try_from(value) {
-        Ok(proto::StreamSessionCreationIntent::ExplicitPut) => {
-            Ok(worker::StreamSessionCreationIntent::ExplicitPut)
-        }
-        Ok(proto::StreamSessionCreationIntent::LazyPost) => {
-            Ok(worker::StreamSessionCreationIntent::LazyPost)
-        }
-        Ok(proto::StreamSessionCreationIntent::Unspecified) | Err(_) => Err(
-            WorkerExecutorError::invalid_request("stream session creation intent is required"),
-        ),
-    }
-}
-
 impl TryFrom<proto::ReadStreamSlotRequest> for worker::ReadStreamSlotRequest {
     type Error = WorkerExecutorError;
 
@@ -313,7 +297,6 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         )
         .map_err(WorkerExecutorError::invalid_request)?;
         let expiry_policy = stream_slots::expiry_policy_from_proto(request.expiry_policy)?;
-        let creation_intent = stream_slots::creation_intent_from_proto(request.creation_intent)?;
         let mut request = request
             .invocation
             .ok_or_else(|| WorkerExecutorError::invalid_request("invocation not found"))?;
@@ -348,13 +331,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .as_deref()
             .ok_or_else(|| WorkerExecutorError::invalid_request("method_name not found"))?;
         let admission = worker
-            .begin_stream_session_creation(
-                public_session_id,
-                route_scope,
-                operation,
-                expiry_policy,
-                creation_intent,
-            )
+            .begin_stream_session_creation(public_session_id, route_scope, operation, expiry_policy)
             .await?;
         let key = *admission.invocation_key();
         request.idempotency_key =

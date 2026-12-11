@@ -32,10 +32,10 @@ Golem also adds invocation-session manifests and cooperative session cancellatio
 | Forks | A protocol fork is a Golem agent fork at the stream cut, not a storage-layer alias. It has an independent continuation and agent state. |
 
 <Callout type="warning">
-  Do not treat manual deletion and expiry as equivalent. Manual deletion cannot
-  recreate a slot within its existing session. If that durable session later
-  expires, an explicit session `PUT` or eligible slot `PUT` can create a new
-  invocation under the same public session ID. Lazy `POST` returns `404` instead.
+  Neither manual deletion nor expiry frees a name for reuse. Manual deletion
+  cannot recreate a slot within its existing session, and an expired session ID
+  answers every request, a creating `PUT` included, with `404`. Use a new
+  session ID instead.
 </Callout>
 
 For the exact statuses and headers, see [Exposing Durable Streams over HTTP](/next/invoke/making-custom-apis/durable-streams#operation-and-status-reference).

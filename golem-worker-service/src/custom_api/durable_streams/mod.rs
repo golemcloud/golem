@@ -633,7 +633,7 @@ mod tests {
     async fn creation_replay_and_existing_slot_put_retain_invocation_receipts() {
         use crate::custom_api::route_resolver::tests::{test_resolver, test_route};
         use golem_api_grpc::proto::golem::workerexecutor::v1::{
-            CreateStreamSessionSuccess, ReadStreamSlotSuccess, StreamSessionCreationIntent,
+            CreateStreamSessionSuccess, ReadStreamSlotSuccess,
         };
         use golem_common::model::OwnedInvocationId;
         use golem_service_base::custom_api::{
@@ -698,15 +698,7 @@ mod tests {
             );
             let mut request = request();
             let created = handler
-                .create(
-                    &mut request,
-                    &route,
-                    &call,
-                    &target,
-                    "session",
-                    StreamSessionCreationIntent::ExplicitPut,
-                    None,
-                )
+                .create(&mut request, &route, &call, &target, "session", None)
                 .await
                 .unwrap();
             assert_eq!(created.replayed, replayed);

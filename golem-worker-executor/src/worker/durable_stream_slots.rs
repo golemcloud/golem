@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use uuid::Uuid;
-
 use golem_common::model::InvocationId;
 
 use super::*;
@@ -21,7 +19,6 @@ use crate::durable_host::durable_stream::{
     CommittedProducerStreamEventPayload, DurableStreamStore, ExternalAppendOutcome,
     ExternalProducer, SessionError, StreamHandleReadResult, StreamStoreError, StreamWriteAdmission,
 };
-use golem_common::model::DurableStreamPublicBinding;
 use golem_common::model::IdempotencyKey;
 use golem_common::model::ScheduledAction;
 use golem_common::model::durable_stream::{
@@ -48,12 +45,6 @@ pub struct CreateStreamSessionResult {
     pub invocation_key: InvocationId,
     pub expiry_policy: StreamSessionExpiryPolicy,
     pub expiry_deadline_millis: Option<u64>,
-}
-
-#[derive(Clone, Copy)]
-pub enum StreamSessionCreationIntent {
-    ExplicitPut,
-    LazyPost,
 }
 
 pub struct StreamSessionCreationAdmission {
@@ -498,23 +489,64 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         Ok(())
     }
 
-    async fn public_stream_session_binding(
+    /// The invocation ID of a public session: its route scope and session ID, with the method,
+    /// this agent and its fingerprint. Resolution derives it again, so nothing outside the
+    /// agent's oplog maps a session ID to its invocation.
+    fn public_stream_session_key(
         &self,
         route_scope: &str,
         public_session_id: &str,
-    ) -> Result<Option<DurableStreamPublicBinding>, WorkerExecutorError> {
+        operation: &str,
+    ) -> InvocationId {
+        golem_common::model::invocation_id::InvocationRequestKey::RouteSession {
+            scope: route_scope.to_owned(),
+            key: IdempotencyKey::new(public_session_id.to_owned()),
+        }
+        .finalize(
+            self.agent_id(),
+            self.initial_worker_metadata.fingerprint,
+            operation,
+        )
+        .id()
+    }
+
+    /// The status of the session with this invocation ID, when it is the public session
+    /// `public_session_id` of `route_scope`.
+    async fn public_stream_session_status(
+        &self,
+        route_scope: &str,
+        public_session_id: &str,
+        invocation_key: &InvocationId,
+    ) -> Result<Option<golem_common::model::DurableStreamSessionStatus>, WorkerExecutorError> {
         golem_common::model::durable_stream::validate_durable_stream_route_scope(route_scope)
             .map_err(WorkerExecutorError::invalid_request)?;
-        self.worker_service()
-            .lookup_durable_stream_public_binding(
-                &self.owned_agent_id,
-                self.agent_mode(),
-                self.initial_worker_metadata.fingerprint,
-                route_scope,
-                public_session_id,
-            )
-            .await
-            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))
+        Ok(self
+            .durable_stream_session_status(invocation_key)
+            .await?
+            .filter(|status| {
+                status.public_session_id.as_deref() == Some(public_session_id)
+                    && status.route_scope.as_deref() == Some(route_scope)
+            }))
+    }
+
+    /// The live binding of the session with this invocation ID; `None` when it is missing or
+    /// expired.
+    async fn public_stream_session_binding_by_key(
+        &self,
+        route_scope: &str,
+        public_session_id: &str,
+        invocation_key: InvocationId,
+    ) -> Result<Option<PublicStreamSessionBinding>, WorkerExecutorError> {
+        Ok(self
+            .public_stream_session_status(route_scope, public_session_id, &invocation_key)
+            .await?
+            .filter(|status| !status.expired)
+            .map(|status| PublicStreamSessionBinding {
+                route_scope: route_scope.to_owned(),
+                invocation_key,
+                expiry_policy: status.expiry_policy,
+                expiry_deadline_millis: status.expiry_deadline_millis,
+            }))
     }
 
     async fn expire_stream_session_transition(
@@ -539,24 +571,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .run_admitted(None, 0, true, move |owner, admission| async move {
                 let lock = owner.session_lock(&session_key);
                 let _guard = lock.lock_owned().await;
-                let binding = worker
-                    .public_stream_session_binding(&route_scope, &public_session_id)
-                    .await?;
-                match binding {
-                    Some(DurableStreamPublicBinding::Retired { session_key })
-                        if session_key == invocation_key =>
-                    {
-                        return Ok::<_, AdmittedTouchError>(
-                            StreamSessionExpiryTransition::AlreadyApplied,
-                        );
-                    }
-                    Some(DurableStreamPublicBinding::Live {
-                        session_key,
-                        expiry_deadline_millis: Some(deadline),
-                        ..
-                    }) if session_key == invocation_key && deadline == expected_deadline_millis => {
-                    }
-                    _ => return Ok(StreamSessionExpiryTransition::Stale),
+                let Some(status) = worker
+                    .public_stream_session_status(&route_scope, &public_session_id, &invocation_key)
+                    .await?
+                else {
+                    return Ok::<_, AdmittedTouchError>(StreamSessionExpiryTransition::Stale);
+                };
+                if status.expired {
+                    return Ok(StreamSessionExpiryTransition::AlreadyApplied);
+                }
+                if status.expiry_deadline_millis != Some(expected_deadline_millis) {
+                    return Ok(StreamSessionExpiryTransition::Stale);
                 }
                 let now_millis = Timestamp::now_utc().to_millis();
                 if now_millis < expected_deadline_millis {
@@ -623,13 +648,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self: &Arc<Self>,
         route_scope: &str,
         public_session_id: &str,
+        operation: &str,
     ) -> Result<(), WorkerExecutorError> {
-        let Some(DurableStreamPublicBinding::Live {
-            session_key,
+        let invocation_key =
+            self.public_stream_session_key(route_scope, public_session_id, operation);
+        let Some(PublicStreamSessionBinding {
             expiry_deadline_millis: Some(deadline),
             ..
         }) = self
-            .public_stream_session_binding(route_scope, public_session_id)
+            .public_stream_session_binding_by_key(route_scope, public_session_id, invocation_key)
             .await?
         else {
             return Ok(());
@@ -638,19 +665,21 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return Ok(());
         }
         match self
-            .deliver_stream_session_expiry(public_session_id.to_owned(), session_key, deadline)
+            .deliver_stream_session_expiry(public_session_id.to_owned(), invocation_key, deadline)
             .await
         {
             Ok(()) => Ok(()),
-            Err(error) => match self
-                .public_stream_session_binding(route_scope, public_session_id)
-                .await?
-            {
-                Some(DurableStreamPublicBinding::Retired {
-                    session_key: retired,
-                }) if retired == session_key => Ok(()),
-                _ => Err(error),
-            },
+            Err(error) => {
+                if self
+                    .public_stream_session_status(route_scope, public_session_id, &invocation_key)
+                    .await?
+                    .is_some_and(|status| status.expired)
+                {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
         }
     }
 
@@ -658,127 +687,75 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         &self,
         route_scope: &str,
         public_session_id: &str,
+        operation: &str,
     ) -> Result<Option<PublicStreamSessionBinding>, WorkerExecutorError> {
         validate_durable_stream_session_id(public_session_id)
             .map_err(WorkerExecutorError::invalid_request)?;
-        Ok(
-            match self
-                .public_stream_session_binding(route_scope, public_session_id)
-                .await?
-            {
-                Some(DurableStreamPublicBinding::Live {
-                    session_key,
-                    expiry_policy,
-                    expiry_deadline_millis,
-                }) => Some(PublicStreamSessionBinding {
-                    route_scope: route_scope.to_owned(),
-                    invocation_key: session_key,
-                    expiry_policy,
-                    expiry_deadline_millis,
-                }),
-                Some(DurableStreamPublicBinding::Retired { .. }) | None => None,
-            },
-        )
+        let invocation_key =
+            self.public_stream_session_key(route_scope, public_session_id, operation);
+        self.public_stream_session_binding_by_key(route_scope, public_session_id, invocation_key)
+            .await
     }
 
-    async fn resolve_public_stream_session_key(
-        &self,
-        route_scope: &str,
-        public_session_id: &str,
-    ) -> Result<Option<InvocationId>, WorkerExecutorError> {
-        Ok(self
-            .resolve_public_stream_session_binding(route_scope, public_session_id)
-            .await?
-            .map(|binding| binding.invocation_key))
-    }
-
+    /// Admits the creation of a public session. Its invocation ID is derived from the route
+    /// scope, the session ID and the method, so a repeated creating request reaches the same
+    /// invocation. An expired session stays expired: no request creates it again.
     pub async fn begin_stream_session_creation(
         self: &Arc<Self>,
         public_session_id: String,
         route_scope: String,
         operation: &str,
         requested_expiry_policy: StreamSessionExpiryPolicy,
-        intent: StreamSessionCreationIntent,
     ) -> Result<StreamSessionCreationAdmission, WorkerExecutorError> {
         validate_durable_stream_session_id(&public_session_id)
             .map_err(WorkerExecutorError::invalid_request)?;
         let guard = self.stream_session_creation_lock.clone().lock_owned().await;
-        self.expire_public_stream_session_if_due(&route_scope, &public_session_id)
+        self.expire_public_stream_session_if_due(&route_scope, &public_session_id, operation)
             .await?;
-        let binding = self
-            .public_stream_session_binding(&route_scope, &public_session_id)
+        let invocation_key =
+            self.public_stream_session_key(&route_scope, &public_session_id, operation);
+        let status = self
+            .public_stream_session_status(&route_scope, &public_session_id, &invocation_key)
             .await?;
-        let now_millis = Timestamp::now_utc().to_millis();
-        let new_deadline = || match requested_expiry_policy {
-            StreamSessionExpiryPolicy::None => Ok(None),
-            StreamSessionExpiryPolicy::Sliding { ttl_seconds } => ttl_seconds
-                .checked_mul(1_000)
-                .and_then(|ttl| now_millis.checked_add(ttl))
-                .map(Some)
-                .ok_or_else(|| WorkerExecutorError::invalid_request("stream TTL overflows")),
-            StreamSessionExpiryPolicy::Absolute { expires_at_millis }
-                if expires_at_millis > now_millis =>
-            {
-                Ok(Some(expires_at_millis))
+        let (expiry_policy, expiry_deadline_millis) = match status {
+            Some(status) if status.expired => {
+                return Err(WorkerExecutorError::invalid_request(
+                    "NotFound: the public stream session has expired",
+                ));
             }
-            StreamSessionExpiryPolicy::Absolute { .. } => Err(
-                WorkerExecutorError::invalid_request("stream expiry must be in the future"),
-            ),
-        };
-        let fresh_key = |generation| {
-            let prepared = golem_common::model::invocation_id::InvocationRequestKey::RouteSession {
-                scope: route_scope.clone(),
-                key: generation,
-            };
-            prepared
-                .finalize(
-                    self.agent_id(),
-                    self.initial_worker_metadata.fingerprint,
-                    operation,
-                )
-                .id()
-        };
-        let (invocation_key, expiry_policy, expiry_deadline_millis) = match binding {
-            Some(DurableStreamPublicBinding::Live {
-                session_key,
-                expiry_policy,
-                expiry_deadline_millis,
-            }) => {
-                if expiry_policy != requested_expiry_policy {
+            Some(status) => {
+                if status.expiry_policy != requested_expiry_policy {
                     return Err(WorkerExecutorError::invalid_request(
                         "IdempotencyConflict: the public stream session is already bound with a different expiry policy",
                     ));
                 }
-                (session_key, expiry_policy, expiry_deadline_millis)
+                (status.expiry_policy, status.expiry_deadline_millis)
             }
-            Some(DurableStreamPublicBinding::Retired { .. }) => match intent {
-                StreamSessionCreationIntent::LazyPost => {
-                    return Err(WorkerExecutorError::invalid_request(
-                        "NotFound: the public stream session has expired",
-                    ));
-                }
-                StreamSessionCreationIntent::ExplicitPut
-                    if self.agent_mode() == AgentMode::Ephemeral =>
-                {
-                    return Err(WorkerExecutorError::invalid_request(
-                        "IdempotencyConflict: an expired ephemeral stream session cannot be recreated",
-                    ));
-                }
-                StreamSessionCreationIntent::ExplicitPut => (
-                    fresh_key(IdempotencyKey::from_uuid(Uuid::new_v4())),
-                    requested_expiry_policy,
-                    new_deadline()?,
-                ),
-            },
-            None => (
-                fresh_key(if self.agent_mode() == AgentMode::Ephemeral {
-                    IdempotencyKey::new(public_session_id.clone())
-                } else {
-                    IdempotencyKey::from_uuid(Uuid::new_v4())
-                }),
-                requested_expiry_policy,
-                new_deadline()?,
-            ),
+            None => {
+                let now_millis = Timestamp::now_utc().to_millis();
+                let deadline = match requested_expiry_policy {
+                    StreamSessionExpiryPolicy::None => None,
+                    StreamSessionExpiryPolicy::Sliding { ttl_seconds } => Some(
+                        ttl_seconds
+                            .checked_mul(1_000)
+                            .and_then(|ttl| now_millis.checked_add(ttl))
+                            .ok_or_else(|| {
+                                WorkerExecutorError::invalid_request("stream TTL overflows")
+                            })?,
+                    ),
+                    StreamSessionExpiryPolicy::Absolute { expires_at_millis }
+                        if expires_at_millis > now_millis =>
+                    {
+                        Some(expires_at_millis)
+                    }
+                    StreamSessionExpiryPolicy::Absolute { .. } => {
+                        return Err(WorkerExecutorError::invalid_request(
+                            "stream expiry must be in the future",
+                        ));
+                    }
+                };
+                (requested_expiry_policy, deadline)
+            }
         };
         Ok(StreamSessionCreationAdmission {
             _guard: guard,
@@ -797,27 +774,24 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         name: &str,
         expected_method: &str,
     ) -> Result<Option<ExportForkSlot>, WorkerExecutorError> {
-        self.expire_public_stream_session_if_due(route_scope, session)
+        self.expire_public_stream_session_if_due(route_scope, session, expected_method)
             .await?;
-        let Some(DurableStreamPublicBinding::Live {
-            session_key,
-            expiry_policy,
-            expiry_deadline_millis,
-        }) = self
-            .public_stream_session_binding(route_scope, session)
+        let Some(binding) = self
+            .resolve_public_stream_session_binding(route_scope, session, expected_method)
             .await?
         else {
             return Ok(None);
         };
         // A fork target's session holds no preparation of its own: its content is the prepared
         // session of the fork source's invocation.
-        let content_key = self.stream_session_content_key(&session_key).await?;
+        let content_key = self
+            .stream_session_content_key(&binding.invocation_key)
+            .await?;
         self.clone().wait_method_session_ready(content_key).await?;
         let producer = self.durable_stream_producer().await?;
         let Some(slot) = producer
-            .with_metadata_activity(self.resolve_stream_slot(
-                route_scope,
-                session,
+            .with_metadata_activity(self.resolve_stream_slot_by_key(
+                &binding.invocation_key,
                 name,
                 Some(expected_method),
             ))
@@ -827,17 +801,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return Ok(None);
         };
         let Some(admitted) = self
-            .admit_public_stream_read(
-                &producer,
-                session.to_owned(),
-                PublicStreamSessionBinding {
-                    route_scope: route_scope.to_owned(),
-                    invocation_key: session_key,
-                    expiry_policy,
-                    expiry_deadline_millis,
-                },
-                false,
-            )
+            .admit_public_stream_read(&producer, session.to_owned(), binding, false)
             .await?
         else {
             return Ok(None);
@@ -909,25 +873,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             expiry_policy,
             expiry_deadline_millis,
         })
-    }
-
-    async fn resolve_stream_slot(
-        &self,
-        route_scope: &str,
-        session: &str,
-        name: &str,
-        expected_method: Option<&str>,
-    ) -> Result<Option<Slot>, WorkerExecutorError> {
-        validate_durable_stream_session_id(session)
-            .map_err(WorkerExecutorError::invalid_request)?;
-        let Some(session_key) = self
-            .resolve_public_stream_session_key(route_scope, session)
-            .await?
-        else {
-            return Ok(None);
-        };
-        self.resolve_stream_slot_by_key(&session_key, name, expected_method)
-            .await
     }
 
     async fn resolve_stream_slot_by_key(
@@ -1205,9 +1150,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let lock = owner.session_lock(&session_key);
                 let _guard = lock.lock_owned().await;
                 let Some(current) = worker
-                    .resolve_public_stream_session_binding(
+                    .public_stream_session_binding_by_key(
                         &expected.route_scope,
                         &public_session_id,
+                        expected.invocation_key,
                     )
                     .await?
                 else {
@@ -1305,15 +1251,23 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         validate_durable_stream_session_id(&request.session)
             .map_err(WorkerExecutorError::invalid_request)?;
         if !matches!(request.admission, StreamSlotReadAdmission::Continuation(_)) {
-            self.expire_public_stream_session_if_due(&request.route_scope, &request.session)
-                .await?;
+            self.expire_public_stream_session_if_due(
+                &request.route_scope,
+                &request.session,
+                &request.expected_method,
+            )
+            .await?;
         }
         let binding = match &request.admission {
             StreamSlotReadAdmission::TouchingOriginGet
             | StreamSlotReadAdmission::Head
             | StreamSlotReadAdmission::WaitReady => {
                 let Some(binding) = self
-                    .resolve_public_stream_session_binding(&request.route_scope, &request.session)
+                    .resolve_public_stream_session_binding(
+                        &request.route_scope,
+                        &request.session,
+                        &request.expected_method,
+                    )
                     .await?
                 else {
                     return Ok(None);
@@ -1556,8 +1510,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<ExportStreamControlResult, WorkerExecutorError> {
         validate_durable_stream_session_id(&request.session)
             .map_err(WorkerExecutorError::invalid_request)?;
-        self.expire_public_stream_session_if_due(&request.route_scope, &request.session)
-            .await?;
+        self.expire_public_stream_session_if_due(
+            &request.route_scope,
+            &request.session,
+            &request.expected_method,
+        )
+        .await?;
         if request.expected_method.is_empty()
             || request
                 .slot
@@ -1570,7 +1528,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         let producer = self.durable_stream_producer().await?;
         let Some(binding) = self
-            .resolve_public_stream_session_binding(&request.route_scope, &request.session)
+            .resolve_public_stream_session_binding(
+                &request.route_scope,
+                &request.session,
+                &request.expected_method,
+            )
             .await?
         else {
             return Ok(ExportStreamControlResult::NotFound);
@@ -1644,11 +1606,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     let lock = owner.session_lock(&session_key);
                     let guard = lock.lock_owned().await;
                     if worker
-                        .resolve_public_stream_session_key(&request.route_scope, &request.session)
+                        .public_stream_session_binding_by_key(
+                            &request.route_scope,
+                            &request.session,
+                            expected_invocation_key,
+                        )
                         .await
                         .map_err(SessionError::from)?
-                        .as_ref()
-                        != Some(&expected_invocation_key)
+                        .is_none()
                     {
                         return Ok::<_, SessionError>(ExportStreamControlResult::NotFound);
                     }
@@ -1711,11 +1676,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<AppendToStreamSlotResult, WorkerExecutorError> {
         validate_durable_stream_session_id(&request.session)
             .map_err(WorkerExecutorError::invalid_request)?;
-        self.expire_public_stream_session_if_due(&request.route_scope, &request.session)
-            .await?;
+        self.expire_public_stream_session_if_due(
+            &request.route_scope,
+            &request.session,
+            &request.expected_method,
+        )
+        .await?;
         let producer = self.durable_stream_producer().await?;
         let Some(binding) = self
-            .resolve_public_stream_session_binding(&request.route_scope, &request.session)
+            .resolve_public_stream_session_binding(
+                &request.route_scope,
+                &request.session,
+                &request.expected_method,
+            )
             .await?
         else {
             return Ok(AppendToStreamSlotResult::not_found());
@@ -1763,9 +1736,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     let lock = owner.session_lock(&session_key);
                     let _guard = lock.lock_owned().await;
                     let Some(current) = worker
-                        .resolve_public_stream_session_binding(
+                        .public_stream_session_binding_by_key(
                             &request.route_scope,
                             &public_session_id,
+                            binding.invocation_key,
                         )
                         .await?
                     else {
@@ -2006,6 +1980,7 @@ mod tests {
     use super::*;
     use golem_common::schema::{InputSchema, NamedField, NamedFieldType};
     use test_r::test;
+    use uuid::Uuid;
 
     #[test]
     fn sliding_expiry_refreshes_at_most_ten_times_per_ttl_window() {

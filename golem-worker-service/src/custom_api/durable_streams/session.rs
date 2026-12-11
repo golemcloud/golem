@@ -29,8 +29,8 @@ use golem_api_grpc::proto::golem::worker::{
 };
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     CreateStreamSessionRequest, CreateStreamSessionSuccess, DurableStreamAttachmentControlRequest,
-    ExportStreamControl, ExportStreamControlResult, StreamSessionCreationIntent,
-    StreamSessionExpiryPolicy, StreamSlotReadAdmission,
+    ExportStreamControl, ExportStreamControlResult, StreamSessionExpiryPolicy,
+    StreamSlotReadAdmission,
 };
 use golem_common::model::{AgentId, IdempotencyKey};
 use golem_common::schema::stream::SchemaValueStream;
@@ -56,7 +56,6 @@ impl DurableStreamsHandler {
         behaviour: &CallAgentBehaviour,
         target: &RoutedTarget,
         session: &str,
-        creation_intent: StreamSessionCreationIntent,
         expiry_policy: Option<StreamSessionExpiryPolicy>,
     ) -> Result<CreateStreamSessionSuccess, RequestHandlerError> {
         let body = request.parse_request_body(&behaviour.body).await?;
@@ -144,7 +143,6 @@ impl DurableStreamsHandler {
                     public_session_id: session.to_owned(),
                     route_scope: super::route_scope(route),
                     expiry_policy,
-                    creation_intent: creation_intent as i32,
                     invocation: Some(start),
                 },
             )
@@ -176,15 +174,7 @@ impl DurableStreamsHandler {
         expiry_policy: Option<StreamSessionExpiryPolicy>,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
         let created = self
-            .create(
-                request,
-                route,
-                behaviour,
-                target,
-                session,
-                StreamSessionCreationIntent::ExplicitPut,
-                expiry_policy,
-            )
+            .create(request, route, behaviour, target, session, expiry_policy)
             .await?;
         let mut result = response(created_status(created.replayed));
         result.headers.insert(
@@ -246,15 +236,7 @@ impl DurableStreamsHandler {
                 }
                 if args_from_url {
                     let created = self
-                        .create(
-                            request,
-                            route,
-                            behaviour,
-                            target,
-                            session,
-                            StreamSessionCreationIntent::ExplicitPut,
-                            expiry_policy,
-                        )
+                        .create(request, route, behaviour, target, session, expiry_policy)
                         .await?;
                     let Some(metadata) = self
                         .read_slot_admitted(
@@ -306,15 +288,7 @@ impl DurableStreamsHandler {
             }
         }
         let created = self
-            .create(
-                request,
-                route,
-                behaviour,
-                target,
-                session,
-                StreamSessionCreationIntent::ExplicitPut,
-                expiry_policy,
-            )
+            .create(request, route, behaviour, target, session, expiry_policy)
             .await?;
         match slot {
             Some(slot) => match self

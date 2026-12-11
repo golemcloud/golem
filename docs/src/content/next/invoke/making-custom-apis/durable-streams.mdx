@@ -163,7 +163,7 @@ Creation `PUT`, lazy slot `PUT`, lazy input `POST`, and fork creation support on
 
 The headers are mutually exclusive; malformed, duplicated, past, or conflicting policies in one request return `400`. A Session `PUT` or a lazy create whose policy differs from the policy of the live session returns `422`. A Slot `PUT` on an existing slot whose policy differs returns `409`. The policy belongs to the entire session, not one slot. `HEAD` reports the configured value. A new origin `GET` and an accepted or duplicate `POST` refresh a sliding TTL; refresh records are coalesced until they extend the deadline by at least 10% of the TTL. `HEAD`, replayed `PUT`, subsequent activity inside an already-open live response, and agent output do not refresh it.
 
-Expiry cooperatively cancels open streams, retires the whole URL family to `404`, and—on the normal durable-agent path—allows an explicit session `PUT` or eligible slot `PUT` to create a new invocation with the same public session ID and fresh stream identities. Lazy `POST` does not recreate an expired session. Ephemeral agents cannot release their key-derived identity and require a new session ID (a `PUT` with the expired ID returns `422`); expired fork targets also cannot be recreated.
+Expiry cooperatively cancels open streams and retires the whole URL family to `404`. The session ID stays bound to its expired invocation, so every later request for it, a creating `PUT` included, returns `404`. To start again, use a new session ID. Expired fork targets also cannot be recreated.
 
 ## Authentication and browsers
 

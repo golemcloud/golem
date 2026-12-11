@@ -531,25 +531,6 @@ impl WorkerService for DefaultWorkerService {
             .await
     }
 
-    async fn lookup_durable_stream_public_binding(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        agent_mode: AgentMode,
-        fingerprint: AgentFingerprint,
-        route_scope: &str,
-        public_session_id: &str,
-    ) -> Result<Option<DurableStreamPublicBinding>, SessionError> {
-        self.stream_session_index
-            .lookup_public_binding(
-                owned_agent_id,
-                agent_mode,
-                fingerprint,
-                route_scope,
-                public_session_id,
-            )
-            .await
-    }
-
     async fn catch_up_invocation_result_index(
         &self,
         owned_agent_id: &OwnedAgentId,

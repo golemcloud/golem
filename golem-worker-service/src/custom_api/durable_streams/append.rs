@@ -15,8 +15,8 @@ use super::{
 };
 use crate::service::worker::RoutedTarget;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    AppendToStreamSlotRequest, ExternalStreamProducer, StreamSessionCreationIntent,
-    StreamSessionExpiryPolicy, TypedStreamSlotItems, append_to_stream_slot_request::Payload,
+    AppendToStreamSlotRequest, ExternalStreamProducer, StreamSessionExpiryPolicy,
+    TypedStreamSlotItems, append_to_stream_slot_request::Payload,
     append_to_stream_slot_response::Result as Outcome,
 };
 use golem_common::schema::{SchemaGraph, SchemaType};
@@ -141,16 +141,8 @@ impl DurableStreamsHandler {
                         ),
                     ));
                 }
-                self.create(
-                    request,
-                    route,
-                    behaviour,
-                    target,
-                    session,
-                    StreamSessionCreationIntent::LazyPost,
-                    expiry_policy,
-                )
-                .await?;
+                self.create(request, route, behaviour, target, session, expiry_policy)
+                    .await?;
             }
             metadata = self.read_slot_admitted(route, agent_id, session, slot, Vec::new(), 0, 0,
                 golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotReadAdmission::WaitReady, None).await?;

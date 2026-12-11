@@ -26,11 +26,10 @@ use crate::model::{
     AccountEmail, AccountId, AgentFilter, AgentFingerprint, AgentId, AgentMetadata, AgentMode,
     AgentStatus, AgentStatusRecord, ComponentId, DEFAULT_INVOCATION_RESULT_BLOOM_BITS,
     DEFAULT_INVOCATION_RESULT_BLOOM_HASHES, DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY,
-    DurableStreamPublicBinding, DurableStreamSessionIndex, DurableStreamSessionStatus,
-    ExportForkAdmissions, FilterComparator, IdempotencyKey, InvocationId, InvocationResultBloom,
-    InvocationResultMembership, InvocationResultPosition, PendingInvocationRef, PendingUpdateKind,
-    PendingUpdateRef, ReceivedCardTransferIndex, ReceivedCardTransferState, StringFilterComparator,
-    Timestamp,
+    DurableStreamSessionIndex, DurableStreamSessionStatus, ExportForkAdmissions, FilterComparator,
+    IdempotencyKey, InvocationId, InvocationResultBloom, InvocationResultMembership,
+    InvocationResultPosition, PendingInvocationRef, PendingUpdateKind, PendingUpdateRef,
+    ReceivedCardTransferIndex, ReceivedCardTransferState, StringFilterComparator, Timestamp,
 };
 use desert_rust::BinaryCodec;
 use serde::{Deserialize, Serialize};
@@ -81,17 +80,9 @@ fn durable_stream_route_scope_is_canonical_and_preserves_tuple_boundaries() {
     }
 }
 
-fn fold_public_binding(
-    current: &mut Option<DurableStreamPublicBinding>,
-    record: &StreamSessionRecord,
-) {
-    *current = DurableStreamPublicBinding::fold(current.as_ref(), record);
-}
-
 #[test]
-fn durable_stream_public_binding_is_incarnation_and_deadline_fenced() {
+fn durable_stream_session_expiry_is_deadline_fenced() {
     let first = durable_stream_test_session_key(1);
-    let second = durable_stream_test_session_key(2);
     let public = "report-42";
     let initialize = |invocation: &StreamInvocationId, deadline| {
         StreamSessionRecord::ExportForkInitialized(StreamExportForkInitializedRecord {
@@ -138,58 +129,32 @@ fn durable_stream_public_binding_is_incarnation_and_deadline_fenced() {
         assert_eq!(decoded, record);
     }
 
-    let mut binding = None;
-    fold_public_binding(&mut binding, &initialize(&first, 10_000));
-    fold_public_binding(&mut binding, &initialize(&first, 5_000));
-    fold_public_binding(&mut binding, &refresh(&first, 9_999, 20_000));
-    assert!(matches!(
-        binding.as_ref(),
-        Some(DurableStreamPublicBinding::Live {
-            session_key,
-            expiry_deadline_millis: Some(10_000),
-            ..
-        }) if session_key == &first.idempotency_key
-    ));
-
-    fold_public_binding(&mut binding, &refresh(&first, 10_000, 20_000));
-    fold_public_binding(&mut binding, &initialize(&first, 15_000));
-    fold_public_binding(&mut binding, &expire(&first, 10_000));
-    assert!(matches!(
-        binding.as_ref(),
-        Some(DurableStreamPublicBinding::Live {
-            expiry_deadline_millis: Some(20_000),
-            ..
-        })
-    ));
-
-    fold_public_binding(&mut binding, &expire(&first, 20_000));
-    fold_public_binding(&mut binding, &initialize(&first, 30_000));
-    assert!(matches!(
-        binding.as_ref(),
-        Some(DurableStreamPublicBinding::Retired { session_key })
-            if session_key == &first.idempotency_key
-    ));
-
-    fold_public_binding(&mut binding, &initialize(&second, 30_000));
-    fold_public_binding(&mut binding, &expire(&first, 20_000));
-    fold_public_binding(&mut binding, &initialize(&first, 40_000));
-    assert!(matches!(
-        binding.as_ref(),
-        Some(DurableStreamPublicBinding::Live {
-            session_key,
-            expiry_deadline_millis: Some(30_000),
-            ..
-        }) if session_key == &second.idempotency_key
-    ));
-
-    let bytes = crate::serialization::serialize(binding.as_ref().unwrap()).unwrap();
-    let decoded: DurableStreamPublicBinding = crate::serialization::deserialize(&bytes).unwrap();
-    assert_eq!(Some(decoded), binding);
-
     let mut status = DurableStreamSessionStatus::default();
-    status.apply_record(OplogIndex::from_u64(1), &initialize(&first, 10_000));
-    status.apply_record(OplogIndex::from_u64(2), &initialize(&first, 20_000));
+    let mut index = 0;
+    let mut apply = |status: &mut DurableStreamSessionStatus, record: StreamSessionRecord| {
+        index += 1;
+        status.apply_record(OplogIndex::from_u64(index), &record);
+    };
+    apply(&mut status, initialize(&first, 10_000));
+    // The first initialization wins; a later one changes nothing.
+    apply(&mut status, initialize(&first, 5_000));
+    apply(&mut status, refresh(&first, 9_999, 20_000));
     assert_eq!(status.expiry_deadline_millis, Some(10_000));
+    assert!(!status.expired);
+
+    apply(&mut status, refresh(&first, 10_000, 20_000));
+    apply(&mut status, initialize(&first, 15_000));
+    apply(&mut status, expire(&first, 10_000));
+    assert_eq!(status.expiry_deadline_millis, Some(20_000));
+    assert!(!status.expired);
+
+    apply(&mut status, expire(&first, 20_000));
+    assert!(status.expired);
+    // An expired session stays expired: neither a refresh nor an initialization revives it.
+    apply(&mut status, refresh(&first, 20_000, 30_000));
+    apply(&mut status, initialize(&first, 30_000));
+    assert!(status.expired);
+    assert_eq!(status.expiry_deadline_millis, Some(20_000));
 }
 
 #[test]
@@ -221,20 +186,6 @@ fn durable_stream_absolute_expiry_cannot_be_refreshed_past_its_fixed_deadline() 
     });
     index.apply_record(OplogIndex::from_u64(1), &initialized);
     index.apply_record(OplogIndex::from_u64(2), &refreshed);
-    let mut binding = None;
-    fold_public_binding(&mut binding, &initialized);
-    fold_public_binding(&mut binding, &refreshed);
-
-    assert!(matches!(
-        binding,
-        Some(DurableStreamPublicBinding::Live {
-            expiry_policy: StreamSessionExpiryPolicy::Absolute {
-                expires_at_millis: 10_000
-            },
-            expiry_deadline_millis: Some(10_000),
-            ..
-        })
-    ));
     assert_eq!(
         index
             .get(&invocation.idempotency_key)

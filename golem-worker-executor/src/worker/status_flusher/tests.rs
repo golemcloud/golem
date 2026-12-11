@@ -82,20 +82,6 @@ impl MockWorkerService {
 
 #[async_trait]
 impl WorkerService for MockWorkerService {
-    async fn lookup_durable_stream_public_binding(
-        &self,
-        _owned_agent_id: &OwnedAgentId,
-        _agent_mode: AgentMode,
-        _fingerprint: golem_common::model::AgentFingerprint,
-        _route_scope: &str,
-        _public_session_id: &str,
-    ) -> Result<
-        Option<golem_common::model::DurableStreamPublicBinding>,
-        crate::durable_host::durable_stream::SessionError,
-    > {
-        unimplemented!()
-    }
-
     async fn get(
         &self,
         _owned_agent_id: &OwnedAgentId,

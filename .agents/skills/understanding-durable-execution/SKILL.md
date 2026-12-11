@@ -4666,11 +4666,11 @@ Async `golem:secrets/disguise` borrows the core secret resource independently of
 
 `disguise` records a holder-scoped `golem_secret_` token plus 64 random lowercase hex characters only in the `SecretStandInCreated` hint. Each new live call authorizes before reusing or joining the Store-local per-identity reservation. A Store-owned tail task commits the hint before publishing the mapping or releasing successful waiters; pending tokens cannot resolve. No Store borrow or ordinary mutex spans an await, and cancelling the creator cannot cancel that commit or strand followers. Refused commits publish no success. The call's `End` holds a token-free reference to that committed mapping, including the recorded holder. Construction seeds committed mappings from retained status folded through the captured recovery horizon, including hints after an older snapshot, rather than waiting on the status cache. Completed replay resolves the reference through that table without minting or authorizing again; a missing mapping is a recovery error. Suppressed/read-only calls may reuse a committed token but cannot mint one. Revert before mint removes the mapping. Fork copies its original holder and secret owner: completed prefix replay returns the source token, live fork lookup refuses it, and a new authorized fork disguise mints its own token. Public oplog/search render the hint and typed disguise result as `‹secret <path>›`. Processor projection redacts only the hint and forwards token-free terminals without reading their Starts or payloads; arbitrary guest strings are not globally scrubbed. Integration tests live in `scope_cards.rs`; unit tests live in the colocated disguise/status/resolver modules.
 
-The custom Durable Streams HTTP surface maps an opaque public session ID to a concrete invocation
-key through `DurableStreamPublicBinding::{Live, Retired}` in the independently persisted session
-index. A durable session creation uses a fresh UUID invocation key, so an expired public ID can be
-recreated without reusing the old invocation. Ephemeral sessions retain public ID = invocation key
-and are fail-stop, so recreation is rejected. `ExpiryRefreshed` and `Expired` are durable session
+The custom Durable Streams HTTP surface uses the public session ID as the invocation's
+idempotency key: the invocation ID is derived from the route scope, the session ID, the method,
+the agent ID and its fingerprint, and each request derives it again and reads the session's
+`DurableStreamSessionStatus`. No separate index maps session IDs. An expired session stays expired;
+every request for it answers as for an unknown session. `ExpiryRefreshed` and `Expired` are durable session
 records; expiry scheduling uses `ExpireDurableStreamSession` fenced by agent fingerprint, invocation
 key and expected deadline. Sliding refreshes are coalesced until they extend the deadline by at
 least 10% of the TTL. Only a new origin GET and an accepted or duplicate append count as sliding
