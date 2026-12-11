@@ -21,7 +21,7 @@ use crate::base_model::oplog::PublicOplogEntry;
 use crate::base_model::oplog::public_oplog_entry::{Deserialize, Serialize};
 use crate::base_model::retry_policy::{ApiPredicate, ApiRetryPolicy};
 use crate::base_model::tool::{SerializableToolInvocationResult, SerializableToolRpcError};
-use crate::base_model::{InvocationId, OplogIndex, Timestamp};
+use crate::base_model::{AgentFingerprint, InvocationId, OplogIndex, Timestamp};
 use crate::schema::TypedSchemaValue;
 use crate::{declare_structs, declare_unions};
 use golem_schema::Empty;
@@ -399,24 +399,31 @@ impl TryFrom<PublicTypedAgentConfigEntry> for crate::base_model::worker::Untyped
 pub struct OplogCursor {
     pub next_oplog_index: u64,
     pub current_component_revision: u64,
-    /// The hash of the search query of the pages that gave the cursor, or empty for the pages of
-    /// an oplog read without a query. A read refuses a cursor of another query.
+    /// The hash of the incarnation of the agent and of the search query of the pages that gave
+    /// the cursor. A read refuses a cursor of another query or of another incarnation.
     pub query_hash: String,
 }
 
 impl OplogCursor {
-    /// The query hash of the pages of `query`: the first 8 bytes of the SHA-256 of the query as
-    /// the caller sent it, in lowercase hex, or empty for a read without a query.
-    pub fn query_hash(query: Option<&str>) -> String {
+    /// The query hash of the pages of `query` of the incarnation `fingerprint`: the first 8 bytes
+    /// of the SHA-256 of the fingerprint, followed by the query as the caller sent it, in
+    /// lowercase hex. A marker byte before the query keeps a read without a query apart from a
+    /// search of the empty query.
+    pub fn query_hash(fingerprint: AgentFingerprint, query: Option<&str>) -> String {
         use sha2::Digest as _;
-        query
-            .map(|query| {
-                sha2::Sha256::digest(query.as_bytes())[..8]
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let mut hash = sha2::Sha256::new();
+        hash.update(fingerprint.0.as_bytes());
+        match query {
+            None => hash.update([0]),
+            Some(query) => {
+                hash.update([1]);
+                hash.update(query.as_bytes());
+            }
+        }
+        hash.finalize()[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 }
 

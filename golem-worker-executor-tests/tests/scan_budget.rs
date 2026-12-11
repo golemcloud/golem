@@ -641,7 +641,7 @@ async fn a_cursor_past_the_end_of_the_oplog_is_refused_as_stale(
     let cursor_at = |next_oplog_index, query| OplogCursor {
         next_oplog_index,
         current_component_revision: 0,
-        query_hash: CommonOplogCursor::query_hash(query),
+        query_hash: CommonOplogCursor::query_hash(fingerprint, query),
     };
     // Far past the end, so a late entry of the new agent cannot make the cursor valid.
     let past_end = last_index + 1000;
@@ -851,9 +851,9 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
         "a search must refuse the cursor of a read without a query, got {search_of_get:?}"
     );
 
-    // The query check comes before the executor resolves the agent, so it reads no storage. For an
-    // agent that was never created, the resolution fails: a cursor of the same query fails with
-    // it, and a cursor of another query is refused as stale first.
+    // A cursor names the incarnation of the agent, so the executor checks it after it resolves the
+    // agent. For an agent that was never created, the resolution fails, with a cursor of the same
+    // query and with a cursor of another query.
     let missing_id = crate::agent::keyed_agent_id(
         worker_id.environment_id,
         &agent_key!("GolemHostApi", "never-created"),
@@ -883,8 +883,8 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     .await?;
     assert!(
         matches!(&missing_other_query, search_oplog_response::Result::Failure(failure)
-            if matches!(stale_reason(failure, &missing_id, search_cursor.next_oplog_index), Some(stale_cursor::Reason::QueryMismatch(_)))),
-        "a search must refuse the cursor of another query before it resolves the agent, got {missing_other_query:?}"
+            if stale_reason(failure, &missing_id, search_cursor.next_oplog_index).is_none()),
+        "a search of a missing agent with the cursor of another query must fail to resolve it, got {missing_other_query:?}"
     );
     let missing_get = get_oplog(
         &executor,
@@ -896,20 +896,67 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     .await?;
     assert!(
         matches!(&missing_get, get_oplog_response::Result::Failure(failure)
-            if matches!(stale_reason(failure, &missing_id, search_cursor.next_oplog_index), Some(stale_cursor::Reason::QueryMismatch(_)))),
-        "a read must refuse the cursor of a search before it resolves the agent, got {missing_get:?}"
+            if stale_reason(failure, &missing_id, search_cursor.next_oplog_index).is_none()),
+        "a read of a missing agent with the cursor of a search must fail to resolve it, got {missing_get:?}"
+    );
+
+    // Each read refuses the cursor of its own query of another incarnation of the agent: the
+    // agent was deleted and created again under the same ID after the cursor was handed out.
+    let old = AgentFingerprint::new();
+    let of_old = |cursor: &OplogCursor, query| OplogCursor {
+        query_hash: CommonOplogCursor::query_hash(old, query),
+        ..cursor.clone()
+    };
+    let old_get_cursor = of_old(&get_cursor, None);
+    let get_of_old = get_oplog(
+        &executor,
+        &worker_id,
+        fingerprint,
+        Some(old_get_cursor.clone()),
+        PAGE,
+    )
+    .await?;
+    assert!(
+        matches!(&get_of_old, get_oplog_response::Result::Failure(failure) if is_query_mismatch(failure, &old_get_cursor)),
+        "a read must refuse the cursor of another incarnation, got {get_of_old:?}"
+    );
+    let old_search_cursor = of_old(&search_cursor, Some(RARE_QUERY));
+    let search_of_old = search_oplog(
+        &executor,
+        &worker_id,
+        fingerprint,
+        Some(old_search_cursor.clone()),
+        RARE_QUERY,
+        PAGE,
+    )
+    .await?;
+    assert!(
+        matches!(&search_of_old, search_oplog_response::Result::Failure(failure) if is_query_mismatch(failure, &old_search_cursor)),
+        "a search must refuse the cursor of another incarnation, got {search_of_old:?}"
     );
 
     // A recorded-output read and the reads above refuse the cursors of each other.
     let log_cursor = OplogCursor {
         next_oplog_index: 1,
         current_component_revision: 0,
-        query_hash: CommonOplogCursor::query_hash(Some(LOG_PAGE_CURSOR_QUERY)),
+        query_hash: CommonOplogCursor::query_hash(fingerprint, Some(LOG_PAGE_CURSOR_QUERY)),
     };
     let log = get_agent_log(&executor, &worker_id, fingerprint, Some(log_cursor.clone())).await?;
     assert!(
         matches!(&log, get_agent_log_response::Result::Success(_)),
         "a recorded-output read must continue its own cursor, got {log:?}"
+    );
+    let old_log_cursor = of_old(&log_cursor, Some(LOG_PAGE_CURSOR_QUERY));
+    let log_of_old = get_agent_log(
+        &executor,
+        &worker_id,
+        fingerprint,
+        Some(old_log_cursor.clone()),
+    )
+    .await?;
+    assert!(
+        matches!(&log_of_old, get_agent_log_response::Result::Failure(failure) if is_query_mismatch(failure, &old_log_cursor)),
+        "a recorded-output read must refuse the cursor of another incarnation, got {log_of_old:?}"
     );
     for cursor in [&search_cursor, &get_cursor] {
         let log = get_agent_log(&executor, &worker_id, fingerprint, Some(cursor.clone())).await?;

@@ -1033,7 +1033,8 @@ fn checked_range_start(
 /// indexes, because the public form of the entry includes them.
 /// When the allowance runs out before the end of the range, the page reports `exhausted`; a page
 /// that reaches the end of the range is complete, also when it spent the allowance. A cursor
-/// continues the range where the page stopped; it must be within the range.
+/// continues the range where the page stopped; it must be within the range. The cursor names
+/// the incarnation `fingerprint` of the agent.
 ///
 /// `retention` is the retention of the oplog, which the caller reads once. A range read is a
 /// page: a `to` below the retained start is expired, also at index 1, before the read charges any
@@ -1050,6 +1051,7 @@ pub async fn get_public_oplog_range_page(
     owner_component_id: ComponentId,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
+    fingerprint: AgentFingerprint,
     cursor: Option<OplogCursor>,
     from: Option<OplogIndex>,
     to: OplogIndex,
@@ -1112,7 +1114,7 @@ pub async fn get_public_oplog_range_page(
     let cursor_at = |next: OplogIndex, revision: ComponentRevision| OplogCursor {
         next_oplog_index: next.as_u64(),
         current_component_revision: revision.into(),
-        query_hash: OplogCursor::query_hash(None),
+        query_hash: OplogCursor::query_hash(fingerprint, None),
     };
     if scan.is_spent() {
         return Ok(empty(Some(cursor_at(start, revision)), scan.report(true)));
@@ -1365,33 +1367,35 @@ pub fn guest_oplog_read_error(error: WorkerExecutorError) -> String {
     }
 }
 
-/// The cursor of an oplog page of `query` whose next unread entry is `next_oplog_index`. A page has
-/// a cursor if and only if the oplog has entries after the page, also when the page itself is
-/// empty because a search spent its scan budget before any match.
+/// The cursor of an oplog page of `query` of the incarnation `fingerprint` whose next unread entry
+/// is `next_oplog_index`. A page has a cursor if and only if the oplog has entries after the page,
+/// also when the page itself is empty because a search spent its scan budget before any match.
 pub fn oplog_page_cursor(
     next_oplog_index: OplogIndex,
     current_component_revision: ComponentRevision,
     last_index: OplogIndex,
+    fingerprint: AgentFingerprint,
     query: Option<&str>,
 ) -> Option<OplogCursor> {
     (next_oplog_index <= last_index).then(|| OplogCursor {
         next_oplog_index: next_oplog_index.as_u64(),
         current_component_revision: current_component_revision.into(),
-        query_hash: OplogCursor::query_hash(query),
+        query_hash: OplogCursor::query_hash(fingerprint, query),
     })
 }
 
-/// Refuses a cursor of the pages of another query as stale, because continuing it would mix the
-/// results of two reads. The check reads no storage, so a read makes it before it resolves the
-/// agent: a mismatched cursor then fails the same way whether or not the agent and its storage
-/// can be read.
+/// Refuses a cursor of the pages of another query, or of another incarnation of the agent, as
+/// stale, because continuing it would mix the results of two reads. The incarnation is the one
+/// that the read resolved, so a read makes the check after it resolves the agent: the cursor of
+/// an agent that was deleted and created again under the same ID names the old incarnation.
 pub fn check_oplog_cursor_query(
     owned_agent_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
     cursor: Option<&OplogCursor>,
     query: Option<&str>,
 ) -> Result<(), WorkerExecutorError> {
     match cursor {
-        Some(cursor) if cursor.query_hash != OplogCursor::query_hash(query) => {
+        Some(cursor) if cursor.query_hash != OplogCursor::query_hash(fingerprint, query) => {
             Err(WorkerExecutorError::StaleCursor {
                 agent_id: owned_agent_id.agent_id,
                 next_oplog_index: OplogIndex::from_u64(cursor.next_oplog_index),

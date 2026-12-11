@@ -214,7 +214,8 @@ pub enum StaleCursorReason {
     /// made up.
     PastEnd { last_oplog_index: OplogIndex },
     /// The cursor came from the pages of another query: a search of another query, a search for
-    /// a read without a query, or a read without a query for a search.
+    /// a read without a query, or a read without a query for a search. Or it came from the pages
+    /// of another incarnation of the agent, which was deleted and created again under the same ID.
     QueryMismatch,
 }
 
@@ -606,7 +607,8 @@ impl Display for WorkerExecutorError {
             } => write!(
                 f,
                 "Stale oplog cursor: the cursor to index {next_oplog_index} of the oplog of \
-                 {agent_id} comes from the pages of another query"
+                 {agent_id} comes from the pages of another query or of another incarnation \
+                 of the agent"
             ),
             Self::InvocationCancelled => write!(f, "Invocation was cancelled before execution"),
             Self::CannotCancelRunningInvocation => {

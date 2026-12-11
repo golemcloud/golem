@@ -76,7 +76,7 @@ message StaleCursorPastEnd {
   uint64 last_oplog_index = 1;
 }
 
-// The cursor came from the pages of another query.
+// The cursor came from the pages of another query, or of another incarnation of the agent.
 message StaleCursorQueryMismatch {}
 
 message ComponentServiceUnavailable {

@@ -644,6 +644,11 @@ fn test_component_id() -> ComponentId {
     ComponentId(Uuid::from_u128(0xc0))
 }
 
+/// The incarnation of the agent that the cursors of the reads of a test name.
+fn test_fingerprint() -> AgentFingerprint {
+    AgentFingerprint(Uuid::from_u128(0xf1))
+}
+
 fn make_agent_metadata(
     agent_id: AgentId,
     created_by: AccountId,
@@ -4177,6 +4182,7 @@ async fn a_cursor_carries_the_next_index_and_the_revision_and_a_stale_cursor_is_
         first.next_oplog_index,
         first.current_component_revision,
         first.last_index,
+        test_fingerprint(),
         Some("needle"),
     )
     .expect("a page that ends before the last entry has a cursor");
@@ -4185,14 +4191,14 @@ async fn a_cursor_carries_the_next_index_and_the_revision_and_a_stale_cursor_is_
         OplogCursor {
             next_oplog_index: indices[7].as_u64(),
             current_component_revision: updated_revision.into(),
-            query_hash: OplogCursor::query_hash(Some("needle")),
+            query_hash: OplogCursor::query_hash(test_fingerprint(), Some("needle")),
         }
     );
 
     // A read of another query, or a read without a query, refuses the cursor.
     for query in [Some("needles"), Some(""), None] {
         assert_eq!(
-            check_oplog_cursor_query(&owned_agent_id, Some(&cursor), query),
+            check_oplog_cursor_query(&owned_agent_id, test_fingerprint(), Some(&cursor), query),
             Err(WorkerExecutorError::StaleCursor {
                 agent_id: owned_agent_id.agent_id,
                 next_oplog_index: indices[7],
@@ -4202,8 +4208,29 @@ async fn a_cursor_carries_the_next_index_and_the_revision_and_a_stale_cursor_is_
         );
     }
     assert_eq!(
-        check_oplog_cursor_query(&owned_agent_id, Some(&cursor), Some("needle")),
+        check_oplog_cursor_query(
+            &owned_agent_id,
+            test_fingerprint(),
+            Some(&cursor),
+            Some("needle")
+        ),
         Ok(())
+    );
+    // A search of the same query of another incarnation of the agent, which was deleted and
+    // created again under the same ID, refuses the cursor.
+    assert_eq!(
+        check_oplog_cursor_query(
+            &owned_agent_id,
+            AgentFingerprint(Uuid::from_u128(0xf2)),
+            Some(&cursor),
+            Some("needle")
+        ),
+        Err(WorkerExecutorError::StaleCursor {
+            agent_id: owned_agent_id.agent_id,
+            next_oplog_index: indices[7],
+            reason: StaleCursorReason::QueryMismatch,
+        }),
+        "a search of another incarnation must refuse the cursor"
     );
 
     // The cursor continues where the first search stopped, with the revision it carries.
@@ -4224,6 +4251,7 @@ async fn a_cursor_carries_the_next_index_and_the_revision_and_a_stale_cursor_is_
         second.next_oplog_index,
         second.current_component_revision,
         second.last_index,
+        test_fingerprint(),
         Some("needle"),
     )
     .expect("the budget ends the second search before the last entry");
@@ -4241,6 +4269,7 @@ async fn a_cursor_carries_the_next_index_and_the_revision_and_a_stale_cursor_is_
             third.next_oplog_index,
             third.current_component_revision,
             third.last_index,
+            test_fingerprint(),
             Some("needle"),
         ),
         None
@@ -4260,7 +4289,7 @@ async fn a_cursor_carries_the_next_index_and_the_revision_and_a_stale_cursor_is_
             Some(OplogCursor {
                 next_oplog_index,
                 current_component_revision: updated_revision.into(),
-                query_hash: OplogCursor::query_hash(Some("needle")),
+                query_hash: OplogCursor::query_hash(test_fingerprint(), Some("needle")),
             }),
             None,
         )
@@ -4296,7 +4325,7 @@ async fn a_cursor_carries_the_next_index_and_the_revision_and_a_stale_cursor_is_
             Some(OplogCursor {
                 next_oplog_index: 0,
                 current_component_revision: updated_revision.into(),
-                query_hash: OplogCursor::query_hash(Some("needle")),
+                query_hash: OplogCursor::query_hash(test_fingerprint(), Some("needle")),
             }),
             None,
         )
@@ -5095,6 +5124,7 @@ async fn an_oplog_range_read_shows_claims_only_on_request() {
             test_component_id(),
             OwnerKind::ComponentAgent,
             None,
+            test_fingerprint(),
             None,
             Some(started_index),
             started_index,
@@ -5340,6 +5370,7 @@ async fn an_oplog_range_read_stops_at_its_end_and_accounts_its_scan() {
             test_component_id(),
             OwnerKind::ComponentAgent,
             None,
+            test_fingerprint(),
             cursor,
             Some(from),
             to,
@@ -5408,6 +5439,7 @@ async fn an_oplog_range_read_stops_at_its_end_and_accounts_its_scan() {
         test_component_id(),
         OwnerKind::ComponentAgent,
         None,
+        test_fingerprint(),
         None,
         Some(from),
         to,
@@ -5437,7 +5469,7 @@ async fn an_oplog_range_read_stops_at_its_end_and_accounts_its_scan() {
     let outside = OplogCursor {
         next_oplog_index: indices[9].as_u64(),
         current_component_revision: updated_revision.into(),
-        query_hash: OplogCursor::query_hash(None),
+        query_hash: OplogCursor::query_hash(test_fingerprint(), None),
     };
     assert!(
         read(Some(outside), from, to, 10, allowance(100))
@@ -5449,7 +5481,7 @@ async fn an_oplog_range_read_stops_at_its_end_and_accounts_its_scan() {
     let cursor_at = |next: OplogIndex| OplogCursor {
         next_oplog_index: next.as_u64(),
         current_component_revision: updated_revision.into(),
-        query_hash: OplogCursor::query_hash(None),
+        query_hash: OplogCursor::query_hash(test_fingerprint(), None),
     };
     // A cursor before `from` is refused too.
     assert!(matches!(
@@ -5751,7 +5783,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
             Some(OplogCursor {
                 next_oplog_index: 2,
                 current_component_revision: ComponentRevision::INITIAL.into(),
-                query_hash: OplogCursor::query_hash(None),
+                query_hash: OplogCursor::query_hash(test_fingerprint(), None),
             }),
             None,
         )
@@ -6018,6 +6050,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
             test_component_id(),
             OwnerKind::ComponentAgent,
             None,
+            test_fingerprint(),
             cursor,
             from.map(OplogIndex::from_u64),
             OplogIndex::from_u64(to),
@@ -6059,7 +6092,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
             Some(OplogCursor {
                 next_oplog_index: 2,
                 current_component_revision: ComponentRevision::INITIAL.into(),
-                query_hash: OplogCursor::query_hash(None),
+                query_hash: OplogCursor::query_hash(test_fingerprint(), None),
             }),
         )
         .await
@@ -6072,7 +6105,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
     let cursor_at = |next: u64| OplogCursor {
         next_oplog_index: next,
         current_component_revision: ComponentRevision::INITIAL.into(),
-        query_hash: OplogCursor::query_hash(None),
+        query_hash: OplogCursor::query_hash(test_fingerprint(), None),
     };
     let without_from = range_to(None, 5, None).await.unwrap();
     assert_eq!(
@@ -6125,6 +6158,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
             test_component_id(),
             OwnerKind::ComponentAgent,
             None,
+            test_fingerprint(),
             None,
             Some(OplogIndex::from_u64(3)),
             OplogIndex::from_u64(5),
@@ -6498,7 +6532,7 @@ async fn a_range_read_of_a_line_names_its_writer_below_the_range_and_charges_onl
     let cursor = OplogCursor {
         next_oplog_index: line.as_u64(),
         current_component_revision: ComponentRevision::INITIAL.into(),
-        query_hash: OplogCursor::query_hash(None),
+        query_hash: OplogCursor::query_hash(test_fingerprint(), None),
     };
 
     let page = get_public_oplog_range_page(
@@ -6510,6 +6544,7 @@ async fn a_range_read_of_a_line_names_its_writer_below_the_range_and_charges_onl
         test_component_id(),
         OwnerKind::ComponentAgent,
         None,
+        test_fingerprint(),
         Some(cursor),
         Some(line),
         line,
@@ -6762,6 +6797,7 @@ async fn public_reads_seed_conversion_from_the_revision_before_the_retained_star
         test_component_id(),
         OwnerKind::ComponentAgent,
         Some(&agent_type),
+        test_fingerprint(),
         None,
         None,
         retained_start,
@@ -7383,6 +7419,7 @@ async fn a_read_decodes_each_entry_around_a_revert_with_the_revision_that_the_ag
             test_component_id(),
             OwnerKind::ComponentAgent,
             None,
+            test_fingerprint(),
             None,
             Some(start),
             after,
@@ -7476,7 +7513,7 @@ async fn a_read_continued_after_a_later_revert_decodes_the_entries_after_it_with
     let cursor = OplogCursor {
         next_oplog_index: page.next_oplog_index.as_u64(),
         current_component_revision: page.current_component_revision.into(),
-        query_hash: OplogCursor::query_hash(None),
+        query_hash: OplogCursor::query_hash(test_fingerprint(), None),
     };
     let guest = get_guest_oplog_chunk(
         Arc::new(AnyRevisionComponentService),
@@ -7556,6 +7593,7 @@ async fn a_read_continued_after_a_later_revert_decodes_the_entries_after_it_with
         test_component_id(),
         OwnerKind::ComponentAgent,
         None,
+        test_fingerprint(),
         Some(cursor),
         Some(OplogIndex::INITIAL),
         after,

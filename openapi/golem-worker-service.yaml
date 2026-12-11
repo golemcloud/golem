@@ -7639,8 +7639,8 @@ components:
         queryHash:
           type: string
           description: |-
-            The hash of the search query of the pages that gave the cursor, or empty for the pages of
-            an oplog read without a query. A read refuses a cursor of another query.
+            The hash of the incarnation of the agent and of the search query of the pages that gave
+            the cursor. A read refuses a cursor of another query or of another incarnation.
     OplogErrorKind:
       type: string
       enum:
