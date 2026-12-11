@@ -52,30 +52,26 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         })
     }
 
-    /// The identity of the agent whose oplog a read reads. A read that names the fingerprint of
-    /// the incarnation that its caller authorized fails as not found when the agent is another
-    /// incarnation, as a management call does: the agent may have been deleted and created again
-    /// under the same ID after the caller checked it.
+    /// The identity of the agent whose oplog a read reads. A read of an agent that does not exist
+    /// fails as not found. A read that names the fingerprint of the incarnation that its caller
+    /// authorized also fails as not found when the agent is another incarnation, as a management
+    /// call does: the agent may have been deleted, and created again under the same ID, after the
+    /// caller checked it.
     async fn read_identity(
         &self,
         owned_agent_id: &OwnedAgentId,
         expected_fingerprint: Option<golem_schema::proto::golem::common::Uuid>,
     ) -> Result<ResolvedAgentIdentity, WorkerExecutorError> {
+        let not_found = || WorkerExecutorError::worker_not_found(owned_agent_id.agent_id());
         let identity = self
             .worker_service()
             .resolve_agent_identity(owned_agent_id)
             .await?
-            .ok_or_else(|| {
-                WorkerExecutorError::invalid_request(format!(
-                    "agent {owned_agent_id} does not exist"
-                ))
-            })?;
+            .ok_or_else(not_found)?;
         if expected_fingerprint
             .is_some_and(|expected| AgentFingerprint(expected.into()) != identity.fingerprint)
         {
-            return Err(WorkerExecutorError::worker_not_found(
-                owned_agent_id.agent_id(),
-            ));
+            return Err(not_found());
         }
         Ok(identity)
     }

@@ -853,8 +853,8 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     );
 
     // A cursor names the incarnation of the agent, so the executor checks it after it resolves the
-    // agent. For an agent that was never created, the resolution fails, with a cursor of the same
-    // query and with a cursor of another query.
+    // agent. For an agent that was never created, the read fails as not found, with a cursor of
+    // the same query and with a cursor of another query.
     let missing_id = crate::agent::keyed_agent_id(
         worker_id.environment_id,
         &agent_key!("GolemHostApi", "never-created"),
@@ -870,8 +870,8 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     .await?;
     assert!(
         matches!(&missing_same_query, search_oplog_response::Result::Failure(failure)
-            if stale_reason(failure, &missing_id, search_cursor.next_oplog_index).is_none()),
-        "a search of a missing agent must fail to resolve it, got {missing_same_query:?}"
+            if is_agent_not_found(failure)),
+        "a search of a missing agent must fail as not found, got {missing_same_query:?}"
     );
     let missing_other_query = search_oplog(
         &executor,
@@ -884,8 +884,8 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     .await?;
     assert!(
         matches!(&missing_other_query, search_oplog_response::Result::Failure(failure)
-            if stale_reason(failure, &missing_id, search_cursor.next_oplog_index).is_none()),
-        "a search of a missing agent with the cursor of another query must fail to resolve it, got {missing_other_query:?}"
+            if is_agent_not_found(failure)),
+        "a search of a missing agent with the cursor of another query must fail as not found, got {missing_other_query:?}"
     );
     let missing_get = get_oplog(
         &executor,
@@ -897,8 +897,8 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     .await?;
     assert!(
         matches!(&missing_get, get_oplog_response::Result::Failure(failure)
-            if stale_reason(failure, &missing_id, search_cursor.next_oplog_index).is_none()),
-        "a read of a missing agent with the cursor of a search must fail to resolve it, got {missing_get:?}"
+            if is_agent_not_found(failure)),
+        "a read of a missing agent with the cursor of a search must fail as not found, got {missing_get:?}"
     );
 
     // Each read refuses the cursor of its own query of another incarnation of the agent: the
@@ -1141,6 +1141,58 @@ async fn an_oplog_read_of_another_incarnation_is_not_found(
     assert!(
         matches!(&log, get_agent_log_response::Result::Failure(failure) if is_agent_not_found(failure)),
         "a recorded-output read of another incarnation must fail as not found, got {log:?}"
+    );
+    Ok(())
+}
+
+/// An oplog read of an agent that does not exist fails as not found, as a read of another
+/// incarnation does: the agent may have been deleted after the caller checked it, and not yet
+/// created again.
+#[test]
+#[timeout("4m")]
+async fn an_oplog_read_of_a_missing_agent_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest { executor, .. } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        Default::default(),
+    )
+    .await?;
+    let missing_id = crate::agent::keyed_agent_id(
+        executor.context.default_environment_id,
+        &agent_key!("GolemHostApi", "never-created"),
+    );
+    let fingerprint = AgentFingerprint::new();
+
+    let page = get_oplog(&executor, &missing_id, fingerprint, None, PAGE).await?;
+    assert!(
+        matches!(&page, get_oplog_response::Result::Failure(failure) if is_agent_not_found(failure)),
+        "a page read of a missing agent must fail as not found, got {page:?}"
+    );
+    let range = get_oplog_range(&executor, &missing_id, fingerprint).await?;
+    assert!(
+        matches!(&range, get_oplog_response::Result::Failure(failure) if is_agent_not_found(failure)),
+        "a range read of a missing agent must fail as not found, got {range:?}"
+    );
+    let entry = get_oplog_entry(&executor, &missing_id, fingerprint).await?;
+    assert!(
+        matches!(&entry, get_oplog_entry_response::Result::Failure(failure) if is_agent_not_found(failure)),
+        "an entry read of a missing agent must fail as not found, got {entry:?}"
+    );
+    let search = search_oplog(&executor, &missing_id, fingerprint, None, RARE_QUERY, PAGE).await?;
+    assert!(
+        matches!(&search, search_oplog_response::Result::Failure(failure) if is_agent_not_found(failure)),
+        "a search of a missing agent must fail as not found, got {search:?}"
+    );
+    let log = get_agent_log(&executor, &missing_id, fingerprint, None).await?;
+    assert!(
+        matches!(&log, get_agent_log_response::Result::Failure(failure) if is_agent_not_found(failure)),
+        "a recorded-output read of a missing agent must fail as not found, got {log:?}"
     );
     Ok(())
 }
