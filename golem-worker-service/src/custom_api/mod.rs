@@ -32,6 +32,7 @@ pub mod poem_endpoint;
 mod raw_handler;
 pub mod request_handler;
 mod rich_request;
+pub mod route_authority;
 pub mod route_resolver;
 mod session_from_header_security;
 pub mod webhooks;

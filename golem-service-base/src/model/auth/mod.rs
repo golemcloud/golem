@@ -297,6 +297,23 @@ pub trait Authorizer: Send + Sync {
     async fn scope(&self, request: &AuthorizationRequest) -> Scope;
 }
 
+/// A shared authorizer answers as the authorizer it shares, so a service can hold one behind an
+/// `Arc` and still audit it with `DecisionAudit::authorizer`.
+#[async_trait]
+impl<A: Authorizer + ?Sized> Authorizer for std::sync::Arc<A> {
+    async fn decide(&self, request: &AuthorizationRequest) -> Decision {
+        (**self).decide(request).await
+    }
+
+    async fn filter(&self, request: &AuthorizationRequest, targets: Vec<Target>) -> Vec<Target> {
+        (**self).filter(request, targets).await
+    }
+
+    async fn scope(&self, request: &AuthorizationRequest) -> Scope {
+        (**self).scope(request).await
+    }
+}
+
 // Note: Basic visibility of resources is enforced in the repo. Use this to check permissions to modify resource / access restricted resources.
 // To support defense-in-depth everything in here should be cheap -- avoid async / fetching data.
 //
